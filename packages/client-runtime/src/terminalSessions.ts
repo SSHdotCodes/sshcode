@@ -28,13 +28,13 @@ export const closeTerminalWords = (labels: readonly [string, ...string[]]) =>
   labels.length === 1
     ? {
         title: `Close terminal "${labels[0]}"?`,
-        effect: "This stops the running process and clears its history.",
+        effect: "This clears the terminal history and stops any running process.",
       }
     : {
         title: `Close ${labels.length} terminals?`,
-        effect: `This stops their running processes and clears their histories: ${labels
+        effect: `This clears the terminal histories and stops any running processes in ${labels
           .map((label) => `"${label}"`)
-          .join(", ")}.`,
+          .join(labels.length === 2 ? " and " : ", ")}.`,
       };
 
 export type TerminalHostPhase =

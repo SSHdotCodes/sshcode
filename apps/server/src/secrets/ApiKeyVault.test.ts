@@ -3,6 +3,7 @@ import { vi } from "vite-plus/test";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Redacted from "effect/Redacted";
 import * as ServerConfig from "../config.ts";
 
@@ -12,6 +13,35 @@ const fake = vi.hoisted(() => ({
   missing: false,
   /** Reads work, and a delete is refused, which the library reports as `false`. */
   keeps: false,
+  /** Result for macOS `/usr/bin/security find-generic-password` metadata probe: 0=exists, 44=absent, other=error. */
+  securityExitCode: 44 as number,
+  securityCalls: [] as Array<ReadonlyArray<string>>,
+}));
+vi.mock("node:child_process", () => ({
+  execFile: (
+    command: string,
+    args: ReadonlyArray<string>,
+    _options: unknown,
+    callback: (
+      error: (Error & { code?: number; killed?: boolean; signal?: string | null }) | null,
+      stdout: string,
+    ) => void,
+  ) => {
+    if (command === "/usr/bin/security") {
+      fake.securityCalls.push([...args]);
+      if (fake.keeps || fake.securityExitCode === 0) {
+        callback(null, 'keychain: "login.keychain-db"\n');
+      } else {
+        const err = Object.assign(new Error("security failed"), {
+          code: fake.securityExitCode,
+          killed: false,
+          signal: null,
+        });
+        callback(err, "");
+      }
+    }
+    return { stdin: { on: () => {}, end: () => {} } };
+  },
 }));
 vi.mock("@napi-rs/keyring", () => ({
   AsyncEntry: class {
@@ -83,4 +113,39 @@ it.effect("normalizes the native macOS null for a missing credential", () =>
       fake.missing = false;
     }
   }).pipe(Effect.provide(layerVault), Effect.scoped),
+);
+
+it.effect(
+  "on macOS, deleteCredential=false + getPassword=null fails unless security confirms errSecItemNotFound (44)",
+  () =>
+    Effect.gen(function* () {
+      const vault = yield* ApiKeyVault.ApiKeyVault;
+      fake.missing = true;
+      fake.securityCalls.length = 0;
+      try {
+        // Locked/denied Keychain: deleteCredential returns false and getPassword returns null,
+        // while metadata lookup exits 0 (item still exists). Must fail closed.
+        fake.securityExitCode = 0;
+        assert.equal((yield* vault.remove("locked-key").pipe(Effect.flip)).reason, "storage");
+
+        // Keychain error (e.g. exit 36 errSecAuthFailed): cannot verify absence -> must fail closed.
+        fake.securityExitCode = 36;
+        assert.equal((yield* vault.remove("locked-key").pipe(Effect.flip)).reason, "storage");
+
+        // Genuine absence (exit 44 = errSecItemNotFound): remove succeeds without reading secret (-w).
+        fake.securityExitCode = 44;
+        yield* vault.remove("missing-key");
+        assert.isTrue(
+          fake.securityCalls.every(
+            (args) => args[0] === "find-generic-password" && !args.includes("-w"),
+          ),
+        );
+      } finally {
+        fake.missing = false;
+        fake.securityExitCode = 44;
+      }
+    }).pipe(
+      Effect.provide(layerVault.pipe(Layer.provide(Layer.succeed(HostProcess.Platform, "darwin")))),
+      Effect.scoped,
+    ),
 );

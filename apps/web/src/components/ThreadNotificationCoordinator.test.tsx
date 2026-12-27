@@ -24,9 +24,11 @@ const state = vi.hoisted(() => ({
   soundEvents: "needs-you" as ClientSettings["notificationSoundEvents"],
   inApp: true,
   privacy: false,
+  hydrated: true,
   active: { environmentId: "env-1", threadId: "other-thread" },
   focused: true,
   visible: "visible",
+  splitShown: true,
   live: true,
   runId: "run-1",
   completedAt: null as string | null,
@@ -36,6 +38,7 @@ const state = vi.hoisted(() => ({
   inputRequestId: "request-1",
   approval: false,
   plan: false,
+  interactionMode: "default" as "default" | "plan",
   sessionError: false,
   turnError: false,
   limited: false,
@@ -45,6 +48,7 @@ const state = vi.hoisted(() => ({
   bot: false,
   background: [] as ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
   delegatedChild: null as "running" | "approval" | "input" | null,
+  childRequestId: "request-2",
   nestedChild: false,
   recoveredAncestor: false,
   awayRequest: false,
@@ -83,7 +87,7 @@ function mockThreadShell() {
     providerInstanceId: "codex",
     modelSelection: { instanceId: "codex", model: "gpt-5.4" },
     runtimeMode: "full-access",
-    interactionMode: "default",
+    interactionMode: state.interactionMode,
     branch: null,
     worktreePath: null,
     activeProviderThreadId: null,
@@ -147,9 +151,9 @@ function mockThreads(merged: boolean) {
     },
     pendingRuntimeRequest:
       state.delegatedChild === "approval"
-        ? { id: "request-2", kind: "command", createdAt: SHELL_NOW }
+        ? { id: state.childRequestId, kind: "command", createdAt: SHELL_NOW }
         : state.delegatedChild === "input"
-          ? { id: "request-2", kind: "user_input", createdAt: SHELL_NOW }
+          ? { id: state.childRequestId, kind: "user_input", createdAt: SHELL_NOW }
           : null,
   };
   if (merged && state.recoveredAncestor) {
@@ -166,6 +170,28 @@ function mockThreads(merged: boolean) {
   return [stableParent, child];
 }
 
+function mockSubagentAlerts() {
+  const threads = mockThreads(true);
+  const kinds = pendingSubagentRequestsByThread(threads as never);
+  const alerts = new Map();
+  for (const [threadId, kind] of kinds) {
+    alerts.set(threadId, {
+      environmentId: "env-1",
+      id: "child-1",
+      source: threads[1],
+      hasPendingApprovals: kind === "approval",
+    });
+  }
+  if (state.awayRequest)
+    alerts.set("thread-1", {
+      environmentId: "env-2",
+      id: "away",
+      source: { pendingRuntimeRequest: { id: "away-approval" } },
+      hasPendingApprovals: true,
+    });
+  return alerts;
+}
+
 vi.mock("@effect/atom-react", () => ({
   useAtomValue: (atom: string) =>
     atom === "bots"
@@ -173,10 +199,7 @@ vi.mock("@effect/atom-react", () => ({
       : atom === "snapshot"
         ? { threads: mockThreads(true) }
         : atom === "requests"
-          ? new Map([
-              ...pendingSubagentRequestsByThread(mockThreads(true) as never),
-              ...(state.awayRequest ? [[ThreadId.make("thread-1"), "approval"] as const] : []),
-            ])
+          ? mockSubagentAlerts()
           : {
               status: state.live ? "live" : "disconnected",
               snapshot: Option.some({ threads: mockThreads(false) }),
@@ -187,6 +210,7 @@ vi.mock("@tanstack/react-router", () => ({
   useParams: () => state.active,
 }));
 vi.mock("../hooks/useSettings", () => ({
+  useClientSettingsHydrated: () => state.hydrated,
   useClientSettings: (
     select: (
       settings: Pick<
@@ -218,7 +242,7 @@ vi.mock("../state/shell", () => ({
 vi.mock("../state/notificationRequests", () => ({ notificationThreadProjection: "load" }));
 vi.mock("../state/threads", () => ({
   botThreadIdsAtom: () => "bots",
-  environmentThreadShells: { pendingSubagentRequestsAtom: () => "requests" },
+  environmentThreadShells: { subagentAlertSourcesAtom: () => "requests" },
   threadFamilies: { snapshotAtom: () => "snapshot" },
   threadEnvironment: {
     waitForSendConnection: "wait",
@@ -246,6 +270,7 @@ vi.mock("./ui/toast", () => ({
 import { type OpenChatWindow, useChatWindowsStore } from "../chatWindow/chatWindows";
 import { useAnnouncements } from "../lib/announce";
 import { useSplitChatStore } from "../splitChatStore";
+import { setNotificationBadge } from "../threadNotifications";
 import {
   ThreadNotificationCoordinator,
   threadNotificationTitle,
@@ -281,9 +306,11 @@ beforeEach(() => {
     soundEvents: "needs-you",
     inApp: true,
     privacy: false,
+    hydrated: true,
     active: { environmentId: "env-1", threadId: "other-thread" },
     focused: true,
     visible: "visible",
+    splitShown: true,
     live: true,
     runId: "run-1",
     completedAt: null,
@@ -293,6 +320,7 @@ beforeEach(() => {
     inputRequestId: "request-1",
     approval: false,
     plan: false,
+    interactionMode: "default",
     sessionError: false,
     turnError: false,
     limited: false,
@@ -301,6 +329,7 @@ beforeEach(() => {
     bot: false,
     background: [],
     delegatedChild: null,
+    childRequestId: "request-2",
     nestedChild: false,
     recoveredAncestor: false,
     awayRequest: false,
@@ -320,6 +349,8 @@ beforeEach(() => {
       return state.visible;
     },
     hasFocus: () => state.focused,
+    querySelectorAll: (selector: string) =>
+      selector === "[data-split-chat]" && state.splitShown ? [{}] : [],
     addEventListener: vi.fn(),
     removeEventListener: vi.fn(),
   });
@@ -354,6 +385,15 @@ describe("a chat in a window of its own", () => {
     expect(state.add).not.toHaveBeenCalled();
   });
 
+  it("keeps the current chat quiet while the browser beside it has focus", async () => {
+    state.active = own;
+    Object.assign(window.desktopBridge!, { windowFocus: { get: () => true } });
+    await render();
+    await complete();
+    expect(state.showNative).not.toHaveBeenCalled();
+    expect(state.add).not.toHaveBeenCalled();
+  });
+
   it.each([
     [{ ...own, focused: false }],
     [{ environmentId: "env-1", threadId: "another", focused: true }],
@@ -371,6 +411,28 @@ describe("a chat in a window of its own", () => {
     await nativeResponse({ type: "click" });
     expect(openWindow).toHaveBeenCalledExactlyOnceWith(own);
     expect(state.navigate).not.toHaveBeenCalled();
+  });
+
+  it("opens an approval in the subagent's own window on the other computer", async () => {
+    const asking = { environmentId: "env-2", threadId: "away" };
+    await setWindows([{ ...asking, focused: false }]);
+    await render();
+    state.awayRequest = true;
+    await render();
+    await nativeResponse({ type: "click" });
+    expect(openWindow).toHaveBeenCalledExactlyOnceWith(asking);
+    expect(state.navigate).not.toHaveBeenCalled();
+    expect(state.showNative.mock.calls[0]![0].tag).toBe("env-2:away");
+  });
+
+  it("clears the lead's badge when the subagent's own window gets focus", async () => {
+    await render();
+    state.awayRequest = true;
+    await render();
+    expect(setNotificationBadge).toHaveBeenLastCalledWith(1);
+    await setWindows([{ environmentId: "env-2", threadId: "away", focused: true }]);
+    expect(state.closeNative).toHaveBeenCalledOnce();
+    expect(setNotificationBadge).toHaveBeenLastCalledWith(0);
   });
 });
 
@@ -476,6 +538,47 @@ describe("thread notifications", () => {
     expect(state.add).toHaveBeenCalledOnce();
   });
 
+  it.each([1_000, 60_000])(
+    "finishes confirming an observed reply across a %i ms disconnect",
+    async (away) => {
+      enableNative();
+      state.soundEvents = "all";
+      await render();
+      state.completedAt = "2026-09-13T10:00:00.000Z";
+      await render();
+      await advance(1_000);
+      state.live = false;
+      await render();
+      await advance(away);
+      expect(state.showNative).not.toHaveBeenCalled();
+      state.live = true;
+      await render();
+      const remaining = COMPLETION_ALERT_SETTLE_MS - 1_000 - away;
+      if (remaining > 0) {
+        await advance(remaining - 1);
+        expect(state.showNative).not.toHaveBeenCalled();
+        await advance(1);
+      }
+      expect(state.showNative).toHaveBeenCalledOnce();
+      await advance();
+      expect(state.sound).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("does not carry a pending confirmation over to a different run after reconnecting", async () => {
+    await render();
+    state.completedAt = "2026-09-13T10:00:00.000Z";
+    await render();
+    state.live = false;
+    await render();
+    state.runId = "unseen";
+    state.completedAt = "2026-09-13T10:01:00.000Z";
+    state.live = true;
+    await render();
+    await advance();
+    expect(state.add).not.toHaveBeenCalled();
+  });
+
   it("cancels an unconfirmed finish immediately when the agent asks a question", async () => {
     await render();
     state.completedAt = "2026-09-13T10:00:00.000Z";
@@ -544,6 +647,63 @@ describe("thread notifications", () => {
     expect(state.add).toHaveBeenLastCalledWith(
       expect.objectContaining({ title: "Approval needed", description: "Fix the login form" }),
     );
+  });
+
+  it("replaces a delegated approval when the next one arrives in the same update", async () => {
+    enableNative();
+    state.delegatedChild = "running";
+    await render();
+    state.delegatedChild = "approval";
+    await render();
+    state.childRequestId = "new-approval";
+    await render();
+    await render();
+    expect(state.showNative.mock.calls.map(([alert]) => alert.title)).toEqual([
+      "Approval needed",
+      "Approval needed",
+    ]);
+    expect(state.closeNative).toHaveBeenCalledExactlyOnceWith(
+      state.showNative.mock.calls[0]![0].id,
+    );
+    expect(state.nativeListeners.size).toBe(1);
+  });
+
+  it("never puts the lead's answer buttons on a subagent's approval", async () => {
+    enableNative();
+    state.input = true;
+    state.delegatedChild = "running";
+    await render();
+    state.delegatedChild = "approval";
+    await render();
+    expect(state.showNative).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ title: "Approval needed", actions: [], hasReply: false }),
+    );
+    expect(state.loadProjection).not.toHaveBeenCalled();
+  });
+
+  it("keeps the lead quiet when the subagent is already on screen", async () => {
+    state.active.threadId = "child-1";
+    state.delegatedChild = "running";
+    await render();
+    state.delegatedChild = "approval";
+    await render();
+    expect(state.add).not.toHaveBeenCalled();
+  });
+
+  it("names a subagent's API key request on its lead", async () => {
+    state.delegatedChild = "running";
+    await render();
+    state.delegatedChild = "input";
+    state.childRequestId = "turn-item:secret-request:api-key:child-1:key";
+    await render();
+    expect(state.add).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ title: "API key needed", description: "Fix the login form" }),
+    );
+    state.add.mock.calls[0]![0].actionProps.onClick();
+    expect(state.navigate).toHaveBeenCalledWith({
+      to: "/$environmentId/$threadId",
+      params: { environmentId: "env-1", threadId: "child-1" },
+    });
   });
 
   it("alerts on the lead when its subagent on another computer asks for approval", async () => {
@@ -859,6 +1019,28 @@ describe("thread notifications", () => {
     expect(state.notification).toHaveBeenCalledWith("Failed", expect.anything());
   });
 
+  it("replaces an in-app question when the next request arrives without a gap", async () => {
+    await render();
+    state.input = true;
+    await render();
+    state.inputRequestId = "turn-item:secret-request:api-key:thread-1:second";
+    await render();
+    expect(state.add.mock.calls.map(([toast]) => toast.title)).toEqual([
+      "Question",
+      "API key needed",
+    ]);
+    expect(state.close).toHaveBeenCalledExactlyOnceWith("toast-1");
+  });
+
+  it("takes back Finished when a question arrives after confirmation", async () => {
+    await render();
+    await complete();
+    state.input = true;
+    await render();
+    expect(state.add.mock.calls.map(([toast]) => toast.title)).toEqual(["Finished", "Question"]);
+    expect(state.close).toHaveBeenCalledExactlyOnceWith("toast-1");
+  });
+
   it("alerts again for a second request in the same run", async () => {
     state.mode = "notifications";
     state.focused = false;
@@ -954,6 +1136,65 @@ async function nativeResponse(
 }
 
 describe("mac notification responses", () => {
+  it.each(["user_input", "command"] as const)(
+    "drops a %s answered on another device before its details arrive",
+    async (kind) => {
+      enableNative();
+      state.loadProjection.mockResolvedValue({
+        _tag: "Success",
+        value: projection({ kind, status: "resolved" }),
+      });
+      await render();
+      state.input = kind === "user_input";
+      state.approval = kind === "command";
+      await render();
+      expect(state.showNative).not.toHaveBeenCalled();
+      expect(state.notification).not.toHaveBeenCalled();
+      expect(state.sound).not.toHaveBeenCalled();
+      expect(state.nativeListeners.size).toBe(0);
+      expect(setNotificationBadge).toHaveBeenLastCalledWith(0);
+      expect(setNotificationBadge).not.toHaveBeenCalledWith(1);
+    },
+  );
+
+  it("still opens a question whose text is missing from the server's snapshot", async () => {
+    enableNative();
+    state.loadProjection.mockResolvedValue({
+      _tag: "Success",
+      value: { ...projection(), turnItems: [] },
+    });
+    await render();
+    state.input = true;
+    await render();
+    expect(state.showNative).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ title: "Question", actions: [], hasReply: false }),
+    );
+    await nativeResponse({ type: "click" });
+    expect(state.navigate).toHaveBeenCalledOnce();
+  });
+
+  it("alerts once even when loading an approval stalls", async () => {
+    enableNative();
+    let finish!: (details: unknown) => void;
+    state.loadProjection.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    await render();
+    state.approval = true;
+    await render();
+    await advance(6_000);
+    expect(state.showNative).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ title: "Approval needed", actions: [], hasReply: false }),
+    );
+    await act(async () => finish({ _tag: "Success", value: projection({ kind: "command" }) }));
+    expect(state.showNative).toHaveBeenCalledOnce();
+    expect(state.sound).toHaveBeenCalledOnce();
+    await nativeResponse({ type: "click" });
+    expect(state.navigate).toHaveBeenCalledOnce();
+  });
+
   it.each([
     [0, "first-value"],
     [1, " second-value "],
@@ -1288,12 +1529,23 @@ describe("mac notification responses", () => {
     await complete();
     expect(state.add).not.toHaveBeenCalled();
 
+    // When the window narrows, the saved pair remains but only the active chat is visible.
+    state.splitShown = false;
+    state.input = true;
+    await render();
+    expect(state.add).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ title: "Question" }),
+    );
+    state.input = false;
+    state.splitShown = true;
+    await render();
+
     // Moving to a third chat hides the remembered split, so alerts resume.
     state.active = { environmentId: "env-1", threadId: "third-thread" };
     state.completedAt = "2026-09-13T10:01:00.000Z";
     await render();
     await advance();
-    expect(state.add).toHaveBeenCalledOnce();
+    expect(state.add.mock.calls.map(([toast]) => toast.title)).toEqual(["Question", "Finished"]);
   });
 
   it.each(["active-tab", "split-pane", "chat-window"] as const)(
@@ -1340,6 +1592,57 @@ describe("mac notification responses", () => {
     },
   );
 
+  it("keeps names hidden while waiting for saved privacy settings", async () => {
+    state.hydrated = false;
+    await render();
+    state.input = true;
+    await render();
+    expect(state.add.mock.calls[0]![0].description).toBe("Chat");
+  });
+
+  it("withdraws an open toast as soon as names are hidden, even offline", async () => {
+    await render();
+    state.input = true;
+    await render();
+    state.live = false;
+    state.privacy = true;
+    await render();
+    expect(state.close).toHaveBeenCalledExactlyOnceWith("toast-1");
+    state.live = true;
+    await render();
+    expect(state.add).toHaveBeenCalledOnce();
+  });
+
+  it("withdraws a detailed Mac alert when names are hidden", async () => {
+    enableNative();
+    await render();
+    state.input = true;
+    await render();
+    const alert = state.showNative.mock.calls[0]![0];
+    state.privacy = true;
+    await render();
+    expect(state.closeNative).toHaveBeenCalledExactlyOnceWith(alert.id);
+    expect(state.nativeListeners.size).toBe(0);
+    expect(state.showNative).toHaveBeenCalledOnce();
+  });
+
+  it("drops details that arrive after names are hidden", async () => {
+    enableNative();
+    let finish!: (details: unknown) => void;
+    state.loadProjection.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    await render();
+    state.input = true;
+    await render();
+    state.privacy = true;
+    await render();
+    await act(async () => finish({ _tag: "Success", value: projection() }));
+    expect(state.showNative).not.toHaveBeenCalled();
+  });
+
   it("hides chat titles and question details when screen-recording privacy is on", async () => {
     state.privacy = true;
     state.focused = true;
@@ -1369,7 +1672,31 @@ describe("mac notification responses", () => {
     );
   });
 
+  it("announces a normal finish for a plan left over in Code mode", async () => {
+    await render();
+    state.plan = true;
+    await complete();
+    expect(state.add.mock.calls.map(([toast]) => toast.title)).toEqual(["Finished"]);
+  });
+
+  it("alerts for a ready plan without waiting for a monitor or announcing the same finish later", async () => {
+    state.interactionMode = "plan";
+    await render();
+    state.background = [{ taskId: "watch", kind: "monitor" }];
+    state.plan = true;
+    await complete();
+    expect(state.add.mock.calls.map(([toast]) => toast.title)).toEqual(["Plan ready"]);
+    state.background = [];
+    await render();
+    await advance();
+    state.plan = false;
+    await render();
+    await advance();
+    expect(state.add).toHaveBeenCalledOnce();
+  });
+
   it("alerts immediately as needs-you when a plan is ready to review", async () => {
+    state.interactionMode = "plan";
     state.mode = "notifications-and-sound";
     state.soundEvents = "needs-you";
     state.focused = true;

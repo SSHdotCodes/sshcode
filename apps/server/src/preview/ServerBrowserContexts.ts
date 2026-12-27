@@ -5,11 +5,12 @@ import type {
   BrowserProfileBinding,
   MacBrowserImports,
 } from "@t3tools/shared/browserPeer";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { constVoid } from "effect/Function";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
-import type { Browser, BrowserContext, CDPSession } from "playwright-core";
+import type { Browser, BrowserContext, BrowserType, CDPSession } from "playwright-core";
 
 import { sandboxDisabled } from "./PreviewBrowserHost.ts";
 import {
@@ -28,6 +29,26 @@ import {
 const requirePlaywright = NodeModule.createRequire(import.meta.url);
 const loadPlaywright = () =>
   requirePlaywright("playwright-core") as typeof import("playwright-core");
+
+type Launcher = Pick<BrowserType, "launch" | "launchPersistentContext">;
+
+/** Playwright's in-process object behind a client one. A Playwright update may move what it holds. */
+const implOf = <Impl>(client: Launcher) => {
+  const { _connection: connection } = client as unknown as {
+    readonly _connection?: { readonly toImpl?: (client: unknown) => Impl | undefined };
+  };
+  return connection?.toImpl?.(client);
+};
+
+// On Linux the headless shell dies on any WebAssembly trap unless V8 checks bounds itself.
+// Chromium keeps only the last --disable-features, so this replaces Playwright's list with a longer one.
+const wasmTrapArgs = async (chromium: Launcher) => {
+  const defaults = await implOf<{
+    defaultArgs?(options: object, isPersistent: boolean, userDataDir: string): Promise<string[]>;
+  }>(chromium)?.defaultArgs?.({}, false, "");
+  const disabled = defaults?.find((arg) => arg.startsWith("--disable-features="));
+  return disabled ? { disabled, args: [`${disabled},WebAssemblyTrapHandler`] } : undefined;
+};
 
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_COOKIE_DEBOUNCE_MS = 1_000;
@@ -132,6 +153,7 @@ interface Options {
   /** Replaces a failed launch's error with the host setup it is missing, if any. */
   readonly diagnose?: (executable: string, cause: unknown) => Promise<unknown>;
   readonly env?: NodeJS.ProcessEnv;
+  readonly platform?: NodeJS.Platform;
   readonly onContextClose?: (context: BrowserContext) => void;
   /**
    * How long a headless persistent profile or the shared headless browser stays
@@ -324,6 +346,8 @@ export class ServerBrowserContexts {
   private async launchOptions() {
     const executablePath = await this.options.executable();
     const env = this.options.env ?? process.env;
+    const platform = this.options.platform ?? HostProcess.Platform.defaultValue();
+    const wasm = platform === "linux" ? await wasmTrapArgs(loadPlaywright().chromium) : undefined;
     return {
       executablePath,
       env,
@@ -332,9 +356,14 @@ export class ServerBrowserContexts {
         "--disable-gpu",
         "--force-device-scale-factor=2",
         "--disable-blink-features=AutomationControlled",
+        ...(wasm?.args ?? []),
       ],
       // Without Chrome's own popup blocker, one page could fill every tab the server allows.
-      ignoreDefaultArgs: ["--enable-automation", "--disable-popup-blocking"],
+      ignoreDefaultArgs: [
+        "--enable-automation",
+        "--disable-popup-blocking",
+        ...(wasm ? [wasm.disabled] : []),
+      ],
       headless: true,
       // Only an explicit operator opt-out disables sandboxing. Launch errors never do.
       chromiumSandbox: !sandboxDisabled(env),

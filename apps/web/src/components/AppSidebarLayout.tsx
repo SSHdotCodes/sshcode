@@ -45,6 +45,7 @@ import {
   SidebarAttentionBadge,
   sidebarAttentionCountsAtom,
   sidebarAttentionDescription,
+  sidebarToggleLabel,
 } from "./Sidebar.attention";
 import { SidebarBrandWidthProbe, SidebarChromeHeader } from "./sidebar/SidebarChrome";
 import { MainAppLocationTracker } from "./sidebar/mainAppLocation";
@@ -99,7 +100,7 @@ function readInitialDiscordSidebarWidth(): number {
 }
 
 function SidebarControl() {
-  const attention = useAtomValue(sidebarAttentionCountsAtom);
+  const counts = useAtomValue(sidebarAttentionCountsAtom);
   const [uiMode] = useUiMode();
   const settingsPageOpen = useLocation({
     select: (location) => location.pathname.startsWith("/settings"),
@@ -108,6 +109,7 @@ function SidebarControl() {
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const { toggleSidebar, isMobile, mobileSheetMounted } = useSidebar();
   const isSidebarVisible = useSidebarVisibility();
+  const attention = !isSidebarVisible && !settingsPageOpen ? counts : null;
   const environmentIdentificationMode = useEnvironmentIdentificationMode();
   const stageBackdropVariant = useSidebarStageBackdropVariant(
     environmentIdentificationMode === "artwork",
@@ -184,25 +186,18 @@ function SidebarControl() {
                   "pointer-events-auto",
                   isSidebarVisible && stageBackdropVariant && "relative top-auto translate-y-0",
                 )}
-                aria-label="Toggle main sidebar"
-                aria-description={
-                  !isSidebarVisible && !settingsPageOpen
-                    ? sidebarAttentionDescription(attention)
-                    : undefined
-                }
+                aria-label={sidebarToggleLabel(attention)}
               />
             }
           />
           <TooltipPopup side="bottom">
             Toggle main sidebar{shortcutLabel ? ` (${shortcutLabel})` : ""}
-            {!isSidebarVisible && !settingsPageOpen ? (
+            {attention ? (
               <span className="mt-1 block">{sidebarAttentionDescription(attention)}</span>
             ) : null}
           </TooltipPopup>
         </Tooltip>
-        {!isSidebarVisible &&
-        !settingsPageOpen &&
-        (attention.unread > 0 || attention.needsYou > 0) ? (
+        {attention && (attention.unread > 0 || attention.needsYou > 0) ? (
           <SidebarAttentionBadge counts={attention} />
         ) : null}
       </div>

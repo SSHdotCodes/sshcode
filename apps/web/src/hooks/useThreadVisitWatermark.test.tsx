@@ -19,7 +19,11 @@ it("keeps actions and the unread boundary on the visible chat during a suspended
   let suspended = false;
   function Chat({ thread, visited }: { thread: string; visited: string }) {
     const target = useCommittedRef(thread);
-    const { visitWatermark, lastDispatchedVisitRef } = useThreadVisitWatermark(thread, visited);
+    const { visitWatermark, lastDispatchedVisitRef } = useThreadVisitWatermark(
+      thread,
+      true,
+      () => visited,
+    );
     if (thread === "B") {
       suspended = true;
       throw pending;
@@ -63,7 +67,7 @@ it("retains a visit across receipts and captures a fresh one after a kept pane o
   const root = createRoot(host);
   const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
   function Probe({ visited }: { visited: string }) {
-    const { visitWatermark, visible } = useThreadVisitWatermark("test", visited);
+    const { visitWatermark, visible } = useThreadVisitWatermark("test", true, () => visited);
     return <span>{visible ? visitWatermark?.lastVisitedAt : "hidden"}</span>;
   }
   const show = (visited: string, hidden = false) =>

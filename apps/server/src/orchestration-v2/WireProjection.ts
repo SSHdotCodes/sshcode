@@ -1,3 +1,4 @@
+import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
 import type {
   CheckpointId,
@@ -23,6 +24,7 @@ import {
   toolOutputImages,
   toolOutputIndicatesFailure,
 } from "@t3tools/shared/toolOutput";
+import { mapSnapshotRows } from "./mapSnapshotRows.ts";
 
 /** Apply display activity only at the client boundary, never to task delivery or accounting. */
 function projectSubagentActivity<
@@ -476,9 +478,7 @@ export function projectContextHandoffForWire(
   };
 }
 
-export function projectThreadProjectionForWire(
-  projection: OrchestrationV2ThreadProjection,
-): OrchestrationV2ThreadProjection {
+function makeItemProjector() {
   const projectedById = new Map<string, OrchestrationV2TurnItem>();
   const project = (item: OrchestrationV2TurnItem) => {
     const key = `${item.threadId}:${item.id}`;
@@ -488,17 +488,42 @@ export function projectThreadProjectionForWire(
     projectedById.set(key, projected);
     return projected;
   };
+  const visible = (row: OrchestrationV2ThreadProjection["visibleTurnItems"][number]) => ({
+    ...row,
+    item: project(row.item),
+  });
+  return { project, visible };
+}
+
+export function projectThreadProjectionForWire(
+  projection: OrchestrationV2ThreadProjection,
+): OrchestrationV2ThreadProjection {
+  const { project, visible } = makeItemProjector();
   return {
     ...projection,
     subagents: projection.subagents.map(projectSubagentForWire),
     contextHandoffs: projection.contextHandoffs.map(projectContextHandoffForWire),
     turnItems: projection.turnItems.map(project),
-    visibleTurnItems: projection.visibleTurnItems.map((row) => ({
-      ...row,
-      item: project(row.item),
-    })),
+    visibleTurnItems: projection.visibleTurnItems.map(visible),
   };
 }
+
+/** A client without history paging can need tens of thousands of tool results checked. */
+export const projectFullThreadForWire = Effect.fnUntraced(function* (
+  projection: OrchestrationV2ThreadProjection,
+) {
+  const { project, visible } = makeItemProjector();
+  return {
+    ...projection,
+    subagents: yield* mapSnapshotRows(projection.subagents, projectSubagentForWire),
+    contextHandoffs: yield* mapSnapshotRows(
+      projection.contextHandoffs,
+      projectContextHandoffForWire,
+    ),
+    turnItems: yield* mapSnapshotRows(projection.turnItems, project),
+    visibleTurnItems: yield* mapSnapshotRows(projection.visibleTurnItems, visible),
+  };
+});
 
 // Every client with the chat open gets the same projection of a published event, so its size and
 // its JSON are worked out once too. The answer goes away with the event.

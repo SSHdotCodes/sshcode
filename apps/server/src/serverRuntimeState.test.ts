@@ -1,6 +1,13 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Mock the synchronous liveness probes.
+import * as NodeFS from "node:fs";
+import * as NodeChildProcess from "node:child_process";
+import { vi } from "vite-plus/test";
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
@@ -8,10 +15,43 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ProcessRunner from "./processRunner.ts";
 import * as ServerOwnership from "./serverOwnership.ts";
 import * as ServerRuntimeState from "./serverRuntimeState.ts";
+
+vi.mock("node:fs", { spy: true });
+vi.mock("node:child_process", { spy: true });
+
+it.each(["linux", "darwin"] as const)(
+  "a zombie still accepts a signal probe but cannot own the server on %s",
+  (platform) => {
+    const pid = 4194300;
+    const signal = vi.spyOn(process, "kill").mockReturnValue(true);
+    const probe =
+      platform === "linux"
+        ? vi
+            .spyOn(NodeFS, "readFileSync")
+            .mockReturnValueOnce("4194300 (a name ) with spaces) Z 7 7")
+            .mockReturnValueOnce("4194300 (a name ) Z here) S 7 7")
+        : vi
+            .spyOn(NodeChildProcess, "execFileSync")
+            .mockReturnValueOnce("Z+")
+            .mockReturnValueOnce("S");
+    try {
+      assert.isFalse(ServerRuntimeState.isProcessAlive(pid, platform));
+      assert.isTrue(ServerRuntimeState.isProcessAlive(pid, platform));
+      probe.mockImplementationOnce(() => {
+        throw new Error("unavailable");
+      });
+      assert.isTrue(ServerRuntimeState.isProcessAlive(pid, platform));
+    } finally {
+      probe.mockRestore();
+      signal.mockRestore();
+    }
+  },
+);
 
 const isServerRuntimeStateError = Schema.is(ServerRuntimeState.ServerRuntimeStateError);
 
@@ -26,6 +66,63 @@ describe("server ownership", () => {
     config: { host: undefined, devUrl: undefined },
     port: 3773,
   });
+
+  it.effect("releases the Mac app's folder after a crash so the next launch can use it", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "desktop-restart-" });
+      const statePath = path.join(root, "server-runtime.json");
+      const published = yield* Deferred.make<void>();
+      const stopping = yield* Deferred.make<void>();
+      let parent = 4194300;
+      const server = Effect.scoped(
+        Effect.gen(function* () {
+          const owner = yield* ServerOwnership.acquireServerOwnership(statePath);
+          yield* owner.publish(yield* makeState);
+          yield* Deferred.succeed(published, undefined);
+          return yield* Effect.never.pipe(
+            Effect.onInterrupt(() => Deferred.succeed(stopping, undefined)),
+          );
+        }),
+      );
+      const running = yield* ServerOwnership.withDesktopLifetime(
+        server,
+        { mode: "desktop", desktopTelemetryFd: 4 },
+        () => parent,
+      ).pipe(Effect.provideService(HostProcess.Platform, "darwin"), Effect.forkScoped);
+      yield* Deferred.await(published);
+      yield* TestClock.adjust("2 seconds");
+      assert.isFalse(yield* Deferred.isDone(stopping));
+      assert.isTrue(yield* fs.exists(statePath));
+      parent = 1;
+      yield* TestClock.adjust("2 seconds");
+      assert.isTrue(yield* Deferred.isDone(stopping));
+      yield* Fiber.join(running);
+      assert.isFalse(yield* fs.exists(statePath));
+      yield* Effect.scoped(ServerOwnership.acquireServerOwnership(statePath));
+    }).pipe(Effect.provide(layerOwnership)),
+  );
+
+  it.effect("does not start the Mac backend if its app already exited during bootstrap", () =>
+    ServerOwnership.withDesktopLifetime(
+      Effect.die("Started after crash"),
+      { mode: "desktop", desktopTelemetryFd: 4 },
+      () => 1,
+    ).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
+  );
+
+  it.effect("keeps a standalone server running even in desktop mode under launchd", () =>
+    Effect.gen(function* () {
+      const running = yield* ServerOwnership.withDesktopLifetime(
+        Effect.never,
+        { mode: "desktop" },
+        () => 1,
+      ).pipe(Effect.provideService(HostProcess.Platform, "darwin"), Effect.forkScoped);
+      yield* TestClock.adjust("2 seconds");
+      assert.isUndefined(running.pollUnsafe());
+    }),
+  );
 
   it.effect("lets only one of two racing starts own a state directory", () =>
     Effect.gen(function* () {

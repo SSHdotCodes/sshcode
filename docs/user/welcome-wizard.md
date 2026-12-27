@@ -10,7 +10,7 @@ server or the desktop app, that computer is already connected and selected.
 It is identified by its name, which may differ from the device running your
 browser.
 
-You can add more computers before continuing:
+You can add more computers before continuing.
 
 - **T3 Connect** connects computers that are signed in to your account.
   [Install the CLI](./install.md#command-line) and run `sshcode connect` on each
@@ -22,7 +22,7 @@ You can add more computers before continuing:
   `sshcode pair` when the server is already reachable on your network.
 
 Saved computers and computers discovered through T3 Connect are selected by
-default. Uncheck any you do not want to set up; this does not disconnect them.
+default. Uncheck a computer to skip setup and keep it connected.
 Continue when your selected computers are connected. Setup checks
 agents across the selected computers, then offers project import grouped by computer.
 
@@ -35,14 +35,18 @@ unreadable settings with defaults.
 
 ## Check your agents
 
-SSHCode checks each selected computer for Claude Code and Codex. If an agent is
-not installed or signed in, select its action to open a terminal with the
-correct command ready to run. Install uses the vendor's own installer, which
-keeps **Update now** working in Settings. Other providers can be enabled in
-Settings.
+SSHCode checks each selected computer for Claude Code and Codex. Choose
+**Continue with ChatGPT** to set up Codex, or use an existing installation.
+If setup opens a terminal, review the command and press Enter to run it.
+The **Install** command uses the vendor’s installer so **Update now** works
+in Settings.
+
+For Gemini, choose **Continue** and finish setup. Then open **Settings →
+Providers** and enable [Antigravity](./providers-antigravity.md).
 
 You can skip this step. A new chat without a usable agent offers **Set up an
-agent**, which returns here.
+agent**, which returns here. After setting up the agent, skip project import
+to return to the same chat with your message still in the composer.
 
 The setup terminal uses the home directory and environment configured for the
 selected provider instance. Sensitive values remain redacted in Settings and
@@ -64,22 +68,22 @@ offered.
 A large or malformed history can reach the scan limit. SSHCode keeps the
 projects it found and warns when projects or conversations may be missing.
 
+If a folder cannot be added, fix the folder and try the import again, or
+continue with the projects already added. A retry in the same step skips
+completed imports.
+
 Imported projects include Codex and Claude conversations active within the last
 30 days. You can continue those conversations in SSHCode.
 
 Conversation import is best effort. SSHCode keeps the first user prompt and the
 newest remaining visible user and assistant messages, with 200 messages total.
-It omits tool activity and attachments. For Codex, it omits generated setup
-context only when a canonical user event and a valid shared turn ID identify the
-same user turn. Ambiguous legacy or response-only context stays in the imported
-conversation so SSHCode does not remove user text. It reads one conversation at
-a time and skips files larger than 16 MiB. It ignores malformed records and skips
-unreadable or unparseable conversations.
+It omits tool activity and attachments. For Codex, it keeps generated setup
+text if it cannot tell it apart from your own message.
 
-Each import attempt reads up to 100 conversation files and 64 MiB per project,
-with up to 100,000 input records. Run import again to continue a large batch.
-Completed conversations are not imported again. You can continue without the
-remaining history.
+SSHCode reads one conversation at a time. Each pass can import up to 100
+conversations per project from up to 4 GiB of files. Very long conversations
+and unreadable files may be skipped. Run import again to continue a large batch.
+SSHCode skips conversations it already imported unless the file changed.
 
 You can continue without configuring agents or importing projects, or return to an earlier step
 using the setup progress bar. Navigation pauses while an import is running.

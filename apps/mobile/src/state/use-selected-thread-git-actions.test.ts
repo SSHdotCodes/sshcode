@@ -86,7 +86,9 @@ vi.mock("./vcs", () => ({
       state.afterGitAction?.();
       return AsyncResult.success({ refName: state.branch });
     },
-    createRef: async ({ input }: { input: { refName: string } }) => {
+    createRef: async ({ input }: { input: { refName: string; expectedBranch?: string } }) => {
+      if (input.expectedBranch !== undefined && state.branch !== input.expectedBranch)
+        return AsyncResult.failure(Cause.fail(new Error("The branch changed.")));
       state.branch = input.refName;
       state.afterGitAction?.();
       return AsyncResult.success({ refName: state.branch });
@@ -102,18 +104,26 @@ vi.mock("./vcs", () => ({
   },
   vcsActionManager: {
     track: (_registry: unknown, _target: unknown, _operation: unknown, run: () => unknown) => run(),
-    runStackedAction: () => async (input: { action: string; featureBranch?: boolean }) => {
-      if (input.featureBranch) state.branch = "feature";
-      if (input.action === "commit") state.commits += 1;
-      if (input.action === "push") state.pushes += 1;
-      state.afterGitAction?.();
-      return AsyncResult.success({
-        branch: input.featureBranch
-          ? { status: "created", name: "feature" }
-          : { status: "skipped_not_requested" },
-        toast: { title: "Done", description: "Done", cta: { kind: "none" } },
-      });
-    },
+    runStackedAction:
+      () =>
+      async (input: {
+        action: string;
+        featureBranch?: boolean;
+        expectedBranch?: string | null;
+      }) => {
+        if (input.expectedBranch !== undefined && state.branch !== input.expectedBranch)
+          return AsyncResult.failure(Cause.fail(new Error("The branch changed.")));
+        if (input.featureBranch) state.branch = "feature";
+        if (input.action === "commit") state.commits += 1;
+        if (input.action === "push") state.pushes += 1;
+        state.afterGitAction?.();
+        return AsyncResult.success({
+          branch: input.featureBranch
+            ? { status: "created", name: "feature" }
+            : { status: "skipped_not_requested" },
+          toast: { title: "Done", description: "Done", cta: { kind: "none" } },
+        });
+      },
   },
 }));
 
@@ -192,6 +202,20 @@ describe("thread Git mutation permissions", () => {
     expect(state.pushes).toBe(1);
     expect(state.thread.branch).toBe("main");
     expect(state.metadataRequests).toEqual([]);
+  });
+
+  it("takes a changed checkout into account on both paths through the confirmation", async () => {
+    state.scopes.add(AuthOrchestrationOperateScope);
+    const actions = useSelectedThreadGitActions();
+    state.branch = "chapter";
+    expect(
+      await actions.onRunSelectedThreadGitAction({ action: "push", expectedBranch: "main" }),
+    ).toBeNull();
+    expect(await actions.onCreateSelectedThreadBranch("feature", "main")).toBeNull();
+    expect(state.branch).toBe("chapter");
+    expect(state.pushes).toBe(0);
+    expect(state.metadataRequests).toEqual([]);
+    expect(state.results.map((result) => result.type)).toEqual(["error", "error"]);
   });
 
   it.each(["create", "checkout", "worktree", "commit"] as const)(

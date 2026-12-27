@@ -2,6 +2,8 @@ import type { Options, Query } from "@anthropic-ai/claude-agent-sdk";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 
+import { RELAY_PATH } from "../../mcp/CommandRelay.ts";
+
 /**
  * Claude Code gives an MCP server that never answers 30 seconds, and starts no turn meanwhile. A
  * web server on a computer that is asleep would cost every new chat and subagent that wait. So
@@ -16,8 +18,11 @@ type McpServers = NonNullable<Options["mcpServers"]>;
 
 type McpSession = Pick<Query, "setMcpServers" | "mcpServerStatus">;
 
+/** None for a command T3 starts behind an address of its own: that address always answers. */
 const urlOf = (server: McpServers[string] | undefined) =>
-  server !== undefined && "url" in server ? server.url : undefined;
+  server !== undefined && "url" in server && !server.url.includes(`${RELAY_PATH}/`)
+    ? server.url
+    : undefined;
 
 /**
  * Any answer will do, also a refusal: no key is sent. It is an MCP request, since a proxy can

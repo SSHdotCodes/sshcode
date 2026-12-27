@@ -11,6 +11,7 @@ import {
   parseThemeFile,
   THEME_FILE_VERSION,
   themeColorToHex,
+  updateCustomTheme,
   type ThemeAppearance,
   type ThemeDefinition,
 } from "../../themePalette";
@@ -37,7 +38,9 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function open(props: { seedTheme?: ThemeDefinition; seedName?: string } = {}) {
+async function open(
+  props: { seedTheme?: ThemeDefinition; seedName?: string; editingTheme?: ThemeDefinition } = {},
+) {
   await act(async () =>
     root.render(
       <ThemeEditorPanel
@@ -191,6 +194,39 @@ it("keeps themes apart whose names differ only in signs", async () => {
   await press("Create theme");
   expect(getCustomThemes().map((theme) => theme.label)).toEqual(["C#", "C++"]);
   expect(savedHex("light", "accent")).toBe("#0a5fa8");
+});
+
+it("a rename keeps the palette saved while the editor was open", async () => {
+  const original = installLight("Reef");
+  await open({ editingTheme: original });
+  await setInput(
+    container.querySelector<HTMLInputElement>('input[placeholder="Theme name"]')!,
+    "River",
+  );
+  const latest = updateCustomTheme({
+    ...original,
+    colors: { ...original.colors, accent: "#7241b8" },
+  });
+  await open({ editingTheme: latest });
+  await press("Save changes");
+  expect(getCustomThemes()[0]?.label).toBe("River");
+  expect(savedHex("light", "accent")).toBe("#7241b8");
+});
+
+it("keeps both drafts when two editors change the same palette", async () => {
+  const original = installLight("Reef");
+  await open({ editingTheme: original });
+  await setInput(input("Accent hex value"), "#0a5fa8");
+  const latest = updateCustomTheme({
+    ...original,
+    colors: { ...original.colors, accent: "#7241b8" },
+  });
+  await open({ editingTheme: latest });
+  await press("Save changes");
+  expect(onSaved).not.toHaveBeenCalled();
+  expect(container.textContent).toContain("changed in another window");
+  expect(input("Accent hex value").value).toBe("#0a5fa8");
+  expect(getCustomThemes()[0]).toEqual(latest);
 });
 
 it("lets a new theme be called like a built-in one", async () => {

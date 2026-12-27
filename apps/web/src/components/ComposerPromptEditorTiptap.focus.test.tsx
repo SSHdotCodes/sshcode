@@ -67,3 +67,12 @@ it("does not take the focus from elsewhere", async () => {
   await show(undefined, "", 0);
   expect(document.activeElement).toBe(document.body);
 });
+
+it("opts the message box out of browser and password-manager autofill", async () => {
+  const editor = await show("chat", "", 0);
+  expect(editor.getAttribute("autocomplete")).toBe("off");
+  expect(editor.hasAttribute("data-1p-ignore")).toBe(true);
+  expect(editor.hasAttribute("data-bwignore")).toBe(true);
+  expect(editor.getAttribute("data-lpignore")).toBe("true");
+  expect(editor.getAttribute("data-form-type")).toBe("other");
+});

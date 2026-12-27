@@ -89,6 +89,7 @@ describe("message workflow availability", () => {
     const notice =
       "This agent cannot rewind a chat: it starts a new session and gets the earlier messages as text.";
     expect(editMessageConfirmationText(plan)).not.toContain(notice);
+    expect(editMessageConfirmationText(plan)).toContain("edits you made after this message");
     expect(editMessageConfirmationText({ ...plan, canRestoreFiles: false })).toBe(
       "Remove this message and everything after it, and put it back in the composer to edit? Files are left as they are.",
     );

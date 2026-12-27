@@ -505,6 +505,48 @@ describe("UsagePage partial totals", () => {
     vi.unstubAllGlobals();
   });
 
+  it("names the disconnected computer and the old period until the new totals arrive", async () => {
+    const remote = { ...environments[0]!, label: "Garden", isConnected: false, summary: null };
+    const merged = mergeUsage([], USAGE_CONTRACT_VERSION);
+    let connected = false;
+    let kept: UsageSummaryInput | null = null;
+    testState.useUsage.mockImplementation((window: UsageSummaryInput) => {
+      const selected = connected
+        ? [{ ...remote, isConnected: true, summary: environments[0]!.summary }]
+        : [remote];
+      return {
+        merged,
+        environments: selected,
+        selectedEnvironments: selected,
+        shown: connected ? { merged, window } : kept && { merged, window: kept },
+        isPartial: false,
+        refresh: vi.fn(),
+      };
+    });
+    saveUsagePagePreferences({ metric: "tokens", windowDays: 90 });
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    container = document.body.appendChild(document.createElement("div"));
+    renderer = createRoot(container);
+    const draw = async () => {
+      await act(() => renderer.render(<UsagePage />));
+      return container.querySelector("main")!.textContent;
+    };
+    const refresh = () =>
+      container.querySelector<HTMLButtonElement>('[aria-label="Refresh usage"]')!;
+    expect(await draw()).toContain("Waiting for Garden to connect");
+    expect(refresh().disabled).toBe(true);
+    kept = {
+      sinceDay: UsageDay.make("2026-08-05"),
+      untilDay: UsageDay.make("2026-08-11"),
+      timeZone: "UTC",
+      resolution: "day",
+    };
+    expect(await draw()).toContain("Showing Aug 5 to Aug 11");
+    connected = true;
+    expect(await draw()).not.toMatch(/Showing Aug|Waiting for/);
+    expect(refresh().disabled).toBe(false);
+  });
+
   it("says the total is partial until an environment still connecting has answered", async () => {
     const studio = { ...environments[0]!, label: "Studio", isConnected: true };
     // Its server just restarted: reconnecting, with no usage for this view yet.

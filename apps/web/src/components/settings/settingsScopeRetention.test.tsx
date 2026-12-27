@@ -42,11 +42,16 @@ vi.mock("./SettingsScopeContext", async () => {
         scope: { kind: "all" },
         environment: environmentId ? { environmentId } : null,
         connectedEnvironments: environmentId ? [{}] : [],
+        lastKnownSettings: null,
       };
     },
   };
 });
-vi.mock("../../state/environments", () => ({ useEnvironments: () => ({ environments: [] }) }));
+vi.mock("../../state/environments", () => ({
+  useEnvironments: () => ({ environments: [], isReady: true }),
+  usePrimaryEnvironmentId: () => null,
+  usePrimaryEnvironmentPending: () => false,
+}));
 vi.mock("../../state/entities", () => ({ useAllEnvironmentShellsBootstrapped: () => true }));
 vi.mock("../ui/sidebar", () => ({
   SidebarInset: ({ children }: { children: ReactNode }) => <div>{children}</div>,

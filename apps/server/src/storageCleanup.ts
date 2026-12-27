@@ -86,6 +86,19 @@ const DAY_MS = 86_400_000;
 const SETTLE_SCRIPT_GRACE_MS = 60_000;
 // Worktree creation can precede its thread row, including review-guide checkouts.
 const ORPHAN_WORKTREE_GRACE_MS = 60 * 60 * 1_000;
+// What Git keeps in its directory while an operation is paused. Status can be clean meanwhile,
+// with local edits only in the operation's autostash.
+const PAUSED_OPERATION_STATES = [
+  "rebase-merge",
+  "rebase-apply",
+  "MERGE_HEAD",
+  "MERGE_AUTOSTASH",
+  "CHERRY_PICK_HEAD",
+  "REVERT_HEAD",
+  // Holds the rest of a multi-commit pick or revert after `git commit` ends a conflict.
+  "sequencer",
+  "BISECT_LOG",
+];
 
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 const REPORT_ENTRY_LIMIT = 200;
@@ -603,6 +616,23 @@ const make = Effect.gen(function* () {
     }
   });
 
+  // Reftable repositories store a single stopped pick or revert as a ref, with no file.
+  const pausedOperationRef = Effect.fn("StorageCleanup.pausedOperationRef")(function* (
+    cwd: string,
+  ) {
+    for (const ref of ["CHERRY_PICK_HEAD", "REVERT_HEAD"]) {
+      const result = yield* git.execute({
+        operation: "StorageCleanup.pausedOperationRef",
+        cwd,
+        args: ["show-ref", "--exists", ref],
+        allowNonZeroExit: true,
+      });
+      // Exit code 2 means the ref is missing. Keep the worktree on any other failure.
+      if (result.exitCode !== 2) return true;
+    }
+    return false;
+  });
+
   // Whether cwd stopped being a checkout of this branch. Two small Git reads,
   // since every worktree in a sweep is asked; statusDetailsLocal also diffs and
   // counts.
@@ -648,13 +678,27 @@ const make = Effect.gen(function* () {
         result.stderr.trim().split(/\r?\n/)[0]?.slice(0, 1000) || "command failed",
       );
     });
-    const index = yield* read(["rev-parse", "--git-path", "index"]);
-    if (index === null) return true;
+    const paths = yield* read([
+      "rev-parse",
+      "--git-path",
+      "index",
+      "--git-path",
+      "reftable",
+      ...PAUSED_OPERATION_STATES.flatMap((name) => ["--git-path", name]),
+    ]);
+    if (paths === null) return true;
+    const [index, reftable, ...states] = paths.stdout.trimEnd().split(/\r?\n/);
+    if (!index || !reftable || states.length !== PAUSED_OPERATION_STATES.length) return true;
     // Another Git process is writing to this checkout.
-    if (yield* fs.exists(`${path.resolve(cwd, index.stdout.trim())}.lock`))
+    if (yield* fs.exists(`${path.resolve(cwd, index)}.lock`))
       return yield* failure(
         "Git index is locked. Status will resume when the index lock is removed.",
       );
+    for (const state of states) {
+      if (yield* fs.exists(path.resolve(cwd, state))) return true;
+    }
+    if ((yield* fs.exists(path.resolve(cwd, reftable))) && (yield* pausedOperationRef(cwd)))
+      return true;
     // Exits 1 for a detached HEAD. Reads the full ref name, which is never
     // shortened to "heads/<branch>" when a tag shares the branch name.
     const head = yield* read(["symbolic-ref", "--quiet", "HEAD"], 1);
@@ -842,8 +886,11 @@ const make = Effect.gen(function* () {
           .stat(path.join(worktreePath, ".git"))
           .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
         if (gitLink?.type !== "File") return keep("it is not a Git worktree");
+        // Moving a project breaks its worktrees' Git link, which would read as a changed branch.
+        if (!(yield* fs.exists(path.resolve(project.workspaceRoot))))
+          return keep("project folder is missing");
         if (yield* branchChanged(worktreePath, thread.branch))
-          return keep("its repository or branch changed");
+          return keep("its branch changed, or a Git operation is paused in it");
         const changes = yield* localChangesReason(worktreePath, settings);
         if (changes !== null) return keep(changes);
         // The project's settle script starts in the worktree right after a
@@ -1046,7 +1093,7 @@ const make = Effect.gen(function* () {
         const blockedWhileMeasuring = yield* blockedSinceCheck();
         if (blockedWhileMeasuring !== null) return keep(blockedWhileMeasuring);
         if (yield* branchChanged(worktreePath, thread.branch))
-          return keep("its repository or branch just changed");
+          return keep("its branch just changed, or a Git operation is paused in it");
         if (
           (yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" })).commitSha !==
           head.commitSha

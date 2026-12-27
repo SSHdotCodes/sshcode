@@ -1,13 +1,53 @@
+import { RegistryContext } from "@effect/atom-react";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { resolveThreadLastVisitedAt } from "@t3tools/client-runtime/state/chat-order";
 import type { ScopedThreadRef } from "@t3tools/contracts";
-import { type RefObject, useEffect } from "react";
+import { type ReactNode, type RefObject, use, useEffect, useSyncExternalStore } from "react";
 
-import { isMarkedUnreadWhileOpen, visitDispatchDelayMs } from "../../hooks/useThreadVisitWatermark";
+import { appWindowHasFocus, subscribeAppAttention } from "../../appAttention";
+import {
+  isMarkedUnreadWhileOpen,
+  ThreadVisitContext,
+  useThreadVisitWatermark,
+  visitDispatchDelayMs,
+} from "../../hooks/useThreadVisitWatermark";
 import { useThreadShell } from "../../state/entities";
-import { threadEnvironment } from "../../state/threads";
+import { environmentThreadShells, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useUiStateStore } from "../../uiStateStore";
+
+interface ChatVisitProps {
+  threadRef: ScopedThreadRef;
+  loadMissing: boolean;
+  connectionPhase: string | null | undefined;
+}
+
+/** Reopening refreshes the unread boundary in the timeline without redrawing the whole chat. */
+export function ChatVisit({
+  children,
+  ready,
+  ...props
+}: ChatVisitProps & {
+  children: ReactNode;
+  ready: boolean;
+}) {
+  const registry = use(RegistryContext);
+  const key = scopedThreadKey(props.threadRef);
+  const { visitWatermark, ...readMark } = useThreadVisitWatermark(key, ready, () => {
+    // A kept pane reconnects layout effects before its store subscriptions catch up.
+    const shell = registry.get(environmentThreadShells.threadShellAtom(props.threadRef));
+    return resolveThreadLastVisitedAt(
+      shell?.lastVisitedAt,
+      useUiStateStore.getState().threadLastVisitedAtById[key],
+    );
+  });
+  return (
+    <ThreadVisitContext value={visitWatermark}>
+      {children}
+      <ChatReadMark {...props} {...readMark} />
+    </ThreadVisitContext>
+  );
+}
 
 /** The soonest an opened chat is marked read, once it is drawn. */
 const VISIT_AFTER_PAINT_MS = 50;
@@ -25,10 +65,7 @@ export function ChatReadMark({
   lastVisitDispatchAtRef,
   failedVisitRef,
   seenCompletedAtRef,
-}: {
-  threadRef: ScopedThreadRef;
-  loadMissing: boolean;
-  connectionPhase: string | null | undefined;
+}: ChatVisitProps & {
   visible: boolean;
   lastDispatchedVisitRef: RefObject<string | null>;
   lastVisitDispatchAtRef: RefObject<number>;
@@ -36,13 +73,26 @@ export function ChatReadMark({
   seenCompletedAtRef: RefObject<number | null>;
 }) {
   const threadKey = scopedThreadKey(threadRef);
+  const registry = use(RegistryContext);
+  const focused = useSyncExternalStore(subscribeAppAttention, appWindowHasFocus);
   const thread = useThreadShell(threadRef, loadMissing);
   const markThreadVisited = useUiStateStore((store) => store.markThreadVisited);
   const localLastVisitedAt = useUiStateStore((store) => store.threadLastVisitedAtById[threadKey]);
   const visitThreadMutation = useAtomCommand(threadEnvironment.visit, { reportFailure: false });
 
   useEffect(() => {
-    if (!thread?.id || !visible) return;
+    if (!thread?.id || !visible || !focused) return;
+    // On reveal the first effect can still see the old read receipt. Wait for its
+    // subscription to catch up before counting that reply as seen on this visit.
+    if (seenCompletedAtRef.current === null) {
+      const current = registry.get(environmentThreadShells.threadShellAtom(threadRef));
+      if (current && current.lastVisitedAt !== thread.lastVisitedAt) return;
+      if (
+        thread.lastVisitedAt === undefined &&
+        useUiStateStore.getState().threadLastVisitedAtById[threadKey] !== localLastVisitedAt
+      )
+        return;
+    }
     const threadUpdatedAt = Date.parse(thread.updatedAt);
     if (Number.isNaN(threadUpdatedAt)) return;
     const effectiveLastVisitedAt = resolveThreadLastVisitedAt(
@@ -79,7 +129,7 @@ export function ChatReadMark({
       // A computer that is away refuses the mark at once; reconnecting runs this again.
       if (connectionPhase !== "connected") return;
       const dispatch = () => {
-        if (document.visibilityState === "hidden") return;
+        if (!appWindowHasFocus()) return;
         lastDispatchedVisitRef.current = dispatchKey;
         lastVisitDispatchAtRef.current = Date.now();
         seenCompletedAtRef.current = latestRunCompletedAtMs;
@@ -129,9 +179,16 @@ export function ChatReadMark({
     );
   }, [
     connectionPhase,
+    failedVisitRef,
+    focused,
+    lastDispatchedVisitRef,
+    lastVisitDispatchAtRef,
     localLastVisitedAt,
     markThreadVisited,
+    registry,
+    seenCompletedAtRef,
     threadKey,
+    threadRef,
     thread?.environmentId,
     thread?.id,
     thread?.lastVisitedAt,

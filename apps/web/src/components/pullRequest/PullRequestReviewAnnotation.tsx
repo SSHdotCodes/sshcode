@@ -225,7 +225,7 @@ export function ReviewThreadCard({
             }
           : previous,
       );
-      dropPullRequestEdit(editKeyOf(commentId));
+      dropPullRequestEdit(editKeyOf(commentId), body);
       setEditingId(null);
     }
   };
@@ -248,9 +248,9 @@ export function ReviewThreadCard({
               }
             : previous,
         );
-        // The box stays open for words typed since: they are the next reply.
+        // Scrolling can remount this card. Its old ref can't see the new card's draft.
         if (replyRef.current === reply) {
-          setReply("");
+          setReply((current) => (current === reply ? "" : current));
           setReplying(false);
         }
       }

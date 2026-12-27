@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- The fixture uses a temporary native conversation database.
 import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, it as one } from "@effect/vitest";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
   type ChatAttachment,
@@ -70,6 +70,9 @@ import {
 } from "./AntigravityAdapterV2.ts";
 import { ANTIGRAVITY_MEDIA_LIMIT_CODE } from "../../provider/acp/AntigravityProtocol.ts";
 import { acpMockAgentPath } from "../../testUtils/acpMockAgent.ts";
+import { sideBySide } from "../../testUtils/sideBySide.ts";
+
+const it = sideBySide(one);
 
 const flavor = makeAntigravityAcpAdapterFlavor({
   instanceId: ProviderInstanceId.make("antigravity-test"),
@@ -4011,6 +4014,84 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 
+  it.effect("shows the whole plan agy writes to a file as the plan card, once per turn", () =>
+    Effect.gen(function* () {
+      const { send, startTurn, command, usage, throughPromptSettled, throughTerminal } =
+        yield* openSessionWithRunningCommand({ WaitMsBeforeAsync: 500 });
+      yield* startTurn(1, false);
+      yield* throughPromptSettled;
+      const path = "/profile/brain/conversation/implementation_plan.md";
+      const write = (
+        toolCallId: string,
+        status: "in_progress" | "completed" | "failed",
+        newText: string,
+      ) =>
+        send({
+          sessionUpdate: status === "in_progress" ? "tool_call" : "tool_call_update",
+          toolCallId,
+          title: "File implementation_plan.md",
+          kind: "edit",
+          status,
+          locations: [{ path }],
+          rawInput: { ArtifactMetadata: { RequestFeedback: true, Summary: "Plan" }, Path: path },
+          ...(status === "completed" ? { content: [{ type: "diff", path, newText }] } : {}),
+          ...(status === "failed" ? { rawOutput: newText } : {}),
+        });
+      // Longer than what the chat keeps of a tool's data.
+      const plan = `# Plan\n\n${"A detail.\n".repeat(2_000)}`;
+      yield* write("plan-1", "in_progress", "");
+      yield* write("plan-1", "completed", plan);
+      yield* write("plan-2", "in_progress", "");
+      yield* write("plan-2", "completed", `${plan}The last step.\n`);
+      yield* write("plan-3", "in_progress", "");
+      yield* write("plan-3", "failed", "target content not found in the file");
+      // The end of a call need not repeat what it writes.
+      yield* write("plan-4", "in_progress", "");
+      yield* send({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "plan-4",
+        status: "completed",
+        content: [{ type: "diff", path, oldText: null, newText: "# Plan B\n" }],
+      });
+      yield* send({
+        sessionUpdate: "tool_call_update",
+        ...command,
+        status: "completed",
+        rawOutput: { output: "Done", exit_code: 0 },
+      });
+      yield* send({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Please review the plan." },
+      });
+      yield* send(usage);
+      yield* TestClock.adjust("3 seconds");
+      const events = yield* throughTerminal;
+      const plans = new Map(
+        events.flatMap((event) =>
+          event.type === "plan.updated" ? [[event.plan.id, event.plan]] : [],
+        ),
+      );
+      assert.deepEqual(
+        [...plans.values()].map((shown) => [
+          shown.kind === "proposed_plan" && shown.markdown,
+          shown.status,
+        ]),
+        [[`${plan}The last step.`, "active"]],
+      );
+      const files = events.flatMap((event) =>
+        event.type === "turn_item.updated" &&
+        event.turnItem.type === "file_change" &&
+        event.turnItem.status !== "running"
+          ? [[event.turnItem.status, event.turnItem.diffStr]]
+          : [],
+      );
+      assert.deepEqual(files[0], ["failed", "target content not found in the file"]);
+      assert.lengthOf(files, 2);
+      assert.equal(files[1]?.[0], "completed");
+      assert.include(files[1]?.[1], "+# Plan B");
+    }).pipe(Effect.provide(layerSession)),
+  );
+
   function pendingWork(events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>) {
     const items = new Map(
       events.flatMap((event) =>
@@ -5132,12 +5213,17 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
         ),
         "the reply belongs to the continuation run",
       );
-      const finished = continued.findLast(
-        (event) =>
-          event.type === "turn_item.updated" &&
-          event.turnItem.nativeItemRef?.nativeId === command.toolCallId,
+      const finished = [...finishedBeforeWake, ...continued].flatMap((event) =>
+        event.type === "turn_item.updated" &&
+        event.turnItem.nativeItemRef?.nativeId === command.toolCallId
+          ? [{ status: event.turnItem.status, runId: event.turnItem.runId }]
+          : [],
       );
-      assert.equal(finished?.type === "turn_item.updated" && finished.turnItem.status, "completed");
+      // The result was already delivered before attach. A second copy would
+      // move the daemon to the run that got its reply.
+      assert.deepEqual(finished, [
+        { status: "completed", runId: RunId.make("run-antigravity-wake-1") },
+      ]);
       assert.lengthOf(offers, 1, "one wake is one run");
     }).pipe(Effect.provide(layerSession)),
   );
@@ -8398,6 +8484,66 @@ describe("AntigravityAdapterV2 inline media reload, steering, interrupt, and wak
         // Original attachments on disk were never mutated.
         assert.equal(Number((yield* fs.stat(hugePath)).size), 9 * 1024 * 1024);
         assert.equal(Number((yield* fs.stat(fitPath)).size), 3 * 1024 * 1024);
+      }).pipe(Effect.provide(layerSession), Effect.scoped),
+  );
+
+  it.effect.each([
+    { name: "in the turn that waited for it", continuation: false },
+    { name: "in a turn of its own", continuation: true },
+  ])(
+    "agy's answer to its finished command fails at once when the model is busy, $name",
+    ({ continuation }) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const fs = yield* FileSystem.FileSystem;
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "antigravity-unanswered-" });
+        const logs = path.join(directory, "brain", "mock-session-1", ".system_generated", "logs");
+        yield* fs.makeDirectory(logs, { recursive: true });
+        const opened = yield* openSessionWithRunningCommand({}, undefined, undefined, undefined, {
+          directory,
+          onPromptEnd: Effect.void,
+        });
+        const say = (text: string) =>
+          opened.send({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text },
+          });
+        yield* opened.startTurn(1, false);
+        yield* opened.awaitBackgroundHold;
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+        if (continuation) {
+          yield* say("Background command finished.");
+          yield* opened.send(opened.usage);
+          yield* TestClock.adjust("5 seconds");
+          yield* opened.throughTerminal;
+        }
+        // Recorded from agy 1.6: its log ends on what woke it, and no usage_update follows.
+        yield* fs.writeFileString(
+          path.join(logs, "transcript.jsonl"),
+          `${JSON.stringify({
+            step_index: 5,
+            type: "SYSTEM_MESSAGE",
+            content: "priority=MESSAGE_PRIORITY_HIGH",
+          })}\n`,
+        );
+        yield* say(
+          "\n⚠ agent executor error: generating and executing: Error 503, Message: The model is overloaded. Please try again later., Status: UNAVAILABLE, Details: []\n",
+        );
+        if (continuation) {
+          yield* opened.awaitOffer;
+          yield* opened.startTurn(2, true);
+        }
+        yield* TestClock.adjust("5 seconds");
+        const terminal = (yield* opened.throughTerminal).at(-1);
+        assert(terminal?.type === "turn.terminal");
+        assert.equal(terminal.status, "failed");
+        assert.equal(terminal.threadDisposition, "reusable");
+        assert.equal(terminal.failure?.message, "The model is overloaded. Please try again later.");
+        assert.equal(opened.acceptedPrompts.length, 1);
       }).pipe(Effect.provide(layerSession), Effect.scoped),
   );
 

@@ -19,6 +19,7 @@ import {
   normalizeComposerImageFileMimeType,
   resolvePastedComposerFiles,
   shouldHandleComposerAttachmentPaste,
+  shouldPreserveTextWithPastedFiles,
 } from "./composerAttachmentFiles";
 
 describe("composer attachment files", () => {
@@ -97,6 +98,18 @@ describe("composer attachment files", () => {
       false,
     );
     expect(shouldHandleComposerAttachmentPaste({ ...input, plainText: "\r\n" })).toBe(false);
+  });
+
+  it.each([
+    ["parted by a bare CR", "Photos\rnote.txt"],
+    ["without their endings", "Photos\rnote"],
+    ["in decomposed letters", "Photos\rnote.txt\rre\u0301sume\u0301.pdf"],
+  ])("attaches what Finder copied, its names %s", (_how, plainText) => {
+    const files = ["Photos", "note.txt", "résumé.pdf"].map((name) => new File(["x"], name));
+    expect(shouldHandleComposerAttachmentPaste({ files, plainText })).toBe(true);
+    expect(
+      shouldHandleComposerAttachmentPaste({ files, plainText: `${plainText}\rand words` }),
+    ).toBe(false);
   });
 
   it("preserves text paste when an application adds a synthetic generic file", () => {
@@ -404,6 +417,83 @@ describe("composer attachment files", () => {
       }),
     ).toBe(true);
   });
+
+  it("leaves spreadsheet tables to the text path even when Excel also adds a bitmap", () => {
+    const bitmap = new File(["png"], "image.png", { type: "image/png" });
+    expect(
+      shouldHandleComposerAttachmentPaste({
+        files: [bitmap],
+        plainText: "Name\tScore\r\nAlice\t42",
+        html: "<table><tr><th>Name</th><th>Score</th></tr><tr><td>Alice</td><td>42</td></tr></table>",
+      }),
+    ).toBe(false);
+    // One column has no tabs.
+    expect(
+      shouldHandleComposerAttachmentPaste({
+        files: [bitmap],
+        plainText: "Alice\r\nBob",
+        html: "<table><tr><td>Alice</td></tr><tr><td>Bob</td></tr></table>",
+      }),
+    ).toBe(false);
+    // A picture copied out of a table brings no words.
+    expect(
+      shouldHandleComposerAttachmentPaste({
+        files: [bitmap],
+        plainText: "",
+        html: "<table><tr><td><img></td></tr></table>",
+      }),
+    ).toBe(true);
+  });
+
+  it.each([
+    [
+      "Excel, one column",
+      "A\r\nB\r\n",
+      `<html xmlns:v="urn:schemas-microsoft-com:vml"><head><style>v\\:* {behavior:url(#default#VML);} td {color:black}</style></head><body><!--StartFragment--><table><col width=64><tr><td>A</td></tr><tr><td>B</td></tr></table><!--EndFragment--></body></html>`,
+      false,
+    ],
+    [
+      "Google Sheets",
+      "A\tB",
+      `<meta charset='utf-8'><google-sheets-html-origin><style type="text/css"><!--td {border: 1px}--></style><table><tbody><tr><td>A</td><td>B</td></tr></tbody></table></google-sheets-html-origin>`,
+      false,
+    ],
+    ["Numbers, without HTML", "A\tB\n1\t2\n", "", false],
+    ["one cell", "42", "<table><tr><td>42</td></tr></table>&nbsp;\n", false],
+    [
+      "a page with a table and a picture",
+      "Item\tTotal\nchart",
+      "<table><tr><td>Item</td><td>Total</td></tr></table><p>chart<img src='chart.png'></p>",
+      true,
+    ],
+    [
+      "a table with a picture in a cell",
+      "Item\tTotal",
+      "<table><tr><td>Item</td><td><img src='a.png'></td></tr></table>",
+      true,
+    ],
+    [
+      "Word, with a picture only its own markup names",
+      "Item\tTotal",
+      "<table><tr><td>Item</td><td><!--[if gte vml 1]><v:shape><v:imagedata src='a.png'/></v:shape><![endif]--></td></tr></table>",
+      true,
+    ],
+    ["words around a table", "Intro\nA\tB", "<p>Intro</p><table><tr><td>A</td></tr></table>", true],
+    ["a caption with a tab", "see\tthis\npicture", "", true],
+  ])("tells a picture of copied cells from a real one: %s", (_name, plainText, html, claimed) => {
+    const files = [new File(["png"], "image.png", { type: "image/png" })];
+    expect(shouldHandleComposerAttachmentPaste({ files, plainText, html })).toBe(claimed);
+  });
+
+  it("preserves real accompanying prose with pasted images but drops filenames and lone URLs", () => {
+    const image = new File(["png"], "photo.png", { type: "image/png" });
+    expect(shouldPreserveTextWithPastedFiles([image.name], "Caption alongside image")).toBe(true);
+    expect(shouldPreserveTextWithPastedFiles([image.name], "photo.png")).toBe(false);
+    expect(shouldPreserveTextWithPastedFiles([image.name], "https://example.com/photo.png")).toBe(
+      false,
+    );
+    expect(shouldPreserveTextWithPastedFiles([image.name], "   \n")).toBe(false);
+  });
 });
 
 describe("resolvePastedComposerFiles", () => {
@@ -415,11 +505,11 @@ describe("resolvePastedComposerFiles", () => {
       { name: "notes.pdf", size: 2, data: new Uint8Array([4, 5]) },
     ]);
     expect(pasted.error).toBeNull();
-    expect(pasted.files.map((file) => [file.name, file.size])).toEqual([
+    expect(pasted.files.map((file) => file instanceof File && [file.name, file.size])).toEqual([
       ["Screenshot.png", 3],
       ["notes.pdf", 2],
     ]);
-    expect(classifyComposerAttachmentFile(pasted.files[0]!)).toBe("image");
+    expect(classifyComposerAttachmentFile(pasted.files[0] as File)).toBe("image");
   });
 
   it("keeps the pasted files when the clipboard holds no copied files", async () => {
@@ -434,7 +524,7 @@ describe("resolvePastedComposerFiles", () => {
       { name: "huge.mov", size: PROVIDER_SEND_TURN_MAX_FILE_BYTES + 1, data: null },
       { name: "small.txt", size: 1, data: new Uint8Array([1]) },
     ]);
-    expect(pasted.files.map((file) => file.name)).toEqual(["small.txt"]);
+    expect(pasted.files.map((file) => file instanceof File && file.name)).toEqual(["small.txt"]);
     expect(pasted.error).toContain("huge.mov");
   });
 
@@ -449,12 +539,14 @@ describe("resolvePastedComposerFiles", () => {
       { name: "small.txt", size: 1, data: new Uint8Array([1]) },
     ];
     const linked = await resolvePastedComposerFiles([icon], copied, true);
-    expect(linked.files.map((file) => file.name)).toEqual(["small.txt"]);
-    expect(linked.linkedPaths).toEqual(["/Users/me/Movies/huge.mov"]);
+    expect(linked.files).toMatchObject([
+      { path: "/Users/me/Movies/huge.mov" },
+      { name: "small.txt" },
+    ]);
     expect(linked.error).toBeNull();
     // A chat on another machine cannot read this Mac's files.
     const remote = await resolvePastedComposerFiles([icon], copied, false);
-    expect(remote.linkedPaths).toEqual([]);
+    expect(remote.files).toMatchObject([{ name: "small.txt" }]);
     expect(remote.error).toContain("huge.mov");
   });
 });

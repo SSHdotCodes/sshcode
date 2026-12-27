@@ -45,6 +45,7 @@ const requestsAtom = Atom.make<PendingThreadRequests>({ approvals: [], userInput
 type Command = { readonly input: Record<string, unknown> };
 const state = vi.hoisted(() => ({
   sent: [] as Array<Record<string, unknown>>,
+  waitForShell: vi.fn(async (): Promise<boolean> => state.refusal === null),
   lastRunFailed: false,
   /** Resolves to a failure, or to nothing for the usual success. */
   answer: null as
@@ -77,7 +78,7 @@ vi.mock("../state/entities", async (load) => ({
   useThreadProjection: () => detail,
   useThreadStatus: () => "live",
   useProject: () => project,
-  waitForThreadShell: async () => true,
+  waitForThreadShell: state.waitForShell,
 }));
 vi.mock("../state/session", async (load) => ({
   ...(await load<typeof import("../state/session")>()),
@@ -316,6 +317,34 @@ const lost = AsyncResult.failure(
   ),
 );
 
+it("opens a fork that arrived despite a lost answer and lets the next press make a new fork", async () => {
+  await render();
+  const fork = () =>
+    act(async () =>
+      state.timeline.onForkFromRun({ sourceThreadId: thread.id, runId: RunId.make("arrived") }),
+    );
+  state.answer = async () => lost;
+  await fork();
+  const first = state.sent.find((input) => input.targetThreadId !== undefined)!.targetThreadId;
+  expect(router.state.location.pathname).toBe(`/${thread.environmentId}/${first as string}`);
+  state.answer = null;
+  await fork();
+  const forks = state.sent.filter((input) => input.targetThreadId !== undefined);
+  expect(forks).toHaveLength(2);
+  expect(forks[1]?.targetThreadId).not.toBe(first);
+});
+
+it("stays in the original chat on a refused fork without waiting for a new chat", async () => {
+  await render();
+  state.waitForShell.mockClear();
+  state.refusal = new Error("Fork unavailable");
+  await act(async () =>
+    state.timeline.onForkFromRun({ sourceThreadId: thread.id, runId: RunId.make("refused") }),
+  );
+  expect(state.waitForShell).not.toHaveBeenCalled();
+  expect(router.state.location.pathname).toBe(here);
+});
+
 it("forks once when Fork is pressed again after a lost answer", async () => {
   await render();
   const fork = () =>
@@ -323,6 +352,7 @@ it("forks once when Fork is pressed again after a lost answer", async () => {
       state.timeline.onForkFromRun({ sourceThreadId: thread.id, runId: RunId.make("lost") }),
     );
   state.answer = async () => lost;
+  state.waitForShell.mockResolvedValueOnce(false);
   await fork();
   state.answer = null;
   await fork();
@@ -429,15 +459,47 @@ it("says so when a message stays behind because its chat was left before an appr
   expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.prompt).toBe(prompt);
 });
 
+it("switches a disconnected computer back on from its chat without offering to disconnect it again", async () => {
+  state.computer = {
+    environmentId: thread.environmentId,
+    label: "Garden",
+    entry: {
+      enabled: false,
+      target: { _tag: "BearerConnectionTarget", connectionId: "bearer:garden" },
+    },
+    connection: { phase: "available", resting: false, error: null, traceId: null },
+    serverConfig: null,
+  };
+  await render();
+  const buttons = document.createElement("div");
+  const buttonsRoot = createRoot(buttons);
+  try {
+    await act(async () =>
+      buttonsRoot.render(<>{state.composer.bannerItems.map((item) => item.actions)}</>),
+    );
+    const reconnect = [...buttons.querySelectorAll("button")].find(
+      (button) => button.textContent === "Reconnect",
+    );
+    await act(async () => reconnect!.click());
+    expect(state.sent).toContainEqual({ environmentId: thread.environmentId, enabled: true });
+    expect(buttons.textContent).not.toContain("Disconnect");
+  } finally {
+    await act(async () => buttonsRoot.unmount());
+  }
+});
+
 it.each([
   { place: "in the chat", moved: false, ends: "/" },
   { place: "elsewhere", moved: true, ends: elsewhere },
-])("after Disconnect server, someone $place ends at $ends", async ({ moved, ends }) => {
+])("after Disconnect computer, someone $place ends at $ends", async ({ moved, ends }) => {
   state.computer = {
     environmentId: thread.environmentId,
     label: "Tower",
-    entry: { target: { _tag: "BearerConnectionTarget", connectionId: "bearer:tower" } },
-    connection: { phase: "offline", error: null, traceId: null },
+    entry: {
+      enabled: true,
+      target: { _tag: "BearerConnectionTarget", connectionId: "bearer:tower" },
+    },
+    connection: { phase: "offline", resting: false, error: null, traceId: null },
     serverConfig: null,
   };
   await render();
@@ -450,7 +512,7 @@ it.each([
   state.answer = () => new Promise((resolve) => (disconnected = resolve));
   await act(async () => {
     [...buttons.querySelectorAll("button")]
-      .find((button) => button.textContent === "Disconnect server")!
+      .find((button) => button.textContent === "Disconnect computer")!
       .click();
   });
   expect(state.sent).toContainEqual(expect.objectContaining({ enabled: false }));

@@ -1,9 +1,10 @@
-import type { GitStatusEntry } from "@pierre/trees";
+import type { FileTree as FileTreeModel, GitStatusEntry } from "@pierre/trees";
 import { FileTree, useFileTree, useFileTreeSelector } from "@pierre/trees/react";
 import { ChevronsDownUp, ChevronsUpDown } from "lucide";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { useResolvedTheme } from "~/hooks/useTheme";
+import { closedDiffFolders } from "~/lib/diffFolders";
 import { cn } from "~/lib/utils";
 import { T3_PIERRE_ICONS } from "~/pierre-icons";
 import { PIERRE_TREE_UNSAFE_CSS, pierreTreeStyle } from "~/pierre-tree-theme";
@@ -22,16 +23,40 @@ import {
 
 export type { DiffFileTreeEntry } from "./diffFileTree.logic";
 
+/** Requests the tree was opened for. Only a new one opens folders the reader closed. */
+const revealedRequests = new WeakSet<object>();
+
+interface ShownFolders {
+  // A late unmount can update its own set but cannot put a deleted chat back into the map.
+  readonly closed: Set<string>;
+  readonly key: string;
+  readonly paths: ReadonlyArray<string>;
+  readonly directoryPaths: ReadonlyArray<string>;
+}
+
+/** Folders that are not in the tree right now stay as they were left. */
+function rememberFolders(model: FileTreeModel, shown: ShownFolders): void {
+  const { closed } = shown;
+  for (const path of shown.directoryPaths) {
+    const directory = model.getItem(path);
+    if (directory === null || !("isExpanded" in directory)) continue;
+    if (directory.isExpanded()) closed.delete(path);
+    else closed.add(path);
+  }
+}
+
 interface DiffFileTreeProps {
   readonly entries: ReadonlyArray<DiffFileTreeEntry>;
+  /** Whose folders these are. A tree shown again under the same key has the same ones closed. */
+  readonly foldersKey: string;
   /** Called with the file's path when the reader picks a file row. */
   readonly onSelectFile: (path: string) => void;
   /**
-   * The file the diff is currently showing, kept selected in the tree. Bump `revealRequestId` to
-   * scroll the tree to the same path again.
+   * The file the diff is currently showing, kept selected in the tree. Another `revealRequest`
+   * object scrolls the tree to the same path again.
    */
   readonly selectedPath?: string | null;
-  readonly revealRequestId?: number;
+  readonly revealRequest?: object;
   readonly ariaLabel: string;
   /** Right-aligned content in the header row, after the file count. */
   readonly headerAccessory?: ReactNode;
@@ -46,9 +71,10 @@ interface DiffFileTreeProps {
  */
 export function DiffFileTree({
   entries,
+  foldersKey,
   onSelectFile,
   selectedPath = null,
-  revealRequestId = 0,
+  revealRequest,
   ariaLabel,
   headerAccessory,
   footer,
@@ -76,8 +102,8 @@ export function DiffFileTree({
   // Selection driven by `selectedPath` below is an echo of a file already on screen, not a
   // request to scroll to it again.
   const syncingSelectionRef = useRef(false);
-  const handledRevealRef = useRef<{ path: string; revealRequestId: number } | null>(null);
-  const mountedPathsRef = useRef<ReadonlyArray<string> | null>(null);
+  const handledRevealRef = useRef<{ path: string; request: object | undefined } | null>(null);
+  const shownRef = useRef<ShownFolders | null>(null);
 
   useEffect(() => {
     filePathsRef.current = new Set(paths);
@@ -105,30 +131,34 @@ export function DiffFileTree({
 
   useEffect(() => {
     ordering.update(positions);
-    const mountedPaths = mountedPathsRef.current;
-    if (mountedPaths === paths) return;
-    mountedPathsRef.current = paths;
-    if (mountedPaths === null) {
-      model.resetPaths(paths);
-    } else if (mountedPaths.every((path, index) => paths[index] === path)) {
+    const shown = shownRef.current;
+    if (shown?.key === foldersKey && shown.paths === paths) return;
+    if (shown) rememberFolders(model, shown);
+    const closed = shown?.key === foldersKey ? shown.closed : closedDiffFolders(foldersKey);
+    shownRef.current = { key: foldersKey, paths, directoryPaths, closed };
+    if (shown?.key === foldersKey && shown.paths.every((path, index) => paths[index] === path)) {
       // PR slices only append files, so keep the existing tree and its open folders.
-      const updates = buildDiffFileTreeUpdates(mountedPaths, paths);
+      const updates = buildDiffFileTreeUpdates(shown.paths, paths);
       if (updates.length > 0) model.batch(updates);
     } else {
       // A refreshed diff can change the rank of existing siblings. Mutations do not reorder
-      // those rows, so rebuild while carrying the reader's folder expansion forward.
-      const collapsedDirectories = directoryPaths.filter((path) => {
-        const directory = model.getItem(path);
-        return directory !== null && "isExpanded" in directory && !directory.isExpanded();
-      });
+      // those rows, so rebuild: every folder starts open.
       model.resetPaths(paths);
-      for (const path of collapsedDirectories) {
-        const directory = model.getItem(path);
-        if (directory !== null && "collapse" in directory) directory.collapse();
-      }
+    }
+    for (const path of directoryPaths) {
+      if (!closed.has(path)) continue;
+      const directory = model.getItem(path);
+      if (directory !== null && "collapse" in directory) directory.collapse();
     }
     model.setGitStatus(gitStatus);
-  }, [directoryPaths, gitStatus, model, ordering, paths, positions]);
+  }, [directoryPaths, foldersKey, gitStatus, model, ordering, paths, positions]);
+
+  useEffect(
+    () => () => {
+      if (shownRef.current) rememberFolders(model, shownRef.current);
+    },
+    [model],
+  );
 
   useEffect(() => {
     if (selectedPath === null) {
@@ -144,25 +174,30 @@ export function DiffFileTree({
       return;
     }
     const handled = handledRevealRef.current;
-    if (handled?.path === selectedPath && handled.revealRequestId === revealRequestId) return;
-    handledRevealRef.current = { path: selectedPath, revealRequestId };
+    if (handled?.path === selectedPath && handled.request === revealRequest) return;
+    handledRevealRef.current = { path: selectedPath, request: revealRequest };
+    const wasRevealed = revealRequest !== undefined && revealedRequests.has(revealRequest);
+    if (revealRequest !== undefined) revealedRequests.add(revealRequest);
     syncingSelectionRef.current = true;
     for (const path of model.getSelectedPaths()) {
       if (path !== selectedPath) model.getItem(path)?.deselect();
     }
     let ancestor = "";
+    let isInClosedFolder = false;
     for (const segment of selectedPath.split("/").slice(0, -1)) {
       ancestor += `${segment}/`;
       const directory = model.getItem(ancestor);
-      if (directory !== null && "expand" in directory) directory.expand();
+      if (directory === null || !("expand" in directory)) continue;
+      if (!wasRevealed) directory.expand();
+      else if (!directory.isExpanded()) isInClosedFolder = true;
     }
     item.select();
-    model.scrollToPath(selectedPath, { offset: "nearest" });
+    if (!isInClosedFolder) model.scrollToPath(selectedPath, { offset: "nearest" });
     queueMicrotask(() => {
       syncingSelectionRef.current = false;
     });
     // `paths` is a dependency so a file that arrives after it was asked for is still revealed.
-  }, [model, paths, revealRequestId, selectedPath]);
+  }, [model, paths, revealRequest, selectedPath]);
 
   return (
     <div className={cn("flex min-h-0 flex-1 flex-col bg-background", className)}>

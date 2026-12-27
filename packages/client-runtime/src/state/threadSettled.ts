@@ -274,3 +274,25 @@ export function localSnoozeDate(date: Date): string {
 export function localSnoozeTime(date: Date): string {
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
+
+/**
+ * Where the reader goes when the chat they read is settled or snoozed: to the chat beside it in
+ * split view, else the next row of the list, from the top again after the last. Null when every
+ * other chat is put away too.
+ */
+export function nextThreadKeyAfterPark(input: {
+  readonly orderedKeys: readonly string[];
+  readonly parkedKey: string;
+  readonly besideKey: string | null;
+  readonly isPutAway: (key: string) => boolean;
+}): string | null {
+  const { orderedKeys, parkedKey, besideKey, isPutAway } = input;
+  if (besideKey !== null && !isPutAway(besideKey)) return besideKey;
+  const index = orderedKeys.indexOf(parkedKey);
+  if (index === -1) return null;
+  return (
+    [...orderedKeys.slice(index + 1), ...orderedKeys.slice(0, index)].find(
+      (key) => !isPutAway(key),
+    ) ?? null
+  );
+}

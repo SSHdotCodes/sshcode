@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import type { FileTree as FileTreeModel } from "@pierre/trees";
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -14,7 +14,7 @@ const mocks = vi.hoisted(() => ({
       { path: "b.ts", kind: "file" },
     ],
     ready: true,
-    error: null,
+    error: null as string | null,
     isPending: false,
     loadingDirectories: new Set<string>(),
     load: async () => {},
@@ -48,6 +48,7 @@ const show = (selectedPath: string | null, revealId = 0) =>
     root.render(
       <FileBrowserPanel
         environmentId={EnvironmentId.make("local")}
+        threadId={ThreadId.make("thread")}
         cwd="/repo"
         projectName="Project"
         selectedPath={selectedPath}
@@ -78,6 +79,29 @@ beforeEach(async () => {
 afterEach(async () => {
   await act(async () => root.unmount());
   vi.unstubAllGlobals();
+});
+
+it("stops announcing loading after the first read fails and recovers when access returns", async () => {
+  const directory = mocks.directory;
+  try {
+    directory.ready = false;
+    await show(null);
+    expect(host.textContent).toContain("Loading files…");
+    directory.error = "Could not open folder.";
+    await show(null);
+    expect(host.textContent).toContain("Could not open folder. Click to try again.");
+    expect(host.textContent).not.toContain("Loading files…");
+    expect(host.textContent).not.toContain("No files yet");
+    directory.error = null;
+    directory.ready = true;
+    await show(null);
+    expect(host.textContent).not.toContain("Could not open folder.");
+    await click("a.ts");
+    expect(onOpenFile).toHaveBeenCalledWith("a.ts");
+  } finally {
+    directory.error = null;
+    directory.ready = true;
+  }
 });
 
 it("opens a file again after the panel went on to something the list has no row for", async () => {

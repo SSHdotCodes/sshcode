@@ -574,7 +574,7 @@ describe("review thread decoding", () => {
   const threadsJson = (
     nodes: ReadonlyArray<Record<string, unknown>>,
     totalCount = nodes.length,
-    pageInfo: Record<string, unknown> = { hasNextPage: false, endCursor: null },
+    pageInfo: Record<string, unknown> = { hasPreviousPage: false, startCursor: null },
   ): string =>
     JSON.stringify({
       data: { repository: { pullRequest: { reviewThreads: { totalCount, pageInfo, nodes } } } },
@@ -865,11 +865,11 @@ describe("review thread decoding", () => {
             },
           ],
           80,
-          { hasNextPage: true, endCursor: "Y3Vyc29yOjE" },
+          { hasPreviousPage: true, startCursor: "Y3Vyc29yOjE" },
         ),
       ),
     );
-    expect(result.nextCursor).toBe("Y3Vyc29yOjE");
+    expect(result.olderCursor).toBe("Y3Vyc29yOjE");
   });
 
   it("keeps GitHub's own count of a thread whose comments were not all read", () => {
@@ -1451,7 +1451,7 @@ describe("decodePullRequestNodeIdJson", () => {
 describe("REVIEW_THREADS_GRAPHQL_QUERY", () => {
   it("caps the initial query after the 104-point rate-limit regression", () => {
     const match = REVIEW_THREADS_GRAPHQL_QUERY.match(
-      /reviewThreads\(first: (\d+)[\s\S]*?comments\(first: (\d+)\)/u,
+      /reviewThreads\(last: (\d+)[\s\S]*?comments\(first: (\d+)\)/u,
     );
 
     expect(match).not.toBeNull();

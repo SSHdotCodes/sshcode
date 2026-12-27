@@ -42,3 +42,40 @@ it("draws a question asked over a picture above the picture", async () => {
   container.remove();
   vi.unstubAllGlobals();
 });
+
+it("returns to the open chat when Delete removes the dialog's row before close", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  const list = document.createElement("div");
+  list.dataset.sidebar = "content";
+  const current = document.createElement("button");
+  current.dataset.sidebarThreadRow = "";
+  current.setAttribute("aria-current", "page");
+  const other = document.createElement("button");
+  other.dataset.sidebarThreadRow = "";
+  list.append(current, other);
+  document.body.append(container, list);
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<ConfirmDialogHost />));
+    other.focus();
+    await act(async () => {
+      void requestConfirmDialog("Delete chat?");
+    });
+    const confirm = [...document.querySelectorAll("button")].find(
+      (button) => button.textContent === "Delete",
+    )!;
+    confirm.focus();
+    await act(async () => {
+      confirm.click();
+      other.remove();
+    });
+    expect(document.activeElement).toBe(current);
+  } finally {
+    await act(async () => root.unmount());
+    resetConfirmDialogForTests();
+    list.remove();
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});

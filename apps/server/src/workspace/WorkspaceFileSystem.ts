@@ -43,6 +43,19 @@ const PROJECT_READ_FILE_MAX_BYTES = 1024 * 1024;
 const revisionOf = (contents: string | Uint8Array) =>
   NodeCrypto.createHash("sha256").update(contents).digest("base64url");
 
+/** Include one byte past the recorded size to detect a file growing during the read. */
+async function fileRevision(handle: NodeFSP.FileHandle, size: number, prefix?: Uint8Array) {
+  const hash = NodeCrypto.createHash("sha256");
+  if (prefix) hash.update(prefix);
+  for await (const chunk of handle.createReadStream({
+    autoClose: false,
+    start: prefix?.byteLength ?? 0,
+    end: size,
+  }))
+    hash.update(chunk);
+  return hash.digest("base64url");
+}
+
 /** Windows programs start text files with it. `readFile` leaves it out of the text, so a save keeps it. */
 const BYTE_ORDER_MARK = Buffer.from("\uFEFF");
 const withByteOrderMark = (bytes: Uint8Array) =>
@@ -170,6 +183,36 @@ export class WorkspaceFileSystem extends Context.Service<
   }
 >()("t3/workspace/WorkspaceFileSystem") {}
 
+const statTarget = (target: string) =>
+  NodeFSP.lstat(target, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  });
+
+// Another editor may rename a new file into place. The open handle still reads and
+// writes the old one, even after its last name is gone.
+async function stillAtPath(target: string, opened: NodeFS.BigIntStats) {
+  const current = await statTarget(target);
+  return current?.dev === opened.dev && current.ino === opened.ino;
+}
+
+// An editor can write in place while the failed save unwinds. Remove only a
+// prefix of our own write, still at the same path and unchanged during the read.
+async function removeFailedCreation(target: string, handle: NodeFSP.FileHandle, text: Uint8Array) {
+  const opened = await handle.stat({ bigint: true });
+  if (opened.size > text.byteLength) return;
+  const partial = Buffer.alloc(Number(opened.size));
+  const { bytesRead } = await handle.read(partial, 0, partial.length, 0);
+  if (bytesRead !== partial.length || !partial.equals(text.subarray(0, bytesRead))) return;
+  const current = await statTarget(target);
+  if (
+    current?.dev === opened.dev &&
+    current.ino === opened.ino &&
+    current.ctimeNs === opened.ctimeNs
+  )
+    await NodeFSP.unlink(target);
+}
+
 /**
  * Writes over a file where it is, so its hard links and permissions stay. The
  * room a longer text needs is taken before any old byte changes, and a failed
@@ -178,16 +221,37 @@ export class WorkspaceFileSystem extends Context.Service<
  * Gives the revision it wrote. With `ifRevision` it gives null, and writes
  * nothing, for a file that somebody changed since that was checked.
  */
-async function overwriteFile(target: string, text: Uint8Array, ifRevision?: string) {
-  const { O_RDWR, O_CREAT, O_NOFOLLOW } = NodeFS.constants;
+async function overwriteFile(
+  target: string,
+  text: Uint8Array,
+  { ifRevision, createOnly }: ProjectWriteFileInput,
+) {
+  const { O_RDWR, O_CREAT, O_EXCL, O_NOFOLLOW, O_NONBLOCK } = NodeFS.constants;
   // A symlink swapped in after the check is not followed. Windows lacks O_NOFOLLOW.
-  const handle = await NodeFSP.open(
-    target,
-    O_RDWR | (ifRevision === undefined ? O_CREAT : 0) | (O_NOFOLLOW ?? 0),
-  );
+  const flags = O_RDWR | (O_NOFOLLOW ?? 0) | (O_NONBLOCK ?? 0);
+  // Only an exclusive create tells us that a failed save should remove the file.
+  // An empty file that was already there has to stay.
+  const existing = createOnly
+    ? null
+    : await NodeFSP.open(target, flags).catch((error: NodeJS.ErrnoException) => {
+        if (ifRevision === undefined && error.code === "ENOENT") return null;
+        throw error;
+      });
+  const handle =
+    existing ??
+    (await NodeFSP.open(target, flags | O_CREAT | O_EXCL).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "EEXIST") return null;
+      throw error;
+    }));
+  if (!handle) return null;
   try {
+    const opened = await handle.stat({ bigint: true });
+    // A FIFO can replace the file after the revision check. O_RDWR keeps its writer open forever.
+    if (!opened.isFile()) return null;
     const previous = await handle.readFile();
+    if (!existing && previous.length > 0) return null;
     if (ifRevision !== undefined && revisionOf(previous) !== ifRevision) return null;
+    if (!(await stillAtPath(target, opened))) return null;
     const next = previous.subarray(0, BYTE_ORDER_MARK.length).equals(BYTE_ORDER_MARK)
       ? withByteOrderMark(text)
       : text;
@@ -201,11 +265,15 @@ async function overwriteFile(target: string, text: Uint8Array, ifRevision?: stri
       await writeRange(next, 0, Math.min(previous.length, next.length));
       await handle.truncate(next.length);
     } catch (error) {
-      await writeRange(previous, 0, previous.length).catch(() => undefined);
-      await handle.truncate(previous.length).catch(() => undefined);
+      if (existing) {
+        await writeRange(previous, 0, previous.length).catch(() => undefined);
+        await handle.truncate(previous.length).catch(() => undefined);
+      } else {
+        await removeFailedCreation(target, handle, next).catch(() => undefined);
+      }
       throw error;
     }
-    return revisionOf(next);
+    return (await stillAtPath(target, opened)) ? revisionOf(next) : null;
   } finally {
     await handle.close();
   }
@@ -407,17 +475,18 @@ export const make = Effect.gen(function* () {
 
           const bytesToRead = Math.min(stat.size, PROJECT_READ_FILE_MAX_BYTES);
           const buffer = Buffer.alloc(bytesToRead);
+          const readError = (cause: unknown) =>
+            new WorkspaceFileSystemOperationError({
+              workspaceRoot: input.cwd,
+              relativePath: input.relativePath,
+              resolvedPath: realTargetPath,
+              operationPath: realTargetPath,
+              operation: "read",
+              cause,
+            });
           const { bytesRead } = yield* Effect.tryPromise({
             try: () => handle.read(buffer, 0, bytesToRead, 0),
-            catch: (cause) =>
-              new WorkspaceFileSystemOperationError({
-                workspaceRoot: input.cwd,
-                relativePath: input.relativePath,
-                resolvedPath: realTargetPath,
-                operationPath: realTargetPath,
-                operation: "read",
-                cause,
-              }),
+            catch: readError,
           });
           const fileBytes = buffer.subarray(0, bytesRead);
           const truncated = stat.size > PROJECT_READ_FILE_MAX_BYTES;
@@ -435,13 +504,21 @@ export const make = Effect.gen(function* () {
               new TextDecoder("utf-8", { fatal: true }).decode(fileBytes, { stream: truncated }),
             catch: binaryFileError,
           });
+          // Ordinary previews stop at the byte limit. Only a pending overwrite needs the rest.
+          const revision = !truncated
+            ? revisionOf(fileBytes)
+            : input.includeTruncatedRevision
+              ? yield* Effect.tryPromise({
+                  try: () => fileRevision(handle, stat.size, fileBytes),
+                  catch: readError,
+                })
+              : undefined;
           return {
             relativePath: target.relativePath,
             contents,
             byteLength: stat.size,
             truncated,
-            // A part of a file cannot be written back.
-            ...(truncated ? {} : { revision: revisionOf(fileBytes) }),
+            ...(revision === undefined ? {} : { revision }),
           };
         }),
       (handle) =>
@@ -555,13 +632,10 @@ export const make = Effect.gen(function* () {
           (NodeFS.constants.O_NONBLOCK ?? 0) |
           (NodeFS.constants.O_NOFOLLOW ?? 0),
       );
-      const stat = await handle.stat();
+      const stat = await handle.stat({ bigint: true });
       if (!stat.isFile()) return null;
-      const hash = NodeCrypto.createHash("sha256");
-      // One byte past the size is enough to tell that the file is growing.
-      for await (const chunk of handle.createReadStream({ autoClose: false, end: stat.size }))
-        hash.update(chunk);
-      return hash.digest("base64url");
+      const revision = await fileRevision(handle, Number(stat.size));
+      return (await stillAtPath(filePath, stat)) ? revision : null;
     } catch {
       return null;
     } finally {
@@ -583,6 +657,7 @@ export const make = Effect.gen(function* () {
       });
 
     if (input.ifRevision !== undefined) {
+      if (input.createOnly) return yield* changed();
       const current = yield* Effect.promise(() => revisionOnDisk(realTargetPath));
       // A write sent again after a lost answer finds its own contents there.
       if (current === revisionOf(text) || current === revisionOf(withByteOrderMark(text)))
@@ -604,7 +679,7 @@ export const make = Effect.gen(function* () {
       ),
     );
     const revision = yield* Effect.tryPromise({
-      try: () => overwriteFile(realTargetPath, text, input.ifRevision),
+      try: () => overwriteFile(realTargetPath, text, input),
       catch: (cause) =>
         new WorkspaceFileSystemOperationError({
           workspaceRoot: input.cwd,
@@ -615,6 +690,11 @@ export const make = Effect.gen(function* () {
           cause,
         }),
     });
+    if (revision === null && input.createOnly) {
+      // A restore sent again after losing the reply may find its own file.
+      const current = yield* Effect.promise(() => revisionOnDisk(realTargetPath));
+      if (current === revisionOf(text)) return current;
+    }
     return revision ?? (yield* changed());
   });
 
@@ -622,9 +702,28 @@ export const make = Effect.gen(function* () {
     "WorkspaceFileSystem.writeFile",
   )(function* (input) {
     const target = yield* resolveWriteTarget(input);
+    // The path lock also covers creation. Two different hard links share only the file lock.
+    const save = Effect.gen(function* () {
+      const info = yield* Effect.tryPromise({
+        try: () => statTarget(target.realTargetPath),
+        catch: (cause) =>
+          new WorkspaceFileSystemOperationError({
+            workspaceRoot: input.cwd,
+            relativePath: input.relativePath,
+            resolvedPath: target.realTargetPath,
+            operationPath: target.realTargetPath,
+            operation: "stat",
+            cause,
+          }),
+      });
+      const write = writeResolved(input, target.realTargetPath);
+      return yield* info !== null && info.nlink > 1n
+        ? writeLocks.withLock(`inode:${info.dev}:${info.ino}`, write)
+        : write;
+    });
     // A write that started goes on when its window leaves, and keeps the lock until it is done.
     const writing = yield* writeLocks
-      .withLock(target.realTargetPath, writeResolved(input, target.realTargetPath))
+      .withLock(target.realTargetPath, save)
       .pipe(Effect.forkDetach({ startImmediately: true }));
     const revision = yield* Fiber.join(writing);
     yield* workspaceEntries.refresh(input.cwd);

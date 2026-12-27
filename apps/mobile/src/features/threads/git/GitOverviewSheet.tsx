@@ -180,7 +180,10 @@ function GitOverviewSheetContent(props: GitOverviewSheetProps) {
       if (!isInspector) {
         navigation.goBack();
       }
-      await gitActions.onRunSelectedThreadGitAction(input);
+      await gitActions.onRunSelectedThreadGitAction({
+        ...input,
+        expectedBranch: branchName ?? null,
+      });
     },
     [
       canWriteSourceControl,

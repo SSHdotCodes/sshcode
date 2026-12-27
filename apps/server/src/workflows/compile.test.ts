@@ -89,6 +89,25 @@ it.effect.each(["max", "xhigh", null])(
     }),
 );
 
+it.effect("redrawing a box keeps its color", () =>
+  Effect.gen(function* () {
+    const drawing = workflowFixture();
+    const source = {
+      ...drawing,
+      nodes: drawing.nodes.map((node) =>
+        node.id === "worker" ? { ...node, color: "blue" } : node,
+      ),
+    };
+    // The compiler gets the work to do, without the box's color.
+    const { workflow } = yield* parseWorkflowCompile(
+      JSON.stringify({ workflow: drawing, issues: [], summary: "Resolved" }),
+      { workflow: source },
+      catalog,
+    );
+    expect(workflow.nodes[1]).toMatchObject({ color: "blue" });
+  }),
+);
+
 it.effect("drops effort when a model has no effort control", () =>
   Effect.gen(function* () {
     const workflow = workflowFixture();

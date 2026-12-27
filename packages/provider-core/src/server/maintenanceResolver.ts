@@ -675,19 +675,29 @@ export const resolveProviderMaintenanceCapabilitiesEffect = Effect.fn(
   if (!realCommandPath) {
     return yield* resolver.resolve(null);
   }
-  const capabilities = yield* resolver.resolve({
+  const resolved = yield* resolver.resolve({
     binaryPath,
     resolvedCommandPath,
     realCommandPath,
     env,
     platform: yield* HostProcess.Platform,
   });
-  return capabilities.update
-    ? {
-        ...capabilities,
-        update: { ...capabilities.update, env: { ...env, ...capabilities.update.env } },
-      }
-    : capabilities;
+  const update = resolved.update
+    ? { ...resolved.update, env: { ...env, ...resolved.update.env } }
+    : null;
+  // The updater runs in this environment, which can lack the package manager that installed it.
+  const canRunUpdate =
+    update === null || (yield* resolveCommandPath(update.executable, { env: update.env })) !== null;
+  return canRunUpdate
+    ? update
+      ? { ...resolved, update }
+      : resolved
+    : // The app can't start it, but the person's own terminal may.
+      {
+        ...resolved,
+        update: null,
+        ...(update === null ? {} : { manualUpdateCommand: update.command }),
+      };
 });
 
 /**

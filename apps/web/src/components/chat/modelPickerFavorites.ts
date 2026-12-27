@@ -65,3 +65,39 @@ export function favoriteMovePeer(
     ? id
     : null;
 }
+
+/** The order dragged favorites show in until the computer has saved it. */
+export interface PendingFavoriteOrder<F> {
+  readonly order: ReadonlyArray<F>;
+  /** The saved order this one replaces: once another arrives, that one shows. */
+  readonly base: ReadonlyArray<F>;
+  /** Moves not answered yet. What is saved between two of them holds only the first. */
+  readonly saving: number;
+}
+
+export function shownFavoriteOrder<F>(
+  pending: PendingFavoriteOrder<F> | null,
+  saved: ReadonlyArray<F>,
+): ReadonlyArray<F> {
+  return pending !== null && (pending.saving > 0 || pending.base === saved) ? pending.order : saved;
+}
+
+export function favoriteMoveStarted<F>(
+  pending: PendingFavoriteOrder<F> | null,
+  saved: ReadonlyArray<F>,
+  order: ReadonlyArray<F>,
+): PendingFavoriteOrder<F> {
+  return { order, base: saved, saving: (pending?.saving ?? 0) + 1 };
+}
+
+/** `answer` is the order the computer now has, or null when it did not save the move. */
+export function favoriteMoveAnswered<F>(
+  pending: PendingFavoriteOrder<F> | null,
+  saved: ReadonlyArray<F>,
+  answer: ReadonlyArray<F> | null,
+): PendingFavoriteOrder<F> | null {
+  if (pending === null) return null;
+  if (pending.saving > 1) return { ...pending, saving: pending.saving - 1 };
+  // The answer can come before the settings that hold it.
+  return answer === null ? null : { order: answer, base: saved, saving: 0 };
+}

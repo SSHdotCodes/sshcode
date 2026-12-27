@@ -28,6 +28,8 @@ const state = vi.hoisted(() => ({
   insertions: 1,
   branchChanges: undefined as object | undefined,
   published: true,
+  hasUpstream: true,
+  refName: "main" as string | null,
   isDefaultRef: false,
   /** "checking" until the computer has said which hosts are signed in. */
   hosts: "ready" as "ready" | "checking" | "signed-out",
@@ -97,11 +99,11 @@ vi.mock("~/state/query", () => ({
               },
             ],
             isRepo: true,
-            refName: "main",
+            refName: state.refName,
             isDefaultRef: state.isDefaultRef,
             hasPrimaryRemote: state.published,
             hasWorkingTreeChanges: state.hasChanges,
-            hasUpstream: true,
+            hasUpstream: state.hasUpstream,
             aheadCount: 2,
             behindCount: 0,
             refs: [{ name: "feature/update", isRemote: false }],
@@ -272,6 +274,8 @@ beforeEach(() => {
   state.insertions = 1;
   state.branchChanges = undefined;
   state.published = true;
+  state.hasUpstream = true;
+  state.refName = "main";
   state.isDefaultRef = false;
   state.hosts = "ready";
   state.opened = [];
@@ -372,6 +376,44 @@ describe("the commit dialog", () => {
         .props.onClick(),
     );
 
+  it("keeps an overlong message open for editing and commits the corrected text", async () => {
+    state.scopes.add(AuthOrchestrationOperateScope);
+    const renderer = await renderActions("first", "/long-message");
+    await openDialog(renderer);
+    const valid = "x".repeat(10_000);
+    await type(renderer, valid + "y");
+    for (const action of ["Commit", "Commit on new branch"]) {
+      await press(renderer, action);
+      expect(state.actions).toHaveLength(0);
+      expect(isOpen(renderer)).toBe(true);
+      expect(field(renderer).props.value).toBe(valid + "y");
+      expect(words(renderer).join(" ")).toContain("10,000 characters");
+    }
+    await type(renderer, ` ${valid}\n`);
+    await press(renderer, "Commit");
+    expect(state.actions).toMatchObject([{ input: { commitMessage: valid } }]);
+    expect(isOpen(renderer)).toBe(false);
+  });
+
+  it("keeps the draft and waits if a checkout changes under the commit dialog", async () => {
+    const renderer = await renderActions("first", "/changed");
+    await openDialog(renderer);
+    state.refName = "chapter";
+    await type(renderer, "Add the chapter");
+    await press(renderer, "Commit");
+    expect(state.actions).toHaveLength(0);
+    expect(words(renderer).join(" ")).toContain("branch changed");
+    expect(field(renderer).props.value).toBe("Add the chapter");
+    state.refName = "main";
+    await act(async () => {
+      renderer.update(createElement(MemoGitActionsControl, props("first", "/changed")));
+    });
+    await press(renderer, "Commit");
+    expect(state.actions).toMatchObject([
+      { input: { expectedBranch: "main", commitMessage: "Add the chapter" } },
+    ]);
+  });
+
   it("still has the message after a hook refused the commit", async () => {
     const renderer = await renderActions("first", "/first");
     await openDialog(renderer);
@@ -445,6 +487,30 @@ describe("the commit dialog", () => {
     await press(renderer, "Commit");
     expect(state.actions.at(-1)?.input).toMatchObject({ filePaths: ["c.ts"] });
   });
+
+  it.each(["Commit", "Commit on new branch"])(
+    "%s keeps a selection even if an excluded file disappears before the click",
+    async (action) => {
+      state.scopes.add(AuthOrchestrationOperateScope);
+      state.files = ["notes.md", "draft.md"];
+      const renderer = await renderActions("first", "/selection");
+      await openDialog(renderer);
+      await press(renderer, "Edit");
+      await act(async () =>
+        renderer.root
+          .find(
+            (node) =>
+              (node.type as unknown) === "Checkbox" && node.props["aria-label"] === "draft.md",
+          )
+          .props.onCheckedChange(),
+      );
+      // The agent moves draft.md away, then puts it back before Git reads the folder.
+      state.files = ["notes.md"];
+      await type(renderer, "Only notes");
+      await press(renderer, action);
+      expect(state.actions.at(-1)?.input).toMatchObject({ filePaths: ["notes.md"] });
+    },
+  );
 
   it("still leaves out the files that were left out when a hook refused the commit", async () => {
     state.files = ["a.ts", "b.ts"];
@@ -644,6 +710,42 @@ describe("commits already made on the default branch", () => {
     state.isDefaultRef = true;
   });
 
+  it("does not push or create a branch if the checkout changed during confirmation", async () => {
+    state.hasChanges = false;
+    const renderer = await renderActions("thread", "/repo");
+    await clickQuickAction(renderer);
+    state.refName = "chapter";
+    state.isDefaultRef = false;
+    await act(async () => {
+      renderer.update(createElement(MemoGitActionsControl, props("thread", "/repo")));
+    });
+    for (const label of ["Push to main", "Check out feature branch & continue"]) {
+      const button = renderer.root
+        .findAllByType("button")
+        .find((node) => node.props.children === label)!;
+      await act(async () => button.props.onClick({}));
+    }
+    expect(state.actions).toEqual([]);
+    expect(state.createdRefs).toEqual([]);
+    expect(words(renderer).join(" ")).toContain("branch changed");
+  });
+
+  it("stops a pending commit and push after its remote is removed", async () => {
+    const renderer = await renderActions("thread", "/repo");
+    await clickQuickAction(renderer);
+    state.hasUpstream = false;
+    state.published = false;
+    await act(async () => {
+      renderer.update(createElement(MemoGitActionsControl, props("thread", "/repo")));
+    });
+    const confirm = renderer.root
+      .findAllByType("button")
+      .find((node) => node.props.children === "Commit & push to main")!;
+    await act(async () => confirm.props.onClick({}));
+    expect(state.actions).toHaveLength(0);
+    expect(words(renderer).join(" ")).toContain("no remote to push to");
+  });
+
   it("go to a new branch, which the server only makes itself when there is something to commit", async () => {
     state.hasChanges = false;
     const renderer = await renderActions("thread", "/repo");
@@ -652,10 +754,16 @@ describe("commits already made on the default branch", () => {
     expect(state.createdRefs).toEqual([
       {
         environmentId: "environment",
-        input: { cwd: "/repo", refName: "feature/update-2", switchRef: true },
+        input: {
+          cwd: "/repo",
+          refName: "feature/update-2",
+          switchRef: true,
+          expectedBranch: "main",
+        },
       },
     ]);
     expect(state.threadBranches).toEqual(["feature/update-2"]);
+    expect(state.actions[0]?.input).toMatchObject({ expectedBranch: "feature/update-2" });
     expect(state.actions.map(({ input }) => input)).toEqual([
       expect.not.objectContaining({ featureBranch: true }),
     ]);
@@ -677,7 +785,7 @@ describe("commits already made on the default branch", () => {
 
     expect(state.createdRefs).toEqual([]);
     expect(state.actions.map(({ input }) => input)).toEqual([
-      expect.objectContaining({ featureBranch: true }),
+      expect.objectContaining({ featureBranch: true, expectedBranch: "main" }),
     ]);
   });
 

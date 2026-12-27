@@ -9,6 +9,75 @@ import type {
   OrchestrationV2UserMessageInputIntent,
 } from "@t3tools/contracts";
 
+type ContextThread = Pick<OrchestrationV2ProviderThread, "id"> &
+  Partial<Pick<OrchestrationV2ProviderThread, "nativeThreadRef">>;
+type ContextTurn = Partial<
+  Pick<OrchestrationV2ProviderTurn, "providerThreadId" | "runAttemptId" | "nativeThreadRef">
+>;
+type ContextAttempt = Pick<OrchestrationV2RunAttempt, "id" | "runId" | "nativeThreadId">;
+type ContextRun = Pick<OrchestrationV2Run, "id" | "status"> &
+  Partial<Pick<OrchestrationV2Run, "activeAttemptId">>;
+
+export type ContextHistory = {
+  readonly attempts: readonly ContextAttempt[];
+  readonly runs: readonly ContextRun[];
+  readonly providerTurns?: readonly (ContextTurn & Pick<OrchestrationV2ProviderTurn, "id">)[];
+};
+
+/** Both usage reports and compactions belong to a native conversation. A compaction's
+ * exact turn takes precedence over a retry on another session of the same run. */
+export function contextUsageFilter(active?: ContextThread | null, history?: ContextHistory) {
+  const attempts = new Map<ContextAttempt["id"], ContextAttempt>();
+  for (const attempt of history?.attempts ?? []) attempts.set(attempt.id, attempt);
+  const undone = new Set<ContextRun["id"]>();
+  for (const run of history?.runs ?? []) if (run.status === "rolled_back") undone.add(run.id);
+  // Only compactions need to look up turns or the active attempt of a run.
+  const turns = history?.providerTurns && new Map(history.providerTurns.map((t) => [t.id, t]));
+  let runs: Map<ContextRun["id"], ContextRun> | undefined;
+  return (entry: ContextTurn | OrchestrationV2TurnItem) => {
+    const itemRunId = "runId" in entry ? entry.runId : null;
+    const turn =
+      "providerTurnId" in entry ? entry.providerTurnId && turns?.get(entry.providerTurnId) : entry;
+    const threadId = entry.providerThreadId ?? turn?.providerThreadId;
+    if (active && threadId != null && threadId !== active.id) return false;
+    if (itemRunId && !turn?.runAttemptId && history)
+      runs ??= new Map(history.runs.map((r) => [r.id, r]));
+    const attemptId = turn?.runAttemptId ?? (itemRunId && runs?.get(itemRunId)?.activeAttemptId);
+    const attempt = attemptId == null ? undefined : attempts.get(attemptId);
+    const runId = itemRunId ?? attempt?.runId;
+    if (runId && undone.has(runId)) return false;
+    const nativeId = turn?.nativeThreadRef?.nativeId ?? attempt?.nativeThreadId;
+    return (
+      nativeId == null ||
+      active?.nativeThreadRef === undefined ||
+      nativeId === active.nativeThreadRef?.nativeId
+    );
+  };
+}
+
+export function latestProviderTurnTokenUsage(
+  turns: readonly (ContextTurn &
+    Pick<OrchestrationV2ProviderTurn, "providerThreadId" | "tokenUsage">)[],
+  providerThread?: ContextThread | null,
+  attempts: readonly ContextAttempt[] = [],
+  runs: readonly ContextRun[] = [],
+) {
+  const current = contextUsageFilter(providerThread, { attempts, runs });
+  let latest: OrchestrationV2ProviderTurn["tokenUsage"];
+  let latestAt = -Infinity;
+  for (const turn of turns) {
+    const usage = turn.tokenUsage;
+    if (!usage || !current(turn)) continue;
+    const at = Date.parse(usage.updatedAt);
+    // Snapshots can arrive out of order. Ties go to the later entry.
+    if (!latest || at >= latestAt) {
+      latest = usage;
+      latestAt = at;
+    }
+  }
+  return latest ?? null;
+}
+
 export function withPreviousProviderTurnUsage(
   current: OrchestrationV2ProviderTurn | undefined,
   next: OrchestrationV2ProviderTurn,

@@ -744,10 +744,16 @@ const make = Effect.gen(function* () {
             }),
       })
       .pipe(
-        Effect.flatMap((session) => session.readThreadSnapshot({ providerThread })),
+        Effect.flatMap((session) =>
+          // An agent that only resumes tells no messages. That is not an empty conversation.
+          session.providerSession.capabilities.threads.canReadThreadSnapshot
+            ? session.readThreadSnapshot({ providerThread })
+            : Effect.succeed(null),
+        ),
         Effect.timeout(NATIVE_HISTORY_READ_TIMEOUT),
         Effect.scoped,
       );
+    if (snapshot === null) return 0;
     const reasoningIds = new Set(snapshot.reasoningMessageIds);
     const messages = snapshot.messages.flatMap((message) => {
       const framingCut = snapshot.assistantFramingCuts?.get(message.id);

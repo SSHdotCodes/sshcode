@@ -40,7 +40,7 @@ export type DefaultBranchConfirmableAction =
 
 export type GitActionRequestInput = Pick<
   GitRunStackedActionInput,
-  "action" | "commitMessage" | "featureBranch" | "filePaths"
+  "action" | "expectedBranch" | "commitMessage" | "featureBranch" | "filePaths"
 >;
 
 /** What the repository's host calls a change request: PR on GitHub, MR on GitLab. */
@@ -336,6 +336,19 @@ export function requiresDefaultBranchConfirmation(
     action === "commit_push" ||
     action === "commit_push_pr"
   );
+}
+
+/** A different checkout or a removed remote can leave the original confirmation out of date. */
+export function gitConfirmationProblem(
+  branch: string,
+  status: VcsStatusResult | null,
+): string | null {
+  if (!status) return "Git status is unavailable.";
+  if (branch !== status.refName)
+    return "The branch changed. Check the current branch and try again.";
+  if (!status.hasPrimaryRemote && !status.hasUpstream)
+    return "There is no remote to push to. Check the remote and try again.";
+  return null;
 }
 
 export function resolveDefaultBranchActionDialogCopy(input: {

@@ -45,7 +45,6 @@ import {
   type CallerThreadAccess,
   callerThreadAccess,
   callerThreadAccessById,
-  loadCaller,
   refuseRestrictedCaller,
 } from "../../threadAccess.ts";
 import { captureCallerSteer, raceWithSteer, STEER_NOTICE } from "../../McpSteerWait.ts";
@@ -173,9 +172,10 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
     readonly caller?: Caller;
     readonly access?: CallerThreadAccess;
     readonly skipStatusUrl?: boolean;
+    readonly updateCurrentTab?: false;
   },
 ): Effect.fn.Return<
-  { result: A; url?: string },
+  { result: A; url?: string; targetTabId?: PreviewTabId | undefined },
   import("@t3tools/contracts").PreviewAutomationError | OrchestratorMcpFailure,
   | McpInvocationContext.McpInvocationContext
   | ThreadManagementService.ThreadManagementService
@@ -208,6 +208,7 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
     onTargetTab: (resolvedTabId) => {
       targetTabId = resolvedTabId;
     },
+    ...(options?.updateCurrentTab === false ? { updateCurrentTab: false } : {}),
     scope,
     operation,
     input: effectiveInput,
@@ -223,16 +224,14 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
     return { result: { ...result, ...(targetTabId === undefined ? {} : { tabId: targetTabId }) } };
   }
   // status, open, navigate, and dialog already return PreviewAutomationStatus (including url).
-  if (
-    options?.skipStatusUrl === true ||
-    ["status", "open", "navigate", "dialog"].includes(operation)
-  ) {
+  if (["status", "open", "navigate", "dialog"].includes(operation)) {
     return { result };
   }
   const statusTabId =
     (operation !== "evaluate" && typeof result === "object" && result !== null
       ? (result as { tabId?: PreviewTabId }).tabId
       : undefined) ?? targetTabId;
+  if (options?.skipStatusUrl) return { result, targetTabId: tabId ?? statusTabId };
   const { url } = yield* readPage(scope, restrictedCaller, statusTabId);
   return {
     result,
@@ -250,7 +249,6 @@ const invokeTargeted = <A extends object>(
   options?: {
     readonly caller?: Caller;
     readonly access?: CallerThreadAccess;
-    readonly skipStatusUrl?: boolean;
   },
 ) => {
   const { tabId, ...operationInput } = input;
@@ -280,16 +278,12 @@ const decodeActInput = Record.map(PreviewAutomationActInputs, (schema) =>
 
 const runPreviewAct = (
   { action, ...input }: PreviewAutomationActInput,
-  options?: {
-    readonly caller?: Caller;
-    readonly access?: CallerThreadAccess;
-  },
+  options: { readonly caller: Caller; readonly access: CallerThreadAccess },
 ) =>
   Effect.gen(function* () {
     if (action === "upload") {
-      const caller = options?.caller ?? (yield* loadCaller());
       yield* assertFullAccess(
-        caller,
+        options.caller,
         "Uploading local files through the preview browser requires full-access/default mode.",
       );
     }
@@ -305,7 +299,7 @@ const runPreviewAct = (
       "timeoutMs" in decoded ? decoded.timeoutMs : undefined,
       tabId,
       { ...options, skipStatusUrl: true },
-    ).pipe(Effect.map(({ result }) => ({ ...result })));
+    );
   });
 
 const UploadedRecordingArtifact = Schema.Struct({
@@ -426,7 +420,6 @@ const handlers = {
       captureScreenshot: includeImage === true || save === true,
     });
   }),
-  preview_act: McpToolAccess.actsAsCaller((input, caller) => runPreviewAct(input, { caller })),
   preview_evaluate: McpToolAccess.actsAsCaller(({ tabId, ...input }, caller) =>
     invoke<unknown>("evaluate", input, undefined, tabId, { caller }).pipe(
       Effect.map(({ result, url }) => ({
@@ -438,7 +431,7 @@ const handlers = {
   preview_wait_for: McpToolAccess.readsAsCaller(waitForPreview),
 } satisfies Omit<
   McpToolAccess.Handlers<typeof PreviewToolkit.tools>,
-  "preview_recording_start" | "preview_recording_stop"
+  "preview_act" | "preview_recording_start" | "preview_recording_stop"
 >;
 
 type RecordingStopResult = PreviewAutomationRecordingArtifact & { readonly url?: string };
@@ -556,21 +549,27 @@ const previewActWithPageChange = (
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
       const access = yield* resolvePreviewAccess(scope, caller);
-      // Skip the redundant status IPC on the action itself: the post-action snapshot below
-      // already returns the page URL (and falls back to status only if snapshot fails).
-      const result = yield* runPreviewAct(payload, { caller, access }).pipe(
+      // A popup or concurrent call can change the current tab before the snapshot.
+      const { result, targetTabId: target } = yield* runPreviewAct(payload, {
+        caller,
+        access,
+      }).pipe(
         Effect.catchTags({
           PreviewAutomationInvalidSelectorError: (error) =>
             recoverStaleRef(observations, error, access),
         }),
       );
       const invocation = yield* McpInvocationContext.McpInvocationContext;
+      const mode =
+        target === undefined
+          ? undefined
+          : yield* observations.actionMode(invocation.requestNamespace, target);
       const page = yield* invoke<PreviewAutomationSnapshot>(
         "snapshot",
-        { captureScreenshot: false },
+        { captureScreenshot: false, ...(mode === undefined ? {} : { mode }) },
         ACTION_CHANGE_SNAPSHOT_TIMEOUT_MS,
-        payload.tabId,
-        { access },
+        target,
+        { access, updateCurrentTab: false },
       ).pipe(
         Effect.flatMap(({ result: snapshot }) =>
           observations.observeActionChange(invocation.requestNamespace, snapshot).pipe(
@@ -587,12 +586,12 @@ const previewActWithPageChange = (
         // The action already succeeded; if the post-action snapshot fails or times out,
         // fall back to a lightweight status read so a navigation URL or a dialog is still not lost.
         Effect.catch(() =>
-          readPage(scope, access.restricted, payload.tabId).pipe(
+          readPage(scope, access.restricted, target).pipe(
             Effect.map((page) => (Object.keys(page).length === 0 ? undefined : page)),
           ),
         ),
       );
-      return page === undefined ? result : { ...result, page };
+      return page === undefined ? { ...result } : { ...result, page };
     }),
   );
 

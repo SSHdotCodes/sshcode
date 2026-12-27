@@ -805,6 +805,22 @@ describe("createBroadcast", () => {
     expect(test.got.get("a")).toBe(1);
   });
 
+  it("skips a chat that finished while checking the answer to the first try", async () => {
+    const test = harness([chat("a")]);
+    test.answerWith(() => noAnswer);
+    await test.broadcast.run();
+    const firstId = test.idsFor("a")[0]?.[0];
+    test.answerWith((command, accept) => {
+      if (command.input.commandId !== firstId) return accept();
+      test.live.set(ThreadId.make("a"), chat("a", finished));
+      return refused;
+    });
+    const result = await test.broadcast.run();
+    expect(result).toMatchObject({ sent: 0, failed: [] });
+    expect(result.finished.map((target) => target.title)).toEqual(["a"]);
+    expect(test.got.size).toBe(0);
+  });
+
   it("skips and names a chat that finished meanwhile instead of waking it", async () => {
     const threads = [chat("a"), chat("b"), chat("c")];
     const test = harness(threads);

@@ -43,6 +43,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.resetModules();
@@ -414,3 +415,182 @@ it("starts a new chat with the model last picked in any window, and keeps both p
     },
   });
 });
+
+it.each(["", "One more thing"])(
+  "still recognizes a delivered first message after moving the draft and restarting again with %j",
+  async (followUp) => {
+    const app = await openWindow();
+    const draftId = app.DraftId.make("draft");
+    app
+      .drafts()
+      .setProjectDraftThreadId({ environmentId, projectId: ProjectId.make("project") }, draftId, {
+        threadId: chat.threadId,
+      });
+    app.drafts().setPrompt(draftId, "Start this");
+    app.holdSentDraft(draftId, ids("one"));
+    app.drafts().clearComposerContent(draftId);
+    app.finalizePromotedDraftThreadByRef(chat);
+    app.drafts().setPrompt(chat, followUp);
+    await save();
+
+    const reopened = await openWindow();
+    reopened.finalizePromotedDraftThreadByRef(chat);
+    const later = await openWindow();
+    if (followUp) {
+      later.discardDeliveredSentParts(chat, (id) => id === ids("one").messageId);
+    } else {
+      expect(later.readRestoredSentDraft(chat)).toMatchObject(ids("one"));
+      expect(later.discardDeliveredSentDraft(chat)).toBe(true);
+    }
+    expect(later.drafts().getComposerDraft(chat)?.prompt ?? "").toBe(followUp);
+  },
+);
+
+it("keeps the retry ids in another chat with the same words when a draft moves", async () => {
+  await send(await openWindow(), "Continue");
+  const app = await openWindow();
+  const other = scopeThreadRef(environmentId, ThreadId.make("other"));
+  const draftId = app.DraftId.make("draft");
+  app.drafts().setPrompt(other, "And check this");
+  app
+    .drafts()
+    .setProjectDraftThreadId({ environmentId, projectId: ProjectId.make("project") }, draftId, {
+      threadId: other.threadId,
+    });
+  app.drafts().setPrompt(draftId, "Continue");
+  app.finalizePromotedDraftThreadByRef(other);
+  expect(app.readRestoredSentDraft(chat)).toMatchObject(ids("one"));
+  expect(app.drafts().getComposerDraft(other)?.prompt).toBe("Continue\n\nAnd check this");
+});
+
+it("takes a delivered follow-up out of a recovered draft without touching its first message", async () => {
+  const app = await openWindow();
+  const draftId = app.DraftId.make("draft");
+  app
+    .drafts()
+    .setProjectDraftThreadId({ environmentId, projectId: ProjectId.make("project") }, draftId, {
+      threadId: chat.threadId,
+    });
+  app.drafts().setPrompt(draftId, "Start this");
+  app.holdSentDraft(draftId, ids("one"));
+  app.drafts().clearComposerContent(draftId);
+  app.finalizePromotedDraftThreadByRef(chat);
+  await send(app, "Next", "two");
+
+  const reopened = await openWindow();
+  reopened.finalizePromotedDraftThreadByRef(chat);
+  expect(reopened.drafts().getComposerDraft(chat)?.prompt).toBe("Start this\n\nNext");
+  reopened.discardDeliveredSentParts(chat, (id) => id === ids("two").messageId);
+  expect(reopened.drafts().getComposerDraft(chat)?.prompt).toBe("Start this");
+});
+
+function refuseDraftWrites() {
+  const write = localStorage.setItem.bind(localStorage);
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const full = vi.spyOn(localStorage, "setItem").mockImplementation((key, value) => {
+    if (key.includes(":thread:")) throw new DOMException("Full", "QuotaExceededError");
+    write(key, value);
+  });
+  return () => full.mockRestore();
+}
+
+async function reopenWithoutRoomForDrafts() {
+  const allowWrites = refuseDraftWrites();
+  try {
+    return await openWindow();
+  } finally {
+    allowWrites();
+  }
+}
+
+it.each(["", "Follow-up"])(
+  "keeps an unconfirmed message when there is no room to restore it alongside %j",
+  async (followUp) => {
+    const app = await openWindow();
+    await send(app, "In transit");
+    app.drafts().setPrompt(chat, followUp);
+    await save();
+    const expected = ["In transit", followUp].filter(Boolean).join("\n\n");
+    const reopened = await reopenWithoutRoomForDrafts();
+    expect(reopened.drafts().getComposerDraft(chat)?.prompt).toBe(expected);
+
+    const later = await openWindow();
+    expect(later.drafts().getComposerDraft(chat)?.prompt).toBe(expected);
+    if (followUp) {
+      later.discardDeliveredSentParts(chat, () => true);
+      expect(later.drafts().getComposerDraft(chat)?.prompt).toBe(followUp);
+    } else {
+      expect(later.readRestoredSentDraft(chat)).toMatchObject(ids("one"));
+    }
+  },
+);
+
+it.each(["", "Edited in place"])(
+  "does not bring back the backup after a later save of %j",
+  async (next) => {
+    await send(await openWindow(), "In transit");
+    const reopened = await reopenWithoutRoomForDrafts();
+    reopened.drafts().setPrompt(chat, next);
+    await save();
+    const later = await openWindow();
+    expect(later.drafts().getComposerDraft(chat)?.prompt ?? "").toBe(next);
+    expect(later.readRestoredSentDraft(chat)).toBeNull();
+  },
+);
+
+it("keeps both unconfirmed messages when neither fits as a draft", async () => {
+  const app = await openWindow();
+  await send(app, "One", "one");
+  await send(app, "Two", "two");
+  const reopened = await reopenWithoutRoomForDrafts();
+  expect(reopened.drafts().getComposerDraft(chat)?.prompt).toBe("One\n\nTwo");
+  const later = await openWindow();
+  expect(later.drafts().getComposerDraft(chat)?.prompt).toBe("One\n\nTwo");
+});
+
+it("keeps an unanswered send when putting it back into the composer runs out of space", async () => {
+  const app = await openWindow();
+  await send(app, "Please keep this");
+  const allowWrites = refuseDraftWrites();
+  app.drafts().setPrompt(chat, "Please keep this");
+  app.settleSentDraft(ids("one").messageId, "unconfirmed");
+  allowWrites();
+  const later = await openWindow();
+  expect(later.drafts().getComposerDraft(chat)?.prompt).toBe("Please keep this");
+  expect(later.readRestoredSentDraft(chat)).toMatchObject(ids("one"));
+});
+
+it.each(["cleared", "kept"])(
+  "keeps an unanswered first message through full storage while its chat starts, old draft %s",
+  async (old) => {
+    const app = await openWindow();
+    const draftId = app.DraftId.make("draft");
+    app
+      .drafts()
+      .setProjectDraftThreadId({ environmentId, projectId: ProjectId.make("project") }, draftId, {
+        threadId: chat.threadId,
+      });
+    app.drafts().setPrompt(draftId, "Start this");
+    await save();
+    app.holdSentDraft(draftId, ids("one"));
+    app.drafts().clearComposerContent(draftId);
+    await save();
+
+    const allowWrites = refuseDraftWrites();
+    const reopened = await openWindow();
+    // Its chat turns out to have started, and nothing new can be saved for it yet.
+    reopened.finalizePromotedDraftThreadByRef(chat);
+    await save();
+    expect(reopened.drafts().getComposerDraft(chat)?.prompt).toBe("Start this");
+    if (old === "kept") {
+      allowWrites();
+      reopened.drafts().setPrompt(chat, "Start this, please");
+      await save();
+    }
+    allowWrites();
+
+    const later = await openWindow();
+    const prompts = Object.values(later.drafts().draftsByThreadKey).map((draft) => draft?.prompt);
+    expect(prompts.filter(Boolean)).toEqual([old === "kept" ? "Start this, please" : "Start this"]);
+  },
+);

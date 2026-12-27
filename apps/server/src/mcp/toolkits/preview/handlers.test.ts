@@ -34,7 +34,7 @@ import * as PreviewAutomationBroker from "../../PreviewAutomationBroker.ts";
 import * as BrowserObservations from "../../../preview/BrowserObservations.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
 import { McpInvocationContext } from "../../McpInvocationContext.ts";
-import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
+import { liveThreadShell, liveThreadsLayer } from "../../McpToolAccess.testkit.ts";
 import { PreviewStandardToolkit } from "./tools.ts";
 import {
   claimPreviewRecording,
@@ -1057,6 +1057,91 @@ describe("preview_* restricted caller isolation (SEC-14)", () => {
           ]);
         }),
       ),
+  );
+
+  it.effect(
+    "an action compares the same tab in full mode even if a second tab becomes current",
+    () =>
+      Effect.gen(function* () {
+        const tabId = PreviewTabId.make("original");
+        let current = tabId;
+        const tree = '- button "Save" [ref=a123-e2] [box=10,20,60,30]';
+        const page = {
+          tabId,
+          url: "https://example.test/",
+          title: "Form",
+          loading: false,
+          visibleText: "Save",
+          interactiveElements: [],
+          accessibilityTree: tree,
+          consoleEntries: [],
+          networkEntries: [],
+          actionTimeline: [],
+          screenshot: { mimeType: "image/png" as const, data: "", width: 400, height: 300 },
+        };
+        const layer = McpHttpServer.toolkitRegistration(PreviewStandardToolkit, layerStandard).pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(
+              liveThreadsLayer,
+              Layer.mock(QaSandbox.QaSandbox)({ touch: () => Effect.void }),
+              BrowserObservations.layer,
+              Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({
+                invoke: (request) =>
+                  Effect.sync(() => {
+                    if (request.operation === "click") {
+                      request.onTargetTab?.(current);
+                      current = PreviewTabId.make("other");
+                      return {} as never;
+                    }
+                    request.onTargetTab?.(request.tabId ?? current);
+                    if (request.updateCurrentTab !== false && request.tabId)
+                      current = request.tabId;
+                    return {
+                      ...page,
+                      accessibilityTree:
+                        (request.input as { mode?: string }).mode === "full"
+                          ? tree
+                          : tree.split(" [box=")[0],
+                    } as never;
+                  }),
+              }),
+            ),
+          ),
+          Layer.provideMerge(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-preview-action-" }),
+          ),
+          Layer.provideMerge(NodeServices.layer),
+          Layer.provideMerge(McpServer.McpServer.layer),
+        );
+        yield* Effect.gen(function* () {
+          const observations = yield* BrowserObservations.BrowserObservations;
+          const first = yield* observations.observe("test", page, { mode: "full" });
+          const server = yield* McpServer.McpServer;
+          const result = yield* server.callTool({
+            name: "preview_act",
+            arguments: { action: "click", x: 15, y: 25 },
+          });
+          expect(result.structuredContent).toMatchObject({
+            page: { baseSnapshotId: first.snapshotId, unchanged: true },
+          });
+          expect(current).toBe("other");
+        }).pipe(
+          Effect.provide(layer),
+          Effect.provideService(McpInvocationContext, {
+            environmentId: EnvironmentId.make("env:test"),
+            thread: {
+              threadId: ThreadId.make("thread:test"),
+              providerSessionId: "test",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+            },
+            requestNamespace: "test",
+            client: undefined,
+            capabilities: new Set(["preview"] as const),
+            issuedAt: 1,
+          }),
+          Effect.provideService(McpSchema.McpServerClient, mcpClient),
+        );
+      }),
   );
 
   it.effect(

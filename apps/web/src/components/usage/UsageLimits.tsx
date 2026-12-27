@@ -25,6 +25,7 @@ import { GaugeIcon, TrendingDownIcon, TrendingUpIcon } from "lucide-react";
 import { Fragment, type ReactNode, useRef, useState } from "react";
 
 import { usePrimarySettings } from "../../hooks/useSettings";
+import { displayLabelsAtom } from "../../state/environmentLabels";
 import { environmentPresentations } from "../../state/presentation";
 import { useEnvironmentScope, readEnvironmentScope } from "../../state/session";
 import { serverEnvironment } from "../../state/server";
@@ -365,18 +366,21 @@ export function UsageLimitsSection({
   readonly cursorPrompt?: ReactNode;
 }) {
   const presentations = useAtomValue(environmentPresentations.presentationsAtom);
+  const labels = useAtomValue(displayLabelsAtom);
   // Hidden programs leave both native accounts and hub accounts, so their
   // bars, notices, and external links all drop out together.
   const selected = new Map(
     [...presentations].flatMap(([id, presentation]) => {
       if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(id)) return [];
       const config = presentation.serverConfig;
-      if (hiddenProviders.size === 0 || config === null) return [[id, presentation] as const];
+      const label = labels.get(id) ?? presentation.entry.target.label;
+      const named = { ...presentation, entry: { target: { label } } };
+      if (hiddenProviders.size === 0 || config === null) return [[id, named] as const];
       return [
         [
           id,
           {
-            ...presentation,
+            ...named,
             serverConfig: {
               ...config,
               providers: config.providers.filter(

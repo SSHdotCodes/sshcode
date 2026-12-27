@@ -8,6 +8,7 @@ import type { CodeViewAnnotationArgs, CodeViewDiffItem, CodeViewHandle } from "@
 import type {
   EnvironmentId,
   PullRequestDetailView,
+  PullRequestDiffResult,
   PullRequestDiffSide,
   PullRequestOmittedFileStat,
   PullRequestRef,
@@ -19,6 +20,7 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   Columns2Icon,
+  EyeOffIcon,
   FolderTreeIcon,
   InfoIcon,
   MessageSquareOffIcon,
@@ -79,6 +81,7 @@ import { useEnvironmentQuery } from "~/state/query";
 import { sendOnce } from "~/state/sendOnce";
 import { useAtomCommand } from "~/state/use-atom-command";
 
+import { FileSurfaceNotice } from "../files/fileSurfaceChrome";
 import { DiffPanelLoadingState } from "../DiffPanelShell";
 import { DiffCommentAnnotation } from "../diffs/DiffCommentAnnotation";
 import { DiffFileTree } from "../diffs/DiffFileTree";
@@ -182,6 +185,8 @@ function reviewThreadsByPath(threads: ReadonlyArray<PullRequestReviewThread>) {
   if (byPath === undefined) {
     const grouped = new Map<string, PullRequestReviewThread[]>();
     for (const thread of threads) {
+      // Some hosts still send the original line number after the code has moved.
+      if (thread.isOutdated) continue;
       const list = grouped.get(thread.path);
       if (list) list.push(thread);
       else grouped.set(thread.path, [thread]);
@@ -378,7 +383,7 @@ function PullRequestCodeTab({
     /** The head commit the slices were read at, where the host names it. */
     readonly headSha?: string | undefined;
     /** Set while the slices are read again one after the other, new for each one asked for. */
-    readonly rereading?: object | undefined;
+    readonly rereading?: { readonly headSha: string | undefined };
   }>({ key: "", cursor: null, slices: NO_SLICES });
   const parseCache = useRef(new Map<string, RenderablePatch>());
   const [viewer, setViewer] = useState<CodeViewHandle<ReviewAnnotationGroup, undefined> | null>(
@@ -406,25 +411,43 @@ function PullRequestCodeTab({
   }, [readerKey, scopeKey]);
 
   const loadedSlices = sliceState.key === scopeKey ? sliceState.slices : NO_SLICES;
-  const cursor = sliceState.key === scopeKey ? sliceState.cursor : null;
   const rereading = sliceState.key === scopeKey ? sliceState.rereading : undefined;
   // What the line numbers on screen count in: the page can know of a push before the diff does.
   const shownHeadSha = sliceState.key === scopeKey ? sliceState.headSha : undefined;
+  // A push can arrive with a later page, even during a reread for a previous push.
+  // Its cursor says nothing about the pages before it. Check those first.
+  const restart =
+    loadedSlices.length > 0 &&
+    detail.headSha !== undefined &&
+    detail.headSha !== (rereading?.headSha ?? shownHeadSha);
+  const cursor = !restart && sliceState.key === scopeKey ? sliceState.cursor : null;
   const diffQuery = useEnvironmentQuery(
     pullRequestEnvironment.diff({
       environmentId,
       input: {
         ...reference,
         ...(cursor === null ? {} : { cursor }),
-        ...(commit === null ? {} : { commit }),
+        ...(commit === null ? { cacheHeadSha: detail.headSha } : { commit }),
       },
     }),
   );
   // Asks for the slice again, and remembers the answer it has now: that one is not the new one.
   const diffData = diffQuery.data;
+  const readAnswers = useRef(new WeakSet<PullRequestDiffResult>());
   const answerBeforeReread = useRef<typeof diffData>(null);
   const readSliceAgain = useEffectEvent(() => {
+    // Whole-PR pages are cached per head. The Guide may already have fetched this one.
+    if (
+      commit === null &&
+      detail.headSha !== shownHeadSha &&
+      diffQuery.data !== null &&
+      !readAnswers.current.has(diffQuery.data)
+    ) {
+      answerBeforeReread.current = null;
+      return;
+    }
     answerBeforeReread.current = diffQuery.data;
+    if (diffQuery.data === null && diffQuery.isPending) return;
     diffQuery.refresh();
   });
   useEffect(() => {
@@ -433,9 +456,13 @@ function PullRequestCodeTab({
   // Each answer is kept as its own slice. Concatenating the patches and re-parsing the growing
   // text would cost more with every slice, which is the wall the slicing exists to remove.
   useEffect(() => {
-    if (diffData === null) return;
-    if (rereading !== undefined && diffData === answerBeforeReread.current) return;
+    if (!restart && rereading !== undefined && diffData === answerBeforeReread.current) return;
+    if (!restart && diffData !== null) readAnswers.current.add(diffData);
     setSliceState((previous) => {
+      if (restart) {
+        return { ...previous, cursor: null, rereading: { headSha: detail.headSha } };
+      }
+      if (diffData === null) return previous;
       const slices = previous.key === scopeKey ? previous.slices : NO_SLICES;
       const next = {
         cursor,
@@ -466,20 +493,14 @@ function PullRequestCodeTab({
           );
         })
       ) {
-        if (previous.rereading === undefined) {
-          // The page can also learn of a push after the diff did. Whose lines these are, only
-          // reading them again tells.
-          return detail.headSha === undefined || detail.headSha === previous.headSha
-            ? previous
-            : { ...previous, cursor: null, rereading: {} };
-        }
+        if (previous.rereading === undefined) return previous;
         // The first page being the same settles it only while the head is the same too: a push
         // can have changed a later page alone.
         const following = slices[index + 1];
         return following === undefined ||
           (detail.headSha !== undefined && detail.headSha === previous.headSha)
           ? { key: scopeKey, cursor, slices, headSha: detail.headSha }
-          : { ...previous, cursor: following.cursor, rereading: {} };
+          : { ...previous, cursor: following.cursor, rereading: { headSha: detail.headSha } };
       }
       // A page that came back different means the diff moved under the review. The slices
       // after it go with the replacement: their cursors were positions in the old diff.
@@ -490,7 +511,7 @@ function PullRequestCodeTab({
         headSha: detail.headSha,
       };
     });
-  }, [cursor, detail.headSha, diffData, rereading, scopeKey]);
+  }, [cursor, detail.headSha, diffData, rereading, restart, scopeKey]);
   const reviewKey = referenceKey;
   const pendingComments = usePendingReviewComments(reference);
   const addComment = usePullRequestReviewStore((store) => store.addComment);
@@ -604,10 +625,10 @@ function PullRequestCodeTab({
     setSliceState((previous) => ({
       ...(previous.key === scopeKey ? previous : { key: scopeKey, slices: NO_SLICES }),
       cursor: null,
-      rereading: {},
+      rereading: { headSha: detail.headSha },
     }));
     refreshFilesViewed();
-  }, [refreshToken, scopeKey, refreshFilesViewed]);
+  }, [refreshToken, scopeKey, refreshFilesViewed, detail.headSha]);
   const nextCursor = loadedSlices.at(-1)?.nextCursor ?? null;
   // What a slice withheld: the host declining to inline part of it, or a patch the viewer could
   // not structure and so dropped. Neither says anything about there being more to fetch.
@@ -741,9 +762,22 @@ function PullRequestCodeTab({
     [commit, threadsByPath, draft, draftFile, files, pendingComments, placedThreadIds],
   );
 
+  const [hideViewed, setHideViewed] = useSessionChoice("pull-request:hide-viewed", false);
+  // Keep the full set for counts and comment anchors. An open draft must
+  // remain reachable even if another computer marks its file viewed.
+  const filtering = filesViewedEnabled && hideViewed;
+  const visibleFiles = useMemo(
+    () =>
+      filtering
+        ? annotatedFiles.filter(
+            ({ path, fileDiff }) => fileDiff === draftFile || !isFileViewed(path),
+          )
+        : annotatedFiles,
+    [annotatedFiles, draftFile, filtering, isFileViewed],
+  );
   const items = useMemo<CodeViewDiffItem<ReviewAnnotationGroup>[]>(
     () =>
-      annotatedFiles.map(({ fileKey, path, fileDiff, annotations, annotationsVersion }) => {
+      visibleFiles.map(({ fileKey, path, fileDiff, annotations, annotationsVersion }) => {
         const collapsed = isFileDiffCollapsed(path, effectiveFoldOverride, toggledFiles);
         // Ticking a file that is already folded changes no fold, so without this the box on
         // screen would keep saying the opposite of what the count says.
@@ -760,7 +794,7 @@ function PullRequestCodeTab({
         };
       }),
     [
-      annotatedFiles,
+      visibleFiles,
       filesViewedEnabled,
       effectiveFoldOverride,
       isFileViewed,
@@ -800,18 +834,26 @@ function PullRequestCodeTab({
     [items],
   );
   const allFilesCollapsed = areAllDiffFilesCollapsed(fileKeys, collapsedFileKeys);
-  const fileTreeEntries = useMemo(() => diffFileTreeEntries(files), [files]);
+  const treeFiles = useMemo(
+    () => (filtering ? visibleFiles.map(({ fileDiff }) => fileDiff) : files),
+    [files, filtering, visibleFiles],
+  );
+  const fileTreeEntries = useMemo(() => diffFileTreeEntries(treeFiles), [treeFiles]);
 
   // A failed slice must not be asked for again on its own. The files already loaded keep the
   // sentinel on screen, so re-arming it after a failure would request the same slice forever.
   const canLoadNextSlice =
+    !restart &&
+    rereading === undefined &&
     nextCursor !== null &&
     nextCursor !== cursor &&
     !diffQuery.isPending &&
     diffQuery.error === null;
   const loadNextSlice = useCallback(() => {
     if (nextCursor === null) return;
-    setSliceState((previous) => ({ ...previous, cursor: nextCursor }));
+    setSliceState((previous) =>
+      previous.rereading ? previous : { ...previous, cursor: nextCursor },
+    );
   }, [nextCursor]);
 
   // The sentinel is held as state rather than a ref because the viewer mounts its own footer:
@@ -889,6 +931,10 @@ function PullRequestCodeTab({
   const answeredReveal = useRef<number | null>(null);
   useEffect(() => {
     if (revealRequest === null || answeredReveal.current === revealRequest.nonce) return;
+    if (filtering && isFileViewed(revealRequest.path)) {
+      setHideViewed(false);
+      return;
+    }
     if (!items.some((item) => resolveFileDiffPath(item.fileDiff) === revealRequest.path)) {
       // The reader is not scrolling toward it, so the sentinel would never ask for its slice.
       if (canLoadNextSlice) loadNextSlice();
@@ -896,7 +942,16 @@ function PullRequestCodeTab({
     }
     answeredReveal.current = revealRequest.nonce;
     revealFile(revealRequest.path);
-  }, [canLoadNextSlice, items, loadNextSlice, revealFile, revealRequest]);
+  }, [
+    canLoadNextSlice,
+    filtering,
+    isFileViewed,
+    items,
+    loadNextSlice,
+    revealFile,
+    revealRequest,
+    setHideViewed,
+  ]);
 
   const toggleAllFiles = () => {
     // Held as an override of the default rather than as the file keys on screen: a diff that is
@@ -983,10 +1038,14 @@ function PullRequestCodeTab({
   // update), which is the jank this file is otherwise clean of.
   const renderCodeViewFooter = useCallback(
     () =>
-      // Only while something is still owed. A finished diff whose query fails on a later
-      // refresh — a reconnect re-runs every one of them — is whole on screen already, and
-      // saying otherwise sends the reader looking for files that are all there.
-      nextCursor === null ? null : (
+      // During a refresh the cursor belongs to the old diff. Show failures above the files.
+      nextCursor === null ? (
+        items.length === 0 ? (
+          <p role="status" className="px-4 py-5 text-sm text-muted-foreground">
+            All files viewed.
+          </p>
+        ) : null
+      ) : rereading !== undefined ? null : (
         <div
           ref={setSentinel}
           className="flex items-center justify-center gap-2 py-2 text-xs text-muted-foreground"
@@ -994,7 +1053,7 @@ function PullRequestCodeTab({
           {diffQuery.error !== null ? (
             <>
               <span>The rest of this diff could not be loaded.</span>
-              <Button size="xs" variant="outline" onClick={() => diffQuery.refresh()}>
+              <Button size="xs" variant="outline" onClick={diffQuery.refresh}>
                 Try again
               </Button>
             </>
@@ -1003,7 +1062,7 @@ function PullRequestCodeTab({
           ) : null}
         </div>
       ),
-    [nextCursor, diffQuery.error, diffQuery.isPending, diffQuery.refresh],
+    [nextCursor, rereading, items.length, diffQuery.error, diffQuery.isPending, diffQuery.refresh],
   );
 
   const renderHeaderPrefix = useCallback(
@@ -1584,7 +1643,31 @@ function PullRequestCodeTab({
             </TooltipPopup>
           </Tooltip>
         ) : null}
-        {fileKeys.length > 0 ? (
+        {filesViewedEnabled && files.length > 0 ? (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Toggle
+                  aria-label="Hide viewed files"
+                  variant="ghost"
+                  size="sm"
+                  pressed={hideViewed}
+                  onPressedChange={(pressed) => {
+                    place.discard();
+                    setSelectedLines(null);
+                    setHideViewed(pressed);
+                  }}
+                />
+              }
+            >
+              <EyeOffIcon className="size-3.5" />
+            </TooltipTrigger>
+            <TooltipPopup side="top">
+              {hideViewed ? "Show viewed files" : "Hide viewed files"}
+            </TooltipPopup>
+          </Tooltip>
+        ) : null}
+        {files.length > 0 ? (
           <Tooltip>
             <TooltipTrigger
               render={
@@ -1607,11 +1690,29 @@ function PullRequestCodeTab({
       </div>
     </div>
   );
+  const refreshFailure =
+    rereading !== undefined && loadedSlices.length > 0 && diffQuery.error !== null ? (
+      <FileSurfaceNotice>
+        <div className="flex items-center justify-between gap-2">
+          <span>{diffQuery.error} This diff may be out of date.</span>
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={diffQuery.isPending}
+            onClick={diffQuery.refresh}
+          >
+            Try again
+          </Button>
+        </div>
+      </FileSurfaceNotice>
+    ) : null;
+
   // The toolbar rides above every branch below, not just the one with a patch in it: a commit
   // whose diff is empty or unreadable still needs the scope dropdown that got the reader there.
   const withToolbar = (body: ReactNode) => (
     <div className="flex h-full min-h-0 flex-col">
       {toolbar}
+      {refreshFailure}
       <div ref={scrollerRef} className="min-h-0 flex-1 overflow-auto">
         {body}
       </div>
@@ -1653,7 +1754,7 @@ function PullRequestCodeTab({
     );
   }
 
-  if (items.length === 0 && nextCursor === null) {
+  if (files.length === 0 && nextCursor === null) {
     return withToolbar(
       <p className="px-4 py-5 text-sm text-muted-foreground">
         {commit === null
@@ -1691,6 +1792,7 @@ function PullRequestCodeTab({
   return (
     <div className="flex h-full min-h-0 flex-col">
       {toolbar}
+      {refreshFailure}
       {/* Above the code, closed, and counted: these belong to the change rather than to any
             line of it, and in the stream they read as cards dropped into the patch. */}
       {orphanFiles.size > 0 ? (
@@ -1824,11 +1926,13 @@ function PullRequestCodeTab({
             <DiffFileTree
               ariaLabel={`Pull request #${detail.number} files`}
               entries={fileTreeEntries}
+              // The same for one commit as for the whole change.
+              foldersKey={`pull-request:${environmentId}:${referenceKey}`}
               onSelectFile={revealFile}
               // The tree lists only what has arrived; a footer says so while the diff is still
               // paging, and lets the reader pull the rest in without scrolling for it.
               footer={
-                nextCursor === null ? null : (
+                nextCursor === null || rereading !== undefined ? null : (
                   <div className="shrink-0 border-t border-border/60 p-2">
                     <Button
                       type="button"

@@ -6,7 +6,6 @@ import {
   type ProviderAuthStartInput,
   type ProviderAuthState,
   type ProviderInstanceId,
-  type ProviderSessionId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -17,9 +16,9 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
-import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
 
 export type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
@@ -73,10 +72,10 @@ export class ProviderAuthService extends Context.Service<
 
 export const makeProviderAuthService = Effect.gen(function* () {
   const registry = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
-  const projections = yield* ProjectionStore.ProjectionStoreV2;
   const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
   const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
   const scope = yield* Scope.Scope;
+  const agentScope = yield* AgentScope;
   const credentialChanges = yield* Semaphore.make(1);
 
   const getController = Effect.fn("ProviderAuthService.getController")(function* (
@@ -96,27 +95,22 @@ export const makeProviderAuthService = Effect.gen(function* () {
     return instance.auth;
   });
 
-  /** The instance and every other one that uses the same sign-in. */
-  const sharedInstanceIds = (
+  /** Every other instance that uses the same sign-in. */
+  const peersOf = (
     instanceId: ProviderInstanceId,
     binding: ProviderAuthController["credentialBinding"],
   ) =>
-    binding === undefined
-      ? Effect.succeed([instanceId])
-      : registry.listInstances.pipe(
-          Effect.map((instances) => [
-            ...new Set([
-              instanceId,
-              ...instances
-                .filter(
-                  (instance) =>
-                    instance.auth?.credentialBinding?.key === binding.key &&
-                    instance.auth.credentialBinding.owner === binding.owner,
-                )
-                .map((instance) => instance.instanceId),
-            ]),
-          ]),
-        );
+    registry.listInstances.pipe(
+      Effect.map((instances) =>
+        instances.filter(
+          (instance) =>
+            binding !== undefined &&
+            instance.instanceId !== instanceId &&
+            instance.auth?.credentialBinding?.key === binding.key &&
+            instance.auth.credentialBinding.owner === binding.owner,
+        ),
+      ),
+    );
 
   /**
    * A finished sign-in is the proof that the account works again. Without this, a program that
@@ -128,7 +122,8 @@ export const makeProviderAuthService = Effect.gen(function* () {
   ) {
     if (Option.isNone(providerRegistry)) return;
     const providers = providerRegistry.value;
-    const affected = new Set(yield* sharedInstanceIds(instanceId, binding));
+    const peers = yield* peersOf(instanceId, binding);
+    const affected = new Set([instanceId, ...peers.map((peer) => peer.instanceId)]);
     yield* Effect.forEach(
       (yield* providers.getProviders).filter(
         (provider) =>
@@ -154,74 +149,44 @@ export const makeProviderAuthService = Effect.gen(function* () {
       Effect.forkIn(scope),
     );
 
-  // Native sessions may still belong to the previous provider after the
-  // selected model changes. Read session bindings, not the selected model,
-  // when invalidating credentials for sign-in or sign-out.
+  /**
+   * Ends every program that runs on this sign-in, whichever chats it serves: also one that is
+   * starting, and one that goes on after all its chats were settled.
+   */
   const stopSessions = Effect.fn("ProviderAuthService.stopSessions")(function* (
     instanceId: ProviderInstanceId,
     binding: ProviderAuthController["credentialBinding"],
+    signingOut = false,
   ) {
-    const failure = (detail: string) =>
-      new ProviderSetupError({ instanceId, operation: "stopSessions", detail });
-    const affectedIds = new Set(yield* sharedInstanceIds(instanceId, binding));
-    const threadIds = yield* projections
-      .getRecoveryThreadIds("runtime")
-      .pipe(
-        Effect.mapError(() => failure("Could not read the provider's active sessions. Try again.")),
+    yield* Effect.gen(function* () {
+      yield* providerSessions.closeInstance(instanceId);
+      // Asked again for each step: another account can change its sign-in while sessions stop.
+      yield* Effect.forEach(
+        yield* peersOf(instanceId, binding),
+        (peer) => providerSessions.closeInstance(peer.instanceId),
+        { concurrency: "unbounded", discard: true },
       );
-    const released = new Set<ProviderSessionId>();
+    }).pipe(
+      Effect.mapError(
+        () =>
+          new ProviderSetupError({
+            instanceId,
+            operation: "stopSessions",
+            detail: "Could not stop all sessions for this provider. Try again.",
+          }),
+      ),
+    );
     yield* Effect.forEach(
-      threadIds,
-      (threadId) =>
-        projections.getThreadRecords(threadId, ["providerSessions"]).pipe(
-          Effect.flatMap((projection) =>
-            Effect.forEach(
-              projection.providerSessions.filter(
-                (session) =>
-                  affectedIds.has(session.providerInstanceId) &&
-                  session.status !== "stopped" &&
-                  session.status !== "error" &&
-                  !released.has(session.id),
-              ),
-              (session) =>
-                Effect.gen(function* () {
-                  if (session.providerInstanceId !== instanceId) {
-                    const current = yield* registry.getInstance(session.providerInstanceId);
-                    if (
-                      !binding ||
-                      current?.auth?.credentialBinding?.key !== binding.key ||
-                      current.auth.credentialBinding.owner !== binding.owner
-                    )
-                      return;
-                  }
-                  yield* providerSessions
-                    .release({
-                      providerSessionId: session.id,
-                      reason: "manual_shutdown",
-                      detail: "Provider sign-in changed.",
-                    })
-                    .pipe(Effect.tap(() => Effect.sync(() => released.add(session.id))));
-                }),
-              { discard: true },
-            ),
-          ),
-          Effect.mapError(() =>
-            failure("Could not stop all sessions for this provider. Try again."),
-          ),
-        ),
+      yield* peersOf(instanceId, binding),
+      (peer) => peer.auth?.invalidate ?? Effect.void,
       { discard: true },
     );
-    if (binding) {
-      yield* Effect.forEach(
-        (yield* registry.listInstances).filter(
-          (instance) =>
-            instance.instanceId !== instanceId &&
-            affectedIds.has(instance.instanceId) &&
-            instance.auth?.credentialBinding?.key === binding.key &&
-            instance.auth.credentialBinding.owner === binding.owner,
-        ),
-        (instance) => instance.auth?.invalidate ?? Effect.void,
-        { discard: true },
+    if (signingOut) {
+      const peers = yield* peersOf(instanceId, binding);
+      yield* (
+        agentScope.endLeft?.({
+          instanceIds: [instanceId, ...peers.map((peer) => peer.instanceId)],
+        }) ?? Effect.void
       );
     }
   });
@@ -231,17 +196,8 @@ export const makeProviderAuthService = Effect.gen(function* () {
     operation: "start" | "logout",
     auth: ProviderAuthController,
   ) {
-    const binding = auth.credentialBinding;
-    if (!binding) return;
-    const instances = yield* registry.listInstances;
-    for (const instance of instances) {
-      if (
-        instance.instanceId !== instanceId &&
-        instance.auth?.credentialBinding?.key === binding.key &&
-        instance.auth.credentialBinding.owner === binding.owner &&
-        instance.auth.isChangingCredentials &&
-        (yield* instance.auth.isChangingCredentials)
-      ) {
+    for (const peer of yield* peersOf(instanceId, auth.credentialBinding)) {
+      if (peer.auth?.isChangingCredentials && (yield* peer.auth.isChangingCredentials)) {
         return yield* new ProviderSetupError({
           instanceId,
           operation,
@@ -323,7 +279,7 @@ export const makeProviderAuthService = Effect.gen(function* () {
         Effect.gen(function* () {
           const auth = yield* getController(input.instanceId, "logout");
           yield* checkSharedBinding(input.instanceId, "logout", auth);
-          return yield* auth.logout(stopSessions(input.instanceId, auth.credentialBinding));
+          return yield* auth.logout(stopSessions(input.instanceId, auth.credentialBinding, true));
         }),
       );
     }),
@@ -352,7 +308,7 @@ export const makeProviderAuthService = Effect.gen(function* () {
             const auth = yield* getController(input.instanceId, "logout");
             if (!auth.isLogoutPrompt?.(input.text, input.hasAttachments)) return false;
             yield* checkSharedBinding(input.instanceId, "logout", auth);
-            yield* auth.logout(stopSessions(input.instanceId, auth.credentialBinding));
+            yield* auth.logout(stopSessions(input.instanceId, auth.credentialBinding, true));
             return true;
           }),
         );

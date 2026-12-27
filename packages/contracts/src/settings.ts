@@ -12,6 +12,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Duration from "effect/Duration";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import {
   ForwardCompatibleNullable,
@@ -57,6 +58,7 @@ import {
   DisabledSkills,
   DisabledSkillsProjectOverride,
   McpServerConfig,
+  McpServerName,
   validMcpServerNames,
   McpServerProjectOverrides,
   McpServers,
@@ -639,6 +641,8 @@ export interface ProviderSettingsFormAnnotation {
   readonly placeholder?: string | undefined;
   readonly hidden?: boolean | undefined;
   readonly clearWhenEmpty?: "omit" | "persist" | undefined;
+  /** The text names a folder: a relative one would depend on where the server was started. */
+  readonly folder?: boolean | undefined;
   /** Choices for a `select` control. The first entry is the default. */
   readonly options?: ReadonlyArray<ProviderSettingsFormOption> | undefined;
   /** Shows the field only while the named select field holds one of these values. */
@@ -724,6 +728,7 @@ export const CodexSettings = makeProviderSettingsSchema(
         description: "Custom Codex home and config directory.",
         providerSettingsForm: {
           placeholder: "~/.codex",
+          folder: true,
           clearWhenEmpty: "omit",
         },
       }),
@@ -736,6 +741,7 @@ export const CodexSettings = makeProviderSettingsSchema(
           "Account-specific Codex home. Keeps auth.json separate while sharing state from CODEX_HOME.",
         providerSettingsForm: {
           placeholder: "~/.codex-t3/personal",
+          folder: true,
           clearWhenEmpty: "omit",
         },
       }),
@@ -782,7 +788,7 @@ export const ClaudeSettings = makeProviderSettingsSchema(
         title: "CLAUDE_CONFIG_DIR path",
         description:
           "Custom Claude home and config directory. Keeps .claude.json and .claude separate.",
-        providerSettingsForm: { placeholder: "~/.claude", clearWhenEmpty: "omit" },
+        providerSettingsForm: { placeholder: "~/.claude", clearWhenEmpty: "omit", folder: true },
       }),
     ),
     shareMainFolder: Schema.Boolean.pipe(
@@ -1841,6 +1847,8 @@ export const ServerSettingsOperation = Schema.Literals([
   "normalize",
   "check-exists",
   "create-provider-instance",
+  "edit-provider-instance",
+  "edit-device-host",
   "read-file",
   "read-provider-history",
   "read-project-settings",
@@ -1879,6 +1887,10 @@ export class ServerSettingsError extends Schema.TaggedError<ServerSettingsError>
         return `The settings in ${this.settingsPath} could not be read. Correct that file, or move it away to start with the defaults.`;
       case "create-provider-instance":
         return `There is already a provider with the id ${this.providerInstanceId}.`;
+      case "edit-provider-instance":
+        return "This provider changed in another window. Check its settings and try again.";
+      case "edit-device-host":
+        return "This device host changed. Check the latest hosts before trying again.";
       case "read-secret":
         return `${key} could not be read. Enter it again in Settings.`;
       case "write-secret":
@@ -1913,6 +1925,8 @@ const ModelSelectionPatch = Schema.Struct({
   model: Schema.optionalKey(TrimmedNonEmptyString),
   options: Schema.optionalKey(ProviderOptionSelections),
 });
+
+const WorktreeRuleKeys = Schema.Array(Schema.Literals(Struct.keys(WorktreeCleanupRules.fields)));
 
 export const ServerSettingsPatch = Schema.Struct({
   workflowsBeta: Schema.optionalKey(Schema.Boolean),
@@ -2005,11 +2019,8 @@ export const ServerSettingsPatch = Schema.Struct({
     Schema.Struct({ mode: RuntimeMode, projectId: Schema.optionalKey(ProjectId) }),
   ),
   /**
-   * Per-project entry replacement: each entry replaces that project's whole
-   * override set and `null` removes it. Clearing one override means resending
-   * the entry without that key. Per-key null cannot express "clear" for the
-   * keys whose value type is itself nullable, and clients always hold the
-   * current entry from the last settings snapshot.
+   * Without projectSettingsOverrideKeys, each entry replaces that project's
+   * whole override set and `null` removes it. A null field can be a real choice.
    *
    * Omitting `providerInstances`, `mcpServers` or `disabledSkills` preserves the stored
    * map so an older client can edit other fields. An explicit empty map clears it.
@@ -2017,10 +2028,37 @@ export const ServerSettingsPatch = Schema.Struct({
   projectSettingsOverrides: Schema.optionalKey(
     Schema.Record(ProjectId, Schema.NullOr(ProjectSettingsOverrides)),
   ),
+  /**
+   * Limit each project edit to these fields. A missing field resets it, even
+   * when the whole entry is null. Clients still send full entries for older servers.
+   */
+  projectSettingsOverrideKeys: Schema.optionalKey(
+    Schema.Array(Schema.Literals([...PROJECT_SCOPED_SERVER_SETTING_KEYS, "providerInstances"])),
+  ),
+  /** Edit these rules only while the project still has a custom cleanup policy. */
+  projectWorktreeRuleKeys: Schema.optionalKey(WorktreeRuleKeys),
+  /** In a mixed group, only these checkouts already had a custom policy. */
+  projectWorktreeRuleKeysByProject: Schema.optionalKey(Schema.Record(ProjectId, WorktreeRuleKeys)),
+  /** The writing style and template rows share a single project override. */
+  projectWritingStyleKeys: Schema.optionalKey(
+    Schema.Array(Schema.Literals(Struct.keys(SourceControlWritingStyleSettings.fields))),
+  ),
+  /** Limit a project's provider override edit or reset to this account. */
+  projectProviderInstanceId: Schema.optionalKey(ProviderInstanceId),
+  /** A project editor changes one server, possibly under a new name. */
+  projectMcpServerEdit: Schema.optionalKey(
+    Schema.Struct({
+      name: McpServerName,
+      from: Schema.optionalKey(McpServerName),
+      only: Schema.optionalKey(Schema.Literals(["enabled", "transport", "none", "inherited"])),
+    }),
+  ),
   enableAgentDeviceAccess: Schema.optionalKey(Schema.Boolean),
   enableDeviceSupport: Schema.optionalKey(Schema.Boolean),
   deviceOnboardingCompleted: Schema.optionalKey(Schema.Boolean),
   deviceHosts: Schema.optionalKey(SshDeviceHostConfigs),
+  /** The host list shown when the editor or removal question opened on this computer. */
+  expectedDeviceHosts: Schema.optionalKey(SshDeviceHostConfigs),
   sidebarAutoSettleAfterDays: Schema.optionalKey(Schema.NullOr(SidebarAutoSettleAfterDays)),
   sidebarAutoSettleKeepPullRequests: Schema.optionalKey(Schema.Boolean),
   sidebarAutoSettleOnMerge: Schema.optionalKey(Schema.Boolean),
@@ -2055,6 +2093,10 @@ export const ServerSettingsPatch = Schema.Struct({
       profile: Schema.optionalKey(BackgroundActivityProfileSelection),
       baseProfile: Schema.optionalKey(BackgroundActivityProfile),
       overrides: Schema.optionalKey(BackgroundActivityOverrides),
+      /** Apply only this edit. Older computers still receive the full profile. */
+      edit: Schema.optionalKey(
+        Schema.Literals(["baseProfile", ...Struct.keys(BackgroundActivityOverrides.fields)]),
+      ),
     }),
   ),
   automaticGitFetchInterval: Schema.optionalKey(Schema.DurationFromMillis),
@@ -2125,29 +2167,106 @@ export const ServerSettingsPatch = Schema.Struct({
   ),
   remoteLinks: Schema.optionalKey(Schema.Boolean),
   /**
-   * Each entry replaces one server; `null` removes it. Credential fields hold references.
+   * Full entries replace one server and `null` removes it. Editors send the full entry for
+   * older servers and name the part they changed for servers that can merge it.
    */
   mcpServers: Schema.optionalKey(
-    Schema.Record(Schema.String, Schema.NullOr(McpServerConfig)).check(validMcpServerNames),
+    Schema.Record(
+      Schema.String,
+      Schema.NullOr(
+        Schema.Struct({
+          ...McpServerConfig.fields,
+          from: Schema.optionalKey(McpServerName),
+          only: Schema.optionalKey(Schema.Literals(["enabled", "transport", "none", "new"])),
+        }),
+      ),
+    ).check(validMcpServerNames),
   ),
   disabledSkills: Schema.optionalKey(DisabledSkills),
+  /** Only this skill changed. Older servers still receive the complete list. */
+  disabledSkillName: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 
+/** Whether a project's settings override carries any project-owned MCP server command/URL. */
+function hasOwnedProjectMcpServer(overrides: ProjectSettingsOverrides | null | undefined): boolean {
+  return Object.values(overrides?.mcpServers ?? {}).some(
+    (server) => server.transport !== undefined,
+  );
+}
+
+/**
+ * Whether a settings patch creates, modifies, renames, disables, or removes a project-owned MCP
+ * server (or replaces/clears a project's `mcpServers` map). Switching an inherited server on or
+ * off (`only: "inherited"`, no `from`, and not touching a project-owned server) stays a setting.
+ */
+function changesProjectMcpServers(
+  patch: ServerSettingsPatch,
+  current?: Pick<ServerSettings, "projectSettingsOverrides">,
+): boolean {
+  const overrides = patch.projectSettingsOverrides;
+  if (!overrides) return false;
+  const entries = Object.entries(overrides);
+  if (entries.some(([, entry]) => hasOwnedProjectMcpServer(entry))) return true;
+  const keys = patch.projectSettingsOverrideKeys;
+  const mcpEdit = patch.projectMcpServerEdit;
+  if (keys !== undefined) {
+    if (!keys.includes("mcpServers")) return false;
+    if (mcpEdit === undefined) return true;
+    if (mcpEdit.from !== undefined || mcpEdit.only !== "inherited") return true;
+    return entries.some(
+      ([projectId]) =>
+        current?.projectSettingsOverrides[projectId as ProjectId]?.mcpServers?.[mcpEdit.name]
+          ?.transport !== undefined,
+    );
+  }
+  return entries.some(([projectId, entry]) => {
+    const saved = current?.projectSettingsOverrides[projectId as ProjectId];
+    if (!hasOwnedProjectMcpServer(saved)) return false;
+    if (entry === null) return true;
+    if (entry?.mcpServers === undefined) return false;
+    return Object.entries(saved?.mcpServers ?? {}).some(
+      ([name, server]) =>
+        server.transport !== undefined &&
+        JSON.stringify(entry.mcpServers?.[name]) !== JSON.stringify(server),
+    );
+  });
+}
+
 /** The host runs saved project scripts, some without anyone asking: on worktree creation and on settle. */
-function carriesProjectScripts(patch: ServerSettingsPatch): boolean {
-  return (
-    patch.defaultProjectScripts !== undefined ||
-    Object.values(patch.projectScriptOverrides ?? {}).some((scripts) => scripts !== null) ||
-    Object.values(patch.projectSettingsOverrides ?? {}).some(
-      (overrides) => overrides?.defaultProjectScripts !== undefined,
+function carriesProjectScripts(
+  patch: ServerSettingsPatch,
+  current?: Pick<ServerSettings, "projectSettingsOverrides" | "projectScriptOverrides">,
+): boolean {
+  if (patch.defaultProjectScripts !== undefined) return true;
+  if (
+    Object.entries(patch.projectScriptOverrides ?? {}).some(
+      ([projectId, scripts]) =>
+        scripts !== null || current?.projectScriptOverrides?.[projectId as ProjectId] !== undefined,
     )
+  ) {
+    return true;
+  }
+  const keys = patch.projectSettingsOverrideKeys;
+  const entries = Object.entries(patch.projectSettingsOverrides ?? {});
+  if (keys !== undefined) {
+    return (
+      keys.includes("defaultProjectScripts") ||
+      entries.some(([, overrides]) => overrides?.defaultProjectScripts !== undefined)
+    );
+  }
+  return entries.some(
+    ([projectId, overrides]) =>
+      overrides?.defaultProjectScripts !== undefined ||
+      current?.projectSettingsOverrides[projectId as ProjectId]?.defaultProjectScripts !==
+        undefined,
   );
 }
 
 /** A mixed settings patch must be authorized for every configuration domain it changes. */
 export function requiredScopesForServerSettingsPatch(
   patch: ServerSettingsPatch,
+  current?: Pick<ServerSettings, "projectSettingsOverrides" | "projectScriptOverrides">,
 ): ReadonlyArray<AuthEnvironmentScope> {
   let changesProviders = false;
   let changesSettings = false;
@@ -2171,11 +2290,7 @@ export function requiredScopesForServerSettingsPatch(
     }
   }
   // A project's own server is a command too. Switching an inherited one on or off is a setting.
-  if (
-    Object.values(patch.projectSettingsOverrides ?? {}).some((entry) =>
-      Object.values(entry?.mcpServers ?? {}).some((server) => server.transport !== undefined),
-    )
-  ) {
+  if (changesProjectMcpServers(patch, current)) {
     changesProviders = true;
   }
   return [
@@ -2183,7 +2298,7 @@ export function requiredScopesForServerSettingsPatch(
     ...(changesProviders ? [AuthProvidersManageScope] : []),
     ...(changesAccess ? [AuthAccessWriteScope] : []),
     // Saving a script is choosing a command for the host to run, wherever the patch carries it.
-    ...(carriesProjectScripts(patch) ? [AuthOrchestrationOperateScope] : []),
+    ...(carriesProjectScripts(patch, current) ? [AuthOrchestrationOperateScope] : []),
   ];
 }
 

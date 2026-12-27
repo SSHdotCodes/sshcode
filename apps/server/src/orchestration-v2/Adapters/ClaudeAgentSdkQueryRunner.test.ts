@@ -879,6 +879,25 @@ const openFakeCli = (cli: string) =>
   });
 
 describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI process", () => {
+  it.effect("does not treat a requested force stop as a possible OOM", () =>
+    Effect.gen(function* () {
+      const finished = yield* Deferred.make<NodeJS.Signals | null>();
+      const child = spawnClaudeProcessGroup(
+        {
+          command: "/bin/sh",
+          args: ["-c", "read line"],
+          cwd: process.cwd(),
+          env: process.env,
+          signal: new AbortController().signal,
+        },
+        (signal) => Deferred.doneUnsafe(finished, Effect.succeed(signal)),
+      );
+      child.kill("SIGKILL");
+      assert.isNull(yield* Deferred.await(finished));
+      assert.equal(child.signalCode, "SIGKILL");
+    }),
+  );
+
   // A native cwd makes libuv wait for chdir, which a hung mount stalls with the whole server.
   it.effect("enters the cwd in the child, so a missing one fails the CLI and not the spawn", () =>
     Effect.gen(function* () {

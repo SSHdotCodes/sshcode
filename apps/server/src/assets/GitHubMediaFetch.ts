@@ -138,7 +138,13 @@ export const githubMediaResponse = Effect.fn("GitHubMediaFetch.githubMediaRespon
       remainingSeconds > 0 ? `private, max-age=${remainingSeconds}` : "private, no-store",
     "x-content-type-options": "nosniff",
   };
-  if (response === null) return HttpServerResponse.empty({ status: 502, headers });
+  // A refusal can change on the next try, even while the same link is still good.
+  const failure = (status: number) =>
+    HttpServerResponse.empty({
+      status,
+      headers: { ...headers, "cache-control": "private, no-store" },
+    });
+  if (response === null) return failure(502);
   if (response.status === 304) {
     for (const name of FORWARDED_304_RESPONSE_HEADERS) {
       const value = response.headers[name];
@@ -150,10 +156,7 @@ export const githubMediaResponse = Effect.fn("GitHubMediaFetch.githubMediaRespon
   // It carries none of the upstream entity headers: a `content-length` with no body behind it
   // holds the connection open until the browser gives up on it.
   if (response.status >= 400) {
-    return HttpServerResponse.empty({
-      status: response.status >= 500 ? 502 : response.status,
-      headers,
-    });
+    return failure(response.status >= 500 ? 502 : response.status);
   }
   // Only pictures and recordings leave this origin, and never on GitHub's word alone: the raw
   // host labels every committed binary `application/octet-stream`, so the name decides those.
@@ -163,7 +166,7 @@ export const githubMediaResponse = Effect.fn("GitHubMediaFetch.githubMediaRespon
     ? upstreamType
     : Option.getOrElse(Mime.getType(githubMediaFileName(asset.url)), () => "").toLowerCase();
   if (!MEDIA_CONTENT_TYPE_PATTERN.test(contentType)) {
-    return HttpServerResponse.empty({ status: 415, headers });
+    return failure(415);
   }
   for (const name of FORWARDED_RESPONSE_HEADERS) {
     const value = response.headers[name];

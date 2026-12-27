@@ -112,4 +112,41 @@ describe("paired composers", () => {
       expect(yield* fs.readFileString(file)).toBe("{");
     }).pipe(Effect.provide(testLayer)),
   );
+  it.effect("forgets deleted chat drafts on disk and notifies subscribers", () =>
+    Effect.gen(function* () {
+      const svc = yield* open;
+      const keep = ThreadId.make("keep");
+      const dropA = ThreadId.make("drop-a");
+      const dropB = ThreadId.make("drop-b");
+      yield* svc.write({ target: keep, text: "still here", base: "" });
+      yield* svc.write({ target: dropA, text: "secret a", base: "" });
+      yield* svc.write({ target: dropB, text: "secret b", base: "" });
+      const ready = yield* Deferred.make<void>();
+      const events = yield* svc.subscribe().pipe(
+        Stream.tap(() => Deferred.succeed(ready, undefined)),
+        Stream.take(3),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* Deferred.await(ready);
+      yield* svc.forget([dropA]);
+      yield* svc.forget([dropB, ThreadId.make("missing")]);
+      expect(Array.from(yield* Fiber.join(events))).toEqual([
+        {
+          type: "snapshot",
+          drafts: [
+            { target: keep, text: "still here" },
+            { target: dropA, text: "secret a" },
+            { target: dropB, text: "secret b" },
+          ],
+        },
+        { type: "change", draft: { target: dropA, text: "" } },
+        { type: "change", draft: { target: dropB, text: "" } },
+      ]);
+      expect(yield* snapshot(yield* open)).toEqual({
+        type: "snapshot",
+        drafts: [{ target: keep, text: "still here" }],
+      });
+    }).pipe(Effect.provide(testLayer)),
+  );
 });

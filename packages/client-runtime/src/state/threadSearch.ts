@@ -16,6 +16,7 @@ import {
 } from "@t3tools/shared/threadSearch";
 import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
 import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
+import { displayThreadTitle } from "../privacy.ts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -84,8 +85,10 @@ export function threadSearchContextTerms(
   // Project names count only for a real repository: "No project" and its
   // scratch folder are shared by every scratch chat.
   const repository = project?.repositoryIdentity ? project : undefined;
+  const displayTitle = displayThreadTitle(thread.title);
   return [
-    thread.title,
+    displayTitle,
+    displayTitle !== thread.title ? thread.title : undefined,
     worktree ? threadSearchFolderName(worktree) : undefined,
     thread.branch,
     repository?.title,
@@ -206,6 +209,26 @@ export function withLoadedMoves(
   });
 }
 
+/** A whole title outranks a newer, longer title with the same words, in either order. */
+export function makeChatTitleStrength(query: string) {
+  const strength = makeThreadSearchTitleStrength(query);
+  const words = (text: string): string[] =>
+    text
+      .normalize("NFD")
+      .replace(/\p{M}/gu, "")
+      .toLowerCase()
+      .match(/[\p{L}\p{N}]+/gu) ?? [];
+  const terms = [...new Set(words(query))];
+  return (title: string) => {
+    const parts = words(title);
+    const whole =
+      terms.length > 0 &&
+      parts.length === terms.length &&
+      terms.every((term) => parts.includes(term));
+    return strength(title) + Number(whole);
+  };
+}
+
 export function mergeThreadSearchResults<T, R>(input: {
   readonly query: string;
   readonly threads: ReadonlyArray<T>;
@@ -219,7 +242,7 @@ export function mergeThreadSearchResults<T, R>(input: {
   readonly fromMatch: (match: EnvironmentThreadSearchMatch) => R;
 }): Array<T | R> {
   const matchesContext = makeThreadSearchContextMatcher(input.query);
-  const titleStrength = makeThreadSearchTitleStrength(input.query);
+  const titleStrength = makeChatTitleStrength(input.query);
   const matches = new Map(input.matches.map((match) => [threadSearchMatchKey(match), match]));
   const rows: Array<
     ThreadSearchMoves & {
@@ -257,7 +280,9 @@ export function mergeThreadSearchResults<T, R>(input: {
       });
   }
   for (const [key, match] of matches) {
-    const titleMatches = match.title !== undefined && matchesContext(match.title);
+    const displayTitle = match.title ? displayThreadTitle(match.title) : "";
+    const titleMatches =
+      match.title !== undefined && (matchesContext(displayTitle) || matchesContext(match.title));
     const about = isThreadSearchMatchAbout(match) || titleMatches;
     rows.push({
       row: input.fromMatch(match),
@@ -265,7 +290,7 @@ export function mergeThreadSearchResults<T, R>(input: {
       about,
       literal: match.literal === true || titleMatches,
       matchStrength: about
-        ? Math.max(match.matchStrength ?? 0, 1 + titleStrength(match.title ?? ""))
+        ? Math.max(match.matchStrength ?? 0, 1 + titleStrength(displayTitle))
         : (match.matchStrength ?? 1),
       closeness: match.closeness,
       activityAt: match.activityAt ?? match.messageCreatedAt,

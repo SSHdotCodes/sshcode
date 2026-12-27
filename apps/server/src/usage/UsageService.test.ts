@@ -1815,6 +1815,66 @@ describe("UsageService", () => {
       }).pipe(Effect.scoped),
   );
 
+  it.effect("keeps errors in unrelated Devin and OpenCode accounts out of chat usage", () =>
+    Effect.gen(function* () {
+      const { home } = yield* setup;
+      const entries = (name: string, directory = name) => ({
+        [ProviderInstanceId.make("devin-" + name)]: {
+          driver: ProviderDriverKind.make("acpRegistry"),
+          config: { agentId: "devin" },
+          environment: [
+            { name: "XDG_DATA_HOME", value: NodePath.join(home, directory), sensitive: false },
+          ],
+        },
+        [ProviderInstanceId.make("opencode-" + name)]: {
+          driver: ProviderDriverKind.make("opencode"),
+          environment: [
+            { name: "OPENCODE_DATA_DIR", value: NodePath.join(home, directory), sensitive: false },
+          ],
+        },
+      });
+      const settings = {
+        providerInstances: {
+          ...entries("first"),
+          ...entries("second"),
+          ...entries("alias", "first"),
+        },
+      };
+      yield* Effect.promise(async () => {
+        const broken = NodePath.join(home, "second");
+        await NodeFSP.mkdir(NodePath.join(broken, "devin", "cli"), { recursive: true });
+        await NodeFSP.writeFile(NodePath.join(broken, "devin", "cli", "sessions.db"), "broken");
+        await NodeFSP.writeFile(NodePath.join(broken, "opencode.db"), "broken");
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* UsageService.make;
+        const read = (name: string) =>
+          service.readThreadRecordsFor({
+            instanceIds: new Set([
+              ProviderInstanceId.make("devin-" + name),
+              ProviderInstanceId.make("opencode-" + name),
+            ]),
+            awaitRefresh: true,
+          });
+        const first = yield* read("first");
+        assert.isFalse(first.partial);
+        assert.deepEqual(first.sources.map((s) => s.instanceId).sort(), [
+          "devin-first",
+          "opencode-first",
+        ]);
+        // Both homes already belong to the first instance, just as in a full scan.
+        assert.deepEqual((yield* read("alias")).sources, []);
+        const second = yield* read("second");
+        assert.isTrue(second.partial);
+        assert.deepEqual(second.sources.map((s) => s.instanceId).sort(), [
+          "devin-second",
+          "opencode-second",
+        ]);
+        yield* service.awaitPersisted;
+      }).pipe(Effect.provide(layerService({ prefix: "usage-scoped", home, settings })));
+    }).pipe(Effect.scoped),
+  );
+
   it.live("counts aliased OpenCode and Antigravity directories once", () =>
     Effect.gen(function* () {
       const { settings, home } = yield* setup;
@@ -2682,6 +2742,126 @@ describe("UsageService", () => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect(
+    "counts moved Muse and Grok logs once, including repeated calls with no prompt id",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-08-02T00:00:00Z"));
+        const { home, settings } = yield* setup;
+        const logs = (name: string) =>
+          [
+            NodePath.join(home, "data", "muse", "sessions", name, "events.jsonl"),
+            NodePath.join(home, "grok", "sessions", name, "updates.jsonl"),
+          ] as const;
+        const [muse, grok] = logs("first");
+        const [movedMuse, movedGrok] = logs("second");
+        const time = Date.parse("2026-08-01T10:00:00Z");
+        const event = (id: number) =>
+          encodeUnknownJsonString({
+            id: String(id),
+            record_type: "event",
+            payload_type: "runtime.session",
+            recorded_at: time * 1000,
+            stream: { id: "shared" },
+            payload: {
+              kind: "run",
+              event: { kind: "model_completed", usage: { output_tokens: 5 } },
+            },
+          }) + "\n";
+        const turn = (promptId?: string) =>
+          encodeUnknownJsonString({
+            timestamp: time,
+            params: {
+              sessionId: "shared",
+              update: {
+                sessionUpdate: "turn_completed",
+                prompt_id: promptId,
+                usage: { outputTokens: 7 },
+              },
+            },
+          }) + "\n";
+        yield* Effect.promise(async () => {
+          for (const path of [...logs("first"), ...logs("second"), ...logs("third")])
+            await NodeFSP.mkdir(NodePath.dirname(path), { recursive: true });
+          await NodeFSP.writeFile(muse, event(1) + event(2));
+          await NodeFSP.writeFile(grok, turn() + turn() + turn("a"));
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 31);
+          yield* service.awaitPersisted;
+          yield* Effect.promise(async () => {
+            await NodeFSP.rename(muse, movedMuse);
+            await NodeFSP.rename(grok, movedGrok);
+            await NodeFSP.writeFile(logs("third")[1], turn("b"));
+          });
+          const restarted = yield* UsageService.make;
+          const counted = yield* restarted.readSummary(WINDOW);
+          assert.strictEqual(totalOutputTokens(counted), 38);
+          const records = yield* restarted.readThreadRecords;
+          for (const [provider, output] of [
+            ["muse", 10],
+            ["grok", 28],
+          ] as const) {
+            assert.strictEqual(
+              counted.sources.find((s) => s.fingerprint.provider === provider)?.distinctSessions,
+              1,
+            );
+            const threadId = ThreadId.make("chat");
+            const instanceId = ProviderInstanceId.make(provider);
+            const result = yield* aggregateThreadUsage({
+              ...records,
+              threadId,
+              now: time,
+              timeZone: "UTC",
+              weeklyStartMs: null,
+              weeklyEndMs: null,
+              accountInstanceIds: [instanceId],
+              bindings: [
+                {
+                  threadId,
+                  title: "Example",
+                  instanceId,
+                  sessionId: "shared",
+                  parentThreadId: null,
+                },
+              ],
+            });
+            assert.strictEqual(result.allTime.tokens.outputTokens, output);
+          }
+          yield* restarted.awaitPersisted;
+        }).pipe(Effect.provide(layerService({ prefix: "usage-moved", home, settings })));
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("recognizes a replacement with the same size and mtime, including after restart", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-08-02T00:00:00Z"));
+      const { home, transcript, settings } = yield* setup;
+      yield* Effect.gen(function* () {
+        const replace = (tokens: number) =>
+          Effect.gen(function* () {
+            yield* replaceFile(transcript, claudeLine(1, tokens));
+            yield* Effect.promise(() =>
+              NodeFSP.utimes(transcript, BEFORE_NARROW_WINDOW, BEFORE_NARROW_WINDOW),
+            );
+          });
+        yield* replace(5);
+        const service = yield* UsageService.make;
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 5);
+        yield* replace(7);
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 7);
+        yield* service.awaitPersisted;
+        yield* replace(9);
+        const restarted = yield* UsageService.make;
+        assert.strictEqual(totalOutputTokens(yield* restarted.readSummary(WINDOW)), 9);
+        yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(2, 3)));
+        assert.strictEqual(totalOutputTokens(yield* restarted.readSummary(WINDOW)), 12);
+        yield* restarted.awaitPersisted;
+      }).pipe(Effect.provide(layerService({ prefix: "usage-rotation", home, settings })));
+    }).pipe(Effect.scoped),
+  );
+
   it.live("retains older Claude usage when a transcript is rewritten during a 30-day scan", () =>
     Effect.gen(function* () {
       const { transcript, settings, home } = yield* setup;
@@ -2996,6 +3176,47 @@ describe("UsageService", () => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect(
+    "reuses the dashboard across unrelated settings changes and reprices chat records immediately",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-08-02T00:00:00Z"));
+        const { transcript, settings, home } = yield* setup;
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(transcript, claudeLine(1, 5, "example-model")),
+        );
+        yield* Effect.gen(function* () {
+          const prefs = yield* ServerSettings.ServerSettingsService;
+          const service = yield* UsageService.make;
+          const read = service.readSummary(
+            { ...WINDOW, awaitRefresh: true },
+            { preferCached: true },
+          );
+          const chat = service.readThreadRecordsFor({
+            instanceIds: new Set([ProviderInstanceId.make("claudeAgent")]),
+            awaitRefresh: true,
+          });
+          const original = yield* read;
+          yield* prefs.updateSettings({ accountTipDismissedThreads: ["example-chat"] });
+          const unchanged = yield* read;
+          yield* chat;
+          const version = yield* service.threadUsageCacheVersion;
+          yield* prefs.updateSettings({
+            usagePriceOverrides: {
+              "example-model": { inputCostPerMillionTokens: 2, outputCostPerMillionTokens: 8 },
+            },
+          });
+          const nextVersion = yield* service.threadUsageCacheVersion;
+          const repriced = yield* chat;
+          assert.isTrue(repriced.priceOverrides.has("example-model"));
+          assert.isAbove(nextVersion, version);
+          assert.strictEqual(unchanged, original);
+          assert.closeTo((yield* read).buckets[0]?.costUsd ?? -1, 0.00006, 1e-12);
+          yield* service.awaitPersisted;
+        }).pipe(Effect.provide(layerService({ prefix: "usage-settings", home, settings })));
+      }).pipe(Effect.scoped),
+  );
+
   it.live("does not share an in-flight scan after custom prices change", () =>
     Effect.gen(function* () {
       const { transcript, settings, home } = yield* setup;
@@ -3129,6 +3350,60 @@ describe("UsageService", () => {
       const updated = yield* restarted.readSummary({ ...WINDOW, awaitRefresh: true }, options);
       assert.strictEqual(totalOutputTokens(updated), 12);
       assert.isFalse(updated.sources.some((source) => source.refreshing === true));
+      yield* restarted.awaitPersisted;
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("keeps the last hourly totals as the end minute moves, including after restart", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-08-02T00:00:00Z"));
+      const { transcript, settings, home } = yield* setup;
+      const make = UsageService.make.pipe(
+        Effect.provide(layerService({ prefix: "usage-rolling-hour", home, settings })),
+      );
+      const window = (minute: string, awaitRefresh = false): UsageSummaryInput => ({
+        timeZone: "UTC",
+        sinceDay: UsageDay.make("2026-08-01"),
+        untilDay: UsageDay.make("2026-08-01"),
+        resolution: "hour",
+        sinceTime: "2026-08-01T01:00:00Z",
+        untilTime: `2026-08-01T23:${minute}:00Z`,
+        awaitRefresh,
+      });
+      const options = { preferCached: true };
+      yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+      const service = yield* make;
+      const first = yield* service.readSummary(window("10", true), options);
+      yield* TestClock.adjust("1 minute");
+      const later = yield* service.readSummary(window("11"), options);
+      const updated = yield* service.readSummary(window("11", true), options);
+      yield* service.awaitPersisted;
+      assert.strictEqual(later.readAt, first.readAt);
+      assert.isTrue(later.sources.every((source) => source.refreshing));
+      yield* Effect.promise(() =>
+        NodeFSP.appendFile(transcript, claudeLine(2, 7).replace("10:00:00", "23:11:30")),
+      );
+      yield* TestClock.adjust("1 minute");
+      const restarted = yield* make;
+      const pending = yield* restarted.readSummary(window("12"), options);
+      const refreshed = yield* restarted.readSummary(window("12", true), options);
+      assert.strictEqual(pending.readAt, updated.readAt);
+      assert.strictEqual(totalOutputTokens(pending), 5);
+      assert.strictEqual(totalOutputTokens(refreshed), 12);
+      // A shorter or invalid interval must never reuse a later reading.
+      const earlier = yield* restarted.readSummary(window("09"), options);
+      assert.strictEqual(totalOutputTokens(earlier), 5);
+      yield* restarted.readSummary(window("09", true), options);
+      const invalid = yield* restarted
+        .readSummary(
+          {
+            ...window("13"),
+            untilTime: "2026-08-03T12:00:00Z",
+          },
+          options,
+        )
+        .pipe(Effect.flip);
+      assert.strictEqual(invalid.reason, "invalidWindow");
       yield* restarted.awaitPersisted;
     }).pipe(Effect.scoped),
   );

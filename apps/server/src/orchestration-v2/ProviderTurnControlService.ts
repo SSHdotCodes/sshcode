@@ -24,6 +24,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { isSlashCommand } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -409,7 +410,7 @@ export const layer: Layer.Layer<
                     loaded.providerThread.providerInstanceId,
                   ),
                 );
-          const editNote = !message.text.trimStart().startsWith("/")
+          const editNote = !isSlashCommand(message.text)
             ? (linkedThread ?? (yield* projections.getThread(input.threadId)))?.linkedEditNote
             : undefined;
           yield* loaded.session.value

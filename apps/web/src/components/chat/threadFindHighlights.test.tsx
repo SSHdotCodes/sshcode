@@ -58,12 +58,62 @@ afterEach(async () => {
 });
 
 describe("find highlight caching", () => {
-  it("repaints nearby rows on scroll and keeps an offscreen active match", async () => {
+  it("keeps both split chats marked when stepping or closing Find in one pane", async () => {
+    const other = document.createElement("div");
+    other.innerHTML =
+      '<div data-timeline-row-id="first"><p data-thread-find-text>red and red</p></div>';
+    const render = (query: string, index: number) =>
+      act(async () =>
+        root.render(
+          <>
+            <Probe
+              container={container}
+              query="COD4"
+              activeRowId="first"
+              activeOccurrence={index}
+              onActiveRange={onActiveRange}
+            />
+            <Probe
+              container={other}
+              query={query}
+              activeRowId="first"
+              activeOccurrence={0}
+              onActiveRange={onActiveRange}
+            />
+          </>,
+        ),
+      );
+    await render("red", 0);
+    expect(document.documentElement.hasAttribute("data-text-highlights")).toBe(false);
+    expect(container.hasAttribute("data-thread-find-highlights")).toBe(true);
+    expect(other.hasAttribute("data-thread-find-highlights")).toBe(true);
+    expect(activeRanges().map(String).sort()).toEqual(["COD4", "red"]);
+    expect(CSS.highlights.get("t3-thread-find")?.size).toBe(3);
+    await render("red", 1);
+    expect(activeRanges().map(String).sort()).toEqual(["COD4", "red"]);
+    await render("", 1);
+    expect(container.hasAttribute("data-thread-find-highlights")).toBe(true);
+    expect(other.hasAttribute("data-thread-find-highlights")).toBe(false);
+    expect(activeRanges().map(String)).toEqual(["COD4"]);
+    expect(activeRanges()[0]?.startOffset).toBe(9);
+    expect(CSS.highlights.get("t3-thread-find")?.size).toBe(2);
+    await act(async () => root.render(null));
+    expect(CSS.highlights.size).toBe(0);
+    expect(container.hasAttribute("data-thread-find-highlights")).toBe(false);
+    expect(document.documentElement.hasAttribute("data-text-highlights")).toBe(false);
+  });
+
+  it.each(["viewport", "list"])("repaints nearby matches on %s scroll", async (target) => {
     let scroll = 0;
     for (const [index, row] of [...container.children].entries()) {
       const bounds = () => new DOMRect(0, index * 1000 - scroll, 300, 100);
       row.getBoundingClientRect = bounds;
       row.firstElementChild!.getBoundingClientRect = bounds;
+    }
+    const scroller = target === "viewport" ? container : document.createElement("div");
+    if (scroller !== container) {
+      scroller.append(...container.children);
+      container.append(scroller);
     }
     await act(async () =>
       root.render(
@@ -79,10 +129,10 @@ describe("find highlight caching", () => {
     const inactive = CSS.highlights.get("t3-thread-find")!;
     const selected = activeRanges()[0];
     expect(inactive.size).toBe(2);
-    expect(container.lastElementChild!.contains(selected!.startContainer)).toBe(true);
+    expect(scroller.lastElementChild!.contains(selected!.startContainer)).toBe(true);
     scroll = 1000;
     await act(async () => {
-      container.dispatchEvent(new Event("scroll"));
+      scroller.dispatchEvent(new Event("scroll"));
       await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     });
     expect(inactive.size).toBe(0);
@@ -366,6 +416,26 @@ describe("collectThreadFindRanges", () => {
       ["assistant-message", 0, "Timeline"],
       ["assistant-message", 1, "timeline"],
       ["proposed-plan", 0, "timeline"],
+    ]);
+  });
+
+  it("counts the cards of one row each for its own subagent", () => {
+    const container = document.createElement("div");
+    container.innerHTML = `
+      <div data-timeline-row-id="first">
+        <span data-thread-find-text data-thread-find-entry="first">Fix the build</span>
+        <span data-thread-find-text data-thread-find-entry="first">The build works</span>
+        <span data-thread-find-text data-thread-find-entry="second">Check the build</span>
+      </div>`;
+    expect(
+      collectThreadFindRanges(container, "build").map(({ rowId, occurrence }) => [
+        rowId,
+        occurrence,
+      ]),
+    ).toEqual([
+      ["first", 0],
+      ["first", 1],
+      ["second", 0],
     ]);
   });
 

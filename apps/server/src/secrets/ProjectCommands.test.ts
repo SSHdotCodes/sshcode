@@ -13,8 +13,6 @@ import * as Semaphore from "effect/Semaphore";
 import * as Redacted from "effect/Redacted";
 import * as Effect from "effect/Effect";
 import * as Data from "effect/Data";
-import * as Option from "effect/Option";
-import * as Schema from "effect/Schema";
 import { ThreadId, MODAL_ID, MODAL_SECRET } from "@t3tools/contracts";
 import {
   registerThreadLinkAndLineageCheck,

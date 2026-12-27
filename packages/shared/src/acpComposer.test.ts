@@ -32,6 +32,39 @@ describe("ACP composer options", () => {
     expect(acpWorkModeDescriptor(modes!, "plan").currentValue).toBe("plan");
   });
 
+  it("hides Plan when planModeEnabled is off and keeps currentValue in sync with interactionMode", () => {
+    const supervised = { id: "default", label: "Default" };
+    const plan = { id: "plan", label: "Plan" };
+    const ask = { id: "ask", label: "Ask" };
+    const bypass = { id: "bypassPermissions", label: "Bypass Permissions" };
+
+    // Stale provider option `mode=plan` while thread interactionMode is still "default".
+    const stalePlanModes = acpApprovalModes(select("mode", [supervised, plan, bypass], "plan"))!;
+    const hiddenPlan = acpWorkModeDescriptor(stalePlanModes, "default", {
+      planModeEnabled: false,
+    });
+    expect(hiddenPlan.options).toEqual([supervised]);
+    expect(hiddenPlan.currentValue).toBe("default");
+
+    // Even with planModeEnabled on, default interactionMode must not display Plan as active.
+    const syncedDefault = acpWorkModeDescriptor(stalePlanModes, "default", {
+      planModeEnabled: true,
+    });
+    expect(syncedDefault.options).toEqual([supervised, plan]);
+    expect(syncedDefault.currentValue).toBe("default");
+
+    // Non-plan work modes (e.g. Ask) stay available when planModeEnabled is off.
+    const multiModes = acpApprovalModes(select("mode", [supervised, ask, plan, bypass], "ask"))!;
+    const withoutPlan = acpWorkModeDescriptor(multiModes, "default", {
+      planModeEnabled: false,
+    });
+    expect(withoutPlan.options).toEqual([supervised, ask]);
+    expect(withoutPlan.currentValue).toBe("ask");
+    expect(acpWorkModeDescriptor(multiModes, "plan", { planModeEnabled: false }).currentValue).toBe(
+      "ask",
+    );
+  });
+
   it("maps an opaque mode id and mixed-case approval values without a provider name", () => {
     const choices = [
       { id: "one", label: "Default" },

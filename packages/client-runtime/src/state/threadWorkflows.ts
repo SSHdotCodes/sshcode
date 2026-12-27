@@ -109,14 +109,19 @@ export function threadSupportsProviderHandoff(projection: Projection | null | un
   // next turn starts. That pick must not lock the chat out of a second one.
   // A provider that could not even open the chat has nothing to hand over, and
   // another provider is the only way on.
-  return projection.providerThreads.some(
+  const activeProviderThread = projection.providerThreads.find(
     (thread) =>
       thread.id === projection.thread.activeProviderThreadId &&
-      thread.appThreadId === projection.thread.id &&
-      (thread.nativeThreadRef !== null ||
-        projection.runs.every(
-          (run) => run.providerThreadId !== thread.id || run.status === "failed",
-        )),
+      thread.appThreadId === projection.thread.id,
+  );
+  // An orphaned idle chat whose provider thread record is missing has no native
+  // session to preserve, so portable handoff is its only way forward.
+  if (activeProviderThread === undefined) return true;
+  return (
+    activeProviderThread.nativeThreadRef !== null ||
+    projection.runs.every(
+      (run) => run.providerThreadId !== activeProviderThread.id || run.status === "failed",
+    )
   );
 }
 

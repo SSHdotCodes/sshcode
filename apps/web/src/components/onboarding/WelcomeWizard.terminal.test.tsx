@@ -39,6 +39,7 @@ const state = vi.hoisted(() => ({
   providers: new Map<EnvironmentId, Atom.Writable<ReadonlyArray<ServerProvider>>>(),
   configs: new Map<EnvironmentId, Atom.Atom<SetupConfig>>(),
   access: "owner" as "owner" | "not-owner",
+  hideNames: false,
   open: vi.fn<(request: Request<TerminalOpenInput>) => Promise<CommandResult>>(),
   write: vi.fn<(request: Request<TerminalWriteInput>) => Promise<CommandResult>>(),
   close: vi.fn<(request: Request<TerminalCloseInput>) => Promise<CommandResult>>(),
@@ -50,7 +51,10 @@ const state = vi.hoisted(() => ({
   done: vi.fn(),
 }));
 
-vi.mock("~/hooks/usePrivacyMode", () => import("~/test/namesShown"));
+vi.mock("~/hooks/usePrivacyMode", async () => ({
+  ...(await import("~/test/namesShown")),
+  usePrivacyMode: () => state.hideNames,
+}));
 vi.mock("../../connection/runtime", () => ({ connectionAtomRuntime: undefined }));
 vi.mock("@t3tools/client-runtime/state/session", () => ({
   createEnvironmentSessionAtoms: () => ({
@@ -123,9 +127,6 @@ vi.mock("../settings/CodexSetupSection", () => ({
 }));
 vi.mock("../settings/providerDriverMeta", () => ({
   providerClients: { get: (driver: string) => ({ label: driver }) },
-}));
-vi.mock("../settings/providerStatus", () => ({
-  getProviderSummary: () => ({ headline: "Setup required" }),
 }));
 vi.mock("../cloud/CloudEnvironmentConnectList", () => ({
   CloudEnvironmentConnectRows: () => null,
@@ -249,7 +250,11 @@ async function enterRemoteAgents() {
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  vi.stubGlobal("document", { activeElement: null, body: {}, getElementById: () => null });
+  vi.stubGlobal("window", new EventTarget());
+  vi.stubGlobal(
+    "document",
+    Object.assign(new EventTarget(), { activeElement: null, body: {}, getElementById: () => null }),
+  );
   state.registry = AtomRegistry.make();
   for (const id of [primaryId, remoteId]) {
     state.sessions.set(
@@ -286,6 +291,7 @@ beforeEach(() => {
   state.write.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.close.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.access = "owner";
+  state.hideNames = false;
   state.refresh.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.pair.mockReset().mockResolvedValue(AsyncResult.success(remoteId));
   state.complete.mockReset().mockResolvedValue(undefined);
@@ -303,6 +309,40 @@ afterEach(async () => {
 });
 
 describe("welcome agent terminal setup", () => {
+  it.each([true, false])(
+    "respects hidden paths in an existing Codex error (hidden: %s)",
+    async (hidden) => {
+      state.hideNames = hidden;
+      const path = "/example/private/config.toml";
+      state.registry!.set(state.providers.get(remoteId)!, [
+        {
+          ...signedOutCodex,
+          status: "warning",
+          auth: { status: "authenticated" },
+          message: `Codex cannot read its settings. Check ${path}.`,
+        },
+      ]);
+      await enterRemoteAgents();
+      const page = text(renderer!.root);
+      expect(page).toContain("Needs attention");
+      expect(page.includes(path)).toBe(!hidden);
+    },
+  );
+
+  it("shows how to use Gemini without installing Claude or Codex", async () => {
+    state.registry!.set(state.providers.get(remoteId)!, [
+      missingClaude,
+      { ...signedOutCodex, installed: false, auth: { status: "unknown" } },
+    ]);
+    await enterRemoteAgents();
+    expect(text(renderer!.root)).toContain("Antigravity for Gemini");
+    expect(text(renderer!.root)).toContain("Settings › Providers");
+    await click("Continue");
+    await click("Finish");
+    expect(state.open).not.toHaveBeenCalled();
+    expect(state.done).toHaveBeenCalledOnce();
+  });
+
   it("disables both setup actions for the paired read-only connection and preserves local completion", async () => {
     setAccess(remoteId, false);
     await enterRemoteAgents();
@@ -388,6 +428,58 @@ describe("welcome agent terminal setup", () => {
     expect(text(renderer!.root)).toContain("Review the command, then press Enter to run it.");
   });
 
+  it("does not direct someone to a missing Sign in button while checking or after a failed check", async () => {
+    await enterRemoteAgents();
+    await click("Install");
+    const installed = { ...missingClaude, installed: true };
+    const providers = state.providers.get(remoteId)!;
+    await act(async () =>
+      state.registry!.set(providers, [{ ...installed, status: "warning", refreshing: true }]),
+    );
+    expect(button("Sign in")).toBeUndefined();
+    expect.soft(text(renderer!.root)).not.toContain("Choose Sign in");
+    const message = "Claude Code 1.0.100 is too old for SSHCode. Update it.";
+    await act(async () => state.registry!.set(providers, [{ ...installed, message }]));
+    expect(button("Sign in")).toBeUndefined();
+    expect(text(renderer!.root)).toContain(message);
+    expect(text(renderer!.root)).not.toContain("Choose Sign in");
+  });
+
+  it("notices an install and sign-in in another terminal when the user returns to setup", async () => {
+    const providers = state.providers.get(remoteId)!;
+    state.registry!.set(providers, [missingClaude]);
+    await enterRemoteAgents();
+    expect(button("Install")).toBeDefined();
+
+    const installed = {
+      ...missingClaude,
+      installed: true,
+      auth: { status: "unauthenticated" as const },
+    };
+    const ready = {
+      ...installed,
+      status: "ready" as const,
+      auth: { status: "authenticated" as const },
+    };
+    let current: ServerProvider = installed;
+    state.refresh.mockImplementation(async ({ environmentId, input }) => {
+      if (environmentId === remoteId && input.instanceId === missingClaude.instanceId) {
+        state.registry!.set(providers, [current]);
+      }
+      return AsyncResult.success(undefined);
+    });
+    const returnToSetup = () => act(async () => void window.dispatchEvent(new Event("focus")));
+    await returnToSetup();
+    expect(button("Sign in")).toBeDefined();
+    current = ready;
+    await returnToSetup();
+    expect(text(renderer!.root)).toContain("Ready");
+    state.refresh.mockClear();
+    await returnToSetup();
+    expect(state.refresh).not.toHaveBeenCalled();
+    expect(state.open).not.toHaveBeenCalled();
+  });
+
   it("notices an install while its terminal is open and offers the sign-in that comes next", async () => {
     vi.useFakeTimers();
     try {
@@ -428,9 +520,10 @@ describe("welcome agent terminal setup", () => {
     }
   });
 
-  it("lets a second account sign in while the first one's terminal is open", async () => {
+  it("lets a second account sign in while the first one's terminal stays open", async () => {
     const second: ServerProvider = {
       ...signedOutCodex,
+      displayName: "Codex Private",
       instanceId: ProviderInstanceId.make("codex-private"),
     };
     const config = state.registry!.get(state.configs.get(remoteId)!);
@@ -460,7 +553,28 @@ describe("welcome agent terminal setup", () => {
       signedOutCodex.instanceId,
       second.instanceId,
     ]);
+    // Opening the second does not end what the first is running.
+    expect(state.close).not.toHaveBeenCalled();
+    expect(signIns().map((node) => node.props.disabled)).toEqual([true, true]);
+    const viewports = () =>
+      renderer!.root.findAllByProps({ "data-terminal-viewport": true }).length;
+    expect(viewports()).toBe(2);
+    expect(text(renderer!.root)).toContain("Codex Private: Review the command");
+
+    const [first] = state.open.mock.calls[0]!;
+    const closes = renderer!.root.findAllByType("button").filter((node) => text(node) === "Close");
+    await act(async () => closes[1]!.props.onClick());
+    expect(state.close).toHaveBeenCalledExactlyOnceWith({
+      environmentId: remoteId,
+      input: {
+        threadId: first.input.threadId,
+        terminalId: first.input.terminalId,
+        deleteHistory: true,
+      },
+    });
+    expect(viewports()).toBe(1);
     expect(signIns().map((node) => node.props.disabled)).toEqual([false, true]);
+    expect(text(renderer!.root)).not.toContain("Codex Private: Review the command");
   });
 
   it("signs in to Codex through the terminal where the in-app ChatGPT sign-in is refused", async () => {

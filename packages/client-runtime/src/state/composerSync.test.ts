@@ -134,6 +134,60 @@ describe("cross-device drafts", () => {
     expect(b.text()).toBe("Mac");
     expect(b.write).not.toHaveBeenCalled();
   });
+  it("remembers a send made offline when another tab saves an unrelated chat", () => {
+    let saved = "";
+    const open = () => {
+      let local = rows("sent");
+      let change = () => {};
+      const push = vi.fn(async (_input: WriteDraft) => null);
+      const sync = startDraftSync({
+        environmentId: env,
+        read: () => local,
+        watch: (notify) => {
+          change = notify;
+          return () => {};
+        },
+        apply: (target, text) => {
+          if (text) local.set(composerSyncKey(target), text);
+          else local.delete(composerSyncKey(target));
+          change();
+        },
+        conflict: () => {},
+        conflictKey: composerSyncKey,
+        readReceipts: () => saved,
+        writeReceipts: (_, value) => {
+          saved = value;
+        },
+        push,
+      });
+      sync.receive(rows("sent"));
+      return {
+        sync,
+        clear: () => {
+          local = rows("");
+          change();
+        },
+      };
+    };
+    const first = open();
+    const second = open();
+    first.clear();
+    first.sync.stop();
+    second.sync.receive(
+      new Map([...rows("sent"), [composerSyncKey(ThreadId.make("other")), "other text"]]),
+    );
+    second.sync.stop();
+
+    const reopened = device("", saved);
+    reopened.receive("sent");
+    expect(reopened.text()).toBe("");
+    expect(reopened.write).toHaveBeenCalledWith({
+      target: id,
+      base: draftFingerprint("sent"),
+      text: "",
+    });
+    reopened.sync.stop();
+  });
   it("does not clear a newer remote edit when an offline send reconnects", () => {
     const a = device();
     a.receive("old");

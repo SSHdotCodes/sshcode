@@ -1,4 +1,6 @@
-import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
+import type { OrchestrationV2ThreadProjection, VcsStatusResult } from "@t3tools/contracts";
+import { isAbsolutePath, workspaceRelativeFilePath } from "@t3tools/shared/path";
+import { resolveDiffPathForWorkspace } from "../diffFileActions";
 import type { TurnDiffSummary } from "../types";
 
 /**
@@ -28,4 +30,39 @@ export function deriveWorkspaceMutationId(
     kept?.completedAt ?? null,
     gitChanges,
   ]);
+}
+
+/**
+ * What Git last said of one open file. Its own chat is not all that changes a file: a subagent,
+ * another chat or a terminal does so too, and only the folder's Git status tells of those.
+ */
+export function openFileChange(
+  relativePath: string | null,
+  files: VcsStatusResult["workingTree"]["files"] | undefined,
+  workspace?: {
+    readonly cwd?: string | undefined;
+    readonly rootPath?: string | undefined;
+  },
+): string | null {
+  if (relativePath === null || files === undefined) return null;
+  const normalized =
+    workspace?.cwd !== undefined && isAbsolutePath(relativePath)
+      ? workspaceRelativeFilePath(relativePath, workspace.cwd)
+      : relativePath.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+  if (normalized === null || normalized === ".") return null;
+  // When both the chat's folder and repository root are known, resolve each Git path
+  // to the chat's folder so sibling packages with the same filename cannot collide.
+  const file =
+    workspace?.cwd !== undefined && workspace.rootPath !== undefined
+      ? files.find(
+          ({ path }) =>
+            resolveDiffPathForWorkspace({
+              filePath: path,
+              workspaceRoot: workspace.cwd,
+              repositoryRoot: workspace.rootPath,
+            }) === normalized,
+        )
+      : (files.find(({ path }) => path === normalized) ??
+        files.find(({ path }) => path.endsWith(`/${normalized}`)));
+  return file === undefined ? null : `${file.insertions}:${file.deletions}`;
 }

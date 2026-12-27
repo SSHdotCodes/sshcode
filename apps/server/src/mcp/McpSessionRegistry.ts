@@ -39,12 +39,6 @@ export interface McpSessionRegistryShape {
   readonly resolve: (
     rawToken: string,
   ) => Effect.Effect<McpInvocationContext.McpThreadInvocationScope | undefined>;
-  /**
-   * Records a sign of life for every credential bound to `threadId`. Provider
-   * turns call this so that a session which is plainly alive keeps its
-   * credential even when it goes a long time without touching an MCP tool.
-   */
-  readonly touch: (threadId: ThreadId) => Effect.Effect<void>;
   /** Binds the currently executing run onto the thread's active MCP credential. */
   readonly bindRun?: (threadId: ThreadId, runId: RunId) => Effect.Effect<void>;
   /** Clears the active run binding if it still points to `runId`. */
@@ -61,8 +55,23 @@ export interface McpSessionRegistryShape {
     threadId: ThreadId,
     providerInstanceId: ProviderInstanceId,
   ) => Effect.Effect<boolean>;
-  readonly revokeProviderSession: (providerSessionId: string) => Effect.Effect<void>;
+  /**
+   * Revokes one credential, or keeps it (false) while `held` says a session still uses it.
+   * `held` runs in the same step as the removal, so a session that takes the credential up
+   * meanwhile either keeps it valid or finds it gone.
+   */
+  readonly revokeProviderSession: (
+    providerSessionId: string,
+    held?: () => boolean,
+  ) => Effect.Effect<boolean>;
   readonly revokeThread: (threadId: ThreadId) => Effect.Effect<void>;
+  /**
+   * Sets who is asked whether a live session still has a credential that was not used for a day.
+   * Until then the answer is no.
+   */
+  readonly askWhetherHeld: (
+    held: (threadId: ThreadId, providerSessionId: string) => boolean,
+  ) => Effect.Effect<void>;
   readonly revokeAll: Effect.Effect<void>;
 }
 
@@ -75,38 +84,32 @@ export const ToolDiscoveryCatalog = Context.Reference<
   (scope: McpInvocationContext.McpThreadInvocationScope) => Effect.Effect<string> | undefined
 >("t3/mcp/ToolDiscoveryCatalog", { defaultValue: () => () => undefined });
 
-/** Registry credentials always belong to a provider session, so their scope has a thread. */
+/**
+ * Registry credentials always belong to a provider session, so their scope has a thread.
+ *
+ * `ProviderSessionManager` revokes each one with the last session that uses it, however long that
+ * takes: an agent can work or wait for days without calling one of these tools, and a laptop can
+ * sleep as long. That bound matters: `/mcp` is mounted outside the environment auth stack and is
+ * reachable on whatever host the server binds to, so this token is all that guards the `t3-code`
+ * toolkits there. Whoever issues one must also revoke it.
+ */
 interface CredentialRecord {
-  readonly tokenHash: string;
   readonly scope: McpInvocationContext.McpThreadInvocationScope;
-  readonly lastAliveAt: number;
   readonly activeRunId?: RunId | undefined;
+  /** Kept in place, since every tool call sets it. */
+  lastUsedAt: number;
 }
+
+/**
+ * Should a credential ever be forgotten instead of revoked, it ends here: one that was not used
+ * for this long works on only if a live session still has it. Asked when it is used, not by a
+ * timer, so neither a sleep nor a clock that jumps can end one that is in use.
+ */
+const QUESTIONED_AFTER_MS = 24 * 60 * 60 * 1_000;
 
 interface RegistryState {
   readonly records: ReadonlyMap<string, CredentialRecord>;
 }
-
-export interface McpSessionRegistryOptions {
-  readonly livenessWindowMs?: number;
-  readonly now?: () => number;
-}
-
-/**
- * How long a credential outlives the last sign of life from its provider
- * session.
- *
- * Liveness is refreshed both by MCP traffic and by `touch` on every provider
- * turn, so a session that is still doing work never expires no matter how long
- * it goes between browser tool calls. This window therefore only bounds
- * credentials whose session died without a clean stop — the normal paths
- * (`stopSession`, `stopAll`) revoke eagerly and do not wait for it.
- *
- * The bound matters because `/mcp` is mounted outside the environment auth
- * stack and is reachable on whatever host the server binds to, so this token is
- * the only thing guarding the `t3-code` toolkits on a remote-reachable server.
- */
-const DEFAULT_LIVENESS_WINDOW_MS = 24 * 60 * 60 * 1_000;
 
 const bytesToHex = (bytes: Uint8Array): string =>
   Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -120,17 +123,14 @@ const getHttpMcpEndpointHost = (address: NetAddress.IpAddress): string =>
     ? "127.0.0.1"
     : NetAddress.formatUrlHostString(NetAddress.formatIp(address));
 
-const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
-  options: McpSessionRegistryOptions = {},
-) {
+const makeRegistry = Effect.fn("McpSessionRegistry.make")(function* () {
   const crypto = yield* Crypto.Crypto;
   const toolDiscoveryCatalog = yield* ToolDiscoveryCatalog;
   const environment = yield* ServerEnvironment.ServerEnvironment;
   const environmentId = yield* environment.getEnvironmentId;
   const httpServer = yield* HttpServer.HttpServer;
   const state = yield* SynchronizedRef.make<RegistryState>({ records: new Map() });
-  const currentTimeMillis = options.now ? Effect.sync(options.now) : Clock.currentTimeMillis;
-  const livenessWindowMs = options.livenessWindowMs ?? DEFAULT_LIVENESS_WINDOW_MS;
+  let heldBySession: (threadId: ThreadId, providerSessionId: string) => boolean = () => false;
   const endpoint = NetAddress.isInetAddress(httpServer.address)
     ? `http://${getHttpMcpEndpointHost(httpServer.address.address)}:${httpServer.address.port}/mcp`
     : "http://127.0.0.1/mcp";
@@ -140,18 +140,9 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
       .digest("SHA-256", new TextEncoder().encode(token))
       .pipe(Effect.map(bytesToHex), Effect.orDie);
 
-  const pruneDead = (records: ReadonlyMap<string, CredentialRecord>, timestamp: number) => {
-    const next = new Map(
-      Array.from(records).filter(
-        ([, record]) => timestamp - record.lastAliveAt <= livenessWindowMs,
-      ),
-    );
-    return next.size === records.size ? records : next;
-  };
-
   const issue: McpSessionRegistryShape["issue"] = Effect.fn("McpSessionRegistry.issue")(
     function* (request) {
-      const issuedAt = yield* currentTimeMillis;
+      const issuedAt = yield* Clock.currentTimeMillis;
       const providerSessionId = yield* crypto.randomUUIDv4().pipe(Effect.orDie);
       const rawToken = yield* crypto.randomBytes(32).pipe(Effect.map(tokenFromBytes), Effect.orDie);
       const tokenHash = yield* hashToken(rawToken);
@@ -174,11 +165,9 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
         ]),
         issuedAt,
       };
-      yield* SynchronizedRef.update(state, ({ records }) => {
-        const next = new Map(pruneDead(records, issuedAt));
-        next.set(tokenHash, { tokenHash, scope, lastAliveAt: issuedAt });
-        return { records: next };
-      });
+      yield* SynchronizedRef.update(state, ({ records }) => ({
+        records: new Map(records).set(tokenHash, { scope, lastUsedAt: issuedAt }),
+      }));
       const catalog = toolDiscoveryCatalog(scope);
       return {
         config: {
@@ -201,30 +190,22 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
     function* (rawToken) {
       if (rawToken.length === 0) return undefined;
       const tokenHash = yield* hashToken(rawToken);
-      const timestamp = yield* currentTimeMillis;
-      return yield* SynchronizedRef.modify(state, ({ records }) => {
-        const current = pruneDead(records, timestamp);
-        const record = current.get(tokenHash);
-        if (!record) return [undefined, { records: current }] as const;
-        const next = new Map(current);
-        next.set(tokenHash, { ...record, lastAliveAt: timestamp });
-        return [record.scope, { records: next }] as const;
-      });
-    },
-  );
-
-  const touch: McpSessionRegistryShape["touch"] = Effect.fn("McpSessionRegistry.touch")(
-    function* (threadId) {
-      const timestamp = yield* currentTimeMillis;
-      yield* SynchronizedRef.update(state, ({ records }) => {
-        const current = pruneDead(records, timestamp);
-        const next = new Map(current);
-        for (const [tokenHash, record] of current) {
-          if (record.scope.thread.threadId === threadId) {
-            next.set(tokenHash, { ...record, lastAliveAt: timestamp });
-          }
+      const now = yield* Clock.currentTimeMillis;
+      return yield* SynchronizedRef.modify(state, (current) => {
+        const record = current.records.get(tokenHash);
+        if (record === undefined) return [undefined, current] as const;
+        const { threadId, providerSessionId } = record.scope.thread;
+        // Set back that far, the clock no longer tells how long it was.
+        if (
+          Math.abs(now - record.lastUsedAt) >= QUESTIONED_AFTER_MS &&
+          !heldBySession(threadId, providerSessionId)
+        ) {
+          const records = new Map(current.records);
+          records.delete(tokenHash);
+          return [undefined, { records }] as const;
         }
-        return { records: next };
+        record.lastUsedAt = now;
+        return [record.scope, current] as const;
       });
     },
   );
@@ -232,13 +213,11 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
   const bindRun: NonNullable<McpSessionRegistryShape["bindRun"]> = Effect.fn(
     "McpSessionRegistry.bindRun",
   )(function* (threadId, runId) {
-    const timestamp = yield* currentTimeMillis;
     yield* SynchronizedRef.update(state, ({ records }) => {
-      const current = pruneDead(records, timestamp);
-      const next = new Map(current);
-      for (const [tokenHash, record] of current) {
+      const next = new Map(records);
+      for (const [tokenHash, record] of records) {
         if (record.scope.thread.threadId === threadId) {
-          next.set(tokenHash, { ...record, lastAliveAt: timestamp, activeRunId: runId });
+          next.set(tokenHash, { ...record, activeRunId: runId });
         }
       }
       return { records: next };
@@ -263,15 +242,9 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
   const activeRunForProviderSession: NonNullable<
     McpSessionRegistryShape["activeRunForProviderSession"]
   > = Effect.fn("McpSessionRegistry.activeRunForProviderSession")(function* (providerSessionId) {
-    const timestamp = yield* currentTimeMillis;
     const { records } = yield* SynchronizedRef.get(state);
     for (const record of records.values()) {
-      if (
-        record.scope.thread.providerSessionId === providerSessionId &&
-        timestamp - record.lastAliveAt <= livenessWindowMs
-      ) {
-        return record.activeRunId;
-      }
+      if (record.scope.thread.providerSessionId === providerSessionId) return record.activeRunId;
     }
     return undefined;
   });
@@ -284,7 +257,6 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
   return McpSessionRegistry.of({
     issue,
     resolve,
-    touch,
     bindRun,
     clearRun,
     activeRunForProviderSession,
@@ -302,14 +274,27 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
           return listed;
         }),
       ),
-    revokeProviderSession: Effect.fn("McpSessionRegistry.revokeProviderSession")(
-      function* (providerSessionId) {
-        yield* revokeWhere((record) => record.scope.thread.providerSessionId === providerSessionId);
-      },
-    ),
+    revokeProviderSession: Effect.fn("McpSessionRegistry.revokeProviderSession")(function* (
+      providerSessionId,
+      held = () => false,
+    ) {
+      return yield* SynchronizedRef.modify(state, (current) => {
+        if (held()) return [false, current] as const;
+        const records = new Map(
+          Array.from(current.records).filter(
+            ([, record]) => record.scope.thread.providerSessionId !== providerSessionId,
+          ),
+        );
+        return [true, { records }] as const;
+      });
+    }),
     revokeThread: Effect.fn("McpSessionRegistry.revokeThread")(function* (threadId) {
       yield* revokeWhere((record) => record.scope.thread.threadId === threadId);
     }),
+    askWhetherHeld: (held) =>
+      Effect.sync(() => {
+        heldBySession = held;
+      }),
     revokeAll: SynchronizedRef.set(state, { records: new Map() }),
   });
 });
@@ -317,7 +302,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
 let activeMcpSessionRegistry: McpSessionRegistryShape | undefined;
 
 const make = Effect.acquireRelease(
-  makeWithOptions().pipe(
+  makeRegistry().pipe(
     Effect.tap((registry) =>
       Effect.sync(() => {
         activeMcpSessionRegistry = registry;
@@ -334,22 +319,6 @@ const make = Effect.acquireRelease(
 
 export const layer = Layer.effect(McpSessionRegistry, make);
 
-export const issueActiveMcpCredential = (
-  request: McpCredentialRequest,
-): Effect.Effect<McpIssuedCredential | undefined> =>
-  activeMcpSessionRegistry
-    ? activeMcpSessionRegistry
-        .revokeThread(request.threadId)
-        .pipe(Effect.andThen(activeMcpSessionRegistry.issue(request)))
-    : Effect.undefined;
-
-/**
- * Refreshes the liveness of a thread's MCP credential. Called on every provider
- * turn so an active session is never mistaken for an abandoned one.
- */
-export const touchActiveMcpThread = (threadId: ThreadId): Effect.Effect<void> =>
-  activeMcpSessionRegistry ? activeMcpSessionRegistry.touch(threadId) : Effect.void;
-
 export const bindActiveMcpRun = (threadId: ThreadId, runId: RunId): Effect.Effect<void> =>
   activeMcpSessionRegistry?.bindRun
     ? activeMcpSessionRegistry.bindRun(threadId, runId)
@@ -362,5 +331,8 @@ export const clearActiveMcpRun = (threadId: ThreadId, runId: RunId): Effect.Effe
 
 /** Exposed for tests. */
 export const __testing = {
-  make: makeWithOptions,
+  make: makeRegistry,
+  /** From the registry of the running server. */
+  issue: (request: McpCredentialRequest) =>
+    Effect.suspend(() => activeMcpSessionRegistry!.issue(request)),
 };

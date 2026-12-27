@@ -176,11 +176,56 @@ function typedAnswer(
   }
 }
 
+/**
+ * Qwen Code writes the options under its question, one `label: description` line each, and leaves
+ * them without a description in the schema. Moves those lines to the options they describe.
+ */
+function takeOptionLines(question: string, options: ReadonlyArray<Option>) {
+  if (options.length === 0 || options.some((option) => option.description !== option.label))
+    return undefined;
+  let rest = question;
+  const described: Option[] = [];
+  for (const option of options.toReversed()) {
+    const at = rest.lastIndexOf(`\n${option.label}`);
+    const line = rest.slice(at + 1 + option.label.length);
+    if (at < 1 || (line !== "" && !line.startsWith(": "))) return undefined;
+    described.unshift({ ...option, description: text(line.slice(2)) ?? option.label });
+    rest = rest.slice(0, at);
+  }
+  return { question: rest.trimEnd(), options: described };
+}
+
+/** The options with the descriptions the asking tool's own input has for them (Mistral Vibe). */
+function describedByInput(question: string, options: Option[], input: unknown): Option[] {
+  const asked = unknownRecord(input)?.questions;
+  if (!Array.isArray(asked)) return options;
+  const choices = asked.map(unknownRecord).find((entry) => text(entry?.question) === question);
+  if (!Array.isArray(choices?.options)) return options;
+  const descriptions = new Map(
+    choices.options.map((entry) => {
+      const choice = unknownRecord(entry);
+      return [text(choice?.label), text(choice?.description)] as const;
+    }),
+  );
+  return options.map((option) =>
+    option.description === option.label
+      ? { ...option, description: descriptions.get(option.label) ?? option.label }
+      : option,
+  );
+}
+
 // Decline unaskable forms; validate types and selection counts, leaving other constraints to the agent.
 export function parseElicitationForm(
   requestedSchema: unknown,
   message: string,
-  options?: { readonly useFieldTitleAsQuestion?: boolean; readonly allowOther?: boolean },
+  options?: {
+    readonly useFieldTitleAsQuestion?: boolean;
+    /** The title is the question itself and the description only adds to it (MiniMax Code). */
+    readonly fieldTitleIsQuestion?: boolean;
+    readonly allowOther?: boolean;
+    /** The input of the tool call that asks. */
+    readonly toolInput?: unknown;
+  },
 ): ElicitationForm | undefined {
   const schema = unknownRecord(requestedSchema);
   const required = new Set(
@@ -222,12 +267,20 @@ export function parseElicitationForm(
     const kind = fields.get(id)?.kind;
     const title = text(property.title);
     const description = text(property.description);
-    const titleAsQuestion = options?.useFieldTitleAsQuestion && description === undefined;
+    const titleAsQuestion =
+      title !== undefined &&
+      (options?.fieldTitleIsQuestion ||
+        (options?.useFieldTitleAsQuestion && description === undefined));
+    const question = titleAsQuestion
+      ? [title, description].filter(Boolean).join("\n")
+      : (description ?? message);
     questions.push({
       id,
       header: (titleAsQuestion ? undefined : title) ?? `Question ${questions.length + 1}`,
-      question: description ?? (titleAsQuestion ? title : undefined) ?? message,
-      options: questionOptions,
+      ...(takeOptionLines(question, questionOptions) ?? {
+        question,
+        options: describedByInput(question, questionOptions, options?.toolInput),
+      }),
       ...(kind === "text" ||
       kind === "number" ||
       companions.has(id) ||

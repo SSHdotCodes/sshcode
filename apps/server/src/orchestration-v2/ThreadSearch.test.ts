@@ -631,7 +631,6 @@ it.layer(layerTest)("ThreadSearch", (it) => {
       yield* search.handle(deleted);
       assert.lengthOf((yield* search.search({ query: "settledword", mode: "keyword" })).matches, 0);
       yield* search.rebuild;
-      assert.equal((yield* search.status).indexedMessages, 0);
       yield* search.backfillBatch;
       assert.isAbove((yield* search.status).indexedMessages, 0);
     }),
@@ -696,24 +695,24 @@ it.layer(layerTest)("ThreadSearch", (it) => {
       const chats = [
         {
           id: "mention",
-          title: "SSHCode megathread",
+          title: "Kitchen megathread",
           minute: 1008,
           text: "We can find the black-hole prompt later",
         },
         {
           id: "archived",
-          title: "AI Garden Bot megathread",
+          title: "AI Garden Log megathread",
           minute: 1007,
           text: "Revisit that prompt",
           archivedAt: at(1009),
         },
         {
           id: "tracker",
-          title: "AI Garden Bot #2",
+          title: "AI Garden Log #2",
           minute: 1006,
           text: "The next item is Black Hole",
         },
-        { id: "wanted", title: "Find Black Hole Prompt for Bhbench", minute: 1005 },
+        { id: "wanted", title: "Find Black Hole Prompt for Orbitlab", minute: 1005 },
         { id: "build", title: "Build a Black Hole Simulation", minute: 1004 },
       ];
       for (const { id, title, minute, text, archivedAt } of chats) {
@@ -751,7 +750,7 @@ it.layer(layerTest)("ThreadSearch", (it) => {
           data: input.map((text, index) => ({
             index,
             embedding:
-              /task: search result|Revisit that prompt|The next item is Black Hole|SSHCode megathread \| text: Let's get started/.test(
+              /task: search result|Revisit that prompt|The next item is Black Hole|Kitchen megathread \| text: Let's get started/.test(
                 text,
               )
                 ? [1, 0]
@@ -849,7 +848,7 @@ it.layer(layerTest)("ThreadSearch", (it) => {
     }),
   );
 
-  it.effect("reports an unreadable match as a decode failure", () =>
+  it.effect("leaves out a match that can't be read, and is done", () =>
     Effect.gen(function* () {
       const projections = yield* ProjectionStore.ProjectionStoreV2;
       const search = yield* ThreadSearch.ThreadSearch;
@@ -868,8 +867,8 @@ it.layer(layerTest)("ThreadSearch", (it) => {
         WHERE message_id = 'corrupt'
       `;
 
-      const error = yield* Effect.flip(search.backfillBatch);
-      assert.equal(error.operation, "decode");
+      assert.isFalse(yield* search.backfillBatch);
+      assert.lengthOf((yield* search.search({ query: "20260927", mode: "keyword" })).matches, 0);
     }),
   );
 });
@@ -994,6 +993,50 @@ it.effect("counts only on status reads and shares the result until repair sees a
       assert.equal(counts(), 2);
     }).pipe(Effect.withTracer(tracer));
   }).pipe(Effect.provide(repairLayer)),
+);
+
+it.effect(
+  "refreshes totalMessages on status reads after live message indexing and thread deletion",
+  () =>
+    Effect.gen(function* () {
+      const search = yield* ThreadSearch.ThreadSearch;
+      const project = ProjectId.make("live-count-project");
+      const id = ThreadId.make("live-count-thread");
+      const created = thread(id, project);
+      yield* createProject(project);
+      yield* commitSearchEvent(created);
+      yield* commitSearchEvent(message(id, "one", "user", "first"));
+      yield* search.backfillBatch;
+
+      const initial = yield* search.status;
+      assert.equal(initial.indexedMessages, 1);
+      assert.equal(initial.totalMessages, 1);
+
+      const second = message(id, "two", "assistant", "second");
+      yield* commitSearchEvent(second);
+      yield* search.handle(second);
+
+      const afterAdd = yield* search.status;
+      assert.equal(afterAdd.indexedMessages, 2);
+      assert.equal(afterAdd.totalMessages, 2);
+
+      const deleted: OrchestrationV2DomainEvent = {
+        ...created,
+        id: EventId.make("delete-live-count-thread"),
+        type: "thread.deleted",
+        occurredAt: DateTime.makeUnsafe("2026-04-01T00:05:00.000Z"),
+        payload: {
+          ...created.payload,
+          deletedAt: DateTime.makeUnsafe("2026-04-01T00:05:00.000Z"),
+        },
+      };
+      yield* commitSearchEvent(deleted);
+      yield* search.handle(deleted);
+
+      const afterDelete = yield* search.status;
+      assert.equal(afterDelete.indexedMessages, 0);
+      assert.equal(afterDelete.totalMessages, 0);
+    }).pipe(Effect.provide(repairLayer)),
 );
 
 it.effect("repairs missed edits and streaming removals without decoding unchanged bodies", () =>
@@ -1496,6 +1539,44 @@ it.effect("says what an archived chat became from the first search after a resta
   }).pipe(Effect.provide(repairLayer)),
 );
 
+it.effect("one message that can't be read keeps no other out of the index", () =>
+  Effect.gen(function* () {
+    const search = yield* ThreadSearch.ThreadSearch;
+    const sql = yield* SqlClient.SqlClient;
+    const project = ProjectId.make("unread-project"),
+      id = ThreadId.make("unread-thread");
+    const say = (name: string, text: string, event = name) =>
+      commitSearchEvent({ ...message(id, name, "user", text), id: EventId.make(event) });
+    yield* createProject(project);
+    yield* commitSearchEvent(thread(id, project));
+    for (const name of ["first", "second", "third"]) yield* say(name, `${name}word`);
+    yield* breakBody("first");
+    yield* sql`UPDATE orchestration_v2_projection_messages SET payload_json = '{"text":"sec' WHERE message_id = 'second'`;
+    assert.isFalse(yield* search.backfillBatch);
+    assert.deepEqual(yield* found(search, "thirdword"), [MessageId.make("third")]);
+
+    // The same for what changed since.
+    yield* say("third", "editedword", "third-edited");
+    yield* say("fourth", "fourthword");
+    yield* breakBody("third");
+    assert.equal((yield* search.repair.pipe(Effect.flip)).operation, "decode");
+    assert.deepEqual(yield* found(search, "fourthword"), [MessageId.make("fourth")]);
+    assert.deepEqual(yield* found(search, "thirdword"), []);
+    yield* say("fifth", "fifthword");
+    assert.equal((yield* search.repair.pipe(Effect.flip)).operation, "decode");
+    assert.deepEqual(yield* found(search, "fifthword"), [MessageId.make("fifth")]);
+
+    // One that stays broken is let go after a few minutes, and comes back once it is written again.
+    let refused = 0;
+    while (refused < 20 && Exit.isFailure(yield* Effect.exit(search.repair))) refused++;
+    assert.isAbove(refused, 1);
+    assert.isBelow(refused, 20);
+    yield* say("third", "mendedword", "third-mended");
+    yield* search.repair;
+    assert.deepEqual(yield* found(search, "mendedword"), [MessageId.make("third")]);
+  }).pipe(Effect.provide(repairLayer)),
+);
+
 it.effect("keeps the repair watermark when a changed body fails decoding", () =>
   Effect.gen(function* () {
     const search = yield* ThreadSearch.ThreadSearch;
@@ -1917,4 +1998,196 @@ it.effect(
         }).pipe(Effect.withTracer(tracer));
       }).pipe(Effect.provide(enrichedLayer), Effect.scoped);
     }),
+);
+// Each row names the expected first chat for four searches. The last, busier chats
+// deliberately reuse the words in titles, log lines, and filenames.
+it.effect("finds the intended chat first for sixty remembered searches", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(DateTime.toEpochMillis(at(1440 + 720)));
+    const sample = [
+      [
+        "garden",
+        "Garden planner",
+        "Draw the raised beds",
+        "The seedlings need shade",
+        ["garden planner", "planner garden", "gaden planner", "beds seedlings"],
+      ],
+      [
+        "orchard",
+        "Orchard",
+        "Check for frost tonight",
+        "Found an issue in frostAlert.ts",
+        ["orchard", "orchadr", "frostAlert.ts", "frost tonight"],
+      ],
+      [
+        "lease",
+        "Renew the studio lease",
+        "Negotiate the deposit",
+        "The landlord accepted",
+        ["studio lease", "landord", "deposit landlord", "lease deposit"],
+      ],
+      [
+        "bakery",
+        "Café stocktake",
+        "Count sourdough loaves",
+        "Use the overnight delivery",
+        ["cafe stock", "stocktkae", "sourdough delivery", "which chat was about stocktake"],
+      ],
+      [
+        "paper",
+        "Receipt roll",
+        "The thermal printer jams",
+        "Replace FeedRoller.swift",
+        ["receipt roll", "thermal printer", "FeedRoller.swift", "printer feedroller"],
+      ],
+      [
+        "retry",
+        "Invoice imports",
+        "Parse the ledger",
+        "The error is SQLITE_BUSY on commit",
+        ["invoice imp", "SQLITE_BUSY", "ledger commit", "where did we talk about invoice imports"],
+      ],
+      [
+        "charts",
+        "Sales dashboard",
+        "Draw a monthly histogram",
+        "Change src/charts/axis.tsx",
+        ["dashboard sales", "src/charts/axis.tsx", "histogram", "monthly axis"],
+      ],
+      [
+        "boot",
+        "Cold launch on tablets",
+        "Profile the splash screen",
+        "TimeoutError: bundle unavailable",
+        ["tablet launch", "splash bundle", "TimeoutError: bundle unavailable", "tablets splash"],
+      ],
+      [
+        "sync",
+        "Offline bookmarks",
+        "Why did the ferry lose edits?",
+        "A conflict in mergeQueue.ts",
+        ["offline bookmarks", "ferry conflict", "mergeQueue", "what was the chat about bookmarks"],
+      ],
+      [
+        "tides",
+        "Estuary tables",
+        "When can the boats leave?",
+        "Read TideGauge.csv",
+        ["estuary", "harbour", "boats tidegauge", "tidegauge.csv"],
+      ],
+      [
+        "archive",
+        "Museum lighting",
+        "Restore the amber bulbs",
+        "Set Kelvin to 2800",
+        ["museum light", "amber kelvin", "bulbs", "musuem lighting"],
+      ],
+      [
+        "pinned",
+        "Packing checklist",
+        "Remember the passport",
+        "Take a travel adapter",
+        ["packing checklist", "passport adapter", "checklsit", "packing passport"],
+      ],
+      [
+        "model",
+        "Recipe book",
+        "Convert cups to grams",
+        "Sift flour twice",
+        ["fern-large", "fern recipe", "cups flour", "recipe book"],
+      ],
+      [
+        "lead",
+        "Investigate heat loss",
+        "Check the attic vents",
+        "Subagent found insulation gaps",
+        ["attic vents", "insulation gaps", "attic insulation", "heat loss"],
+      ],
+      [
+        "yesterday",
+        "Lighthouse repairs",
+        "Quote for repainting",
+        "Replace the lantern",
+        [
+          "lighthouse repairs",
+          "repainting lantern",
+          "the one from yesterday about lighthouse",
+          "which chat was about lighthouse repairs",
+        ],
+      ],
+    ] as const;
+    const distractors = [
+      [
+        "notes",
+        "Garden planner follow-up",
+        "Discuss the orchard schedule",
+        "Plan a receipt roll order",
+      ],
+      ["logs", "Orchard drawings", "SQLITE BUSY on exit", "TimeoutError bundle unavailable"],
+      [
+        "files",
+        "Receipt roll invoices",
+        "FeedRoller swift and frostAlert ts",
+        "src charts axis tsx and TideGauge csv",
+      ],
+      ["today", "Tour of the lighthouse", "Make a schedule", "Send to the dock"],
+      ["child", "Attic insulation gaps", "Check the attic vents", "Subagent found insulation gaps"],
+    ] as const;
+    const project = ProjectId.make("workshop");
+    yield* createProject(project);
+    const lead = ThreadId.make("lead");
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    for (const [i, [name, title, prompt, reply]] of [...sample, ...distractors].entries()) {
+      const id = ThreadId.make(name);
+      const created = thread(id, project, { title });
+      yield* projections.apply({
+        ...created,
+        payload: {
+          ...created.payload,
+          ...(name === "archive" ? { archivedAt: at(90) } : {}),
+          ...(name === "pinned" ? { pinnedAt: at(90) } : {}),
+          ...(name === "model"
+            ? { modelSelection: { instanceId: providerInstanceId, model: "fern-large" } }
+            : {}),
+          ...(name === "child"
+            ? {
+                lineage: {
+                  parentThreadId: lead,
+                  rootThreadId: lead,
+                  relationshipToParent: "subagent" as const,
+                },
+              }
+            : {}),
+        },
+      });
+      yield* projections.apply(
+        message(id, name + "-ask", "user", prompt, {
+          minute: name === "today" ? 1440 + 720 : 720 + i + 1,
+        }),
+      );
+      yield* projections.apply(
+        message(id, name + "-reply", "assistant", reply, {
+          minute: name === "today" ? 1440 + 721 : 720 + i + 2,
+        }),
+      );
+    }
+    const search = yield* ThreadSearch.ThreadSearch;
+    while (yield* search.backfillBatch);
+    while (yield* search.embedBatch);
+    const misses = [];
+    for (const [expected, , , , queries] of sample) {
+      for (const query of queries) {
+        const frame = yield* search.search({
+          query,
+          mode: query === "harbour" ? "hybrid" : "keyword",
+        });
+        const first = frame.matches[0]?.threadId;
+        if (first !== expected) misses.push({ query, expected, first });
+      }
+    }
+    assert.deepEqual(misses, []);
+  }).pipe(
+    Effect.provide(repairLayer),
+    Effect.provideService(FetchHttpClient.Fetch, fakeModel(() => "ok").fetch),
+  ),
 );

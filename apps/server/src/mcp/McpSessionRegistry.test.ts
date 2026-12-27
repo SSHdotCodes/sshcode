@@ -1,9 +1,11 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { EnvironmentId, ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import { HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
+import { TestClock } from "effect/testing";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
@@ -20,12 +22,9 @@ const fakeEnvironment = ServerEnvironment.ServerEnvironment.of({
   getDescriptor: Effect.die("unused"),
 });
 
-const makeRegistry = (now: () => number, httpServer = fakeHttpServer) =>
+const makeRegistry = (httpServer = fakeHttpServer) =>
   McpSessionRegistry.__testing
-    .make({
-      now,
-      livenessWindowMs: 100,
-    })
+    .make()
     .pipe(
       Effect.provideService(HttpServer.HttpServer, httpServer),
       Effect.provideService(ServerEnvironment.ServerEnvironment, fakeEnvironment),
@@ -34,8 +33,7 @@ const makeRegistry = (now: () => number, httpServer = fakeHttpServer) =>
 
 it.effect("stores only a token hash, resolves the bearer token, and revokes by thread", () =>
   Effect.gen(function* () {
-    let timestamp = 1_000;
-    const registry = yield* makeRegistry(() => timestamp);
+    const registry = yield* makeRegistry();
     const threadId = ThreadId.make("thread-1");
     const issued = yield* registry.issue({
       threadId,
@@ -54,14 +52,12 @@ it.effect("stores only a token hash, resolves the bearer token, and revokes by t
 
     yield* registry.revokeThread(threadId);
     expect(yield* registry.resolve(token)).toBeUndefined();
-
-    timestamp += 2_000;
   }),
 );
 
 it.effect("always grants pull-requests and gates browser and device access independently", () =>
   Effect.gen(function* () {
-    const registry = yield* makeRegistry(() => 1_000);
+    const registry = yield* makeRegistry();
     const withPreview = yield* registry.issue({
       threadId: ThreadId.make("thread-preview"),
       providerInstanceId: ProviderInstanceId.make("codex"),
@@ -113,7 +109,7 @@ it.effect("builds MCP endpoints from the bound server host", () =>
     ] as const;
 
     for (const [hostname, expectedEndpoint] of cases) {
-      const registry = yield* makeRegistry(() => 1_000, makeFakeHttpServer(hostname));
+      const registry = yield* makeRegistry(makeFakeHttpServer(hostname));
       const issued = yield* registry.issue({
         threadId: ThreadId.make(`thread-${hostname}`),
         providerInstanceId: ProviderInstanceId.make("codex"),
@@ -124,67 +120,93 @@ it.effect("builds MCP endpoints from the bound server host", () =>
   }),
 );
 
-it.effect("expires credentials once their session stops showing signs of life", () =>
-  Effect.gen(function* () {
-    let timestamp = 1_000;
-    const registry = yield* makeRegistry(() => timestamp);
-    const issued = yield* registry.issue({
-      threadId: ThreadId.make("thread-2"),
-      providerInstanceId: ProviderInstanceId.make("claude"),
-      capabilities: new Set(["preview"]),
-    });
-    const token = issued.config.authorizationHeader.replace(/^Bearer\s+/, "");
-    timestamp += 101;
-    expect(yield* registry.resolve(token)).toBeUndefined();
-  }),
-);
+const issueFor = (registry: Effect.Success<ReturnType<typeof makeRegistry>>, name: string) =>
+  registry
+    .issue({ threadId: ThreadId.make(name), providerInstanceId: ProviderInstanceId.make("claude") })
+    .pipe(
+      Effect.map(({ config }) => ({
+        id: config.providerSessionId,
+        token: config.authorizationHeader.replace(/^Bearer\s+/, ""),
+      })),
+    );
 
-it.effect("keeps a credential alive across turns that never touch an MCP tool", () =>
+it.effect("keeps a credential for as long as its session, whatever the clock does", () =>
   Effect.gen(function* () {
-    let timestamp = 1_000;
-    const registry = yield* makeRegistry(() => timestamp);
-    const threadId = ThreadId.make("thread-3");
-    const issued = yield* registry.issue({
-      threadId,
-      providerInstanceId: ProviderInstanceId.make("claude"),
-      capabilities: new Set(["preview"]),
-    });
-    const token = issued.config.authorizationHeader.replace(/^Bearer\s+/, "");
+    const registry = yield* makeRegistry();
+    yield* registry.askWhetherHeld(() => true);
+    const quiet = yield* issueFor(registry, "thread-quiet");
+    const other = yield* issueFor(registry, "thread-other");
 
-    // Well past the liveness window in total, but each turn reports in before
-    // it lapses — this is the long-session case that used to lose the toolkit.
-    for (let turn = 0; turn < 10; turn += 1) {
-      timestamp += 99;
-      yield* registry.touch(threadId);
+    // A laptop asleep for three days, a year of uptime, and a clock set back to the start.
+    for (const time of ["3 days", "365 days", "0 millis"] as const) {
+      yield* TestClock.setTime(Duration.toMillis(time));
+      expect((yield* registry.resolve(quiet.token))?.thread.threadId).toBe("thread-quiet");
     }
 
-    expect((yield* registry.resolve(token))?.thread.threadId).toBe(threadId);
+    // A session that still uses it keeps it. Without one it ends at once, and alone.
+    expect(yield* registry.revokeProviderSession(quiet.id, () => true)).toBe(false);
+    expect(yield* registry.resolve(quiet.token)).toBeDefined();
+    expect(yield* registry.revokeProviderSession(quiet.id, () => false)).toBe(true);
+    expect(yield* registry.resolve(quiet.token)).toBeUndefined();
+    expect(yield* registry.resolve(other.token)).toBeDefined();
   }),
 );
 
-it.effect("does not keep credentials of other threads alive", () =>
+it.effect("asks for a session only about a credential nobody used for a day", () =>
   Effect.gen(function* () {
-    let timestamp = 1_000;
-    const registry = yield* makeRegistry(() => timestamp);
-    const issued = yield* registry.issue({
-      threadId: ThreadId.make("thread-4"),
-      providerInstanceId: ProviderInstanceId.make("codex"),
-      capabilities: new Set(["preview"]),
+    const registry = yield* makeRegistry();
+    const asked: Array<readonly [string, string]> = [];
+    let held: ReadonlySet<string> = new Set();
+    const ask = registry.askWhetherHeld((threadId, id) => {
+      asked.push([threadId, id]);
+      return held.has(id);
     });
-    const token = issued.config.authorizationHeader.replace(/^Bearer\s+/, "");
+    const day = Duration.toMillis("1 day");
+    const start = 30 * day;
+    yield* TestClock.setTime(start);
 
-    timestamp += 99;
-    yield* registry.touch(ThreadId.make("thread-unrelated"));
-    timestamp += 2;
+    // Before anybody can answer, the answer is no.
+    const early = yield* issueFor(registry, "thread-early");
+    yield* TestClock.setTime(start + day);
+    expect(yield* registry.resolve(early.token)).toBeUndefined();
+    yield* ask;
 
-    expect(yield* registry.resolve(token)).toBeUndefined();
+    for (const away of [3 * day, -3 * day]) {
+      yield* TestClock.setTime(start);
+      const kept = yield* issueFor(registry, "thread-kept");
+      const forgotten = yield* issueFor(registry, "thread-forgotten");
+      held = new Set([kept.id]);
+      asked.length = 0;
+      yield* TestClock.setTime(start + away);
+      expect(yield* registry.resolve(kept.token)).toBeDefined();
+      expect(yield* registry.resolve(forgotten.token)).toBeUndefined();
+      expect(asked).toEqual([
+        ["thread-kept", kept.id],
+        ["thread-forgotten", forgotten.id],
+      ]);
+
+      // The refused one is gone for good. The other one counts as used, so nobody is asked.
+      held = new Set([kept.id, forgotten.id]);
+      expect(yield* registry.resolve(forgotten.token)).toBeUndefined();
+      held = new Set();
+      expect(yield* registry.resolve(kept.token)).toBeDefined();
+      expect(asked).toHaveLength(2);
+    }
+
+    // One in use is not asked about, however long that goes on.
+    const busy = yield* issueFor(registry, "thread-busy");
+    asked.length = 0;
+    for (let hours = 0; hours < 72; hours += 23) {
+      yield* TestClock.adjust("23 hours");
+      expect(yield* registry.resolve(busy.token)).toBeDefined();
+    }
+    expect(asked).toEqual([]);
   }),
 );
 
 it.effect("binds and clears active runId per credential without clearing a newer run", () =>
   Effect.gen(function* () {
-    let timestamp = 1_000;
-    const registry = yield* makeRegistry(() => timestamp);
+    const registry = yield* makeRegistry();
     const threadId = ThreadId.make("thread-run-bind");
     const run1 = RunId.make("run-1");
     const run2 = RunId.make("run-2");
@@ -204,20 +226,20 @@ it.effect("binds and clears active runId per credential without clearing a newer
     yield* registry.clearRun!(threadId, run1);
     expect(yield* registry.activeRunForProviderSession!(sessionId)).toBe(run2);
 
-    // Expired credentials report no bound run.
-    timestamp += 101;
-    expect(yield* registry.activeRunForProviderSession!(sessionId)).toBeUndefined();
-    timestamp = 1_000;
-
     // Clearing the active run unbinds it.
     yield* registry.clearRun!(threadId, run2);
+    expect(yield* registry.activeRunForProviderSession!(sessionId)).toBeUndefined();
+
+    // Revoked credentials report no bound run.
+    yield* registry.bindRun!(threadId, run2);
+    yield* registry.revokeThread(threadId);
     expect(yield* registry.activeRunForProviderSession!(sessionId)).toBeUndefined();
   }),
 );
 
 it.effect("keeps one scope object across resolves while a run is bound", () =>
   Effect.gen(function* () {
-    const registry = yield* makeRegistry(() => 1_000);
+    const registry = yield* makeRegistry();
     const threadId = ThreadId.make("thread-scope-identity");
     const issued = yield* registry.issue({
       threadId,

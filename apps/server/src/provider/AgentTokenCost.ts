@@ -440,7 +440,8 @@ function fixedTextNow(input: Parameters<typeof agentFixedText>[0]): FixedText | 
   }
 }
 
-const localAcpCommandAgentId = (config: unknown): string | null => {
+/** The known registry agent behind a command the user typed by hand. */
+export const localAcpCommandAgentId = (config: unknown): string | null => {
   if (typeof config !== "object" || config === null || !("commandPath" in config)) return null;
   if (typeof config.commandPath !== "string") return null;
   const command = config.commandPath.trim();

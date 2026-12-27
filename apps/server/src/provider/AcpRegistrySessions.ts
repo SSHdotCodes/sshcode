@@ -2,6 +2,10 @@ import {
   AcpRegistryOperationError,
   CommandId,
   ThreadId,
+  type AcpRegistrySetProviderInput,
+  type AcpRegistrySetProviderResult,
+  type AcpRegistryDisableProviderInput,
+  type AcpRegistryDisableProviderResult,
   type AcpRegistryImportSessionInput,
   type AcpRegistryImportSessionResult,
   type Project,
@@ -20,6 +24,7 @@ import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as AgentSessionImporter from "../project/AgentSessionImporter.ts";
@@ -50,6 +55,12 @@ export class AcpRegistrySessions extends Context.Service<
       },
       AcpRegistryOperationError
     >;
+    readonly setProvider: (
+      input: AcpRegistrySetProviderInput,
+    ) => Effect.Effect<AcpRegistrySetProviderResult, AcpRegistryOperationError>;
+    readonly disableProvider: (
+      input: AcpRegistryDisableProviderInput,
+    ) => Effect.Effect<AcpRegistryDisableProviderResult, AcpRegistryOperationError>;
     readonly findOwner: (input: {
       readonly driver: ProviderDriverKind;
       readonly instanceId: ProviderInstanceId;
@@ -66,6 +77,7 @@ export class AcpRegistrySessions extends Context.Service<
 >()("t3/provider/AcpRegistrySessions") {}
 
 const make = Effect.gen(function* () {
+  const providerSessionManager = yield* ProviderSessionManager.ProviderSessionManagerV2;
   const projectService = yield* ProjectService.ProjectService;
   const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
@@ -144,6 +156,98 @@ const make = Effect.gen(function* () {
       });
     }
     return { instance, manager: instance.acpSessionManagement };
+  });
+
+  // An agent can keep using its old endpoint until its process exits. Don't change
+  // or disable it if a turn or background job still needs that process.
+  const prepareProviderChange = Effect.fn("AcpRegistrySessions.prepareProviderChange")(function* (
+    instanceId: ProviderInstanceId,
+    instance: ProviderInstanceRegistry.ConfiguredProviderInstance,
+  ) {
+    yield* (
+      providerSessionManager.closeIdleInstance?.(instanceId).pipe(
+        Effect.mapError(
+          (cause) =>
+            new AcpRegistryOperationError({
+              reason: "provider_configuration_failed",
+              message: "Could not close the agent's idle sessions. Try again.",
+              cause,
+            }),
+        ),
+      ) ?? Effect.void
+    );
+    if ((yield* providerInstances.getInstance(instanceId)) !== instance) {
+      return yield* new AcpRegistryOperationError({
+        reason: "provider_configuration_failed",
+        message: "This account changed. Open its settings again.",
+      });
+    }
+    if (!instance.hasOpenSessions || (yield* instance.hasOpenSessions)) {
+      return yield* new AcpRegistryOperationError({
+        reason: "provider_configuration_failed",
+        message: "Wait for this agent to finish or stop its work, then try again.",
+      });
+    }
+  });
+
+  const setProvider = Effect.fn("AcpRegistrySessions.setProvider")(function* (
+    input: AcpRegistrySetProviderInput,
+  ) {
+    const target = yield* project(input.projectId);
+    const { instance, manager } = yield* sessionManager(input.instanceId);
+    if (input.headers !== undefined && Object.keys(input.headers).length > 32) {
+      return yield* new AcpRegistryOperationError({
+        reason: "provider_configuration_failed",
+        message: "Use at most 32 headers.",
+      });
+    }
+    const listed = yield* manager.listProviders(target.workspaceRoot);
+    const provider = listed.providers.find(
+      (candidate) => candidate.providerId === input.providerId,
+    );
+    if (provider === undefined || !provider.supported.includes(input.apiType)) {
+      return yield* new AcpRegistryOperationError({
+        reason: "provider_configuration_failed",
+        message: `Provider ${input.providerId} does not support ${input.apiType}.`,
+      });
+    }
+    yield* prepareProviderChange(input.instanceId, instance);
+    yield* manager.setProvider({
+      cwd: target.workspaceRoot,
+      providerId: input.providerId,
+      apiType: input.apiType,
+      baseUrl: input.baseUrl,
+      ...(input.headers === undefined ? {} : { headers: input.headers }),
+    });
+    yield* providerRegistry.refreshInstance(input.instanceId);
+    return { configured: true } as const;
+  });
+
+  const disableProvider = Effect.fn("AcpRegistrySessions.disableProvider")(function* (
+    input: AcpRegistryDisableProviderInput,
+  ) {
+    const target = yield* project(input.projectId);
+    const { instance, manager } = yield* sessionManager(input.instanceId);
+    const listed = yield* manager.listProviders(target.workspaceRoot);
+    const provider = listed.providers.find(
+      (candidate) => candidate.providerId === input.providerId,
+    );
+    if (provider === undefined || provider.required) {
+      return yield* new AcpRegistryOperationError({
+        reason: "provider_configuration_failed",
+        message:
+          provider === undefined
+            ? `Provider ${input.providerId} was not advertised by the ACP agent.`
+            : `Provider ${input.providerId} is required and cannot be disabled.`,
+      });
+    }
+    yield* prepareProviderChange(input.instanceId, instance);
+    yield* manager.disableProvider({
+      cwd: target.workspaceRoot,
+      providerId: input.providerId,
+    });
+    yield* providerRegistry.refreshInstance(input.instanceId);
+    return { disabled: true } as const;
   });
 
   /** A deleted chat keeps its id, so its session then opens in a chat with the next free one. */
@@ -278,7 +382,14 @@ const make = Effect.gen(function* () {
     return { threadId, imported: true } as const;
   }, coordinator.withSessionMutation);
 
-  return AcpRegistrySessions.of({ project, sessionManager, findOwner, importSession });
+  return AcpRegistrySessions.of({
+    project,
+    sessionManager,
+    findOwner,
+    importSession,
+    setProvider,
+    disableProvider,
+  });
 });
 
 export const layer = Layer.effect(AcpRegistrySessions, make);

@@ -196,7 +196,7 @@ const tag = () => document.querySelector("[data-auto-model-tag]");
 const dot = () => document.querySelector("[data-auto-model-grown]");
 
 it("heads the menu of a chat Auto started with what it picked and could have picked", () => {
-  render({ autoMenu: menu() });
+  render({ autoMenu: menu(), autoTag: true });
   expect(tag()?.textContent).toBe("Auto");
   expect(trigger().getAttribute("aria-label")).toBe(
     "Claude Opus 5.6, Effort: High, picked by Auto",
@@ -214,6 +214,13 @@ it("heads the menu of a chat Auto started with what it picked and could have pic
   expect(names()).toHaveLength(3);
   act(() => document.querySelector<HTMLButtonElement>('button[aria-label="Favorites"]')!.click());
   expect(names()).toEqual([]);
+});
+
+it("drops the tag from the second prompt on, and still says in the menu what Auto picked", () => {
+  render({ autoMenu: menu() });
+  expect(tag()).toBeNull();
+  expect(trigger().getAttribute("aria-label")).toBe("Claude Opus 5.6, Effort: High");
+  expect(line()?.textContent).toBe("Auto picked Opus 5.6 · High for design work");
 });
 
 it("keeps what it opened with while a pick's effort is set, and drops the tag after a switch", () => {

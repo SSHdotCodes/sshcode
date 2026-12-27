@@ -2382,6 +2382,37 @@ it.effect("publishes a merge for immediate settlement only after host confirmati
   ),
 );
 
+it.effect("settles from the host's merge time even when confirmation arrives later", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const mergedAt = "2026-09-03T02:00:00.000Z";
+      const service = yield* makeService({
+        projects: [
+          project({ id: "p1", title: "web", workspaceRoot: "/a", repository: "acme/web" }),
+        ],
+        providers: [
+          fakeProvider(SourceControlProviderKind.make("github"), {
+            getChangeRequestSummary: () =>
+              Effect.succeed({ ...changeRequest(1, mergedAt), state: "merged" as const, mergedAt }),
+          }),
+        ],
+      });
+      const merges = yield* service.subscribeMerges;
+      const observed = yield* Stream.runHead(merges).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* TestClock.setTime(Date.parse(mergedAt) + 60_000);
+      yield* service.runAction({
+        projectId: "p1" as ProjectId,
+        repository: "acme/web",
+        number: 1,
+        action: "merge",
+      });
+      assert.strictEqual(Option.getOrThrow(yield* Fiber.join(observed)).mergedAt, mergedAt);
+    }),
+  ),
+);
+
 it.effect("refreshes every reader before a queued merge confirmation finishes", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -5988,6 +6019,30 @@ it.effect("reads the fresh diff when detail or summary discovers a changed revis
   }),
 );
 
+it.effect("reads a pushed diff even when the host reports the same update time", () =>
+  Effect.gen(function* () {
+    let headSha = "first";
+    const service = yield* makeService({
+      projects: [project({ id: "p1", title: "web", workspaceRoot: "/a", repository: "acme/web" })],
+      providers: [
+        fakeProvider(SourceControlProviderKind.make("github"), {
+          getChangeRequest: () => Effect.succeed({ ...hostedChangeRequest("body"), headSha }),
+          getDiff: ({ commit }) =>
+            Effect.succeed({ patch: commit ?? headSha, truncated: false, nextCursor: null }),
+        }),
+      ],
+    });
+    const ref = { projectId: "p1" as ProjectId, repository: "acme/web", number: 1 };
+    yield* service.detail(ref);
+    assert.strictEqual((yield* service.diff(ref)).patch, "first");
+
+    headSha = "second";
+    yield* TestClock.adjust("61 seconds");
+    assert.strictEqual((yield* service.detail({ ...ref, allowStale: false })).headSha, "second");
+    assert.strictEqual((yield* service.diff(ref)).patch, "second");
+  }),
+);
+
 it.effect("keeps the rows when the line counts cannot be read", () =>
   Effect.gen(function* () {
     const service = yield* makeService({
@@ -7212,6 +7267,40 @@ it.effect("sends only the words a rewrite carries", () =>
   }),
 );
 
+it.effect("does not overwrite a title changed elsewhere while its editor was open", () =>
+  Effect.gen(function* () {
+    let title = "Original";
+    const reference = { projectId: "p1" as ProjectId, repository: "acme/web", number: 1 };
+    const service = yield* makeService({
+      projects: [project({ id: "p1", title: "web", workspaceRoot: "/a", repository: "acme/web" })],
+      providers: [
+        fakeProvider(SourceControlProviderKind.make("github"), {
+          getChangeRequest: () => Effect.sync(() => ({ ...hostedChangeRequest(""), title })),
+          updateChangeRequest: (input) =>
+            Effect.sync(() => {
+              title = input.title ?? title;
+            }),
+        }),
+      ],
+    });
+    const edit = { ...reference, title: "My revision", expectedTitle: title };
+    yield* service.detail(reference);
+    title = "Their revision";
+    const reason = yield* service.update(edit).pipe(
+      Effect.match({
+        onFailure: (error) => error._tag === "PullRequestOperationError" && error.reason,
+        onSuccess: () => null,
+      }),
+    );
+    assert.strictEqual(title, "Their revision");
+    assert.strictEqual(reason, "changed");
+    yield* service.update({ ...edit, expectedTitle: title });
+    assert.strictEqual(title, "My revision");
+    yield* service.update(edit);
+    assert.strictEqual(title, "My revision");
+  }),
+);
+
 it.effect("does not replace a description that changed after its editor was opened", () =>
   Effect.gen(function* () {
     let body = "What the reader opened\r\n";
@@ -8028,6 +8117,46 @@ it.effect("keeps hosted Forgejo marks with their repository instead of the servi
       (yield* service.filesViewed({ ...second, projectId: "ssh" as ProjectId })).files,
       [{ path: "same.ts", state: "viewed" }],
     );
+  }),
+);
+
+it.effect("keeps file revisions separate for matching reviews on two hosts", () =>
+  Effect.gen(function* () {
+    const hosts = ["one.example", "two.example"];
+    const service = yield* makeService({
+      projects: hosts.map((host, index) =>
+        project({
+          id: `p${index + 1}`,
+          title: "checkout",
+          workspaceRoot: `/checkout-${index}`,
+          repository: "group/other",
+          provider: "gitlab",
+          host,
+        }),
+      ),
+      providers: [
+        {
+          ...environmentViewedProvider(new Map(), []),
+          getFileRevisions: ({ host }) =>
+            Effect.succeed({ revisions: new Map([["a.ts", `blob-${host}`]]) }),
+        },
+      ],
+    });
+    // Both links are opened from the same project. Only the host differs.
+    for (const host of hosts) {
+      yield* service.setFilesViewed({
+        ...GITLAB_REFERENCE,
+        host,
+        files: [{ path: "a.ts", viewed: true }],
+      });
+    }
+    for (const host of hosts) {
+      const reference = { ...GITLAB_REFERENCE, host };
+      yield* service.invalidate({ reference });
+      assert.deepStrictEqual((yield* service.filesViewed(reference)).files, [
+        { path: "a.ts", state: "viewed" },
+      ]);
+    }
   }),
 );
 

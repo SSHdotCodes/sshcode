@@ -95,6 +95,7 @@ import {
   browserApiCorsExposedHeaders,
   MCP_HTTP_PATH,
   MCP_OAUTH_PATH_PREFIX,
+  MCP_RELAY_PATH_PREFIX,
 } from "./httpCors.ts";
 import {
   fileChangeEtag,
@@ -477,7 +478,11 @@ export const layerBrowserApiCors = routeMiddleware(
             const path = routedPath(request.url);
             // Token-only capture accepts browser posts without the app's credentials, and MCP
             // refuses every browser Origin itself.
-            if (path.startsWith(`${DEBUG_LOG_ROUTE_PREFIX}/`) || path === MCP_HTTP_PATH) {
+            if (
+              path.startsWith(`${DEBUG_LOG_ROUTE_PREFIX}/`) ||
+              path === MCP_HTTP_PATH ||
+              path.startsWith(MCP_RELAY_PATH_PREFIX)
+            ) {
               return yield* app;
             }
             return yield* path.startsWith(MCP_OAUTH_PATH_PREFIX) ? mcpOAuthCors(app) : cors(app);

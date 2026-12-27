@@ -2506,6 +2506,38 @@ describe("composerDraftStore per-model sticky options", () => {
     resetComposerDraftStore();
   });
 
+  it.each(["edit", "reset", "reset with no other options"])(
+    "keeps the other draft's model and options together on %s",
+    (action) => {
+      const store = useComposerDraftStore.getState();
+      const instanceId = ProviderInstanceId.make("orchard");
+      const driver = ProviderDriverKind.make("orchard");
+      const first = createModelSelection(instanceId, "pear", toSelections({ effort: "high" }));
+      const second = createModelSelection(
+        instanceId,
+        "plum",
+        action === "reset with no other options" ? undefined : toSelections({ fastMode: false }),
+      );
+      store.setModelSelection(threadRef, first);
+      store.setStickyModelSelection(first);
+      store.setStickyModelSelection(second);
+      const options = action === "edit" ? toSelections({ effort: "low" }) : [];
+      store.setProviderModelOptions(threadRef, driver, options, {
+        instanceId,
+        model: first.model,
+        persistSticky: true,
+      });
+      const next = DraftId.make("next-draft");
+      store.applyStickyState(next);
+      expect(draftByKey(next)?.modelSelectionByProvider[instanceId]).toEqual(second);
+      store.setStickyModelSelection({ instanceId, model: first.model });
+      store.applyStickyState(next);
+      expect(draftByKey(next)?.modelSelectionByProvider[instanceId]).toEqual(
+        createModelSelection(instanceId, first.model, options),
+      );
+    },
+  );
+
   it("remembers sticky options per model and restores them on model switch", () => {
     const store = useComposerDraftStore.getState();
 

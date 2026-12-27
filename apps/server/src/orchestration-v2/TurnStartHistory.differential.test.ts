@@ -113,6 +113,7 @@ const decisions = (context: Context, runId: RunId) => {
     });
     return {
       missed: state.missedRuns.map((row) => row.id),
+      untold: [...state.untoldRunIds],
       hasTurns:
         state.nativeInputRunIds.size > 0 ||
         (state.legacyInputRunIds.size > 0 &&
@@ -239,6 +240,7 @@ const scenario = (seed: number, threads: number) =>
         rolledBack: link(),
         cancelled: chance(0.1) ? 0.9 : link(),
         recovers: link(),
+        carries: link(),
         continues: link(),
         lostWork: chance(0.1) ? 0.8 : link(),
         legacy: trait(),
@@ -378,6 +380,9 @@ const scenario = (seed: number, threads: number) =>
               contextHandoffId: null,
               ...(runs.length > 0 && chance(shares.recovers)
                 ? { promptRecoveryOfRunId: pick(runs).id }
+                : {}),
+              ...(runs.length > 0 && chance(shares.carries)
+                ? { carriesRequestOfRunId: pick(runs).id }
                 : {}),
               ...(runs.length > 0 && chance(starting ? 0.4 : shares.continues)
                 ? {

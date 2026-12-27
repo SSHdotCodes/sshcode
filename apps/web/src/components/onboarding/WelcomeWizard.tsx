@@ -37,6 +37,7 @@ import {
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
 import { isLoopbackHost } from "@t3tools/shared/preview";
+import { providerInstanceEdit } from "@t3tools/shared/serverSettings";
 import { TYPOGRAPHY_ADVANCED_STORAGE_KEY } from "../../appearanceFonts";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { hasCloudPublicConfig } from "../../cloud/publicConfig";
@@ -82,7 +83,6 @@ import { providerClients } from "../settings/providerDriverMeta";
 import { ChatGptWelcomeCoordinator } from "../settings/ChatGptWelcomeCoordinator";
 import { AddManagedCodexAccountDialog, CodexSetupSection } from "../settings/CodexSetupSection";
 import { readCodexSetupMode } from "../settings/CodexSetupSection.logic";
-import { buildProviderInstanceUpdatePatch } from "../settings/SettingsPanels.logic";
 import { TerminalViewport } from "../ThreadTerminalDrawer";
 import { CloudEnvironmentConnectRows } from "../cloud/CloudEnvironmentConnectList";
 import { presentSavedCloudEnvironmentConnection } from "../cloud/cloudEnvironmentConnectionPresentation";
@@ -234,7 +234,16 @@ export function WelcomeWizard({
         size="wide"
         bottomStickOnMobile={false}
         showCloseButton={false}
-        initialFocus={() => document.getElementById("onboarding-pairing-url") ?? true}
+        initialFocus={() => {
+          const pairing = document.getElementById("onboarding-pairing-url");
+          if (pairing || !localAvailable) return pairing ?? true;
+          // Until this computer connects, leave focus on the dialog. Otherwise
+          // Enter opens "Add a computer" even after Continue becomes available.
+          const next = document.getElementById("onboarding-continue");
+          return next?.matches(":disabled")
+            ? next.closest<HTMLElement>('[role="dialog"]')
+            : (next ?? true);
+        }}
       >
         <WizardHeader
           title="Set up SSHCode"
@@ -437,7 +446,8 @@ function ConnectionStep({
           SSHCode sends no usage data.
         </p>
         <Button
-          className="shrink-0"
+          id="onboarding-continue"
+          className="shrink-0 self-end"
           ref={continueRef}
           autoFocus={!expandPairingInitially}
           disabled={!ready || isPairing}
@@ -691,7 +701,7 @@ function AgentsStep({
   return (
     <StepShell
       title="Connect your agents"
-      description="Choose an agent to start coding. Others, like Cursor, Grok and OpenCode, are in Settings › Providers."
+      description="Choose an agent or skip this step with Continue. Settings › Providers has Cursor, Grok, OpenCode and Antigravity for Gemini."
     >
       {/* Leaves room for the title above and Continue below, so only this list scrolls. */}
       <ScrollArea
@@ -733,7 +743,14 @@ function ConnectedAgentsStep({
     reportFailure: false,
   });
   const serverConfig = useAtomValue(serverEnvironment.configValueAtom(environmentId));
-  const [terminalSession, setTerminalSession] = useState<AgentTerminalSession | null>(null);
+  /** One for each agent, the newest first: opening another must not end what one is running. */
+  const [terminals, setTerminals] = useState<ReadonlyArray<AgentTerminalSession>>([]);
+  const withoutTerminalOf = (
+    list: ReadonlyArray<AgentTerminalSession>,
+    { providerInstanceId }: AgentTerminalSession,
+  ) => list.filter((terminal) => terminal.providerInstanceId !== providerInstanceId);
+  const openTerminal = (terminal: AgentTerminalSession) =>
+    setTerminals((list) => [terminal, ...withoutTerminalOf(list, terminal)]);
   const [addingAccount, setAddingAccount] = useState(false);
   const inAppSignInRefused = useOwnerActionsRefused(environmentId);
   const [createdAccount, setCreatedAccount] = useState<{
@@ -743,33 +760,12 @@ function ConnectedAgentsStep({
   } | null>(null);
   const canOperateTerminal = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
 
-  // Re-probe on entry so freshly installed CLIs show up without a manual
-  // refresh; harmless when nothing changed (single-flighted per environment).
-  useEffect(() => {
-    void refreshProviders({ environmentId, input: {} });
-  }, [environmentId, refreshProviders]);
-
-  // The command in the terminal finishes unseen, so look again while it is open: the card then
-  // follows an install, and offers the sign-in that comes next. A sign-in check starts the agent.
-  const watchedId = terminalSession?.providerInstanceId;
-  const watched = providers?.find((provider) => provider.instanceId === watchedId);
-  const watchEveryMs =
-    watched === undefined || getOnboardingProviderState(watched) === "ready"
-      ? undefined
-      : watched.installed
-        ? 10_000
-        : 5_000;
-  useEffect(() => {
-    if (watchedId === undefined || watchEveryMs === undefined) return;
-    const timer = setInterval(() => {
-      void refreshProviders({ environmentId, input: { instanceId: watchedId } });
-    }, watchEveryMs);
-    return () => clearInterval(timer);
-  }, [environmentId, refreshProviders, watchEveryMs, watchedId]);
   const isTerminalOpenFor = (provider: ServerProvider | undefined): boolean =>
-    terminalSession !== null &&
-    terminalSession.providerInstanceId === provider?.instanceId &&
-    terminalSession.installs === !provider.installed;
+    terminals.some(
+      (terminal) =>
+        terminal.providerInstanceId === provider?.instanceId &&
+        terminal.installs === !provider.installed,
+    );
 
   const byDriver = useMemo(() => selectOnboardingProvidersByDriver(providers), [providers]);
 
@@ -794,6 +790,24 @@ function ConnectedAgentsStep({
       },
     );
   }
+  // A user may install or sign in from another terminal. Open setup terminals already watch
+  // their own agent, and checking a signed-in account can start its program.
+  const checkOnReturn = useEffectEvent(() => {
+    for (const { provider } of primaryAgents) {
+      if (!provider || isTerminalOpenFor(provider)) continue;
+      const state = getOnboardingProviderState(provider);
+      if (state === "install" || state === "signIn") {
+        void refreshProviders({ environmentId, input: { instanceId: provider.instanceId } });
+      }
+    }
+  });
+  useEffect(() => {
+    void refreshProviders({ environmentId, input: {} });
+    const onFocus = () => checkOnReturn();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [environmentId, refreshProviders]);
+
   return (
     <section>
       <h2 className="mb-2 text-sm font-medium">{machineLabel}</h2>
@@ -821,7 +835,7 @@ function ConnectedAgentsStep({
                   !readEnvironmentScope(environmentId, AuthTerminalOperateScope)
                 )
                   return;
-                setTerminalSession({
+                openTerminal({
                   environmentId,
                   driver,
                   providerInstanceId: provider.instanceId,
@@ -855,7 +869,7 @@ function ConnectedAgentsStep({
                   !readEnvironmentScope(environmentId, AuthTerminalOperateScope)
                 )
                   return;
-                setTerminalSession({
+                openTerminal({
                   environmentId,
                   driver,
                   providerInstanceId: provider.instanceId,
@@ -898,24 +912,75 @@ function ConnectedAgentsStep({
           }
         />
       ) : null}
-      {terminalSession !== null ? (
-        <AgentInstallTerminal
-          key={`${terminalSession.environmentId}:${terminalSession.providerInstanceId}:${terminalSession.driver}:${terminalSession.command}`}
-          session={terminalSession}
-          outcome={
-            watched && getOnboardingProviderState(watched) === "ready"
-              ? "Signed in and ready to code."
-              : terminalSession.installs && watched?.installed
-                ? "Installed. Choose Sign in above."
-                : null
-          }
+      {terminals.map((terminal) => (
+        <WatchedAgentTerminal
+          key={`${terminal.providerInstanceId}:${terminal.driver}:${terminal.command}`}
+          session={terminal}
+          provider={providers?.find(
+            (provider) => provider.instanceId === terminal.providerInstanceId,
+          )}
+          named={terminals.length > 1}
           onClose={() => {
-            setTerminalSession(null);
+            setTerminals((list) => withoutTerminalOf(list, terminal));
             void refreshProviders({ environmentId, input: {} });
           }}
         />
-      ) : null}
+      ))}
     </section>
+  );
+}
+
+/** The terminal of an agent, which says what its command achieved. */
+function WatchedAgentTerminal({
+  session,
+  provider,
+  named,
+  onClose,
+}: {
+  readonly session: AgentTerminalSession;
+  readonly provider: ServerProvider | undefined;
+  /** Says whose terminal it is, with several open. */
+  readonly named: boolean;
+  readonly onClose: () => void;
+}) {
+  const { environmentId, providerInstanceId } = session;
+  const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
+    reportFailure: false,
+  });
+  // The command in the terminal finishes unseen, so look again while it is open: the card then
+  // follows an install, and offers the sign-in that comes next. A sign-in check starts the agent.
+  const providerState = getOnboardingProviderState(provider);
+  const watchEveryMs =
+    provider === undefined || providerState === "ready"
+      ? undefined
+      : provider.installed
+        ? 10_000
+        : 5_000;
+  useEffect(() => {
+    if (watchEveryMs === undefined) return;
+    const timer = setInterval(() => {
+      void refreshProviders({ environmentId, input: { instanceId: providerInstanceId } });
+    }, watchEveryMs);
+    return () => clearInterval(timer);
+  }, [environmentId, providerInstanceId, refreshProviders, watchEveryMs]);
+  let outcome = null;
+  if (providerState === "ready") {
+    outcome = "Signed in and ready to code.";
+  } else if (session.installs && provider?.installed) {
+    outcome =
+      providerState === "signIn"
+        ? "Installed. Choose Sign in above."
+        : providerState === "checking"
+          ? "Installed. Checking…"
+          : "Installed. See the message above.";
+  }
+  return (
+    <AgentInstallTerminal
+      session={session}
+      name={named ? agentName(session.driver, provider) : null}
+      outcome={outcome}
+      onClose={onClose}
+    />
   );
 }
 
@@ -963,10 +1028,11 @@ function OnboardingCodexSetup({
     void update({
       environmentId,
       input: {
-        patch: buildProviderInstanceUpdatePatch({
-          settings,
+        patch: {},
+        providerInstanceMutation: providerInstanceEdit(
           instanceId,
-          instance: {
+          settings.providerInstances[instanceId],
+          {
             ...instance,
             enabled: true,
             config: {
@@ -977,7 +1043,7 @@ function OnboardingCodexSetup({
               setupMode,
             },
           },
-        }),
+        ),
       },
     });
   };
@@ -1006,6 +1072,12 @@ function OnboardingCodexSetup({
   );
 }
 
+const agentName = (driver: OnboardingAgentDriver, provider: ServerProvider | undefined) =>
+  provider?.displayName ||
+  (driver === "claudeAgent"
+    ? "Claude Code"
+    : (providerClients.get(ProviderDriverKind.make(driver))?.label ?? driver));
+
 function AgentCard({
   driver,
   provider,
@@ -1019,9 +1091,8 @@ function AgentCard({
   readonly terminalAvailable: boolean;
   readonly onOpenTerminal: () => void;
 }) {
-  const meta = providerClients.get(ProviderDriverKind.make(driver));
-  const displayName =
-    provider?.displayName || (driver === "claudeAgent" ? "Claude Code" : (meta?.label ?? driver));
+  const displayName = agentName(driver, provider);
+  const hideNames = usePrivacyMode();
   const nowMs = useNowMinuteMs();
   const summary = getProviderSummary(provider, nowMs);
   const providerState = getOnboardingProviderState(provider);
@@ -1037,9 +1108,9 @@ function AgentCard({
             ? "Installed. Sign in to start coding."
             : providerState === "checking"
               ? "Looking for it on this computer."
-              : providerState === "attention" && summary.detail
-                ? summary.detail
-                : [summary.headline, summary.detail].filter(Boolean).join(" · ");
+              : hideNames
+                ? "Check this agent in Settings › Providers."
+                : (summary.detail ?? summary.headline);
 
   return (
     <div className="flex items-center gap-3 rounded-lg border border-border bg-background px-4 py-4">
@@ -1090,10 +1161,12 @@ function AgentCard({
  */
 function AgentInstallTerminal({
   session,
+  name,
   outcome,
   onClose,
 }: {
   readonly session: AgentTerminalSession;
+  readonly name: string | null;
   /** What the command achieved, once a check has seen it. The card may be scrolled out of view. */
   readonly outcome: string | null;
   readonly onClose: () => void;
@@ -1199,6 +1272,7 @@ function AgentInstallTerminal({
     >
       <div className="flex items-center justify-between border-b border-border/60 bg-background/60 px-3 py-1.5">
         <span className="text-2xs font-medium text-muted-foreground">
+          {name !== null ? `${name}: ` : null}
           {outcome !== null ? (
             outcome
           ) : !canOperateTerminal ? (
@@ -1263,6 +1337,7 @@ function AgentInstallTerminal({
 // ── Step 4: import ───────────────────────────────────────────
 
 const IMPORT_PERMISSION_MESSAGE = "This connection cannot import projects or chat history.";
+type ImportedProject = { projectRef: ScopedProjectRef; threadCount: number };
 
 function ImportStep({
   scans,
@@ -1281,6 +1356,7 @@ function ImportStep({
 }) {
   const { environments } = useEnvironments();
   const privateLabel = usePrivacyLabel();
+  const hideNames = usePrivacyMode();
   const writableEnvironments = useEnvironmentsWithScope(scans, AuthOrchestrationOperateScope);
   const createProject = useAtomCommand(projectEnvironment.create, { reportFailure: false });
   const importThreads = useAtomCommand(agentSessionImport, { reportFailure: false });
@@ -1292,8 +1368,8 @@ function ImportStep({
   const importedThreadCountRef = useRef(0);
   const [landingProject, setLandingProject] = useState<ScopedProjectRef | null>(null);
   // Keep project creation attempts separate from completed history imports so both can retry.
-  const importedProjectsRef = useRef(new Map<string, ScopedProjectRef>());
-  const projectsWithImportedHistoryRef = useRef(new Map<string, ScopedProjectRef>());
+  const importedProjectsRef = useRef(new Map<string, ImportedProject>());
+  const projectsWithImportedHistoryRef = useRef(new Map<string, ImportedProject>());
   const lastImportSelectionRef = useRef<ReadonlyArray<string>>([]);
   const projectAttemptsRef = useRef(
     new Map<string, { readonly projectId: ProjectId; readonly commandId: CommandId }>(),
@@ -1363,25 +1439,29 @@ function ImportStep({
   const canImport = selected.every((candidate) =>
     writableEnvironments.has(candidate.environmentId),
   );
-  const [importError, setImportError] = useState("");
-  /** Stays on this step: nothing of the choice is there, and the app offers the import only here. */
-  const stopWithNothingAdded = (cause: unknown) => {
-    setIsImporting(false);
-    const reason = cause instanceof Error ? cause.message : "The computer did not answer.";
-    setImportError(`Could not add the projects. ${reason}`);
-  };
+  const [addError, setAddError] = useState<{
+    added: number;
+    total: number;
+    reason: string;
+  } | null>(null);
+  const partial = addError !== null && addError.added > 0;
   const visibleImportError = !canImport
     ? IMPORT_PERMISSION_MESSAGE
-    : importError === IMPORT_PERMISSION_MESSAGE
+    : addError === null
       ? ""
-      : importError;
+      : [
+          partial
+            ? `Could not add ${addError.total - addError.added} of ${addError.total} projects.`
+            : "Could not add the projects.",
+          hideNames ? "Check folder access and disk space, then try again." : addError.reason,
+        ].join(" ");
 
   const finishAfterImport = () => {
     const projectRef = resolveOnboardingLandingProject(
       lastImportSelectionRef.current,
       projectsWithImportedHistoryRef.current,
       importedProjectsRef.current,
-    );
+    )?.projectRef;
     if (projectRef === undefined) {
       void onDone(undefined, importWarningRef.current, importedThreadCountRef.current);
       return;
@@ -1398,7 +1478,7 @@ function ImportStep({
       );
     const stopForDeniedAccess = () => {
       setIsImporting(false);
-      setImportError(IMPORT_PERMISSION_MESSAGE);
+      setAddError(null);
     };
     if (!hasAccess()) {
       stopForDeniedAccess();
@@ -1409,7 +1489,7 @@ function ImportStep({
       return;
     }
     setIsImporting(true);
-    setImportError("");
+    setAddError(null);
     importWarningRef.current = "";
     importedThreadCountRef.current = 0;
     lastImportSelectionRef.current = selection.map((candidate) => candidate.key);
@@ -1421,10 +1501,7 @@ function ImportStep({
     // they must not read as "imported everything". Retries skip paths that
     // already landed this session (re-creating them would only trip the
     // duplicate-root invariant and read as a failure).
-    let importedProjectsCount =
-      importedProjects.size > 0
-        ? selection.filter((candidate) => importedProjects.has(candidate.key)).length
-        : 0;
+    let importedProjectsCount = 0;
     let importedThreadCount = 0;
     let skippedThreadCount = 0;
     let addedProjects = 0;
@@ -1442,8 +1519,11 @@ function ImportStep({
         stopForDeniedAccess();
         return;
       }
-      if (importedProjects.has(candidate.key)) {
+      const completed = importedProjects.get(candidate.key);
+      if (completed) {
         addedProjects += 1;
+        importedProjectsCount += 1;
+        importedThreadCount += completed.threadCount;
         continue;
       }
       let projectId = resolveOnboardingProjectId(readProjects(), environmentId, candidate);
@@ -1503,15 +1583,15 @@ function ImportStep({
       if (threadImportResult._tag === "Success") {
         importedThreadCount += threadImportResult.value.importedCount;
         skippedThreadCount += threadImportResult.value.skippedCount;
-        if (threadImportResult.value.importedCount > 0) {
-          projectsWithImportedHistoryRef.current.set(
-            candidate.key,
-            scopeProjectRef(environmentId, projectId),
-          );
-        }
+        const imported = {
+          projectRef: scopeProjectRef(environmentId, projectId),
+          threadCount: threadImportResult.value.importedCount,
+        };
+        if (imported.threadCount > 0)
+          projectsWithImportedHistoryRef.current.set(candidate.key, imported);
         if (threadImportResult.value.skippedCount === 0) {
           importedProjectsCount += 1;
-          importedProjects.set(candidate.key, scopeProjectRef(environmentId, projectId));
+          importedProjects.set(candidate.key, imported);
         }
       } else if (!isAtomCommandInterrupted(threadImportResult)) {
         projectAttempts.delete(candidate.key);
@@ -1521,13 +1601,9 @@ function ImportStep({
     for (const scan of scans) {
       if (refreshEnvironments.has(scan.environmentId)) scan.refresh();
     }
-    if (addedProjects === 0) {
-      stopWithNothingAdded(addFailure);
-      return;
-    }
     setIsImporting(false);
     importedThreadCountRef.current = importedThreadCount;
-    if (importedProjectsCount < selection.length) {
+    if (importedProjectsCount < addedProjects) {
       if (importedThreadCount > 0 && skippedThreadCount > 0) {
         importWarningRef.current = `Imported ${importedThreadCount} ${importedThreadCount === 1 ? "chat" : "chats"}. ${skippedThreadCount} ${skippedThreadCount === 1 ? "chat" : "chats"} could not be imported.`;
       } else if (skippedThreadCount > 0) {
@@ -1538,10 +1614,24 @@ function ImportStep({
         importWarningRef.current = "Could not import chat history.";
       }
     }
+    // A folder that could not be added can only be retried here. History
+    // skipped inside a project that did open still gets its own warning.
+    if (addedProjects < selection.length) {
+      setAddError({
+        added: addedProjects,
+        total: selection.length,
+        reason: addFailure instanceof Error ? addFailure.message : "The computer did not answer.",
+      });
+      return;
+    }
     finishAfterImport();
   };
 
-  if (scans.every((scan) => scan.data === null) && scans.some((scan) => scan.isPending)) {
+  if (
+    !addError &&
+    scans.every((scan) => scan.data === null) &&
+    scans.some((scan) => scan.isPending)
+  ) {
     return (
       <div className="flex h-full min-h-40 flex-col">
         <h1 className="text-2xl font-semibold tracking-tight text-foreground">Your projects</h1>
@@ -1624,7 +1714,7 @@ function ImportStep({
                     role="alert"
                     className="flex items-center justify-between gap-3 text-sm text-muted-foreground"
                   >
-                    <span>Could not check projects. {scan.error}</span>
+                    <span>Could not check projects.{hideNames ? null : ` ${scan.error}`}</span>
                     <Button variant="ghost" size="sm" onClick={scan.refresh}>
                       Try again
                     </Button>
@@ -1662,7 +1752,7 @@ function ImportStep({
         ) : (
           <>
             <Button variant="ghost-muted" disabled={isImporting} onClick={finishAfterImport}>
-              Do not import projects
+              {partial ? "Continue with added projects" : "Do not import projects"}
             </Button>
             <Button
               autoFocus

@@ -66,14 +66,22 @@ export function findAcpApprovalModes(descriptors: ReadonlyArray<ProviderOptionDe
 export function acpWorkModeDescriptor(
   modes: NonNullable<ReturnType<typeof acpApprovalModes>>,
   interactionMode: "default" | "plan",
+  options?: { readonly planModeEnabled?: boolean },
 ): SelectProviderOptionDescriptor {
-  const selected = modes.workModes.find((choice) => choice.id === modes.descriptor.currentValue);
-  const current = interactionMode === "plan" ? modes.plan : selected;
+  const planModeEnabled = options?.planModeEnabled ?? true;
+  const workModes =
+    planModeEnabled || !modes.plan
+      ? modes.workModes
+      : modes.workModes.filter((choice) => choice !== modes.plan);
+  const selected = workModes.find(
+    (choice) => choice.id === modes.descriptor.currentValue && choice !== modes.plan,
+  );
+  const current = interactionMode === "plan" && planModeEnabled ? modes.plan : selected;
   return {
     ...modes.descriptor,
     label: "Work mode",
-    currentValue: current?.id ?? modes.workModes[0]!.id,
-    options: modes.workModes,
+    currentValue: current?.id ?? workModes[0]!.id,
+    options: workModes,
   };
 }
 

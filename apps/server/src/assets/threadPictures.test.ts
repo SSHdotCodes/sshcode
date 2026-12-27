@@ -48,19 +48,19 @@ it("sniffs the contents and unfilters PNG pixels for the picture color", async (
 it("prefers the chat title's compound path, excluding dependencies, oversized files and symlinks", async () => {
   const root = temp("logo-search-");
   const out = temp("outside-logo-");
-  for (const folder of ["aitracker-site/public", "node_modules/x", "random", "AI/Tracker/public"])
+  for (const folder of ["aigarden-site/public", "node_modules/x", "random", "AI/Garden/public"])
     await NodeFSP.mkdir(NodePath.join(root, folder), { recursive: true });
   await NodeFSP.writeFile(NodePath.join(root, "node_modules/x/logo.svg"), svg);
   await NodeFSP.writeFile(NodePath.join(root, "random/icon.png"), png);
-  await NodeFSP.writeFile(NodePath.join(root, "aitracker-site/public/favicon.svg"), svg);
+  await NodeFSP.writeFile(NodePath.join(root, "aigarden-site/public/favicon.svg"), svg);
   await NodeFSP.writeFile(
-    NodePath.join(root, "AI/Tracker/public/logo.svg"),
+    NodePath.join(root, "AI/Garden/public/logo.svg"),
     Buffer.concat([svg, Buffer.alloc(1024 * 1024)]),
   );
   await NodeFSP.writeFile(NodePath.join(out, "logo.svg"), svg);
-  await NodeFSP.symlink(out, NodePath.join(root, "AI-Tracker-Bot"));
-  expect(await detectThreadPicture(root, "AI Garden Bot megathread")).toMatchObject({
-    relativePath: "aitracker-site/public/favicon.svg",
+  await NodeFSP.symlink(out, NodePath.join(root, "AI-Garden-Log"));
+  expect(await detectThreadPicture(root, "AI Garden Log megathread")).toMatchObject({
+    relativePath: "aigarden-site/public/favicon.svg",
     color: "#ea1391",
   });
 });

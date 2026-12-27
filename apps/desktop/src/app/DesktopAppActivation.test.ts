@@ -20,12 +20,48 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import { afterEach, describe, expect } from "vite-plus/test";
 
+import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { DESKTOP_APP_ACTIVATION_REQUEST_CHANNEL } from "../ipc/channels.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
 import * as DesktopAppActivation from "./DesktopAppActivation.ts";
 import { startDesktopAppControlServer } from "./DesktopAppActivation.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
+
+const app = new NodeEvents.EventEmitter();
+const appLayer = Layer.mock(ElectronApp.ElectronApp)({
+  on: (event, listener) =>
+    Effect.acquireRelease(
+      Effect.sync(() => app.on(event, listener)),
+      () => Effect.sync(() => app.removeListener(event, listener)),
+    ).pipe(Effect.asVoid),
+});
+
+function activationLayer(stateDir: string, platform: NodeJS.Platform, webContents?: object) {
+  return DesktopAppActivation.layer.pipe(
+    Layer.provide(appLayer),
+    Layer.provide(
+      Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
+        stateDir,
+        platform,
+        isDevelopment: false,
+      } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]),
+    ),
+    Layer.provide(
+      Layer.succeed(DesktopWindow.DesktopWindow, {
+        activate: Effect.void,
+      } as unknown as DesktopWindow.DesktopWindow["Service"]),
+    ),
+    Layer.provide(
+      Layer.succeed(ElectronWindow.ElectronWindow, {
+        main: webContents
+          ? Effect.succeedSome({ webContents } as unknown as Electron.BrowserWindow)
+          : Effect.succeedNone,
+      } as unknown as ElectronWindow.ElectronWindow["Service"]),
+    ),
+    Layer.provide(NodeServices.layer),
+  );
+}
 
 const openServers: Array<{ close: () => Promise<void> }> = [];
 
@@ -214,6 +250,31 @@ describe("desktop app control server", () => {
     }),
   );
 
+  it.effect("restores the missing control socket on focus even with no directory reports", () =>
+    Effect.gen(function* () {
+      const platform = yield* HostProcess.Platform;
+      if (platform === "win32") return;
+      const fs = yield* FileSystem.FileSystem;
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-focus-" });
+      const target = makeTarget(stateDir, platform, yield* HostProcess.UserId);
+      const layer = activationLayer(stateDir, platform);
+      yield* Effect.gen(function* () {
+        const activation = yield* DesktopAppActivation.DesktopAppActivation;
+        yield* activation.start;
+        const focus = () =>
+          Effect.promise(async () => {
+            for (const listener of app.listeners("browser-window-focus")) await listener();
+          });
+        yield* focus();
+        yield* fs.remove(target.address);
+        yield* focus();
+        expect(yield* fs.exists(target.address)).toBe(true);
+      }).pipe(Effect.scoped, Effect.provide(layer));
+      expect(app.listenerCount("browser-window-focus")).toBe(0);
+      expect(yield* fs.exists(target.address)).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("fails an in-flight request when the renderer process is gone", () =>
     Effect.gen(function* () {
       const platform = yield* HostProcess.Platform;
@@ -235,26 +296,7 @@ describe("desktop app control server", () => {
         },
       });
 
-      const layer = DesktopAppActivation.layer.pipe(
-        Layer.provide(
-          Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
-            stateDir,
-            platform,
-            isDevelopment: false,
-          } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]),
-        ),
-        Layer.provide(
-          Layer.succeed(DesktopWindow.DesktopWindow, {
-            activate: Effect.void,
-          } as unknown as DesktopWindow.DesktopWindow["Service"]),
-        ),
-        Layer.provide(
-          Layer.succeed(ElectronWindow.ElectronWindow, {
-            main: Effect.succeedSome({ webContents } as unknown as Electron.BrowserWindow),
-          } as unknown as ElectronWindow.ElectronWindow["Service"]),
-        ),
-        Layer.provide(NodeServices.layer),
-      );
+      const layer = activationLayer(stateDir, platform, webContents);
 
       yield* Effect.gen(function* () {
         const activation = yield* DesktopAppActivation.DesktopAppActivation;
@@ -305,26 +347,7 @@ describe("desktop app control server", () => {
         },
       });
 
-      const layer = DesktopAppActivation.layer.pipe(
-        Layer.provide(
-          Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
-            stateDir,
-            platform,
-            isDevelopment: false,
-          } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]),
-        ),
-        Layer.provide(
-          Layer.succeed(DesktopWindow.DesktopWindow, {
-            activate: Effect.void,
-          } as unknown as DesktopWindow.DesktopWindow["Service"]),
-        ),
-        Layer.provide(
-          Layer.succeed(ElectronWindow.ElectronWindow, {
-            main: Effect.succeedSome({ webContents } as unknown as Electron.BrowserWindow),
-          } as unknown as ElectronWindow.ElectronWindow["Service"]),
-        ),
-        Layer.provide(NodeServices.layer),
-      );
+      const layer = activationLayer(stateDir, platform, webContents);
 
       yield* Effect.gen(function* () {
         const activation = yield* DesktopAppActivation.DesktopAppActivation;
@@ -392,26 +415,7 @@ describe("desktop app control server", () => {
           },
         });
 
-        const layer = DesktopAppActivation.layer.pipe(
-          Layer.provide(
-            Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
-              stateDir,
-              platform,
-              isDevelopment: false,
-            } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]),
-          ),
-          Layer.provide(
-            Layer.succeed(DesktopWindow.DesktopWindow, {
-              activate: Effect.void,
-            } as unknown as DesktopWindow.DesktopWindow["Service"]),
-          ),
-          Layer.provide(
-            Layer.succeed(ElectronWindow.ElectronWindow, {
-              main: Effect.succeedSome({ webContents } as unknown as Electron.BrowserWindow),
-            } as unknown as ElectronWindow.ElectronWindow["Service"]),
-          ),
-          Layer.provide(NodeServices.layer),
-        );
+        const layer = activationLayer(stateDir, platform, webContents);
 
         yield* Effect.gen(function* () {
           const activation = yield* DesktopAppActivation.DesktopAppActivation;

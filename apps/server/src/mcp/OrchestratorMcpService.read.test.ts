@@ -541,6 +541,14 @@ it.effect.each(stores)(
       const text = yield* read({ itemId: smallItems[3]!.id, textOffset: 500, maxCharsPerItem: 40 });
       expect(text.items[0]?.text).toBe(" developer MODE uses the Horizon phone a");
       expect(text.items[0]?.nextTextOffset).toBe(540);
+      const missingItem = yield* read({ textOffset: text.items[0]!.nextTextOffset! }).pipe(
+        Effect.flip,
+      );
+      expect(missingItem).toMatchObject({ code: "invalid_request" });
+      expect(missingItem.message).toContain("itemId");
+      const mixed = yield* read({ itemId: smallItems[3]!.id, afterPosition: 3 }).pipe(Effect.flip);
+      expect(mixed).toMatchObject({ code: "invalid_request" });
+      expect(mixed.message).toContain("afterPosition");
     }).pipe(Effect.provide(layerStore)),
 );
 
@@ -592,6 +600,28 @@ it.effect.each(stores)(
         const error = yield* read(input).pipe(Effect.flip);
         expect(error).toMatchObject({ code: "invalid_request" });
       }
+    }).pipe(Effect.provide(layerStore)),
+);
+
+it.effect.each(stores)(
+  "$name: every page of an emoji survives UTF-8 transport, even with a one-unit budget",
+  ({ layerStore }) =>
+    Effect.gen(function* () {
+      const text = "🫐".repeat(50) + "xfind" + "🫐".repeat(100);
+      const message = item(0, text);
+      const { read } = yield* makeHarness([message]);
+      const first = (yield* read({ maxCharsPerItem: 1 })).items[0]!;
+      expect(first).toMatchObject({ text: "🫐", nextTextOffset: 2 });
+      const next = (yield* read({
+        itemId: message.id,
+        textOffset: first.nextTextOffset!,
+        maxCharsPerItem: 3,
+      })).items[0]!;
+      expect(next).toMatchObject({ text: "🫐", nextTextOffset: 4 });
+      const match = (yield* read({ query: "find" })).items[0]!;
+      expect(match.snippet).toContain("find");
+      expect(match.snippet).toBe(Buffer.from(match.snippet!).toString());
+      expect(match.snippet!.length).toBeLessThanOrEqual(242);
     }).pipe(Effect.provide(layerStore)),
 );
 
@@ -651,10 +681,11 @@ it.effect.each(stores)(
         itemCount: 21,
       });
       for (const row of first.items) {
-        expect(row.text).toHaveLength(4_000);
-        expect(row).toMatchObject({ textTruncated: true, nextTextOffset: 4_000 });
+        const end = row.position === 0 ? 3_999 : 4_000;
+        expect(row.text).toHaveLength(end);
+        expect(row).toMatchObject({ textTruncated: true, nextTextOffset: end });
       }
-      expect(first.items[0]?.text).toBe(splitText.slice(0, 4_000));
+      expect(first.items[0]?.text).toBe(splitText.slice(0, 3_999));
       expect(splitText.codePointAt(3_999)).toBeGreaterThan(0xffff);
 
       const continued = yield* read({
@@ -663,11 +694,15 @@ it.effect.each(stores)(
       });
       expect(continued.items).toHaveLength(1);
       expect(continued.items[0]).toMatchObject({
-        text: splitText.slice(4_000),
+        text: splitText.slice(3_999),
       });
       expect(continued.items[0]?.textTruncated).toBeUndefined();
       expect(continued.items[0]?.nextTextOffset).toBeUndefined();
       expect(`${first.items[0]?.text ?? ""}${continued.items[0]?.text ?? ""}`).toBe(splitText);
+      expect(
+        Buffer.from(first.items[0]!.text!).toString() +
+          Buffer.from(continued.items[0]!.text!).toString(),
+      ).toBe(splitText);
       expect(continued.hasMore).toBe(false);
 
       const remainder = yield* read({ afterPosition: first.nextPosition! });

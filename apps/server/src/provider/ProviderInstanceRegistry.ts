@@ -3,9 +3,9 @@
  *
  * Owns a `Map<ProviderInstanceId, ProviderInstance>` produced by running
  * registered driver factories against `ServerSettings.providerInstances`.
- * The registry watches settings; when an instance's config changes (or
+ * The registry watches settings; when an instance's launch settings change (or
  * the entry disappears), the registry tears down the affected instance's
- * scope and rebuilds — that's the entire hot-reload story.
+ * scope and rebuilds. Labels and badges change on the live instance.
  *
  * What rest-of-server reads from here:
  *   - `getInstance(instanceId)` — for routing turn/session calls.
@@ -56,7 +56,7 @@ import {
   type ProviderDriverKind,
   type ServerProvider,
 } from "@t3tools/contracts";
-import * as HostProcess from "@t3tools/shared/HostProcess";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import { schemaErrorFields } from "@t3tools/shared/schemaJson";
 import * as Cause from "effect/Cause";
 import * as Queue from "effect/Queue";
@@ -80,6 +80,7 @@ import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMuta
 import type { AnyProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
 
 export interface ConfiguredProviderInstance extends ProviderInstance {
+  readonly hasOpenSessions?: Effect.Effect<boolean>;
   readonly credentialSettings?: Effect.Success<ReturnType<typeof providerCredentialSettings>>;
 }
 
@@ -150,6 +151,7 @@ interface LiveEntry {
   readonly instance: ConfiguredProviderInstance;
   readonly scope: Scope.Closeable;
   readonly entry: ProviderInstanceConfig;
+  readonly updatePresentation: (entry: ProviderInstanceConfig) => Effect.Effect<void>;
   readonly sessions: Ref.Ref<number>;
   readonly retired: Ref.Ref<boolean>;
 }
@@ -200,6 +202,7 @@ const buildEntry = <R>(input: {
   readonly parentScope: Scope.Scope;
   readonly instanceId: ProviderInstanceId;
   readonly rawInstanceId: string;
+  readonly priorSessions: Ref.Ref<number> | undefined;
   readonly entry: ProviderInstanceConfig;
   readonly admissionLock: Semaphore.Semaphore;
   /** What the clients see now, when this entry was not available before either. */
@@ -292,7 +295,8 @@ const buildEntry = <R>(input: {
       };
     }
 
-    const sessions = yield* Ref.make(0);
+    // Sessions can outlive their adapter when local settings are replaced.
+    const sessions = input.priorSessions ?? (yield* Ref.make(0));
     const retired = yield* Ref.make(false);
     const instance = createResult.success;
     // A copied settings change must never tear down a provider that still owns a chat.
@@ -313,33 +317,47 @@ const buildEntry = <R>(input: {
         );
         return yield* instance.orchestrationAdapter.openSession(request);
       });
-    // A configured icon replaces the driver's own on every published snapshot, and the
-    // instance's "trains on what it is sent" mark rides along for agents and clients.
-    const iconUrl = entry.iconUrl;
-    const trainsOnContent = entry.trainsOnContent === true;
-    const hideLimitRing = entry.hideLimitRing === true;
-    const backupFor = entry.backupFor;
-    const withIcon = (provider: ServerProvider): ServerProvider => ({
-      ...provider,
-      ...(iconUrl === undefined ? {} : { iconUrl }),
-      ...(trainsOnContent ? { trainsOnContent: true } : {}),
-      ...(hideLimitRing ? { hideLimitRing: true } : {}),
-      ...(backupFor === undefined ? {} : { backupFor }),
-    });
-    const snapshot =
-      iconUrl === undefined && !trainsOnContent && !hideLimitRing && backupFor === undefined
-        ? instance.snapshot
-        : {
-            ...instance.snapshot,
-            getSnapshot: Effect.map(instance.snapshot.getSnapshot, withIcon),
-            refresh: Effect.map(instance.snapshot.refresh, withIcon),
-            streamChanges: Stream.map(instance.snapshot.streamChanges, withIcon),
-          };
+    // Always start with the driver's snapshot, so clearing an override restores its own icon.
+    const overrides = (next: ProviderInstanceConfig) => {
+      const fields = {
+        ...(next.displayName === entry.displayName ? {} : { displayName: next.displayName }),
+        ...(next.accentColor === entry.accentColor ? {} : { accentColor: next.accentColor }),
+        ...(next.iconUrl === undefined ? {} : { iconUrl: next.iconUrl }),
+        ...(next.trainsOnContent ? { trainsOnContent: true } : {}),
+        ...(next.hideLimitRing ? { hideLimitRing: true } : {}),
+        ...(next.backupFor === undefined ? {} : { backupFor: next.backupFor }),
+      };
+      return Object.keys(fields).length ? fields : undefined;
+    };
+    let current = entry;
+    let fields = overrides(entry);
+    const present = (provider: ServerProvider): ServerProvider =>
+      fields ? { ...provider, ...fields } : provider;
+    const source = instance.snapshot;
+    const snapshot = {
+      ...source,
+      getSnapshot: Effect.map(source.getSnapshot, present),
+      refresh: Effect.map(source.refresh, present),
+      ...(source.refreshBackground && {
+        refreshBackground: Effect.map(source.refreshBackground, present),
+      }),
+      ...(source.refreshUsageLimits && {
+        refreshUsageLimits: Effect.map(source.refreshUsageLimits, present),
+      }),
+      streamChanges: Stream.map(source.streamChanges, present),
+    };
     return {
       kind: "live" as const,
       live: {
         instance: {
           ...instance,
+          get displayName() {
+            return current.displayName;
+          },
+          get accentColor() {
+            return current.accentColor;
+          },
+          hasOpenSessions: Effect.map(Ref.get(sessions), (count) => count > 0),
           credentialSettings: yield* providerCredentialSettings(entry),
           snapshot,
           orchestrationAdapter: { ...instance.orchestrationAdapter, openSession },
@@ -347,7 +365,15 @@ const buildEntry = <R>(input: {
         sessions,
         retired,
         scope: childScope,
-        entry,
+        get entry() {
+          return current;
+        },
+        updatePresentation: (next) =>
+          Effect.suspend(() => {
+            current = next;
+            fields = overrides(next);
+            return source.republish ?? Effect.void;
+          }),
       },
     };
   });
@@ -371,9 +397,26 @@ const makeReconcile = <R>(input: {
       const previousEntries = yield* Ref.get(state.entries);
       const previousUnavailable = yield* Ref.get(state.unavailable);
       const effective = { ...configMap };
+      let presentationChanged = false;
       for (const [id, live] of previousEntries) {
         const next = configMap[id];
-        if (input.deferSessions && (!next || !entryEqual(live.entry, next))) {
+        const previous = live.entry;
+        if (next && entryEqual(previous, next)) continue;
+        if (
+          next &&
+          live.instance.snapshot.republish &&
+          next.driver === previous.driver &&
+          next.enabled === previous.enabled &&
+          Equal.equals(next.environment, previous.environment) &&
+          Equal.equals(next.config, previous.config) &&
+          // Cursor also uses the name when creating a sign-in key.
+          (next.driver !== "cursor" || next.displayName === previous.displayName)
+        ) {
+          yield* live.updatePresentation(next);
+          presentationChanged = true;
+          continue;
+        }
+        if (input.deferSessions) {
           if (
             (yield* Ref.get(live.sessions)) > 0 ||
             (live.instance.auth?.isChangingCredentials &&
@@ -392,7 +435,7 @@ const makeReconcile = <R>(input: {
       // 1. Close scopes for instances that disappeared or whose config
       //    changed. Do this BEFORE creating replacements so ids map 1-to-1
       //    to live scopes at all times.
-      const removedIds: Array<ProviderInstanceId> = [];
+      const removedIds = [...previousUnavailable.keys()].filter((id) => !nextKeys.has(id));
       const replacedIds = new Set<ProviderInstanceId>();
       for (const [instanceId, live] of previousEntries) {
         if (!nextKeys.has(instanceId)) {
@@ -437,6 +480,7 @@ const makeReconcile = <R>(input: {
           rawInstanceId,
           entry,
           shown: previousUnavailable.get(instanceId),
+          priorSessions: existing?.sessions,
         });
         if (result.kind === "live") {
           builtEntries.set(instanceId, result.live);
@@ -459,6 +503,7 @@ const makeReconcile = <R>(input: {
       }
 
       const entriesChanged =
+        presentationChanged ||
         orderChanged ||
         removedIds.length > 0 ||
         replacedIds.size > 0 ||
@@ -470,6 +515,10 @@ const makeReconcile = <R>(input: {
           return prev === undefined || !Equal.equals(prev, snapshot);
         }) ||
         [...previousUnavailable].some(([id]) => !builtUnavailable.has(id));
+
+      // With the account goes what its idle agents left running.
+      if (removedIds.length > 0)
+        yield* (yield* AgentScope).endLeft?.({ instanceIds: removedIds }) ?? Effect.void;
 
       yield* Ref.set(state.entries, builtEntries);
       yield* Ref.set(state.unavailable, builtUnavailable);
@@ -498,7 +547,7 @@ const makeReconcile = <R>(input: {
  */
 export const makeProviderInstanceRegistry = <R>(input: {
   readonly drivers: ReadonlyArray<AnyProviderDriver<R>>;
-  readonly configMap: ProviderInstanceConfigMap;
+  readonly configMap: ProviderInstanceConfigMap | undefined;
 }): Effect.Effect<
   {
     readonly registry: ProviderInstanceRegistry["Service"];
@@ -531,7 +580,15 @@ export const makeProviderInstanceRegistry = <R>(input: {
 
     const state: RegistryState = { entries, unavailable, changes };
     const semaphore = yield* Semaphore.make(1);
-    let pending = input.configMap;
+    let pending = input.configMap ?? {};
+    const agentScope = yield* AgentScope;
+    // An account can have been removed while the server was off. Only the first complete
+    // settings snapshot can tell us that, never a patch or a failed read.
+    const priorOwners = new Set<string>();
+    for (const record of yield* agentScope.left ?? Effect.succeed([])) {
+      if ("instanceId" in record && typeof record.instanceId === "string")
+        priorOwners.add(record.instanceId);
+    }
     const retry = yield* Queue.sliding<void>(1);
     const retryFailed = yield* Queue.sliding<void>(1);
     const reconcileWithR = makeReconcile({
@@ -549,6 +606,11 @@ export const makeProviderInstanceRegistry = <R>(input: {
           Effect.gen(function* () {
             pending = configMap;
             yield* reconcileWithR(configMap).pipe(Effect.provideContext(driverContext));
+            if (priorOwners.size > 0) {
+              const instanceIds = [...priorOwners].filter((id) => !Object.hasOwn(configMap, id));
+              if (instanceIds.length) yield* agentScope.endLeft?.({ instanceIds }) ?? Effect.void;
+              priorOwners.clear();
+            }
           }),
         );
     // Always with the most recent config.
@@ -571,7 +633,7 @@ export const makeProviderInstanceRegistry = <R>(input: {
 
     // Hydrate the initial configMap synchronously so callers can read
     // `listInstances` immediately after this effect completes.
-    yield* reconcile(input.configMap);
+    if (input.configMap !== undefined) yield* reconcile(input.configMap);
 
     const registry: ProviderInstanceRegistry["Service"] = {
       getInstance: (id) => Ref.get(entries).pipe(Effect.map((map) => map.get(id)?.instance)),
@@ -620,7 +682,7 @@ export const makeProviderInstanceRegistry = <R>(input: {
  */
 export const layer = <R>(input: {
   readonly drivers: ReadonlyArray<AnyProviderDriver<R>>;
-  readonly configMap: ProviderInstanceConfigMap;
+  readonly configMap: ProviderInstanceConfigMap | undefined;
 }): Layer.Layer<
   ProviderInstanceRegistry | ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator,
   never,

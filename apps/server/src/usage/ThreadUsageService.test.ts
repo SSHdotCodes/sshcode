@@ -184,7 +184,7 @@ it.effect(
   "ThreadUsageService returns refreshing immediately when cold, refreshes accurate totals/subagents/cost/unpriced/compactions/weekly share, and updates when chat usage changes",
   () =>
     Effect.gen(function* () {
-      yield* TestClock.setTime(Date.parse("2026-12-22T12:00:00.000Z"));
+      yield* TestClock.setTime(Date.parse("2026-12-22T23:55:30.000Z"));
       const home = yield* Effect.promise(() =>
         NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "thread-usage-service-test-")),
       );
@@ -409,6 +409,14 @@ it.effect(
         const cachedUpdated = yield* threadUsage.read({ threadId: mainId, timeZone: "UTC" });
         assert.equal(cachedUpdated.allTime.tokens.uncachedInputTokens, 3_400);
         assert.isUndefined(cachedUpdated.refreshing);
+        assert.strictEqual(cachedUpdated, afterChange);
+
+        yield* TestClock.adjust("31 seconds");
+        const tomorrow = yield* threadUsage.read({ threadId: mainId, timeZone: "UTC" });
+        assert.equal(tomorrow.allTime.tokens.outputTokens, 1_600);
+        assert.equal(tomorrow.today.tokens.outputTokens, 0);
+        const sameDay = yield* threadUsage.read({ threadId: mainId, timeZone: "America/New_York" });
+        assert.equal(sameDay.today.tokens.outputTokens, 1_600);
       }).pipe(Effect.provide(makeTestLayer(home, weeklyResetsAt, restartedAt)));
     }).pipe(Effect.scoped),
 );
@@ -507,12 +515,19 @@ it.live(
           threadUsage.read({ threadId: mainId, timeZone: "UTC", awaitRefresh: true }),
         );
         yield* Deferred.await(started);
+        const anotherWindow = yield* Effect.forkChild(
+          threadUsage.read({ threadId: mainId, timeZone: "UTC", awaitRefresh: true }),
+          { startImmediately: true },
+        );
         const fast = yield* threadUsage.read({ threadId: mainId, timeZone: "UTC" });
         assert.isTrue(fast.refreshing);
         yield* Deferred.succeed(gate, void 0);
         const done = yield* Fiber.join(slow);
         assert.isUndefined(done.refreshing);
         assert.equal(calls, 3);
+        const other = yield* Fiber.join(anotherWindow);
+        assert.equal(calls, 3);
+        assert.deepEqual(other, done);
       }).pipe(Effect.provide(layer));
     }),
 );

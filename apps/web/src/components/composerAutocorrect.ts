@@ -136,7 +136,6 @@ const EMPTY_STATE: AutocorrectState = {
 
 /** Characters that finish a word. Apostrophes and hyphens stay inside words. */
 const WORD_BOUNDARY = /^[\s.,!?;:)\]}"]$/;
-const WORD_BEFORE_CARET = /[A-Za-z][A-Za-z']*$/;
 /** What follows a word that turned out to be part of a name: `config.json`, `redis:7`. */
 const NAME_GOES_ON = /^(?:[.:]?[A-Za-z0-9_/]|[\\@=-])/;
 const CONTEXT_BEFORE = 320;
@@ -221,12 +220,20 @@ export function findWordBefore(
   const block = $end.parent;
   if (!block.isTextblock || block.type.spec.code) return null;
   const before = block.textBetween(0, $end.parentOffset, undefined, LEAF_TEXT);
-  const match = WORD_BEFORE_CARET.exec(before);
-  if (!match) return null;
-  const word = match[0].replace(/'+$/, "");
-  if (word.length < 2) return null;
-  const from = end - match[0].length;
-  const to = from + word.length;
+  // Read back from the caret. A forward search ending in $ retries at every letter
+  // of a long pasted token when a period or space follows it.
+  let stop = before.length;
+  while (before[stop - 1] === "'") stop--;
+  let start = stop;
+  while (start > 0 && /[A-Za-z']/.test(before[start - 1]!)) start--;
+  // Non-ASCII letters or combining marks directly before the ASCII tail mean this is an accented
+  // or non-Latin word ("über", "möglich", "français", "e\u0301tude"), not an English word fragment.
+  if (start > 0 && /[\p{L}\p{M}]/u.test(before[start - 1]!)) return null;
+  while (start < stop && before[start] === "'") start++;
+  if (stop - start < 2) return null;
+  const word = before.slice(start, stop);
+  const from = $end.start() + start;
+  const to = $end.start() + stop;
   if (hasCodeMark(state.doc, from, to) || isInTypedFence(state.doc, from)) return null;
   return { from, to, word };
 }
@@ -408,6 +415,7 @@ interface CheckContext {
   readonly isEnabled: () => boolean;
   /** Checks run one at a time, each reading the text as it is when it starts. */
   queue: Promise<void>;
+  resumeAfterComposition?: () => void;
 }
 
 function settle(view: EditorView, id: number, unfixed: UnfixedWord | null): void {
@@ -455,11 +463,16 @@ const COMPOSITION_SETTLES_MS = 50;
  * Resolves once no accent, Japanese word or live dictation is being composed. Changing its line
  * makes the browser start the composition over beside what it had already put in the text.
  */
-async function compositionEnded(view: EditorView): Promise<void> {
+async function compositionEnded(view: EditorView, context: CheckContext): Promise<void> {
   while (view.composing && !view.isDestroyed) {
     await new Promise<void>((resolve) => {
-      const settled = () => setTimeout(resolve, COMPOSITION_SETTLES_MS);
-      view.dom.addEventListener("compositionend", settled, { once: true });
+      const settled = () => {
+        view.dom.removeEventListener("compositionend", settled);
+        delete context.resumeAfterComposition;
+        setTimeout(resolve, COMPOSITION_SETTLES_MS);
+      };
+      context.resumeAfterComposition = settled;
+      view.dom.addEventListener("compositionend", settled);
     });
   }
 }
@@ -539,7 +552,7 @@ async function runCheck(
     if (timeout !== undefined) clearTimeout(timeout);
   });
   const result = answer === "skipped" ? null : answer;
-  if (result) await compositionEnded(view);
+  if (result) await compositionEnded(view, context);
   if (view.isDestroyed) return;
   const current = composerAutocorrectKey
     .getState(view.state)
@@ -742,7 +755,8 @@ export const ComposerAutocorrectExtension = Extension.create<
               event.ctrlKey ||
               event.altKey ||
               event.shiftKey ||
-              event.isComposing
+              event.isComposing ||
+              event.keyCode === 229
             ) {
               return false;
             }
@@ -792,6 +806,8 @@ export const ComposerAutocorrectExtension = Extension.create<
           view.dom.addEventListener("scroll", onScroll, { passive: true });
           return {
             update: (view, before) => {
+              // ProseMirror can end composition on a click or formatting change without compositionend.
+              if (!view.composing) context.resumeAfterComposition?.();
               bubble.update();
               if (!storage.enabled || view.composing || before.doc === view.state.doc) return;
               const at = lineBrokenAt(before, view.state);
@@ -799,6 +815,7 @@ export const ComposerAutocorrectExtension = Extension.create<
               if (word) wordFinished(view, word, context);
             },
             destroy: () => {
+              context.resumeAfterComposition?.();
               view.dom.removeEventListener("scroll", onScroll);
               for (const check of composerAutocorrectKey.getState(view.state)?.pending ?? []) {
                 check.abort.abort();

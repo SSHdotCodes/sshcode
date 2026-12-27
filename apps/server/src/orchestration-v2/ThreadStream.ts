@@ -66,6 +66,26 @@ type ThreadSnapshotStreamItem = Extract<
   { readonly kind: "snapshot" }
 >;
 
+const REPLAY_SIZE_RATIO = 0.8;
+
+/**
+ * A prefix of the visible rows alone can prove a replay is small enough. A client without
+ * paging may otherwise make us stringify years of history just to throw that string away.
+ * When the decision is close, use the same exact byte count as for a bounded snapshot.
+ */
+export function threadSnapshotComparisonBytes(
+  snapshot: ThreadSnapshotStreamItem,
+  replayBytes: number,
+) {
+  const rows = snapshot.projection.visibleTurnItems;
+  if (rows.length > THREAD_HISTORY_PAGE_POLICY.maxTurnItems) {
+    const enough = Math.ceil(replayBytes / REPLAY_SIZE_RATIO);
+    const lowerBound = threadReplayEncodedBytes(rows, enough);
+    if (lowerBound >= enough) return lowerBound;
+  }
+  return threadReplayEncodedBytes([snapshot]);
+}
+
 /**
  * Bounded snapshot fields shared by the HTTP route and socket fallbacks. Only
  * clients that opted in get compact `turnItems` and the marker; everyone else
@@ -150,7 +170,7 @@ export function decideThreadResume(input: {
     input.replayEventCount > THREAD_RESUME_MAX_REPLAY_EVENTS ||
     input.replayEncodedBytes > THREAD_RESUME_MAX_REPLAY_ENCODED_BYTES ||
     (input.snapshotEncodedBytes !== undefined &&
-      input.replayEncodedBytes > input.snapshotEncodedBytes * 0.8)
+      input.replayEncodedBytes > input.snapshotEncodedBytes * REPLAY_SIZE_RATIO)
   ) {
     return { mode: "snapshot" };
   }

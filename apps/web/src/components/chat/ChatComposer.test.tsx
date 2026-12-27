@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 import {
+  DEFAULT_CLIENT_SETTINGS,
   DEFAULT_UNIFIED_SETTINGS,
   EnvironmentId,
   MessageId,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -11,7 +13,10 @@ import {
   type ServerProvider,
   type WorkflowDefinition,
 } from "@t3tools/contracts";
-import { compileResolvedKeybindingsConfig } from "@t3tools/shared/keybindings";
+import {
+  compileResolvedKeybindingsConfig,
+  DEFAULT_RESOLVED_KEYBINDINGS,
+} from "@t3tools/shared/keybindings";
 import {
   createRootRoute,
   createRouter,
@@ -28,7 +33,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import type { Editor } from "@tiptap/core";
 import { act, createRef, Fragment, useState, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const workflows = vi.hoisted(() => {
   let list: ReadonlyArray<unknown> = [];
@@ -134,7 +139,9 @@ import {
   type ComposerThreadTarget,
   DraftId,
   useComposerDraftStore,
+  composerTargetKey,
 } from "../../composerDraftStore";
+import { cancelPreparingComposerImages } from "./preparingComposerImages";
 import { assetEnvironment } from "../../state/assets";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import {
@@ -158,9 +165,12 @@ import {
   ComposerFooterModeControls,
   type ChatComposerProps,
 } from "./ChatComposer";
+import { __setClientSettingsForTests } from "../../hooks/useSettings";
+import { setUiModePreference } from "../../hooks/useTheme";
 import { CompactComposerControlsMenu } from "./CompactComposerControlsMenu";
 import { toastManager } from "../ui/toast";
 import { THREAD_CONTEXT_DROP_EVENT } from "./threadContextDrag";
+import { pendingDraftWork } from "./pendingDraftWork";
 import { runtimeModeConfig } from "./runtimeModeConfig";
 import { KeptChatPane } from "./KeptChatPane";
 
@@ -422,6 +432,122 @@ it("offers to set up an agent when none is usable, not the settings of one that 
   // The computer is connected, so the send button names what is missing instead.
   expect(host.querySelector('[aria-label="Computer disconnected"]')).toBeNull();
   expect(host.querySelector('[aria-label="Set up an agent first"]')).not.toBeNull();
+});
+
+it("does not point provider settings at a removed instance or claim no provider is enabled", async () => {
+  const openSetup = vi.fn();
+  useComposerDraftStore.getState().setPrompt(props.composerDraftTarget, "");
+  const removedInstanceId = ProviderInstanceId.make("removed_provider_legacy");
+  const claudeDisabled: ServerProvider = {
+    instanceId: ProviderInstanceId.make("claudeAgent"),
+    driver: ProviderDriverKind.make("claudeAgent"),
+    enabled: false,
+    installed: true,
+    version: null,
+    status: "disabled",
+    auth: { status: "unknown" },
+    checkedAt: "2026-12-26T00:00:00.000Z",
+    models: [],
+    slashCommands: [],
+    skills: [],
+  };
+  const codexReady: ServerProvider = {
+    instanceId: ProviderInstanceId.make("codex"),
+    driver: ProviderDriverKind.make("codex"),
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-12-26T00:00:00.000Z",
+    models: [{ slug: "gpt-5.5", name: "GPT 5.5", isCustom: false, capabilities: null }],
+    slashCommands: [],
+    skills: [],
+  };
+  await act(async () =>
+    root.render(
+      <ChatComposer
+        {...props}
+        lockedProvider={ProviderDriverKind.make("claudeAgent")}
+        activeThreadModelSelection={{ instanceId: removedInstanceId, model: "claude-3-5-sonnet" }}
+        providerStatuses={[claudeDisabled, codexReady]}
+        settings={{
+          ...props.settings,
+          providerInstances: {
+            [claudeDisabled.instanceId]: {
+              driver: claudeDisabled.driver,
+              enabled: false,
+              config: {},
+            },
+            [codexReady.instanceId]: { driver: codexReady.driver, enabled: true, config: {} },
+          },
+        }}
+        onOpenProviderSetup={openSetup}
+      />,
+    ),
+  );
+  const setupBtn = host.querySelector<HTMLButtonElement>('[data-chat-provider-unavailable="true"]');
+  expect(setupBtn).not.toBeNull();
+  await act(async () => setupBtn?.click());
+  // Must open the matching configured driver (claudeAgent), never the removed instance id.
+  expect(openSetup).toHaveBeenCalledWith("claudeAgent");
+  expect(host.textContent).not.toContain("Turn on a provider in Settings to send a message");
+  expect(host.textContent).toContain("provider was removed");
+});
+
+it("stops the agent from the folded box of a narrow window", async () => {
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: /max-width/.test(query),
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  const onInterrupt = vi.fn();
+  const router = createRouter({
+    routeTree: createRootRoute(),
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+  });
+  await act(async () =>
+    root.render(
+      <RouterContextProvider router={router}>
+        <ChatComposer
+          {...props}
+          phase="running"
+          canInterrupt
+          runtimeActiveRunId={"run" as never}
+          onInterrupt={onInterrupt}
+        />
+      </RouterContextProvider>,
+    ),
+  );
+  // The open box stays on the page, hidden.
+  const button = (label: string) =>
+    host.querySelector<HTMLButtonElement>(
+      `[data-chat-composer-mobile-collapsed="true"] > :first-child button[aria-label="${label}"]`,
+    );
+  expect(button("Submit message")).toBeNull();
+  await act(async () => button("Stop generation")!.click());
+  expect(onInterrupt).toHaveBeenCalledOnce();
+  expect(button("Stopping")?.disabled).toBe(true);
+});
+
+it("does not name the chat in the Discord look's message box while names are hidden", async () => {
+  setUiModePreference("discord");
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: true });
+  try {
+    const chat = {
+      ...props,
+      activeThreadId: ThreadId.make("payroll"),
+      threadTitle: "Payroll",
+      // Which providers there are is still to come, so that is not what the box asks for.
+      providerCatalogKnown: false,
+    };
+    await act(async () => root.render(<ChatComposer {...chat} />));
+    expect(host.innerHTML).not.toContain("Payroll");
+    expect(host.innerHTML).toMatch(/Message #Chat /);
+  } finally {
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+    setUiModePreference("default");
+  }
 });
 
 it("names the permission mode only when the chat is not in the default mode", async () => {
@@ -731,6 +857,15 @@ it("schedules a message from the dialog without also sending the draft now", asy
     )!;
   await act(async () => host.querySelector<HTMLElement>('[aria-label="Add menu"]')!.click());
   await act(async () => find('[role="menuitem"]', "Schedule message").click());
+  // A clipboard read can still turn this text-only draft into a message with attachments.
+  pendingDraftWork.begin(draftId);
+  try {
+    await act(async () => find('button[type="submit"]', "Schedule message").click());
+    expect(onScheduleMessage).not.toHaveBeenCalled();
+    expect(document.querySelector('[role="alert"]')?.textContent).toMatch(/attachment/i);
+  } finally {
+    pendingDraftWork.end(draftId);
+  }
   await act(async () => find('button[type="submit"]', "Schedule message").click());
   expect(onScheduleMessage).toHaveBeenCalledOnce();
   // The dialog is a portal, so its form submit bubbles to the composer's form in React.
@@ -738,28 +873,71 @@ it("schedules a message from the dialog without also sending the draft now", asy
   useComposerDraftStore.getState().setPrompt(draftId, "");
 });
 
+const readyProvider = {
+  instanceId: ProviderInstanceId.make("claudeAgent"),
+  driver: ProviderDriverKind.make("claudeAgent"),
+  enabled: true,
+  installed: true,
+  auth: { status: "authenticated" as const },
+  status: "ready" as const,
+  checkedAt: "2026-12-24T00:00:00.000Z",
+  version: null,
+  models: [{ slug: "opus", name: "Opus", isCustom: false, capabilities: null }],
+  slashCommands: [],
+  skills: [],
+};
+
+it("keeps live dictation in the draft when Send is clicked before the last words", async () => {
+  const promptRef = { current: "compare both" };
+  const sent: string[] = [];
+  const send = () => {
+    sent.push(promptRef.current);
+  };
+  useComposerDraftStore.getState().setPrompt(draftId, promptRef.current);
+  await act(async () =>
+    root.render(
+      <ChatComposer
+        {...props}
+        providerStatuses={[readyProvider]}
+        onSend={send}
+        promptRef={promptRef}
+      />,
+    ),
+  );
+  const editor = host.querySelector<HTMLElement & { editor: Editor }>(".tiptap")!.editor;
+  const submit = () =>
+    act(async () => host.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
+  const notice = vi.spyOn(toastManager, "add").mockReturnValue("notice");
+  try {
+    await act(async () => {
+      editor.view.dom.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    });
+    await submit();
+    expect(sent).toEqual([]);
+    expect(notice).toHaveBeenCalledWith(
+      expect.objectContaining({ title: expect.stringMatching(/dictating/i) }),
+    );
+    await act(async () => {
+      editor.commands.insertContentAt("compare both".length + 1, " versions");
+      editor.view.dom.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    });
+    await submit();
+    expect(sent).toEqual(["compare both versions"]);
+  } finally {
+    notice.mockRestore();
+    useComposerDraftStore.getState().setPrompt(draftId, "");
+  }
+});
+
 it("passes a message on while the computer has yet to say what this window may do", async () => {
   useComposerDraftStore.getState().setPrompt(draftId, "Written before the server is up");
   const send = vi.fn();
-  const provider = {
-    instanceId: ProviderInstanceId.make("claudeAgent"),
-    driver: ProviderDriverKind.make("claudeAgent"),
-    enabled: true,
-    installed: true,
-    auth: { status: "authenticated" as const },
-    status: "ready" as const,
-    checkedAt: "2026-12-24T00:00:00.000Z",
-    version: null,
-    models: [{ slug: "opus", name: "Opus", isCustom: false, capabilities: null }],
-    slashCommands: [],
-    skills: [],
-  };
   const render = () =>
     act(async () =>
       root.render(
         <ChatComposer
           {...props}
-          providerStatuses={[provider]}
+          providerStatuses={[readyProvider]}
           canOperateThread={session.granted}
           sendDisabledReason={session.granted || session.pending ? null : "Not allowed here."}
           onSend={send}
@@ -994,6 +1172,47 @@ it("stashes once while the key is held", async () => {
   expect(draftOf(chat.composerDraftTarget)?.prompt).toBe("half a message");
 });
 
+it.each(["queue", "steer"] as const)(
+  "honors the alternate to %s while the agent starts",
+  async (followUpBehavior) => {
+    const chat = threadProps(ThreadId.make("starting-" + followUpBehavior));
+    const send = vi.fn();
+    useComposerDraftStore.getState().setPrompt(chat.composerDraftTarget, "follow-up");
+    await act(async () =>
+      root.render(
+        <RouterContextProvider router={emptyRouter()}>
+          <ChatComposer
+            {...props}
+            {...chat}
+            providerStatuses={[readyProvider]}
+            phase="connecting"
+            followUpRunning
+            canSteer
+            canInterrupt
+            settings={{ ...props.settings, followUpBehavior }}
+            keybindings={DEFAULT_RESOLVED_KEYBINDINGS}
+            promptRef={{ current: "follow-up" }}
+            onSend={send}
+          />
+        </RouterContextProvider>,
+      ),
+    );
+    await act(async () => {
+      host.querySelector('[contenteditable="true"]')!.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(send.mock.calls.map((call) => call[1])).toEqual([
+      followUpBehavior === "queue" ? "steer" : "queue",
+    ]);
+  },
+);
+
 it("adds no lines while Enter is still held after sending", async () => {
   const chat = threadProps(ThreadId.make("enter-held"));
   useComposerDraftStore.getState().setPrompt(chat.composerDraftTarget, "next");
@@ -1136,6 +1355,47 @@ it("adds a stashed prompt to the answer shown while a question is open", async (
   usePromptStashStore.getState().takeEntry("review");
 });
 
+it("restores both stashed versions of a file with the same name and size", async () => {
+  const chat = threadProps(ThreadId.make("stash-versions"));
+  const files = ["before", "after"].map((id) => ({
+    id,
+    name: "settings.json",
+    mimeType: "application/json",
+    sizeBytes: 10,
+    attachmentId: `upload-${id}`,
+    environmentId,
+  }));
+  const chips = files.map((file) =>
+    formatInlineContextReference(fileContextReference({ ...file, type: "file", file: null })),
+  );
+  const prompt = `Compare ${chips[0]} with ${chips[1]}`;
+  usePromptStashStore.getState().stashEntry({
+    id: "compare",
+    createdAt: "2026-12-24T00:00:00.000Z",
+    prompt,
+    attachments: [],
+    files,
+    droppedImageNames: [],
+  });
+  await act(async () =>
+    root.render(
+      <ChatComposer
+        {...props}
+        {...chat}
+        keybindings={stashKeybindings}
+        promptRef={{ current: "" }}
+      />,
+    ),
+  );
+  await pressStash();
+  const restored = draftOf(chat.composerDraftTarget)!;
+  expect(restored.files.map((file) => file.uploadedAttachmentId)).toEqual([
+    "upload-before",
+    "upload-after",
+  ]);
+  expect(restored.prompt).toBe(prompt);
+});
+
 it("leaves a prompt in the stash when a question opens while its file is checked", async () => {
   const chat = threadProps(ThreadId.make("stash-file-question"));
   usePromptStashStore.getState().stashEntry({
@@ -1221,6 +1481,128 @@ it("adds an earlier prompt to the answer shown while a question is open", async 
   expect(editorText()).toBe("run the checks again");
 });
 
+async function fileComposer(id: string, prompt: string) {
+  const chat = threadProps(ThreadId.make(id));
+  let error: string | null = null;
+  useComposerDraftStore.getState().setPrompt(chat.composerDraftTarget, prompt);
+  const composer = createRef<ChatComposerHandle>();
+  await act(async () =>
+    root.render(
+      <ChatComposer
+        {...props}
+        {...chat}
+        maxFileAttachmentBytes={1024 * 1024}
+        setThreadError={(_, message) => {
+          error = message;
+        }}
+        promptRef={{ current: prompt }}
+        composerRef={composer}
+      />,
+    ),
+  );
+  const box = host.querySelector<HTMLElement & { editor: Editor }>(
+    '[role="textbox"][aria-label="Message"]',
+  )!;
+  return { composer, box, draft: () => draftOf(chat.composerDraftTarget)!, error: () => error };
+}
+
+it.each(["preview.png", "notes.txt", "clip.mov"])(
+  "says which file the Mac could not paste into a remote chat (%s)",
+  async (name) => {
+    const onlyLargeFile = name === "clip.mov";
+    vi.stubGlobal("desktopBridge", {
+      readClipboardFiles: async () => [
+        { name: "clip.mov", path: "/files/clip.mov", data: null },
+        ...(onlyLargeFile ? [] : [{ name: "notes.txt", data: new Uint8Array([1]) }]),
+      ],
+    });
+    const { box, draft, error } = await fileComposer(`partial-paste-${name}`, "Compare");
+    const paste = new Event("paste", { bubbles: true, cancelable: true });
+    Object.assign(paste, {
+      clipboardData: { files: [new File(["x"], name)], types: ["Files"], getData: () => "" },
+    });
+    await act(async () => void box.dispatchEvent(paste));
+    expect(draft().files.map((file) => file.name)).toEqual(onlyLargeFile ? [] : ["notes.txt"]);
+    expect(error()).toEqual(expect.stringContaining("clip.mov"));
+  },
+);
+
+function dispatchLargeTextPaste(box: HTMLElement) {
+  const paste = new Event("paste", { bubbles: true, cancelable: true });
+  Object.assign(paste, {
+    clipboardData: {
+      files: [],
+      types: ["text/plain"],
+      getData: (type: string) => (type === "text/plain" ? "x".repeat(32768) : ""),
+    },
+  });
+  box.dispatchEvent(paste);
+}
+
+it("pastes one editable copy on Mac desktop when Shift-Command-V only sends keydown", async () => {
+  const { box, draft } = await fileComposer("mac-plain-paste", "A CUT B");
+  await act(async () => void box.editor.commands.setTextSelection({ from: 3, to: 6 }));
+  vi.stubGlobal("navigator", { platform: "MacIntel" });
+  vi.stubGlobal("desktopBridge", { pasteAsText: async () => dispatchLargeTextPaste(box) });
+  const key = new KeyboardEvent("keydown", {
+    key: "v",
+    metaKey: true,
+    shiftKey: true,
+    cancelable: true,
+    bubbles: true,
+  });
+  await act(async () => void box.dispatchEvent(key));
+  expect(draft().prompt).toBe(`A ${"x".repeat(32768)} B`);
+  expect(draft().files).toHaveLength(0);
+  expect(key.defaultPrevented).toBe(true);
+  await act(async () => void box.editor.commands.undo());
+  expect(draft().prompt).toBe("A CUT B");
+});
+
+it.each(["drop", "large paste"])("places a %s in the middle of the draft", async (source) => {
+  const prompt = source === "drop" ? "Check before editing" : "Check this before editing";
+  const {
+    composer,
+    box,
+    draft: readDraft,
+  } = await fileComposer(source === "drop" ? "drop-file" : "fold-paste", prompt);
+  await act(
+    async () =>
+      void box.editor.commands.setTextSelection(source === "drop" ? 7 : { from: 7, to: 11 }),
+  );
+  if (source === "drop") {
+    await act(async () => composer.current!.addDroppedFiles([new File(["content"], "plan.txt")]));
+  } else {
+    await act(async () => dispatchLargeTextPaste(box));
+  }
+  const draft = readDraft();
+  expect(draft.files).toHaveLength(1);
+  expect(draft.prompt).toBe(
+    `Check ${formatInlineContextReference(fileContextReference(draft.files[0]!))} before editing`,
+  );
+});
+
+it.each(["chip", "all"])(
+  "keeps the right file when pasting over a selection (%s), undoing and redoing",
+  async (selection) => {
+    const { box, composer, draft } = await fileComposer(`replace-${selection}`, "");
+    await act(async () => composer.current!.addDroppedFiles([new File(["first"], "old.txt")]));
+    // The caret goes behind the new chip in the next frame, before anybody can select.
+    await act(async () => new Promise(requestAnimationFrame));
+    await act(async () => {
+      if (selection === "all") box.editor.commands.selectAll();
+      else box.editor.commands.setTextSelection({ from: 1, to: 2 });
+    });
+    await act(async () => dispatchLargeTextPaste(box));
+    const names = () => draft().files.map((file) => file.name);
+    expect(names()).toEqual(["pasted-text.txt"]);
+    await act(async () => void box.editor.commands.undo());
+    expect(names()).toEqual(["old.txt"]);
+    await act(async () => void box.editor.commands.redo());
+    expect(names()).toEqual(["pasted-text.txt"]);
+  },
+);
+
 it("keeps what was typed since when a picture is ready only after leaving a new chat", async () => {
   const target = DraftId.make("late-picture");
   const file = new File(["png"], "shot.png", { type: "image/png" });
@@ -1259,6 +1641,503 @@ it("keeps what was typed since when a picture is ready only after leaving a new 
   expect(draftOf(target)?.prompt).toContain("t3-context://");
   // Saved too: nobody may open this chat again before the app closes.
   expect(draftOf(target)?.persistedAttachments.map((image) => image.name)).toEqual(["shot.png"]);
+});
+
+it.each([true, false])(
+  "pastes Finder folders as local links, never uploads (local: %s)",
+  async (local) => {
+    const folder = new File(["directory"], "Photos");
+    const note = new File(["text"], "note.txt", { type: "text/plain" });
+    const files = [folder, note];
+    vi.stubGlobal("desktopBridge", {
+      ...(local && { getPathForFile: (file: File) => `/files/${file.name}` }),
+      // The desktop read returns only regular files, omitting the folder.
+      readClipboardFiles: async () => [
+        { name: note.name, size: note.size, data: new Uint8Array([1]) },
+      ],
+    });
+    const { box, draft, error } = await fileComposer(`folder-paste-${local}`, "Read ");
+    const paste = new Event("paste", { bubbles: true, cancelable: true });
+    Object.assign(paste, {
+      clipboardData: {
+        files,
+        types: ["Files"],
+        getData: () => "",
+        items: files.map((file) => ({
+          kind: "file",
+          getAsFile: () => file,
+          webkitGetAsEntry: () => ({ isDirectory: file === folder }),
+        })),
+      },
+    });
+    await act(async () => void box.dispatchEvent(paste));
+    expect(draft().files.map((file) => file.name)).toEqual(["note.txt"]);
+    const chip = formatInlineContextReference(fileContextReference(draft().files[0]!));
+    expect(draft().prompt).toBe(local ? `Read [Photos](/files/Photos) ${chip} ` : `Read ${chip} `);
+    if (local) expect(error()).toBeNull();
+    else expect(error()).toMatch(/folder/i);
+    await act(async () => void box.editor.commands.undo());
+    expect(draft().prompt).toBe("Read ");
+    expect(draft().files).toEqual([]);
+  },
+);
+
+it("keeps pictures in the order they were attached when a later one is ready first", async () => {
+  const target = DraftId.make("picture-order");
+  const files = ["large.png", "small.png", "last.png"].map(
+    (name) => new File([name], name, { type: "image/png" }),
+  );
+  const ready = new Map(
+    files.map((file) => [file, deferred<{ ok: true; file: File; recompressed: false }>()]),
+  );
+  pictures.prepare = (file) => ready.get(file)!.promise;
+  pictures.read = async () => "data:image/png;base64,cG5n";
+  const objectUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:shot");
+  const composer = createRef<ChatComposerHandle>();
+  await act(async () =>
+    root.render(
+      <ChatComposer
+        {...props}
+        draftId={target}
+        composerDraftTarget={target}
+        activeThreadId={ThreadId.make("picture-order")}
+        promptRef={{ current: "" }}
+        composerRef={composer}
+      />,
+    ),
+  );
+  const names = () => (draftOf(target)?.images ?? []).map((image) => image.name);
+  for (const file of files) await act(async () => composer.current!.addDroppedFiles([file]));
+  const finish = (file: File) =>
+    act(async () => ready.get(file)!.resolve({ ok: true, file, recompressed: false }));
+  await finish(files[1]!);
+  expect(names()).toEqual([]);
+  await finish(files[0]!);
+  expect(names()).toEqual(["large.png", "small.png"]);
+  await finish(files[2]!);
+  expect(names()).toEqual(["large.png", "small.png", "last.png"]);
+  pictures.prepare = null;
+  pictures.read = null;
+  objectUrl.mockRestore();
+});
+
+it.each([
+  { preview: "preview.png", names: ["notes.pdf"] },
+  { preview: "preview.png", names: ["notes.pdf", "shot.png"] },
+  { preview: "notes.pdf", names: ["notes.pdf"] },
+  { preview: "notes.pdf", names: ["film.mov", "notes.pdf"] },
+  { preview: "preview.png", names: ["film.mov", "shot.png"] },
+  { preview: "preview.png", names: ["shot.png", "notes.pdf", "film.mov"] },
+])(
+  "keeps Finder attachments in paste order before typing ($preview, $names)",
+  async ({ preview, names }) => {
+    const copied = deferred<ReadonlyArray<object>>();
+    const ready = deferred<void>();
+    vi.stubGlobal("desktopBridge", {
+      readClipboardFiles: () => copied.promise,
+      ...(names.includes("film.mov") ? { getPathForFile: () => "" } : {}),
+    });
+    pictures.prepare = async (file) => {
+      await ready.promise;
+      return { ok: true, file, recompressed: false };
+    };
+    pictures.read = async () => "data:image/png;base64,cG5n";
+    const objectUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:shot");
+    try {
+      const { box, draft } = await fileComposer(`finder-${preview}-${names.join("-")}`, "Compare ");
+      const paste = new Event("paste", { bubbles: true, cancelable: true });
+      Object.assign(paste, {
+        clipboardData: { files: [new File(["x"], preview)], types: ["Files"], getData: () => "" },
+      });
+      await act(async () => void box.dispatchEvent(paste));
+      await act(async () => void box.editor.commands.insertContent("with "));
+      await act(async () =>
+        copied.resolve(
+          names.map((name) =>
+            name === "film.mov"
+              ? { name, path: "/files/film.mov", data: null }
+              : { name, data: new Uint8Array([1]) },
+          ),
+        ),
+      );
+      await act(async () => void box.editor.commands.insertContent("this"));
+      await act(async () => ready.resolve());
+      const { files, images } = draft();
+      expect(files.map((file) => file.name)).toEqual(names.filter((name) => name === "notes.pdf"));
+      expect(images.map((file) => file.name)).toEqual(names.filter((name) => name === "shot.png"));
+      const chips = names.map((name) => {
+        if (name === "film.mov") return "[film.mov](/files/film.mov)";
+        return formatInlineContextReference(
+          name === "shot.png" ? imageContextReference(images[0]!) : fileContextReference(files[0]!),
+        );
+      });
+      expect(draft().prompt).toBe(`Compare ${chips.join(" ")} with this`);
+      await act(async () => void box.editor.commands.insertContent(" too"));
+      expect(draft().prompt).toBe(`Compare ${chips.join(" ")} with this too`);
+    } finally {
+      pictures.prepare = null;
+      pictures.read = null;
+      objectUrl.mockRestore();
+    }
+  },
+);
+
+it("keeps a pasted picture ahead of a drop while the Mac checks the clipboard", async () => {
+  const chat = threadProps(ThreadId.make("clipboard-order"));
+  const copied = deferred<ReadonlyArray<object>>();
+  vi.stubGlobal("desktopBridge", { readClipboardFiles: () => copied.promise });
+  pictures.prepare = async (file) => ({ ok: true, file, recompressed: false });
+  pictures.read = async () => "data:image/png;base64,cG5n";
+  const objectUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:shot");
+  const composer = createRef<ChatComposerHandle>();
+  const image = (name: string) => new File([name], name, { type: "image/png" });
+  const prompt = "Compare ";
+  useComposerDraftStore.getState().setPrompt(chat.composerDraftTarget, prompt);
+  await act(async () =>
+    root.render(
+      <ChatComposer {...props} {...chat} promptRef={{ current: prompt }} composerRef={composer} />,
+    ),
+  );
+  const paste = new Event("paste", { bubbles: true, cancelable: true });
+  Object.assign(paste, {
+    clipboardData: { files: [image("first.png")], types: ["Files"], getData: () => "" },
+  });
+  const box = host.querySelector<HTMLElement & { editor: Editor }>(
+    '[role="textbox"][aria-label="Message"]',
+  )!;
+  await act(async () => void box.dispatchEvent(paste));
+  await act(async () => void box.editor.commands.insertContent("with "));
+  await act(async () => composer.current!.addDroppedFiles([image("second.png")]));
+  await act(async () => copied.resolve([]));
+  pictures.prepare = null;
+  pictures.read = null;
+  objectUrl.mockRestore();
+  const draft = draftOf(chat.composerDraftTarget)!;
+  expect(draft.images.map((picture) => picture.name)).toEqual(["first.png", "second.png"]);
+  const chips = draft.images.map((picture) =>
+    formatInlineContextReference(imageContextReference(picture)),
+  );
+  expect(draft.prompt).toBe(`Compare ${chips[0]} with ${chips[1]} `);
+});
+
+describe("a paste of words and files", () => {
+  const png = (name = "image.png", bytes = name) => new File([bytes], name, { type: "image/png" });
+  async function pasteInto(box: HTMLElement, files: File[], text: string, html = "") {
+    const paste = new Event("paste", { bubbles: true, cancelable: true });
+    Object.assign(paste, {
+      clipboardData: {
+        files,
+        types: ["Files", "text/plain"],
+        getData: (type: string) => ({ "text/plain": text, "text/html": html })[type] ?? "",
+      },
+    });
+    await act(async () => void box.dispatchEvent(paste));
+  }
+  const pressUndo = (box: HTMLElement) =>
+    act(
+      async () =>
+        void box.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "z",
+            keyCode: 90,
+            [navigator.platform.includes("Mac") ? "metaKey" : "ctrlKey"]: true,
+            bubbles: true,
+            cancelable: true,
+          }),
+        ),
+    );
+  /** The words of the message, with every chip shown as its file name in brackets. */
+  const words = (prompt: string) => prompt.replace(/!?\[([^\]]+)\]\([^)]*\)/g, "[$1]");
+  let ready: ReturnType<typeof deferred<void>>;
+
+  beforeEach(() => {
+    ready = deferred<void>();
+    pictures.prepare = async (file) => {
+      await ready.promise;
+      return { ok: true, file, recompressed: false };
+    };
+    pictures.read = async () => "data:image/png;base64,cG5n";
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:shot");
+  });
+  afterEach(() => {
+    pictures.prepare = null;
+    pictures.read = null;
+    vi.mocked(URL.createObjectURL).mockRestore();
+  });
+
+  const select = (box: HTMLElement & { editor: Editor }, from: number, to: number) =>
+    act(async () => void box.editor.commands.setTextSelection({ from, to }));
+
+  it("goes in and out with one undo, also in the middle of a message", async () => {
+    const { box, draft } = await fileComposer("caption-undo", "A CUT B");
+    await select(box, 3, 6);
+    await pasteInto(box, [png()], "caption");
+    expect(words(draft().prompt)).toBe("A caption [image.png] B");
+    await act(async () => ready.resolve());
+    expect(draft().images.map((image) => image.name)).toEqual(["image.png"]);
+
+    await act(async () => void box.editor.commands.undo());
+    expect(draft().prompt).toBe("A CUT B");
+    expect(draft().images).toEqual([]);
+
+    await act(async () => void box.editor.commands.redo());
+    expect(words(draft().prompt)).toBe("A caption [image.png] B");
+    expect(draft().images.map((image) => image.name)).toEqual(["image.png"]);
+  });
+
+  it("leaves an empty message empty again", async () => {
+    const { box, draft } = await fileComposer("caption-empty", "");
+    await pasteInto(box, [png()], "caption");
+    await act(async () => ready.resolve());
+    expect(draft().images).toHaveLength(1);
+    await act(async () => void box.editor.commands.undo());
+    expect(draft()?.prompt ?? "").toBe("");
+    expect(draft()?.images ?? []).toEqual([]);
+  });
+
+  it("pastes Safari's embedded picture with the selection, without loading linked images", async () => {
+    ready.resolve();
+    const { box, draft } = await fileComposer("safari-picture", "");
+    const photo = btoa("p".repeat(3_000));
+    // A page fills the places of pictures still to load with tiny blanks.
+    const html = `<span>Ocean </span><img src="data:image/png;base64,${photo}"><img src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="><img src="https://example.com/pixel.png"><span>dusk</span>`;
+    await pasteInto(box, [], "Ocean dusk", html);
+    expect(words(draft().prompt)).toBe("Ocean dusk [image.png] ");
+    expect(draft().images.map((image) => image.sizeBytes)).toEqual([3_000]);
+    await pressUndo(box);
+    expect(draft()?.prompt ?? "").toBe("");
+    expect(draft()?.images ?? []).toEqual([]);
+    await act(async () => void box.editor.commands.redo());
+    expect(words(draft().prompt)).toBe("Ocean dusk [image.png] ");
+    expect(draft().images).toHaveLength(1);
+  });
+
+  it("uses real clipboard files first and leaves malformed embedded pictures out", async () => {
+    ready.resolve();
+    const { box, draft } = await fileComposer("safari-mixed", "");
+    await pasteInto(box, [], "Hello", '<img src="data:image/png;base64,!!!!">');
+    expect(draft().prompt).toBe("Hello");
+    const embedded = `<img src="data:image/png;base64,${btoa("p".repeat(3_000))}">`;
+    await pasteInto(box, [png("photo.png")], " world", embedded);
+    expect(draft().images.map((image) => image.name)).toEqual(["photo.png"]);
+  });
+
+  it("does not bring a picture that was undone while it was still being read", async () => {
+    const { box, draft } = await fileComposer("caption-pending", "A CUT B");
+    await select(box, 3, 6);
+    await pasteInto(box, [png()], "caption");
+    await act(async () => void box.editor.commands.undo());
+    await act(async () => ready.resolve());
+    expect(draft().prompt).toBe("A CUT B");
+    expect(draft().images).toEqual([]);
+    // Undo took it, so redo has it.
+    await act(async () => void box.editor.commands.redo());
+    expect(words(draft().prompt)).toBe("A caption [image.png] B");
+    expect(draft().images.map((image) => image.name)).toEqual(["image.png"]);
+  });
+
+  it.each(["key", "menu"])("gives up a paste undone by %s while the Mac reads it", async (undo) => {
+    const copied = deferred<ReadonlyArray<object>>();
+    vi.stubGlobal("desktopBridge", { readClipboardFiles: () => copied.promise });
+    const { box, draft } = await fileComposer(`caption-clipboard-${undo}`, "A ");
+    await act(async () => void box.editor.commands.insertContent("CUT B"));
+    await pasteInto(box, [png()], "caption");
+    if (undo === "key") await pressUndo(box);
+    else {
+      box.editor.view.focus();
+      const event = new InputEvent("beforeinput", { inputType: "historyUndo", cancelable: true });
+      await act(async () => void box.dispatchEvent(event));
+    }
+    expect(draft().prompt).toBe("A CUT B");
+    await act(async () => copied.resolve([]));
+    await act(async () => ready.resolve());
+    expect(draft().prompt).toBe("A CUT B");
+    expect(draft().images).toEqual([]);
+    // The next undo is an ordinary one again.
+    await pressUndo(box);
+    expect(draft().prompt).toBe("A ");
+  });
+
+  it("gives up a picture alone when undone before it is ready", async () => {
+    const { box, draft } = await fileComposer("picture-pending", "A CUT B");
+    await pasteInto(box, [png()], "");
+    await pressUndo(box);
+    await act(async () => ready.resolve());
+    expect(draft().prompt).toBe("A CUT B");
+    expect(draft().images).toEqual([]);
+  });
+
+  it("undoes a paste of pictures on the shelf without reaching into older edits", async () => {
+    ready.resolve();
+    const { box, draft } = await fileComposer("picture-only", "");
+    const names = () => (draft()?.images ?? []).map((image) => image.name);
+    await pasteInto(box, [png("first.png")], "");
+    await pasteInto(box, [png("second.png"), png("third.png")], "");
+    expect(names()).toEqual(["first.png", "second.png", "third.png"]);
+    expect(draft().prompt).toBe("");
+    await act(async () => void box.editor.commands.insertContent("Look"));
+    await pressUndo(box);
+    expect(draft().prompt).toBe("");
+    expect(names()).toHaveLength(3);
+    await pressUndo(box);
+    expect(names()).toEqual(["first.png"]);
+    await pressUndo(box);
+    expect(names()).toEqual([]);
+    await act(async () => void box.editor.commands.redo());
+    expect(names()).toEqual(["first.png"]);
+    await act(async () => void box.editor.commands.redo());
+    expect(names()).toEqual(["first.png", "second.png", "third.png"]);
+    await act(async () => void box.editor.commands.redo());
+    expect(draft().prompt).toBe("Look");
+  });
+
+  it("a redo does not bring back a picture that was sent", async () => {
+    ready.resolve();
+    const { box, draft } = await fileComposer("picture-sent", "");
+    const target = threadProps(ThreadId.make("picture-sent")).composerDraftTarget;
+    await pasteInto(box, [png("shot.png")], "");
+    await pressUndo(box);
+    await act(async () => void box.editor.commands.redo());
+    expect(draft().images).toHaveLength(1);
+    await act(async () => useComposerDraftStore.getState().clearComposerContent(target));
+    expect(draft()?.images ?? []).toEqual([]);
+    await pressUndo(box);
+    await act(async () => void box.editor.commands.redo());
+    expect(draft()?.images ?? []).toEqual([]);
+  });
+
+  it("takes the picture and file together when Finder pastes both into an empty box", async () => {
+    ready.resolve();
+    const { box, draft } = await fileComposer("picture-and-file", "");
+    await pasteInto(box, [png(), new File(["note"], "note.txt")], "");
+    expect(draft().images).toHaveLength(1);
+    expect(draft().files).toHaveLength(1);
+    await pressUndo(box);
+    expect(draft()?.images ?? []).toEqual([]);
+    expect(draft()?.files ?? []).toEqual([]);
+    await act(async () => void box.editor.commands.redo());
+    expect(draft().images).toHaveLength(1);
+    expect(draft().files).toHaveLength(1);
+  });
+
+  it("keeps the place it was pasted at while the person types on", async () => {
+    const copied = deferred<ReadonlyArray<object>>();
+    vi.stubGlobal("desktopBridge", { readClipboardFiles: () => copied.promise });
+    const { box, draft } = await fileComposer("caption-typed", "Look: ");
+    await pasteInto(box, [png()], "caption");
+    await act(async () => void box.editor.commands.insertContent("then"));
+    await act(async () => copied.resolve([]));
+    await act(async () => void box.editor.commands.insertContent(" this"));
+    await act(async () => ready.resolve());
+    expect(words(draft().prompt)).toBe("Look: caption [image.png] then this");
+  });
+
+  it.each([
+    ["the names Finder adds", "notes.txt\rpixel.png", "[notes.txt] [pixel.png] "],
+    ["names without their endings", "notes\npixel", "[notes.txt] [pixel.png] "],
+    ["words of its own", "see these", "see these [notes.txt] [pixel.png] "],
+  ])("compares the text with the files the Mac finds: %s", async (name, text, expected) => {
+    vi.stubGlobal("desktopBridge", {
+      readClipboardFiles: async () => [
+        { name: "notes.txt", data: new Uint8Array([1]) },
+        { name: "pixel.png", data: new Uint8Array([2]) },
+      ],
+    });
+    ready.resolve();
+    const { box, draft } = await fileComposer(`finder-names-${name}`, "Compare ");
+    await pasteInto(box, [png()], text);
+    expect(words(draft().prompt)).toBe(`Compare ${expected}`);
+    expect(draft().files.map((file) => file.name)).toEqual(["notes.txt"]);
+    expect(draft().images.map((image) => image.name)).toEqual(["pixel.png"]);
+  });
+
+  it.each(["before", "after"])(
+    "takes a picture beside an answer back with its words, undone %s it is ready",
+    async (when) => {
+      const chat = threadProps(ThreadId.make(`caption-answer-${when}`));
+      await act(async () =>
+        root.render(<QuestionComposer {...chat} supportsQuestionAttachments />),
+      );
+      const box = host.querySelector<HTMLElement & { editor: Editor }>(
+        '[role="textbox"][aria-label="Message"]',
+      )!;
+      const images = () =>
+        Object.entries(useComposerDraftStore.getState().draftsByThreadKey)
+          .filter(([key]) => key.includes(`ask-${chat.activeThreadId}`))
+          .flatMap(([, draft]) => draft.images.map((image) => image.name));
+      await pasteInto(box, [png()], "caption");
+      expect(editorText()).toBe("caption");
+      if (when === "after") {
+        await act(async () => ready.resolve());
+        expect(images()).toEqual(["image.png"]);
+      }
+      await act(async () => void box.editor.commands.undo());
+      await act(async () => ready.resolve());
+      expect(editorText()).toBe("");
+      expect(images()).toEqual([]);
+    },
+  );
+
+  it.each(["another chat is opened", "the chat is closed", "the picture is taken out"])(
+    "keeps the words when %s while the Mac reads the clipboard",
+    async (event) => {
+      const copied = deferred<ReadonlyArray<object>>();
+      vi.stubGlobal("desktopBridge", { readClipboardFiles: () => copied.promise });
+      const { box, draft } = await fileComposer(`caption-${event}`, "Look at");
+      await pasteInto(box, [png()], "this one");
+      const target = threadProps(ThreadId.make(`caption-${event}`)).composerDraftTarget;
+      if (event === "another chat is opened") {
+        const other = threadProps(ThreadId.make("caption-other"));
+        await act(async () =>
+          root.render(<ChatComposer {...props} {...other} promptRef={{ current: "" }} />),
+        );
+      } else if (event === "the chat is closed") {
+        await act(async () => root.render(null));
+      } else {
+        await act(async () => cancelPreparingComposerImages(composerTargetKey(target)));
+      }
+      await act(async () => copied.resolve([]));
+      await act(async () => ready.resolve());
+      const kept = event !== "the picture is taken out";
+      expect(words(draft().prompt).replace(/\s+/g, " ").trim()).toBe(
+        kept ? "Look at this one [image.png]" : "Look atthis one",
+      );
+      expect(draft().images).toHaveLength(kept ? 1 : 0);
+      expect(draftOf(threadProps(ThreadId.make("caption-other")).composerDraftTarget)).toBeFalsy();
+    },
+  );
+
+  it("takes the chip away again when the picture cannot be read", async () => {
+    pictures.prepare = async () => ({ ok: false, reason: "unreadable" }) as never;
+    const { box, draft, error } = await fileComposer("caption-broken", "A ");
+    await pasteInto(box, [png()], "caption");
+    expect(draft().prompt.trim()).toBe("A caption");
+    expect(error()).toContain("could not be read");
+  });
+
+  it("keeps the words when the message has no room for the picture", async () => {
+    const { box, composer, draft, error } = await fileComposer("caption-full", "");
+    const full = Array.from(
+      { length: PROVIDER_SEND_TURN_MAX_ATTACHMENTS },
+      (_, index) => new File([`${index}`], `${index}.txt`),
+    );
+    await act(async () => composer.current!.addDroppedFiles(full));
+    const before = draft().prompt;
+    await pasteInto(box, [png()], "caption");
+    await act(async () => ready.resolve());
+    expect(draft().prompt.trim()).toBe(`${before.trim()} caption`);
+    expect(draft().images).toEqual([]);
+    expect(error()).not.toBeNull();
+  });
+
+  it("keeps both chips when the same picture is pasted twice with words", async () => {
+    ready.resolve();
+    const { box, draft } = await fileComposer("caption-twice", "");
+    await pasteInto(box, [png()], "one");
+    await pasteInto(box, [png()], "two");
+    expect(words(draft().prompt)).toBe("one [image.png] two [image.png] ");
+    expect(draft().images).toHaveLength(2);
+  });
 });
 
 it("links a big pasted file in the chat it was pasted in, not the one opened since", async () => {

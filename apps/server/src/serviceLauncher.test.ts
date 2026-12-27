@@ -263,6 +263,85 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
     }),
   );
 
+  it.effect("starts by itself once the other server has left the SSHCode home", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-takeover-" });
+      const statePath = path.join(root, "runtime", "service-state.json");
+      const lockPath = path.join(root, "userdata", "server-owner.sqlite");
+      yield* fs.makeDirectory(path.dirname(lockPath), { recursive: true });
+      yield* writeFakeRuntime(
+        fs,
+        path,
+        path.join(root, "runtime", "versions", "1.0.0"),
+        `
+const { DatabaseSync } = require("node:sqlite");
+try {
+  new DatabaseSync(${JSON.stringify(lockPath)}).exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
+} catch {
+  process.exit(${SERVER_EXIT_CODE_STATE_DIR_OWNED});
+}
+setInterval(() => {}, 1_000);
+`,
+      );
+      yield* Effect.promise(() =>
+        writeServiceState(statePath, {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.0.0",
+        }),
+      );
+      const own = () => {
+        const lock = new NodeSqlite.DatabaseSync(lockPath);
+        lock.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
+        return lock;
+      };
+      const other = own();
+      const refused = Promise.withResolvers<void>();
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          vi.useFakeTimers({
+            toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"],
+          });
+          return vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+            if (String(chunk).includes("owns this SSHCode home")) refused.resolve();
+            return true;
+          });
+        }),
+        (spy) =>
+          Effect.sync(() => {
+            spy.mockRestore();
+            vi.useRealTimers();
+          }),
+      );
+      const spawnedBefore = spawnedChildren.length;
+      const launcher = makeLauncher(root, yield* Effect.promise(() => readServiceState(statePath)));
+      const running = launcher.run();
+      yield* Effect.promise(() => refused.promise);
+      const pass = (milliseconds: number) =>
+        Effect.promise(() => vi.advanceTimersByTimeAsync(milliseconds));
+
+      // While the other server runs, nothing is started.
+      yield* pass(10 * 60_000);
+      // It leaves for a moment, as the desktop app does when it updates itself.
+      other.close();
+      yield* pass(60_000);
+      const updated = own();
+      yield* pass(10 * 60_000);
+      assert.equal(spawnedChildren.length, spawnedBefore + 1);
+
+      updated.close();
+      yield* pass(2 * 60_000);
+      yield* Effect.promise(() =>
+        vi.waitFor(() => assert.equal(spawnedChildren.length, spawnedBefore + 2)),
+      );
+      yield* Effect.promise(() => vi.waitFor(() => assert.throws(own, /locked/)));
+
+      yield* Effect.promise(() => launcher.stop("SIGTERM"));
+      yield* Effect.promise(() => running);
+    }),
+  );
+
   it.effect("waits for free disk space instead of starting or restarting a server", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -909,6 +988,125 @@ if (context.update?.status === "pending") {
         assert.isDefined(updateId);
         assert.isFalse(yield* fs.exists(path.join(root, "runtime", "db-backup", updateId)));
       }),
+  );
+
+  it.effect.each(["missing database", "short database", "missing WAL"] as const)(
+    "stops before undoing an update with a damaged backup (%s)",
+    (fault) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-damaged-copy-" });
+        const statePath = path.join(root, "runtime", "service-state.json");
+        const dbPath = path.join(root, "userdata", "statev2.sqlite");
+        const backup = path.join(root, "runtime", "db-backup", "update-1");
+        yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
+        yield* fs.writeFileString(dbPath, "before trial");
+        yield* fs.writeFileString(dbPath + "-wal", "before wal");
+        const pending = {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.0.0",
+          update: {
+            id: "update-1",
+            fromVersion: "1.0.0",
+            targetVersion: "1.1.0",
+            dbPath,
+            status: "pending",
+          },
+        } as const;
+        yield* Effect.promise(() => writeServiceState(statePath, pending));
+        const damaged = path.join(backup, fault === "missing WAL" ? "database-wal" : "database");
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(root, "runtime", "versions", "1.1.0"),
+          `
+const { unlinkSync, truncateSync, writeFileSync } = require("node:fs");
+const dbPath = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT).update.dbPath;
+writeFileSync(dbPath, "trial database");
+writeFileSync(dbPath + "-wal", "trial wal");
+const damaged = ${JSON.stringify(damaged)};
+${fault === "short database" ? "truncateSync(damaged, 2);" : "unlinkSync(damaged);"}
+process.exit(1);
+`,
+        );
+        const launcher = makeLauncher(root, pending);
+        const error = yield* Effect.promise(() => launcher.run().catch((cause: Error) => cause));
+        assert.isTrue(yield* fs.exists(dbPath));
+        assert.equal(yield* fs.readFileString(dbPath), "trial database");
+        assert.equal(yield* fs.readFileString(dbPath + "-wal"), "trial wal");
+        assert.isTrue(yield* fs.exists(backup));
+        assert.deepEqual(yield* Effect.promise(() => readServiceState(statePath)), pending);
+        assert.include(String(error), "incomplete");
+
+        // A second start must not run the migration again against a broken rollback copy.
+        const before = spawnedChildren.length;
+        const retry = makeLauncher(root, pending);
+        yield* Effect.promise(() => retry.run().catch(() => undefined));
+        assert.equal(spawnedChildren.length, before);
+        yield* fs.writeFileString(damaged, fault === "missing WAL" ? "before wal" : "before trial");
+        yield* fs.writeFileString(path.join(backup, ".restore-pending"), "");
+        const repaired = makeLauncher(root, pending);
+        yield* Effect.promise(() => repaired.run().catch(() => undefined));
+        assert.equal(yield* fs.readFileString(dbPath), "before trial");
+        assert.equal(yield* fs.readFileString(dbPath + "-wal"), "before wal");
+        assert.isFalse(yield* fs.exists(backup));
+      }),
+  );
+
+  it.effect("a resumed rollback leaves another server's database and the recovery copy alone", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-owned-restore-" });
+      const statePath = path.join(root, "runtime", "service-state.json");
+      const dbPath = path.join(root, "userdata", "statev2.sqlite");
+      const backup = path.join(root, "runtime", "db-backup", "update-1");
+      yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
+      yield* fs.makeDirectory(backup, { recursive: true });
+      yield* fs.writeFileString(path.join(backup, "database"), "old");
+      yield* fs.writeFileString(path.join(backup, ".restore-pending"), "");
+      yield* fs.writeFileString(dbPath, "in use");
+      yield* fs.writeFileString(dbPath + "-wal", "latest messages");
+      const pending = {
+        protocol: SERVICE_LAUNCHER_PROTOCOL,
+        activeVersion: "1.0.0",
+        update: {
+          id: "update-1",
+          fromVersion: "1.0.0",
+          targetVersion: "1.1.0",
+          dbPath,
+          status: "pending",
+        },
+      } as const;
+      yield* Effect.promise(() => writeServiceState(statePath, pending));
+      const other = new NodeSqlite.DatabaseSync(path.join(root, "userdata", "server-owner.sqlite"));
+      yield* Effect.addFinalizer(() => Effect.sync(() => other.close()));
+      other.exec("BEGIN EXCLUSIVE");
+      const refused = Promise.withResolvers<void>();
+      const spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+        if (String(chunk).includes("owns this SSHCode home")) refused.resolve();
+        return true;
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()));
+      const launcher = makeLauncher(root, pending);
+      const running = launcher.run().catch(() => undefined);
+      yield* Effect.promise(() => Promise.race([running, refused.promise]));
+      yield* Effect.promise(() => launcher.stop("SIGTERM"));
+      yield* Effect.promise(() => running);
+      assert.equal(yield* fs.readFileString(dbPath), "in use");
+      assert.equal(yield* fs.readFileString(dbPath + "-wal"), "latest messages");
+      assert.equal(yield* fs.readFileString(path.join(backup, "database")), "old");
+      const state = yield* Effect.promise(() => readServiceState(statePath));
+      assert.equal(state.update?.status, "failed");
+      // A restart must neither retry the restore nor throw away the old copy.
+      yield* Effect.promise(() =>
+        makeLauncher(root, state)
+          .run()
+          .catch(() => undefined),
+      );
+      assert.equal(yield* fs.readFileString(path.join(backup, "database")), "old");
+    }),
   );
 
   const requestRejectedUpdate = (backupSpaceProbe: Partial<BackupSpaceProbe>) =>

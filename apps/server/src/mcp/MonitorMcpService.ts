@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off -- One short look at the computer's own tools.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeUtil from "node:util";
+
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import {
   MonitorError,
@@ -80,6 +84,13 @@ const readWakePattern = (pattern: string) => {
   });
 };
 
+const hasRustCoreutils = Effect.tryPromise(() =>
+  NodeUtil.promisify(NodeChildProcess.execFile)("cut", ["--version"], { timeout: 5_000 }),
+).pipe(
+  Effect.map(({ stdout }) => stdout.includes("uutils")),
+  Effect.orElseSucceed(() => false),
+);
+
 const make = Effect.gen(function* () {
   const monitors = yield* MonitorService.MonitorService;
   const projects = yield* ProjectService.ProjectService;
@@ -116,6 +127,7 @@ const make = Effect.gen(function* () {
     });
 
   const repeatListChecks = makeRepeatChecks();
+  const rustCoreutils = yield* Effect.cached(hasRustCoreutils);
 
   return MonitorMcpService.of({
     start: (scope, input) =>
@@ -155,7 +167,9 @@ const make = Effect.gen(function* () {
           const warning =
             [
               ignored.length > 0 ? `Durable monitors ignore ${ignored.join(" and ")}.` : undefined,
-              monitorBufferingProblem(input.command),
+              input.command.includes("|")
+                ? monitorBufferingProblem(input.command, { rustCoreutils: yield* rustCoreutils })
+                : undefined,
             ]
               .filter(Boolean)
               .join(" ") || undefined;

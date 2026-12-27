@@ -87,11 +87,17 @@ function run() {
 
 function runMacLookup(): Promise<string> {
   return new Promise((resolve, reject) => {
-    NodeChildProcess.execFile(
+    const child = NodeChildProcess.execFile(
       "/usr/bin/osascript",
       ["-l", "JavaScript", "-e", MAC_LOOKUP_SCRIPT],
-      { timeout: MAC_LOOKUP_TIMEOUT_MS, maxBuffer: 64 * 1024 },
+      // Aborting releases the lookup immediately; execFile's timeout waits for exit.
+      { signal: AbortSignal.timeout(MAC_LOOKUP_TIMEOUT_MS), maxBuffer: 64 * 1024 },
       (error, stdout) => {
+        // The abort sends SIGTERM, which a stalled osascript can take several seconds to handle.
+        if (error?.code === "ABORT_ERR") {
+          child.kill("SIGKILL");
+          child.unref();
+        }
         if (error) reject(error);
         else resolve(stdout);
       },

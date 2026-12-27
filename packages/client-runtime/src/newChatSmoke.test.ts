@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   EMBER_MIXES_DARK,
@@ -169,6 +169,18 @@ describe("working embers", () => {
     emberTonesAt(field, time, swell, gain, tones);
     return tones;
   };
+
+  it("skips noise outside the reach of the edges when resizing", () => {
+    // Count noise work independently of machine speed on a coarse version of a wide window.
+    const multiply = vi.spyOn(Math, "imul");
+    try {
+      const tiles = emberMosaic(22, 15, 96);
+      expect(tiles.reduce((sum, shade) => sum + shade, 0)).toBe(186);
+      expect(multiply.mock.calls.length).toBeLessThan(16_000);
+    } finally {
+      multiply.mockRestore();
+    }
+  });
 
   it("matches the still embers with no swell", () => {
     expect(sameCells(at(0, 0), still)).toBe(true);

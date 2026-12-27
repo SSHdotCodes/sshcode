@@ -433,7 +433,7 @@ export const layer = (scopes: ReadonlyArray<AuthEnvironmentScope>, directOwner =
     if (!directOwner && directOwnerMethods.has(rpc._tag)) {
       return Effect.fail(
         new EnvironmentAuthorizationError({
-          message: "Use a direct owner connection for this action.",
+          message: "This only works in SSHCode on the computer itself, or on a phone you added.",
           ...authScopeRequiredResponse(requiredScopes[0] ?? AuthSettingsWriteScope),
         }),
       );

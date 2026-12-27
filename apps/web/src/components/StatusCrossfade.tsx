@@ -83,14 +83,14 @@ export function StatusCrossfade({
   const animateIn = state.transitionId > 0;
 
   return (
-    <span className={cn("relative inline-flex items-center", className)}>
+    <span className={cn("relative inline-flex min-w-0 max-w-full items-center", className)}>
       {state.outgoing ? (
         <span
           key={state.outgoing.key}
           aria-hidden="true"
           data-status-crossfade-out=""
           className={cn(
-            "pointer-events-none absolute inset-y-0 flex items-center whitespace-nowrap status-crossfade-out",
+            "pointer-events-none absolute inset-y-0 flex min-w-0 max-w-full items-center whitespace-nowrap status-crossfade-out",
             align === "end" ? "right-0" : "left-0",
           )}
         >
@@ -101,7 +101,7 @@ export function StatusCrossfade({
         key={animateIn ? `${statusKey}:${state.transitionId}` : "initial"}
         data-status-crossfade-in={animateIn ? "" : undefined}
         className={cn(
-          "inline-flex items-center whitespace-nowrap",
+          "inline-flex min-w-0 max-w-full items-center whitespace-nowrap",
           animateIn && "status-crossfade-in",
         )}
       >

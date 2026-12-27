@@ -85,6 +85,43 @@ describe("overviewDigest", () => {
     ]);
   });
 
+  it("keeps a settled lead in In progress while its subagents are still running", () => {
+    const leadId = ThreadId.make("lead");
+    const settledLead = chat("lead", {
+      status: "completed",
+      latestRunCompletedAt: ago(2),
+      settledOverride: "settled",
+      settledAt: ago(1),
+      longRunningWork: { monitorCount: 0, backgroundTaskCount: 0, runningSubagentCount: 3 },
+    });
+    const runningChild = chat("child", {
+      status: "running",
+      activeRunId: runId,
+      lineage: {
+        parentThreadId: leadId,
+        rootThreadId: leadId,
+        relationshipToParent: "subagent",
+      },
+    });
+    const busy = overviewDigest([settledLead, runningChild], since, now);
+    expect(busy.working.map(({ shell }) => shell.id)).toEqual([leadId]);
+    expect(busy.finished).toEqual([]);
+
+    const quietLead = {
+      ...settledLead,
+      longRunningWork: { monitorCount: 0, backgroundTaskCount: 0, runningSubagentCount: 0 },
+    };
+    const doneChild = {
+      ...runningChild,
+      status: "completed" as const,
+      activeRunId: null,
+      latestRunCompletedAt: ago(1),
+    };
+    const quiet = overviewDigest([quietLead, doneChild], since, now);
+    expect(quiet.working).toEqual([]);
+    expect(quiet.finished).toEqual([]);
+  });
+
   it("shows active and background work under the lead chat", () => {
     const leadId = ThreadId.make("lead");
     const digest = overviewDigest(
@@ -124,6 +161,40 @@ describe("overviewDigest", () => {
       detail: "Fix the build",
     });
     expect(digest.finished).toEqual([]);
+  });
+
+  it("shows a result when only a dev server remains, including under a lead", () => {
+    const server = { taskId: "dev", kind: "command" } as const;
+    const finished = {
+      status: "completed",
+      latestRunCompletedAt: ago(3),
+      pendingBackgroundTasks: [server],
+      longRunningWork: { monitorCount: 0, backgroundTaskCount: 1, runningSubagentCount: 0 },
+    } as const;
+    const lead = chat("lead", { status: "completed", latestRunCompletedAt: ago(4) });
+    const digest = overviewDigest(
+      [
+        chat("preview", finished),
+        lead,
+        chat("child", {
+          ...finished,
+          lineage: {
+            rootThreadId: lead.id,
+            parentThreadId: lead.id,
+            relationshipToParent: "subagent",
+          },
+        }),
+        chat("test", { ...finished, pendingBackgroundTasks: [{ ...server, wakesAgent: true }] }),
+        chat("watch", {
+          ...finished,
+          pendingBackgroundTasks: [server, { taskId: "watch", kind: "monitor" }],
+        }),
+      ],
+      since,
+      now,
+    );
+    expect(digest.working.map(({ shell }) => shell.id)).toEqual(["test", "watch"]);
+    expect(digest.finished.map(({ shell }) => shell.id)).toEqual(["preview", "lead"]);
   });
 
   it("flags a wait only once every named child is finished for two minutes", () => {
@@ -291,6 +362,17 @@ describe("overviewDigest", () => {
     expect(overviewDigest([{ ...failed, latestUserMessageAt: ago(39) }], since, now).stuck).toEqual(
       [],
     );
+    const failedSubagent = chat("failed-subagent", {
+      status: "failed",
+      latestRunCompletedAt: ago(40),
+      lastError: "The model stopped answering twice in a row.",
+      lineage: {
+        parentThreadId: ThreadId.make("lead"),
+        rootThreadId: ThreadId.make("lead"),
+        relationshipToParent: "subagent",
+      },
+    });
+    expect(overviewDigest([failedSubagent], since, now).stuck).toEqual([]);
   });
 
   it("keeps a chat whose failed turn is tried again by itself among the working ones", () => {

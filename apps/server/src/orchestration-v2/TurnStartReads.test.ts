@@ -289,6 +289,25 @@ it.effect.each(["sqlite", "memory"] as const)(
           answerFile,
         ]);
         yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id = 'answered-card'`;
+        // Outputs that only quote the marker can be huge, so they are read in parts.
+        const pages = [0, 1, 2].map(() => createAttachmentId(threadId)!);
+        for (const [index, attachmentId] of pages.entries()) {
+          const output = {
+            htmlRender: { attachmentId, title: "Page", height: 200 },
+            quoted: "x".repeat(5_000_000),
+          };
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_turn_items
+              (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+            VALUES (${`page-${index}`}, ${threadId}, ${runId}, 0, 'dynamic_tool', 'completed', '2026-01-01',
+              ${JSON.stringify({ type: "dynamic_tool", toolName: "html_render", output })})
+          `;
+        }
+        assert.sameMembers(
+          [...(yield* store.getThreadAttachmentIds(threadId))],
+          ["attachment:old", ...pages],
+        );
+        yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id LIKE 'page-%'`;
       }
       const page = yield* store.getTimelinePage(threadId, { view: "activity", limit: 1 });
       assert.deepEqual(

@@ -9,6 +9,7 @@ import { makeToolGate } from "../secrets/ToolGate.ts";
 import type { Peer } from "../secrets/ApiKeyLedger.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
+  CheckpointId,
   EnvironmentId,
   EventId,
   MessageId,
@@ -27,7 +28,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
-  type ProviderSessionId,
+  ProviderSessionId,
   ProviderThreadId,
   ThreadId,
   ServerSettingsError,
@@ -36,8 +37,10 @@ import {
   type ServerSettings as ServerSettingsType,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -48,7 +51,10 @@ import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Scheduler from "effect/Scheduler";
+import * as Semaphore from "effect/Semaphore";
 import * as Ref from "effect/Ref";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 import { HttpServer } from "effect/http";
@@ -58,6 +64,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as CommandRelay from "../mcp/CommandRelay.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -65,6 +72,7 @@ import * as SharedSkills from "../sharedSkills/SharedSkills.ts";
 import type { MemoryPressureReading } from "../process/memoryPressure.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as ServerConfig from "../config.ts";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import { ProviderStorageRetry } from "../persistence/retrySqliteFull.ts";
 import * as EventSink from "./EventSink.ts";
@@ -81,6 +89,7 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import {
   makeProviderFailure,
   makeProviderRetryTurnItem,
+  SELECTION_CHANGED,
 } from "@t3tools/provider-core/server/failure";
 
 const isProviderStreamError = Schema.is(ProviderAdapter.ProviderAdapterEventStreamError);
@@ -183,6 +192,18 @@ const layerPausingReleaseStatusEventSink = (pause: {
     }),
   ).pipe(Layer.provide(layerTestEventSink));
 
+/** Every write runs `before` first, which can hold it for as long as storage is away. */
+const layerStallingEventSink = (before: Effect.Effect<void>) =>
+  Layer.effect(
+    EventSink.EventSinkV2,
+    Effect.map(EventSink.EventSinkV2, (delegate) =>
+      EventSink.EventSinkV2.of({
+        ...delegate,
+        write: (input) => Effect.andThen(before, delegate.write(input)),
+      }),
+    ),
+  ).pipe(Layer.provide(layerTestEventSink));
+
 // A locked database, as the real sink meets it: only a writer that waits for storage gets past.
 const layerLockedNotesEventSink = Layer.effect(
   EventSink.EventSinkV2,
@@ -263,6 +284,8 @@ const ExclusiveCapabilities: OrchestrationV2ProviderCapabilities = {
 };
 
 interface TestProviderRuntimeState {
+  /** Programs, also those whose session never opened. Each adds to `closeCount` at its end. */
+  readonly startCount: number;
   readonly openCount: number;
   readonly closeCount: number;
   readonly interruptCount: number;
@@ -275,6 +298,7 @@ interface TestProviderRuntimeState {
 }
 
 const emptyState: TestProviderRuntimeState = {
+  startCount: 0,
   openCount: 0,
   closeCount: 0,
   interruptCount: 0,
@@ -430,12 +454,14 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
       readonly initialProviderItemIdentityVersion?: 2;
     }) => Effect.Effect<void>;
     readonly keepWarmHoldUntil?: Effect.Effect<number | null>;
+    readonly holdsSkillHooks?: Effect.Effect<boolean>;
     readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
     readonly backgroundJobs?: ProviderAdapter.ProviderAdapterV2SessionRuntime["backgroundJobs"];
     readonly hasLiveBackgroundProcess?: Effect.Effect<boolean>;
     readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
     readonly canReuseLoadedThread?: (thread: OrchestrationV2ProviderThread) => boolean;
     readonly canResumeAfterRelease?: boolean;
+    readonly scopeUnit?: string;
     /** False models a runtime whose background tasks can outlive its process. */
     readonly backgroundTasksEndWithProcess?: boolean;
     readonly hangSessionScopeClose?: boolean;
@@ -452,18 +478,22 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly closed?: Deferred.Deferred<void>;
     readonly releaseOnNetworkChange?: Effect.Effect<boolean>;
     readonly programReplaced?: Effect.Effect<boolean>;
+    /** Replaces methods of the runtime. */
+    readonly runtime?: Partial<ProviderAdapter.ProviderAdapterV2SessionRuntime>;
   } = {},
 ) {
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
-  const countClose = Effect.addFinalizer(() =>
-    Ref.update(state, (current) => ({
-      ...current,
-      closeCount: current.closeCount + 1,
-    })).pipe(
-      Effect.andThen(
-        options.closed === undefined ? Effect.void : Deferred.succeed(options.closed, undefined),
+  const countClose = Effect.acquireRelease(
+    Ref.update(state, (current) => ({ ...current, startCount: current.startCount + 1 })),
+    () =>
+      Ref.update(state, (current) => ({
+        ...current,
+        closeCount: current.closeCount + 1,
+      })).pipe(
+        Effect.andThen(
+          options.closed === undefined ? Effect.void : Deferred.succeed(options.closed, undefined),
+        ),
       ),
-    ),
   );
   // Registered after countClose so it runs first on scope close, wedging the
   // close before the closeCount finalizer, like a provider process that never
@@ -582,6 +612,9 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
           ...(options.keepWarmHoldUntil === undefined
             ? {}
             : { keepWarmHoldUntil: options.keepWarmHoldUntil }),
+          ...(options.holdsSkillHooks === undefined
+            ? {}
+            : { holdsSkillHooks: options.holdsSkillHooks }),
           ...(options.backgroundJobs === undefined
             ? {}
             : { backgroundJobs: options.backgroundJobs }),
@@ -602,6 +635,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
           ...(options.canResumeAfterRelease === undefined
             ? {}
             : { canResumeAfterRelease: options.canResumeAfterRelease }),
+          ...(options.scopeUnit && { scopeUnit: Effect.succeed(options.scopeUnit) }),
           ...(options.releaseOnNetworkChange === undefined
             ? {}
             : { releaseOnNetworkChange: options.releaseOnNetworkChange }),
@@ -636,6 +670,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
           readThreadSnapshot: () => unimplemented("readThreadSnapshot unused in test"),
           rollbackThread: () => unimplemented("rollbackThread unused in test"),
           forkThread: () => unimplemented("forkThread unused in test"),
+          ...options.runtime,
         } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
       }),
   });
@@ -667,6 +702,10 @@ function layerTest(input: {
   /** Runs once, right before the next provider-thread compare-and-set write. */
   readonly beforeUnchangedWrite?: Ref.Ref<Effect.Effect<void>>;
   readonly beforeTurnItemsWrite?: Ref.Ref<ReadonlyArray<Effect.Effect<void>>>;
+  /** Runs before each ProjectionStore.getThreadRecords call inside ProviderSessionManager. */
+  readonly beforeGetThreadRecords?: (input: {
+    readonly fields: ReadonlyArray<ProjectionStore.ProjectionRecordField>;
+  }) => Effect.Effect<void>;
   /** Runs after each ProjectionStore.getThreadRecords call inside ProviderSessionManager. */
   readonly afterGetThreadRecords?: (input: {
     readonly threadId: ThreadId;
@@ -680,14 +719,17 @@ function layerTest(input: {
     readonly paused: Deferred.Deferred<void>;
   };
   readonly keepWarmHoldUntil?: Effect.Effect<number | null>;
+  readonly holdsSkillHooks?: Effect.Effect<boolean>;
   readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
   readonly backgroundJobs?: ProviderAdapter.ProviderAdapterV2SessionRuntime["backgroundJobs"];
   readonly hasLiveBackgroundProcess?: Effect.Effect<boolean>;
   readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
   readonly canReuseLoadedThread?: (thread: OrchestrationV2ProviderThread) => boolean;
   readonly canResumeAfterRelease?: boolean;
+  readonly scopeUnit?: string;
   readonly releaseOnNetworkChange?: Effect.Effect<boolean>;
   readonly programReplaced?: Effect.Effect<boolean>;
+  readonly runtime?: Partial<ProviderAdapter.ProviderAdapterV2SessionRuntime>;
   readonly backgroundTasksEndWithProcess?: boolean;
   readonly hangSessionScopeClose?: boolean;
   readonly hangFirstSessionScopeClose?: boolean;
@@ -704,6 +746,7 @@ function layerTest(input: {
     readonly paused: Deferred.Deferred<void>;
     readonly resume: Deferred.Deferred<void>;
   };
+  readonly beforeWrite?: Effect.Effect<void>;
   readonly serverSettingsLayer?: ReturnType<typeof ServerSettings.layerTest>;
   readonly projectServiceLayer?: Layer.Layer<ProjectService.ProjectService>;
 }) {
@@ -723,7 +766,9 @@ function layerTest(input: {
               ? layerFailingReleaseEventSink
               : input.pauseReleaseStatusWrite !== undefined
                 ? layerPausingReleaseStatusEventSink(input.pauseReleaseStatusWrite)
-                : layerTestEventSink;
+                : input.beforeWrite !== undefined
+                  ? layerStallingEventSink(input.beforeWrite)
+                  : layerTestEventSink;
   const layerRegistry = Layer.unwrap(
     makeProviderAdapter(input.state, {
       failEventStream: input.failEventStream ?? false,
@@ -734,6 +779,7 @@ function layerTest(input: {
       ...(input.keepWarmHoldUntil === undefined
         ? {}
         : { keepWarmHoldUntil: input.keepWarmHoldUntil }),
+      ...(input.holdsSkillHooks === undefined ? {} : { holdsSkillHooks: input.holdsSkillHooks }),
       ...(input.backgroundJobs === undefined ? {} : { backgroundJobs: input.backgroundJobs }),
       ...(input.hasLiveBackgroundProcess === undefined
         ? {}
@@ -750,10 +796,12 @@ function layerTest(input: {
       ...(input.canResumeAfterRelease === undefined
         ? {}
         : { canResumeAfterRelease: input.canResumeAfterRelease }),
+      ...(input.scopeUnit && { scopeUnit: input.scopeUnit }),
       ...(input.releaseOnNetworkChange === undefined
         ? {}
         : { releaseOnNetworkChange: input.releaseOnNetworkChange }),
       ...(input.programReplaced && { programReplaced: input.programReplaced }),
+      ...(input.runtime && { runtime: input.runtime }),
       ...(input.backgroundTasksEndWithProcess === undefined
         ? {}
         : { backgroundTasksEndWithProcess: input.backgroundTasksEndWithProcess }),
@@ -799,7 +847,7 @@ function layerTest(input: {
     ),
   );
   const layerConfiguredProjectionStore =
-    input.afterGetThreadRecords === undefined
+    input.afterGetThreadRecords === undefined && input.beforeGetThreadRecords === undefined
       ? layerTestStores
       : Layer.effect(
           ProjectionStore.ProjectionStoreV2,
@@ -809,14 +857,16 @@ function layerTest(input: {
             return ProjectionStore.ProjectionStoreV2.of({
               ...delegate,
               getThreadRecords: (threadId, fields, filter) =>
-                delegate.getThreadRecords(threadId, fields, filter).pipe(
-                  Effect.tap(() =>
-                    input.afterGetThreadRecords!({
-                      threadId,
-                      fields,
-                      ...(filter === undefined ? {} : { filter }),
-                      eventSink,
-                    }),
+                (input.beforeGetThreadRecords?.({ fields }) ?? Effect.void).pipe(
+                  Effect.andThen(delegate.getThreadRecords(threadId, fields, filter)),
+                  Effect.tap(
+                    () =>
+                      input.afterGetThreadRecords?.({
+                        threadId,
+                        fields,
+                        ...(filter === undefined ? {} : { filter }),
+                        eventSink,
+                      }) ?? Effect.void,
                   ),
                 ),
             });
@@ -1720,6 +1770,8 @@ it.effect("ProviderSessionManagerV2 cleans up an open interrupted mid-handshake"
     >([]);
     const handshakeStarted = yield* Deferred.make<void>();
     const holdHandshake = yield* Ref.make(true);
+    const stoppedServersOf: Array<string | undefined> = [];
+    const relayedFor: Array<string | null> = [];
     const effect = Effect.gen(function* () {
       const eventSink = yield* EventSink.EventSinkV2;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -1746,6 +1798,9 @@ it.effect("ProviderSessionManagerV2 cleans up an open interrupted mid-handshake"
       assert.isDefined(token);
       assert.isDefined(yield* registry.resolve(token!));
 
+      yield* issued!.relayCommands!(issued!, { cwd: "/", environment: {} });
+      assert.deepEqual(relayedFor, [(yield* projectionStore.getThread(threadId)).projectId]);
+
       // A Stop while the provider is still starting.
       yield* Fiber.interrupt(opening);
 
@@ -1770,6 +1825,11 @@ it.effect("ProviderSessionManagerV2 cleans up an open interrupted mid-handshake"
 
       yield* manager.close(providerSessionId);
       assert.isUndefined(yield* registry.resolve(replacementToken!));
+      // The command servers T3 started for each of them end too.
+      assert.deepEqual(stoppedServersOf, [
+        issued!.providerSessionId,
+        replacement!.providerSessionId,
+      ]);
     });
 
     yield* effect.pipe(
@@ -1788,10 +1848,113 @@ it.effect("ProviderSessionManagerV2 cleans up an open interrupted mid-handshake"
             ),
           // The process is spawned before the handshake that is interrupted.
           spawnBeforeOpen: true,
-        }),
+        }).pipe(
+          Layer.provide(
+            Layer.mock(CommandRelay.CommandRelay)({
+              relay: (session, _host, projectId) =>
+                Effect.sync(() => relayedFor.push(projectId)).pipe(Effect.as(session)),
+              close: (_threadId, credentialId) =>
+                Effect.sync(() => {
+                  stoppedServersOf.push(credentialId);
+                }),
+            }),
+          ),
+        ),
       ),
     );
   }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 stops relayed command servers when tools change or a shared thread unloads",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const settings = yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.provide(ServerSettings.layerTest()),
+      );
+      const closedCalls: Array<{ readonly threadId: string; readonly credentialId?: string }> = [];
+      const stdioServer = {
+        enabled: true,
+        transport: {
+          type: "stdio" as const,
+          command: "npx",
+          args: ["docs-mcp"],
+          env: [],
+        },
+      };
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-shared-relay-cleanup");
+        const peerThreadId = ThreadId.make("thread-shared-relay-peer");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        for (const id of [threadId, peerThreadId]) {
+          yield* eventSink.write({
+            events: [yield* makeThreadCreatedEvent({ idAllocator, threadId: id, now })],
+          });
+        }
+        yield* settings.updateSettings({ mcpServers: { docs: stdioServer } });
+        yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+        // Attach a peer thread so detaching `threadId` does not release the shared runtime.
+        yield* manager.open({
+          threadId: peerThreadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const initialSession = yield* mcpSessions.read(threadId);
+        assert.isDefined(initialSession);
+        assert.equal(initialSession!.tools?.servers.length, 1);
+
+        // Turn off the last stdio MCP server and re-open the thread on the shared runtime.
+        yield* settings.updateSettings({
+          mcpServers: { docs: { ...stdioServer, enabled: false } },
+        });
+        yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+        assert.isTrue(
+          closedCalls.some((call) => call.threadId === threadId),
+          "expected CommandRelay.close when stdio MCP server was disabled on a shared runtime",
+        );
+
+        // Detaching a thread on a shared runtime must also close its relayed command servers.
+        closedCalls.length = 0;
+        yield* manager.detach({ providerSessionId, threadId, detail: "Idle unload test." });
+        assert.isTrue(
+          closedCalls.some((call) => call.threadId === threadId),
+          "expected CommandRelay.close when a thread is detached from a shared runtime",
+        );
+      });
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            capabilities: CodexCapabilities,
+            serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
+          }).pipe(
+            Layer.provide(
+              Layer.mock(CommandRelay.CommandRelay)({
+                relay: (session) => Effect.succeed(session),
+                close: (threadId, credentialId) =>
+                  Effect.sync(() => {
+                    closedCalls.push({
+                      threadId,
+                      ...(credentialId === undefined ? {} : { credentialId }),
+                    });
+                  }),
+              }),
+            ),
+          ),
+        ),
+      );
+    }),
 );
 
 it.effect("ProviderSessionManagerV2 cleans up an open stopped before the program starts", () =>
@@ -3656,7 +3819,7 @@ it.effect(
             nativeThreadId: "native-resolve-stop",
           }),
         });
-        // The thread gets a credential, then detaches and keeps it for a re-attach.
+        // The thread gets a credential, then detaches and keeps it for the work it left running.
         yield* resume;
         yield* manager.detach({ providerSessionId, threadId });
         const config = yield* mcpSessions.read(threadId);
@@ -3674,7 +3837,12 @@ it.effect(
         assert.isUndefined(yield* registry.resolve(token));
       }).pipe(
         Effect.provide(
-          layerTest({ state, idleTimeoutMs: 60_000, pauseResolve: { armed, paused } }),
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            pauseResolve: { armed, paused },
+            hasPendingBackgroundWorkForThread: Effect.succeed(true),
+          }),
         ),
       );
     }),
@@ -4640,6 +4808,121 @@ it.effect(
     }),
 );
 
+it.effect.each(["stalled", "interrupted"] as const)(
+  "a replacement waits before starting a program and survives a late roster read (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const reading = yield* Deferred.make<void>();
+      const back = yield* Deferred.make<void>();
+      const armed = yield* Ref.make(false);
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const { threadId, providerSessionId, providerThreads, writeProviderThread, rosters } =
+          yield* openSessionWithBackgroundCommand("provider-session-manager-wedged-roster");
+        yield* Ref.set(armed, true);
+        const closing = yield* manager.close(providerSessionId).pipe(Effect.forkScoped);
+        yield* Deferred.await(reading);
+        const open = manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+        if (scenario === "interrupted") {
+          const cancelled = yield* open.pipe(Effect.forkScoped);
+          yield* TestClock.adjust("1 second");
+          yield* Fiber.interrupt(cancelled);
+        }
+        const replacement = yield* open.pipe(Effect.forkScoped);
+        yield* TestClock.adjust("5 seconds");
+        const started = (yield* Ref.get(state)).openCount;
+        const visible = Option.isSome(yield* manager.get(providerSessionId));
+        yield* TestClock.adjust("15 seconds");
+        assert.isDefined(replacement.pollUnsafe());
+        yield* Fiber.join(replacement);
+        yield* writeProviderThread({
+          ...providerThreads[0]!,
+          pendingBackgroundTasks: [{ taskId: "new-task", kind: "command" }],
+        });
+        yield* Deferred.succeed(back, undefined);
+        yield* Fiber.join(closing);
+        assert.deepStrictEqual((yield* rosters)[0], ["new-task"]);
+        assert.equal(started, 1);
+        assert.isFalse(visible);
+        assert.equal((yield* Ref.get(state)).openCount, 2);
+      }).pipe(
+        Effect.ensuring(Deferred.succeed(back, undefined)),
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            backgroundTasksEndWithProcess: true,
+            beforeGetThreadRecords: ({ fields }) =>
+              Effect.gen(function* () {
+                if (fields.includes("providerThreads") && (yield* Ref.getAndSet(armed, false))) {
+                  yield* Deferred.succeed(reading, undefined);
+                  yield* Deferred.await(back).pipe(Effect.uninterruptible);
+                }
+              }),
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "a replacement keeps its background work though the old session is still being read",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const reading = yield* Deferred.make<void>();
+      const back = yield* Deferred.make<void>();
+      const armed = yield* Ref.make(false);
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const { threadId, providerSessionId, providerThreads, writeProviderThread, rosters } =
+          yield* openSessionWithBackgroundCommand("provider-session-manager-slow-roster");
+        yield* Ref.set(armed, true);
+        const signOut = yield* manager
+          .closeInstance(modelSelection.instanceId)
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(reading);
+        yield* TestClock.adjust("40 seconds");
+        yield* Fiber.join(signOut);
+        // The program is gone, but what it left behind has not been read yet.
+        const replacement = yield* manager
+          .open({ threadId, providerSessionId, modelSelection, runtimePolicy })
+          .pipe(
+            Effect.andThen(
+              writeProviderThread({
+                ...providerThreads[0]!,
+                pendingBackgroundTasks: [{ taskId: "replacement-task", kind: "command" }],
+              }),
+            ),
+            Effect.forkScoped,
+          );
+        // Unless it waits, it has reported its work by now.
+        yield* TestClock.adjust("5 seconds");
+        yield* Deferred.succeed(back, undefined);
+        yield* Fiber.join(replacement);
+        yield* TestClock.adjust("5 seconds");
+        assert.deepStrictEqual((yield* rosters)[0], ["replacement-task"]);
+      }).pipe(
+        Effect.ensuring(Deferred.succeed(back, undefined)),
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            backgroundTasksEndWithProcess: true,
+            beforeGetThreadRecords: ({ fields }) =>
+              Effect.gen(function* () {
+                if (fields.includes("providerThreads") && (yield* Ref.getAndSet(armed, false))) {
+                  yield* Deferred.succeed(reading, undefined);
+                  yield* Deferred.await(back);
+                }
+              }),
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped),
+);
+
 // regression: #40147 a provider process exit lost settled runs' background work with no note or wake
 it.effect.each([
   "runtime failure",
@@ -5021,6 +5304,32 @@ it.effect(
     }),
 );
 
+it.effect("keeps an idle session alive while its runtime holds skill hooks", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const held = yield* Ref.make(true);
+    yield* Effect.gen(function* () {
+      const { manager, providerSessionId, runtime } = yield* openIdleJobSession;
+      yield* TestClock.adjust("30 hours");
+      assert.isTrue(yield* manager.isLive(providerSessionId));
+      assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+      yield* Ref.set(held, false);
+      yield* TestClock.adjust("30 minutes");
+      assert.isFalse(yield* manager.isLive(providerSessionId));
+      assert.equal((yield* Ref.get(state)).closeCount, 1);
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 30 * 60_000,
+          holdsSkillHooks: Ref.get(held),
+          hasPendingBackgroundWork: Effect.succeed(false),
+        }),
+      ),
+    );
+  }),
+);
+
 const openIdleJobSession = Effect.gen(function* () {
   const eventSink = yield* EventSink.EventSinkV2;
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -5146,8 +5455,14 @@ it.effect.each(["silent", "recurring", "live job", "unresponsive"] as const)(
               probes++;
               return scenario === "unresponsive" ? Effect.never : Effect.succeed(live);
             }),
+            scopeUnit: "t3code-codex-1.scope",
           }).pipe(Layer.provideMerge(captureIdleWarnings(warnings))),
         ),
+        // The chat is told that these jobs stopped.
+        Effect.provideService(AgentScope, {
+          ...AgentScope.defaultValue(),
+          handOver: () => Effect.die("Unexpected hand-over"),
+        }),
       );
     }),
 );
@@ -6047,16 +6362,17 @@ it.effect(
 
         // ...while a replacement opens and fails, leaving the live map empty again.
         yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
-        yield* manager.release({
-          providerSessionId,
-          reason: "runtime_error",
-          detail: "replacement failed",
-        });
+        const failing = yield* manager
+          .release({ providerSessionId, reason: "runtime_error", detail: "replacement failed" })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        while ((yield* latestStatus) !== "error") yield* Effect.yieldNow;
         assert.isFalse(yield* manager.isLive(providerSessionId));
-        assert.equal(yield* latestStatus, "error");
+        // It also waits for the old one.
+        assert.isUndefined(failing.pollUnsafe());
 
         yield* Deferred.succeed(scopeCloseGate, undefined);
         yield* Fiber.join(closing);
+        yield* Fiber.join(failing);
 
         assert.equal((yield* Ref.get(state)).openCount, 2);
         assert.equal(yield* latestStatus, "error");
@@ -7715,6 +8031,177 @@ it.effect(
     }),
 );
 
+it.effect.each([
+  { how: "idle", handsOver: true },
+  { how: "switch", handsOver: true },
+  { how: "switch in a turn", handsOver: false },
+  { how: "stop", handsOver: false },
+  { how: "archive", handsOver: false },
+  { how: "sign-out", handsOver: false },
+  { how: "shutdown", handsOver: false },
+] as const)(
+  "ProviderSessionManagerV2 hands over what an agent leaves running: $how",
+  ({ how, handsOver }) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const log: Array<unknown> = [];
+      const closed = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const ids = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("leaves-a-server-running");
+        const providerSessionId = yield* ids.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* sink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator: ids, threadId, now })],
+        });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* TestClock.adjust("1 second");
+        const providerThread = makeProviderThread({
+          idAllocator: ids,
+          threadId,
+          providerSessionId,
+          now,
+        });
+        const runId = ids.derive.run({ threadId, ordinal: 1 });
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        yield* runtime.startTurn({
+          appThread: (yield* projections.getThreadProjection(threadId)).thread,
+          threadId,
+          runId,
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: ids.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+          rootNodeId: ids.derive.rootNode({ runId }),
+          providerThread,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: yield* ids.allocate.message({ threadId, ordinal: 1 }),
+            text: "start a dev server",
+            attachments: [],
+          },
+          modelSelection,
+          runtimePolicy,
+        });
+        if (how !== "switch in a turn") {
+          const { events } = yield* runtime.subscribeEvents!;
+          const queue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId));
+          yield* Queue.offer(queue!, {
+            type: "turn.terminal",
+            driver: CODEX_DRIVER,
+            providerThreadId: providerThread.id,
+            providerTurnId: ids.derive.providerTurn({
+              driver: CODEX_DRIVER,
+              nativeTurnId: "native-turn",
+            }),
+            runOrdinal: 1,
+            status: "completed",
+            failure: null,
+            threadDisposition: "reusable",
+          });
+          yield* Stream.runHead(events);
+        }
+        assert.deepEqual(log, []);
+        if (how === "idle") yield* TestClock.adjust("1 minute");
+        else if (how === "switch" || how === "switch in a turn")
+          yield* manager.detach({ providerSessionId, threadId, detail: SELECTION_CHANGED });
+        else if (how === "archive")
+          yield* manager.detach({ providerSessionId, threadId, detail: "Thread archived." });
+        else if (how === "stop")
+          yield* manager.release({ providerSessionId, reason: "manual_shutdown" });
+        else if (how === "sign-out") yield* manager.closeInstance(modelSelection.instanceId);
+        else yield* manager.shutdown;
+        yield* Deferred.await(closed);
+        assert.deepEqual(log, [
+          ...(handsOver
+            ? [
+                {
+                  unit: "t3code-codex-1.scope",
+                  threadId,
+                  instanceId: modelSelection.instanceId,
+                  turnBeganAt: 1_000,
+                },
+              ]
+            : []),
+        ]);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            capabilities: ExclusiveCapabilities,
+            scopeUnit: "t3code-codex-1.scope",
+            closed,
+          }),
+        ),
+        Effect.provideService(AgentScope, {
+          ...AgentScope.defaultValue(),
+          handOver: (input) => Effect.sync(() => void log.push(input)),
+          endLeft: (owner) => Effect.sync(() => void log.push(owner)),
+        }),
+      );
+    }),
+);
+
+it.effect("ProviderSessionManagerV2 ends what idle agents left in chats that are over", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const over = ["deleted", "archived", "settled"] as const;
+    const written = yield* Deferred.make<void>();
+    const ended = yield* Queue.unbounded<string>();
+    yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const ids = yield* IdAllocator.IdAllocatorV2;
+      yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const now = yield* DateTime.now;
+      for (const id of ["open", ...over]) {
+        const created = yield* makeThreadCreatedEvent({
+          idAllocator: ids,
+          threadId: ThreadId.make(id),
+          now,
+        });
+        if (created.type !== "thread.created") continue;
+        yield* sink.write({
+          events: [
+            {
+              ...created,
+              payload: {
+                ...created.payload,
+                ...(id === "deleted" && { deletedAt: now }),
+                ...(id === "archived" && { archivedAt: now }),
+                ...(id === "settled" && { settledOverride: "settled" as const, settledAt: now }),
+              },
+            },
+          ],
+        });
+      }
+      yield* Deferred.succeed(written, undefined);
+      assert.deepEqual(yield* Queue.takeN(ended, 4), ["unknown", ...over]);
+      assert.equal(yield* Queue.size(ended), 0);
+    }).pipe(
+      Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })),
+      Effect.provideService(AgentScope, {
+        ...AgentScope.defaultValue(),
+        left: Deferred.await(written).pipe(
+          Effect.as(["unknown", ...over, "open"].map((threadId) => ({ threadId }))),
+        ),
+        endLeft: (owner) =>
+          Queue.offer(ended, "threadId" in owner ? owner.threadId : "account").pipe(Effect.asVoid),
+      }),
+    );
+  }),
+);
+
 it.effect(
   "ProviderSessionManagerV2 starts a new program when the old one ends during the open",
   () =>
@@ -7823,6 +8310,43 @@ it.effect("ProviderSessionManagerV2 ends the program of a release that is stoppe
               yield* Deferred.succeed(reading, undefined);
               yield* Deferred.await(read);
             }),
+        }),
+      ),
+    );
+  }),
+);
+
+it.effect("ProviderSessionManagerV2 ends the program of a release that ends before it", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const armed = yield* Ref.make(false);
+    const closed = yield* Deferred.make<void>();
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open, token, works } = yield* toolCredentials;
+      const threadId = yield* thread("cut-release");
+      yield* open(threadId, session("cut-release"));
+      const used = yield* token(threadId);
+      yield* Ref.set(armed, true);
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(manager.close(session("cut-release")))));
+
+      const ended = yield* Deferred.await(closed).pipe(
+        Effect.timeoutOption("5 seconds"),
+        TestClock.withLive,
+      );
+      assert.isTrue(Option.isSome(ended), "the program was left running");
+      assert.isFalse(yield* works(used));
+      yield* manager.closeInstance(modelSelection.instanceId);
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          closed,
+          // The release reads what the program leaves behind, and is cut off there.
+          afterGetThreadRecords: () =>
+            Effect.flatMap(Ref.getAndSet(armed, false), (cut) =>
+              cut ? Effect.sync(() => Fiber.getCurrent()!.interruptUnsafe()) : Effect.void,
+            ),
         }),
       ),
     );
@@ -9161,4 +9685,3028 @@ it.effect(
         ),
       );
     }),
+);
+
+const toolCredentials = Effect.gen(function* () {
+  const eventSink = yield* EventSink.EventSinkV2;
+  const idAllocator = yield* IdAllocator.IdAllocatorV2;
+  const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+  const registry = yield* McpSessionRegistry.McpSessionRegistry;
+  const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+  const now = yield* DateTime.now;
+  const thread = Effect.fnUntraced(function* (name: string) {
+    const threadId = ThreadId.make(`thread-tool-credential-${name}`);
+    yield* eventSink.write({
+      events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+    });
+    return threadId;
+  });
+  const providerThread = (threadId: ThreadId, providerSessionId: ProviderSessionId) =>
+    makeProviderThread({
+      idAllocator,
+      threadId,
+      providerSessionId,
+      now,
+      nativeThreadId: `native-${threadId}`,
+    });
+  const open = (threadId: ThreadId, providerSessionId: ProviderSessionId) =>
+    manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+  return {
+    manager,
+    thread,
+    session: (name: string) => ProviderSessionId.make(`provider-session:tool-credential-${name}`),
+    providerThread,
+    open,
+    /** Another chat, whose turn keeps the shared process going. */
+    workingThread: Effect.fnUntraced(function* (providerSessionId: ProviderSessionId) {
+      const threadId = yield* thread("working");
+      const native = providerThread(threadId, providerSessionId);
+      const runtime = yield* open(threadId, providerSessionId);
+      yield* runtime.resumeThread({ threadId, providerThread: native });
+      yield* manager
+        .holdForTurnStart(
+          { providerSessionId, providerThreadId: native.id, runOrdinal: 1 },
+          Effect.never,
+        )
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      return threadId;
+    }),
+    token: (threadId: ThreadId) =>
+      mcpSessions
+        .read(threadId)
+        .pipe(Effect.map((config) => config?.authorizationHeader.replace(/^Bearer /, "") ?? "")),
+    works: (token: string) =>
+      registry.resolve(token).pipe(Effect.map((scope) => scope !== undefined)),
+  };
+});
+
+it.effect("deleting an account ends its working chats only after the save succeeds", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const settingsLayer = ServerSettings.layer.pipe(
+      Layer.provide(ServerSecretStore.layer),
+      Layer.provide(Layer.fresh(SqlitePersistence.layerMemory)),
+      Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "account-removal-" })),
+      Layer.provide(NodeServices.layer),
+    );
+    yield* Effect.gen(function* () {
+      const { manager, session, workingThread } = yield* toolCredentials;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const instanceId = modelSelection.instanceId;
+      const instance = { driver: ProviderDriverKind.make("codex") };
+      const options = {
+        expectedModelRankings: undefined,
+        onRemoved: manager.closeInstance,
+      };
+      yield* settings.updateProviderInstance({ operation: "upsert", instanceId, instance });
+      const running = session("removed");
+      yield* workingThread(running);
+      yield* settings.updateProviderInstance(
+        { operation: "upsert", instanceId, instance: { ...instance, displayName: "Work" } },
+        {},
+        options,
+      );
+      assert.isTrue(yield* manager.isLive(running));
+      yield* settings
+        .updateProviderInstance(
+          { operation: "remove", instanceId },
+          { modelRankings: (yield* settings.getSettings).modelRankings },
+          options,
+        )
+        .pipe(Effect.flip);
+      assert.isTrue(yield* manager.isLive(running));
+      yield* settings.updateProviderInstance(
+        { operation: "remove", instanceId: ProviderInstanceId.make("absent") },
+        {},
+        options,
+      );
+      assert.isTrue(yield* manager.isLive(running));
+      yield* settings.updateProviderInstance({ operation: "remove", instanceId }, {}, options);
+      assert.isFalse(yield* manager.isLive(running));
+    }).pipe(Effect.provide(Layer.merge(layerTest({ state }), settingsLayer)));
+  }),
+);
+
+/** A chat's next turn, which goes on until the program reports its end. */
+const startToolTurn = (
+  runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime,
+  threadId: ThreadId,
+  providerThread: OrchestrationV2ProviderThread,
+) =>
+  Effect.gen(function* () {
+    const idAllocator = yield* IdAllocator.IdAllocatorV2;
+    const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+    const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
+    yield* runtime.startTurn({
+      appThread: (yield* projectionStore.getThreadProjection(threadId)).thread,
+      threadId,
+      runId,
+      runOrdinal: 1,
+      providerTurnOrdinal: 1,
+      attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+      rootNodeId: idAllocator.derive.rootNode({ runId }),
+      providerThread,
+      message: {
+        createdBy: "user",
+        creationSource: "web",
+        messageId: yield* idAllocator.allocate.message({ threadId, ordinal: 1 }),
+        text: "hello",
+        attachments: [],
+      },
+      modelSelection,
+      runtimePolicy,
+    });
+  });
+
+it.effect("ProviderSessionManagerV2 keeps a quiet chat's tools for as long as its session", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open, token, works, providerThread } =
+        yield* toolCredentials;
+      const shared = session("shared");
+      const working = yield* thread("working");
+      const quiet = yield* thread("quiet");
+      for (const threadId of [working, quiet]) {
+        const runtime = yield* open(threadId, shared);
+        yield* runtime.resumeThread({ threadId, providerThread: providerThread(threadId, shared) });
+      }
+      const [workingToken, quietToken] = [yield* token(working), yield* token(quiet)];
+
+      // One chat works for three days without a tool call, on the process both chats share. The
+      // other one waits for a command as long.
+      const turn = yield* Deferred.make<void>();
+      const running = yield* manager
+        .holdForTurnStart(
+          {
+            providerSessionId: shared,
+            providerThreadId: providerThread(working, shared).id,
+            runOrdinal: 1,
+          },
+          Deferred.await(turn),
+        )
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("3 days");
+      assert.isTrue(yield* works(workingToken));
+      // The other chat's next turn finds its tools too.
+      yield* open(quiet, shared);
+      assert.strictEqual(yield* token(quiet), quietToken);
+      assert.isTrue(yield* works(quietToken));
+
+      yield* Deferred.succeed(turn, undefined);
+      yield* Fiber.join(running);
+      yield* manager.close(shared);
+      assert.isFalse(yield* works(workingToken));
+      assert.isFalse(yield* works(quietToken));
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          hasPendingBackgroundWorkForThread: Effect.succeed(true),
+        }),
+      ),
+    );
+  }),
+);
+
+it.effect("ProviderSessionManagerV2 revokes a reused credential when its new session fails", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const hold = yield* Ref.make(false);
+    const starting = yield* Deferred.make<void>();
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open, token, works } = yield* toolCredentials;
+      const threadId = yield* thread("reused");
+      yield* open(threadId, session("old"));
+      const reused = yield* token(threadId);
+      yield* Ref.set(hold, true);
+      const opening = yield* open(threadId, session("new")).pipe(Effect.forkChild);
+      yield* Deferred.await(starting);
+      // The old session ends while the new one is starting with its credential.
+      yield* manager.close(session("old"));
+      assert.isTrue(yield* works(reused));
+      yield* Fiber.interrupt(opening);
+      assert.isFalse(yield* works(reused));
+      assert.strictEqual(yield* token(threadId), "");
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          beforeOpen: () =>
+            Ref.get(hold).pipe(
+              Effect.flatMap((held) =>
+                held
+                  ? Deferred.succeed(starting, undefined).pipe(Effect.andThen(Effect.never))
+                  : Effect.void,
+              ),
+            ),
+        }),
+      ),
+    );
+  }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 revokes a deleted chat's tools before it waits for a turn",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const interrupting = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const { manager, thread, session, open, token, works, providerThread } =
+          yield* toolCredentials;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const now = yield* DateTime.now;
+        const shared = session("shared");
+        const threadId = yield* thread("deleted");
+        yield* open(threadId, shared);
+        const deleted = yield* token(threadId);
+        const native = providerThread(threadId, shared);
+        yield* eventSink.write({
+          events: [
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "provider-thread.updated",
+              threadId,
+              driver: CODEX_DRIVER,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: native,
+            },
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "provider-turn.updated",
+              threadId,
+              driver: CODEX_DRIVER,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                id: idAllocator.derive.providerTurn({
+                  driver: CODEX_DRIVER,
+                  nativeTurnId: "turn-tool-credential",
+                }),
+                providerThreadId: native.id,
+                nodeId: idAllocator.derive.rootNode({
+                  runId: idAllocator.derive.run({ threadId, ordinal: 1 }),
+                }),
+                runAttemptId: null,
+                nativeTurnRef: null,
+                ordinal: 1,
+                status: "running",
+                startedAt: now,
+                completedAt: null,
+              },
+            },
+          ],
+        });
+        // The program never answers the interrupt.
+        yield* manager
+          .detach({ providerSessionId: shared, threadId, revokeMcpCredential: true })
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(interrupting);
+        assert.isFalse(yield* works(deleted));
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            interruptTurn: Deferred.succeed(interrupting, undefined).pipe(
+              Effect.andThen(Effect.never),
+            ),
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 revokes a stopped session's tools though its program never ends",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const closing = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const { manager, thread, session, open, token, works } = yield* toolCredentials;
+        const threadId = yield* thread("wedged");
+        yield* open(threadId, session("wedged"));
+        const wedged = yield* token(threadId);
+        const stopping = yield* manager.close(session("wedged")).pipe(Effect.forkChild);
+        yield* Deferred.await(closing);
+        yield* TestClock.adjust("30 seconds");
+        yield* Fiber.join(stopping);
+        assert.isFalse(yield* works(wedged));
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            hangSessionScopeClose: true,
+            scopeCloseReached: closing,
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect("ProviderSessionManagerV2 ends a settled chat's tools though its process goes on", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const working = yield* Ref.make(false);
+    const unload = yield* Ref.make<Effect.Effect<void>>(Effect.void);
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open, token, works, providerThread } =
+        yield* toolCredentials;
+      const shared = session("shared");
+      const other = yield* thread("other");
+      const settled = yield* thread("settled");
+      yield* open(other, shared);
+      const runtime = yield* open(settled, shared);
+      const resume = runtime.resumeThread({
+        threadId: settled,
+        providerThread: providerThread(settled, shared),
+      });
+      const detach = manager.detach({ providerSessionId: shared, threadId: settled });
+
+      // Kept while a command or subagent of the chat goes on with it, or it could not be unloaded.
+      yield* resume;
+      const first = yield* token(settled);
+      yield* Ref.set(working, true);
+      yield* detach;
+      assert.isTrue(yield* works(first));
+      yield* Ref.set(working, false);
+      yield* resume;
+      assert.strictEqual(yield* token(settled), first);
+      yield* Ref.set(unload, Effect.die("not unloaded"));
+      yield* detach;
+      assert.isTrue(yield* works(first));
+      yield* Ref.set(unload, Effect.void);
+
+      yield* resume;
+      yield* detach;
+      assert.isFalse(yield* works(first));
+      assert.isTrue(yield* works(yield* token(other)));
+
+      // Back on the same process, it gets new ones.
+      yield* resume;
+      const second = yield* token(settled);
+      assert.notStrictEqual(second, first);
+      assert.isTrue(yield* works(second));
+      yield* manager.close(shared);
+      assert.isFalse(yield* works(second));
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          hasPendingBackgroundWorkForThread: Ref.get(working),
+          beforeUnload: Effect.flatten(Ref.get(unload)),
+        }),
+      ),
+    );
+  }),
+);
+
+// A fiber normally gives way only every 2,048 steps, or when it waits. This makes it do so after
+// each one: 3 is the least that still gets anywhere.
+const stepByStep = Effect.provideService(Scheduler.MaxOpsBeforeYield, 3);
+
+it.effect("ProviderSessionManagerV2 gives a new session its tools while the old one ends", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open, token, works } = yield* toolCredentials;
+      // The new session starts at each step after the old one's token is gone, and overtakes it.
+      let steps = 0;
+      for (let ending = true; ending; steps += 1) {
+        const threadId = yield* thread(`replaced-${steps}`);
+        const [old, replacement] = [session(`old-${steps}`), session(`new-${steps}`)];
+        yield* open(threadId, old);
+        const oldToken = yield* token(threadId);
+        const closing = yield* manager
+          .close(old)
+          .pipe(stepByStep, Effect.forkChild({ startImmediately: true }));
+        while (yield* works(oldToken)) yield* Effect.yieldNow;
+        for (let step = 0; step < steps; step += 1) yield* Effect.yieldNow;
+        ending = closing.pollUnsafe() === undefined;
+        yield* open(threadId, replacement);
+        yield* Fiber.join(closing);
+        const current = yield* token(threadId);
+        assert.isTrue(yield* works(current), `after ${steps} steps`);
+        if (current !== oldToken) assert.isFalse(yield* works(oldToken), `after ${steps} steps`);
+        yield* manager.close(replacement);
+        assert.isFalse(yield* works(current), `after ${steps} steps`);
+      }
+      assert.isAbove(steps, 5);
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          capabilities: ExclusiveCapabilities,
+        }),
+      ),
+    );
+  }),
+);
+
+it.effect("ProviderSessionManagerV2 leaves a live session its tools when another one starts", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const settings = yield* ServerSettings.ServerSettingsService.pipe(
+      Effect.provide(ServerSettings.layerTest()),
+    );
+    const mcpConfigs = yield* Ref.make<
+      ReadonlyArray<McpProviderSession.McpProviderSessionConfig | undefined>
+    >([]);
+    const duringOpen = yield* Ref.make<Effect.Effect<void>>(Effect.void);
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open, token, works } = yield* toolCredentials;
+      const threadId = yield* thread("two-sessions");
+      const [first, second] = [session("first"), session("second")];
+      yield* open(threadId, first);
+      const firstToken = yield* token(threadId);
+
+      // The chat's settings changed, so the second session cannot use the first one's token.
+      yield* settings.updateSettings({ enableAgentBrowserAccess: false });
+      yield* Ref.set(duringOpen, Effect.die("not started"));
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(open(threadId, second))));
+      assert.isTrue(yield* works(firstToken));
+      // The first session's next turn reads its own tools again.
+      yield* open(threadId, first);
+      assert.strictEqual(yield* token(threadId), firstToken);
+
+      // Nor does a turn of the first session get in the way of the second one's start.
+      yield* Ref.set(duringOpen, open(threadId, first).pipe(Effect.asVoid, Effect.orDie));
+      yield* open(threadId, second);
+      const secondToken = yield* token(threadId);
+      assert.strictEqual(
+        (yield* Ref.get(mcpConfigs)).at(-1)?.authorizationHeader,
+        `Bearer ${secondToken}`,
+      );
+      assert.notStrictEqual(secondToken, firstToken);
+      assert.isTrue(yield* works(firstToken));
+      assert.isTrue(yield* works(secondToken));
+      yield* open(threadId, first);
+      assert.strictEqual(yield* token(threadId), firstToken);
+
+      yield* manager.close(first);
+      assert.isFalse(yield* works(firstToken));
+      assert.isTrue(yield* works(secondToken));
+      yield* open(threadId, second);
+      assert.strictEqual(yield* token(threadId), secondToken);
+      yield* manager.close(second);
+      assert.isFalse(yield* works(secondToken));
+      assert.strictEqual(yield* token(threadId), "");
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          capabilities: ExclusiveCapabilities,
+          serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
+          mcpConfigs,
+          beforeOpen: () => Effect.flatten(Ref.get(duringOpen)),
+        }),
+      ),
+    );
+  }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 runs a session's turns with its own tools while another one starts",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const settings = yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.provide(ServerSettings.layerTest()),
+      );
+      const mcpConfigs = yield* Ref.make<
+        ReadonlyArray<McpProviderSession.McpProviderSessionConfig | undefined>
+      >([]);
+      const duringOpen = yield* Ref.make<Effect.Effect<void>>(Effect.void);
+      /** What the program gets when it reads its tools at the start of a turn, as Claude does. */
+      const inTurn = yield* Ref.make<Effect.Effect<void>>(Effect.void);
+      yield* Effect.gen(function* () {
+        const { manager, thread, session, open, token, works, providerThread } =
+          yield* toolCredentials;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const threadId = yield* thread("turn-during-start");
+        const [first, second] = [session("first"), session("second")];
+        const runtime = yield* open(threadId, first);
+        const firstToken = yield* token(threadId);
+        const read: Array<string | undefined> = [];
+        yield* Ref.set(
+          inTurn,
+          mcpSessions
+            .read(threadId)
+            .pipe(Effect.map((config) => void read.push(config?.authorizationHeader))),
+        );
+        const context = yield* Effect.context<
+          IdAllocator.IdAllocatorV2 | ProjectionStore.ProjectionStoreV2
+        >();
+        const turn = startToolTurn(runtime, threadId, providerThread(threadId, first)).pipe(
+          Effect.provideContext(context),
+          Effect.orDie,
+        );
+
+        // The chat's settings changed, so the second session gets a token of its own.
+        yield* settings.updateSettings({ enableAgentBrowserAccess: false });
+        yield* Ref.set(duringOpen, turn.pipe(Effect.andThen(Effect.die("not started"))));
+        assert.isTrue(Exit.isFailure(yield* Effect.exit(open(threadId, second))));
+        assert.deepEqual(read, [`Bearer ${firstToken}`]);
+        assert.isTrue(yield* works(firstToken));
+
+        // The second one still starts with its own, though the first one just ran.
+        yield* Ref.set(duringOpen, turn);
+        yield* open(threadId, second);
+        const secondHeader = (yield* Ref.get(mcpConfigs)).at(-1)?.authorizationHeader;
+        assert.deepEqual(read, [`Bearer ${firstToken}`, `Bearer ${firstToken}`]);
+        assert.notStrictEqual(secondHeader, `Bearer ${firstToken}`);
+        assert.isTrue(yield* works(secondHeader!.replace(/^Bearer /, "")));
+        yield* manager.close(second);
+        yield* turn;
+        assert.strictEqual(read.at(-1), `Bearer ${firstToken}`);
+        assert.isTrue(yield* works(firstToken));
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            capabilities: ExclusiveCapabilities,
+            serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
+            mcpConfigs,
+            beforeOpen: () => Effect.flatten(Ref.get(duringOpen)),
+            startTurn: Effect.flatten(Ref.get(inTurn)),
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect("ProviderSessionManagerV2 replaces a chat's token when its settings changed", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const settings = yield* ServerSettings.ServerSettingsService.pipe(
+      Effect.provide(ServerSettings.layerTest()),
+    );
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open, token, works } = yield* toolCredentials;
+      const shared = session("shared");
+      const threadId = yield* thread("changed");
+      yield* open(threadId, shared);
+      const withBrowser = yield* token(threadId);
+      yield* manager.detach({ providerSessionId: shared, threadId });
+      yield* settings.updateSettings({ enableAgentBrowserAccess: false });
+      yield* open(threadId, shared);
+      const withoutBrowser = yield* token(threadId);
+      assert.isTrue(yield* works(withoutBrowser));
+      assert.isFalse(yield* works(withBrowser));
+      yield* manager.close(shared);
+      assert.isFalse(yield* works(withoutBrowser));
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
+        }),
+      ),
+    );
+  }),
+);
+
+it.effect("ProviderSessionManagerV2 gives a session that has no tools none of another one", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const runtimeOverrides: Partial<ProviderAdapter.ProviderAdapterV2SessionRuntime> = {};
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open, token, providerThread } = yield* toolCredentials;
+      const threadId = yield* thread("twice");
+      const seen: Array<string> = [];
+      Object.assign(runtimeOverrides, {
+        rollbackThread: (input) =>
+          token(threadId).pipe(
+            Effect.map((current) => {
+              seen.push(current);
+              return { providerThread: input.providerThread, messages: [], runtimeRequests: [] };
+            }),
+          ),
+      } satisfies Partial<ProviderAdapter.ProviderAdapterV2SessionRuntime>);
+      const undo = (runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime) =>
+        runtime.rollbackThread({
+          modelSelection,
+          runtimePolicy,
+          providerThread: providerThread(threadId, runtime.providerSessionId),
+          target: {
+            type: "thread_start",
+            checkpointId: CheckpointId.make("checkpoint:tool-credential"),
+            appRunOrdinal: 0,
+          },
+          providerThreadTurns: [],
+        });
+      const ended = yield* open(threadId, session("ended"));
+      yield* manager.close(session("ended"));
+      const next = yield* open(threadId, session("next"));
+      yield* undo(next);
+      yield* undo(ended);
+      assert.notStrictEqual(yield* token(threadId), "");
+      assert.deepEqual(seen, [yield* token(threadId), ""]);
+    }).pipe(
+      Effect.provide(
+        layerTest({ state, capabilities: ExclusiveCapabilities, runtime: runtimeOverrides }),
+      ),
+    );
+  }),
+);
+
+/** Every token given out from now on. */
+const recordTokens = Effect.gen(function* () {
+  const registry = yield* McpSessionRegistry.McpSessionRegistry;
+  const { issue } = registry;
+  const tokens: Array<string> = [];
+  Object.assign(registry, {
+    issue: (request: McpSessionRegistry.McpCredentialRequest) =>
+      issue(request).pipe(
+        Effect.tap(({ config }) =>
+          Effect.sync(() => tokens.push(config.authorizationHeader.replace(/^Bearer /, ""))),
+        ),
+      ),
+  });
+  return tokens;
+});
+
+it.effect.each([
+  ["release", "closes"],
+  ["release", "is saved"],
+  ["close", "closes"],
+  ["close", "is saved"],
+  ["closeInstance", "closes"],
+] as const)(
+  "ProviderSessionManagerV2 %s waits while an earlier release of the session still %s",
+  ([method, phase]) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const reached = yield* Deferred.make<void>();
+      const goOn = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const { manager, thread, session, open, token, works } = yield* toolCredentials;
+        const threadId = yield* thread("stopped");
+        const providerSessionId = session("stopped");
+        yield* open(threadId, providerSessionId);
+        const used = yield* token(threadId);
+        const earlier = yield* manager
+          .release({ providerSessionId, reason: "manual_shutdown" })
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(reached);
+        assert.isFalse(yield* manager.isLive(providerSessionId));
+        // The program has its tools until it is closed, and not a step longer.
+        assert.strictEqual(yield* works(used), phase === "closes");
+        const later = yield* (
+          method === "release"
+            ? manager.release({ providerSessionId, reason: "manual_shutdown" })
+            : method === "close"
+              ? manager.close(providerSessionId)
+              : manager.closeInstance(modelSelection.instanceId)
+        ).pipe(Effect.forkScoped({ startImmediately: true }));
+        for (let step = 0; step < 200; step += 1) yield* Effect.yieldNow;
+        assert.isUndefined(later.pollUnsafe());
+        yield* Deferred.succeed(goOn, undefined);
+        yield* Fiber.join(later);
+        assert.isFalse(yield* works(used));
+        yield* Fiber.join(earlier);
+        // Nothing is left to wait for.
+        yield* manager.closeInstance(modelSelection.instanceId);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            ...(phase === "closes"
+              ? { hangSessionScopeClose: true, scopeCloseReached: reached, scopeCloseGate: goOn }
+              : { pauseReleaseStatusWrite: { paused: reached, resume: goOn } }),
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped),
+);
+
+/** What archiving, restoring or deleting a chat saves before its programs hear of it. */
+const saveChatAs = Effect.fnUntraced(function* (
+  threadId: ThreadId,
+  type: "thread.archived" | "thread.unarchived" | "thread.deleted",
+) {
+  const eventSink = yield* EventSink.EventSinkV2;
+  const idAllocator = yield* IdAllocator.IdAllocatorV2;
+  const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+  const chat = yield* projectionStore.getThread(threadId);
+  const now = yield* DateTime.now;
+  yield* eventSink.write({
+    events: [
+      {
+        id: yield* idAllocator.allocate.event({ threadId }),
+        type,
+        threadId,
+        occurredAt: now,
+        payload: {
+          ...chat,
+          archivedAt: type === "thread.archived" ? now : null,
+          deletedAt: type === "thread.deleted" ? now : null,
+        },
+      },
+    ],
+  });
+});
+
+it.effect.each([
+  ["joins a shared program", CodexCapabilities],
+  ["starts a program", ExclusiveCapabilities],
+] as const)(
+  "ProviderSessionManagerV2 leaves an archived chat no tools at any step while it %s",
+  ([, capabilities]) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const { manager, thread, session, open, token, works, providerThread, workingThread } =
+          yield* toolCredentials;
+        const tokens = yield* recordTokens;
+        const shared = session("shared");
+        if (capabilities === CodexCapabilities) yield* workingThread(shared);
+        // Before that it has not begun, so it opens a chat that is archived already.
+        let steps = 5;
+        for (let opening = true; opening; steps += 1) {
+          const threadId = yield* thread(`archived-${steps}`);
+          const providerSessionId =
+            capabilities === CodexCapabilities ? shared : session(`own-${steps}`);
+          if (capabilities === CodexCapabilities && steps % 2 === 0) {
+            // It was here before, and lost its tools when it was idle.
+            const runtime = yield* open(threadId, shared);
+            const native = providerThread(threadId, shared);
+            yield* runtime.resumeThread({ threadId, providerThread: native });
+            yield* TestClock.adjust("61 seconds");
+            yield* Effect.yieldNow;
+          }
+          tokens.length = 0;
+          const start = yield* open(threadId, providerSessionId).pipe(
+            stepByStep,
+            Effect.exit,
+            Effect.forkChild({ startImmediately: true }),
+          );
+          for (let step = 0; step < steps; step += 1) yield* Effect.yieldNow;
+          opening = start.pollUnsafe() === undefined;
+          yield* saveChatAs(threadId, "thread.archived");
+          yield* manager.detach({ providerSessionId, threadId, revokeMcpCredential: true });
+          const { startCount, closeCount } = yield* Ref.get(state);
+          // Only the shared program goes on, for the chat that works there.
+          const running = capabilities === CodexCapabilities ? 1 : 0;
+          assert.strictEqual(startCount - closeCount, running, `after ${steps} steps`);
+          yield* Fiber.join(start);
+          assert.strictEqual((yield* Ref.get(state)).startCount, startCount);
+          for (const issued of tokens) {
+            assert.isFalse(yield* works(issued), `after ${steps} steps`);
+          }
+          assert.isFalse(yield* works(yield* token(threadId)), `after ${steps} steps`);
+        }
+        assert.isAbove(steps, 50);
+      }).pipe(
+        Effect.provide(
+          layerTest({ state, idleTimeoutMs: 60_000, capabilities, spawnBeforeOpen: true }),
+        ),
+      );
+    }).pipe(Effect.scoped),
+);
+
+it.effect.each(["thread.archived", "thread.deleted"] as const)(
+  "ProviderSessionManagerV2 gives a chat that is gone no tools when it is opened late (%s)",
+  (type) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const { thread, session, open, token, workingThread } = yield* toolCredentials;
+        const tokens = yield* recordTokens;
+        yield* workingThread(session("shared"));
+        const threadId = yield* thread("gone");
+        tokens.length = 0;
+        yield* saveChatAs(threadId, type);
+        // A late open cannot join the shared program or start its own without tools.
+        const shared = yield* Effect.exit(open(threadId, session("shared")));
+        const own = yield* Effect.exit(open(threadId, session("own")));
+        assert.deepEqual(tokens, []);
+        assert.strictEqual(yield* token(threadId), "");
+        assert.strictEqual((yield* Ref.get(state)).startCount, 1, "only the other chat started");
+        assert.isTrue(Exit.isFailure(shared));
+        assert.isTrue(Exit.isFailure(own));
+        if (type === "thread.deleted") return;
+        yield* saveChatAs(threadId, "thread.unarchived");
+        yield* open(threadId, session("shared"));
+        yield* open(threadId, session("own"));
+        assert.strictEqual((yield* Ref.get(state)).startCount, 2);
+        assert.lengthOf(tokens, 1);
+        assert.notStrictEqual(yield* token(threadId), "");
+      }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
+    }).pipe(Effect.scoped),
+);
+
+it.effect("ProviderSessionManagerV2 signs out once every program that was starting is gone", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const starting = yield* Deferred.make<void>();
+    const closing = yield* Deferred.make<void>();
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open, works } = yield* toolCredentials;
+      const tokens = yield* recordTokens;
+      const shared = session("shared");
+      const [first, second] = [yield* thread("first"), yield* thread("second")];
+      const start = yield* open(first, shared).pipe(Effect.exit, Effect.forkScoped);
+      yield* Deferred.await(starting);
+      // Another chat of the account waits for the same program.
+      const waiting = yield* open(second, shared).pipe(
+        Effect.exit,
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      const signOut = yield* manager
+        .closeInstance(modelSelection.instanceId)
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      for (let step = 0; step < 200; step += 1) yield* Effect.yieldNow;
+      assert.isUndefined(signOut.pollUnsafe(), "a program is still running");
+      assert.lengthOf(tokens, 1);
+      assert.isFalse(yield* works(tokens[0]!));
+      yield* Deferred.succeed(closing, undefined);
+      yield* Fiber.join(signOut);
+      assert.strictEqual((yield* Ref.get(state)).closeCount, 1);
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(start)));
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(waiting)));
+      assert.isFalse(yield* manager.isLive(shared));
+      // The one that waited got no program, and no token either.
+      assert.strictEqual((yield* Ref.get(state)).startCount, 1);
+      assert.lengthOf(tokens, 1);
+
+      // Signed in again.
+      yield* open(first, shared);
+      assert.isTrue(yield* manager.isLive(shared));
+      assert.isTrue(yield* works(tokens.at(-1)!));
+    }).pipe(
+      Effect.ensuring(Deferred.succeed(closing, undefined)),
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          spawnBeforeOpen: true,
+          hangFirstSessionScopeClose: true,
+          scopeCloseGate: closing,
+          beforeOpen: () =>
+            Effect.flatMap(Ref.get(state), ({ startCount }) =>
+              startCount === 1
+                ? Effect.andThen(Deferred.succeed(starting, undefined), Effect.never)
+                : Effect.void,
+            ),
+        }),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect("ProviderSessionManagerV2 signs out also of what starts while it waits", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const closing = yield* Deferred.make<void>();
+    const reached = yield* Deferred.make<void>();
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open, token, works } = yield* toolCredentials;
+      const [first, second] = [yield* thread("first"), yield* thread("second")];
+      yield* open(first, session("first"));
+      const signOut = yield* manager
+        .closeInstance(modelSelection.instanceId)
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.await(reached);
+      yield* open(second, session("second"));
+      const late = yield* token(second);
+      assert.isTrue(yield* works(late));
+      yield* Deferred.succeed(closing, undefined);
+      yield* Fiber.join(signOut);
+      assert.isFalse(yield* manager.isLive(session("second")));
+      assert.isFalse(yield* works(late));
+      assert.strictEqual((yield* Ref.get(state)).closeCount, 2);
+    }).pipe(
+      Effect.ensuring(Deferred.succeed(closing, undefined)),
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          hangFirstSessionScopeClose: true,
+          scopeCloseReached: reached,
+          scopeCloseGate: closing,
+        }),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect("ProviderSessionManagerV2 signs out at any step of a start", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open, works } = yield* toolCredentials;
+      const tokens = yield* recordTokens;
+      const threadId = yield* thread("signed-out");
+      // Before that it has not begun, so it counts as one that comes after the sign-out.
+      let steps = 5;
+      for (let opening = true; opening; steps += 1) {
+        const start = yield* open(threadId, session("signed-out")).pipe(
+          stepByStep,
+          Effect.exit,
+          Effect.forkChild({ startImmediately: true }),
+        );
+        for (let step = 0; step < steps; step += 1) yield* Effect.yieldNow;
+        opening = start.pollUnsafe() === undefined;
+        yield* manager.closeInstance(modelSelection.instanceId);
+        const { startCount, closeCount } = yield* Ref.get(state);
+        assert.strictEqual(closeCount, startCount, `after ${steps} steps`);
+        for (const issued of tokens) assert.isFalse(yield* works(issued), `after ${steps} steps`);
+        yield* Fiber.join(start);
+        assert.strictEqual((yield* Ref.get(state)).startCount, startCount, `after ${steps} steps`);
+        assert.isFalse(yield* manager.isLive(session("signed-out")), `after ${steps} steps`);
+      }
+      assert.isAbove(steps, 50);
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          spawnBeforeOpen: true,
+        }),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect("an ordinary close wins over a start still saving its attachment", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const back = yield* Deferred.make<void>();
+    const stalled = yield* Deferred.make<void>();
+    const away = yield* Ref.make(false);
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open } = yield* toolCredentials;
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const id = yield* thread("paused");
+      const program = session("paused");
+      yield* Ref.set(away, true);
+      const starting = yield* open(id, program).pipe(Effect.exit, Effect.forkScoped);
+      yield* Deferred.await(stalled);
+      yield* manager.close(program);
+      assert.strictEqual((yield* Ref.get(state)).closeCount, 1);
+      yield* Deferred.succeed(back, undefined);
+      const result = yield* Fiber.join(starting);
+      const statuses = store
+        .getThreadProjection(id)
+        .pipe(Effect.map(({ providerSessions }) => providerSessions.map(({ status }) => status)));
+      assert.notInclude(yield* statuses, "ready");
+      assert.isTrue(Exit.isFailure(result));
+      yield* open(id, program);
+      assert.deepEqual(yield* statuses, ["ready"]);
+    }).pipe(
+      Effect.ensuring(Deferred.succeed(back, undefined)),
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          beforeWrite: Effect.flatMap(Ref.getAndSet(away, false), (pause) =>
+            pause
+              ? Effect.andThen(Deferred.succeed(stalled, undefined), Deferred.await(back))
+              : Effect.void,
+          ),
+        }),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect.each([
+  "nothing else happens",
+  "an earlier release is saved",
+  "a chat joins the program",
+  "a program just started",
+] as const)("ProviderSessionManagerV2 signs out though storage is away, while %s", (meanwhile) =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const back = yield* Deferred.make<void>();
+    const away = yield* Ref.make(false);
+    const stalled = yield* Deferred.make<void>();
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open, works } = yield* toolCredentials;
+      const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const tokens = yield* recordTokens;
+      const shared = session("shared");
+      const [first, second] = [yield* thread("first"), yield* thread("second")];
+      if (meanwhile !== "a program just started") yield* open(first, shared);
+      yield* Ref.set(away, true);
+      const working = yield* (
+        meanwhile === "nothing else happens"
+          ? Effect.void
+          : meanwhile === "an earlier release is saved"
+            ? manager.close(shared)
+            : open(meanwhile === "a program just started" ? first : second, shared)
+      ).pipe(Effect.exit, Effect.forkScoped);
+      if (meanwhile !== "nothing else happens") yield* Deferred.await(stalled);
+      const signOut = yield* manager
+        .closeInstance(modelSelection.instanceId)
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      for (let step = 0; step < 2_000 && signOut.pollUnsafe() === undefined; step += 1) {
+        yield* Effect.yieldNow;
+      }
+      assert.isDefined(signOut.pollUnsafe(), "every other account waits as well");
+      yield* Fiber.join(signOut);
+      assert.isFalse(yield* manager.isLive(shared));
+      const { openCount, closeCount } = yield* Ref.get(state);
+      assert.deepEqual([openCount, closeCount], [1, 1]);
+      assert.lengthOf(tokens, meanwhile === "a chat joins the program" ? 2 : 1);
+      for (const issued of tokens) assert.isFalse(yield* works(issued));
+
+      // What waits for storage is still saved.
+      yield* Deferred.succeed(back, undefined);
+      yield* Fiber.await(working);
+      yield* manager.close(shared);
+      for (let step = 0; step < 500; step += 1) yield* Effect.yieldNow;
+      const { providerSessions } = yield* projectionStore.getThreadProjection(first);
+      // One that was not saved as ready yet never is.
+      assert.deepEqual(
+        providerSessions.map(({ status }) => status),
+        meanwhile === "a program just started" ? [] : ["stopped"],
+      );
+    }).pipe(
+      Effect.ensuring(Deferred.succeed(back, undefined)),
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          beforeWrite: Effect.flatMap(Ref.get(away), (stalls) =>
+            stalls
+              ? Effect.andThen(Deferred.succeed(stalled, undefined), Deferred.await(back))
+              : Effect.void,
+          ),
+        }),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect("sign-out closes the program even when reading its background tasks stalls", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const reading = yield* Deferred.make<void>();
+    const back = yield* Deferred.make<void>();
+    const armed = yield* Ref.make(false);
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open, works, token } = yield* toolCredentials;
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const id = yield* thread("roster");
+      const program = session("roster");
+      yield* open(id, program);
+      const used = yield* token(id);
+      yield* Ref.set(armed, true);
+      const signOut = yield* manager
+        .closeInstance(modelSelection.instanceId)
+        .pipe(Effect.uninterruptible, Effect.exit, Effect.forkScoped);
+      yield* Deferred.await(reading);
+      yield* TestClock.adjust("40 seconds");
+      assert.strictEqual((yield* Ref.get(state)).closeCount, 1);
+      assert.isFalse(yield* works(used));
+      assert.isTrue(Exit.isSuccess(yield* Fiber.join(signOut)));
+      yield* Deferred.succeed(back, undefined);
+      yield* manager.close(program);
+      assert.equal((yield* store.getThreadProjection(id)).providerSessions[0]?.status, "stopped");
+    }).pipe(
+      Effect.ensuring(Deferred.succeed(back, undefined)),
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          backgroundTasksEndWithProcess: true,
+          afterGetThreadRecords: ({ fields }) =>
+            Effect.gen(function* () {
+              if (fields.includes("providerThreads") && (yield* Ref.getAndSet(armed, false))) {
+                yield* Deferred.succeed(reading, undefined);
+                yield* Deferred.await(back);
+              }
+            }),
+        }),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect.each(["is starting and cannot be stopped", "reports while storage is away"] as const)(
+  "ProviderSessionManagerV2 says that it could not sign out when a program %s",
+  (program) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const reached = yield* Deferred.make<void>();
+      const goOn = yield* Deferred.make<void>();
+      const away = yield* Ref.make(false);
+      const hold = Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(goOn)));
+      yield* Effect.gen(function* () {
+        const { manager, thread, session, open, providerThread } = yield* toolCredentials;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const threadId = yield* thread("stuck");
+        const providerSessionId = session("stuck");
+        const opening = yield* open(threadId, providerSessionId).pipe(
+          Effect.exit,
+          Effect.forkScoped,
+        );
+        if (program === "reports while storage is away") {
+          yield* Fiber.join(opening);
+          yield* Ref.set(away, true);
+          const native = providerThread(threadId, providerSessionId);
+          const { events } = yield* makePendingRuntimeRequestEvents({
+            idAllocator,
+            threadId,
+            providerSessionId,
+            providerThread: native,
+            now: native.createdAt,
+          });
+          const request = events.find((event) => event.type === "runtime-request.updated")!;
+          yield* Queue.offer((yield* Ref.get(state)).eventQueues.get(String(providerSessionId))!, {
+            type: "runtime_request.updated",
+            driver: CODEX_DRIVER,
+            threadId,
+            runtimeRequest: request.payload,
+          } as ProviderAdapter.ProviderAdapterV2Event);
+        }
+        yield* Deferred.await(reached);
+        const signOut = yield* manager
+          .closeInstance(modelSelection.instanceId)
+          // As a sign-out runs it.
+          .pipe(Effect.uninterruptible, Effect.exit, Effect.forkScoped({ startImmediately: true }));
+        yield* TestClock.adjust("40 seconds");
+        assert.isDefined(signOut.pollUnsafe(), "every other account waits as well");
+        assert.isTrue(Exit.isFailure(yield* Fiber.join(signOut)));
+        yield* Deferred.succeed(goOn, undefined);
+        yield* manager.closeInstance(modelSelection.instanceId);
+        assert.isFalse(yield* manager.isLive(providerSessionId));
+        assert.strictEqual((yield* Ref.get(state)).closeCount, 1);
+      }).pipe(
+        Effect.ensuring(Deferred.succeed(goOn, undefined)),
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            spawnBeforeOpen: true,
+            ...(program === "is starting and cannot be stopped"
+              ? { beforeOpen: () => Effect.uninterruptible(hold) }
+              : {
+                  beforeWrite: Effect.flatMap(Ref.get(away), (stalls) =>
+                    stalls ? hold : Effect.void,
+                  ),
+                }),
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped),
+);
+
+it.effect.each(["thread.archived", "thread.deleted"] as const)(
+  "ProviderSessionManagerV2 closes at once what was starting for a chat that ends (%s)",
+  (type) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const starting = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const { manager, thread, session, open, token, works } = yield* toolCredentials;
+        const shared = session("shared");
+        const [gone, other] = [yield* thread("gone"), yield* thread("other")];
+        const start = yield* open(gone, shared).pipe(Effect.exit, Effect.forkScoped);
+        yield* Deferred.await(starting);
+        const waiting = yield* open(other, shared).pipe(
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        yield* saveChatAs(gone, type);
+        yield* manager.detach({
+          providerSessionId: shared,
+          threadId: gone,
+          revokeMcpCredential: true,
+        });
+        assert.strictEqual((yield* Ref.get(state)).closeCount, 1, "its program goes on");
+        assert.isTrue(Exit.isFailure(yield* Fiber.join(start)));
+        // A chat that waited for the same program gets one of its own.
+        yield* Fiber.join(waiting);
+        assert.strictEqual((yield* Ref.get(state)).startCount, 2);
+        assert.isTrue(yield* manager.isLive(shared));
+        assert.isTrue(yield* works(yield* token(other)));
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            spawnBeforeOpen: true,
+            beforeOpen: () =>
+              Effect.flatMap(Ref.get(state), ({ startCount }) =>
+                startCount === 1
+                  ? Effect.andThen(Deferred.succeed(starting, undefined), Effect.never)
+                  : Effect.void,
+              ),
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped),
+);
+
+/** Another native thread of the same chat. */
+const anotherThread = (providerThread: OrchestrationV2ProviderThread, nativeThreadId: string) =>
+  Effect.map(IdAllocator.IdAllocatorV2, (idAllocator) =>
+    makeProviderThread({
+      idAllocator,
+      threadId: providerThread.appThreadId!,
+      providerSessionId: providerThread.providerSessionId!,
+      now: providerThread.createdAt,
+      nativeThreadId,
+    }),
+  );
+
+/** Stops `effect` after that many of its steps. False when it was through before. */
+const cutAfter = <A, E, R>(effect: Effect.Effect<A, E, R>, steps: number) =>
+  Effect.gen(function* () {
+    const fiber = yield* effect.pipe(stepByStep, Effect.forkChild({ startImmediately: true }));
+    for (let step = 0; step < steps; step += 1) yield* Effect.yieldNow;
+    const cut = fiber.pollUnsafe() === undefined;
+    yield* Fiber.interrupt(fiber);
+    return cut;
+  });
+
+it.effect("ProviderSessionManagerV2 leaves no session behind when its start is cut anywhere", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open, token, works } = yield* toolCredentials;
+      const registry = yield* McpSessionRegistry.McpSessionRegistry;
+      const { issue } = registry;
+      let issued = "";
+      Object.assign(registry, {
+        issue: (request: McpSessionRegistry.McpCredentialRequest) =>
+          issue(request).pipe(
+            Effect.tap(({ config }) =>
+              Effect.sync(() => {
+                issued = config.authorizationHeader.replace(/^Bearer /, "");
+              }),
+            ),
+          ),
+      });
+      let steps = 0;
+      for (let cut = true; cut; steps += 1) {
+        const threadId = yield* thread(`cut-${steps}`);
+        const providerSessionId = session(`cut-${steps}`);
+        issued = "";
+        const before = yield* Ref.get(state);
+        cut = yield* cutAfter(open(threadId, providerSessionId), steps);
+        if (yield* manager.isLive(providerSessionId)) {
+          // Only a start that was through, whose session then ends by itself when idle.
+          yield* TestClock.adjust("2 minutes");
+          for (let wait = 0; wait < 5_000 && (yield* token(threadId)) !== ""; wait += 1) {
+            yield* Effect.yieldNow;
+          }
+        }
+        assert.isFalse(yield* manager.isLive(providerSessionId), `after ${steps} steps`);
+        assert.isFalse(yield* works(issued), `after ${steps} steps`);
+        assert.strictEqual(yield* token(threadId), "");
+        const after = yield* Ref.get(state);
+        assert.isAtLeast(
+          after.closeCount - before.closeCount,
+          after.openCount - before.openCount,
+          `after ${steps} steps`,
+        );
+      }
+      assert.isAbove(steps, 100);
+    }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000, spawnBeforeOpen: true })));
+  }),
+);
+
+it.effect("ProviderSessionManagerV2 ends a chat's tools wherever its detach is cut", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open, token, works, providerThread, workingThread } =
+        yield* toolCredentials;
+      const shared = session("shared");
+      const other = yield* workingThread(shared);
+      const detached: Array<string> = [];
+      for (const revokeMcpCredential of [false, true]) {
+        let steps = 0;
+        for (let cut = true; cut; steps += 1) {
+          const threadId = yield* thread(`detach-cut-${revokeMcpCredential}-${steps}`);
+          const runtime = yield* open(threadId, shared);
+          yield* runtime.resumeThread({
+            threadId,
+            providerThread: providerThread(threadId, shared),
+          });
+          detached.push(yield* token(threadId));
+          cut = yield* cutAfter(
+            manager.detach({ providerSessionId: shared, threadId, revokeMcpCredential }),
+            steps,
+          );
+          // The process goes on, so nothing but the thread's own unload ends them.
+          yield* TestClock.adjust("61 seconds");
+          for (let wait = 0; wait < 5_000 && (yield* token(threadId)) !== ""; wait += 1) {
+            yield* Effect.yieldNow;
+          }
+          assert.strictEqual(yield* token(threadId), "", `after ${steps} steps`);
+        }
+        assert.isAbove(steps, 20);
+      }
+      for (const old of detached) assert.isFalse(yield* works(old));
+      assert.isTrue(yield* works(yield* token(other)));
+    }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
+  }).pipe(Effect.scoped),
+);
+
+it.effect.each(["idle", "running"])(
+  "ProviderSessionManagerV2 ends the process of a chat (%s) that leaves it, wherever that is cut",
+  (doing) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const { manager, thread, session, open, token, works, providerThread } =
+          yield* toolCredentials;
+        let steps = 0;
+        // Some more once it has left, for what comes after.
+        for (let after = 0; after < 30; steps += 1) {
+          const threadId = yield* thread(`exclusive-cut-${steps}`);
+          const own = session(`exclusive-cut-${steps}`);
+          const runtime = yield* open(threadId, own);
+          const old = yield* token(threadId);
+          if (doing === "running") {
+            yield* startToolTurn(runtime, threadId, providerThread(threadId, own));
+          }
+          const { closeCount } = yield* Ref.get(state);
+          yield* cutAfter(manager.detach({ providerSessionId: own, threadId }), steps);
+          for (let wait = 0; wait < 1_000 && (yield* works(old)); wait += 1) {
+            yield* Effect.yieldNow;
+          }
+          // Cut before it left, the chat still has the process. Either way its next message works.
+          const left = !(yield* manager.isLive(own));
+          if (left) after += 1;
+          assert.strictEqual((yield* Ref.get(state)).closeCount, closeCount + (left ? 1 : 0));
+          assert.strictEqual(yield* works(old), !left, `after ${steps} steps`);
+          yield* open(threadId, own);
+          yield* manager.close(own);
+        }
+        assert.isAbove(steps, 20);
+      }).pipe(
+        Effect.provide(
+          layerTest({ state, idleTimeoutMs: 60_000, capabilities: ExclusiveCapabilities }),
+        ),
+      );
+    }),
+);
+
+/** Records a task the lead gave the second thread, which is done. */
+const writeTask = Effect.fnUntraced(function* (input: {
+  readonly lead: ThreadId;
+  readonly origin: "app_owned" | "provider_native";
+  readonly providerThreads: readonly [OrchestrationV2ProviderThread, OrchestrationV2ProviderThread];
+}) {
+  const eventSink = yield* EventSink.EventSinkV2;
+  const idAllocator = yield* IdAllocator.IdAllocatorV2;
+  const now = yield* DateTime.now;
+  const { lead, origin, providerThreads } = input;
+  const taskId = NodeId.make("node:tool-credential-task");
+  const provider = {
+    driver: CODEX_DRIVER,
+    providerInstanceId: modelSelection.instanceId,
+    occurredAt: now,
+  };
+  yield* eventSink.write({
+    events: [
+      ...(yield* Effect.forEach(providerThreads, (payload) =>
+        Effect.map(idAllocator.allocate.event({ threadId: lead }), (id) => ({
+          ...provider,
+          id,
+          type: "provider-thread.updated" as const,
+          threadId: lead,
+          payload,
+        })),
+      )),
+      {
+        ...provider,
+        id: yield* idAllocator.allocate.event({ threadId: lead }),
+        type: "subagent.updated",
+        threadId: lead,
+        payload: {
+          id: taskId,
+          threadId: lead,
+          runId: null,
+          parentNodeId: taskId,
+          origin,
+          createdBy: "agent",
+          driver: CODEX_DRIVER,
+          providerInstanceId: modelSelection.instanceId,
+          providerThreadId: providerThreads[1].id,
+          childThreadId: providerThreads[1].appThreadId,
+          nativeTaskRef: null,
+          prompt: "Look at it",
+          title: null,
+          model: null,
+          status: "completed",
+          result: "Looked at it",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+        },
+      },
+    ],
+  });
+});
+
+it.effect.each([
+  // They leave with it.
+  ["settled", "ends", "subagents its process still has", "provider_native"],
+  ["idle", "keeps", "subagents its process still has", "provider_native"],
+  // A chat of its own, with tools of its own.
+  ["settled", "ends", "chat it gave a task to in the same process", "app_owned"],
+  ["idle", "ends", "chat it gave a task to in the same process", "app_owned"],
+] as const)(
+  "ProviderSessionManagerV2 with a %s chat %s its tools despite the %s",
+  ([left, outcome, , origin]) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const loadedSubagents = yield* Ref.make<ReadonlyArray<OrchestrationV2ProviderThread>>([]);
+      yield* Effect.gen(function* () {
+        const { manager, thread, session, open, token, works, providerThread, workingThread } =
+          yield* toolCredentials;
+        const shared = session("shared");
+        yield* workingThread(shared);
+        const lead = yield* thread("lead");
+        const runtime = yield* open(lead, shared);
+        const native = providerThread(lead, shared);
+        const resume = runtime.resumeThread({ threadId: lead, providerThread: native });
+        yield* resume;
+        const subagent = providerThread(ThreadId.make("thread-tool-credential-subagent"), shared);
+        yield* writeTask({ lead, origin, providerThreads: [native, subagent] });
+        if (origin === "provider_native") yield* Ref.set(loadedSubagents, [subagent]);
+        const leadToken = yield* token(lead);
+        if (left === "idle") yield* TestClock.adjust("61 seconds");
+        else yield* manager.detach({ providerSessionId: shared, threadId: lead });
+        assert.include((yield* Ref.get(state)).unloadedNativeThreadIds, `native-${lead}`);
+        const kept = outcome === "keeps";
+        assert.strictEqual(yield* works(leadToken), kept);
+        yield* resume;
+        assert.strictEqual((yield* token(lead)) === leadToken, kept);
+        // Archived, the chat and its subagents have none.
+        yield* manager.detach({
+          providerSessionId: shared,
+          threadId: lead,
+          revokeMcpCredential: true,
+        });
+        assert.isFalse(yield* works(leadToken));
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            runtime: { loadedSubagents: () => Ref.get(loadedSubagents) },
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped),
+);
+
+it.effect("ProviderSessionManagerV2 ends an idle chat's tools once its subagents are gone", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const loadedSubagents = yield* Ref.make<ReadonlyArray<OrchestrationV2ProviderThread>>([]);
+    yield* Effect.gen(function* () {
+      const { thread, session, open, token, works, providerThread, workingThread } =
+        yield* toolCredentials;
+      const shared = session("shared");
+      yield* workingThread(shared);
+      const lead = yield* thread("lead");
+      const runtime = yield* open(lead, shared);
+      const native = providerThread(lead, shared);
+      yield* runtime.resumeThread({ threadId: lead, providerThread: native });
+      const subagent = providerThread(ThreadId.make("thread-tool-credential-subagent"), shared);
+      yield* writeTask({ lead, origin: "provider_native", providerThreads: [native, subagent] });
+      yield* Ref.set(loadedSubagents, [subagent]);
+      const leadToken = yield* token(lead);
+      yield* TestClock.adjust("119 seconds");
+      assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, [`native-${lead}`]);
+      assert.isTrue(yield* works(leadToken));
+      yield* Ref.set(loadedSubagents, []);
+      yield* TestClock.adjust("2 seconds");
+      assert.isFalse(yield* works(leadToken));
+
+      // Back later, it has nothing of them there, whatever its records say.
+      yield* runtime.resumeThread({ threadId: lead, providerThread: native });
+      const back = yield* token(lead);
+      assert.isTrue(yield* works(back));
+      yield* TestClock.adjust("61 seconds");
+      assert.isFalse(yield* works(back));
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          runtime: { loadedSubagents: () => Ref.get(loadedSubagents) },
+        }),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 keeps a settled chat's tools for a subagent whose own chat goes on",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const loadedSubagents = yield* Ref.make<ReadonlyArray<OrchestrationV2ProviderThread>>([]);
+      yield* Effect.gen(function* () {
+        const { manager, thread, session, open, token, works, providerThread, workingThread } =
+          yield* toolCredentials;
+        const shared = session("shared");
+        yield* workingThread(shared);
+        const [lead, opened] = [yield* thread("lead"), yield* thread("subagent")];
+        const runtime = yield* open(lead, shared);
+        const native = providerThread(lead, shared);
+        yield* runtime.resumeThread({ threadId: lead, providerThread: native });
+        const subagent = providerThread(opened, shared);
+        yield* writeTask({ lead, origin: "provider_native", providerThreads: [native, subagent] });
+        yield* Ref.set(loadedSubagents, [subagent]);
+        // Codex goes on with the lead's tools when the user writes to the subagent.
+        yield* open(opened, shared);
+        yield* runtime.resumeThread({ threadId: opened, providerThread: subagent });
+        const leadToken = yield* token(lead);
+        yield* manager.detach({ providerSessionId: shared, threadId: lead });
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, [`native-${lead}`]);
+        assert.isTrue(yield* works(leadToken));
+
+        yield* TestClock.adjust("61 seconds");
+        assert.include((yield* Ref.get(state)).unloadedNativeThreadIds, `native-${opened}`);
+        yield* Ref.set(loadedSubagents, []);
+        yield* TestClock.adjust("61 seconds");
+        assert.isFalse(yield* works(leadToken));
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            runtime: { loadedSubagents: () => Ref.get(loadedSubagents) },
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped),
+);
+
+it.effect.each(["back without a turn", "on another thread", "not let go of"] as const)(
+  "ProviderSessionManagerV2 ends a chat's tools whatever it had loaded before (%s)",
+  (kind) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const unload = yield* Ref.make<Effect.Effect<void>>(Effect.void);
+      yield* Effect.gen(function* () {
+        const { manager, thread, session, open, token, works, providerThread, workingThread } =
+          yield* toolCredentials;
+        const shared = session("shared");
+        yield* workingThread(shared);
+        const threadId = yield* thread("again");
+        const first = providerThread(threadId, shared);
+        const second = yield* anotherThread(first, "second");
+        yield* writeTask({ lead: threadId, origin: "app_owned", providerThreads: [first, second] });
+        const runtime = yield* open(threadId, shared);
+        const use = (native: OrchestrationV2ProviderThread) =>
+          runtime.resumeThread({ threadId, providerThread: native });
+        const ends = Effect.gen(function* () {
+          const current = yield* token(threadId);
+          assert.isTrue(yield* works(current));
+          yield* TestClock.adjust("61 seconds");
+          assert.isFalse(yield* works(current));
+        });
+        yield* use(first);
+        const firstToken = yield* token(threadId);
+        if (kind === "not let go of") {
+          // The process keeps it for now, and the chat goes on with another one, as after an undo.
+          yield* Ref.set(unload, Effect.die("not unloaded"));
+          yield* manager.detach({ providerSessionId: shared, threadId });
+          yield* use(second);
+          assert.strictEqual(yield* token(threadId), firstToken);
+          yield* Ref.set(unload, Effect.void);
+        } else {
+          yield* TestClock.adjust("61 seconds");
+          assert.isFalse(yield* works(firstToken));
+          if (kind === "on another thread") yield* use(second);
+          else yield* open(threadId, shared);
+        }
+        yield* ends;
+        assert.deepEqual(
+          (yield* Ref.get(state)).unloadedNativeThreadIds,
+          kind === "back without a turn"
+            ? [`native-${threadId}`]
+            : [`native-${threadId}`, "second"],
+        );
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            beforeUnload: Effect.flatten(Ref.get(unload)),
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped),
+);
+
+it.effect.each(["ensureThread", "forkThread", "rollbackThread"] as const)(
+  "ProviderSessionManagerV2 unloads what %s loaded for a chat when no turn follows",
+  (load) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const made = yield* Ref.make<Effect.Effect<OrchestrationV2ProviderThread>>(Effect.never);
+      yield* Effect.gen(function* () {
+        const { manager, thread, session, open, token, works, providerThread, workingThread } =
+          yield* toolCredentials;
+        const shared = session("shared");
+        yield* workingThread(shared);
+        const threadId = yield* thread("stopped");
+        const before = providerThread(threadId, shared);
+        const after = yield* anotherThread(before, "after");
+        yield* Ref.set(made, Effect.succeed(after));
+        const runtime = yield* open(threadId, shared);
+        const chat = { threadId, modelSelection, runtimePolicy };
+        const run: Effect.Effect<unknown, ProviderAdapter.ProviderAdapterV2Error> =
+          load === "ensureThread"
+            ? runtime.ensureThread({ ...chat, providerSessionId: shared, title: "Stopped" })
+            : load === "forkThread"
+              ? runtime.forkThread({
+                  ...chat,
+                  sourceProviderThread: before,
+                  sourceProviderTurns: [],
+                  targetThreadId: threadId,
+                })
+              : runtime.rollbackThread({
+                  ...chat,
+                  providerThread: before,
+                  target: {
+                    type: "thread_start",
+                    checkpointId: CheckpointId.make("checkpoint:tool-credential"),
+                    appRunOrdinal: 0,
+                  },
+                  providerThreadTurns: [],
+                });
+        yield* TestClock.adjust("50 seconds");
+        yield* run;
+        const current = yield* token(threadId);
+        yield* TestClock.adjust("59 seconds");
+        assert.isTrue(yield* works(current));
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, []);
+        yield* TestClock.adjust("2 seconds");
+        assert.include((yield* Ref.get(state)).unloadedNativeThreadIds, "after");
+        assert.isFalse(yield* works(current));
+        assert.isTrue(yield* manager.isLive(shared));
+
+        // Stopped while the program still loads it, the chat's tools end too.
+        yield* Ref.set(made, Effect.never);
+        const loading = yield* run.pipe(Effect.forkChild({ startImmediately: true }));
+        for (let step = 0; step < 100; step += 1) yield* Effect.yieldNow;
+        const next = yield* token(threadId);
+        assert.isTrue(yield* works(next));
+        yield* TestClock.adjust("50 seconds");
+        assert.isTrue(yield* works(next));
+        yield* Fiber.interrupt(loading);
+        yield* TestClock.adjust("61 seconds");
+        assert.isFalse(yield* works(next));
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            runtime: {
+              ensureThread: () => Effect.flatten(Ref.get(made)),
+              forkThread: () => Effect.flatten(Ref.get(made)),
+              rollbackThread: () =>
+                Effect.flatten(Ref.get(made)).pipe(
+                  Effect.map((providerThread) => ({
+                    providerThread,
+                    messages: [],
+                    runtimeRequests: [],
+                  })),
+                ),
+            },
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped),
+);
+
+it.effect("ProviderSessionManagerV2 asks again for a thread its program did not let go of", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const unload = yield* Ref.make<Effect.Effect<void>>(Effect.die("not unloaded"));
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open, token, works, providerThread, workingThread } =
+        yield* toolCredentials;
+      const shared = session("shared");
+      yield* workingThread(shared);
+      const threadId = yield* thread("recorded");
+      yield* open(threadId, shared);
+      // Only the chat's records name these.
+      const first = providerThread(threadId, shared);
+      const providerThreads = [first, yield* anotherThread(first, "second")] as const;
+      yield* writeTask({ lead: threadId, origin: "app_owned", providerThreads });
+      const left = yield* token(threadId);
+      yield* manager.detach({ providerSessionId: shared, threadId });
+      assert.isTrue(yield* works(left));
+      yield* TestClock.adjust("61 seconds");
+      assert.isTrue(yield* works(left));
+      yield* Ref.set(unload, Effect.void);
+      yield* TestClock.adjust("61 seconds");
+      const { unloadedNativeThreadIds } = yield* Ref.get(state);
+      assert.sameMembers([...unloadedNativeThreadIds], [`native-${threadId}`, "second"]);
+      assert.isFalse(yield* works(left));
+    }).pipe(
+      Effect.provide(
+        layerTest({ state, idleTimeoutMs: 60_000, beforeUnload: Effect.flatten(Ref.get(unload)) }),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
+
+/** The clock, and how many sleeps are going on. */
+const countSleeps = Effect.gen(function* () {
+  const clock = yield* Clock.Clock;
+  let waiting = 0;
+  const counting = Object.assign(Object.create(clock) as Clock.Clock, {
+    sleep: (duration: Duration.Duration) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => (waiting += 1)),
+        () => clock.sleep(duration),
+        () => Effect.sync(() => (waiting -= 1)),
+      ),
+  });
+  return { clock: counting, waiting: () => waiting };
+});
+
+it.effect("ProviderSessionManagerV2 waits once for a chat however often it comes and goes", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const { clock, waiting } = yield* countSleeps;
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open, providerThread, workingThread } =
+        yield* toolCredentials;
+      const shared = session("shared");
+      yield* workingThread(shared);
+      const threadId = yield* thread("restless");
+      const comeAndGo = Effect.gen(function* () {
+        const runtime = yield* open(threadId, shared);
+        yield* runtime.resumeThread({ threadId, providerThread: providerThread(threadId, shared) });
+        yield* manager.detach({ providerSessionId: shared, threadId });
+        yield* open(threadId, shared);
+        yield* manager.detach({ providerSessionId: shared, threadId });
+      });
+      yield* comeAndGo;
+      const before = waiting();
+      yield* Effect.repeat(comeAndGo, { times: 20 });
+      assert.strictEqual(waiting(), before);
+    }).pipe(
+      Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })),
+      Effect.provideService(Clock.Clock, clock),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect("ProviderSessionManagerV2 waits for no chat of a shared program that ended", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const { clock, waiting } = yield* countSleeps;
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open, providerThread } = yield* toolCredentials;
+      const openAndClose = Effect.fnUntraced(function* (chats: number) {
+        const shared = session(`shared-by-${chats}`);
+        for (let index = 0; index < chats; index += 1) {
+          const threadId = yield* thread(`idle-${chats}-${index}`);
+          const native = providerThread(threadId, shared);
+          const runtime = yield* open(threadId, shared);
+          yield* runtime.resumeThread({ threadId, providerThread: native });
+          // Half of them left already.
+          if (index % 2 === 1) yield* manager.detach({ providerSessionId: shared, threadId });
+        }
+        const most = waiting();
+        yield* manager.close(shared);
+        return most;
+      });
+      yield* openAndClose(2);
+      const before = waiting();
+      assert.isAbove(yield* openAndClose(10), before + 4);
+      assert.strictEqual(waiting(), before);
+    }).pipe(
+      Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })),
+      Effect.provideService(Clock.Clock, clock),
+    );
+  }),
+);
+
+it.effect.each([
+  ["in a program others use", "stays loaded"],
+  ["alone in its program", "stays loaded"],
+  ["idle for long already", "gets its tools back"],
+  ["on another network", "keeps its tools"],
+  ["settled", "keeps its tools"],
+] as const)(
+  "ProviderSessionManagerV2 with a side chat open, a chat that is %s %s until it closes",
+  ([kind]) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const address = yield* Ref.make("10.0.1.2");
+      // The chat's command servers, which the side chat starts with the same addresses.
+      let relayCloses = 0;
+      yield* Effect.gen(function* () {
+        const { manager, thread, session, open, token, works, providerThread, workingThread } =
+          yield* toolCredentials;
+        const shared = session("shared");
+        if (kind !== "alone in its program") yield* workingThread(shared);
+        const threadId = yield* thread("main");
+        const runtime = yield* open(threadId, shared);
+        yield* runtime.resumeThread({ threadId, providerThread: providerThread(threadId, shared) });
+        const windows = Effect.forEach(
+          [1, 2, 3, 4],
+          () => TestClock.adjust("61 seconds").pipe(Effect.andThen(Effect.yieldNow)),
+          { discard: true },
+        );
+        if (kind === "idle for long already") {
+          yield* windows;
+          assert.strictEqual(yield* token(threadId), "");
+        } else {
+          yield* TestClock.adjust("50 seconds");
+        }
+        const unloaded = Ref.get(state).pipe(
+          Effect.map((current) => current.unloadedNativeThreadIds.length),
+        );
+        const before = yield* unloaded;
+        const sideChat = yield* Scope.make();
+        yield* manager.holdThread!({ threadId, providerSessionId: shared }).pipe(
+          Scope.provide(sideChat),
+        );
+        const used = yield* token(threadId);
+        relayCloses = 0;
+        if (kind === "on another network") {
+          yield* Ref.set(address, "10.0.7.7");
+          yield* open(threadId, shared);
+        }
+        if (kind === "settled") yield* manager.detach({ providerSessionId: shared, threadId });
+        const gone = kind === "on another network" || kind === "settled";
+        yield* windows;
+        assert.isTrue(yield* works(used));
+        assert.strictEqual(yield* unloaded, before + (gone ? 1 : 0));
+        assert.strictEqual(relayCloses, 0);
+
+        yield* Scope.close(sideChat, Exit.void);
+        yield* windows;
+        assert.isFalse(yield* works(used));
+        assert.isAbove(relayCloses, 0);
+        assert.strictEqual(yield* manager.isLive(shared), kind !== "alone in its program");
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            releaseOnNetworkChange: Effect.succeed(true),
+          }).pipe(
+            Layer.provide(
+              Layer.mock(CommandRelay.CommandRelay)({
+                relay: (current) => Effect.succeed(current),
+                close: () => Effect.sync(() => void (relayCloses += 1)),
+              }),
+            ),
+          ),
+        ),
+        Effect.provideService(HostProcess.InternetAddress, Ref.get(address)),
+        Effect.provideService(HostProcess.NetworkInterfaces, () => ({})),
+      );
+    }).pipe(Effect.scoped),
+);
+
+it.effect.each(["it was idle for long", "memory is short"] as const)(
+  "ProviderSessionManagerV2 keeps a program that a side chat takes just before it ends, as %s",
+  (why) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const asked = yield* Deferred.make<void>();
+      const answer = yield* Deferred.make<void>();
+      const ask = Deferred.succeed(asked, undefined).pipe(
+        Effect.andThen(Deferred.await(answer)),
+        Effect.as(false),
+      );
+      const pressed = why === "memory is short";
+      yield* Effect.gen(function* () {
+        const { manager, session, open, token, works } = yield* toolCredentials;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const now = yield* DateTime.now;
+        const [lead, threadId] = [ThreadId.make("thread-held-lead"), ThreadId.make("thread-held")];
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: lead, now }),
+            yield* makeThreadCreatedEvent({
+              idAllocator,
+              threadId,
+              now,
+              creationSource: "server",
+              lineage: {
+                parentThreadId: lead,
+                relationshipToParent: "subagent",
+                rootThreadId: lead,
+              },
+            }),
+          ],
+        });
+        const own = session("own");
+        yield* open(threadId, own);
+        const used = yield* token(threadId);
+        yield* TestClock.adjust(pressed ? "10 minutes" : "30 minutes").pipe(Effect.forkScoped);
+        yield* Deferred.await(asked);
+        const sideChat = yield* Scope.make();
+        yield* manager.holdThread!({ threadId, providerSessionId: own }).pipe(
+          Scope.provide(sideChat),
+        );
+        yield* Deferred.succeed(answer, undefined);
+        for (let window = 0; window < 3; window += 1) {
+          yield* TestClock.adjust("31 minutes");
+          assert.isTrue(yield* manager.isLive(own));
+          assert.isTrue(yield* works(used));
+        }
+        yield* Scope.close(sideChat, Exit.void);
+        for (let window = 0; window < 3; window += 1) yield* TestClock.adjust("31 minutes");
+        assert.isFalse(yield* manager.isLive(own));
+        assert.isFalse(yield* works(used));
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            ...(pressed
+              ? {
+                  capabilities: ExclusiveCapabilities,
+                  readMemoryPressure: Effect.succeed({ reason: "almost none left" }),
+                  hasExtraLiveProcesses: () => Effect.succeed(false),
+                }
+              : {}),
+            hasPendingBackgroundWork: ask,
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped),
+);
+
+it.effect("ProviderSessionManagerV2 archives a chat with a side chat open without its tools", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open, token, works, workingThread } =
+        yield* toolCredentials;
+      const shared = session("shared");
+      yield* workingThread(shared);
+      const threadId = yield* thread("main");
+      yield* open(threadId, shared);
+      yield* manager.holdThread!({ threadId, providerSessionId: shared });
+      const used = yield* token(threadId);
+      yield* manager.detach({ providerSessionId: shared, threadId, revokeMcpCredential: true });
+      assert.isFalse(yield* works(used));
+      // A chat that is not there gets none for a side chat.
+      yield* manager.holdThread!({ threadId, providerSessionId: shared });
+      assert.strictEqual(yield* token(threadId), "");
+    }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
+  }).pipe(Effect.scoped),
+);
+
+it.effect("ProviderSessionManagerV2 keeps a chat whose start takes longer than the idle time", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const loaded = yield* Deferred.make<void>();
+    yield* Effect.gen(function* () {
+      const { thread, session, open, token, works, providerThread, workingThread } =
+        yield* toolCredentials;
+      const shared = session("shared");
+      const threadId = yield* thread("slow");
+      const runtime = yield* open(threadId, shared);
+      const start = yield* runtime
+        .rollbackThread({
+          modelSelection,
+          runtimePolicy,
+          providerThread: providerThread(threadId, shared),
+          target: {
+            type: "thread_start",
+            checkpointId: CheckpointId.make("checkpoint:tool-credential"),
+            appRunOrdinal: 0,
+          },
+          providerThreadTurns: [],
+        })
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* workingThread(shared);
+      const own = yield* token(threadId);
+      // A computer that slept meanwhile, for example.
+      for (let window = 0; window < 3; window += 1) yield* TestClock.adjust("61 seconds");
+      assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, []);
+      assert.isTrue(yield* works(own));
+      yield* Deferred.succeed(loaded, undefined);
+      yield* Fiber.join(start);
+      yield* TestClock.adjust("59 seconds");
+      assert.isTrue(yield* works(own));
+      yield* TestClock.adjust("2 seconds");
+      assert.isFalse(yield* works(own));
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          runtime: {
+            rollbackThread: ({ providerThread }) =>
+              Deferred.await(loaded).pipe(
+                Effect.as({ providerThread, messages: [], runtimeRequests: [] }),
+              ),
+          },
+        }),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 ends a chat's tools wherever its unload for a new network is cut",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const address = yield* Ref.make("10.0.1.2");
+      yield* Effect.gen(function* () {
+        const { thread, session, open, token, works, providerThread, workingThread } =
+          yield* toolCredentials;
+        const shared = session("shared");
+        yield* workingThread(shared);
+        let steps = 0;
+        for (let cut = true; cut; steps += 1) {
+          const threadId = yield* thread(`moved-${steps}`);
+          const native = providerThread(threadId, shared);
+          const runtime = yield* open(threadId, shared);
+          yield* runtime.resumeThread({ threadId, providerThread: native });
+          const left = yield* token(threadId);
+          yield* Ref.set(address, `10.0.${steps % 200}.7`);
+          cut = yield* cutAfter(open(threadId, shared), steps);
+          const last = yield* token(threadId);
+          for (let window = 0; window < 3; window += 1) yield* TestClock.adjust("61 seconds");
+          assert.isFalse(yield* works(left), `after ${steps} steps`);
+          assert.isFalse(yield* works(last), `after ${steps} steps`);
+          assert.include(
+            (yield* Ref.get(state)).unloadedNativeThreadIds,
+            native.nativeThreadRef!.nativeId,
+            `after ${steps} steps`,
+          );
+        }
+        assert.isAbove(steps, 20);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            releaseOnNetworkChange: Effect.succeed(true),
+            runtime: { loadedSubagents: () => Effect.succeed([]) },
+          }),
+        ),
+        Effect.provideService(HostProcess.InternetAddress, Ref.get(address)),
+        Effect.provideService(HostProcess.NetworkInterfaces, () => ({})),
+      );
+    }).pipe(Effect.scoped),
+);
+
+// Codex ends the command a minute after the unload, as the end of a program of its own would.
+it.effect(
+  "ProviderSessionManagerV2 unloads a settled chat at once, with what it left running",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const running = yield* Ref.make(true);
+      yield* Effect.gen(function* () {
+        const { manager, thread, session, open, token, works, providerThread, workingThread } =
+          yield* toolCredentials;
+        const shared = session("shared");
+        yield* workingThread(shared);
+        const threadId = yield* thread("settled");
+        const runtime = yield* open(threadId, shared);
+        yield* runtime.resumeThread({ threadId, providerThread: providerThread(threadId, shared) });
+        const left = yield* token(threadId);
+        yield* manager.detach({ providerSessionId: shared, threadId });
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, [`native-${threadId}`]);
+        assert.isTrue(yield* works(left));
+        yield* Ref.set(running, false);
+        yield* TestClock.adjust("61 seconds");
+        assert.isFalse(yield* works(left));
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            hasPendingBackgroundWorkForThread: Ref.get(running),
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped),
+);
+
+it.effect("ProviderSessionManagerV2 unloads what an archived chat left working behind", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const unload = yield* Ref.make<Effect.Effect<void>>(Effect.die("not unloaded"));
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open, token, works, providerThread, workingThread } =
+        yield* toolCredentials;
+      const shared = session("shared");
+      yield* workingThread(shared);
+      const threadId = yield* thread("archived");
+      const runtime = yield* open(threadId, shared);
+      yield* runtime.resumeThread({ threadId, providerThread: providerThread(threadId, shared) });
+      const left = yield* token(threadId);
+      yield* manager.detach({ providerSessionId: shared, threadId });
+      assert.isTrue(yield* works(left));
+      yield* Ref.set(unload, Effect.void);
+      yield* manager.detach({ providerSessionId: shared, threadId, revokeMcpCredential: true });
+      assert.isFalse(yield* works(left));
+      assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, [`native-${threadId}`]);
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          hasPendingBackgroundWorkForThread: Effect.succeed(true),
+          beforeUnload: Effect.flatten(Ref.get(unload)),
+        }),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 leaves a chat loaded when the one that gave it a task leaves",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const working = yield* Ref.make(false);
+      yield* Effect.gen(function* () {
+        const { manager, thread, session, open, token, works, providerThread, workingThread } =
+          yield* toolCredentials;
+        const shared = session("shared");
+        yield* workingThread(shared);
+        const [lead, task] = [yield* thread("lead"), yield* thread("task")];
+        const native = providerThread(task, shared);
+        for (const threadId of [lead, task]) {
+          const runtime = yield* open(threadId, shared);
+          yield* runtime.resumeThread({
+            threadId,
+            providerThread: providerThread(threadId, shared),
+          });
+        }
+        yield* writeTask({
+          lead,
+          origin: "app_owned",
+          providerThreads: [providerThread(lead, shared), native],
+        });
+        const [leadToken, taskToken] = [yield* token(lead), yield* token(task)];
+        // The lead's own command runs on, so its process is looked at again later.
+        yield* Ref.set(working, true);
+        yield* manager.detach({ providerSessionId: shared, threadId: lead });
+        yield* TestClock.adjust("50 seconds");
+        yield* (yield* open(task, shared)).resumeThread({ threadId: task, providerThread: native });
+        yield* Ref.set(working, false);
+        yield* TestClock.adjust("11 seconds");
+        assert.isFalse(yield* works(leadToken));
+        assert.isTrue(yield* works(taskToken));
+        assert.notInclude((yield* Ref.get(state)).unloadedNativeThreadIds, `native-${task}`);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            hasPendingBackgroundWorkForThread: Ref.get(working),
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped),
+);
+
+it.effect("ProviderSessionManagerV2 ends an idle chat's tools when its process unloads it", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const unload = yield* Ref.make<Effect.Effect<void>>(Effect.void);
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open, token, works, providerThread, workingThread } =
+        yield* toolCredentials;
+      const shared = session("shared");
+      const working = yield* workingThread(shared);
+      const idle = yield* thread("idle");
+      const runtime = yield* open(idle, shared);
+      const resume = runtime.resumeThread({
+        threadId: idle,
+        providerThread: providerThread(idle, shared),
+      });
+      yield* resume;
+      const [workingToken, first] = [yield* token(working), yield* token(idle)];
+      yield* TestClock.adjust("59 seconds");
+      assert.isTrue(yield* works(first));
+      yield* TestClock.adjust("2 seconds");
+      assert.lengthOf((yield* Ref.get(state)).unloadedNativeThreadIds, 1);
+      assert.isFalse(yield* works(first));
+      assert.strictEqual(yield* token(idle), "");
+      assert.isTrue(yield* works(workingToken));
+
+      // Its next turn, on the same process, has working tools before the thread is loaded again.
+      yield* open(idle, shared);
+      const second = yield* token(idle);
+      assert.isTrue(yield* works(second));
+      yield* resume;
+      assert.strictEqual(yield* token(idle), second);
+      yield* TestClock.adjust("61 seconds");
+      assert.isFalse(yield* works(second));
+      yield* resume;
+      const third = yield* token(idle);
+      assert.isTrue(yield* works(third));
+      // It keeps them while the process does not let go of it, which is asked again later.
+      yield* Ref.set(unload, Effect.die("not unloaded"));
+      yield* TestClock.adjust("10 minutes");
+      assert.isTrue(yield* works(third));
+      yield* Ref.set(unload, Effect.void);
+      yield* TestClock.adjust("61 seconds");
+      assert.isFalse(yield* works(third));
+      yield* resume;
+      const last = yield* token(idle);
+      assert.isTrue(yield* works(last));
+      yield* manager.close(shared);
+      assert.isFalse(yield* works(last));
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          beforeUnload: Effect.flatten(Ref.get(unload)),
+        }),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 ends a chat's tools when idle after its turn's start is cut",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const begun = yield* Ref.make(false);
+      yield* Effect.gen(function* () {
+        const { thread, session, open, token, works, providerThread, workingThread } =
+          yield* toolCredentials;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const shared = session("shared");
+        const other = yield* workingThread(shared);
+        let steps = 0;
+        for (; !(yield* Ref.get(begun)); steps += 1) {
+          const threadId = yield* thread(`start-cut-${steps}`);
+          const runtime = yield* open(threadId, shared);
+          const native = providerThread(threadId, shared);
+          yield* runtime.resumeThread({ threadId, providerThread: native });
+          const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
+          const startTurn = runtime.startTurn({
+            appThread: (yield* projectionStore.getThreadProjection(threadId)).thread,
+            threadId,
+            runId,
+            runOrdinal: 1,
+            providerTurnOrdinal: 1,
+            attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+            rootNodeId: idAllocator.derive.rootNode({ runId }),
+            providerThread: native,
+            message: {
+              createdBy: "user",
+              creationSource: "web",
+              messageId: yield* idAllocator.allocate.message({ threadId, ordinal: 1 }),
+              text: "turn",
+              attachments: [],
+            },
+            modelSelection,
+            runtimePolicy,
+          });
+          yield* cutAfter(startTurn, steps);
+          yield* TestClock.adjust("61 seconds");
+          for (let wait = 0; wait < 5_000 && (yield* token(threadId)) !== ""; wait += 1) {
+            yield* Effect.yieldNow;
+          }
+          assert.strictEqual(yield* token(threadId), "", `after ${steps} steps`);
+        }
+        assert.isAbove(steps, 20);
+        assert.isTrue(yield* works(yield* token(other)));
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            startTurn: Ref.set(begun, true).pipe(Effect.andThen(Effect.never)),
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped),
+);
+
+it.effect.each(["working", "not unloaded", "never loaded"] as const)(
+  "ProviderSessionManagerV2 ends a chat's tools some time after it left its process (%s)",
+  (kind) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const working = yield* Ref.make(false);
+      const unload = yield* Ref.make<Effect.Effect<void>>(Effect.void);
+      yield* Effect.gen(function* () {
+        const { manager, thread, session, open, token, works, providerThread, workingThread } =
+          yield* toolCredentials;
+        const shared = session("shared");
+        // The chat that started the process, and then failed to begin its turn.
+        const unused = yield* thread("unused");
+        yield* open(unused, shared);
+        const unusedToken = yield* token(unused);
+        const other = yield* workingThread(shared);
+        const left = yield* thread("left");
+        const runtime = yield* open(left, shared);
+        if (kind !== "never loaded") {
+          yield* runtime.resumeThread({
+            threadId: left,
+            providerThread: providerThread(left, shared),
+          });
+        }
+        const leftToken = yield* token(left);
+        if (kind === "working") yield* Ref.set(working, true);
+        if (kind === "not unloaded") yield* Ref.set(unload, Effect.die("not unloaded"));
+        const detach = manager.detach({ providerSessionId: shared, threadId: left });
+        yield* detach;
+        yield* TestClock.adjust("50 seconds");
+        assert.isTrue(yield* works(leftToken));
+        // Back in time, it finds them as they were, and leaves again.
+        yield* open(left, shared);
+        assert.strictEqual(yield* token(left), leftToken);
+        yield* detach;
+        yield* TestClock.adjust("50 seconds");
+        assert.isTrue(yield* works(leftToken));
+        if (kind !== "never loaded") {
+          yield* TestClock.adjust("3 days");
+          assert.isTrue(yield* works(leftToken));
+        }
+        yield* Ref.set(working, false);
+        yield* Ref.set(unload, Effect.void);
+        yield* TestClock.adjust("61 seconds");
+        assert.isFalse(yield* works(leftToken));
+        assert.isFalse(yield* works(unusedToken));
+        assert.isTrue(yield* works(yield* token(other)));
+        assert.isTrue(yield* manager.isLive(shared));
+
+        // Back once more, it gets new ones. A start that ends there does not keep them.
+        yield* open(left, shared);
+        const back = yield* token(left);
+        assert.isTrue(yield* works(back));
+        yield* TestClock.adjust("61 seconds");
+        assert.isFalse(yield* works(back));
+        yield* open(left, shared);
+        assert.isTrue(yield* works(yield* token(left)));
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            hasPendingBackgroundWorkForThread: Ref.get(working),
+            beforeUnload: Effect.flatten(Ref.get(unload)),
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped),
+);
+
+it.effect("ProviderSessionManagerV2 ends a token after a day only when no session has it", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const { thread, session, token, works, workingThread } = yield* toolCredentials;
+      const registry = yield* McpSessionRegistry.McpSessionRegistry;
+      // One no session knows of, however that came to be, of the same chat or another.
+      const forgotten = (threadId: ThreadId) =>
+        registry.issue({ threadId, providerInstanceId: modelSelection.instanceId }).pipe(
+          Effect.map(({ config }) => config.authorizationHeader.replace(/^Bearer /, "")),
+          Effect.tap((leaked) => Effect.map(works(leaked), (alive) => assert.isTrue(alive))),
+        );
+      yield* TestClock.setTime(Date.UTC(2026, 0, 10));
+      const threadId = yield* workingThread(session("shared"));
+      const working = yield* token(threadId);
+      const other = yield* thread("other");
+
+      // A laptop asleep for three days, and a clock set back by a week.
+      for (const time of [Date.UTC(2026, 0, 13), Date.UTC(2026, 0, 6)]) {
+        const leaked = [yield* forgotten(threadId), yield* forgotten(other)];
+        yield* TestClock.setTime(time);
+        assert.isTrue(yield* works(working));
+        for (const old of leaked) assert.isFalse(yield* works(old));
+      }
+      const leaked = yield* forgotten(other);
+      yield* TestClock.adjust("23 hours");
+      assert.isTrue(yield* works(leaked));
+      yield* TestClock.adjust("25 hours");
+      assert.isFalse(yield* works(leaked));
+      assert.isTrue(yield* works(working));
+    }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
+  }).pipe(Effect.scoped),
+);
+
+/**
+ * Harsher than the above: starts and detaches cut at any step, settings that change, and idle
+ * windows, beside a chat that keeps each shared process going.
+ */
+const playToolCredentialsWithCuts = (
+  seed: number,
+  capabilities: OrchestrationV2ProviderCapabilities,
+) =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const settings = yield* ServerSettings.ServerSettingsService.pipe(
+      Effect.provide(ServerSettings.layerTest()),
+    );
+    let random = seed;
+    const pick = (below: number) => {
+      random = (Math.imul(random ^ (random >>> 15), 1 | random) + 0x6d2b79f5) | 0;
+      return ((random ^ (random >>> 14)) >>> 0) % below;
+    };
+    const shared = capabilities.sessions.supportsMultipleProviderThreadsPerSession;
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, token, works, workingThread, ...credentials } =
+        yield* toolCredentials;
+      const registry = yield* McpSessionRegistry.McpSessionRegistry;
+      const { issue } = registry;
+      const issued = new Map<ThreadId, Array<string>>();
+      Object.assign(registry, {
+        issue: (request: McpSessionRegistry.McpCredentialRequest) =>
+          issue(request).pipe(
+            Effect.tap(({ config }) =>
+              Effect.sync(() => {
+                const tokens = issued.get(config.threadId) ?? [];
+                tokens.push(config.authorizationHeader.replace(/^Bearer /, ""));
+                issued.set(config.threadId, tokens);
+              }),
+            ),
+          ),
+      });
+      const alive = (threadId: ThreadId) => Effect.filter(issued.get(threadId) ?? [], works);
+      // A session that ends does so on its own, also when who ended it was cut.
+      const aliveOnce = Effect.fnUntraced(function* (threadId: ThreadId, expected: number) {
+        let count = (yield* alive(threadId)).length;
+        for (let wait = 0; wait < 5_000 && count > expected; wait += 1) {
+          yield* Effect.yieldNow;
+          count = (yield* alive(threadId)).length;
+        }
+        return count;
+      });
+      const open = (threadId: ThreadId, providerSessionId: ProviderSessionId) =>
+        credentials.open(threadId, providerSessionId).pipe(
+          Effect.tap((runtime) =>
+            shared
+              ? runtime.resumeThread({
+                  threadId,
+                  providerThread: credentials.providerThread(threadId, providerSessionId),
+                })
+              : Effect.void,
+          ),
+          Effect.asVoid,
+        );
+      const threads = yield* Effect.forEach(["a", "b"], thread);
+      const sessionsOf = (index: number) =>
+        [0, 1].map((n) => session(shared ? `cuts-${n}` : `cuts-${index}-${n}`));
+      const step = Effect.gen(function* () {
+        const index = pick(threads.length);
+        const threadId = threads[index]!;
+        const providerSessionId = sessionsOf(index)[pick(2)]!;
+        const detach = manager.detach({
+          providerSessionId,
+          threadId,
+          revokeMcpCredential: pick(3) === 0,
+        });
+        switch (pick(8)) {
+          case 0:
+            return yield* manager.close(providerSessionId);
+          case 1:
+            return yield* detach;
+          case 2:
+            yield* cutAfter(detach, pick(500));
+            return;
+          case 3:
+            yield* settings.updateSettings({ enableAgentBrowserAccess: pick(2) === 0 });
+            return;
+          case 4:
+          case 5:
+            yield* cutAfter(open(threadId, providerSessionId), pick(shared ? 900 : 600));
+            return;
+          default:
+            yield* pick(2) === 0
+              ? open(threadId, providerSessionId)
+              : open(threadId, providerSessionId).pipe(stepByStep);
+        }
+      });
+      for (let round = 0; round < 10; round += 1) {
+        const at = `seed ${seed} round ${round}`;
+        yield* Effect.forEach(
+          Array.from({ length: 1 + pick(4) }),
+          () =>
+            Effect.forEach(Array.from({ length: pick(300) }), () => Effect.yieldNow, {
+              discard: true,
+            }).pipe(Effect.andThen(step), Effect.exit),
+          { concurrency: "unbounded", discard: true },
+        );
+        for (const [index, threadId] of threads.entries()) {
+          const live = (yield* Effect.filter(sessionsOf(index), manager.isLive)).length;
+          assert.isAtMost(yield* aliveOnce(threadId, live), live, at);
+        }
+        // Whatever happened, the chat's next turn has working tools, and nobody else's end them.
+        const index = pick(threads.length);
+        const [first, second] = [threads[index]!, threads[1 - index]!];
+        yield* open(first, sessionsOf(index)[pick(2)]!);
+        const firstToken = yield* token(first);
+        assert.isTrue(yield* works(firstToken), at);
+        yield* open(second, sessionsOf(1 - index)[pick(2)]!);
+        assert.isTrue(yield* works(yield* token(second)), at);
+        assert.isTrue(yield* works(firstToken), at);
+        if (pick(2) === 0) continue;
+        // Idle, no chat keeps any, though its shared process goes on.
+        if (shared) {
+          yield* Effect.forEach(
+            sessionsOf(0),
+            (providerSessionId, n) =>
+              Effect.gen(function* () {
+                const threadId = ThreadId.make(`thread-tool-credential-working`);
+                if (n === 0 || (yield* manager.isLive(providerSessionId))) {
+                  yield* workingThread(providerSessionId);
+                  assert.isTrue(yield* works(yield* token(threadId)), at);
+                }
+              }),
+            { discard: true },
+          );
+        }
+        yield* TestClock.adjust("61 seconds");
+        yield* TestClock.adjust("61 seconds");
+        for (const threadId of threads) {
+          assert.strictEqual(yield* aliveOnce(threadId, 0), 0, `${at} idle`);
+        }
+        if (shared) {
+          for (const providerSessionId of sessionsOf(0)) yield* manager.close(providerSessionId);
+        }
+      }
+      yield* Effect.forEach(
+        new Set(threads.flatMap((_, index) => sessionsOf(index))),
+        manager.close,
+        { discard: true },
+      );
+      for (const threadId of issued.keys())
+        assert.deepEqual(yield* alive(threadId), [], `seed ${seed}`);
+      const running = Effect.map(
+        Ref.get(state),
+        ({ openCount, closeCount }) => openCount - closeCount,
+      );
+      for (let wait = 0; wait < 5_000 && (yield* running) > 0; wait += 1) yield* Effect.yieldNow;
+      assert.isAtMost(yield* running, 0, `seed ${seed}: a program was left running`);
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          capabilities,
+          spawnBeforeOpen: true,
+          serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
+        }),
+      ),
+    );
+  }).pipe(Effect.scoped);
+
+it.effect("ProviderSessionManagerV2 leaves no working credential behind when cut anywhere", () =>
+  Effect.forEach(
+    // Each failed before sign-ins ended in one go, and with the last thing that uses them.
+    [1, 15, 21, 2, 12, 22],
+    (seed) =>
+      playToolCredentialsWithCuts(seed, seed % 2 === 0 ? CodexCapabilities : ExclusiveCapabilities),
+    { discard: true },
+  ),
+);
+
+/**
+ * Two chats on a shared program that behaves as Codex does: a thread it has loaded keeps the token
+ * it was loaded with, and so does a subagent, until each is unloaded. Whatever is cut, everything a
+ * chat can still use there has a token that works, and an idle chat leaves nothing.
+ */
+const playLoadedThreads = (seed: number) =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    let random = seed;
+    const pick = (below: number) => {
+      random = (Math.imul(random ^ (random >>> 15), 1 | random) + 0x6d2b79f5) | 0;
+      return ((random ^ (random >>> 14)) >>> 0) % below;
+    };
+    interface Loaded {
+      readonly providerThread: OrchestrationV2ProviderThread;
+      readonly owner: ThreadId;
+      readonly token: string;
+    }
+    const program = new Map<string, Loaded>();
+    const issued = new Map<ThreadId, Array<string>>();
+    const runtimeOverrides: Partial<ProviderAdapter.ProviderAdapterV2SessionRuntime> = {};
+    let refuses = false;
+    let made = 0;
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, open, works, workingThread, ...credentials } =
+        yield* toolCredentials;
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      const registry = yield* McpSessionRegistry.McpSessionRegistry;
+      const { issue } = registry;
+      Object.assign(registry, {
+        issue: (request: McpSessionRegistry.McpCredentialRequest) =>
+          issue(request).pipe(
+            Effect.tap(({ config }) =>
+              Effect.sync(() => {
+                const tokens = issued.get(config.threadId) ?? [];
+                tokens.push(config.authorizationHeader.replace(/^Bearer /, ""));
+                issued.set(config.threadId, tokens);
+              }),
+            ),
+          ),
+      });
+      const shared = session("loaded");
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const chats = yield* Effect.forEach(["a", "b"], (name) =>
+        Effect.gen(function* () {
+          const threadId = yield* thread(name);
+          return {
+            threadId,
+            known: [credentials.providerThread(threadId, shared)],
+            // The server runs what it does to one chat one after the other.
+            turn: yield* Semaphore.make(1),
+          };
+        }),
+      );
+      const pause = Effect.suspend(() =>
+        Effect.forEach(Array.from({ length: pick(4) }), () => Effect.yieldNow, { discard: true }),
+      );
+      const loads = (providerThread: OrchestrationV2ProviderThread) =>
+        Effect.gen(function* () {
+          const nativeId = providerThread.nativeThreadRef!.nativeId!;
+          const owner = providerThread.appThreadId!;
+          yield* pause;
+          const config = yield* mcpSessions.read(owner);
+          const token = config?.authorizationHeader.replace(/^Bearer /, "") ?? "";
+          if (!program.has(nativeId)) program.set(nativeId, { providerThread, owner, token });
+          yield* pause;
+          return providerThread;
+        });
+      const fresh = (threadId: ThreadId) =>
+        anotherThread(credentials.providerThread(threadId, shared), `made-${(made += 1)}`).pipe(
+          Effect.provideService(IdAllocator.IdAllocatorV2, idAllocator),
+          Effect.flatMap(loads),
+        );
+      Object.assign(runtimeOverrides, {
+        ensureThread: ({ threadId }) => fresh(threadId),
+        resumeThread: ({ providerThread }) => loads(providerThread),
+        rollbackThread: ({ providerThread }) =>
+          fresh(providerThread.appThreadId!).pipe(
+            Effect.map((copy) => ({ providerThread: copy, messages: [], runtimeRequests: [] })),
+          ),
+        unloadThread: ({ providerThread }) =>
+          pause.pipe(
+            Effect.andThen(
+              Effect.suspend(() => {
+                if (refuses) return Effect.die("not unloaded");
+                program.delete(providerThread.nativeThreadRef!.nativeId!);
+                return Effect.void;
+              }),
+            ),
+          ),
+        loadedSubagents: (threadId) =>
+          Effect.sync(() =>
+            [...program.values()].flatMap(({ owner, providerThread }) =>
+              owner === threadId && providerThread.appThreadId !== threadId ? [providerThread] : [],
+            ),
+          ),
+      } satisfies Partial<ProviderAdapter.ProviderAdapterV2SessionRuntime>);
+
+      // Another chat keeps the program going.
+      const working = yield* workingThread(shared);
+      program.clear();
+
+      const idleWindows = Effect.gen(function* () {
+        // In steps, or the time an unload may take is over before it runs.
+        for (let passed = 0; passed < 240; passed += 5) {
+          yield* TestClock.adjust("5 seconds");
+          for (let wait = 0; wait < 50; wait += 1) yield* Effect.yieldNow;
+        }
+      });
+      /** A side chat of each chat, in a program of its own, with the token it was given. */
+      const sideChats = new Map<ThreadId, { scope: Scope.Closeable; token: string }>();
+      const closeSideChat = (threadId: ThreadId) =>
+        Effect.suspend(() => {
+          const open = sideChats.get(threadId);
+          sideChats.delete(threadId);
+          return open === undefined ? Effect.void : Scope.close(open.scope, Exit.void);
+        });
+      const step = Effect.gen(function* () {
+        const { threadId, known, turn } = chats[pick(2)]!;
+        const native = known[pick(known.length)]!;
+        const chat = { threadId, modelSelection, runtimePolicy };
+        const use = Effect.gen(function* () {
+          const runtime = yield* open(threadId, shared);
+          switch (pick(5)) {
+            case 0:
+              return;
+            case 1:
+              known.push(
+                yield* runtime.ensureThread({ ...chat, providerSessionId: shared, title: "New" }),
+              );
+              return;
+            case 2: {
+              const { providerThread } = yield* runtime.rollbackThread({
+                ...chat,
+                providerThread: native,
+                target: {
+                  type: "thread_start",
+                  checkpointId: CheckpointId.make("checkpoint:tool-credential"),
+                  appRunOrdinal: 0,
+                },
+                providerThreadTurns: [],
+              });
+              known.push(providerThread);
+              return;
+            }
+            default: {
+              yield* runtime.resumeThread({ threadId, providerThread: native });
+              const lead = program.get(native.nativeThreadRef!.nativeId!);
+              if (lead === undefined || pick(3) > 0) return;
+              const child = ThreadId.make(`${threadId}-subagent-${(made += 1)}`);
+              program.set(`native-${child}`, {
+                ...lead,
+                providerThread: credentials.providerThread(child, shared),
+              });
+            }
+          }
+        });
+        const leave = manager.detach({ providerSessionId: shared, threadId });
+        switch (pick(8)) {
+          case 7: {
+            // Not one after the other with the chat's turns.
+            if (sideChats.has(threadId)) return yield* closeSideChat(threadId);
+            const sideChat = { scope: yield* Scope.make(), token: "" };
+            sideChats.set(threadId, sideChat);
+            yield* manager.holdThread!({ threadId, providerSessionId: shared }).pipe(
+              Scope.provide(sideChat.scope),
+            );
+            sideChat.token = yield* credentials.token(threadId);
+            return;
+          }
+          case 0:
+            return yield* turn.withPermits(1)(leave);
+          case 1:
+            yield* turn.withPermits(1)(cutAfter(leave, pick(500)));
+            return;
+          case 2:
+            refuses = pick(2) === 0;
+            return;
+          case 3:
+            return yield* TestClock.adjust(`${1 + pick(70)} seconds`);
+          case 4:
+            yield* turn.withPermits(1)(cutAfter(use, pick(900)));
+            return;
+          default:
+            return yield* turn.withPermits(1)(use);
+        }
+      });
+      for (let round = 0; round < 25; round += 1) {
+        const at = `seed ${seed} round ${round}`;
+        yield* Effect.forEach(
+          Array.from({ length: 1 + pick(3) }),
+          () =>
+            Effect.forEach(Array.from({ length: pick(200) }), () => Effect.yieldNow, {
+              discard: true,
+            }).pipe(Effect.andThen(step)),
+          { concurrency: "unbounded", discard: true },
+        );
+        const usable = new Set(
+          chats.flatMap(({ known }) => known.map((native) => native.nativeThreadRef!.nativeId!)),
+        );
+        for (const [nativeId, { providerThread, owner, token }] of program) {
+          // One whose start was cut before anybody learned of it is never used.
+          if (!usable.has(nativeId) && providerThread.appThreadId === owner) {
+            program.delete(nativeId);
+            continue;
+          }
+          assert.isTrue(yield* works(token), `${at}: ${nativeId}`);
+        }
+        for (const [threadId, { token }] of sideChats) {
+          if (token !== "") assert.isTrue(yield* works(token), `${at}: side chat of ${threadId}`);
+        }
+        if (pick(4) > 0) continue;
+        for (const { threadId } of chats) yield* closeSideChat(threadId);
+        refuses = false;
+        yield* idleWindows;
+        const idle = [...program.values()].filter(
+          ({ owner, providerThread }) => providerThread.appThreadId === owner,
+        );
+        assert.deepEqual(idle, [], `${at}: idle`);
+        for (const { threadId } of chats) {
+          // An idle chat's subagents stay for it, with its tools. Once it left, they go too.
+          yield* manager.detach({ providerSessionId: shared, threadId });
+        }
+        yield* idleWindows;
+        assert.deepEqual([...program.keys()], [], `${at}: left`);
+        for (const { threadId } of chats) {
+          for (const old of issued.get(threadId) ?? []) {
+            assert.isUndefined(yield* registry.resolve(old), `${at}: left`);
+          }
+        }
+        assert.isTrue(yield* works(yield* credentials.token(working)), at);
+      }
+    }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000, runtime: runtimeOverrides })));
+  }).pipe(Effect.scoped);
+
+it.effect("ProviderSessionManagerV2 keeps the tools of what a program has loaded, no longer", () =>
+  Effect.forEach([1, 2, 3, 4, 5, 6], playLoadedThreads, { discard: true }),
+);
+
+/** Random opens, stops, detaches and interrupts on three chats, checked after every round. */
+const playToolCredentials = (seed: number, capabilities: OrchestrationV2ProviderCapabilities) =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const storage = yield* Ref.make<Effect.Effect<void>>(Effect.void);
+    let random = seed;
+    const pick = (below: number) => {
+      random = (Math.imul(random ^ (random >>> 15), 1 | random) + 0x6d2b79f5) | 0;
+      return ((random ^ (random >>> 14)) >>> 0) % below;
+    };
+    const pause = (most: number) =>
+      Effect.suspend(() =>
+        Effect.forEach(Array.from({ length: pick(most) }), () => Effect.yieldNow, {
+          discard: true,
+        }),
+      );
+    const shared = capabilities.sessions.supportsMultipleProviderThreadsPerSession;
+    yield* Effect.gen(function* () {
+      const { manager, thread, session, token, works, ...credentials } = yield* toolCredentials;
+      // On a shared process the chat is loaded too, so a detach unloads it.
+      const open = (threadId: ThreadId, providerSessionId: ProviderSessionId) =>
+        credentials.open(threadId, providerSessionId).pipe(
+          Effect.tap((runtime) =>
+            shared
+              ? runtime.resumeThread({
+                  threadId,
+                  providerThread: credentials.providerThread(threadId, providerSessionId),
+                })
+              : Effect.void,
+          ),
+        );
+      const registry = yield* McpSessionRegistry.McpSessionRegistry;
+      const issue = registry.issue;
+      const issued: Array<{ readonly threadId: ThreadId; readonly token: string }> = [];
+      // Every credential counts, also one whose session never started.
+      Object.assign(registry, {
+        issue: (request: McpSessionRegistry.McpCredentialRequest) =>
+          issue(request).pipe(
+            Effect.tap(({ config }) =>
+              Effect.sync(() =>
+                issued.push({
+                  threadId: config.threadId,
+                  token: config.authorizationHeader.replace(/^Bearer /, ""),
+                }),
+              ),
+            ),
+          ),
+      });
+      const threads = yield* Effect.forEach(["a", "b", "c"], thread);
+      const sessionFor = (index: number, n: number) =>
+        session(shared ? `play-${n}` : `play-${index}-${n}`);
+      const sessions = threads.flatMap((_, index) => [0, 1].map((n) => sessionFor(index, n)));
+      const step = Effect.suspend(() => {
+        const index = pick(threads.length);
+        const threadId = threads[index]!;
+        const providerSessionId = sessionFor(index, pick(2));
+        const action = pick(6);
+        if (action === 0) return manager.close(providerSessionId);
+        if (action === 1) return manager.detach({ providerSessionId, threadId });
+        if (action > 3) return open(threadId, providerSessionId).pipe(Effect.asVoid);
+        return Effect.gen(function* () {
+          const opening = yield* open(threadId, providerSessionId).pipe(
+            Effect.forkChild({ startImmediately: true }),
+          );
+          yield* pause(400);
+          yield* Fiber.interrupt(opening);
+        });
+      });
+      for (let round = 0; round < 12; round += 1) {
+        yield* Effect.forEach(
+          Array.from({ length: 1 + pick(4) }),
+          () => pause(200).pipe(Effect.andThen(step), Effect.exit),
+          { concurrency: "unbounded", discard: true },
+        );
+        for (const [index, threadId] of threads.entries()) {
+          const current = yield* token(threadId);
+          const alive: Array<string> = [];
+          for (const entry of issued) {
+            if (entry.threadId === threadId && (yield* works(entry.token))) alive.push(entry.token);
+          }
+          assert.deepEqual(alive, current === "" ? [] : [current], `seed ${seed} round ${round}`);
+          const live = yield* Effect.filter(
+            shared ? sessions : [sessionFor(index, 0), sessionFor(index, 1)],
+            manager.isLive,
+          );
+          if (live.length === 0) assert.deepEqual(alive, [], `seed ${seed} round ${round}`);
+        }
+        // Whatever happened, the chat's next turn has working tools.
+        const index = pick(threads.length);
+        yield* open(threads[index]!, sessionFor(index, pick(2)));
+        assert.isTrue(yield* works(yield* token(threads[index]!)), `seed ${seed} round ${round}`);
+        // An archived chat has none, whatever runs.
+        if (pick(4) === 0) {
+          yield* Effect.forEach(
+            new Set([sessionFor(index, 0), sessionFor(index, 1)]),
+            (providerSessionId) =>
+              manager.detach({
+                providerSessionId,
+                threadId: threads[index]!,
+                revokeMcpCredential: true,
+              }),
+            { discard: true },
+          );
+          for (const entry of issued) {
+            if (entry.threadId === threads[index]) assert.isFalse(yield* works(entry.token));
+          }
+        }
+      }
+      // Signed out or archived amid all this, nothing that began before goes on. Storage can be
+      // away meanwhile, which holds up what was starting or ending, but not this.
+      const running = Effect.map(
+        Ref.get(state),
+        ({ startCount, closeCount }) => startCount - closeCount,
+      );
+      for (let round = 0; round < 8; round += 1) {
+        const at = `seed ${seed} end ${round}`;
+        const back = yield* Deferred.make<void>();
+        if (pick(2) === 0) yield* Ref.set(storage, Deferred.await(back));
+        const steps = yield* Effect.forEach(Array.from({ length: 1 + pick(4) }), () =>
+          step.pipe(Effect.exit, Effect.forkChild({ startImmediately: true })),
+        );
+        yield* pause(400);
+        if (pick(3) > 0) {
+          yield* manager.closeInstance(modelSelection.instanceId);
+          const { startCount } = yield* Ref.get(state);
+          assert.strictEqual(yield* running, 0, `${at}: a program goes on after the sign-out`);
+          for (const entry of issued) assert.isFalse(yield* works(entry.token), at);
+          yield* Deferred.succeed(back, undefined);
+          yield* Fiber.awaitAll(steps);
+          assert.strictEqual(
+            (yield* Ref.get(state)).startCount,
+            startCount,
+            `${at}: one started after it`,
+          );
+          assert.deepEqual(yield* Effect.filter(sessions, manager.isLive), [], at);
+        } else {
+          yield* Deferred.succeed(back, undefined);
+          const index = pick(threads.length);
+          const threadId = threads[index]!;
+          const own = [sessionFor(index, 0), sessionFor(index, 1)];
+          yield* saveChatAs(threadId, "thread.archived");
+          yield* Effect.forEach(
+            own,
+            (providerSessionId) =>
+              manager.detach({ providerSessionId, threadId, revokeMcpCredential: true }),
+            { discard: true },
+          );
+          const live = shared ? [] : yield* Effect.filter(own, manager.isLive);
+          assert.deepEqual(live, [], `${at}: the archived chat's program goes on`);
+          yield* Fiber.awaitAll(steps);
+          assert.deepEqual(shared ? [] : yield* Effect.filter(own, manager.isLive), [], at);
+          for (const entry of issued) {
+            if (entry.threadId === threadId) assert.isFalse(yield* works(entry.token), at);
+          }
+          yield* saveChatAs(threadId, "thread.unarchived");
+        }
+        yield* Ref.set(storage, Effect.void);
+      }
+      yield* Effect.forEach(new Set(sessions), manager.close, { discard: true });
+      for (const entry of issued) assert.isFalse(yield* works(entry.token), `seed ${seed} end`);
+      assert.isAbove(issued.length, 0);
+      assert.strictEqual(yield* running, 0, `seed ${seed}: a program was left running`);
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          capabilities,
+          spawnBeforeOpen: true,
+          beforeOpen: () => pause(200),
+          beforeWrite: Effect.flatten(Ref.get(storage)),
+        }),
+      ),
+    );
+  });
+
+it.effect("ProviderSessionManagerV2 leaves no working credential behind in random play", () =>
+  Effect.forEach(
+    // 43 and 49 failed before a credential was revoked by whoever lets go of it last.
+    [43, 49, 2, 4, 6, 8],
+    (seed) => playToolCredentials(seed, seed % 2 === 0 ? CodexCapabilities : ExclusiveCapabilities),
+    { discard: true },
+  ),
 );

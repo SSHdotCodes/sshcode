@@ -5,6 +5,7 @@ import {
   ProviderInstanceId,
   type ServerProvider,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import { act, type ReactNode, useSyncExternalStore } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -13,6 +14,7 @@ const h = vi.hoisted(() => {
   const listeners = new Set<() => void>();
   let answers: Record<string, { data?: unknown; error?: string | null }> = {};
   return {
+    hideNames: false,
     listeners,
     answers: () => answers,
     /** What the computer says about its sign-in and its installation. */
@@ -27,6 +29,7 @@ const h = vi.hoisted(() => {
     openExternal: vi.fn(),
   };
 });
+vi.mock("../../hooks/usePrivacyMode", () => ({ usePrivacyMode: () => h.hideNames }));
 vi.mock("../../state/session", () => ({
   useEnvironmentScope: () => true,
   useOwnerActionsRefused: () => false,
@@ -118,6 +121,7 @@ const press = (label: string) => act(async () => button(label)!.click());
 const say = (next: Parameters<typeof h.say>[0]) => act(async () => h.say(next));
 
 beforeEach(() => {
+  h.hideNames = false;
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   for (const mock of [h.start, h.cancel, h.complete, h.install, h.openExternal])
     mock.mockReset().mockImplementation(ok);
@@ -146,6 +150,84 @@ function desktopApp() {
   } as unknown as NonNullable<Window["desktopBridge"]>;
   return waits;
 }
+
+it("explains how to update an old Codex during setup", async () => {
+  const message = "Codex is too old for SSHCode. Update it in Settings › Providers.";
+  await show({
+    mode: "existing",
+    presentation: "onboarding",
+    provider: { ...provider, status: "error", auth: { status: "unknown" }, message },
+  });
+  expect(text()).toContain(message);
+  expect(button("Continue with ChatGPT")?.disabled).toBe(false);
+});
+
+it("shows a failed account setup before there is a browser page to open", async () => {
+  const unavailableReason = "No space left on device.";
+  await show({
+    presentation: "onboarding",
+    provider: {
+      ...provider,
+      setup: undefined,
+      enabled: false,
+      installed: false,
+      status: "disabled",
+      availability: "unavailable",
+      unavailableReason,
+    },
+  });
+  expect(text()).toContain(unavailableReason);
+  expect(text()).not.toContain("Complete sign-in in your browser.");
+});
+
+it.each(["existing", "managed"])(
+  "shows why signed-in Codex cannot start a chat until its settings are fixed (%s)",
+  async (mode) => {
+    const message = "Codex cannot read its settings in /projects/example/config.toml.";
+    const account = { ...provider, auth: { status: "authenticated" } };
+    const props = { mode, presentation: "onboarding" };
+    const broken = { ...account, status: "warning", message };
+    await show({ ...props, provider: broken });
+    expect(text()).not.toContain("Ready");
+    expect(text()).toContain(message);
+    h.hideNames = true;
+    await show({ ...props, provider: { ...broken } });
+    expect(text()).not.toContain("/projects/example");
+    expect(text()).toContain("Settings");
+    await show({ ...props, provider: account });
+    expect(text()).toContain("Ready");
+  },
+);
+
+it.each(["onboarding", "settings"])(
+  "hides paths reported by a failed Codex installation in %s",
+  async (presentation) => {
+    const message = "Cannot install Codex in /projects/private/bin.";
+    await say({ installation: { data: { phase: "failed", installedVersion: null, message } } });
+    await show({ presentation });
+    expect(text()).toContain(message);
+    h.hideNames = true;
+    await show({ presentation });
+    expect(text()).not.toContain("/projects/private");
+    expect(text()).toContain("Could not install Codex.");
+    h.hideNames = false;
+    await show({ presentation });
+    expect(text()).toContain(message);
+  },
+);
+
+it("hides a path when starting the installation fails before it reports a state", async () => {
+  const message = "Cannot write to /projects/private/bin.";
+  h.install.mockResolvedValue({ _tag: "Failure", cause: Cause.fail(new Error(message)) });
+  await say({ installation: { data: { phase: "idle", installedVersion: null } } });
+  await show();
+  await press("Continue with ChatGPT");
+  expect(text()).toContain(message);
+  h.hideNames = true;
+  await show();
+  expect(text()).not.toContain("/projects/private");
+  expect(text()).toContain("Codex setup failed.");
+});
 
 it("offers sign-in again when the computer restarted in the middle of one", async () => {
   await show();

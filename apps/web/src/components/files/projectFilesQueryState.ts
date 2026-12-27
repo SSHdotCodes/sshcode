@@ -1,4 +1,5 @@
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import type { OptimisticProjectFile } from "@t3tools/client-runtime/state/projects";
 import {
   type EnvironmentId,
   type ProjectListEntriesResult,
@@ -45,6 +46,16 @@ function releaseUnsavedFile(atom: ReturnType<typeof optimisticFileAtom>): void {
   unmount?.();
 }
 
+/** Has the browser ask before it leaves a page that still holds edits no save has confirmed. */
+export function askBeforeLosingFileEdits(event: Pick<Event, "preventDefault">): void {
+  if (unsavedFileMounts.size > 0) event.preventDefault();
+}
+
+// Not in the desktop app: there it would keep the window open without a word, and quitting waits
+// for what is still being saved.
+if (typeof window !== "undefined" && window.desktopBridge === undefined)
+  window.addEventListener?.("beforeunload", askBeforeLosingFileEdits);
+
 interface ProjectQueryState<A> {
   readonly data: A | null;
   readonly error: string | null;
@@ -53,6 +64,8 @@ interface ProjectQueryState<A> {
 }
 
 interface ProjectFileQueryState extends ProjectQueryState<ProjectReadFileResult> {
+  /** The revision behind the text on screen, which a newer read may have overtaken. */
+  readonly base: ProjectReadFileResult | null;
   readonly readError: ProjectReadFileError | null;
   /** The path exists but is not a regular file, typically a directory. */
   readonly isNotFile: boolean;
@@ -80,23 +93,34 @@ export function getProjectFileQueryAtom(
   });
 }
 
+/** A save can succeed just as the connection drops. Keep the saved text over the
+ * previous read until any fresh read succeeds, even if the first retry failed. */
+function currentOverlay(overlay: OptimisticProjectFile | null, read: ProjectReadFileResult | null) {
+  return overlay?.confirmedAgainst === undefined || !read || overlay.confirmedAgainst === read
+    ? overlay
+    : null;
+}
+
 export function setProjectFileQueryData(
   environmentId: EnvironmentId,
   cwd: string,
   relativePath: string,
   contents: string,
+  displayedBase?: ProjectReadFileResult | null,
 ): void {
   const atom = optimisticFileAtom(environmentId, cwd, relativePath);
   if (!unsavedFileMounts.has(atom)) {
     unsavedFileMounts.set(atom, appAtomRegistry.mount(atom));
   }
-  const base =
-    appAtomRegistry.get(atom)?.base ??
-    Option.getOrUndefined(
+  const read =
+    displayedBase ??
+    Option.getOrNull(
       AsyncResult.value(
         appAtomRegistry.get(getProjectFileQueryAtom(environmentId, cwd, relativePath)),
       ),
     );
+  const overlay = currentOverlay(appAtomRegistry.get(atom), read);
+  const base = overlay ? overlay.base : (read ?? undefined);
   appAtomRegistry.set(atom, {
     confirmedAgainst: undefined,
     data: wholeFile(relativePath, contents),
@@ -113,13 +137,15 @@ function wholeFile(relativePath: string, contents: string): ProjectReadFileResul
   };
 }
 
-/** The revision an unsaved edit was made on. Older servers do not name one. */
-export function getProjectFileBaseRevision(
+/** No base means a restore. Older servers give us a base without a revision. */
+export function getProjectFileWriteCondition(
   environmentId: EnvironmentId,
   cwd: string,
   relativePath: string,
-): string | undefined {
-  return appAtomRegistry.get(optimisticFileAtom(environmentId, cwd, relativePath))?.base?.revision;
+) {
+  const base = appAtomRegistry.get(optimisticFileAtom(environmentId, cwd, relativePath))?.base;
+  if (!base) return { createOnly: true } as const;
+  return base.revision === undefined ? {} : { ifRevision: base.revision };
 }
 
 /** `contents` are on disk now, so later edits build on them, also ones made while they were saved. */
@@ -145,18 +171,28 @@ async function readProjectFileAgain(
   cwd: string,
   relativePath: string,
 ): Promise<ProjectReadFileResult | "gone" | null> {
-  const queryAtom = getProjectFileQueryAtom(environmentId, cwd, relativePath);
+  const queryAtom = projectEnvironment.readFile({
+    environmentId,
+    input: { cwd, relativePath, includeTruncatedRevision: true },
+  });
   appAtomRegistry.refresh(queryAtom);
   const result = await executeAtomQuery(appAtomRegistry, queryAtom, {
     reportDefect: false,
     reportFailure: false,
   });
   if (result._tag === "Success") return result.value;
-  return isProjectReadFileError(Cause.squash(result.cause)) ? "gone" : null;
+  const error = Cause.squash(result.cause);
+  return isProjectReadFileError(error) &&
+    error.failure === "operation_failed" &&
+    (error.operation === "realpath-target" || error.operation === undefined)
+    ? "gone"
+    : null;
 }
 
 /** Why only the person can say what becomes of an unsaved edit. */
-export type FileConflict = "sameLines" | "gone" | "tooLong";
+export type FileConflict =
+  | { readonly reason: "gone" }
+  | { readonly reason: "sameLines" | "tooLong"; readonly disk: ProjectReadFileResult };
 
 /**
  * Moves an unsaved edit onto what the file holds now, and returns the contents to save, or what
@@ -170,11 +206,12 @@ export async function rebaseProjectFileQueryData(
   const disk = await readProjectFileAgain(environmentId, cwd, relativePath);
   const atom = optimisticFileAtom(environmentId, cwd, relativePath);
   const current = appAtomRegistry.get(atom);
-  if (!current?.base || disk === null) return null;
-  if (disk === "gone") return { conflict: "gone" };
-  if (disk.truncated) return { conflict: "tooLong" };
+  if (!current || current.confirmedAgainst !== undefined || disk === null) return null;
+  if (disk === "gone") return { conflict: { reason: "gone" } };
+  if (disk.truncated) return { conflict: { reason: "tooLong", disk } };
+  if (!current.base || current.base.truncated) return { conflict: { reason: "sameLines", disk } };
   const merged = mergeFileEdits(current.base.contents, current.data.contents, disk.contents);
-  if (merged === null) return { conflict: "sameLines" };
+  if (merged === null) return { conflict: { reason: "sameLines", disk } };
   appAtomRegistry.set(atom, {
     confirmedAgainst: undefined,
     data: wholeFile(relativePath, merged),
@@ -183,22 +220,78 @@ export async function rebaseProjectFileQueryData(
   return { contents: merged };
 }
 
+/** Accept the conflicting lines on disk. Return any other edits that still need saving. */
+export function keepUncontestedFileEdits(
+  environmentId: EnvironmentId,
+  cwd: string,
+  relativePath: string,
+  conflict: FileConflict,
+): string | null {
+  if (conflict.reason !== "sameLines" || conflict.disk.revision === undefined) return null;
+  const atom = optimisticFileAtom(environmentId, cwd, relativePath);
+  const current = appAtomRegistry.get(atom);
+  if (!current?.base || current.base.truncated || current.confirmedAgainst !== undefined)
+    return null;
+  // Give the revision that prompted the question priority, then save against that
+  // same revision so a newer edit on disk goes through the normal conflict check.
+  const contents = mergeFileEdits(
+    current.base.contents,
+    conflict.disk.contents,
+    current.data.contents,
+    {
+      keepMine: true,
+    },
+  );
+  if (contents === conflict.disk.contents) return null;
+  appAtomRegistry.set(atom, {
+    confirmedAgainst: undefined,
+    data: wholeFile(relativePath, contents),
+    base: conflict.disk,
+  });
+  return contents;
+}
+
 /** The person chose their edit over the change on disk; returns the contents to save over it. */
 export async function keepProjectFileQueryData(
   environmentId: EnvironmentId,
   cwd: string,
   relativePath: string,
+  conflict: FileConflict,
 ): Promise<string | null> {
-  const disk = await readProjectFileAgain(environmentId, cwd, relativePath);
+  // The answer covers the change that prompted the question. A later change must
+  // go through the ordinary revision check and merge, even after the editor closed.
+  const disk =
+    conflict.reason === "sameLines" ||
+    (conflict.reason === "tooLong" && conflict.disk.revision !== undefined)
+      ? conflict.disk
+      : await readProjectFileAgain(environmentId, cwd, relativePath);
   const atom = optimisticFileAtom(environmentId, cwd, relativePath);
   const current = appAtomRegistry.get(atom);
-  if (!current) return null;
+  if (!current || current.confirmedAgainst !== undefined || disk === null) return null;
+  // A missing file or an older server's partial preview has no revision. If the file came back
+  // or the preview changed, retry against the original base to ask again.
+  if (conflict.reason === "gone" && disk !== "gone") return current.data.contents;
+  if (
+    conflict.reason === "tooLong" &&
+    (disk === "gone" ||
+      !disk.truncated ||
+      disk.byteLength !== conflict.disk.byteLength ||
+      disk.contents !== conflict.disk.contents)
+  )
+    return current.data.contents;
+  // Their edit wins only where the two collide. What somebody changed elsewhere in the file stays.
+  const contents =
+    disk !== "gone" && conflict.reason === "sameLines" && current.base && !current.base.truncated
+      ? mergeFileEdits(current.base.contents, current.data.contents, disk.contents, {
+          keepMine: true,
+        })
+      : current.data.contents;
   appAtomRegistry.set(atom, {
-    ...current,
     confirmedAgainst: undefined,
-    base: disk === null || disk === "gone" ? undefined : disk,
+    data: wholeFile(relativePath, contents),
+    base: disk === "gone" ? undefined : disk,
   });
-  return current.data.contents;
+  return contents;
 }
 
 export function getOptimisticProjectFileQueryData(
@@ -206,7 +299,10 @@ export function getOptimisticProjectFileQueryData(
   cwd: string,
   relativePath: string,
 ): ProjectReadFileResult | null {
-  return appAtomRegistry.get(optimisticFileAtom(environmentId, cwd, relativePath))?.data ?? null;
+  const overlay = appAtomRegistry.get(optimisticFileAtom(environmentId, cwd, relativePath));
+  if (overlay?.confirmedAgainst === undefined) return overlay?.data ?? null;
+  const result = appAtomRegistry.get(getProjectFileQueryAtom(environmentId, cwd, relativePath));
+  return currentOverlay(overlay, Option.getOrNull(AsyncResult.value(result)))?.data ?? null;
 }
 
 /** The contents the Files panel shows, read outside React so it is current within a frame. */
@@ -243,7 +339,7 @@ export function confirmProjectFileQueryData(
   const queryAtom = getProjectFileQueryAtom(environmentId, cwd, relativePath);
   const confirmed = {
     ...optimisticFile,
-    confirmedAgainst: appAtomRegistry.get(queryAtom),
+    confirmedAgainst: Option.getOrNull(AsyncResult.value(appAtomRegistry.get(queryAtom))),
   };
   appAtomRegistry.set(atom, confirmed);
   releaseUnsavedFile(atom);
@@ -266,7 +362,8 @@ export function resolveProjectFileQueryData(
   data: ProjectReadFileResult | null,
 ): ProjectReadFileResult | null {
   if (relativePath === null) return data;
-  return appAtomRegistry.get(optimisticFileAtom(environmentId, cwd, relativePath))?.data ?? data;
+  const overlay = appAtomRegistry.get(optimisticFileAtom(environmentId, cwd, relativePath));
+  return currentOverlay(overlay, data)?.data ?? data;
 }
 
 export function clearProjectFileQueryData(
@@ -275,6 +372,8 @@ export function clearProjectFileQueryData(
   relativePath: string,
 ): void {
   const atom = optimisticFileAtom(environmentId, cwd, relativePath);
+  // Conflict reads use a separate query. Discarding an edit must also renew the preview.
+  appAtomRegistry.refresh(getProjectFileQueryAtom(environmentId, cwd, relativePath));
   appAtomRegistry.set(atom, null);
   releaseUnsavedFile(atom);
 }
@@ -370,12 +469,13 @@ export function useProjectFileQuery(
   const optimisticResult = useAtomValue(
     optimisticFileAtom(environmentId, cwd, relativePath ?? EMPTY_PROJECT_FILE_PATH),
   );
-  const optimisticFile = relativePath === null ? null : optimisticResult;
+  const optimisticFile = relativePath === null ? null : currentOverlay(optimisticResult, data);
   const cause = failureCause(result);
   const readError = isProjectReadFileError(cause) ? cause : null;
 
   return {
     data: canReadFiles ? (optimisticFile?.data ?? data) : null,
+    base: canReadFiles ? (optimisticFile?.base ?? data) : null,
     error:
       !isQueryEnabled || fileAccess.isPending
         ? null

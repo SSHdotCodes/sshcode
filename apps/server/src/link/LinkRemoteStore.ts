@@ -326,21 +326,30 @@ export const makeLinkRemoteStore = (
 
     // Not knowing counts as there: reading it then fails, and nothing overwrites the saved links.
     const exists = yield* fs.exists(file).pipe(Effect.orElseSucceed(() => true));
+    let policyStamp: string | null = null;
     if (exists) {
-      const loaded = yield* fs
-        .readFileString(file)
-        .pipe(Effect.flatMap(decodeLinkRemoteFile), Effect.option);
+      const loaded = yield* Effect.gen(function* () {
+        const stamp = yield* readStamp;
+        const parsed = yield* fs.readFileString(file).pipe(Effect.flatMap(decodeLinkRemoteFile));
+        return { stamp, parsed };
+      }).pipe(
+        // A disk or a file limit busy for a moment must not end every link until the next restart.
+        Effect.retry({
+          times: 4,
+          schedule: Schedule.exponential("50 millis"),
+          while: (error) => error._tag === "PlatformError" && error.reason._tag !== "NotFound",
+        }),
+        Effect.option,
+      );
       if (Option.isSome(loaded)) {
-        data = loaded.value;
+        data = loaded.value.parsed;
+        policyStamp = loaded.value.stamp;
         const nowMs = yield* Clock.currentTimeMillis;
         pruneEndedUnlocked(nowMs);
       } else {
         healthy = false;
       }
     }
-
-    let policyStamp: string | null =
-      healthy && exists ? yield* readStamp.pipe(Effect.orElseSucceed(() => null)) : null;
 
     const triggerLockDown = Effect.gen(function* () {
       healthy = false;
@@ -363,7 +372,7 @@ export const makeLinkRemoteStore = (
           }),
         );
       }
-      if (!saving && policyStamp !== null) {
+      if (!saving) {
         const current = yield* currentStamp.pipe(
           Effect.mapError(
             () =>
@@ -413,6 +422,7 @@ export const makeLinkRemoteStore = (
         return;
       }
       saving = true;
+      let renamed = false;
       const suffix = yield* crypto.randomUUIDv4().pipe(
         Effect.mapError(
           () =>
@@ -428,6 +438,7 @@ export const makeLinkRemoteStore = (
         yield* fs.writeFileString(temporary, encoded, { mode: 0o600 });
         yield* fs.chmod(temporary, 0o600);
         yield* fs.rename(temporary, file);
+        renamed = true;
         policyStamp = yield* readStamp;
         lastSaved = encoded;
         countersDirty = false;
@@ -443,7 +454,7 @@ export const makeLinkRemoteStore = (
         Effect.onError(() =>
           fs
             .remove(temporary, { force: true })
-            .pipe(Effect.ignore, Effect.andThen(lockDownIfReplaced)),
+            .pipe(Effect.ignore, Effect.andThen(renamed ? triggerLockDown : lockDownIfReplaced)),
         ),
         Effect.ensuring(
           Effect.sync(() => {

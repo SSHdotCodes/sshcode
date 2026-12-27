@@ -14,10 +14,10 @@ import {
 } from "@t3tools/client-runtime/environment";
 import { EnvironmentId, ThreadId, type ScopedThreadRef } from "@t3tools/contracts";
 import { create } from "zustand";
-import { createJSONStorage, persist } from "zustand/middleware";
+import { persist } from "zustand/middleware";
 
 import { useClosedViewStore } from "./closedViewStore";
-import { windowLayoutStorage } from "./lib/storage";
+import { windowLayoutRecords } from "./lib/storage";
 import type { ThreadPanelPresentation } from "./rightPanelLayout";
 import type { ChatFileAttachment } from "./types";
 
@@ -131,6 +131,11 @@ interface RightPanelStoreState {
   requestMaximize: (ref: ScopedThreadRef) => void;
   consumeMaximizeRequest: (ref: ScopedThreadRef) => boolean;
   threadPanelVisibilityByThreadKey: Record<string, ThreadPanelVisibility>;
+  /**
+   * Session-only: the open tabs looked at before the active one, latest last. Closing the active
+   * tab goes back to the latest of them, such as from a file to the diff that opened it.
+   */
+  viewedSurfaceIdsByThreadKey: Record<string, readonly string[]>;
   /** Session-only count of user panel choices per thread. Automatic updates do not advance it. */
   userActionRevisionByThreadKey: Record<string, number>;
   closeRevisionByThreadKey: Record<string, number>;
@@ -365,8 +370,35 @@ const updateThreadPanelVisibilityMap = (
 
 type RightPanelStoreData = Pick<
   RightPanelStoreState,
-  "byThreadKey" | "threadPanelVisibilityByThreadKey"
+  "byThreadKey" | "threadPanelVisibilityByThreadKey" | "viewedSurfaceIdsByThreadKey"
 >;
+
+type LastViewed = (surfaces: readonly RightPanelSurface[]) => string | undefined;
+/** `lastViewed` names the tab among `surfaces` that was looked at last before the active one. */
+type PanelUpdater = (
+  current: ThreadRightPanelState,
+  lastViewed: LastViewed,
+) => ThreadRightPanelState;
+
+const updateViewedSurfaces = (
+  byThreadKey: Record<string, readonly string[]>,
+  threadKey: string,
+  current: ThreadRightPanelState,
+  next: ThreadRightPanelState,
+): Record<string, readonly string[]> => {
+  if (next.activeSurfaceId === current.activeSurfaceId && next.surfaces === current.surfaces) {
+    return byThreadKey;
+  }
+  const { [threadKey]: before = [], ...rest } = byThreadKey;
+  const viewed = [
+    ...before.filter((id) => id !== current.activeSurfaceId),
+    ...(current.activeSurfaceId === null ? [] : [current.activeSurfaceId]),
+  ].filter(
+    (id) => id !== next.activeSurfaceId && next.surfaces.some((surface) => surface.id === id),
+  );
+  if (viewed.length > 0) return { ...rest, [threadKey]: viewed };
+  return before.length > 0 ? rest : byThreadKey;
+};
 
 /**
  * Applies a real right-panel mutation and its thread-panel transition atomically.
@@ -376,10 +408,16 @@ type RightPanelStoreData = Pick<
 const updateThread = (
   state: RightPanelStoreData,
   threadKey: string,
-  updater: (current: ThreadRightPanelState) => ThreadRightPanelState,
+  updater: PanelUpdater,
 ): RightPanelStoreData => {
   const current = state.byThreadKey[threadKey] ?? EMPTY_THREAD_STATE;
-  const byThreadKey = updateThreadStateMap(state.byThreadKey, threadKey, updater);
+  const lastViewed: LastViewed = (surfaces) =>
+    state.viewedSurfaceIdsByThreadKey[threadKey]?.findLast((id) =>
+      surfaces.some((surface) => surface.id === id),
+    );
+  const byThreadKey = updateThreadStateMap(state.byThreadKey, threadKey, (thread) =>
+    updater(thread, lastViewed),
+  );
   const next = byThreadKey[threadKey] ?? EMPTY_THREAD_STATE;
   let threadPanelVisibilityByThreadKey = state.threadPanelVisibilityByThreadKey;
 
@@ -400,7 +438,16 @@ const updateThread = (
     );
   }
 
-  return { byThreadKey, threadPanelVisibilityByThreadKey };
+  return {
+    byThreadKey,
+    threadPanelVisibilityByThreadKey,
+    viewedSurfaceIdsByThreadKey: updateViewedSurfaces(
+      state.viewedSurfaceIdsByThreadKey,
+      threadKey,
+      current,
+      next,
+    ),
+  };
 };
 
 // Every store action is a user choice unless it goes through `automaticUpdate`.
@@ -408,7 +455,7 @@ const updateThread = (
 const automaticUpdate = (
   state: RightPanelStoreState,
   threadKey: string,
-  updater: (current: ThreadRightPanelState) => ThreadRightPanelState,
+  updater: PanelUpdater,
 ): Partial<RightPanelStoreState> => ({
   ...updateThread(state, threadKey, updater),
 });
@@ -416,11 +463,11 @@ const automaticUpdate = (
 const userAction = (
   state: RightPanelStoreState,
   threadKey: string,
-  updater: (current: ThreadRightPanelState) => ThreadRightPanelState,
+  updater: PanelUpdater,
   closesView = false,
 ): Partial<RightPanelStoreState> => ({
-  ...updateThread(state, threadKey, (current) => {
-    const next = updater(current);
+  ...updateThread(state, threadKey, (current, lastViewed) => {
+    const next = updater(current, lastViewed);
     if (next === current) return current;
     const removedDevices = current.surfaces.filter(
       (surface) =>
@@ -454,7 +501,7 @@ const userAction = (
 const closeAction = (
   state: RightPanelStoreState,
   threadKey: string,
-  updater: (current: ThreadRightPanelState) => ThreadRightPanelState,
+  updater: PanelUpdater,
 ): Partial<RightPanelStoreState> => userAction(state, threadKey, updater, true);
 
 function normalizeRevealLine(line: number | undefined): number | null {
@@ -624,6 +671,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
         return true;
       },
       threadPanelVisibilityByThreadKey: {},
+      viewedSurfaceIdsByThreadKey: {},
       userActionRevisionByThreadKey: {},
       closeRevisionByThreadKey: {},
       getUserActionRevision: (ref) =>
@@ -738,11 +786,14 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
               (surface): surface is Extract<RightPanelSurface, { kind: "file" }> =>
                 surface.id === surfaceId && surface.kind === "file",
             );
-            const surface = fileSurface(
-              relativePath,
-              normalizeRevealLine(line),
-              (existing?.revealRequestId ?? 0) + 1,
+            const revealLine = normalizeRevealLine(line);
+            // The reader's place survives closing a tab. A new link must have a fresh
+            // request even when the tab that counted the previous requests is gone.
+            const previous = Math.max(
+              existing?.revealRequestId ?? 0,
+              revealLine === null ? 0 : state.getUserActionRevision(ref),
             );
+            const surface = fileSurface(relativePath, revealLine, previous + 1);
             return {
               ...current,
               isOpen: true,
@@ -809,7 +860,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
         ),
       closeTerminal: (ref, surfaceId, terminalId) =>
         set((state) =>
-          closeAction(state, scopedThreadKey(ref), (current) => {
+          closeAction(state, scopedThreadKey(ref), (current, lastViewed) => {
             const surface = current.surfaces.find(
               (entry) => entry.id === surfaceId && entry.kind === "terminal",
             );
@@ -818,15 +869,14 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             if (terminalIds.length === 0) {
               const index = current.surfaces.findIndex((entry) => entry.id === surfaceId);
               const surfaces = current.surfaces.filter((entry) => entry.id !== surfaceId);
-              const fallback = surfaces[Math.min(index, surfaces.length - 1)] ?? null;
+              const fallbackId =
+                lastViewed(surfaces) ?? surfaces[Math.min(index, surfaces.length - 1)]?.id ?? null;
               return {
                 ...current,
                 isOpen: surfaces.length > 0 && current.isOpen,
                 surfaces,
                 activeSurfaceId:
-                  current.activeSurfaceId === surfaceId
-                    ? (fallback?.id ?? null)
-                    : current.activeSurfaceId,
+                  current.activeSurfaceId === surfaceId ? fallbackId : current.activeSurfaceId,
               };
             }
             return {
@@ -864,7 +914,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
         ),
       closeSurface: (ref, surfaceId) =>
         set((state) =>
-          closeAction(state, scopedThreadKey(ref), (current) => {
+          closeAction(state, scopedThreadKey(ref), (current, lastViewed) => {
             const index = current.surfaces.findIndex((surface) => surface.id === surfaceId);
             if (index < 0) return current;
             const surfaces = current.surfaces.filter((surface) => surface.id !== surfaceId);
@@ -876,10 +926,10 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             if (current.activeSurfaceId !== surfaceId) {
               return next;
             }
-            const fallback = surfaces[Math.min(index, surfaces.length - 1)] ?? null;
             return {
               ...next,
-              activeSurfaceId: fallback?.id ?? null,
+              activeSurfaceId:
+                lastViewed(surfaces) ?? surfaces[Math.min(index, surfaces.length - 1)]?.id ?? null,
             };
           }),
         ),
@@ -934,7 +984,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
         ),
       reconcileBrowserSurfaces: (ref, tabIds, hiddenTabIds) => {
         const state = get();
-        const next = automaticUpdate(state, scopedThreadKey(ref), (current) => {
+        const next = automaticUpdate(state, scopedThreadKey(ref), (current, lastViewed) => {
           const validIds = new Set(tabIds.map((tabId) => `browser:${tabId}`));
           // Filtered in place so browser tabs keep the order the user dragged them into.
           const kept = current.surfaces.filter(
@@ -970,7 +1020,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             surfaces,
             activeSurfaceId: activeStillExists
               ? current.activeSurfaceId
-              : (fallbackBrowser?.id ?? surfaces[0]?.id ?? null),
+              : (lastViewed(surfaces) ?? fallbackBrowser?.id ?? surfaces[0]?.id ?? null),
           };
         });
         if (next.byThreadKey !== state.byThreadKey) set(next);
@@ -1068,7 +1118,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
     {
       name: RIGHT_PANEL_STORAGE_KEY,
       version: RIGHT_PANEL_STORAGE_VERSION,
-      storage: createJSONStorage(windowLayoutStorage),
+      storage: windowLayoutRecords(),
       partialize: (state) => ({
         byThreadKey: Object.fromEntries(
           Object.entries(state.byThreadKey).filter(

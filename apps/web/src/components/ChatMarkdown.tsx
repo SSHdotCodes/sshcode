@@ -86,6 +86,7 @@ import {
   classifyMarkdownImageSource,
   markdownImageSourceFragment,
 } from "@t3tools/client-runtime/markdown-images";
+import { resolveMediaSource } from "@t3tools/client-runtime/media-source";
 import { mediaFileReference, mediaUrlReference } from "@t3tools/client-runtime/media-reference";
 import { MISSING_FILE_ACCESS_MESSAGE } from "@t3tools/client-runtime/state/assets";
 import {
@@ -153,6 +154,8 @@ import { markdownImageGallery, markdownImageItems } from "./chat/markdownImageGa
 import { cancelDetachedImage } from "./media/cancelDetachedImage";
 import { MediaAudioPlayer } from "./media/MediaAudioPlayer";
 import { MediaVideoPlayer } from "./media/MediaVideoPlayer";
+import { imageDragTarget, MessageImageActions } from "./media/MessageImage";
+import { desktopMediaEnabled } from "./media/useDesktopMedia";
 import { MediaActions, type MediaActionSource } from "./media/MediaActions";
 import { resolveProtocolRelativeMediaUrl } from "./media/mediaContent";
 import { WorkspaceEntryTooltip } from "./chat/WorkspaceEntryIcon";
@@ -183,7 +186,9 @@ import {
 } from "../editorPreferences";
 import { openInEditorMenuLabel } from "../editorLabels";
 import { resolveDiffThemeName, type DiffThemeName } from "../lib/diffRendering";
+import { canCopyFile, copyLinkedFile } from "../lib/copyFile";
 import { LRUCache } from "../lib/lruCache";
+import { observeResize } from "../lib/observeResize";
 import { getSyntaxHighlighterPromise } from "../lib/syntaxHighlighting";
 import { GitHubIcon, HuggingFaceIcon } from "./Icons";
 import {
@@ -687,6 +692,12 @@ function copyTableToClipboard(table: HTMLTableElement, format: TableCopyFormat):
   return writeTextToClipboard(text, "table", html ? { "text/html": html } : undefined);
 }
 
+function releaseTableWidths(table: HTMLTableElement) {
+  for (const cell of table.tHead?.rows[0]?.cells ?? []) {
+    cell.style.removeProperty("min-width");
+  }
+}
+
 function MarkdownTable({ children, ...props }: React.ComponentProps<"table">) {
   const tableRef = useRef<HTMLTableElement | null>(null);
   const [expanded, setExpanded] = useState(readInitialWordWrapSetting);
@@ -703,7 +714,8 @@ function MarkdownTable({ children, ...props }: React.ComponentProps<"table">) {
     const table = tableRef.current;
     if (!table) return;
 
-    if (!expanded) {
+    // Preserve columns that fit. Pinning a wider table would keep it scrolling even with wrap on.
+    if (!expanded && table.clientWidth <= (table.parentElement?.clientWidth ?? 0)) {
       const rows = [...table.rows];
       const columnWidths = rows.reduce<number[]>((widths, row) => {
         [...row.cells].forEach((cell, columnIndex) => {
@@ -719,15 +731,24 @@ function MarkdownTable({ children, ...props }: React.ComponentProps<"table">) {
         cell.style.minWidth = `${columnWidths[columnIndex] ?? cell.getBoundingClientRect().width}px`;
       });
     } else {
-      // Only expanded cells need the measured widths. Keeping them after
-      // collapse makes a resized chat scroll through the old window's columns.
-      for (const cell of table.tHead?.rows[0]?.cells ?? []) {
-        cell.style.removeProperty("min-width");
-      }
+      releaseTableWidths(table);
     }
 
     setExpanded((value) => !value);
   }
+
+  // Only a manually expanded table with pinned columns needs to watch the pane.
+  useEffect(() => {
+    const table = tableRef.current;
+    const viewport = table?.parentElement;
+    if (!expanded || !viewport || !table?.tHead?.rows[0]?.cells[0]?.style.minWidth) return;
+    const stop = observeResize(viewport, () => {
+      if (table.clientWidth <= viewport.clientWidth) return;
+      stop();
+      releaseTableWidths(table);
+    });
+    return stop;
+  }, [expanded]);
 
   const handleCopy = useCallback(async (format: TableCopyFormat) => {
     const table = tableRef.current;
@@ -1564,7 +1585,7 @@ function ChatMarkdownImageFallback(props: {
 }
 
 const CHAT_MARKDOWN_IMAGE_FRAME_CLASS_NAME = cn(
-  "aspect-video w-full overflow-hidden bg-muted/60",
+  "aspect-video w-full overflow-hidden bg-muted/60 align-middle",
   CHAT_MARKDOWN_MEDIA_MAX_WIDTH_CLASS_NAME,
   CHAT_MARKDOWN_MEDIA_FRAME_CLASS_NAME,
 );
@@ -1599,6 +1620,7 @@ function ChatMarkdownImage(props: {
     | Omit<ComponentProps<"img">, "src" | "alt" | "className" | "style">
     | undefined;
   readonly actionsSource: MediaActionSource;
+  readonly revision?: string | undefined;
   readonly originalUrl?: string | undefined;
   readonly onImageExpand?: ((preview: ExpandedImagePreview) => void) | undefined;
 }) {
@@ -1655,7 +1677,7 @@ function ChatMarkdownImage(props: {
   }
   if (settled) {
     return (
-      <MediaActions source={props.actionsSource}>
+      <MessageImageActions key={props.revision} source={props.actionsSource}>
         <img
           {...props.imageProps}
           ref={markLoadedIfComplete}
@@ -1663,7 +1685,7 @@ function ChatMarkdownImage(props: {
           alt={props.alt}
           data-markdown-copy={props.copyMarkdown}
           decoding="async"
-          draggable={false}
+          draggable={desktopMediaEnabled()}
           className={cn(
             CHAT_MARKDOWN_IMAGE_SIZE_CLASS_NAME,
             props.className,
@@ -1673,7 +1695,7 @@ function ChatMarkdownImage(props: {
           {...expandableMarkdownImageProps(props.onImageExpand, props.alt)}
           {...imageEvents(src)}
         />
-      </MediaActions>
+      </MessageImageActions>
     );
   }
   if (!props.standalone) {
@@ -1891,6 +1913,7 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
     <ChatMarkdownImage
       key={JSON.stringify([props.environmentId, props.resource, props.srcFragment])}
       src={src}
+      revision={revision}
       sourceFailed={assetUrl._tag === "Failure" && fallbackSrc === undefined}
       unavailableDetail={
         assetUrl._tag === "Failure" &&
@@ -2330,6 +2353,9 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
           ? ([{ id: "open-in-browser", label: "Open in integrated browser" }] as const)
           : []),
         ...(onReveal && revealLabel ? ([{ id: "reveal", label: revealLabel }] as const) : []),
+        ...(threadRef && isAbsolutePath(iconPath) && canCopyFile(threadRef.environmentId)
+          ? ([{ id: "copy-file", label: "Copy file" }] as const)
+          : []),
         { id: "copy-relative", label: "Copy relative path" },
         { id: "copy-full", label: "Copy full path" },
       ] as const;
@@ -2353,6 +2379,10 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
           handleRevealInFileManager();
           return;
         }
+        if (clicked === "copy-file") {
+          if (threadRef) void copyLinkedFile({ ...threadRef, absolutePath: iconPath });
+          return;
+        }
         if (clicked === "copy-relative") {
           handleCopy(displayPath, "Relative path");
           return;
@@ -2373,6 +2403,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
       handleOpenInBrowser,
       handleOpenInEditor,
       handleRevealInFileManager,
+      iconPath,
       onOpenInBrowser,
       onOpenMedia,
       onOpen,
@@ -2380,6 +2411,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
       openInEditorMenuLabel,
       revealLabel,
       targetPath,
+      threadRef,
     ],
   );
 
@@ -2415,6 +2447,25 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
     canOpenInPanel,
   });
 
+  let anchor = <a href={href} />;
+  if (onOpenMedia && threadRef && desktopMediaEnabled()) {
+    const media = resolveMediaSource(href, {
+      threadId: threadRef.threadId,
+      resolvedFilePath: iconPath,
+    });
+    if (media?.access === "environment" && media.kind === "image") {
+      anchor = imageDragTarget(
+        {
+          kind: media.kind,
+          name: media.name,
+          src: null,
+          asset: { environmentId: threadRef.environmentId, resource: media.resource },
+        },
+        anchor,
+      );
+    }
+  }
+
   return (
     <Tooltip>
       <TooltipTrigger
@@ -2422,7 +2473,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
           hasPrimaryAction ? (
             <ContextChip
               kind="mention"
-              render={<a href={href} />}
+              render={anchor}
               data-markdown-file-link
               data-markdown-copy={copyMarkdown}
               onClick={(event) => {
@@ -3643,6 +3694,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
         kind,
         name: altText || kind,
         src: mediaSrc,
+        ...(environmentId ? { environmentId } : {}),
         ...(reference ? { reference } : {}),
       };
       if (kind === "audio") {

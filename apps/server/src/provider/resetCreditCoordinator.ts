@@ -2,9 +2,8 @@
  * Redeeming a reset credit is an account-level action: instances that share
  * the directory holding a provider's login share the credit, so their
  * redemptions must serialise on that directory, not the instance. This
- * service keeps one lock and one pending idempotency key per account key so
- * overlapping confirmations from any instance queue rather than spending two
- * credits, and a retry after a timeout re-sends the same attempt.
+ * service shares one outcome across overlapping confirmations. A retry after
+ * a timeout re-sends the same attempt.
  *
  * @module provider/resetCreditCoordinator
  */
@@ -14,12 +13,12 @@ import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type * as PlatformError from "effect/PlatformError";
-import * as Ref from "effect/Ref";
 import * as Semaphore from "effect/Semaphore";
 
 interface AccountRedemptionState {
   readonly lock: Semaphore.Semaphore;
-  readonly pendingKey: Ref.Ref<string | null>;
+  pendingKey: string | null;
+  outcome?: ProviderConsumeResetCreditOutcome;
 }
 
 export class ResetCreditCoordinator extends Context.Service<
@@ -43,40 +42,30 @@ export class ResetCreditCoordinator extends Context.Service<
 /** @public Service construction is part of the canonical Effect module API. */
 export const make = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
-  const statesRef = yield* Ref.make<ReadonlyMap<string, AccountRedemptionState>>(new Map());
-
-  // Get-or-create through one Ref.modify so two first redemptions for the
-  // same account cannot each install their own lock.
-  const stateFor = Effect.fn("ResetCreditCoordinator.stateFor")(function* (accountKey: string) {
-    const existing = (yield* Ref.get(statesRef)).get(accountKey);
-    if (existing) return existing;
-    const candidate = {
-      lock: yield* Semaphore.make(1),
-      pendingKey: yield* Ref.make<string | null>(null),
-    };
-    return yield* Ref.modify(statesRef, (states) => {
-      const current = states.get(accountKey);
-      if (current) return [current, states] as const;
-      const next = new Map(states);
-      next.set(accountKey, candidate);
-      return [candidate, next] as const;
-    });
-  });
+  const pending = new Map<string, AccountRedemptionState>();
 
   const redeem: ResetCreditCoordinator["Service"]["redeem"] = (accountKey, consume, isSettled) =>
     Effect.gen(function* () {
-      const state = yield* stateFor(accountKey);
-      return yield* state.lock.withPermits(1)(
+      // Capture the same attempt before waiting. Only a caller arriving after the answer
+      // can start a new redemption.
+      const state: AccountRedemptionState = pending.get(accountKey) ?? {
+        lock: Semaphore.makeUnsafe(1),
+        pendingKey: null,
+      };
+      pending.set(accountKey, state);
+      return yield* state.lock.withPermit(
         Effect.gen(function* () {
-          const existing = yield* Ref.get(state.pendingKey);
-          const idempotencyKey = existing ?? (yield* crypto.randomUUIDv4());
-          yield* Ref.set(state.pendingKey, idempotencyKey);
-          const outcome = yield* consume(idempotencyKey).pipe(
+          if (state.outcome !== undefined) return state.outcome;
+          state.pendingKey ??= yield* crypto.randomUUIDv4();
+          const outcome = yield* consume(state.pendingKey).pipe(
             Effect.tapError((error) =>
-              isSettled?.(error) ? Ref.set(state.pendingKey, null) : Effect.void,
+              Effect.sync(() => {
+                if (isSettled?.(error)) state.pendingKey = null;
+              }),
             ),
           );
-          yield* Ref.set(state.pendingKey, null);
+          state.outcome = outcome;
+          pending.delete(accountKey);
           return outcome;
         }),
       );

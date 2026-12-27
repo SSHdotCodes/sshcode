@@ -22,6 +22,7 @@ import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Semaphore from "effect/Semaphore";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { compareSemverVersions } from "@t3tools/shared/semver";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { envTrampoline, supportsEnvChdir } from "@t3tools/shared/envTrampoline";
 import { agentInstallCommand } from "@t3tools/shared/agentInstallCommands";
@@ -261,6 +262,26 @@ function missingClaudePlanUsage(account: ClaudeCapabilitiesProbe): boolean {
     !usesClaudeApiKey(account.apiKeySource) &&
     normalizeClaudeAuthMethod(account.tokenSource) !== "apiKey"
   );
+}
+
+/** The CLI repeats an answer of the plan endpoint for a minute before it asks again. */
+const CLAUDE_USAGE_REPEATED_MS = 60_000;
+
+/**
+ * Dates plan usage by when the CLI read it. When the endpoint refuses (too many requests) or
+ * cannot be reached, the CLI answers with the copy it saved, up to a day old, and does not say
+ * so. Dated by the question, that copy would replace what replies have told since.
+ */
+export function withClaudeUsageTime(
+  probe: ClaudeCapabilitiesProbe,
+  savedAt: number | undefined,
+): ClaudeCapabilitiesProbe {
+  if (savedAt === undefined || !probe.usageCheckedAt || !probe.usage?.rate_limits) return probe;
+  const age = Date.parse(probe.usageCheckedAt) - savedAt;
+  if (age <= 0 || (hasFreshClaudePlanUsage(probe.usage) && age > CLAUDE_USAGE_REPEATED_MS)) {
+    return probe;
+  }
+  return { ...probe, usageCheckedAt: DateTime.formatIso(DateTime.makeUnsafe(savedAt)) };
 }
 
 /**
@@ -818,6 +839,18 @@ export const makeClaudeVersionReader = Effect.fn("makeClaudeVersionReader")(func
     return probe;
   });
 });
+
+/** The first version seen to know `--allow-account-switch`. An older one ends on an option it does not know. */
+const ACCOUNT_SWITCH_VERSION = "2.1.358";
+
+/** Whether this Claude takes a chat over from another account when told to. */
+export const claudeTakesOverChats = (probe: ClaudeVersionProbe): boolean => {
+  if (Result.isFailure(probe) || Option.isNone(probe.success)) return false;
+  // What a run that failed prints can name another program's version.
+  const { code, stdout } = probe.success.value;
+  const version = code === 0 ? parseGenericCliVersion(stdout) : null;
+  return version !== null && compareSemverVersions(version, ACCOUNT_SWITCH_VERSION) >= 0;
+};
 
 /** How long a workspace's command list is reused. Restart agent session rescans it sooner. */
 const WORKSPACE_COMMANDS_TTL = Duration.minutes(30);

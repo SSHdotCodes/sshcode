@@ -7,6 +7,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import { useRef, useState } from "react";
 
 import { cn } from "../../lib/utils";
+import { displayLabelsAtom } from "../../state/environmentLabels";
 import { environmentPresentations } from "../../state/presentation";
 import { serverEnvironment } from "../../state/server";
 import { environmentSession, readEnvironmentScope } from "../../state/session";
@@ -60,7 +61,7 @@ const priceTargetsAtom = Atom.make((get): readonly UsagePriceTarget[] =>
             : "denied";
     return {
       environmentId,
-      label: environment.entry.target.label,
+      label: get(displayLabelsAtom).get(environmentId) ?? environment.entry.target.label,
       prices: settings?.usagePriceOverrides ?? null,
       aliases:
         environment.serverConfig?.environment.capabilities.usageModelAliases === true

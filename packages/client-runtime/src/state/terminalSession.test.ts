@@ -5,6 +5,7 @@ import { EnvironmentId, TerminalSessionSnapshot, ThreadId } from "@t3tools/contr
 import {
   applyTerminalAttachStreamEvent,
   applyTerminalMetadataStreamEvent,
+  terminalListServerStart,
   combineTerminalSessionState,
   DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
   EMPTY_TERMINAL_BUFFER_STATE,
@@ -66,6 +67,41 @@ describe("terminal session reducers", () => {
       status: "error",
       error: "Terminal disconnected.",
       version: 1,
+    });
+  });
+
+  it("keeps the exit result from the attach stream until a new shell starts", () => {
+    const failed = applyTerminalAttachStreamEvent(EMPTY_TERMINAL_BUFFER_STATE, {
+      type: "exited",
+      threadId: TARGET.threadId,
+      terminalId: TARGET.terminalId,
+      exitCode: 7,
+      exitSignal: null,
+    });
+    expect(combineTerminalSessionState(null, failed)).toMatchObject({
+      status: "exited",
+      exitCode: 7,
+      exitSignal: null,
+    });
+    const attached = applyTerminalAttachStreamEvent(EMPTY_TERMINAL_BUFFER_STATE, {
+      type: "snapshot",
+      snapshot: { ...BASE_SNAPSHOT, status: "exited", pid: null, exitCode: 0, exitSignal: 15 },
+    });
+    expect(combineTerminalSessionState(null, attached)).toMatchObject({
+      status: "exited",
+      exitCode: 0,
+      exitSignal: 15,
+    });
+    const restarted = applyTerminalAttachStreamEvent(attached, {
+      type: "restarted",
+      threadId: TARGET.threadId,
+      terminalId: TARGET.terminalId,
+      snapshot: BASE_SNAPSHOT,
+    });
+    expect(combineTerminalSessionState(null, restarted)).toMatchObject({
+      status: "running",
+      exitCode: null,
+      exitSignal: null,
     });
   });
 
@@ -147,6 +183,15 @@ describe("terminal session reducers", () => {
     expect(snapshot).toMatchObject({ status: "running", lifecycleVersion: 0 });
   });
 
+  it("resets output without replacing the shell when a slow client catches up", () => {
+    const event = { type: "snapshot" as const, snapshot: { ...BASE_SNAPSHOT, shellId: "shell" } };
+    const initial = applyTerminalAttachStreamEvent(nextTerminalAttachSeedState(), event);
+    const current = applyTerminalAttachStreamEvent(initial, event);
+    expect(current.output.resetVersion).toBe(initial.output.resetVersion + 1);
+    expect(current.shellId).toBe("shell");
+    expect(current.lifecycleVersion).toBe(initial.lifecycleVersion);
+  });
+
   it("advances the lifecycle for a live started snapshot", () => {
     const initial = applyTerminalAttachStreamEvent(EMPTY_TERMINAL_BUFFER_STATE, {
       type: "snapshot",
@@ -211,6 +256,52 @@ describe("terminal session reducers", () => {
     expect(updated).toHaveLength(1);
     expect(updated[0]?.hasRunningSubprocess).toBe(true);
     expect(removed).toEqual([]);
+    expect(terminalListServerStart(removed)).toBeNull();
+  });
+
+  it("says which start of the server a list of terminals is from", () => {
+    const list = (serverStart?: string) => ({
+      type: "snapshot" as const,
+      terminals: [],
+      ...(serverStart === undefined ? {} : { serverStart }),
+    });
+    const first = applyTerminalMetadataStreamEvent([], list("start-1"));
+    const removed = applyTerminalMetadataStreamEvent(first, {
+      type: "remove",
+      threadId: TARGET.threadId,
+      terminalId: TARGET.terminalId,
+    });
+    expect(terminalListServerStart(removed)).toBe("start-1");
+    const afterRestart = applyTerminalMetadataStreamEvent(removed, list("start-2"));
+    expect(terminalListServerStart(afterRestart)).toBe("start-2");
+    // An older server does not say, and must not inherit what a newer one said.
+    expect(
+      terminalListServerStart(applyTerminalMetadataStreamEvent(afterRestart, list())),
+    ).toBeNull();
+  });
+
+  it("keeps the grid and modes before the retained tail through snapshot, eviction and clear", () => {
+    const mark = "\x1b]7770;36;28\x07";
+    const modes = "\x1b[?2004h";
+    const history = "\x1b]7770;98;32\x07" + modes + "past" + mark + "line";
+    for (let cap = 4; cap <= 4 + mark.length; cap++) {
+      let state = applyTerminalAttachStreamEvent(
+        EMPTY_TERMINAL_BUFFER_STATE,
+        { type: "snapshot", snapshot: { ...BASE_SNAPSHOT, history } },
+        cap,
+      );
+      expect(terminalOutputText(state.output)).toBe(
+        cap === 4 ? mark + modes + "line" : "\x1b]7770;98;32\x07" + modes + mark + "line",
+      );
+      for (const data of "abcdefghijklmnopqrst") {
+        state = applyTerminalAttachStreamEvent(state, { type: "output", ...TARGET, data }, cap);
+      }
+      expect(terminalOutputText(state.output)).toBe(
+        mark + modes + "abcdefghijklmnopqrst".slice(-cap),
+      );
+      const cleared = applyTerminalAttachStreamEvent(state, { type: "cleared", ...TARGET }, cap);
+      expect(terminalOutputText(cleared.output)).toBe(mark + modes);
+    }
   });
 
   it("caps retained output by UTF-8 byte length", () => {

@@ -16,10 +16,14 @@ import * as NodePath from "node:path";
 // another copy behind. The backend inherits APPIMAGE, so this covers it too.
 try {
   if (!process.env.APPIMAGE) {
+    const xdgCacheHome = process.env.XDG_CACHE_HOME;
     const cacheRoot =
       // oxlint-disable-next-line t3code/no-global-process-runtime -- Loads before any Effect runtime.
       process.platform === "linux"
-        ? process.env.XDG_CACHE_HOME || NodePath.join(NodeOS.homedir(), ".cache")
+        ? // The XDG spec ignores relative paths.
+          xdgCacheHome && NodePath.isAbsolute(xdgCacheHome)
+          ? xdgCacheHome
+          : NodePath.join(NodeOS.homedir(), ".cache")
         : NodeOS.tmpdir();
     NodeModule.enableCompileCache(NodePath.join(cacheRoot, "sshcode-shared", "compile-cache"));
   }

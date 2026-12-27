@@ -460,14 +460,21 @@ describe("SSHCode browser profile pairing", () => {
       m.set(sample("incoming"));
       await m.merge();
       await v.get(await m.box());
-      await vi.waitFor(() => expect(v.jar.get("auth")?.value).toBe("incoming"), { timeout: 3000 });
+      // macOS can report the new file seconds late, or drop a report: put it down again meanwhile.
+      const packet = await m.box();
+      const arrived = () => v.jar.get("auth")?.value === "incoming";
+      for (let wait = 0; wait < 6 && !arrived(); wait++) {
+        if (wait > 0) await v.get(packet);
+        await vi.waitUntil(arrived, { timeout: 5_000 }).catch(() => undefined);
+      }
+      expect(arrived()).toBe(true);
     } finally {
       session.close();
       // The browser applies changes before the durable outbox rename.
       await v.merge();
     }
     expect(read.mock.calls.length).toBeLessThanOrEqual(3);
-  });
+  }, 40_000);
 });
 
 describe("Mac agent browser imports", () => {

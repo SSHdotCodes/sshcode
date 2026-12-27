@@ -15,6 +15,8 @@ const state = vi.hoisted(() => ({
   update: vi.fn(),
   updateShared: vi.fn(),
   confirm: vi.fn(),
+  setTheme: vi.fn(),
+  storedTheme: "system",
 }));
 
 vi.mock("react", async (importOriginal) => {
@@ -61,12 +63,12 @@ vi.mock("../../hooks/useTheme", async (importOriginal) => ({
     theme: "system",
     followSystem: true,
     themeHalves: null,
-    setTheme: vi.fn(),
+    setTheme: state.setTheme,
     setFollowSystem: vi.fn(),
     setThemeHalf: vi.fn(),
     clearThemeHalves: vi.fn(),
   }),
-  readThemePreference: () => "system",
+  readThemePreference: () => state.storedTheme,
   readThemeHalves: () => null,
   readAppearanceModePreference: () => "system",
 }));
@@ -89,10 +91,51 @@ beforeEach(() => {
   state.settings = { ...DEFAULT_UNIFIED_SETTINGS };
   state.other = null;
   state.scope = "all";
+  state.storedTheme = "system";
+  state.setTheme.mockReturnValue(true);
   state.confirm.mockResolvedValue(true);
 });
 
 describe("restoring V2 settings", () => {
+  it.each([
+    ["planModeEnabled", true, "Plan mode (legacy)"],
+    ["legacySidebarEnabled", true, "Sidebar (legacy)"],
+    ["sidebarThreadSortOrder", "created_at", "Sort chats"],
+    ["redesignEnabled", true, "New design"],
+    ["casualVoice", true, "Casual voice"],
+    ["fontSmoothing", false, "Font smoothing"],
+  ] as const)("offers to restore %s on its own", async (key, value, label) => {
+    state.settings = { ...DEFAULT_UNIFIED_SETTINGS, [key]: value };
+    hooks.beginRender();
+    const restore = useSettingsRestore();
+    expect(restore.changedSettingLabels).toEqual([label]);
+    await restore.restoreDefaults();
+    expect(state.update).toHaveBeenCalledExactlyOnceWith({ [key]: DEFAULT_UNIFIED_SETTINGS[key] });
+  });
+
+  it("leaves a new theme and backdrop alone while confirming a different reset", async () => {
+    state.scope = "project";
+    state.settings = { ...DEFAULT_UNIFIED_SETTINGS, contextWindowMeterEnabled: true };
+    hooks.beginRender();
+    const restore = useSettingsRestore();
+    expect(restore.changedSettingLabels).toEqual(["Context window indicator"]);
+    const answer = restore.restoreDefaults();
+    state.storedTheme = "dark";
+    state.settings = { ...state.settings, chatBackdropEnabled: true };
+    await answer;
+    expect(state.setTheme).not.toHaveBeenCalled();
+    expect(state.update).toHaveBeenCalledExactlyOnceWith({ contextWindowMeterEnabled: false });
+  });
+
+  it("keeps computer settings out of a device-only reset", async () => {
+    state.settings = { ...DEFAULT_UNIFIED_SETTINGS, wordWrap: !DEFAULT_UNIFIED_SETTINGS.wordWrap };
+    hooks.beginRender();
+    await useSettingsRestore().restoreDefaults();
+    expect(state.update).toHaveBeenCalledExactlyOnceWith({
+      wordWrap: DEFAULT_UNIFIED_SETTINGS.wordWrap,
+    });
+  });
+
   it.each([
     ["chatBackdropEnabled", "Chat backdrop"],
     ["persistComposerContextStrip", "Composer context"],

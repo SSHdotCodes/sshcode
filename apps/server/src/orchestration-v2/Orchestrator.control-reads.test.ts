@@ -406,8 +406,6 @@ it.effect(
         (yield* projections.getThreadRecords(threadId, ["runs"])).runs.at(-1)?.status,
         "cancelled",
       );
-      yield* sql`DELETE FROM orchestration_v2_projection_run_attempts WHERE attempt_id = 'old-attempt'`;
-      yield* sql`DELETE FROM orchestration_v2_projection_subagents WHERE subagent_id = 'old-child'`;
       const outbox = yield* EffectOutbox.EffectOutboxV2;
       assert.isTrue(
         (yield* outbox.listByCommandId(CommandId.make("archive-with-old-history"))).some(
@@ -419,6 +417,8 @@ it.effect(
         commandId: CommandId.make("delete-with-old-history"),
         threadId,
       });
+      yield* sql`DELETE FROM orchestration_v2_projection_run_attempts WHERE attempt_id = 'old-attempt'`;
+      yield* sql`DELETE FROM orchestration_v2_projection_subagents WHERE subagent_id = 'old-child'`;
       assert.isNotNull((yield* projections.getThread(threadId)).deletedAt);
       assert.isTrue(
         (yield* outbox.listByCommandId(CommandId.make("delete-with-old-history"))).some(
@@ -2244,6 +2244,70 @@ it.effect("a subagent resumed after a restart keeps the time it first started", 
     assert.deepEqual(
       (yield* projections.getSubagentActivityState(childId)).map(({ run }) => run?.id),
       [later.id],
+    );
+    const applyTask = (id: string, payload: typeof task) =>
+      projections.apply({
+        type: "subagent.updated",
+        id: EventId.make(id),
+        threadId: parentId,
+        occurredAt: finishedAt,
+        payload,
+      });
+    const done = { ...task, status: "completed" as const, result: "Done", completedAt: finishedAt };
+    const shown = {
+      runId: later.id,
+      status: "running" as const,
+      startedAt: DateTime.toEpochMillis(later.startedAt),
+      completedAt: null,
+      result: null,
+    };
+    yield* applyTask("shown:resumed-subagent", { ...done, childActivity: shown });
+
+    // It stays on the card, also when the clock is set back while it works.
+    yield* applyRun({ ...later, status: "completed", completedAt: now });
+    assert.deepEqual(
+      (yield* projections.getSubagentActivityState(childId)).map(({ run }) => run?.status),
+      ["completed"],
+    );
+
+    // The lead's next assignment starts at an earlier time than the first, and is the newest.
+    const next = {
+      ...later,
+      id: RunId.make("next-assignment"),
+      ordinal: later.ordinal + 1,
+      delegatedTaskId: NodeId.make("next-assignment"),
+      status: "completed" as const,
+      requestedAt: DateTime.subtract(now, { hours: 1 }),
+      completedAt: DateTime.subtract(now, { minutes: 50 }),
+    };
+    yield* applyRun(next);
+    yield* applyTask("next:resumed-subagent", {
+      ...done,
+      id: next.delegatedTaskId,
+      startedAt: next.requestedAt,
+      completedAt: next.completedAt,
+    });
+    assert.deepEqual(
+      (yield* projections.getSubagentActivityState(childId)).map(({ task: { id }, run }) => [
+        id,
+        run?.id,
+      ]),
+      [[task.id, undefined]],
+      "only the first card's old activity goes",
+    );
+    const owner = {
+      ...later,
+      id: RunId.make("asked-after-next"),
+      userMessageId: MessageId.make("asked-after-next"),
+      ordinal: next.ordinal + 1,
+      requestedAt: DateTime.subtract(now, { hours: 2 }),
+    };
+    yield* applyRun(owner);
+    assert.deepEqual(
+      (yield* projections.getSubagentActivityState(childId))
+        .filter(({ run }) => run !== undefined)
+        .map(({ task: { id }, run }) => [id, run?.id]),
+      [[next.delegatedTaskId, owner.id]],
     );
   }).pipe(Effect.provide(layerTest)),
 );

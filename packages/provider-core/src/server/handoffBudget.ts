@@ -652,13 +652,17 @@ export function selectHistory(input: {
   };
 }
 
+// Shared by every source of a combined handoff. Standalone summaries also carry it.
+export const HANDOFF_RECOVERY =
+  'Only if needed, find omitted work with t3_thread_read({threadId:"<source thread>",view:"activity",query:"<words>"}), then read it by itemId, with textOffset=nextTextOffset until null. Complete items below need no read. Run and item IDs refer to history.';
+
 export function handoffCoverage(input: {
   readonly threadId: string;
   readonly coveredRunOrdinals: OrchestrationV2ContextHandoff["coveredRunOrdinals"];
 }): string {
   return [
-    `Provider context handoff. Thread: ${input.threadId}. Covered app runs: ${input.coveredRunOrdinals.from}-${input.coveredRunOrdinals.to}.`,
-    `Recover an omitted item only when the request needs it: find it with t3_thread_read({threadId:"${input.threadId}",view:"activity",query:"<words>"}), then read it by itemId, with textOffset=nextTextOffset until null. Items included below need no read. Run/item IDs identify historical activity; no foreign tool calls are replayed.`,
+    `Source thread: ${input.threadId}. Runs: ${input.coveredRunOrdinals.from}-${input.coveredRunOrdinals.to}.`,
+    HANDOFF_RECOVERY,
   ].join("\n");
 }
 

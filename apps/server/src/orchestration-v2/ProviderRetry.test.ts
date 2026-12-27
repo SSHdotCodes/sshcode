@@ -1,3 +1,6 @@
+import * as NodeDns from "node:dns";
+import { vi } from "vite-plus/test";
+import { InternetReach, ProviderReach } from "../provider/internetReach.ts";
 import { interruptThreadTurn } from "../../../../packages/client-runtime/src/operations/commands.ts";
 import {
   AVAILABLE_CONNECTION_STATE,
@@ -60,9 +63,15 @@ import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as TeamBoard from "../teamBoard/TeamBoard.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
-import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { nextAutomaticProviderRetry } from "./ProviderRetry.ts";
-import { providerRetryCommand, sweep } from "./ProviderRetryWorker.ts";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { waitsForInternet } from "./DelegatedTaskProgress.ts";
+import {
+  makeReachesProvider,
+  nextAutomaticProviderRetry,
+  retryAfterProviderFailure,
+} from "./ProviderRetry.ts";
+import { providerRetryCommand, sweep, uncertainRequest } from "./ProviderRetryWorker.ts";
+import { withUnreadMessages } from "./MidTurnMessageReplay.ts";
 import { signInResumeCommand } from "./SignInRecoveryWorker.ts";
 import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
 import { automaticProviderRetryPresentation } from "@t3tools/shared/orchestrationV2ThreadError";
@@ -92,22 +101,25 @@ const adapter = {
   openSession: () => Effect.die("Retry scheduling must not call a real provider"),
 } as ProviderAdapter.ProviderAdapterV2["Service"];
 const database = SqlitePersistence.layerMemory;
-const layerTest = ThreadManagement.layer.pipe(
-  Layer.provideMerge(
-    Layer.mergeAll(
-      database,
-      ProjectionStore.layer.pipe(Layer.provide(database)),
-      EffectOutbox.layer.pipe(Layer.provide(database)),
-      ProviderReplayHarness.layerWithRegistry(
-        { name: "automatic-provider-retry" },
-        ProviderAdapterRegistry.layerFromAdapters([adapter]),
-        { databaseLayer: database, runEffectWorker: false },
+const testRuntime = (runContinuationWorker: boolean) =>
+  ThreadManagement.layer.pipe(
+    Layer.provideMerge(
+      Layer.mergeAll(
+        database,
+        ProjectionStore.layer.pipe(Layer.provide(database)),
+        EffectOutbox.layer.pipe(Layer.provide(database)),
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "automatic-provider-retry" },
+          ProviderAdapterRegistry.layerFromAdapters([adapter]),
+          { databaseLayer: database, runEffectWorker: false, runContinuationWorker },
+        ),
       ),
     ),
-  ),
-  Layer.provideMerge(ServerSettings.layerTest()),
-  Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(database))),
-);
+    Layer.provideMerge(ServerSettings.layerTest()),
+    Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(database))),
+  );
+
+const layerTest = testRuntime(false);
 
 const send = (threadId: ThreadId, text: string, queued = false, sender?: ThreadId) =>
   Effect.gen(function* () {
@@ -137,6 +149,7 @@ const seedFailedRun = (
   terminalFailure = failure,
   restart = false,
   sender?: ThreadId,
+  text = "Do the work.",
 ) =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -157,7 +170,7 @@ const seedFailedRun = (
       createdBy: "user",
       creationSource: "web",
     });
-    yield* send(threadId, "Do the work.", false, sender);
+    yield* send(threadId, text, false, sender);
     if (queue) yield* send(threadId, "Keep this queued steer.", true);
     if (restart) {
       yield* send(threadId, "Second queued message", true);
@@ -364,34 +377,40 @@ it.effect.each(["the chat", "the cut turn"] as const)(
     }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("an interrupt that a restart's continuation overtook reaches that continuation", () =>
-  Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const { source, threadId } = yield* seedFailedRun("overtaken", false, failure, true);
-    // The interrupt was meant for the cut turn, read just before its continuation was saved.
-    yield* orchestrator.dispatch({
-      type: "provider-retry.cancel",
-      commandId: CommandId.make("overtaken:cancel"),
-      threadId,
-      runId: source.id,
-    });
-    yield* send(threadId, "Go on.");
-    const recovery = yield* ProviderRuntimeRecovery.make.pipe(Effect.provide(IdAllocator.layer));
-    yield* recovery.reconcile("shutdown");
-    const read = orchestrator.getThreadProjection(threadId);
-    const cut = (yield* read).runs.findLast((run) => run.status === "cancelled")!;
-    yield* continueRestartedRun({ threadId, sourceRunId: cut.id });
-    yield* orchestrator.dispatch({
-      type: "run.interrupt",
-      commandId: CommandId.make("overtaken:interrupt"),
-      threadId,
-      runId: cut.id,
-    });
-    assert.equal(
-      (yield* read).runs.find((run) => run.restartContinuationOfRunId === cut.id)?.status,
-      "interrupted",
-    );
-  }).pipe(Effect.provide(layerTest)),
+it.effect.each([
+  ["an agent's interrupt", false],
+  ["a person's Stop", true],
+] as const)(
+  "%s that a restart's continuation overtook reaches that continuation",
+  ([, holdQueue]) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { source, threadId } = yield* seedFailedRun("overtaken", false, failure, true);
+      // The interrupt was meant for the cut turn, read just before its continuation was saved.
+      yield* orchestrator.dispatch({
+        type: "provider-retry.cancel",
+        commandId: CommandId.make("overtaken:cancel"),
+        threadId,
+        runId: source.id,
+      });
+      yield* send(threadId, "Go on.");
+      const recovery = yield* ProviderRuntimeRecovery.make.pipe(Effect.provide(IdAllocator.layer));
+      yield* recovery.reconcile("shutdown");
+      const read = orchestrator.getThreadProjection(threadId);
+      const cut = (yield* read).runs.findLast((run) => run.status === "cancelled")!;
+      yield* continueRestartedRun({ threadId, sourceRunId: cut.id });
+      yield* orchestrator.dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make("overtaken:interrupt"),
+        threadId,
+        runId: cut.id,
+        ...(holdQueue ? { holdQueue } : {}),
+      });
+      assert.equal(
+        (yield* read).runs.find((run) => run.restartContinuationOfRunId === cut.id)?.status,
+        "interrupted",
+      );
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect.each(["the chat", "the limited turn"] as const)(
@@ -427,6 +446,40 @@ it.effect.each(["the chat", "the limited turn"] as const)(
         yield* TestClock.adjust(wait);
         assert.isNull(yield* next);
       }
+      assert.equal(
+        (yield* interrupt("again")).type,
+        target === "the chat" ? "no_active_run" : "already_terminal",
+      );
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each(["the chat", "the failed turn"] as const)(
+  "an agent that interrupts %s after a sign-out keeps it stopped once the account works again",
+  (target) =>
+    Effect.gen(function* () {
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const { source, threadId } = yield* seedFailedRun(
+        "agent-sign-in",
+        false,
+        makeProviderFailure({ class: "authentication_error", message: "Signed out." }),
+      );
+      const stops = projections.getSignedOutStops({
+        since: DateTime.subtract(yield* DateTime.now, { hours: 1 }),
+        failureClass: "authentication_error",
+      });
+      assert.lengthOf(yield* stops, 1);
+      const interrupt = (key: string) =>
+        threads.interruptThread({
+          projectId: ProjectId.make("project:automatic-provider-retry"),
+          commandId: CommandId.make(`agent-sign-in:${key}`),
+          threadId,
+          ...(target === "the chat" ? {} : { runId: source.id }),
+        });
+      const interrupted = yield* interrupt("first");
+      assert.equal(interrupted.type, "interrupt_requested");
+      assert.equal(interrupted.type === "interrupt_requested" && interrupted.run.id, source.id);
+      assert.lengthOf(yield* stops, 0);
       assert.equal(
         (yield* interrupt("again")).type,
         target === "the chat" ? "no_active_run" : "already_terminal",
@@ -836,6 +889,27 @@ it.effect(
       assert.equal(after.runs[2]?.status, "starting");
       assert.equal(after.runs[1]?.status, "completed");
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a retry sweep leaves the chat of a cancelled retry unread", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const stopped = yield* seedFailedRun("stopped");
+    const due = yield* seedFailedRun("due");
+    yield* orchestrator.dispatch({
+      type: "provider-retry.cancel",
+      commandId: CommandId.make("cancel:stopped"),
+      threadId: stopped.threadId,
+      runId: stopped.source.id,
+    });
+    // Parsing unrelated chat metadata would fail the sweep before the due retry.
+    yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = '{broken'
+      WHERE thread_id = ${stopped.threadId}`;
+    yield* TestClock.adjust("5 seconds");
+    yield* sweep();
+    assert.lengthOf((yield* orchestrator.getThreadProjection(due.threadId)).runs, 2);
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect(
@@ -2163,20 +2237,641 @@ it.effect.each(["stop", "expires"] as const)("offline retry %s", (action) =>
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("resumes partial provider work without replaying its prompt or completed tools", () =>
+it.effect("an outage starting during ordinary provider backoff spends no attempts", () =>
+  Effect.gen(function* () {
+    const { threadId } = yield* seedFailedRun("provider-then-offline");
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    yield* TestClock.adjust("10 seconds");
+    yield* sweep(() => Effect.succeed(false)).pipe(
+      Effect.provideService(InternetReach, Effect.succeed(false)),
+    );
+    assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 1);
+    yield* sweep().pipe(Effect.provideService(InternetReach, Effect.succeed(true)));
+    assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 2);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("two sweeps share a provider lookup still blocked after its timeout", () =>
+  Effect.gen(function* () {
+    const { source } = yield* seedFailedRun("offline-dns", false, networkFailure);
+    yield* TestClock.adjust("5 seconds");
+    const check = sweep().pipe(
+      Effect.provide(
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getProviderRetryCandidates: () => Effect.succeed([source]),
+        }),
+      ),
+    );
+    const callback = vi
+      .spyOn(process.getBuiltinModule("node:dns"), "lookup")
+      .mockImplementation(() => {});
+    const promise = vi
+      .spyOn(NodeDns.promises, "lookup")
+      .mockImplementation(() => new Promise(() => {}));
+    try {
+      for (let i = 0; i < 2; i++) {
+        const checking = yield* Effect.forkChild(check, { startImmediately: true });
+        yield* TestClock.adjust("5 seconds");
+        yield* Fiber.join(checking);
+      }
+      assert.equal(callback.mock.calls.length + promise.mock.calls.length, 1);
+    } finally {
+      callback.mockRestore();
+      promise.mockRestore();
+    }
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a six-hour outage across restart costs no retries and two sweeps resume only once", () =>
+  Effect.gen(function* () {
+    const { threadId, source } = yield* seedFailedRun(
+      "offline-restart",
+      false,
+      makeProviderFailure({ class: "provider_error", message: "getaddrinfo ENOTFOUND" }),
+    );
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const offline = sweep(() => Effect.succeed(false)).pipe(
+      Effect.provideService(InternetReach, Effect.succeed(false)),
+    );
+    yield* TestClock.adjust("5 seconds");
+    yield* offline;
+    const recovery = yield* ProviderRuntimeRecovery.make.pipe(Effect.provide(IdAllocator.layer));
+    yield* recovery.reconcile("startup");
+    yield* TestClock.adjust("6 hours");
+    yield* offline.pipe(Effect.provide(ProjectionStore.layer));
+    const waiting = yield* orchestrator.getThreadProjection(threadId);
+    assert.lengthOf(waiting.runs, 1);
+    assert.deepEqual(waiting.runs[0]?.automaticProviderRetry, source.automaticProviderRetry);
+    const online = sweep(() => Effect.succeed(true)).pipe(
+      Effect.provideService(InternetReach, Effect.succeed(true)),
+    );
+    yield* Effect.all([online, online], { concurrency: 2 });
+    const after = yield* orchestrator.getThreadProjection(threadId);
+    assert.lengthOf(after.runs, 2);
+    assert.equal(after.runs[1]?.providerRetryContinuationOfRunId, source.id);
+    assert.equal(after.runs[1]?.automaticProviderRetry?.attempt, 1);
+    assert.equal(after.runs[1]?.providerThreadId, source.providerThreadId);
+    assert.lengthOf(after.messages, 2);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a network that lets only the chat's own provider through does not hold it back", () =>
+  Effect.gen(function* () {
+    const { threadId } = yield* seedFailedRun("vpn", false, networkFailure);
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const probed: Array<string> = [];
+    yield* TestClock.adjust("5 seconds");
+    yield* sweep((host) => Effect.sync(() => probed.push(host) > 0)).pipe(
+      Effect.provideService(InternetReach, Effect.succeed(false)),
+    );
+    assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 2);
+    assert.deepEqual(probed, ["chatgpt.com"]);
+
+    // Nor does a cut answer there count as an outage, which would start its tries over each time.
+    const retry = (reach: boolean) =>
+      Effect.gen(function* () {
+        const reaches = (yield* makeReachesProvider)("codex_work");
+        return yield* retryAfterProviderFailure(
+          networkFailure,
+          { attempt: 3, status: "started", scheduledAt: null },
+          yield* DateTime.now,
+          reaches,
+          false,
+        );
+      }).pipe(
+        Effect.provideService(InternetReach, Effect.succeed(false)),
+        Effect.provideService(ProviderReach, () => Effect.succeed(reach)),
+      );
+    assert.equal((yield* retry(true))?.attempt, 4);
+    assert.equal((yield* retry(false))?.attempt, 1);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a second start that breaks on the way still carries the request, once", () =>
+  Effect.gen(function* () {
+    const { source } = yield* seedFailedRun("cut-twice", false, networkFailure);
+    const again = {
+      ...source,
+      id: RunId.make("run:again"),
+      activeAttemptId: null,
+      userMessageId: MessageId.make("message:again"),
+      providerRetryContinuationOfRunId: source.id,
+    } as typeof source;
+    const message = { id: source.userMessageId, text: "Build it.", attachments: [] };
+    const asked = (reported: boolean) =>
+      uncertainRequest(
+        {
+          getThreadRecords: (_thread, _fields, filter) =>
+            Effect.succeed({
+              attempts: [],
+              providerTurns:
+                reported && filter?.attemptRunIds?.includes(source.id)
+                  ? [{ runAttemptId: source.activeAttemptId }]
+                  : [],
+              runs: [source],
+              messages: filter?.messageIds?.includes(message.id) ? [message] : [],
+            } as never),
+        },
+        again,
+        undefined,
+      );
+    const request = yield* asked(false);
+    assert.equal(request?.message.text, "Build it.");
+    const { text, carriesRequestOfRunId } = providerRetryCommand(again, [], request);
+    assert.equal(carriesRequestOfRunId, source.id);
+    assert.equal(text.split("Build it.").length, 2);
+    assert.include(text, "may or may not have reached you");
+    assert.isUndefined(yield* asked(true));
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a request that already carried an unread message does not tell it twice", () =>
+  Effect.gen(function* () {
+    const { source } = yield* seedFailedRun("carried-unread", false, networkFailure);
+    const unread = { id: "steer", text: "Costs $& and $1.", attachments: [] } as never;
+    // The turn that went on after a restart, whose own start then found no network.
+    const request = withUnreadMessages("Carry on with the build.", [unread]);
+    const { midTurnReplay, text } = providerRetryCommand(source, [unread], {
+      runId: source.id,
+      message: request,
+    });
+    assert.equal(text.split("Costs $& and $1.").length, 2);
+    assert.include(text, "Carry on with the build.");
+    assert.lengthOf(midTurnReplay!.messages, 1);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a start the provider was too busy for keeps its request too", () =>
+  Effect.gen(function* () {
+    const { threadId, source } = yield* seedFailedRun("busy-start");
+    assert.isUndefined(source.automaticProviderRetry.networkDeadline);
+    yield* TestClock.adjust("10 seconds");
+    yield* sweep();
+    const { runs, messages } = yield* (yield* Orchestrator.OrchestratorV2).getThreadProjection(
+      threadId,
+    );
+    const text = messages.find(({ id }) => id === runs[1]?.userMessageId)?.text ?? "";
+    assert.equal(text.split("Do the work.").length, 2);
+    assert.include(text, "may or may not have reached you");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a compaction the provider cut is asked for again word for word", () =>
+  Effect.gen(function* () {
+    const { source } = yield* seedFailedRun("cut-compaction", false, networkFailure);
+    const command = { id: source.userMessageId, text: "/compact", attachments: [] };
+    const request = yield* uncertainRequest(
+      { getThreadRecords: () => Effect.die("Its own message is all it needs") },
+      source,
+      command as never,
+    );
+    assert.equal(providerRetryCommand(source, [], request).text, "/compact");
+    // With a message to pass on it would no longer be a compaction, only words about one.
+    const news = { id: "news", text: "One more thing.", attachments: [] } as never;
+    const { text, midTurnReplay, carriesRequestOfRunId } = providerRetryCommand(
+      source,
+      [news],
+      request,
+    );
+    assert.isUndefined(carriesRequestOfRunId);
+    assert.include(text, "One more thing.");
+    assert.notInclude(text, "/compact");
+    assert.isUndefined(midTurnReplay?.request);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a restart passes on whose request a retry repeated", () =>
+  Effect.gen(function* () {
+    const { threadId, source } = yield* seedFailedRun("carried-on", false, networkFailure);
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    yield* TestClock.adjust("5 seconds");
+    yield* sweep(() => Effect.succeed(true));
+    const retry = (yield* orchestrator.getThreadProjection(threadId)).runs[1]!;
+    assert.equal(retry.carriesRequestOfRunId, source.id);
+
+    // The server stops before the retry's prompt went out, so the next run sends the same text.
+    const recovery = yield* ProviderRuntimeRecovery.make.pipe(Effect.provide(IdAllocator.layer));
+    yield* recovery.reconcile("startup");
+    yield* continueRestartedRun({ threadId, sourceRunId: retry.id });
+    const { runs, messages } = yield* orchestrator.getThreadProjection(threadId);
+    const again = runs[2]!;
+    assert.equal(again.restartContinuationOfRunId, retry.id);
+    assert.equal(again.carriesRequestOfRunId, source.id);
+    const text = messages.find(({ id }) => id === again.userMessageId);
+    assert.equal(text?.text.split("Do the work.").length, 2);
+
+    // When that one breaks too, the request is wrapped in one warning, not two.
+    const request = yield* uncertainRequest(threads, again, text);
+    assert.equal(request?.runId, source.id);
+    const third = providerRetryCommand(again, [], request);
+    assert.equal(third.text.split("may or may not have reached you").length, 2);
+    assert.equal(third.carriesRequestOfRunId, source.id);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each([false, true])(
+  "so does Resume when the prompt was dropped (steered: %s)",
+  (steered) =>
+    Effect.gen(function* () {
+      const { threadId, source } = yield* seedFailedRun("carried-resume", false, networkFailure);
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* TestClock.adjust("5 seconds");
+      yield* sweep(() => Effect.succeed(true));
+      const before = yield* orchestrator.getThreadProjection(threadId);
+      const retry = before.runs[1]!;
+      const attempt = before.attempts.find((candidate) => candidate.id === retry.activeAttemptId)!;
+      const now = yield* DateTime.now;
+      yield* (yield* EventSink.EventSinkV2).write({
+        events: [
+          // A steer before the retry's prompt went out sends its own words instead.
+          ...(steered
+            ? [
+                {
+                  id: EventId.make("event:steered-attempt"),
+                  type: "run-attempt.updated" as const,
+                  threadId,
+                  runId: retry.id,
+                  occurredAt: now,
+                  payload: { ...attempt, reason: "steering_restart" as const },
+                },
+              ]
+            : []),
+          {
+            id: EventId.make("event:dropped-turn"),
+            type: "provider-turn.updated",
+            threadId,
+            runId: retry.id,
+            occurredAt: now,
+            payload: {
+              id: ProviderTurnId.make("turn:dropped"),
+              providerThreadId: retry.providerThreadId!,
+              nodeId: retry.rootNodeId!,
+              runAttemptId: retry.activeAttemptId,
+              nativeTurnRef: null,
+              ordinal: 1,
+              status: "interrupted",
+              promptDropped: true,
+              startedAt: now,
+              completedAt: now,
+            },
+          },
+          {
+            id: EventId.make("event:stopped-retry"),
+            type: "run.updated",
+            threadId,
+            runId: retry.id,
+            occurredAt: now,
+            payload: { ...retry, status: "interrupted", startedAt: now, completedAt: now },
+          },
+        ],
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("resume-dropped-retry"),
+        messageId: MessageId.make("message:resume-dropped-retry"),
+        threadId,
+        dispatchMode: { type: "start_immediately" },
+        manualContinuationOfRunId: retry.id,
+        text: "Continue where you left off.",
+        attachments: [],
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const resumed = (yield* orchestrator.getThreadProjection(threadId)).runs[2]!;
+      assert.equal(resumed.promptRecoveryOfRunId, retry.id);
+      assert.equal(resumed.carriesRequestOfRunId, steered ? undefined : source.id);
+
+      // A restart sends Resume's own words, so the request has to come back as history.
+      const recovery = yield* ProviderRuntimeRecovery.make.pipe(Effect.provide(IdAllocator.layer));
+      yield* recovery.reconcile("startup");
+      yield* continueRestartedRun({ threadId, sourceRunId: resumed.id });
+      const { runs, messages } = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(
+        messages.find(({ id }) => id === runs[3]!.userMessageId)?.text,
+        "Continue where you left off.",
+      );
+      assert.isUndefined(runs[3]!.carriesRequestOfRunId);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a sign-out scheduled by an older version is left to the owner", () =>
+  Effect.gen(function* () {
+    const { threadId } = yield* seedFailedRun(
+      "cut-logout",
+      false,
+      networkFailure,
+      false,
+      undefined,
+      "/logout",
+    );
+    yield* TestClock.adjust("5 seconds");
+    yield* sweep(() => Effect.succeed(true));
+    const { runs } = yield* (yield* Orchestrator.OrchestratorV2).getThreadProjection(threadId);
+    assert.lengthOf(runs, 1);
+    assert.equal(runs[0]?.automaticProviderRetry?.status, "cancelled");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a request keeps a file it shares with a message that was read meanwhile", () =>
+  Effect.gen(function* () {
+    const { threadId, source } = yield* seedFailedRun("shared-file", false, networkFailure);
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const [message] = (yield* orchestrator.getThreadProjection(threadId)).messages;
+    const file = {
+      type: "image" as const,
+      id: "shared-picture",
+      name: "shared.png",
+      mimeType: "image/png",
+      sizeBytes: 4,
+    } as never;
+    const read = {
+      ...message!,
+      id: MessageId.make("message:already-read"),
+      text: "Look at this.",
+      attachments: [file],
+    };
+    yield* TestClock.adjust("5 seconds");
+    yield* orchestrator.dispatch(
+      providerRetryCommand(source, [read], {
+        runId: source.id,
+        message: { ...message!, attachments: [file] },
+      }),
+    );
+    const { runs, messages } = yield* orchestrator.getThreadProjection(threadId);
+    const retry = messages.find(({ id }) => id === runs[1]?.userMessageId);
+    assert.include(retry?.text ?? "", "Do the work.");
+    assert.notInclude(retry?.text ?? "", "Look at this.");
+    assert.lengthOf(retry?.attachments ?? [], 1);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a queue sent on by hand goes instead of the waiting retry", () =>
+  Effect.gen(function* () {
+    const { threadId } = yield* seedFailedRun("resumed-queue", false, networkFailure);
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("card-answer"),
+      messageId: MessageId.make("async-answer:question"),
+      threadId,
+      text: "The second one.",
+      attachments: [],
+      createdBy: "user",
+      creationSource: "server",
+      dispatchMode: { type: "queue_after_active" },
+    });
+    const queued = yield* orchestrator.getThreadProjection(threadId);
+    assert.equal(queued.runs[0]?.automaticProviderRetry?.status, "scheduled");
+    assert.equal(queued.runs[1]?.status, "queued");
+    yield* orchestrator.dispatch({
+      type: "queue.resume",
+      commandId: CommandId.make("resume-queue"),
+      threadId,
+    });
+    const after = yield* orchestrator.getThreadProjection(threadId);
+    assert.equal(after.runs[0]?.automaticProviderRetry?.status, "cancelled");
+    assert.isFalse(waitsForInternet(after.runs));
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("what waited for a retry goes on behind the lead's message that took its place", () =>
+  Effect.gen(function* () {
+    const { source, threadId } = yield* seedFailedRun("replaced-retry", false, networkFailure);
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    // The result of its own subagent, say. Nobody looks at a subagent's queue to resume it.
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("news-while-offline"),
+      messageId: MessageId.make("news-while-offline"),
+      threadId,
+      text: "The build is done.",
+      attachments: [],
+      createdBy: "agent",
+      creationSource: "server",
+      notification: { source: { kind: "system" }, outcome: "completed", summary: "Build done" },
+      dispatchMode: { type: "queue_after_active" },
+    });
+    const news = Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) =>
+      runs.find((run) => run.userMessageId === "news-while-offline"),
+    );
+    assert.deepEqual((yield* news)?.queueHoldReason, { kind: "failure", sourceRunId: source.id });
+    yield* send(threadId, "Do this instead.", false, ThreadId.make("thread:lead"));
+    const waiting = yield* news;
+    assert.equal(waiting?.status, "queued");
+    assert.isFalse(waiting?.queueHeld ?? false);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each([
+  ["its lead", ThreadId.make("thread:lead"), false],
+  ["another chat", ThreadId.make("thread:other"), true],
+] as const)(
+  "a message from %s to a failed subagent decides what goes on in its queue",
+  ([, sender, held]) =>
+    Effect.gen(function* () {
+      const { source, threadId } = yield* seedFailedRun("failed-subagent", false, networkFailure);
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const { thread } = yield* orchestrator.getThreadProjection(threadId);
+      const lead = ThreadId.make("thread:lead");
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("becomes-a-subagent"),
+            type: "thread.metadata-updated",
+            threadId,
+            providerInstanceId: thread.providerInstanceId,
+            occurredAt: yield* DateTime.now,
+            payload: {
+              ...thread,
+              lineage: {
+                ...thread.lineage,
+                parentThreadId: lead,
+                rootThreadId: lead,
+                relationshipToParent: "subagent",
+              },
+            },
+          },
+        ],
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("news-while-it-waits"),
+        messageId: MessageId.make("news-while-it-waits"),
+        threadId,
+        text: "The build is done.",
+        attachments: [],
+        createdBy: "agent",
+        creationSource: "server",
+        notification: { source: { kind: "system" }, outcome: "completed", summary: "Build done" },
+        dispatchMode: { type: "queue_after_active" },
+      });
+      // The last try is over, and the lead was told that it failed.
+      yield* orchestrator.dispatch({
+        type: "provider-retry.cancel",
+        commandId: CommandId.make("no-more-tries"),
+        threadId,
+        runId: source.id,
+      });
+      yield* send(threadId, "Go on.", false, sender);
+      const news = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+        (run) => run.userMessageId === "news-while-it-waits",
+      );
+      assert.equal(news?.status, "queued");
+      assert.equal(news?.queueHeld ?? false, held);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each(["news", "scheduled task"] as const)(
+  "a message held for a retry that can't go on stays held behind a turn of the server's own (%s)",
+  (kind) =>
+    Effect.gen(function* () {
+      const key = kind.replaceAll(" ", "-");
+      const { source, threadId } = yield* seedFailedRun(`held-${key}`, true, networkFailure);
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const held = Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) =>
+        runs.find((run) => run.ordinal === 2)!,
+      );
+      const queueHoldReason = { kind: "failure" as const, sourceRunId: source.id };
+      const queued = yield* held;
+      const { providerThreads } = yield* orchestrator.getThreadProjection(threadId);
+      const providerThread = providerThreads.find(({ id }) => id === source.providerThreadId)!;
+      const occurredAt = yield* DateTime.now;
+      yield* (yield* EventSink.EventSinkV2).write({
+        events: [
+          {
+            id: EventId.make(`held:${key}`),
+            type: "run.updated",
+            threadId,
+            runId: queued.id,
+            occurredAt,
+            payload: { ...queued, queueHeld: true, queueHoldReason },
+          },
+          {
+            id: EventId.make(`broken:${key}`),
+            type: "provider-thread.updated",
+            threadId,
+            occurredAt,
+            payload: { ...providerThread, status: "error" },
+          },
+        ],
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`own:${key}`),
+        messageId: MessageId.make(`own:${key}`),
+        threadId,
+        text: "The build is done.",
+        attachments: [],
+        createdBy: "agent",
+        creationSource: "server",
+        ...(kind === "news"
+          ? {
+              notification: {
+                source: { kind: "system" as const },
+                outcome: "completed" as const,
+                summary: "Build done",
+              },
+              dispatchMode: { type: "queue_after_active" as const },
+            }
+          : {
+              scheduledTaskId: ScheduledTaskId.make(key),
+              dispatchMode: { type: "start_immediately" as const },
+            }),
+      });
+      const { runs } = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(
+        runs.find((run) => run.id === source.id)?.automaticProviderRetry?.status,
+        "cancelled",
+      );
+      const after = yield* held;
+      assert.equal(after.queueHeld, true);
+      assert.deepEqual(after.queueHoldReason, queueHoldReason);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a long outage ends in stages, with another drop on resume", () =>
+  Effect.gen(function* () {
+    const { threadId } = yield* seedFailedRun("flapping", false, networkFailure);
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    let internet = false;
+    let provider = false;
+    const check = sweep(() => Effect.succeed(provider)).pipe(
+      Effect.provideService(
+        InternetReach,
+        Effect.sync(() => internet),
+      ),
+    );
+    yield* TestClock.adjust("3 hours");
+    yield* check;
+    internet = true;
+    yield* check;
+    assert.equal(
+      (yield* orchestrator.getThreadProjection(threadId)).runs[0]?.automaticProviderRetry?.status,
+      "scheduled",
+    );
+    yield* TestClock.adjust("2 minutes");
+    internet = provider = true;
+    yield* check;
+    const after = yield* orchestrator.getThreadProjection(threadId);
+    assert.lengthOf(after.runs, 2);
+    const droppedAgain = nextAutomaticProviderRetry(
+      networkFailure,
+      after.runs[1]?.automaticProviderRetry,
+      yield* DateTime.now,
+    );
+    assert.equal(droppedAgain?.status, "scheduled");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a provider that stays unreachable with the internet up still has a deadline", () =>
+  Effect.gen(function* () {
+    const { threadId } = yield* seedFailedRun("provider-offline", false, networkFailure);
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const check = sweep(() => Effect.succeed(false)).pipe(
+      Effect.provideService(InternetReach, Effect.succeed(true)),
+    );
+    yield* TestClock.adjust("5 seconds");
+    yield* check;
+    yield* TestClock.adjust("2 hours");
+    yield* check;
+    const projection = yield* orchestrator.getThreadProjection(threadId);
+    assert.equal(projection.runs[0]?.automaticProviderRetry?.status, "exhausted");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+const retryPipeline = (
+  scenario: "network" | "flaps" | "short" | "start" | "two starts" | "sign-out",
+) =>
   Effect.scoped(
     Effect.gen(function* () {
+      const flaps = scenario === "flaps";
+      const short = scenario === "short";
       const cwd = yield* checkpointWorkspace("automatic-provider-retry");
       const starts: Array<ProviderAdapter.ProviderAdapterV2TurnInput> = [];
       let assertAdmission = (
         _input: ProviderAdapter.ProviderAdapterV2TurnInput,
       ): Effect.Effect<void> => Effect.void;
       let ensuredThreads = 0;
+      const signOut = scenario === "sign-out";
+      const cutStarts = scenario === "start" || signOut ? 1 : scenario === "two starts" ? 2 : 0;
+      const cut: Array<string> = [];
+      let dropOpen = flaps;
+      let dropResume = flaps;
       const resumed: Array<string> = [];
       const replayAdapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
         ...adapter,
         openSession: (sessionInput) =>
           Effect.gen(function* () {
+            if (dropOpen) {
+              dropOpen = false;
+              return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
+                driver,
+                providerSessionId: sessionInput.providerSessionId,
+                cause: new Error("getaddrinfo ENOTFOUND provider.example"),
+              });
+            }
             const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
             const now = yield* DateTime.now;
             return {
@@ -2208,13 +2903,33 @@ it.effect("resumes partial provider work without replaying its prompt or complet
                     },
                   };
                 }),
+              canReuseLoadedThread: () => !flaps,
               resumeThread: ({ providerThread }) =>
-                Effect.sync(() => {
+                Effect.gen(function* () {
+                  if (dropResume) {
+                    dropResume = false;
+                    return yield* new ProviderAdapter.ProviderAdapterResumeThreadError({
+                      driver,
+                      providerSessionId: sessionInput.providerSessionId,
+                      providerThreadId: providerThread.id,
+                      cause: new Error("getaddrinfo ENOTFOUND provider.example"),
+                    });
+                  }
                   resumed.push(providerThread.nativeThreadRef!.nativeId!);
                   return providerThread;
                 }),
               startTurn: (input) =>
                 Effect.gen(function* () {
+                  if (cut.length < cutStarts) {
+                    cut.push(input.message.text);
+                    return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
+                      driver,
+                      threadId: input.threadId,
+                      providerThreadId: input.providerThread.id,
+                      runId: input.runId,
+                      cause: Object.assign(new Error("no provider"), { code: "EAI_AGAIN" }),
+                    });
+                  }
                   starts.push(input);
                   yield* assertAdmission(input);
                   const now = yield* DateTime.now;
@@ -2274,7 +2989,13 @@ it.effect("resumes partial provider work without replaying its prompt or complet
                           providerTurnId,
                           runOrdinal: input.runOrdinal,
                           status: "failed",
-                          failure: networkFailure,
+                          failure: short
+                            ? makeProviderFailure({
+                                class: "provider_error",
+                                code: "responseStreamDisconnected",
+                                message: "The response stream disconnected.",
+                              })
+                            : networkFailure,
                           failureItemOrdinal: 3,
                           threadDisposition: "reusable",
                         }
@@ -2338,20 +3059,58 @@ it.effect("resumes partial provider work without replaying its prompt or complet
           createdBy: "user",
           creationSource: "web",
         });
-        const failed = yield* orchestrator.streamDomainEvents.pipe(
-          Stream.filter(
-            (event) => event.type === "run.updated" && event.payload.status === "failed",
-          ),
-          Stream.take(1),
-          Stream.runDrain,
-          Effect.forkChild({ startImmediately: true }),
+        const waitForFailure = (ordinal: number) =>
+          orchestrator.streamDomainEvents.pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "run.updated" &&
+                event.payload.status === "failed" &&
+                event.payload.ordinal === ordinal,
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkChild({ startImmediately: true }),
+          );
+        const drops = flaps ? 1 : cutStarts;
+        const earlyDrop = drops > 0;
+        const failed = yield* waitForFailure(drops + 1);
+        const failures = yield* Effect.forEach(
+          Array.from({ length: drops }, (_, index) => index + 1),
+          waitForFailure,
         );
-        yield* send(threadId, "Do the work.");
+        yield* send(threadId, signOut ? "/logout" : "Do the work.");
         yield* worker.drain();
+        if (signOut) {
+          yield* Fiber.join(failures[0]!);
+          const { runs } = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(cut, ["/logout"]);
+          assert.isUndefined(runs[0]?.automaticProviderRetry);
+          return;
+        }
+        for (const [index, dropped] of failures.entries()) {
+          yield* Fiber.join(dropped);
+          const run = (yield* orchestrator.getThreadProjection(threadId)).runs[index]!;
+          assert.equal(run.automaticProviderRetry?.status, "scheduled");
+          assert.isEmpty(starts);
+          yield* TestClock.adjust(index === 0 ? "10 seconds" : "1 minute");
+          yield* sweep(() => Effect.succeed(true));
+          yield* worker.drain();
+        }
         yield* Fiber.join(failed);
-        const source = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        const child = yield* orchestrator.getThreadProjection(threadId);
+        const source = child.runs.at(-1)!;
         assert.equal(source.automaticProviderRetry?.status, "scheduled");
-        yield* TestClock.adjust("5 seconds");
+        yield* TestClock.adjust(drops > 1 ? "2 minutes" : earlyDrop ? "15 seconds" : "5 seconds");
+        if (flaps) {
+          const failedResume = yield* waitForFailure(3);
+          yield* sweep(() => Effect.succeed(true));
+          yield* worker.drain();
+          yield* Fiber.join(failedResume);
+          const tried = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+          assert.equal(tried.automaticProviderRetry?.status, "scheduled");
+          assert.lengthOf(starts, 1);
+          yield* TestClock.adjust("30 seconds");
+        }
         const completed = yield* orchestrator.streamDomainEvents.pipe(
           Stream.filter(
             (event) => event.type === "run.updated" && event.payload.status === "completed",
@@ -2360,19 +3119,25 @@ it.effect("resumes partial provider work without replaying its prompt or complet
           Stream.runDrain,
           Effect.forkChild({ startImmediately: true }),
         );
-        yield* sweep(() => Effect.succeed(false));
+        if (!short) yield* sweep(() => Effect.succeed(false));
         assert.lengthOf(starts, 1);
         yield* TestClock.adjust("5 seconds");
         yield* sweep(() => Effect.succeed(true));
         yield* worker.drain();
         yield* Fiber.join(completed);
         const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(after.runs.at(-1)?.status, "completed");
         assert.lengthOf(starts, 2);
         assert.deepEqual(
           starts.map((input) => input.modelSelection),
           [modelSelection, modelSelection],
         );
-        assert.equal(starts.filter((input) => input.message.text === "Do the work.").length, 1);
+        // A start that broke on the way may have arrived, so the same words never go out twice.
+        const sent = [...cut, ...starts.map((input) => input.message.text)];
+        assert.equal(sent.filter((text) => text === "Do the work.").length, 1);
+        // Each of those starts has it once, never a second time as history.
+        assert.equal(sent.join("\n").split("Do the work.").length - 1, 1 + cut.length);
+        if (cut.length > 0) assert.include(starts[0]!.message.text, "may or may not have reached");
         assert.equal(ensuredThreads, 1);
         assert.deepEqual(
           starts.map((input) => input.providerThread.nativeThreadRef?.nativeId),
@@ -2383,9 +3148,10 @@ it.effect("resumes partial provider work without replaying its prompt or complet
           after.turnItems.filter((item) => item.id === "completed-side-effect").length,
           1,
         );
-        assert.equal(after.runs[1]?.status, "completed");
+        assert.lengthOf(after.runs, (flaps ? 3 : 2) + drops);
+        assert.equal(after.runs.at(-1)?.status, "completed");
         assert.equal(
-          after.attempts.find((attempt) => attempt.runId === after.runs[1]?.id)
+          after.attempts.find((attempt) => attempt.runId === after.runs.at(-1)?.id)
             ?.providerStartRequested,
           true,
         );
@@ -2400,5 +3166,200 @@ it.effect("resumes partial provider work without replaying its prompt or complet
         ),
       );
     }),
-  ),
+  );
+
+it.effect("resumes partial provider work without replaying its prompt or completed tools", () =>
+  retryPipeline("network"),
+);
+it.effect(
+  "recovers a dropped session open and another drop during resume without repeating work",
+  () => retryPipeline("flaps"),
+);
+
+it.effect("a failed start before the first provider turn keeps the original instructions", () =>
+  retryPipeline("start"),
+);
+
+it.effect("a sign-out that failed waits for no retry", () => retryPipeline("sign-out"));
+
+it.effect("a second failed start does not end the retries or double the request", () =>
+  retryPipeline("two starts"),
+);
+
+it.effect("a brief disconnect still finishes the interrupted work", () => retryPipeline("short"));
+
+it.effect.each(["settled_only", "always"] as const)(
+  "a nested delegated task shows its network wait and publishes only the final result (%s)",
+  (completionWake) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const root = ThreadId.make("thread:outer");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-outer"),
+        threadId: root,
+        projectId: ProjectId.make("project:automatic-provider-retry"),
+        title: "Outer task",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* send(root, "Check the work.");
+      const delegate = (parentThreadId: ThreadId) =>
+        Effect.gen(function* () {
+          const parent = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+          yield* orchestrator.dispatch({
+            type: "delegated_task.request",
+            commandId: CommandId.make(`delegate-${parentThreadId}`),
+            parentThreadId,
+            parentRunId: parent.id,
+            parentNodeId: parent.rootNodeId!,
+            task: "Check the work.",
+            completionWake,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          return (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!;
+        });
+      const middle = (yield* delegate(root)).childThreadId!;
+      const task = yield* delegate(middle);
+      const threadId = task.childThreadId!;
+      const child = yield* orchestrator.getThreadProjection(threadId);
+      const source = child.runs[0]!;
+      const now = yield* DateTime.now;
+      yield* sink.write({
+        events: [
+          {
+            type: "run.updated",
+            id: EventId.make("outage"),
+            threadId,
+            runId: source.id,
+            occurredAt: now,
+            payload: {
+              ...source,
+              startedAt: now,
+              completedAt: now,
+              status: "failed",
+              automaticProviderRetry: nextAutomaticProviderRetry(networkFailure, undefined, now),
+            },
+          },
+          {
+            type: "provider-thread.updated",
+            id: EventId.make("idle"),
+            threadId,
+            runId: source.id,
+            occurredAt: now,
+            payload: {
+              ...child.providerThreads[0]!,
+              status: "idle",
+              nativeThreadRef: { driver, nativeId: "saved-chat", strength: "strong" },
+            },
+          },
+        ],
+      });
+      yield* TestClock.adjust("3 minutes");
+      yield* orchestrator.recoverDelegatedTasks;
+      yield* orchestrator.recoverDelegatedTask(threadId);
+      const waiting = yield* orchestrator.getThreadProjection(middle);
+      const card = waiting.turnItems.find((item) => item.type === "subagent");
+      assert.isTrue(yield* orchestrator.delegatedTaskResultPending(threadId, task.id));
+      assert.isNull(waiting.subagents[0]?.result);
+      assert.isUndefined(waiting.subagents[0]?.completionDelivery);
+      assert.equal(waiting.subagents[0]?.progress, "Waiting for internet");
+      assert.equal(card?.progress, "Waiting for internet");
+      assert.equal((yield* orchestrator.getThreadProjection(root)).subagents[0]?.status, "running");
+      yield* sweep(() => Effect.succeed(true));
+      yield* orchestrator.recoverDelegatedTask(threadId);
+      const resumed = yield* orchestrator.getThreadProjection(threadId);
+      assert.lengthOf(resumed.runs, 2);
+      assert.isUndefined((yield* orchestrator.getThreadProjection(middle)).subagents[0]?.progress);
+      const retry = resumed.runs[1]!;
+      const wake =
+        completionWake === "always"
+          ? yield* orchestrator.streamDomainEvents.pipe(
+              Stream.filter(
+                (event) =>
+                  event.threadId === middle &&
+                  event.type === "message.updated" &&
+                  event.payload.delegatedCompletion !== undefined,
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.forkChild({ startImmediately: true }),
+            )
+          : undefined;
+      const end = yield* DateTime.now;
+      yield* sink.write({
+        events: [
+          {
+            type: "run.updated",
+            id: EventId.make("done"),
+            threadId,
+            runId: retry.id,
+            occurredAt: end,
+            payload: { ...retry, status: "completed", startedAt: end, completedAt: end },
+          },
+        ],
+      });
+      yield* orchestrator.recoverDelegatedTask(threadId);
+      yield* orchestrator.recoverDelegatedTask(threadId);
+      if (wake) yield* Fiber.join(wake);
+      const done = yield* orchestrator.getThreadProjection(middle);
+      assert.equal(done.subagents[0]?.status, "completed");
+      assert.lengthOf(
+        done.contextTransfers.filter((transfer) => transfer.type === "subagent_result"),
+        1,
+      );
+      assert.lengthOf(
+        done.messages.filter((m) => m.delegatedCompletion !== undefined),
+        completionWake === "always" ? 1 : 0,
+      );
+    }).pipe(Effect.provide(testRuntime(true))),
+);
+
+it.effect("deleting a chat releases its declined restart even if recovery calls back again", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = ThreadId.make("thread:deleted-decline");
+    yield* createAsking(threadId);
+    yield* send(threadId, "Do the work.");
+    const recovery = yield* ProviderRuntimeRecovery.make.pipe(Effect.provide(IdAllocator.layer));
+    yield* recovery.reconcile("startup");
+    const runId = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!.id;
+    const decline = orchestrator.recoverDelegatedTask(threadId, runId, "restart");
+    // Observe the actual retained keys without publishing a diagnostic service on the server.
+    const retained = new Set<Map<unknown, unknown>>();
+    const set = Map.prototype.set;
+    const writes = vi.spyOn(Map.prototype, "set").mockImplementation(function (
+      this: Map<unknown, unknown>,
+      key,
+      value,
+    ) {
+      if (key === threadId && value === runId) retained.add(this);
+      return set.call(this, key, value);
+    });
+    try {
+      yield* decline;
+      const kept = () => [...retained].some((map) => map.get(threadId) === runId);
+      assert.isTrue(kept());
+      yield* orchestrator.dispatch({
+        type: "thread.delete",
+        commandId: CommandId.make("delete-decline"),
+        threadId,
+      });
+      assert.isFalse(kept());
+      yield* decline;
+      assert.isFalse(kept());
+    } finally {
+      writes.mockRestore();
+    }
+  }).pipe(Effect.provide(layerTest)),
 );

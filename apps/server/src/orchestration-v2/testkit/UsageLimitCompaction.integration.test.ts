@@ -37,6 +37,7 @@ const runLimitedSwitch = (scenario: string): Effect.Effect<void, unknown> =>
       const injectedHistory = yield* Ref.make<ReadonlyArray<unknown>>([]);
       const nativeThreadGeneration = yield* Ref.make(0);
       const failStartOnce = yield* Ref.make(false);
+      const otherAccount = scenario === "other-account";
       const retry = scenario === "cross-retry";
       const sameHarness = scenario.startsWith("same-");
       const returning = scenario.startsWith("returning-");
@@ -45,7 +46,8 @@ const runLimitedSwitch = (scenario: string): Effect.Effect<void, unknown> =>
       const smaller = scenario === "same-smaller-window" || scenario === "same-sticky-native";
       const inline = scenario === "cross-compact-inline";
       const oversized = scenario === "cross-oversized-history";
-      const driver = sameHarness
+      const claude = sameHarness || otherAccount;
+      const driver = claude
         ? CLAUDE_DRIVER
         : ProviderDriverKind.make(
             scenario === "cross-opencode"
@@ -64,7 +66,11 @@ const runLimitedSwitch = (scenario: string): Effect.Effect<void, unknown> =>
         ? { ...CLAUDE_MODEL_SELECTION, model: "claude-haiku-4-5" }
         : {
             instanceId: ProviderInstanceId.make(`limit-target-${driver}`),
-            model: larger ? "selected-larger" : "selected-model",
+            model: otherAccount
+              ? CLAUDE_MODEL_SELECTION.model
+              : larger
+                ? "selected-larger"
+                : "selected-model",
           };
       const initialTargetSelection = larger
         ? { ...targetSelection, model: "selected-model" }
@@ -72,7 +78,7 @@ const runLimitedSwitch = (scenario: string): Effect.Effect<void, unknown> =>
       const targetAdapter = makeTestAdapter({
         instanceId: targetSelection.instanceId,
         driver,
-        capabilities: sameHarness ? ClaudeProviderCapabilitiesV2 : CodexProviderCapabilitiesV2,
+        capabilities: claude ? ClaudeProviderCapabilitiesV2 : CodexProviderCapabilitiesV2,
         modelSelection: targetSelection,
         responseByRunOrdinal: {
           // About 42k tokens at 4 bytes a token: more than the 32k window without a usage report.
@@ -216,6 +222,11 @@ const runLimitedSwitch = (scenario: string): Effect.Effect<void, unknown> =>
             assert.include(notices[0].message, targetSelection.model);
             assert.include(notices[0].message, CLAUDE_MODEL_SELECTION.model);
             assert.include(notices[0].message, "full conversation remains saved");
+            if (otherAccount) {
+              assert.include(notices[0].message, "previous account");
+              assert.include(target.text, "previous account");
+              assert.notInclude(target.text, "do not ask the previous model");
+            }
           }
           const delivered = inline
             ? target.text
@@ -277,6 +288,7 @@ const runLimitedSwitch = (scenario: string): Effect.Effect<void, unknown> =>
 
 describe("usage limit context recovery", () => {
   it.live.each([
+    "other-account",
     "same-native-compact",
     "same-native-auto",
     "same-smaller-window",

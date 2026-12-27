@@ -12,6 +12,7 @@ import {
   OrchestrationV2ShellSnapshot,
   OrchestrationV2TurnItem,
   OrchestrationV2ThreadTranscript,
+  OrchestrationV2ThreadDetailSnapshot,
   OrchestrationV2ThreadBoundedSnapshot,
   OrchestrationV2ThreadHistoryPage,
   MessageId,
@@ -61,6 +62,9 @@ const decodeTranscript = Schema.decodeUnknownEffect(
   Schema.toCodecJson(OrchestrationV2ThreadTranscript),
 );
 
+const decodeThreadDetail = Schema.decodeUnknownEffect(
+  Schema.toCodecJson(OrchestrationV2ThreadDetailSnapshot),
+);
 const decodeBoundedSnapshot = Schema.decodeUnknownEffect(
   Schema.toCodecJson(OrchestrationV2ThreadBoundedSnapshot),
 );
@@ -210,6 +214,21 @@ it.effect("exports full history with size, scope, and missing-thread checks", ()
         payload: item,
       })),
     });
+
+    const full = yield* Effect.promise(() =>
+      handler(
+        new Request(`http://localhost/api/orchestration/threads/${thread.id}`, {
+          headers: { [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT },
+        }),
+      ),
+    );
+    expect(full.status).toBe(200);
+    const detail = yield* decodeThreadDetail(yield* Effect.promise(() => full.json()));
+    expect(detail.projection.turnItems.map((item) => item.id)).toEqual(
+      items.map((item) => item.id),
+    );
+    expect(detail.projection.visibleTurnItems[0]?.item).toMatchObject({ outputOmitted: true });
+    expect(detail.projection.turnItems[0]).not.toHaveProperty("output");
 
     const response = yield* read(thread.id);
     expect(response.status).toBe(200);

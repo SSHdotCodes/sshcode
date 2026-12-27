@@ -26,6 +26,7 @@ import {
   AuthOrchestrationOperateScope,
   type CommandId,
   type EnvironmentId,
+  type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -48,6 +49,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentProps,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
@@ -98,7 +100,7 @@ interface ChatHeaderProps {
   activeProject: EnvironmentProject | null;
   /** The folder a thread without a project was started in, if the user picked one. */
   activeFolderPath?: string | null | undefined;
-  parentThreadLink: { threadId: ThreadId; title: string } | null;
+  parentThreadLink: (ScopedThreadRef & { title: string }) | null;
   onOpenThread: (threadId: ThreadId) => void;
   rightPanelOpen: boolean;
   membersPanelUnavailable?: boolean;
@@ -118,6 +120,34 @@ interface ChatHeaderProps {
 // events (the second click dismisses it and dblclick still fires), so it
 // opens immediately.
 const TITLE_MENU_OPEN_DELAY_MS = 500;
+
+/** The parent chat's name in the header. A right-click opens the parent's menu, not this chat's. */
+function ParentChatButton({
+  environmentId,
+  threadId,
+  ...props
+}: ComponentProps<"button"> & {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+}) {
+  const threadRef = useMemo(
+    () => scopeThreadRef(environmentId, threadId),
+    [environmentId, threadId],
+  );
+  const { openMenu } = useThreadActionMenu({ threadRef });
+  return (
+    <button
+      {...props}
+      type="button"
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openMenu({ x: event.clientX, y: event.clientY });
+      }}
+    />
+  );
+}
+
 export const ChatHeader = memo(function ChatHeader({
   activeThreadEnvironmentId,
   activeThreadId,
@@ -519,8 +549,9 @@ export const ChatHeader = memo(function ChatHeader({
           <Tooltip>
             <TooltipTrigger
               render={
-                <button
-                  type="button"
+                <ParentChatButton
+                  environmentId={parentThreadLink.environmentId}
+                  threadId={parentThreadLink.threadId}
                   className="dc-icon-button"
                   aria-label={`Back to ${parentTitle}`}
                   onClick={() => onOpenThread(parentThreadLink.threadId)}
@@ -796,8 +827,9 @@ export const ChatHeader = memo(function ChatHeader({
               <Tooltip>
                 <TooltipTrigger
                   render={
-                    <button
-                      type="button"
+                    <ParentChatButton
+                      environmentId={parentThreadLink.environmentId}
+                      threadId={parentThreadLink.threadId}
                       aria-label={`Open parent chat: ${parentTitle}`}
                       onClick={() => onOpenThread(parentThreadLink.threadId)}
                       data-abandons-rename

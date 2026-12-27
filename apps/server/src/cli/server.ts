@@ -8,6 +8,7 @@ import * as CliError from "effect/cli/CliError";
 
 import * as ServerConfig from "../config.ts";
 import { runServer } from "../server.ts";
+import { withDesktopLifetime } from "../serverOwnership.ts";
 import { type CliServerFlags, resolveServerConfig, sharedServerCommandFlags } from "./config.ts";
 
 const encodeCommand = Schema.encodeEffect(Schema.fromJsonString(Schema.String));
@@ -23,7 +24,9 @@ const runServerCommand = (
   Effect.gen(function* () {
     const logLevel = yield* GlobalFlag.LogLevel;
     const config = yield* resolveServerConfig(flags, logLevel, options);
-    return yield* runServer.pipe(Effect.provideService(ServerConfig.ServerConfig, config));
+    return yield* withDesktopLifetime(runServer, config).pipe(
+      Effect.provideService(ServerConfig.ServerConfig, config),
+    );
   });
 
 /** Bare words can name existing directories, but must not create typo projects. */

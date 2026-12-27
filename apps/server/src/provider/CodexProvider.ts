@@ -148,6 +148,7 @@ function codexAccountAuthLabel(
   if (!account) return undefined;
   if (account.type === "apiKey") return "OpenAI API Key";
   if (account.type === "amazonBedrock") return "Amazon Bedrock";
+  if (account.type === "gcp") return "Google Cloud";
   if (account.type !== "chatgpt") return undefined;
   return codexPlanLabel(rateLimitPlanType ?? account.planType);
 }

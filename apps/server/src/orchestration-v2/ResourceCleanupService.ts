@@ -51,6 +51,8 @@ type AttachmentThread = Pick<
   "id" | "deletedAt" | "movedFrom" | "movedTo" | "forkedFrom"
 >;
 
+const encodeIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
+
 export const layer = Layer.effect(
   ResourceCleanupService,
   Effect.gen(function* () {
@@ -189,23 +191,25 @@ export const layer = Layer.effect(
           if (shown[0]?.found === 1) retained.add(pictureId);
         }
         const candidateIds = [...candidates];
+        // Only the decoded array can rule out a reference. Read each message once on the
+        // background reader, even when a deleted chat held hundreds of attachments.
+        const wanted = encodeIds(attachmentIds);
         for (let start = 0; start < candidateIds.length; start += 100) {
-          for (let offset = 0; offset < attachmentIds.length; offset += 100) {
-            const shared = yield* sql<{ readonly id: string }>`
-              SELECT DISTINCT json_extract(attachment.value, '$.id') AS id
-              FROM orchestration_v2_projection_messages AS message
-                INDEXED BY orchestration_v2_projection_messages_thread_created_idx
-              CROSS JOIN json_each(message.payload_json, '$.attachments') AS attachment
-              WHERE message.thread_id IN ${sql.in(candidateIds.slice(start, start + 100))}
-                AND instr(message.payload_json, '"attachments":[{') > 0
-                AND json_extract(attachment.value, '$.id') IN ${sql.in(attachmentIds.slice(offset, offset + 100))}
-            `.pipe(
-              Effect.mapError(
-                (cause) => new ResourceCleanupError({ operation: "attachment", cause }),
-              ),
-            );
-            for (const row of shared) retained.add(row.id);
-          }
+          const shared = yield* sql<{ readonly id: string }>`
+            SELECT DISTINCT json_extract(attachment.value, '$.id') AS id
+            FROM orchestration_v2_projection_messages AS message
+              INDEXED BY orchestration_v2_projection_messages_thread_created_idx
+            CROSS JOIN json_each(message.payload_json, '$.attachments') AS attachment
+            WHERE message.thread_id IN ${sql.in(candidateIds.slice(start, start + 100))}
+              AND json_valid(message.payload_json)
+              AND json_extract(attachment.value, '$.id') IN (SELECT value FROM json_each(${wanted}))
+          `.pipe(
+            NodeSqliteClient.backgroundRead,
+            Effect.mapError(
+              (cause) => new ResourceCleanupError({ operation: "attachment", cause }),
+            ),
+          );
+          for (const row of shared) retained.add(row.id);
         }
         yield* Effect.forEach(
           attachmentIds.filter((attachmentId) => !retained.has(attachmentId)),

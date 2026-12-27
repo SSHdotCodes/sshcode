@@ -957,27 +957,74 @@ describe("ThreadTitleRegenerationService", () => {
         const projection = yield* threads.getThreadProjection(threadId);
         assert.equal(projection.thread.title, "Seed title");
         assert.isNotOk(projection.thread.titleRegeneration);
+        assert.deepEqual((yield* threads.getThreadShell(threadId))?.titleRegenerationFailure, {
+          requestId,
+          message: "The title model failed. Try again.",
+        });
+        yield* armRegeneration({ command: "command:title:failure:2", threadId });
+        assert.isNotOk((yield* threads.getThreadShell(threadId))?.titleRegenerationFailure);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect("tells the requester when the title model reached its usage limit", () =>
+    Effect.gen(function* () {
+      const harness = makeHarness({
+        generateTitle: () =>
+          Effect.fail(
+            new TextGenerationError({
+              operation: "generateThreadTitle",
+              reason: "usage_limit",
+              detail: "Private provider diagnostic",
+            }),
+          ),
+      });
+      yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const service = yield* ThreadTitleRegeneration.ThreadTitleRegenerationService;
+        const threadId = yield* createThread({
+          command: "command:title:limit:create",
+          thread: "thread:title:limit",
+        });
+        yield* dispatchUserMessage({
+          command: "command:title:limit:message",
+          threadId,
+          text: "Fix the title",
+        });
+        const requestId = yield* armRegeneration({ command: "command:title:limit", threadId });
+        yield* service.execute({ threadId, requestId, kind: { type: "regenerate" } });
+        assert.deepEqual((yield* threads.getThreadShell(threadId))?.titleRegenerationFailure, {
+          requestId,
+          message: "The title model reached its usage limit. Try again later.",
+        });
       }).pipe(Effect.provide(harness.layer));
     }),
   );
 
   it.effect("tries a first title that failed or was a guess again once a turn has ended", () =>
     Effect.gen(function* () {
+      const late = yield* Deferred.make<void>();
+      const started = yield* Deferred.make<void>();
       const harness = makeHarness({
         generateTitle: ({ previousTitle, message }) =>
-          previousTitle !== undefined
-            ? Effect.succeed({ title: "Speed up search" })
-            : message === "Guess"
-              ? Effect.succeed({ title: "Fix an issue", needsRefinement: true })
-              : message === "Clear"
-                ? Effect.succeed({ title: "Clear request" })
-                : Effect.fail(
-                    new TextGenerationError({
-                      operation: "generateThreadTitle",
-                      detail: "Limit reached",
-                      reason: "usage_limit",
-                    }),
-                  ),
+          previousTitle === "Older request"
+            ? Deferred.succeed(started, undefined).pipe(
+                Effect.andThen(Deferred.await(late)),
+                Effect.as({ title: "Outdated title" }),
+              )
+            : previousTitle !== undefined
+              ? Effect.succeed({ title: "Speed up search" })
+              : message === "Guess"
+                ? Effect.succeed({ title: "Fix an issue", needsRefinement: true })
+                : message === "Clear"
+                  ? Effect.succeed({ title: "Clear request" })
+                  : Effect.fail(
+                      new TextGenerationError({
+                        operation: "generateThreadTitle",
+                        detail: "Limit reached",
+                        reason: "usage_limit",
+                      }),
+                    ),
       });
       yield* Effect.gen(function* () {
         const threads = yield* ThreadManagement.ThreadManagementService;
@@ -986,6 +1033,8 @@ describe("ThreadTitleRegenerationService", () => {
         const events = yield* EventSink.EventSinkV2;
         for (const { key, text, first, last, rename } of [
           { key: "failed", text: "Limit", first: "Seed title", last: "Speed up search" },
+          { key: "late", text: "Guess", first: "Fix an issue", last: "Speed up search" },
+          { key: "replayed", text: "Limit", first: "Seed title", last: "Speed up search" },
           { key: "guess", text: "Guess", first: "Fix an issue", last: "Speed up search" },
           { key: "clear", text: "Clear", first: "Clear request", last: "Clear request" },
           {
@@ -999,16 +1048,39 @@ describe("ThreadTitleRegenerationService", () => {
           const threadId = yield* createThread({
             command: `command:title:again:${key}:create`,
             thread: `thread:title:again:${key}`,
+            ...(key === "late" ? { title: "Older request" } : {}),
           });
           const messageCommand = `command:title:again:${key}:message`;
           yield* dispatchUserMessage({ command: messageCommand, threadId, text });
-          yield* service.execute({
+          const older =
+            key === "late"
+              ? yield* service
+                  .execute({
+                    threadId,
+                    requestId: yield* armRegeneration({ command: "command:title:older", threadId }),
+                    kind: { type: "regenerate" },
+                  })
+                  .pipe(Effect.forkChild)
+              : undefined;
+          if (older) yield* Deferred.await(started);
+          const request = {
             threadId,
             requestId: yield* armRegeneration({ command: `command:title:again:${key}`, threadId }),
-            kind: { type: "initial", messageId: MessageId.make(`${messageCommand}:message`) },
-          });
+            kind: {
+              type: "initial" as const,
+              messageId: MessageId.make(`${messageCommand}:message`),
+            },
+          };
+          yield* service.execute(request);
+          // A redelivered outbox effect no longer owns the title marker.
+          if (key === "replayed") yield* service.execute(request);
+          if (older) {
+            yield* Deferred.succeed(late, undefined);
+            yield* Fiber.join(older);
+          }
           const titled = yield* threads.getThreadProjection(threadId);
           assert.equal(titled.thread.title, first, key);
+          assert.isNotOk(titled.thread.titleRegenerationFailure, key);
           if (rename !== undefined)
             yield* threads.dispatch({
               type: "thread.metadata.update",

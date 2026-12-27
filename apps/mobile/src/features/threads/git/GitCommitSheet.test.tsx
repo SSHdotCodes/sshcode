@@ -120,8 +120,38 @@ describe("commit sheet", () => {
     state.files = ["a.txt", "b.txt", "c.txt"];
     await control("Commit").onPress!();
     expect(state.requests).toEqual([
-      { action: "commit", featureBranch: false, filePaths: ["a.txt"] },
+      { action: "commit", expectedBranch: "topic", featureBranch: false, filePaths: ["a.txt"] },
     ]);
+  });
+
+  it("keeps the selected paths when the excluded file disappears before committing", async () => {
+    control("Edit").onPress!();
+    control("b.txt").onPress!();
+    state.files = ["a.txt"];
+    await control("Commit on new branch").onPress!();
+    expect(state.requests).toEqual([
+      { action: "commit", expectedBranch: "topic", featureBranch: true, filePaths: ["a.txt"] },
+    ]);
+  });
+
+  it("does not fall back to committing everything if the last chosen file disappears", async () => {
+    control("Edit").onPress!();
+    control("b.txt").onPress!();
+    state.files = ["b.txt"];
+    await control("Commit").onPress!();
+    expect(state.requests).toHaveLength(0);
+  });
+
+  it("lets a long message be shortened without sending or truncating it", async () => {
+    const valid = "x".repeat(10_000);
+    control("Commit message", "long").onChangeText!(valid + "y");
+    await control("Commit", "long").onPress!();
+    await control("Commit on new branch", "long").onPress!();
+    expect(state.requests).toHaveLength(0);
+    expect(control("Commit message", "long").value).toBe(valid + "y");
+    control("Commit message", "long").onChangeText!(` ${valid}\n`);
+    await control("Commit", "long").onPress!();
+    expect(state.requests).toMatchObject([{ commitMessage: valid }]);
   });
 
   it("keeps the message of its chat until it is committed", async () => {

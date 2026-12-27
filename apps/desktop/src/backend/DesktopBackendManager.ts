@@ -319,6 +319,7 @@ export interface BackendInstanceSpec {
   // bootstrap-token closure inside DesktopBackendConfiguration uses
   // crypto.randomBytes (Effect 4 beta.73 migration).
   readonly configResolve: Effect.Effect<DesktopBackendStartConfig, PlatformError.PlatformError>;
+  readonly beforeSpawn?: Effect.Effect<void>;
   // Receives the *resolved* httpBaseUrl of the run that just became
   // ready. The window service uses this to decide what URL to load
   // (the WSL backend reports its distro IP, the Windows backend reports
@@ -1114,7 +1115,15 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
           Effect.ensuring(Scope.close(runScope, Exit.void).pipe(Effect.ignore)),
         );
 
-        const fiber = yield* Effect.forkIn(program, parentScope);
+        // Stop closes the run scope before waiting for the process fiber. Tie
+        // this wait to that scope too, so quitting cannot spawn a late child.
+        const launch = spec.beforeSpawn
+          ? Effect.forkIn(spec.beforeSpawn, runScope).pipe(
+              Effect.flatMap(Fiber.join),
+              Effect.andThen(program),
+            )
+          : program;
+        const fiber = yield* Effect.forkIn(launch, parentScope);
         yield* updateActiveRun(runId, (run) => ({
           ...run,
           fiber: Option.some(fiber),

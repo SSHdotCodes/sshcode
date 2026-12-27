@@ -9,7 +9,14 @@ import {
   type EnvironmentId,
   type UsageProviderKind,
 } from "@t3tools/contracts";
-import { CircleAlertIcon, ChevronDownIcon, InfoIcon, SlidersHorizontalIcon } from "lucide-react";
+import {
+  BotIcon,
+  CircleAlertIcon,
+  ChevronDownIcon,
+  InfoIcon,
+  MonitorIcon,
+  SlidersHorizontalIcon,
+} from "lucide-react";
 import { type CSSProperties, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import {
   cursorKeychainAccessEnvironments,
@@ -120,6 +127,13 @@ function isUsageWindowDays(value: number): value is UsagePagePreferences["window
 }
 
 const providerLabel = (provider: UsageProviderKind) => PROVIDER_PRESENTATION[provider].label;
+
+// Use the same columns and row heights while the first computer answers.
+const SUMMARY_GRID =
+  "grid gap-5 @min-[46rem]/spending:grid-cols-[20rem_minmax(0,1fr)] @min-[46rem]/spending:gap-8";
+const ACCOUNT_LIST = "flex min-w-0 flex-col divide-y divide-border/60 *:py-1.5 *:first:pt-0";
+const TOTALS_GRID =
+  "grid grid-cols-2 gap-x-5 gap-y-3 border-y border-border/60 py-3 @min-[42rem]/spending:grid-cols-5";
 
 export function UsagePage() {
   const [preferences, setPreferences] = useState(readUsagePagePreferences);
@@ -242,6 +256,14 @@ export function UsagePage() {
     : selectedEnvironments.filter(
         (environment) => usageEnvironmentProgress(environment).phase === "loading",
       );
+  // Partial totals already name missing computers. With only cached figures or
+  // no figures at all, the wait would otherwise be invisible outside the menu.
+  const disconnected = selectedEnvironments.filter(
+    (entry) =>
+      !entry.isConnected &&
+      entry.error === null &&
+      (shown === null || !waitingEnvironments.includes(entry)),
+  );
   const cursorAccessEnvironments = hiddenProviders.has("cursor")
     ? []
     : cursorKeychainAccessEnvironments(selectedEnvironments);
@@ -367,7 +389,6 @@ export function UsagePage() {
   );
   const smallRowsShare = smallRows.reduce((sum, row) => sum + (rowShare(row) ?? 0), 0);
   const soleUsageRow = summaryRows.filter((row) => row.kind === "usage").length === 1;
-  const timeValueColumnWidth = `${60 / (activeProviders.length + 2)}%`;
 
   const updatePreferences = (patch: Partial<UsagePagePreferences>) => {
     setPreferences({ ...preferences, ...patch });
@@ -507,6 +528,9 @@ export function UsagePage() {
   useEffect(() => {
     if (showingLimits && connectedLimitsEnvironments) autoRefreshLimits();
   }, [showingLimits, connectedLimitsEnvironments]);
+  const canRefresh = showingLimits
+    ? connectedLimitsEnvironments !== ""
+    : selectedEnvironments.some((entry) => entry.isConnected && entry.canReadDiagnostics);
 
   // Names the period on screen, which is the previous one until the new one answers.
   const windowLabel =
@@ -514,16 +538,16 @@ export function UsagePage() {
       ? `${formatDateTimeShort(shownWindow.sinceTime, shownWindow.timeZone)} to ${formatDateTimeShort(shownWindow.untilTime, shownWindow.timeZone)}`
       : `${formatDayShort(shownWindow.sinceDay)} to ${formatDayShort(shownWindow.untilDay)}`;
   const topbarContent = (
-    <div className="grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 py-2 xl:flex">
+    <div className="@container/usage grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 py-2 xl:flex">
       <WorkspaceBreadcrumb ariaLabel="Usage breadcrumb" className="min-w-0">
         {/* The narrowest windows, or 400% zoom, have no room for the word beside the filters. */}
-        <WorkspaceBreadcrumbItem className="max-[24rem]:sr-only">
+        <WorkspaceBreadcrumbItem className="@max-lg/usage:sr-only">
           <WorkspaceBreadcrumbText>
             <h1>Usage</h1>
           </WorkspaceBreadcrumbText>
         </WorkspaceBreadcrumbItem>
-        <WorkspaceBreadcrumbSeparator className="max-[24rem]:hidden" />
-        <WorkspaceBreadcrumbItem className="min-w-10 shrink max-[24rem]:min-w-7">
+        <WorkspaceBreadcrumbSeparator className="@max-lg/usage:hidden" />
+        <WorkspaceBreadcrumbItem className="min-w-7 shrink">
           <UsageEnvironmentFilter
             environments={environments}
             selectedEnvironments={selectedEnvironments}
@@ -538,7 +562,7 @@ export function UsagePage() {
           />
         </WorkspaceBreadcrumbItem>
         <WorkspaceBreadcrumbSeparator />
-        <WorkspaceBreadcrumbItem current className="min-w-10 max-[24rem]:min-w-7">
+        <WorkspaceBreadcrumbItem current className="min-w-7">
           <UsageProviderFilter
             hiddenProviders={hiddenProviders}
             onChange={(next) => updatePreferences({ hiddenProviders: next })}
@@ -590,7 +614,7 @@ export function UsagePage() {
           onClick={refreshWindow}
           aria-label={showingLimits ? "Refresh limits" : "Refresh usage"}
           aria-busy={isRefreshing}
-          disabled={isRefreshing || (!showingLimits && !canReadDiagnostics)}
+          disabled={isRefreshing || !canRefresh}
           size="icon-sm"
           variant="ghost"
         >
@@ -653,7 +677,7 @@ export function UsagePage() {
           onClick={refreshWindow}
           aria-label={showingLimits ? "Refresh limits" : "Refresh usage"}
           aria-busy={isRefreshing}
-          disabled={isRefreshing || (!showingLimits && !canReadDiagnostics)}
+          disabled={isRefreshing || !canRefresh}
           size="icon-sm"
           variant="ghost"
         >
@@ -671,8 +695,18 @@ export function UsagePage() {
         <ScrollArea className="min-h-0 flex-1">
           <WorkspacePageContainer
             width="wide"
-            className={showingLimits ? "max-w-[88rem]" : undefined}
+            className={showingLimits ? "max-w-[88rem]" : "@container/spending pt-4"}
           >
+            {!showingLimits && disconnected.length > 0 ? (
+              <p role="status" className="text-sm wrap-anywhere text-muted-foreground">
+                Waiting for{" "}
+                {disconnected.length === 1
+                  ? disconnected[0]!.label
+                  : `${disconnected.length} computers`}{" "}
+                to connect.
+                {showingKept ? ` Showing ${windowLabel}.` : null}
+              </p>
+            ) : null}
             {environments.length === 0 && primaryPending ? null : selectedEnvironments.length ===
               0 ? (
               <p className="text-sm text-muted-foreground">
@@ -718,18 +752,18 @@ export function UsagePage() {
                 ))}
               </div>
             ) : (
-              <div aria-busy={loading.partial} className="flex flex-col gap-8">
+              <div aria-busy={loading.partial} className="flex flex-col gap-6">
                 {sourceMessages.map((message) => (
-                  <p key={message} className="mb-4 text-sm text-muted-foreground">
+                  <p key={message} className="text-sm wrap-anywhere text-muted-foreground">
                     {message}
                   </p>
                 ))}
-                <section className="grid gap-6 rounded-xl border border-border/60 bg-card/40 p-5 shadow-xs/5 dark:inset-shadow-card-highlight lg:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
-                  <div className="flex min-w-0 flex-col gap-5">
+                <section className={SUMMARY_GRID}>
+                  <div className={ACCOUNT_LIST}>
                     <div className="flex flex-col gap-1">
                       <span
                         className={cn(
-                          "text-4xl font-semibold text-foreground tabular-nums",
+                          "text-4xl font-semibold wrap-anywhere text-foreground tabular-nums",
                           figureClass(loading.partial),
                         )}
                       >
@@ -744,7 +778,7 @@ export function UsagePage() {
                           />
                         )}
                       </span>
-                      <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+                      <span className="inline-flex items-center gap-1 text-xs wrap-anywhere text-muted-foreground">
                         <span>
                           <span className={figureClass(loading.partial)}>
                             {formatCount(merged.sessions)}{" "}
@@ -828,49 +862,45 @@ export function UsagePage() {
                         return (
                           <div
                             key={usageInstanceKey(totals ?? { provider })}
-                            className="usage-rise flex flex-col gap-1"
+                            className="usage-rise grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-2"
                             style={{ "--usage-rise-index": rowIndex + 1 } as CSSProperties}
                           >
-                            <div className="flex items-baseline justify-between gap-4">
-                              <span className="flex min-w-0 items-center gap-2 text-sm text-foreground">
-                                <span
-                                  aria-hidden
-                                  className="size-2 shrink-0 rounded-full"
-                                  style={{
-                                    backgroundColor: PROVIDER_PRESENTATION[provider].color,
-                                  }}
-                                />
-                                <ProviderMark provider={provider} className="size-4" />
-                                <span className="flex min-w-0 items-baseline gap-1.5">
-                                  <span className="truncate">{label}</span>
-                                  <span
-                                    className={cn(
-                                      "shrink-0 whitespace-nowrap text-2xs text-muted-foreground tabular-nums",
-                                      figureClass(providerLoading),
-                                      awaitingData && "invisible",
-                                    )}
-                                  >
-                                    {sessionLabel}
-                                  </span>
-                                </span>
-                              </span>
+                            <span className="flex min-w-0 items-center gap-2 text-sm text-foreground">
                               <span
-                                className={cn(
-                                  "shrink-0 text-sm font-medium text-foreground tabular-nums",
-                                  figureClass(providerLoading),
-                                )}
-                              >
-                                {awaitingData
-                                  ? "—"
-                                  : metric === "cost"
-                                    ? cost
-                                    : formatTokens(totals?.totalTokens ?? 0)}
-                              </span>
-                            </div>
+                                aria-hidden
+                                className="size-2 shrink-0 rounded-full"
+                                style={{
+                                  backgroundColor: PROVIDER_PRESENTATION[provider].color,
+                                }}
+                              />
+                              <ProviderMark provider={provider} className="size-4" />
+                              <span className="min-w-0 wrap-anywhere">{label}</span>
+                            </span>
+                            <span
+                              className={cn(
+                                "col-start-2 row-start-2 text-right text-xs text-muted-foreground tabular-nums",
+                                figureClass(providerLoading),
+                                awaitingData && "invisible",
+                              )}
+                            >
+                              {sessionLabel}
+                            </span>
+                            <span
+                              className={cn(
+                                "col-start-2 row-start-1 text-right text-sm font-medium text-foreground tabular-nums",
+                                figureClass(providerLoading),
+                              )}
+                            >
+                              {awaitingData
+                                ? "—"
+                                : metric === "cost"
+                                  ? cost
+                                  : formatTokens(totals?.totalTokens ?? 0)}
+                            </span>
                             {/* Kept while awaiting data so the row does not grow when it lands. */}
                             <span
                               className={cn(
-                                "text-xs text-muted-foreground",
+                                "pl-10 text-xs text-muted-foreground tabular-nums",
                                 figureClass(providerLoading),
                                 awaitingData && "invisible",
                               )}
@@ -959,7 +989,7 @@ export function UsagePage() {
 
                 <section className="flex flex-col gap-2.5">
                   <h2 className="text-sm font-medium text-foreground">Totals</h2>
-                  <div className="grid grid-cols-2 gap-x-6 gap-y-4 rounded-xl border border-border/60 bg-card/40 px-4 py-3.5 shadow-xs/5 dark:inset-shadow-card-highlight md:grid-cols-5">
+                  <div className={TOTALS_GRID}>
                     <Metric
                       loading={loading.partial}
                       label="Processed tokens"
@@ -1048,15 +1078,17 @@ export function UsagePage() {
                   </div>
 
                   {breakdown === "model" ? (
-                    <div className="overflow-hidden rounded-xl border border-border/60 bg-card/40 shadow-xs/5 dark:inset-shadow-card-highlight">
+                    <div className="overflow-x-auto border-y border-border/60">
                       <table className="w-full text-sm">
                         <thead>
                           <tr className="border-b border-border/60 bg-muted/20 text-right text-xs text-muted-foreground">
                             <th className="py-2.5 pl-4 pr-3 text-left font-normal">#</th>
                             <th className="w-full py-2.5 text-left font-normal">Model</th>
-                            <th className="py-2.5 pl-6 font-normal">Cost</th>
-                            <th className="hidden py-2.5 pl-6 font-normal sm:table-cell">Share</th>
-                            <th className="py-2.5 pl-6 pr-4 font-normal">Tokens</th>
+                            <th className="py-2.5 pl-3 font-normal sm:pl-6">Cost</th>
+                            <th className="hidden py-2.5 pl-3 font-normal sm:pl-6 sm:table-cell">
+                              Share
+                            </th>
+                            <th className="py-2.5 pl-3 pr-3 sm:pl-6 sm:pr-4 font-normal">Tokens</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -1086,13 +1118,12 @@ export function UsagePage() {
                                   <td className="py-2.5 pl-4 pr-3 text-left text-xs">
                                     {index + 1}
                                   </td>
-                                  <td className="py-2.5 text-left whitespace-normal">
-                                    {/* The button's overlay makes the whole row open the model.
-                                        Focus shows as the row's hover fill, not a ring. */}
+                                  <td className="py-2.5 text-left wrap-anywhere whitespace-normal">
+                                    {/* The button's overlay makes the whole row open the model. */}
                                     <button
                                       type="button"
                                       onClick={() => setSelectedModelKey(key)}
-                                      className="flex items-center gap-2 text-left text-foreground outline-none after:absolute after:inset-0"
+                                      className="flex min-w-0 items-center gap-2 text-left text-foreground outline-none after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
                                     >
                                       <ProviderMark
                                         model={model.model}
@@ -1124,7 +1155,12 @@ export function UsagePage() {
                                       />
                                     </div>
                                   </td>
-                                  <td className={cn("py-2.5 pl-6 text-foreground", rowFigures)}>
+                                  <td
+                                    className={cn(
+                                      "py-2.5 pl-3 text-foreground sm:pl-6",
+                                      rowFigures,
+                                    )}
+                                  >
                                     {isModelCostUnknown(model) ? (
                                       <span className="text-muted-foreground">Unpriced</span>
                                     ) : (
@@ -1142,7 +1178,9 @@ export function UsagePage() {
                                       formatPercent(share)
                                     )}
                                   </td>
-                                  <td className={cn("py-2.5 pl-6 pr-4", rowFigures)}>
+                                  <td
+                                    className={cn("py-2.5 pl-3 pr-3 sm:pl-6 sm:pr-4", rowFigures)}
+                                  >
                                     {formatTokens(model.totalTokens)}
                                   </td>
                                 </tr>
@@ -1153,28 +1191,27 @@ export function UsagePage() {
                       </table>
                     </div>
                   ) : (
-                    <div className="overflow-hidden rounded-xl border border-border/60 bg-card/40 shadow-xs/5 dark:inset-shadow-card-highlight">
-                      <table className="w-full table-fixed text-sm">
-                        <colgroup>
-                          <col className="w-2/5" />
-                          {activeProviders.map((provider) => (
-                            <col key={provider} style={{ width: timeValueColumnWidth }} />
-                          ))}
-                          <col style={{ width: timeValueColumnWidth }} />
-                          <col style={{ width: timeValueColumnWidth }} />
-                        </colgroup>
+                    <div className="overflow-x-auto border-y border-border/60">
+                      <table className="w-full text-xs whitespace-nowrap sm:text-sm">
                         <thead>
                           <tr className="border-b border-border/60 bg-muted/20 text-left text-xs text-muted-foreground">
-                            <th className="py-2.5 pl-4 font-normal">
+                            <th className="sticky left-0 sm:w-2/5 bg-background py-2.5 pl-2 sm:pr-2 font-normal sm:pl-4">
                               {shownHourly ? "Hour" : "Day"}
                             </th>
                             {activeProviders.map((provider) => (
-                              <th key={provider} className="py-2.5 text-right font-normal">
+                              <th
+                                key={provider}
+                                className="py-2.5 pl-2 text-right whitespace-normal sm:pl-3 font-normal"
+                              >
                                 {PROVIDER_PRESENTATION[provider].label}
                               </th>
                             ))}
-                            <th className="py-2.5 text-right font-normal">Total</th>
-                            <th className="py-2.5 pr-4 text-right font-normal">Tokens</th>
+                            <th className="py-2.5 pl-2 text-right whitespace-normal sm:pl-3 font-normal">
+                              Total
+                            </th>
+                            <th className="py-2.5 px-2 text-right sm:pr-4 sm:pl-3 font-normal">
+                              Tokens
+                            </th>
                           </tr>
                         </thead>
                         <tbody>
@@ -1193,7 +1230,7 @@ export function UsagePage() {
                                 key={"hourStart" in period ? period.hourStart : period.day}
                                 className="border-b border-border/50 transition-colors duration-100 last:border-b-0 hover:bg-muted/45"
                               >
-                                <td className="py-2.5 pl-4 text-foreground">
+                                <td className="sticky left-0 bg-background py-2.5 pl-2 sm:pr-2 text-foreground sm:pl-4">
                                   {"hourStart" in period
                                     ? formatHourShort(period.hourStart, shownWindow.timeZone)
                                     : formatDayShort(period.day)}
@@ -1202,7 +1239,7 @@ export function UsagePage() {
                                   <td
                                     key={provider}
                                     className={cn(
-                                      "py-2.5 text-right text-muted-foreground tabular-nums",
+                                      "py-2.5 pl-2 text-right sm:pl-3 text-muted-foreground tabular-nums",
                                       figureClass(isProviderLoading(provider)),
                                     )}
                                   >
@@ -1217,7 +1254,7 @@ export function UsagePage() {
                                 ))}
                                 <td
                                   className={cn(
-                                    "py-2.5 text-right text-foreground tabular-nums",
+                                    "py-2.5 pl-2 text-right sm:pl-3 text-foreground tabular-nums",
                                     figureClass(loading.partial),
                                   )}
                                 >
@@ -1225,7 +1262,7 @@ export function UsagePage() {
                                 </td>
                                 <td
                                   className={cn(
-                                    "py-2.5 pr-4 text-right text-muted-foreground tabular-nums",
+                                    "py-2.5 px-2 text-right sm:pr-4 sm:pl-3 text-muted-foreground tabular-nums",
                                     figureClass(loading.partial),
                                   )}
                                 >
@@ -1564,7 +1601,13 @@ function UsageEnvironmentFilter({
   return (
     <Menu>
       <MenuTrigger render={<InlineButton />} className="group/usage-environment min-w-0 max-w-full">
-        <WorkspaceBreadcrumbText>{label}</WorkspaceBreadcrumbText>
+        <WorkspaceBreadcrumbText className="@max-lg/usage:sr-only">{label}</WorkspaceBreadcrumbText>
+        <span aria-hidden className="inline-flex items-center gap-1 @lg/usage:hidden">
+          <MonitorIcon className="size-4" />
+          <span className="hidden @xs/usage:inline">
+            {allSelected ? "All" : selectedEnvironments.length}
+          </span>
+        </span>
         <span className="flex size-3.5 shrink-0 items-center justify-center text-muted-foreground">
           {showUsageStatus && hasIssue ? (
             <CircleAlertIcon
@@ -1685,7 +1728,13 @@ function UsageProviderFilter({
   return (
     <Menu>
       <MenuTrigger render={<InlineButton />} className="group/usage-provider min-w-0 max-w-full">
-        <WorkspaceBreadcrumbText>{label}</WorkspaceBreadcrumbText>
+        <WorkspaceBreadcrumbText className="@max-lg/usage:sr-only">{label}</WorkspaceBreadcrumbText>
+        <span aria-hidden className="inline-flex items-center gap-1 @lg/usage:hidden">
+          <BotIcon className="size-4" />
+          <span className="hidden @xs/usage:inline">
+            {visible.length === PROVIDER_ORDER.length ? "All" : visible.length}
+          </span>
+        </span>
         <ChevronDownIcon
           className="size-3.5 shrink-0 text-muted-foreground opacity-40 transition-opacity group-hover/usage-provider:opacity-100 group-focus-visible/usage-provider:opacity-100 group-data-popup-open/usage-provider:opacity-100"
           aria-hidden
@@ -1731,15 +1780,16 @@ function UsageProviderFilter({
  */
 function UsageSkeleton() {
   return (
-    <div className="flex flex-col gap-8">
-      <section className="grid gap-6 rounded-xl border border-border/60 bg-card/40 p-5 shadow-xs/5 lg:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
-        <div className="flex flex-col gap-5">
+    <div className="flex flex-col gap-6">
+      <section className={SUMMARY_GRID}>
+        <div className={ACCOUNT_LIST}>
           <div className="flex flex-col gap-1">
             <Skeleton className="h-10 w-36" />
             <Skeleton className="h-4 w-32" />
           </div>
-          {PROVIDER_ORDER.map((provider) => (
-            <div key={provider} className="flex flex-col gap-1">
+          {/* Four placeholder rows fit beside the chart even as the provider catalog grows. */}
+          {[1, 2, 3, 4].map((row) => (
+            <div key={row} className="flex flex-col">
               <div className="flex min-h-5 items-center justify-between gap-4">
                 <span className="flex items-center gap-2">
                   <Skeleton shape="pill" className="size-2 shrink-0" />
@@ -1748,13 +1798,13 @@ function UsageSkeleton() {
                 </span>
                 <Skeleton className="h-3.5 w-14" />
               </div>
-              <Skeleton className="h-4 w-36" />
+              <Skeleton className="ml-10 h-4 w-36" />
             </div>
           ))}
         </div>
 
         <div className="flex flex-col gap-3">
-          <Skeleton className="h-5 w-24" />
+          <Skeleton className="h-7 w-24" />
           <div className="flex flex-col gap-1">
             <Skeleton className="ml-16 h-56" />
             <Skeleton className="ml-16 h-4" />
@@ -1782,7 +1832,7 @@ function UsageSkeleton() {
           <h2 className="text-sm font-medium text-foreground">Breakdown</h2>
           <Skeleton shape="card" className="h-7 w-28" />
         </div>
-        <div className="rounded-xl border border-border/60 bg-card/40 p-4">
+        <div className="border-y border-border/60 py-4">
           <Skeleton className="h-44" />
         </div>
       </section>
@@ -1792,7 +1842,7 @@ function UsageSkeleton() {
 
 function MetricSkeletons({ labels }: { readonly labels: readonly string[] }) {
   return (
-    <div className="grid grid-cols-2 gap-x-6 gap-y-4 rounded-xl border border-border/60 bg-card/40 px-4 py-3.5 md:grid-cols-5">
+    <div className={TOTALS_GRID}>
       {labels.map((label) => (
         <div key={label} className="flex flex-col justify-between gap-0.5">
           <span className="text-xs text-muted-foreground">{label}</span>

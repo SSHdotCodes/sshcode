@@ -4,11 +4,13 @@ import {
   type NodeId,
   type ThreadId,
   type OrchestrationV2ConversationMessage,
+  type OrchestrationV2ProviderFailureClass,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2Subagent,
   type ProviderTurnId,
 } from "@t3tools/contracts";
+import { providerAccountFailureReason } from "@t3tools/provider-core/server/failure";
 import { reportLabel, truncateWorkLabel } from "@t3tools/provider-core/server/notification";
 
 import { CREATED_CHAT_FAILURE_MESSAGE_ID_PREFIX } from "./createdChatFailure.ts";
@@ -212,23 +214,35 @@ function minimalWakeReasonForTask(task: Pick<OrchestrationV2Subagent, "status">)
 
 const PARTIAL_WORK = "Partial work: ";
 const FAILED_TASK_HINT = "Continue this subagent with t3_thread_send.";
+const BLOCKED_ACCOUNT_HINT = "Fix access or switch before t3_thread_send.";
 
-export function delegatedFailureHandoff(failure: string, lastAssistantMessage?: string): string {
+export function delegatedFailureHandoff(
+  failure: string,
+  lastAssistantMessage?: string,
+  failureClass?: OrchestrationV2ProviderFailureClass,
+): string {
+  const hint =
+    failureClass !== undefined && providerAccountFailureReason(failureClass) !== undefined
+      ? BLOCKED_ACCOUNT_HINT
+      : FAILED_TASK_HINT;
   const draft = lastAssistantMessage?.trim();
+  // A reason of ordinary length takes its room from the excerpt, so the whole stays as short.
+  const room = 1500 - Math.min(failure.length, 300);
   const excerpt =
-    draft && draft.length > 1500
-      ? `${draft.slice(0, 1499).replace(/[\uD800-\uDBFF]$/u, "")}…`
+    draft && draft.length > room
+      ? `${draft.slice(0, room - 1).replace(/[\uD800-\uDBFF]$/u, "")}…`
       : draft;
-  return [failure, ...(excerpt ? [`${PARTIAL_WORK}${excerpt}`] : []), FAILED_TASK_HINT].join(
-    "\n\n",
-  );
+  return [failure, ...(excerpt ? [`${PARTIAL_WORK}${excerpt}`] : []), hint].join("\n\n");
 }
 
 /** What a `delegatedFailureHandoff` said, or undefined for any other text. */
 export function readDelegatedFailureHandoff(
   text: string,
 ): { readonly failure: string; readonly hasPartialWork: boolean } | undefined {
-  const end = text.lastIndexOf(`\n\n${FAILED_TASK_HINT}`);
+  const end = Math.max(
+    text.lastIndexOf(`\n\n${FAILED_TASK_HINT}`),
+    text.lastIndexOf(`\n\n${BLOCKED_ACCOUNT_HINT}`),
+  );
   if (end === -1) return undefined;
   const draft = text.indexOf(`\n\n${PARTIAL_WORK}`);
   const hasPartialWork = draft !== -1 && draft < end;

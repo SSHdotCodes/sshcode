@@ -1,5 +1,4 @@
 import {
-  type CommandId,
   type RuntimeRequestId,
   ThreadId,
   OrchestratorMcpFailure,
@@ -10,11 +9,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 import { searchChats } from "../../chatSearch.ts";
-import {
-  answersToQuestions,
-  pendingUserQuestion,
-  pendingUserQuestionIds,
-} from "../../pendingQuestions.ts";
+import { answersToQuestions, pendingUserQuestion } from "../../pendingQuestions.ts";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -398,9 +393,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           .pipe(Effect.mapError(dispatchFailure));
       }
       if (input.action === "archive") {
-        return yield* threads
-          .archiveThread({ ...common, byOwnAgent })
-          .pipe(Effect.mapError(dispatchFailure));
+        return yield* threads.archiveThread(common).pipe(Effect.mapError(dispatchFailure));
       }
       let command: OrchestrationV2Command;
       switch (input.action) {

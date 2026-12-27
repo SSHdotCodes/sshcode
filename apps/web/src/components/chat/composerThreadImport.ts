@@ -7,6 +7,22 @@ export function remainingComposerAttachmentSlots(
   return Math.max(0, PROVIDER_SEND_TURN_MAX_ATTACHMENTS - attachmentCount - pendingThreadImports);
 }
 
+export function reserveAttachmentSlots(
+  pendingImports: Map<string, number>,
+  targetKey: string,
+  count: number,
+) {
+  pendingImports.set(targetKey, (pendingImports.get(targetKey) ?? 0) + count);
+  let reserved = true;
+  return () => {
+    if (!reserved) return;
+    reserved = false;
+    const remaining = (pendingImports.get(targetKey) ?? 0) - count;
+    if (remaining > 0) pendingImports.set(targetKey, remaining);
+    else pendingImports.delete(targetKey);
+  };
+}
+
 export async function importComposerThreadAttachment(input: {
   readonly targetKey: string;
   readonly pendingImports: Map<string, number>;
@@ -20,15 +36,7 @@ export async function importComposerThreadAttachment(input: {
     input.onLimitReached();
     return;
   }
-  input.pendingImports.set(input.targetKey, (input.pendingImports.get(input.targetKey) ?? 0) + 1);
-  let reserved = true;
-  const release = () => {
-    if (!reserved) return;
-    reserved = false;
-    const remaining = (input.pendingImports.get(input.targetKey) ?? 0) - 1;
-    if (remaining > 0) input.pendingImports.set(input.targetKey, remaining);
-    else input.pendingImports.delete(input.targetKey);
-  };
+  const release = reserveAttachmentSlots(input.pendingImports, input.targetKey, 1);
   try {
     const file = await input.load();
     if (!input.isActive()) return;

@@ -12,6 +12,9 @@ export const rememberEncodedPayload = (payload: object, json: string) => {
   encoded.set(payload, json);
 };
 
+/** Includes image bytes that the log and projection both have to copy. */
+export const encodedPayloadLength = (payload: object) => encoded.get(payload)?.length ?? 0;
+
 export const takeEncodedPayload = (payload: object): string | undefined => {
   const json = encoded.get(payload);
   if (json !== undefined) encoded.delete(payload);

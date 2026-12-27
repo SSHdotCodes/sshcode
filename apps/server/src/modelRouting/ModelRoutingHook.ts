@@ -97,6 +97,8 @@ export interface ModelRoutingSuggestInput {
   readonly orchestrationCapableInstanceIds?: ReadonlySet<string>;
   /** The lead chat asking, so the extension can tie a later delegation to this pick. */
   readonly parentThreadId?: string | undefined;
+  /** The checkout the lead selected for this task. */
+  readonly repositoryPath?: string | undefined;
   /** The lead chat's model, used to steer auto-picked reviews to another maker. */
   readonly parentModel?: string | undefined;
   /** Only looking: don't remember this pick as one a delegation will follow. */

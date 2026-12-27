@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
 
-import { EditorContent, type Editor } from "@tiptap/react";
+import type { Editor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import { Activity, StrictMode, act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
-import { useKeptEditor } from "./useKeptEditor";
+import { KeptEditorContent, useKeptEditor } from "./useKeptEditor";
 
 let root: Root;
 let container: HTMLDivElement;
@@ -21,7 +21,7 @@ function Composer(props: { label: string }) {
     onUpdate: ({ editor: updated }) => updates.push(`${props.label}:${updated.getText()}`),
   });
   editors.push(editor);
-  return <EditorContent editor={editor} data-composer />;
+  return <KeptEditorContent editor={editor} data-composer />;
 }
 
 const render = (hidden: boolean, label = "first", mounted = true) =>
@@ -63,12 +63,15 @@ it("keeps one editor, its text and its undo history across an Activity hide", as
   editor.commands.insertContent("hello");
   expect(container.querySelector("[data-composer] .ProseMirror")?.textContent).toBe("hello");
 
+  const paragraph = editor.view.dom.querySelector("p");
   await render(true);
   await settle();
+  expect(container.contains(editor.view.dom)).toBe(true);
   await render(false);
   await settle();
 
   expect(kept()).toBe(editor);
+  expect(editor.view.dom.querySelector("p")).toBe(paragraph);
   expect(editor.isDestroyed).toBe(false);
   expect(container.querySelector("[data-composer] .ProseMirror")?.textContent).toBe("hello");
   editor.commands.undo();

@@ -94,5 +94,14 @@ export const codexTurnBefore = Effect.fn("codexTurnBefore")(function* (
     cursor = page.nextCursor ?? null;
     if (cursor === null) break;
   }
-  return undefined;
+  // Undefined starts an empty thread. Only a complete walk to the requested turn
+  // can prove that it had no predecessor.
+  if (cursor === null && found) return undefined;
+  return yield* CodexErrors.CodexAppServerRequestError.internalError(
+    cursor === null
+      ? `Turn ${turnId} is missing from Codex thread ${threadId}.`
+      : "Thread history pagination repeated a cursor.",
+    undefined,
+    { method: "thread/turns/list", operation: "decode-payload" },
+  );
 });

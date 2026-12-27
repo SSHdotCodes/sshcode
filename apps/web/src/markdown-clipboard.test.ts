@@ -15,6 +15,7 @@ import {
   collectAssistantCitations,
   serializeAssistantCitation,
 } from "@t3tools/shared/assistantCitations";
+import { startCpuTimer } from "@t3tools/shared/testing/cpuTime";
 
 const TEXT_NODE = 3;
 const ELEMENT_NODE = 1;
@@ -439,17 +440,17 @@ describe("serializeRenderedMarkdownFragment", () => {
     const prefixContainer = new FakeElement("DIV").append(
       new FakeElement("P").append(new FakeText(nestedPrefix)),
     );
-    const t0 = performance.now();
+    const spentOnPrefix = startCpuTimer();
     expect(serializeRenderedMarkdownFragment(asNode(prefixContainer))).toBe(nestedPrefix);
-    expect(performance.now() - t0).toBeLessThan(100);
+    expect(spentOnPrefix()).toBeLessThan(100);
 
     const wideStrong = `a${" ".repeat(20_000)}b`;
     const strongContainer = new FakeElement("DIV").append(
       new FakeElement("STRONG").append(new FakeText(wideStrong)),
     );
-    const t1 = performance.now();
+    const spentOnStrong = startCpuTimer();
     expect(serializeRenderedMarkdownFragment(asNode(strongContainer))).toBe(`**${wideStrong}**`);
-    expect(performance.now() - t1).toBeLessThan(100);
+    expect(spentOnStrong()).toBeLessThan(100);
   });
 });
 

@@ -24,7 +24,7 @@ import {
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2TurnItem,
-  type OrchestratorMcpFailure,
+  OrchestratorMcpFailure,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -65,6 +65,7 @@ import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import { isProviderStorageFailure } from "../../persistence/retrySqliteFull.ts";
 import * as ProjectEnrichmentService from "../../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
+import * as InternetReach from "../../provider/internetReach.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as ServerActivation from "../../serverActivation.ts";
@@ -79,6 +80,7 @@ import * as Orchestrator from "../Orchestrator.ts";
 import * as ProjectionStore from "../ProjectionStore.ts";
 import * as ProviderContinuationService from "../ProviderContinuationService.ts";
 import * as ProviderRetryWorker from "../ProviderRetryWorker.ts";
+import * as UsageLimitRecoveryWorker from "../UsageLimitRecoveryWorker.ts";
 import * as ProviderRuntimeRecoveryService from "../ProviderRuntimeRecoveryService.ts";
 import * as ProviderSessionManager from "../ProviderSessionManager.ts";
 import * as ProviderTurnStartServiceTestkit from "../ProviderTurnStartService.testkit.ts";
@@ -87,6 +89,7 @@ import * as EventSink from "../EventSink.ts";
 import * as RuntimeLayer from "../runtimeLayer.ts";
 import * as ThreadManagementService from "../ThreadManagementService.ts";
 import { type SqliteTap, tapSqlite } from "./SqliteFaultTap.ts";
+import { LIMIT_RESET_PROMPT } from "../UsageLimitRecoveryWorker.ts";
 
 const driver = ProviderDriverKind.make("claudeAgent");
 export const fakeDriver = driver;
@@ -121,9 +124,9 @@ export type Step =
   | { readonly delegate: string; readonly wake?: "always" | "settled_only" }
   /** The same with `machine`: the child works on the other computer (`FakeWorld.elsewhere`). */
   | { readonly send: string; readonly mode?: "wait" }
-  /** `t3_thread_send` to its subagent on the other computer, which then does this job too. */
+  /** `t3_thread_send` to its subagent, here or on the other computer, which then does this job too. */
   | { readonly tell: string; readonly job: string }
-  /** `task_cancel` of its subagent on the other computer. */
+  /** `task_cancel` of its subagent, here or on the other computer. */
   | { readonly callOff: string }
   /** Blocks in `delegate_task`'s wait mode until the task ends, then reads its result. */
   | { readonly wait: string }
@@ -132,7 +135,9 @@ export type Step =
   /** `ask_user`: a card the user answers with a message, possibly after the turn. */
   | { readonly card: string }
   /** How the turn's process ends instead of completing. */
-  | { readonly fail: "error" | "busy" | "stream-ends" | "stream-fails" };
+  | { readonly fail: "error" | "busy" | "stream-ends" | "stream-fails" }
+  /** The account reached its usage limit, which resets this many minutes later. */
+  | { readonly limit: number };
 
 export interface Prompt {
   readonly boot: number;
@@ -148,9 +153,35 @@ export interface Prompt {
 }
 let moments = 0;
 
+/**
+ * What an agent program does that cannot reach its provider. The `start` ones fail before they
+ * report a turn: without the prompt, with it in their transcript, or after some work on it.
+ */
+export const outageWays = [
+  "fails",
+  "tries first",
+  "cuts off",
+  "hangs",
+  "will not open",
+  "start unsent",
+  "start read",
+  "start worked",
+] as const;
+
+export interface Outage {
+  /**
+   * The whole internet is away, only the provider is, or both answer while every request
+   * breaks. `check` is a network that blocks the hosts of the general check and nothing else.
+   */
+  readonly of: "internet" | "provider" | "requests" | "check";
+  readonly way: (typeof outageWays)[number];
+}
+
 interface NativeThread {
   /** Jobs this conversation was asked to do, and the next step of each. */
   readonly jobs: Map<string, number>;
+  /** The jobs each of its turns was asked for, so an undo can take them back. */
+  readonly turns: Array<{ readonly id: ProviderTurnId; readonly jobs: Array<string> }>;
   /** The last thing it said, which it says again when asked to continue finished work. */
   said: string;
 }
@@ -165,7 +196,11 @@ export interface FakeWorldState {
   }>;
   readonly native: Map<string, NativeThread>;
   /** Results the model read from a blocking wait. */
-  readonly waited: Array<{ readonly threadId: ThreadId; readonly text: string }>;
+  readonly waited: Array<{
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+    readonly text: string;
+  }>;
   /** Jobs it handed to a subagent; `sure` once the tool call said so. */
   readonly delegated: Array<{
     readonly threadId: ThreadId;
@@ -175,6 +210,12 @@ export interface FakeWorldState {
     /** The short name notices call it by, for one on the other computer. */
     readonly task?: string;
   }>;
+  /** Subagents on the other computer that a call about them said something went wrong with. */
+  readonly turnedAway: Set<string>;
+  /** Turns that ended at a usage limit, with the jobs open then. */
+  readonly limited: Array<{ readonly runId: RunId; readonly jobs: ReadonlyArray<string> }>;
+  /** When each account's usage limit resets. Until then it refuses every turn. */
+  readonly resetAt: Map<string, DateTime.Utc>;
   /** Commands a client has sent, in order. It sends them again until it hears back. */
   readonly sent: Array<OrchestrationV2Command | OrchestrationV2ServerCommand>;
 }
@@ -185,6 +226,9 @@ const emptyState = (): FakeWorldState => ({
   native: new Map(),
   waited: [],
   delegated: [],
+  turnedAway: new Set(),
+  limited: [],
+  resetAt: new Map(),
   sent: [],
 });
 
@@ -193,11 +237,22 @@ const cloneState = (state: FakeWorldState): FakeWorldState => ({
   finished: [...state.finished],
   native: new Map(
     [...state.native].map(
-      ([id, native]) => [id, { ...native, jobs: new Map(native.jobs) }] as const,
+      ([id, native]) =>
+        [
+          id,
+          {
+            ...native,
+            jobs: new Map(native.jobs),
+            turns: native.turns.map((turn) => ({ ...turn, jobs: [...turn.jobs] })),
+          },
+        ] as const,
     ),
   ),
   waited: [...state.waited],
   delegated: [...state.delegated],
+  turnedAway: new Set(state.turnedAway),
+  limited: [...state.limited],
+  resetAt: new Map(state.resetAt),
   sent: [...state.sent],
 });
 
@@ -205,8 +260,33 @@ export type Jobs = Readonly<Record<string, ReadonlyArray<Step>>>;
 
 /** `[[name]]` in a message asks the model to do that job. */
 export const ask = (...jobs: ReadonlyArray<string>) => jobs.map((job) => `[[${job}]]`).join(" ");
-export const jobsIn = (text: string) =>
-  [...text.matchAll(/\[\[([^\]]+)\]\]/g)].map((match) => match[1]!);
+/** A prompt without the chat's history, which a new conversation gets in front of it. */
+const splitHistory = (text: string) => {
+  const [history, request] = text.split("\nUser message:\n");
+  return request === undefined || !history!.includes("[Historical ")
+    ? { history: "", request: text }
+    : { history: history!, request };
+};
+export const requestIn = (text: string) => splitHistory(text).request;
+const GO_ON = /continue where you left off|continue the task|^(?:continue|go on)\b/iu;
+/** `done` are jobs with an end in the chat, which going on with it does not ask for again. */
+export const jobsIn = (text: string, done?: ReadonlySet<string>) => {
+  const jobs = (part: string) => [...part.matchAll(/\[\[([^\]]+)\]\]/g)].map((match) => match[1]!);
+  const { history, request: whole } = splitHistory(text);
+  // What a notice quotes was asked of a subagent, not of this model.
+  const request = whole.replace(
+    /Send again if still needed: ".*"|\(started by the user, who asked: .*\)/gu,
+    "",
+  );
+  const asked = jobs(request);
+  // What the history asked for is asked again only by a request that says to go on with it.
+  return asked.length > 0 || !GO_ON.test(request)
+    ? asked
+    : history
+        .split("\n[Historical ")
+        .flatMap((part) => (part.startsWith("user; user_message]") ? jobs(part) : []))
+        .filter((job) => done?.has(job) !== true);
+};
 export const resultOf = (job: string) => `RESULT<${job}>`;
 
 /** Asks a subagent on the other computer to do one more job, or cancels it. */
@@ -234,6 +314,7 @@ export class FakeWorld {
   readonly openGates: Set<string>;
   private readonly gates = new Map<string, Deferred.Deferred<void>>();
   orchestrator: Orchestrator.OrchestratorV2["Service"] | undefined;
+  threads: ThreadManagementService.ThreadManagementService["Service"] | undefined;
   /** Starts a subagent on the other computer, when there is one. */
   elsewhere: DelegateElsewhere | undefined;
   talkElsewhere: TalkElsewhere | undefined;
@@ -262,6 +343,8 @@ export class FakeWorld {
   opening: "at once" | "waits" | "refused" = "at once";
   /** Whether the agent program still has an earlier conversation, or starts a new one. */
   resuming: "at once" | "refused" = "at once";
+  /** Set while this computer cannot reach what its programs need. */
+  outage: Outage | undefined;
   /** Mistakes in the script itself, which would otherwise look like a hung model. */
   readonly broken: Array<string> = [];
 
@@ -286,6 +369,21 @@ export class FakeWorld {
     return gate;
   }
 
+  /** What its programs do now that they cannot reach their provider. */
+  get cutOff() {
+    return this.outage === undefined || this.outage.of === "check" ? undefined : this.outage.way;
+  }
+
+  /** Whether the general check, or one provider's own host, gets an answer. */
+  answers(host: string | undefined) {
+    const { of } = this.outage ?? {};
+    return of === undefined || of === "requests"
+      ? true
+      : host === undefined
+        ? of === "provider"
+        : of === "check";
+  }
+
   /** Whether the chat shows this run as cut; with `now`, for longer than a stop takes to land. */
   hasEnded(threadId: ThreadId, runId: RunId, now?: DateTime.Utc) {
     return (
@@ -307,7 +405,7 @@ export class FakeWorld {
   native(id: string) {
     let native = this.state.native.get(id);
     if (native === undefined) {
-      native = { jobs: new Map(), said: "" };
+      native = { jobs: new Map(), turns: [], said: "" };
       this.state.native.set(id, native);
     }
     return native;
@@ -315,11 +413,17 @@ export class FakeWorld {
 }
 
 const OPEN = new Set(["pending", "running", "waiting"]);
+/** What the app sends when the person presses Resume. The app's own retry begins with it, too. */
+export const RESUME_TEXT = "Continue where you left off.";
 const CONTINUE_PROMPTS = [
   RESTART_CONTINUE_PROMPT,
   QUIET_ACCOUNT_MOVE_PROMPT,
-  ProviderRetryWorker.RETRY_PROMPT,
+  RESUME_TEXT,
+  LIMIT_RESET_PROMPT,
 ];
+/** A request that failed on its way is sent once more, and says that it may be there already. */
+export const isRepeatedWithWarning = (text: string) =>
+  text.includes("may or may not have reached you");
 
 export const breathe = Effect.yieldNow.pipe(
   Effect.andThen(Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)))),
@@ -366,6 +470,14 @@ function makeFakeAdapter(
             providerSessionId: opened.providerSessionId,
             cause: "The fake agent program is not there.",
           });
+        if (world.cutOff === "will not open")
+          return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
+            driver,
+            providerSessionId: opened.providerSessionId,
+            cause: Object.assign(new Error("getaddrinfo ENOTFOUND provider.invalid"), {
+              code: "ENOTFOUND",
+            }),
+          });
         const scope = yield* Effect.scope;
         const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
         const ended = yield* Deferred.make<void, ProviderAdapter.ProviderAdapterV2Error>();
@@ -388,6 +500,10 @@ function makeFakeAdapter(
           readonly prompts: Array<Prompt>;
           fiber: Fiber.Fiber<void> | undefined;
           ended: boolean;
+          /** It never heeds its Stop, whatever later ones do. */
+          deaf?: true;
+          /** It was told to stop and takes its time. */
+          slow?: true;
           ordinal: number;
           /** Its commands that are still running. */
           readonly open: Map<TurnItemId, OrchestrationV2TurnItem>;
@@ -429,7 +545,7 @@ function makeFakeAdapter(
         const endTurn = Effect.fnUntraced(function* (
           current: ActiveTurn,
           status: "completed" | "interrupted" | "failed",
-          reason: "error" | "busy" = "error",
+          reason: "error" | "busy" | Outage["way"] | { readonly resetAt: string } = "error",
         ) {
           if (current.ended) return;
           current.ended = true;
@@ -478,9 +594,18 @@ function makeFakeAdapter(
                   ...base,
                   status,
                   failureItemOrdinal: current.ordinal + 1,
+                  ...(reason === "cuts off" || reason === "tries first"
+                    ? { retry: { attempt: 10, maxAttempts: 10, retryDelayMs: null } }
+                    : {}),
                   failure: makeProviderFailure({
                     class: "provider_error",
-                    message: "The fake model failed.",
+                    ...(typeof reason === "object"
+                      ? { class: "usage_limit", message: "You've hit your usage limit.", ...reason }
+                      : reason === "error" || reason === "busy"
+                        ? { message: "The fake model failed." }
+                        : reason === "cuts off"
+                          ? { message: "stream closed before response.completed", retryable: false }
+                          : { message: "Unable to connect to API (ENOTFOUND)" }),
                     // The server retries a busy model by itself.
                     ...(reason === "busy" ? { retryable: true } : {}),
                   }),
@@ -511,17 +636,109 @@ function makeFakeAdapter(
             }
           });
 
+        /** What `t3_thread_send` and `task_cancel` do for a subagent on this computer. */
+        const talkHere: TalkElsewhere = ({ turn, child, job }) =>
+          Effect.gen(function* () {
+            const { threads } = world;
+            if (threads === undefined) return yield* Effect.die("no threads yet");
+            const { subagents, thread } = yield* threads.getThreadRecords(turn.threadId, [
+              "subagents",
+            ]);
+            const card = subagents.find((task) => task.title === child);
+            // After a power cut the server may know no such task.
+            if (card?.childThreadId == null)
+              return yield* new OrchestratorMcpFailure({
+                code: "task_not_found",
+                message: "No such subagent",
+              });
+            const threadId = card.childThreadId;
+            if (job !== undefined) {
+              yield* threads.sendToThread({
+                projectId: thread.projectId,
+                commandId: CommandId.make(`tell:${child}:${job}`),
+                messageId: MessageId.make(`message:tell:${child}:${job}`),
+                threadId,
+                senderThreadId: turn.threadId,
+                text: ask(job),
+                attachments: [],
+                mode: "auto",
+                createdBy: "agent",
+                creationSource: "mcp",
+              });
+              return {};
+            }
+            const commandId = CommandId.make(`call-off:${child}`);
+            const stop = { commandId, threadId };
+            yield* threads.dispatch({ type: "thread.stop", ...stop, stopDelegatedTasks: false });
+            yield* threads.stopDelegatedTasks({ ...stop, reason: undefined });
+            yield* threads.dispatch({
+              type: "delegated_task.completion-delivery.dispose",
+              commandId: CommandId.make(`${commandId}:dispose`),
+              parentThreadId: turn.threadId,
+              taskId: card.id,
+            });
+            return {};
+          }).pipe(
+            Effect.mapError(
+              (cause) =>
+                new OrchestratorMcpFailure({ code: "orchestration_error", message: String(cause) }),
+            ),
+          );
+
+        /** Every step asks the provider first. Without it the program waits, or its turn fails. */
+        const askProvider = Effect.fnUntraced(function* (current: ActiveTurn) {
+          const way = world.cutOff;
+          if (way === undefined) return;
+          const patience = way === "hangs" ? Infinity : way === "tries first" ? 100 : 0;
+          for (let waited = 0; world.cutOff !== undefined && waited < patience; waited += 5)
+            yield* Effect.sleep("5 seconds");
+          if (world.cutOff === undefined) return;
+          yield* endTurn(current, "failed", way);
+          return yield* Effect.never;
+        });
+        const limitReset = Effect.map(DateTime.now, (now) => {
+          const resetAt = world.state.resetAt.get(selection.instanceId);
+          return resetAt !== undefined && DateTime.isLessThan(now, resetAt) ? resetAt : undefined;
+        });
+        /** An account at its usage limit refuses the turn. */
+        const askAccount = Effect.fnUntraced(function* (current: ActiveTurn) {
+          const resetAt = yield* limitReset;
+          if (resetAt === undefined) return;
+          const { jobs } = world.native(current.input.providerThread.nativeThreadRef!.nativeId!);
+          world.state.limited.push({
+            runId: current.input.runId,
+            jobs: [...jobs].flatMap(([job, next]) =>
+              next <= (world.jobs[job]?.length ?? 0) ? [job] : [],
+            ),
+          });
+          yield* endTurn(current, "failed", { resetAt: DateTime.formatIso(resetAt) });
+          return yield* Effect.never;
+        });
+
         const runStep = Effect.fnUntraced(function* (current: ActiveTurn, job: string, step: Step) {
           const { input } = current;
           yield* world.awake;
+          yield* askProvider(current);
+          yield* askAccount(current);
           const now = yield* DateTime.now;
+          // The app ends a program that never heeds a Stop.
+          if (current.deaf === true && (yield* world.hasEnded(input.threadId, input.runId))) {
+            world.working.delete(input.runId);
+            return yield* Effect.never;
+          }
           if (
             world.stopping === "at once" &&
+            current.deaf !== true &&
+            current.slow !== true &&
             (yield* world.hasEnded(input.threadId, input.runId, now))
           )
             world.broken.push(`the model still worked on ${input.runId} after it was stopped`);
-          // A model that is too busy to answer may not have read it: the retry says it again.
-          if (!("fail" in step && step.fail === "busy"))
+          // A model that is too busy to answer may not have read it: the retry says it again. Nor
+          // can the app tell that one which only thinks, waits or asks for an approval so far has.
+          if (
+            !("fail" in step && step.fail === "busy") &&
+            !["limit", "pause", "gate", "approval"].some((quiet) => quiet in step)
+          )
             for (const prompt of current.prompts) prompt.acted = true;
           current.ordinal += 1;
           const ordinal = current.ordinal;
@@ -636,12 +853,22 @@ function makeFakeAdapter(
             yield* callTool(input, delegate(`delegate:${job}:${step.delegate}`));
             world.state.delegated.push({ ...handed, sure: true });
           } else if ("send" in step || "tell" in step || "callOff" in step) {
+            const about = "tell" in step ? step.tell : "callOff" in step ? step.callOff : undefined;
+            const here = Object.values(world.jobs).some((steps) =>
+              steps.some((other) => "delegate" in other && other.delegate === about),
+            );
             // A turn that goes on after a restart can be here before the link is.
-            for (let tries = 0; world.elsewhere === undefined && tries < 30; tries += 1)
-              yield* Effect.sleep("1 second");
-            const { elsewhere, talkElsewhere } = world;
-            if (elsewhere === undefined || talkElsewhere === undefined)
-              return yield* Effect.die("no other computer");
+            if (!here)
+              for (let tries = 0; world.elsewhere === undefined && tries < 30; tries += 1)
+                yield* Effect.sleep("1 second");
+            const { elsewhere = () => Effect.die("no other computer") } = world;
+            const talk = here ? talkHere : world.talkElsewhere;
+            if (talk === undefined) return yield* Effect.die("no other computer");
+            // One that is slow to heed its Stop calls nothing any more once the app ended its turn.
+            if (yield* world.hasEnded(input.threadId, input.runId)) {
+              world.working.delete(input.runId);
+              return yield* Effect.never;
+            }
             const child = "send" in step ? step.send : "tell" in step ? step.job : undefined;
             const handed = { threadId: input.threadId, job };
             if (child !== undefined) world.state.delegated.push({ ...handed, child, sure: false });
@@ -653,7 +880,7 @@ function makeFakeAdapter(
               > =
                 "send" in step
                   ? elsewhere({ turn: input, job, child: step.send, mode: step.mode })
-                  : talkElsewhere({
+                  : talk({
                       turn: input,
                       child: "tell" in step ? step.tell : step.callOff,
                       job: child,
@@ -669,9 +896,14 @@ function makeFakeAdapter(
                     ...(task === undefined ? {} : { task }),
                   });
                 if (result !== undefined)
-                  world.state.waited.push({ threadId: input.threadId, text: result });
+                  world.state.waited.push({
+                    threadId: input.threadId,
+                    runId: input.runId,
+                    text: result,
+                  });
                 break;
               }
+              if ("tell" in step) world.state.turnedAway.add(step.tell);
               yield* Effect.sleep("5 seconds");
               if (yield* world.hasEnded(input.threadId, input.runId)) {
                 world.working.delete(input.runId);
@@ -704,7 +936,11 @@ function makeFakeAdapter(
                       observedByRunId: input.runId,
                     })
                     .pipe((call) => callTool(input, call));
-                world.state.waited.push({ threadId: input.threadId, text: task.result ?? "" });
+                world.state.waited.push({
+                  threadId: input.threadId,
+                  runId: input.runId,
+                  text: task.result ?? "",
+                });
                 break;
               }
               // The server says so when it knows no such task, as after a power cut.
@@ -824,6 +1060,10 @@ function makeFakeAdapter(
                 ],
               })
               .pipe((call) => callTool(input, call));
+          } else if ("limit" in step) {
+            const resetAt = DateTime.add(now, { minutes: step.limit });
+            world.state.resetAt.set(selection.instanceId, resetAt);
+            yield* askAccount(current);
           } else if (step.fail === "error" || step.fail === "busy") {
             yield* endTurn(current, "failed", step.fail);
             return yield* Effect.never;
@@ -873,7 +1113,7 @@ function makeFakeAdapter(
               continue;
             }
             // A step the server cut is taken again; a finished one or a failure never is.
-            if ("fail" in steps[next]!) native.jobs.set(job, next + 1);
+            if ("fail" in steps[next]! || "limit" in steps[next]!) native.jobs.set(job, next + 1);
             yield* runStep(current, job, steps[next]!);
             native.jobs.set(job, next + 1);
           }
@@ -892,7 +1132,12 @@ function makeFakeAdapter(
               ? [job]
               : [],
           );
-        const read = (kind: Prompt["kind"], current: ActiveTurn, text: string) => {
+        const read = Effect.fnUntraced(function* (
+          kind: Prompt["kind"],
+          current: ActiveTurn,
+          text: string,
+        ) {
+          const limited = yield* limitReset;
           const nativeThreadId = current.input.providerThread.nativeThreadRef!.nativeId!;
           const prompt: Prompt = {
             boot: world.boot,
@@ -907,15 +1152,24 @@ function makeFakeAdapter(
           world.state.prompts.push(prompt);
           current.prompts.push(prompt);
           const native = world.native(nativeThreadId);
+          const known = native.turns.find(({ id }) => id === current.turn.id);
+          const asked = jobsIn(text, new Set(world.state.finished.map(({ job }) => job)));
+          if (known === undefined) native.turns.push({ id: current.turn.id, jobs: [...asked] });
+          else known.jobs.push(...asked);
           // A model answers what it is asked now. It takes up a turn that was cut only when told.
-          if (kind === "turn" && !CONTINUE_PROMPTS.some((prompt) => text.includes(prompt)))
-            dropUnfinished(native.jobs, [...jobsIn(text), ...askedJobs(native.jobs)]);
+          if (
+            kind === "turn" &&
+            limited === undefined &&
+            !text.startsWith("/compact") &&
+            !CONTINUE_PROMPTS.some((prompt) => text.includes(prompt))
+          )
+            dropUnfinished(native.jobs, [...asked, ...askedJobs(native.jobs)]);
           // Asked anew for a job it had dropped, it does that job after all.
-          for (const job of jobsIn(text)) {
+          for (const job of asked) {
             askedIn.set(`${nativeThreadId}\n${job}`, current.turn.id);
             if ((native.jobs.get(job) ?? Infinity) === Infinity) native.jobs.set(job, 0);
           }
-        };
+        });
 
         const threadFor = (
           threadId: ThreadId,
@@ -986,6 +1240,27 @@ function makeFakeAdapter(
                 unread: [],
                 ordinal: input.providerTurnOrdinal * 100 + 1,
               };
+              const way = world.cutOff;
+              if (way === "start unsent" || way === "start read" || way === "start worked") {
+                if (way !== "start unsent") yield* read("turn", current, input.message.text);
+                const { jobs } = world.native(input.providerThread.nativeThreadRef!.nativeId!);
+                const [job, next = 0] =
+                  [...jobs].find(([name, at]) => at < (world.jobs[name]?.length ?? 0)) ?? [];
+                const step = job === undefined ? undefined : world.jobs[job]![next]!;
+                // It worked before the server heard that there was a turn.
+                if (way === "start worked" && step !== undefined && "tool" in step) {
+                  jobs.set(job!, next + 1);
+                  for (const prompt of current.prompts) prompt.acted = true;
+                }
+                yield* Effect.sleep("1 second");
+                return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
+                  driver,
+                  threadId: input.threadId,
+                  providerThreadId: input.providerThread.id,
+                  runId: input.runId,
+                  cause: new TypeError("fetch failed"),
+                });
+              }
               // The model works by itself from the moment it reads the prompt: it does not
               // stop because the server stopped waiting for the start to be confirmed.
               yield* Effect.uninterruptible(
@@ -993,7 +1268,7 @@ function makeFakeAdapter(
                   active.set(id, current);
                   world.working.add(input.runId);
                   const takes = world.taking === "at once";
-                  if (takes) read("turn", current, input.message.text);
+                  if (takes) yield* read("turn", current, input.message.text);
                   current.fiber = yield* Effect.forkIn(
                     Effect.interruptible(
                       publish({
@@ -1006,6 +1281,10 @@ function makeFakeAdapter(
                           Effect.sync(() =>
                             world.broken.push(`the fake model broke: ${String(defect)}`),
                           ),
+                        ),
+                        // The app closed its program.
+                        Effect.onInterrupt(() =>
+                          Effect.sync(() => world.working.delete(input.runId)),
                         ),
                       ),
                     ),
@@ -1045,7 +1324,7 @@ function makeFakeAdapter(
               // What it never began it reads no further messages in either.
               const waits = world.reading === "later" || current.prompts.length === 0;
               if (waits) current.unread.push(input);
-              else read("steer", current, input.message.text);
+              else yield* read("steer", current, input.message.text);
               yield* steerIs(input, waits ? "pending" : "completed");
             }),
           interruptTurn: (input) =>
@@ -1055,22 +1334,39 @@ function makeFakeAdapter(
               if (world.stopping === "hanging") yield* Effect.sleep("25 seconds");
               world.stopAnsweredAt = performance.now();
               if (world.stopping === "never") {
+                current.deaf = true;
                 // It takes back what it asked, too, and then works on.
                 for (const [requestId, answered] of answers)
                   if (requestId.startsWith(`request:${input.providerTurnId}:`))
                     yield* Deferred.succeed(answered, "cancelled");
+                // Whatever it asks for later, the app has ended it by then.
+                yield* Effect.sleep("1 second").pipe(
+                  Effect.andThen(world.hasEnded(current.input.threadId, current.input.runId)),
+                  Effect.repeat({ until: (over) => over }),
+                  Effect.andThen(Effect.suspend(() => Fiber.interrupt(current.fiber!))),
+                  Effect.forkIn(scope),
+                );
                 return;
               }
               const obey = Effect.gen(function* () {
                 if (current.fiber !== undefined) yield* Fiber.interrupt(current.fiber);
                 // It may have finished on its own before it got to this.
                 if (active.get(input.providerTurnId) !== current) return;
-                dropUnfinished(world.native(input.providerThread.nativeThreadRef!.nativeId!).jobs);
+                const native = world.native(input.providerThread.nativeThreadRef!.nativeId!);
+                // Not what a turn that began meanwhile was asked.
+                const at = native.turns.findIndex(({ id }) => id === current.turn.id);
+                dropUnfinished(
+                  native.jobs,
+                  native.turns.slice(at + 1).flatMap(({ jobs }) => jobs),
+                );
+                // What it says next is about something else.
+                native.said = "";
                 yield* endTurn(current, "interrupted");
               });
-              if (world.stopping === "slowly")
+              if (world.stopping === "slowly") {
+                current.slow = true;
                 yield* Effect.sleep("20 seconds").pipe(Effect.andThen(obey), Effect.forkIn(scope));
-              else yield* obey;
+              } else yield* obey;
             }),
           respondToRuntimeRequest: (input) =>
             Effect.gen(function* () {
@@ -1084,8 +1380,17 @@ function makeFakeAdapter(
               yield* Deferred.succeed(answered, "resolved");
             }),
           readThreadSnapshot: () => unused("readThreadSnapshot"),
-          rollbackThread: (input) =>
-            Effect.succeed({
+          rollbackThread: (input) => {
+            const native = world.native(input.providerThread.nativeThreadRef!.nativeId!);
+            const { target } = input;
+            const kept =
+              target.type === "thread_start"
+                ? 0
+                : native.turns.findIndex(({ id }) => id === target.providerTurn.id) + 1;
+            // It knows nothing any more of what it was asked since.
+            for (const { jobs } of native.turns.splice(kept))
+              for (const job of jobs) native.jobs.delete(job);
+            return Effect.succeed({
               // Like Claude, with nothing before the first turn it starts another conversation.
               providerThread:
                 input.target.type === "thread_start" &&
@@ -1100,7 +1405,8 @@ function makeFakeAdapter(
                   : input.providerThread,
               messages: [],
               runtimeRequests: [],
-            }),
+            });
+          },
           forkThread: (input) =>
             Effect.map(DateTime.now, (now) => {
               const nativeId = `native:${selection.instanceId}:${input.targetThreadId}`;
@@ -1109,6 +1415,7 @@ function makeFakeAdapter(
               world.state.native.set(nativeId, {
                 said: source.said,
                 jobs: new Map([...source.jobs].map(([job]) => [job, Infinity])),
+                turns: [],
               });
               return threadFor(input.targetThreadId, nativeId, now);
             }),
@@ -1151,7 +1458,8 @@ const layerServer = (
   const layerWorkers = Layer.mergeAll(
     ProviderContinuationService.layer,
     DelegatedTaskReconcileWorker.layer,
-    ProviderRetryWorker.layer,
+    ProviderRetryWorker.layer.pipe(Layer.provide(InternetReach.layer)),
+    UsageLimitRecoveryWorker.layer,
   ).pipe(
     Layer.provide(
       Layer.mergeAll(Scheduler.layer, ProviderContinuationRequests.layer, IdAllocator.layer),
@@ -1384,10 +1692,19 @@ export const bootServer = Effect.fnUntraced(function* (options: BootOptions) {
     scope,
   ).pipe(
     Effect.provideService(ServerActivation.ServerActivation, Deferred.await(recovered)),
+    // A check that gets no answer gives up after three seconds.
+    Effect.provideService(InternetReach.PlayedNetwork, (host) =>
+      Effect.suspend(() =>
+        world.answers(host)
+          ? Effect.succeed(true)
+          : Effect.as(Effect.sleep("3 seconds"), world.answers(host)),
+      ),
+    ),
     Effect.orDie,
   );
   const orchestrator = Context.get(context, Orchestrator.OrchestratorV2);
   world.orchestrator = orchestrator;
+  world.threads = Context.get(context, ThreadManagementService.ThreadManagementService);
   const recovery = Context.get(
     context,
     ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService,
@@ -1404,6 +1721,11 @@ export const bootServer = Effect.fnUntraced(function* (options: BootOptions) {
       UNION ALL
       SELECT 1 FROM orchestration_v2_projection_runs
       WHERE run_id = ${prompt.runId} AND status = 'completed'
+      UNION ALL
+      SELECT 1 FROM orchestration_v2_projection_run_attempts AS attempt
+      JOIN orchestration_v2_projection_provider_turns AS turn
+        ON turn.run_attempt_id = attempt.attempt_id
+      WHERE attempt.run_id = ${prompt.runId} AND turn.status = 'completed'
     `.pipe(Effect.orDie);
     if (seen.length === 0) prompt.acted = false;
   }
@@ -1697,8 +2019,13 @@ export const findStuckWork = Effect.fnUntraced(function* (
         .pipe(Effect.orDie);
       const last = runs.at(-1)?.status;
       // As the screens do: work after a stopped task's end counts.
-      const shown = task.childActivity?.status ?? task.status;
-      if (last === "completed" && shown !== last)
+      const shown = projection.subagents.flatMap((card) =>
+        // A chat that got more work has a card for each, and one of them is about its last turn.
+        card.childThreadId === task.childThreadId
+          ? [card.childActivity?.status ?? card.status]
+          : [],
+      );
+      if (last === "completed" && !shown.includes(last))
         note(`subagent ${task.title} did its work but shows as ${shown}`);
     }
     for (const thread of projection.providerThreads)
@@ -1728,17 +2055,23 @@ export const timesHeard = (state: FakeWorldState, prompts: ReadonlyArray<Prompt>
     : 0;
 };
 
-export const jobPrompts = (state: FakeWorldState, job: string) =>
-  state.prompts.filter((prompt) => jobsIn(prompt.text).includes(job));
+export const jobPrompts = (state: FakeWorldState, job: string) => {
+  const done = state.finished.find((entry) => entry.job === job)?.moment ?? Infinity;
+  return state.prompts.filter(({ moment, text }) =>
+    jobsIn(text, new Set(done < moment ? [job] : [])).includes(job),
+  );
+};
 export const promptsWith = (state: FakeWorldState, text: string) =>
   state.prompts.filter((prompt) => prompt.text.includes(text));
 export const timesFinished = (state: FakeWorldState, job: string) =>
   state.finished.filter((entry) => entry.job === job).length;
+/** How much of each prompt a report shows. */
+const PROMPT_SHOWN = Number(process.env.CHAOS_PROMPT ?? 400);
 export const describePrompts = (state: FakeWorldState) =>
   state.prompts
     .map(
       (prompt) =>
-        `  boot ${prompt.boot} ${prompt.kind}${prompt.acted ? "" : " (cut unread)"} ${prompt.threadId}: ${JSON.stringify(prompt.text.slice(0, 400))}`,
+        `  boot ${prompt.boot} ${prompt.kind}${prompt.acted ? "" : " (cut unread)"} ${prompt.threadId}: ${JSON.stringify(prompt.text.slice(0, PROMPT_SHOWN))}`,
     )
     .join("\n");
 

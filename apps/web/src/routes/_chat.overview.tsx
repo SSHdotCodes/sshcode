@@ -17,8 +17,8 @@ import {
   type ModelSelection,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
-import { createFileRoute } from "@tanstack/react-router";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createFileRoute, useLocation } from "@tanstack/react-router";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { OverviewComposer } from "../components/OverviewComposer";
 import ChatMarkdown from "../components/ChatMarkdown";
@@ -102,6 +102,16 @@ function OverviewMessage({
 /** How long the list waits for what needs the owner. */
 const LIST_WAIT_MS = 250;
 
+// Back from a chat returns to the last list, while a fresh visit starts at Needs you.
+// Remember one history entry per window, without retaining any chat data.
+let lastList: {
+  key: string;
+  environmentId: EnvironmentId;
+  top: number;
+  earlier: boolean;
+  finished: boolean;
+} | null = null;
+
 function OverviewConversation({
   briefingAvailable,
   environmentId,
@@ -122,6 +132,12 @@ function OverviewConversation({
   const { threadId, entries, working, error, failure, send } = overview;
   const threadRef = threadId === null ? undefined : { environmentId, threadId };
   const scroller = useRef<HTMLDivElement>(null);
+  // During navigation the router can publish the next entry before this page unmounts.
+  const entryKey = useLocation({ select: (location) => location.state.__TSR_key });
+  const [locationKey] = useState(entryKey);
+  const [returnTo] = useState(() =>
+    lastList?.key === locationKey && lastList?.environmentId === environmentId ? lastList : null,
+  );
   const now = useNowMinuteMs();
   const { since, opened } = useOverviewLook();
   const hidden = usePrivacyMode();
@@ -171,6 +187,26 @@ function OverviewConversation({
   const followAnswer = useRef(false);
   const scrolledTo = useRef(0);
 
+  useLayoutEffect(() => {
+    const element = scroller.current;
+    if (!element || !listShown || !locationKey) return;
+    if (returnTo) {
+      element.scrollTop = returnTo.top;
+      scrolledTo.current = returnTo.top;
+    }
+    return () => {
+      lastList = {
+        key: locationKey,
+        environmentId,
+        // The outgoing page can already have reflowed during the route change.
+        top: scrolledTo.current,
+        earlier:
+          element.querySelector('[data-overview-jump="earlier"][aria-expanded=true]') !== null,
+        finished: element.querySelector("[data-overview-all-results]") !== null,
+      };
+    };
+  }, [environmentId, listShown, locationKey, returnTo]);
+
   // Open at what needs the owner, then the live jobs. Follow the conversation after the user
   // sends a question.
   useEffect(() => {
@@ -216,6 +252,9 @@ function OverviewConversation({
           {/* What needs the owner leads; live work and recent results follow inside the list so
               older requests and stops stay last. */}
           <NeedsYouList
+            initiallyShowEarlier={returnTo?.earlier ?? false}
+            workingCount={digest.working.length}
+            finishedCount={digest.finished.length}
             onRowsChange={onRowsChange}
             namesComputers={namesComputers}
             checks={digest.stuck
@@ -247,6 +286,7 @@ function OverviewConversation({
             />
             <OverviewDigestSection
               title="Recently finished"
+              initiallyShowAll={returnTo?.finished ?? false}
               rows={digest.finished}
               now={now}
               since={since}

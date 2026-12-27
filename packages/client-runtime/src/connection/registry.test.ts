@@ -57,6 +57,7 @@ import * as ConnectionCredentialStore from "./credentialStore.ts";
 import * as ConnectionDriver from "./driver.ts";
 import type { RouteCheck } from "./driver.ts";
 import { connectionRouteId, connectionRouteLabel } from "./routes.ts";
+import { profileMissingError } from "./errors.ts";
 import {
   ConnectionTransientError,
   ConnectionBlockedError,
@@ -198,6 +199,7 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
     ) => Stream.Stream<ServerConfig> | undefined;
     /** Routes whose connection is end-to-end encrypted. */
     readonly encrypted?: (target: ConnectionTarget) => boolean;
+    readonly removedElsewhere?: Stream.Stream<EnvironmentId>;
     /** Runs before each read of the saved list. */
     readonly beforeList?: Effect.Effect<void, Persistence.ConnectionPersistenceError>;
   },
@@ -239,6 +241,7 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
     new Set(options?.initialDisabled ?? []),
   );
   const targetStore = Persistence.ConnectionTargetStore.of({
+    ...(options?.removedElsewhere ? { removedElsewhere: options.removedElsewhere } : {}),
     list: Effect.andThen(options?.beforeList ?? Effect.void, Ref.get(storedTargets)),
     listDisabled: Ref.get(storedDisabled).pipe(Effect.map((ids) => [...ids])),
   });
@@ -743,6 +746,36 @@ describe("EnvironmentRegistry", () => {
 
         expect(generation).toBe(1);
       }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("drops a connected computer removed in another tab without deleting it again", () =>
+    Effect.gen(function* () {
+      const removed = yield* Queue.unbounded<EnvironmentId>();
+      const harness = yield* makeHarness([TARGET], [], [], {
+        removedElsewhere: Stream.fromQueue(removed),
+        beforeRegistrationRemove: () => Effect.die("must not write a second removal"),
+      });
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        yield* registry.start;
+        yield* awaitConnectionState(
+          registry,
+          TARGET.environmentId,
+          (state) => state.phase === "connected",
+        );
+        yield* Ref.set(harness.storedTargets, []);
+        yield* Queue.offer(removed, TARGET.environmentId);
+        yield* SubscriptionRef.changes(registry.entries).pipe(
+          Stream.filter((entries) => !entries.has(TARGET.environmentId)),
+          Stream.runHead,
+        );
+        expect((yield* SubscriptionRef.get(registry.entries)).has(TARGET.environmentId)).toBe(
+          false,
+        );
+        expect(yield* Ref.get(harness.releasedSessions)).toBe(1);
+        expect(yield* Ref.get(harness.cacheClears)).toEqual([]);
+      }).pipe(Effect.provide(harness.layer));
     }),
   );
 
@@ -3014,6 +3047,28 @@ describe("EnvironmentRegistry routes", () => {
         Effect.provideService(GitHubRoutingPermissions, permissions),
         Effect.scoped,
       );
+    }),
+  );
+
+  it.effect("tries the saved relay when the first direct address has lost its profile", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness([LAN_TARGET, RELAY_TARGET], [], [], {
+        prepareRoute: (target) =>
+          target._tag === "BearerConnectionTarget"
+            ? profileMissingError(target.connectionId)
+            : undefined,
+      });
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        yield* registry.start;
+        const state = yield* awaitConnectionState(
+          registry,
+          LAN_TARGET.environmentId,
+          (current) => current.phase !== "connecting",
+        );
+        expect(state.phase).toBe("connected");
+        expect(yield* Ref.get(harness.connectedRoutes)).toEqual(["relay"]);
+      }).pipe(Effect.provide(harness.layer), Effect.scoped);
     }),
   );
 

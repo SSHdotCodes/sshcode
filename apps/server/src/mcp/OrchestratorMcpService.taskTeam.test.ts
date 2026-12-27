@@ -3,7 +3,6 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
   EnvironmentId,
   NodeId,
-  OrchestratorMcpFailure,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   ProviderDriverKind,

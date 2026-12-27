@@ -132,6 +132,8 @@ export interface PiRpcSpawnOptions {
   readonly args: ReadonlyArray<string>;
   readonly cwd: string | undefined;
   readonly env: NodeJS.ProcessEnv;
+  /** Distinguish a requested kill from an unexpected process exit. */
+  readonly onTerminate?: () => void;
 }
 
 export interface PiRpcConnection {
@@ -310,7 +312,10 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
 
   // The spawner waits for the process group, including children that outlive the leader.
   const terminateProcess = yield* Effect.cached(
-    child.kill({ forceKillAfter: TERMINATION_GRACE }).pipe(Effect.ignore),
+    Effect.suspend(() => {
+      options.onTerminate?.();
+      return child.kill({ forceKillAfter: TERMINATION_GRACE }).pipe(Effect.ignore);
+    }),
   );
 
   const pendingRequests = new Map<string, PendingPiRequest>();

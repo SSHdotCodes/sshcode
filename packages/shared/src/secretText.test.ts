@@ -7,6 +7,7 @@ import {
   sanitizeProcessCommand,
   titleFromText,
 } from "./secretText.ts";
+import { startCpuTimer } from "./testing/cpuTime.ts";
 
 const secret = "madeUp0123456789abcdefABCDEF";
 
@@ -171,9 +172,9 @@ describe("hideSecretsFromReaders", () => {
         const text = `aws ssm ${part.repeat(size)}${end}${end.endsWith("=") ? "" : " "}${secret}`;
         return Math.min(
           ...[1, 2, 3].map(() => {
-            const start = performance.now();
+            const elapsed = startCpuTimer();
             const shown = hide(text);
-            const took = performance.now() - start;
+            const took = elapsed();
             expect(shown).not.toContain(secret);
             expect(shown).toContain("[REDACTED]");
             return took;
@@ -267,6 +268,45 @@ describe("hideSecretsFromReaders", () => {
     expect(shown.split("\n").map((line) => line[0])).toEqual(
       patch.split("\n").map((line) => line[0]),
     );
+  });
+
+  it("hides hyphenated --set assignments, restic --password-command, .pgpass lines, and ANSI-colored secrets", () => {
+    for (const text of [
+      `helm install app chart --set a.password=${secret},a.api-key=otherSecret456`,
+      `helm install app chart --set a.user=alice,a.api-key=${secret}`,
+      `restic --password-command "echo ${secret}" backup /data`,
+      `restic --password-command="printf %s ${secret}" snapshots`,
+      `RESTIC_PASSWORD_COMMAND="echo ${secret}" restic backup /data`,
+      `BORG_PASSCOMMAND="echo ${secret}" borg create ::a /data`,
+      `db.example.com:5432:prod:admin:${secret}`,
+      `localhost:5432:*:postgres:${secret}`,
+      `*:*:*:postgres:${secret}`,
+      `echo "localhost:5432:*:postgres:${secret}" > ~/.pgpass`,
+      `\u001b[31mOPENAI_API_KEY\u001b[0m=\u001b[32msk-proj-${secret}\u001b[0m`,
+      `\u001b[1mpassword\u001b[0m: \u001b[33m${secret}\u001b[0m`,
+      `\u001b[36mAuthorization:\u001b[0m Bearer \u001b[33m${secret}\u001b[0m`,
+      `\u001b[32msk-proj-${secret}\u001b[0m`,
+    ]) {
+      for (const hide of [hideSecretsFromReaders, sanitizeDiagnosticText, sanitizeProcessCommand]) {
+        const shown = hide(text);
+        expect(shown, `${hide.name}: ${text}`).not.toContain(secret);
+        expect(shown, `${hide.name}: ${text}`).not.toContain("otherSecret456");
+        expect(shown, `${hide.name}: ${text}`).toContain("[REDACTED]");
+      }
+    }
+    // Benign cases remain untouched.
+    expect(hideSecretsFromReaders("app.ts:4000:10:error:something")).toBe(
+      "app.ts:4000:10:error:something",
+    );
+    expect(hideSecretsFromReaders("restic --password-file /etc/restic.pw backup /data")).toBe(
+      "restic --password-file /etc/restic.pw backup /data",
+    );
+    expect(hideSecretsFromReaders("\u001b[32mAll tests passed\u001b[0m")).toBe(
+      "\u001b[32mAll tests passed\u001b[0m",
+    );
+    // Non-secret colored lines keep their colors while secret lines are redacted with exact line count.
+    const mixed = `\u001b[32mOK\u001b[0m\n\u001b[31mDB_PASSWORD\u001b[0m=\u001b[33m${secret}\u001b[0m`;
+    expect(hideSecretsFromReaders(mixed)).toBe("\u001b[32mOK\u001b[0m\nDB_PASSWORD=[REDACTED]");
   });
 });
 

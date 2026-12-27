@@ -42,7 +42,9 @@ export interface RecordOfUpdate {
   readonly to: string;
   readonly before: string;
   readonly backup?: string;
-  /** The release itself was never found bad: the download failed or a step took too long. */
+  /** The file behind a saved launcher link. Older records only identify the link itself. */
+  readonly backupTarget?: string;
+  /** No evidence of a bad release: download failure, timeout or full disk. */
   readonly retryFetch?: true;
   /** Not the first such failure of this release. */
   readonly again?: true;
@@ -69,6 +71,13 @@ export function sourceCheckLabel(record: RecordOfUpdate) {
 
 const REASON_MAX = 240;
 const TOO_SLOW = "it took too long and is tried again later";
+const FULL = "the disk is full. Free some space and try again";
+function temporaryFailure(error: unknown, signal: AbortSignal) {
+  if (signal.aborted || error instanceof HarnessTimeoutError) return TOO_SLOW;
+  const code = (error as NodeJS.ErrnoException)?.code;
+  if (code === "ENOSPC" || code === "EDQUOT") return FULL;
+  return undefined;
+}
 const CUT = "it was cut off and is tried again later";
 /** For a version that is already switched on. Going back, or giving up on it, costs more than waiting. */
 const CHECK_MS = 7 * 60_000;
@@ -108,6 +117,11 @@ async function directory(folder: string, create: boolean) {
       (await NodeFSP.realpath(folder)) === folder,
   );
 }
+function identity(stat: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint }) {
+  return NodeCrypto.createHash("sha256")
+    .update([stat.dev, stat.ino, stat.size, stat.mtimeNs].join("-"))
+    .digest("hex");
+}
 async function stamp(path: string) {
   const stat = await NodeFSP.lstat(path, { bigint: true });
   check(
@@ -115,9 +129,7 @@ async function stamp(path: string) {
       Number(stat.uid) === process.getuid?.() &&
       (stat.isSymbolicLink() || !(Number(stat.mode) & 0o002)),
   );
-  return NodeCrypto.createHash("sha256")
-    .update([stat.dev, stat.ino, stat.size, stat.mtimeNs].join("-"))
-    .digest("hex");
+  return identity(stat);
 }
 async function selected(path: string) {
   try {
@@ -162,6 +174,8 @@ export async function lastUpdate(inst: ProviderInstallation): Promise<RecordOfUp
         /^[a-f0-9]{64}$/.test(rec.before) &&
         (rec.backup === undefined ||
           (typeof rec.backup === "string" && /^[a-f0-9]{64}$/.test(rec.backup))) &&
+        (rec.backupTarget === undefined ||
+          (typeof rec.backupTarget === "string" && /^[a-f0-9]{64}$/.test(rec.backupTarget))) &&
         (rec.sourceChecks === undefined || validChecks(rec.sourceChecks)) &&
         (rec.sourceRefused === undefined ||
           (rec.phase === "failed" &&
@@ -179,7 +193,14 @@ export async function lastUpdate(inst: ProviderInstallation): Promise<RecordOfUp
         versionFormat.test(rec.from) &&
         versionFormat.test(rec.to),
     );
-    return rec as unknown as RecordOfUpdate;
+    const record = rec as unknown as RecordOfUpdate;
+    // A same-version reinstall isn't our verified release. A lost backup can't offer Undo.
+    if (
+      record.phase === "updated" &&
+      ((await selected(inst.entry)) !== record.after || !(await hasBackup(inst, record)))
+    )
+      return;
+    return record;
   } catch (error) {
     if (notFound(error)) return;
     throw error;
@@ -190,15 +211,39 @@ async function save(inst: ProviderInstallation, rec: RecordOfUpdate) {
   const tmp = file + "." + token();
   const h = await NodeFSP.open(tmp, "wx", 0o600);
   try {
-    await h.writeFile(JSON.stringify(rec));
-    await h.sync();
-  } finally {
-    await h.close();
+    try {
+      await h.writeFile(JSON.stringify(rec));
+      await h.sync();
+    } finally {
+      await h.close();
+    }
+    await NodeFSP.rename(tmp, file);
+  } catch (error) {
+    await NodeFSP.unlink(tmp).catch(() => {});
+    throw error;
   }
-  await NodeFSP.rename(tmp, file);
 }
 const previous = (inst: ProviderInstallation, id: string) =>
   NodePath.join(inst.root, id + ".previous");
+
+async function hasBackup(inst: ProviderInstallation, rec: RecordOfUpdate) {
+  const file = previous(inst, rec.id);
+  if ((await selected(file)) !== (rec.backup ?? rec.before)) return false;
+  if (!(await NodeFSP.lstat(file)).isSymbolicLink()) return true;
+  // A relative link only works from its original location, not the backup folder.
+  const target = await NodeFSP.readlink(file);
+  const path = NodePath.isAbsolute(target) ? target : NodePath.dirname(inst.entry) + "/" + target;
+  const stat = await NodeFSP.stat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+    if (notFound(error) || error.code === "ENOTDIR" || error.code === "ELOOP") return;
+    throw error;
+  });
+  return (
+    !!stat &&
+    stat.isFile() &&
+    stat.size > 0n &&
+    (!rec.backupTarget || identity(stat) === rec.backupTarget)
+  );
+}
 
 // Darwin's link(2) follows symlinks. Copy their literal target instead,
 // including relative paths, and remember the identity of that new link.
@@ -207,14 +252,15 @@ async function keepPrevious(entry: string, old: string, before: string) {
   if (!(await NodeFSP.lstat(entry)).isSymbolicLink()) {
     await NodeFSP.link(entry, old);
     check((await stamp(old)) === before);
-    return before;
+    return { backup: before };
   }
   const target = await NodeFSP.readlink(entry);
+  const backupTarget = identity(await NodeFSP.stat(entry, { bigint: true }));
   check((await stamp(entry)) === before);
   await NodeFSP.symlink(target, old);
   const backup = await stamp(old);
   check((await NodeFSP.readlink(old)) === target);
-  return backup;
+  return { backup, backupTarget };
 }
 const within = (ms: number, stop: AbortSignal | undefined) =>
   AbortSignal.any([AbortSignal.timeout(ms), ...(stop ? [stop] : [])]);
@@ -231,7 +277,7 @@ async function restore(
   // verification. The selected original inode is itself the proof then.
   const backup = rec.backup ?? rec.before;
   if (now !== rec.before && now !== backup) {
-    check((await stamp(prior)) === backup);
+    check(await hasBackup(inst, rec));
     check(now === rec.after || (!inst.stage && rec.after === "" && rec.phase === "checking"));
     await NodeFSP.rename(prior, inst.entry);
   }
@@ -283,8 +329,14 @@ export async function recoverUpdate(inst: ProviderInstallation, stop?: AbortSign
   if (rec?.phase !== "checking" && rec?.phase !== "blocked") return rec;
   await anchor(inst);
   const now = await selected(inst.entry);
-  // Installed by hand since. That is what the person wants: nothing to finish, nothing to put back.
-  if (now && rec.after && now !== rec.before && now !== rec.backup && now !== rec.after) {
+  // A manual replacement, or an Undo that lost its backup before switching, leaves nothing to do.
+  if (
+    now &&
+    rec.after &&
+    now !== rec.before &&
+    now !== rec.backup &&
+    (now !== rec.after || (rec.undo && !(await hasBackup(inst, rec))))
+  ) {
     await NodeFSP.unlink(filename(inst));
     return;
   }
@@ -300,24 +352,43 @@ async function settle(
   rec: RecordOfUpdate,
   stop: AbortSignal | undefined,
 ) {
+  const retry = rec.reason === TOO_SLOW || rec.reason === FULL;
   // The release had passed its checks when it was switched on. Going back would refuse it for good.
   if (!rec.undo && rec.after && (await selected(inst.entry)) === rec.after) {
+    const signal = within(CHECK_MS, stop);
     try {
-      await inst.check(inst.entry, rec.to, within(CHECK_MS, stop));
-      const done = { ...rec, phase: "updated" as const, at: new Date().toISOString() };
-      await save(inst, done);
-      return done;
+      await inst.check(inst.entry, rec.to, signal);
     } catch (error) {
       if (stop?.aborted) throw error;
+      const reason = temporaryFailure(error, signal);
+      if (reason) {
+        // A second stop can come after restore switches back but before it finishes checking.
+        const pending = { ...rec, reason };
+        await save(inst, pending);
+        return restore(inst, pending, stop, {});
+      }
+      return restore(inst, rec, stop, retry ? {} : undefined);
     }
+    // A full disk leaves the check pending. It must not spend the backup on a working release.
+    const done = { ...rec, phase: "updated" as const, at: new Date().toISOString() };
+    await save(inst, done);
+    return done;
   }
+  // A direct update records the new launcher only after switching. If even the failure
+  // note didn't fit, the checking record survives both the switch and a cut during restore.
+  const cutDuringCheck =
+    !inst.stage && !rec.undo && rec.phase === "checking" && !rec.after && !rec.reason;
   // Going back uses up the kept link. Still there next to the old version, there was no switch.
   const untouched =
     !rec.undo &&
     (await selected(inst.entry)) === rec.before &&
     (await selected(previous(inst, rec.id))) !== "";
-  const slow = rec.phase === "blocked" && rec.reason === TOO_SLOW;
-  return restore(inst, rec, stop, untouched ? { reason: CUT } : slow ? {} : undefined);
+  return restore(
+    inst,
+    rec,
+    stop,
+    cutDuringCheck || untouched ? { reason: CUT } : retry ? {} : undefined,
+  );
 }
 /**
  * `stop` ends it at once when the server stops: a release that is not switched on yet leaves no trace,
@@ -382,7 +453,7 @@ export async function installRelease(
     }
     signal.throwIfAborted();
     check((await stamp(inst.entry)) === before);
-    rec = { ...rec, backup: await keepPrevious(inst.entry, old, before) };
+    rec = { ...rec, ...(await keepPrevious(inst.entry, old, before)) };
     await save(inst, rec);
     saved = true;
     check((await stamp(inst.entry)) === before);
@@ -432,14 +503,13 @@ export async function installRelease(
       }
       throw deferred;
     }
-    const slow = limit.aborted || error instanceof HarnessTimeoutError;
-    const reason = slow ? TOO_SLOW : failureReason(error);
+    const temporary = temporaryFailure(error, limit);
+    const reason = temporary ?? failureReason(error);
     if (reason) rec = { ...rec, reason };
     if (!committed && (await selected(inst.entry)) === before) {
       if (inst.stage) await NodeFSP.rm(folder, { force: true, recursive: true }).catch(() => {});
       await NodeFSP.unlink(link).catch(() => {});
-      await NodeFSP.unlink(old).catch(() => {});
-      const untested = fetching || slow || inst.retryLater?.(error) === true;
+      const untested = fetching || !!temporary || inst.retryLater?.(error) === true;
       const unchanged = {
         ...rec,
         phase: "failed" as const,
@@ -448,11 +518,15 @@ export async function installRelease(
         ...(untested ? { retryFetch: true as const } : {}),
         ...(untested && last?.to === to ? { again: true as const } : {}),
       };
+      // Recovery needs the backup to tell a failed switch from a completed rollback.
+      if (!saved) await NodeFSP.unlink(old).catch(() => {});
       await save(inst, unchanged);
+      if (saved) await NodeFSP.unlink(old).catch(() => {});
       return unchanged;
     }
     try {
-      return await restore(inst, rec, stop, slow ? { again: last?.to === to } : undefined);
+      if (temporary && saved) await save(inst, rec);
+      return await restore(inst, rec, stop, temporary ? { again: last?.to === to } : undefined);
     } catch (cause) {
       if (stop?.aborted) throw cause;
       const blocked = { ...rec, phase: "blocked" as const, at: new Date().toISOString() };

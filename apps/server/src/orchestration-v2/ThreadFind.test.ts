@@ -2,7 +2,9 @@ import { assert, it, describe } from "@effect/vitest";
 import {
   EventId,
   MessageId,
+  NodeId,
   PlanId,
+  ProviderDriverKind,
   RunId,
   RuntimeRequestId,
   TurnItemId,
@@ -156,6 +158,24 @@ function item(
   return { ...base, type: kind, messageId: MessageId.make(id), text, streaming: false };
 }
 
+function subagent(
+  id: string,
+  ordinal: number,
+  card: Pick<Extract<OrchestrationV2TurnItem, { type: "subagent" }>, "title" | "status" | "result">,
+): OrchestrationV2TurnItem {
+  return {
+    ...item(id, ordinal, "", "proposed_plan"),
+    ...card,
+    type: "subagent",
+    subagentId: NodeId.make(`node:${id}`),
+    origin: "app_owned",
+    driver: ProviderDriverKind.make("codex"),
+    providerInstanceId,
+    childThreadId: null,
+    prompt: "Brief with a needle",
+  };
+}
+
 function run(
   owner = threadId,
   id = runId,
@@ -212,6 +232,26 @@ const setup = Effect.gen(function* () {
 });
 
 describe("V2 thread find", () => {
+  it.effect("searches local messages without decoding unrelated run history", () =>
+    Effect.gen(function* () {
+      const projection = yield* setup;
+      const sql = yield* SqlClient.SqlClient;
+      const retained = run(threadId, RunId.make("retained"), 2, "cancelled");
+      yield* commit([{ ...retained, payload: { ...retained.payload, retainQueuedMessage: true } }]);
+      const queued = item("kept", 1, "needle", "user_message");
+      if (queued.type !== "user_message") return;
+      yield* putItems([
+        { ...queued, runId: retained.payload.id, inputIntent: "queued_turn" },
+        item("reply", 2, "needle"),
+      ]);
+      // An old completed run can no longer be decoded. Its messages are still readable.
+      yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = '{}' WHERE run_id = ${runId}`;
+      const result = yield* projection.searchThread({ threadId, query: "needle" });
+      assert.equal(result.totalMatches, 2);
+      assert.equal(result.match?.entryId, "kept");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("finds the same matches while the writer transaction is held", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -689,6 +729,77 @@ describe("V2 thread find", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  const cards = [
+    item("before", 1, "needle"),
+    subagent("done", 2, {
+      title: "/root/find_needle",
+      status: "completed",
+      result: "## Result\n\nThe **needle** is fixed.\n\nMore about the needle.",
+    }),
+    subagent("working", 3, { title: "Needle two", status: "running", result: "An old needle" }),
+    item("after", 4, "needle"),
+  ];
+  const cardMatches = Effect.fnUntraced(function* (
+    projection: Pick<ProjectionStore.ProjectionStoreV2["Service"], "searchThread">,
+    subagents: boolean | undefined,
+  ) {
+    const { navigation } = yield* projection.searchThread({
+      threadId,
+      query: "needle",
+      ...(subagents === undefined ? {} : { subagents }),
+    });
+    return navigation?.map(({ entryId, count }) => [entryId, count]);
+  });
+  // Its name, and the line its card shows of the result. Not the brief or the rest of the report.
+  const withCards = [
+    ["before", 1],
+    ["done", 2],
+    ["working", 1],
+    ["after", 1],
+  ];
+  const withoutCards = [
+    ["before", 1],
+    ["after", 1],
+  ];
+
+  it.effect("finds subagents by name and result, for a client that can show where", () =>
+    Effect.gen(function* () {
+      const projection = yield* setup;
+      yield* putItems(cards);
+      assert.deepEqual(yield* cardMatches(projection, true), withCards);
+      // The phone app and older windows do not ask, and get no match they could not go to.
+      assert.deepEqual(yield* cardMatches(projection, undefined), withoutCards);
+      yield* putItems(
+        [subagent("working", 3, { title: "Two", status: "failed", result: "needle" })],
+        "2",
+      );
+      assert.deepEqual(yield* cardMatches(projection, true), withCards);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("the memory store finds subagents like the database does", () =>
+    Effect.gen(function* () {
+      const projection = yield* ProjectionStore.ProjectionStoreV2;
+      yield* Effect.forEach(
+        [
+          thread(threadId, projectId),
+          run(),
+          ...cards.map((payload) => ({
+            id: EventId.make(payload.id),
+            threadId,
+            occurredAt: at(1),
+            type: "turn-item.updated" as const,
+            payload,
+          })),
+        ],
+        projection.apply,
+        { discard: true },
+      );
+      assert.deepEqual(yield* cardMatches(projection, true), withCards);
+      assert.deepEqual(yield* cardMatches(projection, undefined), withoutCards);
+    }).pipe(Effect.provide(ProjectionStore.layerMemory)),
+  );
+
   it.effect("reads no tool calls, so thousands of them cost a search nothing", () =>
     Effect.gen(function* () {
       const projection = yield* setup;
@@ -955,6 +1066,41 @@ describe("V2 thread find", () => {
 });
 
 describe("V2 history materialization", () => {
+  it.effect("does not decode distant items once a targeted page reaches its byte limit", () =>
+    Effect.gen(function* () {
+      const projection = yield* setup;
+      const sql = yield* SqlClient.SqlClient;
+      yield* putItems([
+        item("target", 0, "wanted", "user_message"),
+        ...Array.from({ length: 250 }, (_, i) => item(`old:${i}`, i + 1, "old")),
+        item("large", 251, "x".repeat(THREAD_HISTORY_PAGE_POLICY.maxEncodedBytes)),
+        item("recent", 252, "recent"),
+        item("anchor", 253, "new"),
+      ]);
+      // An old item that can no longer be decoded is far outside the requested page.
+      yield* sql`UPDATE orchestration_v2_projection_turn_items SET payload_json = '{}'
+        WHERE turn_item_id = 'old:0'`;
+      const cursor = encodeThreadHistoryCursor({
+        snapshotSequence: 0,
+        sourceThreadId: threadId,
+        sourceItemId: "anchor",
+        position: 253,
+      });
+      const page = yield* projection.getThreadHistoryPage(threadId, cursor, "target");
+      assert.deepEqual(
+        page.items.map((row) => row.sourceItemId),
+        ["recent"],
+      );
+      assert.isTrue(page.hasMoreHistory);
+      const next = yield* projection.getThreadHistoryPage(threadId, page.nextCursor!, "target");
+      assert.deepEqual(
+        next.items.map((row) => row.sourceItemId),
+        ["large"],
+      );
+      assert.isTrue(next.hasMoreHistory);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect(
     "combines history pages through a match's message identity without skipping intervening turns",
     () =>
@@ -970,7 +1116,7 @@ describe("V2 history materialization", () => {
             ...item(`tool:${turn}`, turn * 3 + 2, ""),
             type: "command_execution" as const,
             input: "pwd",
-            output: "huge output".repeat(1000),
+            output: (turn === 0 ? "no such file " : "") + "huge output".repeat(6000),
             exitCode: 0,
           },
         ]).flat();
@@ -1013,14 +1159,22 @@ describe("V2 history materialization", () => {
           items.slice(0, 30).map((entry) => entry.id),
         );
         assert.isFalse(earlier.hasMoreHistory);
-        const capped = yield* projection.getThreadHistoryPage(threadId, cursor, "message:0");
-        assert.equal(capped.items[0]?.sourceItemId, "user:5");
-        const absent = yield* projection.getThreadHistoryPage(
-          threadId,
-          cursor,
-          "another-thread-message",
+        const all = yield* projection.getThreadHistoryPage(threadId, cursor, "message:0");
+        assert.deepEqual(
+          all.items.map((row) => row.sourceItemId),
+          items.map((entry) => entry.id),
         );
-        assert.deepEqual(absent, ordinary);
+        assert.isFalse(all.hasMoreHistory);
+        const command = all.items[2]!.item;
+        if (command.type !== "command_execution") return assert.fail("Missing command");
+        assert.isUndefined(command.output);
+        assert.isTrue(command.outputOmitted);
+        assert.isTrue(command.outputIndicatesFailure);
+        const absent = yield* Effect.flip(
+          projection.getThreadHistoryPage(threadId, cursor, "another-thread-message"),
+        );
+        assert.equal(absent._tag, "ProjectionStoreHistoryTargetNotFoundError");
+        assert.deepEqual(yield* projection.getThreadHistoryPage(threadId, cursor), ordinary);
       }).pipe(Effect.provide(layerTest)),
   );
 
@@ -1177,6 +1331,42 @@ describe("V2 history materialization", () => {
           );
           // A row that is gone leaves only its position, so this reads the whole chat.
           assert.deepEqual(page, yield* read("gone", from), `from ${from} to ${target}`);
+        }
+        const cursor = encodeThreadHistoryCursor({
+          snapshotSequence: 0,
+          sourceThreadId: threadId,
+          sourceItemId: shown.at(-1)!.sourceItemId,
+          position: shown.length - 1,
+        });
+        // A legacy message may exist only in the timeline. The message table alone
+        // also cannot prove a jump will land after its item has been removed.
+        const first = shown.find((row) => row.item.type === "assistant_message")!;
+        if (first.item.type !== "assistant_message") return assert.fail("Missing answer");
+        const before = yield* projection.getThreadHistoryPage(
+          threadId,
+          cursor,
+          first.item.messageId,
+        );
+        yield* sql`DELETE FROM orchestration_v2_projection_messages WHERE message_id = ${first.item.messageId}`;
+        assert.deepEqual(
+          yield* projection.getThreadHistoryPage(threadId, cursor, first.item.messageId),
+          before,
+        );
+        const second = shown.find((row) => row !== first && row.item.type === "assistant_message")!;
+        if (second.item.type !== "assistant_message") return assert.fail("Missing second answer");
+        yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ${second.sourceItemId}`;
+        const removed = yield* Effect.flip(
+          projection.getThreadHistoryPage(threadId, cursor, second.item.messageId),
+        );
+        assert.equal(removed._tag, "ProjectionStoreHistoryTargetNotFoundError");
+        for (const conversationOnly of [true, false]) {
+          const error = yield* Effect.flip(
+            projection.getThreadHistoryPage(threadId, cursor, "message:deleted", conversationOnly),
+          ).pipe(
+            Effect.withTracer(tracer),
+            Effect.provideService(Statement.SpanPropagationEnabled, true),
+          );
+          assert.equal(error._tag, "ProjectionStoreHistoryTargetNotFoundError");
         }
         assert.equal(wholeReads, 0);
       }).pipe(Effect.provide(layerTest)),

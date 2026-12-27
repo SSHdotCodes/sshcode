@@ -83,6 +83,10 @@
       "types": "./src/legacyCliLauncher.ts",
       "import": "./src/legacyCliLauncher.ts"
     },
+    "./listedModels": {
+      "types": "./src/listedModels.ts",
+      "import": "./src/listedModels.ts"
+    },
     "./delimitedPreview": {
       "types": "./src/delimitedPreview.ts",
       "import": "./src/delimitedPreview.ts"
@@ -551,6 +555,10 @@
       "types": "./src/testing/longTempDir.ts",
       "import": "./src/testing/longTempDir.ts"
     },
+    "./testing/preparedRepos": {
+      "types": "./src/testing/preparedRepos.ts",
+      "import": "./src/testing/preparedRepos.ts"
+    },
     "./testing/processEnds": {
       "types": "./src/testing/processEnds.ts",
       "import": "./src/testing/processEnds.ts"
@@ -567,6 +575,10 @@
       "types": "./src/testing/tempDirs.ts",
       "import": "./src/testing/tempDirs.ts"
     },
+    "./testing/waitUntil": {
+      "types": "./src/testing/waitUntil.ts",
+      "import": "./src/testing/waitUntil.ts"
+    },
     "./testing/watchedSignals": {
       "types": "./src/testing/watchedSignals.ts",
       "import": "./src/testing/watchedSignals.ts"
@@ -582,6 +594,10 @@
     "./devProxy": {
       "types": "./src/devProxy.ts",
       "import": "./src/devProxy.ts"
+    },
+    "./wrappedSpans": {
+      "types": "./src/wrappedSpans.ts",
+      "import": "./src/wrappedSpans.ts"
     },
     "./usageMerge": {
       "types": "./src/usageMerge.ts",

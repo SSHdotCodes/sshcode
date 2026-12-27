@@ -132,6 +132,7 @@ const runScenario = Effect.fnUntraced(function* (
     | "stop-before-resend"
     | "model-setup-fails"
     | "slash-command",
+  request = "Describe the screenshot.",
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -226,12 +227,7 @@ const runScenario = Effect.fnUntraced(function* (
       rootNodeId: NodeId.make(`image-limit-root-${ordinal}`),
       message: {
         messageId: MessageId.make(`image-limit-message-${ordinal}`),
-        text:
-          scenario === "slash-command"
-            ? "/review"
-            : ordinal === 1
-              ? "Describe the screenshot."
-              : "Tell me more.",
+        text: scenario === "slash-command" ? "/review" : ordinal === 1 ? request : "Tell me more.",
         attachments: ordinal === 1 ? [image] : [],
         createdBy: "user",
         creationSource: "web",
@@ -368,11 +364,14 @@ describe("Mistral Vibe image-limit recovery", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
-  it.effect(
-    "opens one fresh session and resends the same turn and image on the selected model",
-    () =>
+  it.effect.each([
+    "Describe the screenshot.",
+    "/workspace/src/file.ts:12 should match the screenshot.",
+  ])(
+    "opens one fresh session and resends the same turn and image on the selected model for %s",
+    (request) =>
       Effect.gen(function* () {
-        const { first, trace, initialThread } = yield* runScenario("recovered");
+        const { first, trace, initialThread } = yield* runScenario("recovered", request);
         expect(first.at(-1)).toMatchObject({
           type: "turn.terminal",
           status: "completed",
@@ -402,7 +401,7 @@ describe("Mistral Vibe image-limit recovery", () => {
           .map((frame) => frame.params);
         expect(prompts.map((prompt) => prompt.sessionId)).toEqual(["vibe-1", "vibe-2", "vibe-2"]);
         expect(prompts[1].prompt[0].text).toContain("Remember QUARTZ.");
-        expect(prompts[1].prompt[0].text).toContain("Describe the screenshot.");
+        expect(prompts[1].prompt[0].text).toContain(request);
         expect(prompts[1].prompt[1]).toEqual({
           type: "image",
           mimeType: "image/png",

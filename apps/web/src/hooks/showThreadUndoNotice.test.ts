@@ -53,6 +53,25 @@ describe("thread undo notice", () => {
     expect(undoLatestThreadAction()).toBe(false);
   });
 
+  it("leaves the previous group alone on a double click, then accepts a fresh Undo", () => {
+    const { undo, options } = setup();
+    showThreadUndoNotice(options);
+    const restoreArchive = vi.fn(async () => AsyncResult.success(undefined));
+    showThreadUndoNotice({
+      ...options,
+      action: "Archived",
+      claim: ThreadUndo.begin("archive", "env/other"),
+      undo: restoreArchive,
+    });
+    undoLatestThreadAction({ detail: 1 });
+    undoLatestThreadAction({ detail: 2 });
+    expect(restoreArchive).toHaveBeenCalledOnce();
+    expect(undo).not.toHaveBeenCalled();
+    expect(notice().action).toBe("Unpinned");
+    expect(undoLatestThreadAction()).toBe(true);
+    expect(undo).toHaveBeenCalledOnce();
+  });
+
   it("drops invalidated claims immediately and rejects a captured stale undo", async () => {
     const { undo, options } = setup();
     showThreadUndoNotice(options);
@@ -149,4 +168,22 @@ describe("thread undo notice", () => {
     expect(older).toHaveBeenCalledOnce();
     expect(undoLatestThreadAction()).toBe(false);
   });
+});
+
+it("undoes the last click first when another computer answers late", async () => {
+  const { options, undo } = setup();
+  const later = vi.fn(async () => AsyncResult.success(undefined));
+  showThreadUndoNotice({
+    ...options,
+    action: "Settled",
+    claim: ThreadUndo.begin("settle", "other/chat"),
+    undo: later,
+  });
+  showThreadUndoNotice(options);
+  expect(notice().action).toBe("Settled");
+  await notice().undo();
+  expect(later).toHaveBeenCalledOnce();
+  expect(undo).not.toHaveBeenCalled();
+  await notice().undo();
+  expect(undo).toHaveBeenCalledOnce();
 });

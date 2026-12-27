@@ -117,6 +117,7 @@ export class WorkspaceEntries extends Context.Service<
 
 /** Paths sent to one `git check-ignore` call when labelling a folder's children. */
 const IGNORE_CHECK_CHUNK_SIZE = 1000;
+const IGNORE_OUTPUT_BYTES = 16 * 1024 * 1024;
 
 const resolveBrowseTarget = Effect.fn("WorkspaceEntries.resolveBrowseTarget")(function* (
   input: FilesystemBrowseInput,
@@ -529,18 +530,25 @@ export const make = Effect.gen(function* () {
         });
         // Use stdin so large directories cannot exceed the command-line argument limit.
         // Ignore classification is optional in non-git workspaces or when git is unavailable.
-        const checkIgnore = (paths: ReadonlyArray<string>) =>
+        const checkIgnore = (paths: ReadonlyArray<string>, skipIndex = false) =>
           vcsProcess
             .run({
               operation: "WorkspaceEntries.list",
               command: "git",
-              args: ["-c", "core.fsmonitor=false", "check-ignore", "-z", "--stdin"],
+              args: [
+                "-c",
+                "core.fsmonitor=false",
+                "check-ignore",
+                "-z",
+                "--stdin",
+                ...(skipIndex ? ["--no-index"] : []),
+              ],
               cwd: normalizedCwd,
               // ./ avoids leading : pathspec magic; check-ignore rejects --literal-pathspecs.
               stdin: `${paths.map((entryPath) => `./${entryPath}`).join("\0")}\0`,
               allowNonZeroExit: true,
               timeoutMs: 10_000,
-              maxOutputBytes: 16 * 1024 * 1024,
+              maxOutputBytes: IGNORE_OUTPUT_BYTES,
             })
             .pipe(Effect.orElseSucceed(() => undefined));
         // Git consults the index for every path it classifies, which costs hundreds of
@@ -562,11 +570,52 @@ export const make = Effect.gen(function* () {
             truncated: false,
           };
         }
+        // check-ignore scans the index once per input path. For a wide folder, read the
+        // tracked names once and skip them (including folders with tracked children).
+        // Keep Git's per-path checks for pathspecs and links, and bound both replies.
+        let tracked: Set<string> | undefined;
+        if (
+          entries.length > IGNORE_CHECK_CHUNK_SIZE &&
+          !throughSymlink &&
+          !entries.some((entry) => /[*?[\\]/.test(entry.path)) &&
+          entries.reduce((size, entry) => size + Buffer.byteLength(entry.path) + 3, 0) <=
+            IGNORE_OUTPUT_BYTES
+        ) {
+          const prefix = target.relativePath ? target.relativePath + "/" : "";
+          const index = yield* vcsProcess
+            .run({
+              operation: "WorkspaceEntries.list",
+              command: "git",
+              args: [
+                "-c",
+                "core.fsmonitor=false",
+                "ls-files",
+                "--cached",
+                "-z",
+                "--",
+                "./" + prefix,
+              ],
+              cwd: normalizedCwd,
+              timeoutMs: 10_000,
+              maxOutputBytes: IGNORE_OUTPUT_BYTES,
+              outputMode: "error",
+            })
+            .pipe(Effect.orElseSucceed(() => undefined));
+          if (index && !index.stdoutInvalidUtf8) {
+            tracked = new Set<string>();
+            for (const name of index.stdout.split("\0")) {
+              const slash = name.indexOf("/", prefix.length);
+              tracked.add(slash === -1 ? name : name.slice(0, slash));
+            }
+          }
+        }
         const ignored = new Set<string>();
-        for (let offset = 0; offset < entries.length; offset += IGNORE_CHECK_CHUNK_SIZE) {
-          const result = yield* checkIgnore(
-            entries.slice(offset, offset + IGNORE_CHECK_CHUNK_SIZE).map((entry) => entry.path),
-          );
+        const batchSize = tracked ? entries.length : IGNORE_CHECK_CHUNK_SIZE;
+        for (let offset = 0; offset < entries.length; offset += batchSize) {
+          const paths = entries.slice(offset, offset + batchSize).map((entry) => entry.path);
+          const unchecked = tracked ? paths.filter((name) => !tracked.has(name)) : paths;
+          if (unchecked.length === 0) continue;
+          const result = yield* checkIgnore(unchecked, tracked !== undefined);
           if (!result || (result.exitCode !== 0 && result.exitCode !== 1)) break;
           for (const ignoredPath of result.stdout.split("\0")) {
             ignored.add(ignoredPath.replace(/^\.\//, ""));

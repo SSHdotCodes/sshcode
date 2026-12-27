@@ -109,6 +109,45 @@ it.layer(layer)("LocalFileAttachments", (it) => {
     }),
   );
 
+  it.effect(
+    "drops a picture rewritten in place after its type was read, even at the same size",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped();
+        const stagingDirectory = yield* fs.makeTempDirectoryScoped();
+        const source = path.join(workspaceRoot, "photo.png");
+        const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10]);
+        const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46]);
+        yield* fs.writeFile(source, png);
+        yield* fs.utimes(source, 1000, 1000);
+        // Opening the destination falls between reading the header and streaming the bytes.
+        const copied = yield* LocalFiles.LocalFileAttachments.pipe(
+          Effect.flatMap((files) =>
+            files.copyToThread({
+              workspaceRoot,
+              stagingDirectory,
+              paths: ["photo.png"],
+              threadId: ThreadId.make("recipient"),
+            }),
+          ),
+          Effect.provide(Layer.fresh(LocalFiles.layer)),
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            open: (file, options) =>
+              fs.open(file, options).pipe(Effect.tap(() => fs.writeFile(source, jpeg))),
+          }),
+          Effect.result,
+        );
+        expect([...(yield* fs.readFile(source))]).toEqual([...jpeg]);
+        expect(copied._tag).toBe("Failure");
+        if (copied._tag === "Failure")
+          expect(copied.failure.message).toContain("changed while it was being copied");
+        expect(yield* fs.readDirectory(stagingDirectory)).toEqual([]);
+      }),
+  );
+
   it.effect("stores TypeScript as text, not as the video its extension also stands for", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -831,7 +870,7 @@ it.layer(layer)("LocalFileAttachments", (it) => {
         path.join(workspace, "..", "work-desktop", "private.png"),
       ])
         expect((yield* show(file).pipe(Effect.flip)).message).toBe(
-          `Image ${file}: a shared or linked chat shows pictures only from its workspace or its own attachments.`,
+          `Image ${file}: a linked chat shows pictures only from its workspace or its own attachments.`,
         );
       // A workspace that cannot be found shows nothing.
       expect((yield* show(inside, path.join(root, "gone")).pipe(Effect.flip))._tag).toBe(

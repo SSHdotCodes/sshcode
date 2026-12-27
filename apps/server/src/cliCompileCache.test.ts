@@ -65,5 +65,8 @@ it.live("enables CLI caching while respecting overrides and unavailable storage"
     const unavailable = yield* run({ XDG_CACHE_HOME: `${root}/blocked` });
     expect(unavailable.exitCode).toBe(0);
     expect(unavailable.stderr).toContain("CACHE=disabled");
+    const relative = yield* run({ XDG_CACHE_HOME: "relative-xdg-cache" });
+    expect(relative.exitCode).toBe(0);
+    expect(relative.stderr).not.toContain("relative-xdg-cache");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

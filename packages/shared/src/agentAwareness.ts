@@ -150,8 +150,6 @@ function headlineForPhase(phase: AgentAwarenessPhase): string {
   }
 }
 
-// An async question outlives the subagent's run, but once that run ends the
-// parent is no longer waiting on the answer, so it stops counting as input.
 // The activity run stays set when a follow-up is queued behind a blocked run;
 // older servers omit it, so fall back to the latest run's status.
 const isChildRunLive = (
@@ -165,7 +163,7 @@ const isChildRunLive = (
       thread.status === "waiting";
 
 /**
- * Who a subagent's live run waits on, for every place that says so. An approval or
+ * Who a subagent waits on, for every place that says so. An approval or
  * a key is the user's to give. A delegated subagent's question (forked from a
  * workflow node, or running on another computer) goes to its lead, which answers
  * it or asks the user itself. Provider-native subagents ask on their parent.
@@ -178,15 +176,17 @@ export function subagentWaitsOn(
     request == null ||
     request.kind === "auth_refresh" ||
     thread.lineage.relationshipToParent !== "subagent" ||
-    isProviderNativeSubagentThread(thread) ||
-    !isChildRunLive(thread)
+    isProviderNativeSubagentThread(thread)
   ) {
     return null;
   }
+  const remote = thread.lineage.parentEnvironmentId !== undefined;
+  const question =
+    request.kind === "user_input" && !request.id.startsWith(SECRET_REQUEST_TURN_ITEM_ID_PREFIX);
+  // A question can outlive the turn. Across computers it still holds up the
+  // task's result until the lead answers it.
+  if (!isChildRunLive(thread))
+    return remote && question && thread.status === "completed" ? "lead" : null;
   if (request.kind !== "user_input") return "approval";
-  const delegated =
-    thread.forkedFrom?.type === "node" || thread.lineage.parentEnvironmentId !== undefined;
-  return delegated && !request.id.startsWith(SECRET_REQUEST_TURN_ITEM_ID_PREFIX)
-    ? "lead"
-    : "user_input";
+  return question && (remote || thread.forkedFrom?.type === "node") ? "lead" : "user_input";
 }

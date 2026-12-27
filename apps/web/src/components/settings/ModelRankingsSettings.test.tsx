@@ -29,6 +29,7 @@ vi.mock("./SettingsScopeContext", () => ({
 }));
 vi.mock("./settingsLayout", () => ({
   SettingsPageContainer: ({ children }: { children: ReactNode }) => <main>{children}</main>,
+  SettingsSearchTarget: ({ children }: { children: ReactNode }) => <div>{children}</div>,
   SettingsRow: () => null,
   SettingsSection: (props: { headerAction?: ReactNode; children: ReactNode }) => (
     <section>

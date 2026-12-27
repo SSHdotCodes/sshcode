@@ -114,7 +114,7 @@ export interface TranscriptUsageFormat<State> {
      * State for a file read from its start. It may read the file's siblings,
      * such as a snapshot naming the model its journal ran on.
      */
-    readonly initial: (filePath: string) => State;
+    readonly initial: (filePath: string) => State | Promise<State>;
     readonly schema: Schema.Codec<State, unknown>;
   };
   /**
@@ -169,6 +169,8 @@ export interface ProviderUsageScan {
 
 export interface ProviderUsageScanInput<Config> {
   readonly instances: ReadonlyArray<ProviderUsageInstance<Config>>;
+  /** For a chat, skip unrelated stores after resolving which instance owns each shared path. */
+  readonly filterInstanceIds?: ReadonlySet<ProviderInstanceId>;
   /** The settings snapshot the whole read runs against. */
   readonly settings: ServerSettings;
   /** Files last written before this cannot hold records inside the window. */

@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { fileBreadcrumbChildren, fileBreadcrumbParent, fileBreadcrumbs } from "./filePath";
+import {
+  fileBreadcrumbChildren,
+  fileBreadcrumbParent,
+  fileBreadcrumbs,
+  visibleBreadcrumbChildren,
+} from "./filePath";
 
 describe("fileBreadcrumbs", () => {
   it("builds project, directory, and file crumbs", () => {
@@ -93,5 +98,41 @@ describe("fileBreadcrumbParent", () => {
     ["", null],
   ])("returns the parent of %j", (path, expected) => {
     expect(fileBreadcrumbParent(path)).toBe(expected);
+  });
+});
+
+describe("visibleBreadcrumbChildren", () => {
+  const makeChildren = (count: number) =>
+    Array.from({ length: count }, (_, index) => ({
+      path: `dir/f-${index}.txt`,
+      kind: "file" as const,
+      label: `f-${index}.txt`,
+    }));
+
+  it("returns all children unchanged when within the limit", () => {
+    const children = makeChildren(3);
+    expect(visibleBreadcrumbChildren(children, "dir/f-1.txt", 3)).toEqual({
+      entries: children,
+      currentEntryOutsideLimit: null,
+      omittedCount: 0,
+    });
+  });
+
+  it("caps entries and keeps the open file when it sits past the limit", () => {
+    const children = makeChildren(10);
+    expect(visibleBreadcrumbChildren(children, "dir/f-9.txt", 3)).toEqual({
+      entries: children.slice(0, 3),
+      currentEntryOutsideLimit: children[9],
+      omittedCount: 6,
+    });
+  });
+
+  it("omits currentEntryOutsideLimit when the open file is already within the limit", () => {
+    const children = makeChildren(10);
+    expect(visibleBreadcrumbChildren(children, "dir/f-1.txt", 3)).toEqual({
+      entries: children.slice(0, 3),
+      currentEntryOutsideLimit: null,
+      omittedCount: 7,
+    });
   });
 });

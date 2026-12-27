@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 import * as Effect from "effect/Effect";
 import * as HostProcess from "./HostProcess.ts";
+import { compareSemverVersions } from "./semver.ts";
 
 const exec = NodeUtil.promisify(NodeChildProcess.execFile);
 const scanOptions = { timeout: 10_000, maxBuffer: 32 * 1024 * 1024 };
@@ -186,7 +187,7 @@ export const pruneManagedToolVersions = Effect.fn("pruneManagedToolVersions")(fu
     .sort((a, b) =>
       input.compareVersions
         ? input.compareVersions(b.name, a.name)
-        : b.info.mtimeMs - a.info.mtimeMs || b.name.localeCompare(a.name, "en", { numeric: true }),
+        : b.info.mtimeMs - a.info.mtimeMs || compareSemverVersions(b.name, a.name),
     );
   const rollback = others.find(({ name }) => name === input.rollback) ?? others[0];
   const obsolete = others.filter(({ name }) => name !== rollback?.name);

@@ -10,9 +10,24 @@ import {
   formatComposerContextReference,
   replaceComposerContextReferences,
 } from "@t3tools/shared/composerContextReferences";
-// Matches ProseMirror's default clipboard parser, which a custom handlePaste bypasses.
-export function readPastedPlainText(clipboardData: Pick<DataTransfer, "getData">): string {
+// Terminal ANSI/VT escape sequences (always start with literal ESC 0x1B, never source code).
+const ANSI_ESCAPE_PATTERN = new RegExp(
+  "\\u001B(?:\\][^\\u0007\\u001B]*(?:\\u0007|\\u001B\\\\)|\\[[0-?]*[ -/]*[@-~]|[()][0-9A-Za-z]|[@-Z\\\\-_])",
+  "g",
+);
+
+/** For code and literal answers: every character as it was copied, apart from the line ends. */
+export function readPastedLiteralText(clipboardData: Pick<DataTransfer, "getData">): string {
+  // Matches ProseMirror's default clipboard parser, which a custom handlePaste bypasses.
   return clipboardData.getData("text/plain").replace(/\r\n?/g, "\n");
+}
+
+/** For prose: without the invisible characters a terminal or another app leaves in copied text. */
+export function readPastedPlainText(clipboardData: Pick<DataTransfer, "getData">): string {
+  return readPastedLiteralText(clipboardData)
+    .replace(/^\uFEFF/, "")
+    .replace(ANSI_ESCAPE_PATTERN, "")
+    .replace(/[\u2028\u2029]/g, "\n");
 }
 
 /** Clipboard records referenced by the copied text, including dependent screenshots. */

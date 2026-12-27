@@ -3280,6 +3280,105 @@ describe("orchestration v2 provider switching", () => {
     queuedProviderHandoff(true),
   );
 
+  it.live.each([
+    [GROK_DRIVER, GROK_MODEL_SELECTION, AcpProviderCapabilitiesV2],
+    [CLAUDE_DRIVER, CLAUDE_MODEL_SELECTION, ClaudeProviderCapabilitiesV2],
+  ] as const)(
+    "refuses a rewind before changing files while %s still runs a server",
+    ([driver, modelSelection, capabilities]) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const cwd = yield* checkpointWorkspace("undo-background");
+          const busy = yield* Ref.make(false);
+          const rollbacks = yield* Ref.make<
+            ReadonlyArray<readonly [ProviderDriverKind, number, boolean]>
+          >([]);
+          const adapter = makeTestAdapter({
+            instanceId: modelSelection.instanceId,
+            driver,
+            capabilities,
+            modelSelection,
+            responseByRunOrdinal: { 1: "Server started" },
+            capturedTurns: yield* Ref.make<ReadonlyArray<CapturedTurn>>([]),
+            backgroundWork: busy,
+            rollbacks,
+          });
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+            yield* orchestrator.dispatch({
+              type: "thread.create",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make("undo-background-create"),
+              threadId,
+              projectId,
+              title: "Rewind",
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: cwd,
+            });
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make("undo-background-send"),
+              threadId,
+              messageId: MessageId.make("undo-background"),
+              text: "Start a server",
+              attachments: [],
+              modelSelection,
+              dispatchMode: { type: "start_immediately" },
+            });
+            yield* orchestrator.streamStoredEvents.pipe(
+              Stream.filter(
+                ({ event }) => event.type === "run.updated" && event.payload.status === "completed",
+              ),
+              Stream.runHead,
+            );
+            yield* worker.drain();
+            const { checkpoints } = yield* orchestrator.getThreadProjection(threadId);
+            const target = checkpoints.find((checkpoint) => (checkpoint.appRunOrdinal ?? 0) === 0)!;
+            const rewind = (id: string) =>
+              orchestrator.dispatch({
+                type: "checkpoint.rollback",
+                commandId: CommandId.make(id),
+                threadId,
+                scopeId: target.scopeId,
+                checkpointId: target.id,
+              });
+            yield* Ref.set(busy, true);
+            const refusal = yield* rewind("undo-while-busy").pipe(Effect.flip);
+            assert.equal(refusal.cause, "Wait for background work or press Stop, then try again.");
+            const before = yield* orchestrator.getThreadProjection(threadId);
+            assert.isNull(before.thread.rollbackRequestId ?? null);
+            assert.equal(before.runs[0]?.status, "completed");
+            assert.isEmpty(yield* Ref.get(rollbacks));
+            yield* Ref.set(busy, false);
+            yield* rewind("undo-after-exit");
+            yield* worker.drain();
+            yield* orchestrator.streamStoredEvents.pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "run.updated" && event.payload.status === "rolled_back",
+              ),
+              Stream.runHead,
+            );
+            assert.lengthOf(yield* Ref.get(rollbacks), 1);
+          }).pipe(
+            Effect.provide(
+              ProviderReplayHarness.layerWithRegistry(
+                { name: "undo-background" },
+                ProviderAdapterRegistry.layerFromAdapters([adapter]),
+              ),
+            ),
+          );
+        }),
+      ),
+  );
+
   // regression: #16000 thread setting changes must not end a Claude session's background work
   it.live.each([
     ["runtime mode", "runtime-mode"],
@@ -3425,6 +3524,7 @@ describe("orchestration v2 provider switching", () => {
 
   it.live.each([
     ["looser", "auto"],
+    ["repeated", "auto-accept-edits"],
     ["stricter", "approval-required"],
   ] as const)("a %s permission mode picked while Claude works", ([kind, picked]) =>
     Effect.scoped(
@@ -3487,7 +3587,7 @@ describe("orchestration v2 provider switching", () => {
               sessions: projection.providerSessions.length,
               words: error?.type === "error" ? error.failure.message : undefined,
             },
-            kind === "looser"
+            kind === "looser" || kind === "repeated"
               ? { mode: true, run: ["running"], sessions: 1, words: undefined }
               : {
                   mode: true,

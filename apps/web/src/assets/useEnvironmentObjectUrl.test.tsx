@@ -78,3 +78,54 @@ it("downloads again on the next return what failed or was cut off", async () => 
   expect(environmentFetch).toHaveBeenCalledTimes(3);
   expect(shown()).toBe("blob:1");
 });
+
+it("shows each picture as it arrives and keeps the same download as more links arrive", async () => {
+  const first = "https://encrypted/a.png";
+  const second = "https://encrypted/b.png";
+  let sendFirst!: (response: Response) => void;
+  environmentFetch.mockImplementationOnce(
+    () =>
+      new Promise<Response>((resolve) => {
+        sendFirst = resolve;
+      }),
+  );
+  await show(Strip, "visible", [first]);
+  await show(Strip, "visible", [first, second, second]);
+  expect(shown()).toBe(" blob:1 blob:1");
+  expect(environmentFetch).toHaveBeenCalledTimes(2);
+  await act(async () => sendFirst(new Response("first")));
+  expect(shown()).toBe("blob:2 blob:1 blob:1");
+  await show(Strip, "visible", [first]);
+  expect(shown()).toBe("blob:2");
+  expect(live).toEqual(new Set(["blob:2"]));
+});
+
+it("only retries the missing picture on return and keeps one copy of each", async () => {
+  const sources = ["https://encrypted/a.png", "https://encrypted/b.png"];
+  environmentFetch.mockImplementationOnce(async () => new Response("gone", { status: 503 }));
+  await show(Strip, "visible", sources);
+  expect(shown()).toBe(" blob:1");
+  await show(Strip, "hidden", sources);
+  await show(Strip, "visible", sources);
+  expect(live.size).toBe(2);
+  expect(environmentFetch).toHaveBeenCalledTimes(3);
+  expect(shown()).toBe("blob:2 blob:1");
+});
+
+it("releases a removed link even when its download finishes after its replacement", async () => {
+  let finish!: (response: Response) => void;
+  environmentFetch.mockImplementationOnce(
+    () =>
+      new Promise<Response>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  await show(Strip, "visible", ["https://encrypted/old.png"]);
+  await show(Strip, "visible", ["https://encrypted/new.png"]);
+  expect(environmentFetch.mock.calls[0]![1].signal.aborted).toBe(true);
+  await act(async () => finish(new Response("old")));
+  expect(shown()).toBe("blob:1");
+  expect(live).toEqual(new Set(["blob:1"]));
+  await act(async () => root.render(null));
+  expect(live.size).toBe(0);
+});

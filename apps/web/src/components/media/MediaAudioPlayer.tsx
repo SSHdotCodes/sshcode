@@ -34,12 +34,14 @@ export function MediaAudioPlayer(props: {
   const playback = useMediaSource(props.src, props.revision ?? null, {
     failed: props.sourceFailed === true,
   });
-  const { url, error, encrypted } = useEnvironmentObjectUrl(playback.src);
+  const { attempt } = playback;
+  const { url, error, encrypted } = useEnvironmentObjectUrl(playback.src, undefined, attempt);
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
-  const [attempt, setAttempt] = useState(0);
   const [retrying, setRetrying] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [time, setTime] = useState(0);
+  const [place, setPlace] = useState({ time: 0, revision: playback.revision });
+  const time = place.revision === playback.revision ? place.time : 0;
+  const setTime = (time: number) => setPlace({ time, revision: playback.revision });
   const [duration, setDuration] = useState(0);
   const failed = error !== null || (url === null ? props.sourceFailed === true : failedUrl === url);
   const title = props.label.replace(/^Play\s+(?=\S)/, "").trim() || "Audio";
@@ -50,6 +52,8 @@ export function MediaAudioPlayer(props: {
   const attach = useCallback((element: HTMLMediaElement | null) => {
     media.current = element;
     if (!element) return;
+    // A renewed source can mount a paused player. A hidden chat can reattach a playing one.
+    setIsPlaying(!element.paused);
     const release = mediaDownloadRef(element);
     return () => {
       // `playing` stays: a recording goes on in a chat that is only hidden.
@@ -64,15 +68,17 @@ export function MediaAudioPlayer(props: {
     if (!element.paused) return element.pause();
     if (playing !== element) playing?.pause();
     playing = element;
-    element.play().catch(() => setIsPlaying(false));
+    element.play().catch(() => {
+      // A quick pause and play can reject the first request after the next one started.
+      if (media.current === element && element.paused) setIsPlaying(false);
+    });
   };
   const retry = async () => {
     setRetrying(true);
     try {
       await props.onRetry?.();
-      playback.reset();
+      playback.retry();
       setFailedUrl(null);
-      setAttempt((current) => current + 1);
     } catch {
       setFailedUrl(url);
     } finally {
@@ -134,6 +140,7 @@ export function MediaAudioPlayer(props: {
                   playback.pause();
                 }}
                 onError={() => {
+                  setIsPlaying(false);
                   playback.reset();
                   if (props.src === null || playback.src === props.src) setFailedUrl(url);
                 }}

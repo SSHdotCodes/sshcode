@@ -126,6 +126,7 @@ function decodeBootstrap(raw: string) {
 
 interface MakeInstanceInput {
   readonly spawnerLayer: Layer.Layer<ChildProcessSpawner.ChildProcessSpawner>;
+  readonly beforeSpawn?: Effect.Effect<void>;
   readonly httpClientLayer?: Layer.Layer<HttpClient.HttpClient>;
   readonly backendOutputLog?: Partial<DesktopObservability.DesktopBackendOutputLogShape>;
   readonly onReady?: Effect.Effect<void>;
@@ -191,6 +192,7 @@ function makeTestInstance(input: MakeInstanceInput) {
     id: DesktopBackendManager.PRIMARY_INSTANCE_ID,
     label: Effect.succeed("Windows"),
     configResolve: input.configResolve ?? Effect.succeed(input.config ?? baseConfig),
+    ...(input.beforeSpawn ? { beforeSpawn: input.beforeSpawn } : {}),
     ...(input.onReady ? { onReady: () => input.onReady! } : {}),
     ...(input.onShutdown ? { onShutdown: () => input.onShutdown! } : {}),
     ...(input.onStateDirOwned ? { onStateDirOwned: () => input.onStateDirOwned! } : {}),
@@ -201,6 +203,52 @@ function makeTestInstance(input: MakeInstanceInput) {
 }
 
 describe("DesktopBackendManager", () => {
+  it.effect.each(["continue", "quit"] as const)(
+    "publishes a pending endpoint while waiting for the login shell (%s)",
+    (action) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const shellReady = yield* Deferred.make<void>();
+          const steps = yield* Queue.unbounded<string>();
+          const instance = yield* makeTestInstance({
+            beforeSpawn: Queue.offer(steps, "waiting").pipe(
+              Effect.andThen(Deferred.await(shellReady)),
+            ),
+            spawnerLayer: Layer.succeed(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make(() =>
+                Queue.offer(steps, "spawn").pipe(
+                  Effect.andThen(
+                    Effect.fail(
+                      PlatformError.systemError({
+                        _tag: "NotFound",
+                        module: "ChildProcessSpawner",
+                        method: "spawn",
+                        pathOrDescriptor: baseConfig.executablePath,
+                      }),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          });
+
+          yield* instance.start;
+          assert.equal(yield* Queue.take(steps), "waiting");
+          assert.deepEqual(yield* instance.currentConfig, Option.some(baseConfig));
+          assert.isFalse((yield* instance.snapshot).ready);
+          if (action === "quit") {
+            yield* instance.stop();
+            yield* Deferred.succeed(shellReady, undefined);
+            assert.equal(yield* Queue.size(steps), 0);
+          } else {
+            yield* Deferred.succeed(shellReady, undefined);
+            assert.equal(yield* Queue.take(steps), "spawn");
+          }
+        }),
+      ),
+  );
+
   it.effect("spawns the backend with fd3 bootstrap and fd4 telemetry", () =>
     Effect.scoped(
       Effect.gen(function* () {

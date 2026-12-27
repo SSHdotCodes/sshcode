@@ -1,6 +1,7 @@
 "use client";
 
 import type { ToastManagerAddOptions } from "@base-ui/react/toast";
+import { CONNECTION_DROPPED_MESSAGE, UNCONFIRMED_CHANGE } from "@t3tools/client-runtime/errors";
 import type { ComponentPropsWithoutRef, ReactNode } from "react";
 
 import type { ThreadToastData } from "./toast";
@@ -51,6 +52,17 @@ export function stackedThreadToast(
 
   if (description !== undefined) {
     payload.description = description;
+  }
+  // A change can already be saved when its reply is lost. Keep more specific
+  // guidance from callers that already account for that possibility.
+  if (
+    type === "error" &&
+    description === CONNECTION_DROPPED_MESSAGE &&
+    typeof title === "string" &&
+    title.startsWith("Could not ")
+  ) {
+    payload.title = UNCONFIRMED_CHANGE.title;
+    payload.description = UNCONFIRMED_CHANGE.description;
   }
   if (timeout !== undefined) {
     payload.timeout = timeout;

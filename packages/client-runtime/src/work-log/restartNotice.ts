@@ -2,26 +2,38 @@ import type { OrchestrationV2Run, OrchestrationV2TurnItem, RunId } from "@t3tool
 import * as DateTime from "effect/DateTime";
 
 const RESTART_NOTICE_SUFFIX = ":signal:server-restart";
+const RESTART_LIMIT_NOTICE_PREFIX = "turn-item:restart-limit:";
 const RESTART_CONTINUATION_PREFIX = "message:restart-continuation:";
 const MESSAGE_ITEM_PREFIX = "turn-item:message:";
 /** A wake that starts this soon after the cut carried the chat on, like a resume. */
 const WAKE_CONTINUES_WITHIN_MS = 5 * 60_000;
 
-/** Restart recovery cancels the original run. The link on the successor
- * distinguishes that cancellation from a person pressing Stop. */
+/** Whether a turn item records that a server restart stopped its run. */
+export function isRestartNoticeItem(
+  item: Pick<OrchestrationV2TurnItem, "id" | "type" | "runId">,
+): item is Pick<OrchestrationV2TurnItem, "id" | "type"> & { readonly runId: RunId } {
+  return (
+    item.type === "system_notice" &&
+    item.runId !== null &&
+    (item.id.endsWith(RESTART_NOTICE_SUFFIX) || item.id.startsWith(RESTART_LIMIT_NOTICE_PREFIX))
+  );
+}
+
+/** Restart recovery cancels the original run. Either a continuation run or the
+ * run's restart notice distinguishes that cancellation from a person pressing Stop. */
 export function indexTimelineRuns<
   T extends Pick<OrchestrationV2Run, "id" | "restartContinuationOfRunId">,
->(runs: readonly T[] | undefined) {
+>(runs: readonly T[] | undefined, restartInterruptedRunIds?: ReadonlySet<RunId>) {
   const runsById = new Map<RunId, T>();
-  const resumed = new Set<RunId>();
+  const restarted = new Set<RunId>(restartInterruptedRunIds);
   for (const run of runs ?? []) {
     runsById.set(run.id, run);
-    if (run.restartContinuationOfRunId) resumed.add(run.restartContinuationOfRunId);
+    if (run.restartContinuationOfRunId) restarted.add(run.restartContinuationOfRunId);
   }
   return {
     runsById,
     stoppedLabel: (runId: RunId, duration: string | null) =>
-      resumed.has(runId)
+      restarted.has(runId)
         ? duration
           ? `Worked for ${duration} before restart`
           : "Interrupted by restart"

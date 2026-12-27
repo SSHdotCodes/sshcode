@@ -8,11 +8,11 @@ import { ComposerPendingApprovalActions } from "./ComposerPendingApprovalActions
 let root: Root;
 let container: HTMLDivElement;
 const respond = vi.fn(async () => undefined);
-async function render(canRespond: boolean) {
+async function render(canRespond: boolean, id = "approval") {
   await act(async () =>
     root.render(
       <ComposerPendingApprovalActions
-        requestId={RuntimeRequestId.make("approval")}
+        requestId={RuntimeRequestId.make(id)}
         canRespond={canRespond}
         isResponding={false}
         onRespondToApproval={respond}
@@ -53,4 +53,20 @@ it("stops secondary decisions in an already open menu when the provider goes awa
   await render(false);
   await act(async () => allow.click());
   expect(respond).not.toHaveBeenCalled();
+});
+
+it("does not approve the next request with the second click of a double click", async () => {
+  const approve = (detail: number) =>
+    act(async () => {
+      container
+        .querySelector('[data-approval-decision="accept"]')!
+        .dispatchEvent(new MouseEvent("click", { bubbles: true, detail }));
+    });
+  await render(true, "first");
+  await approve(1);
+  await render(true, "second");
+  await approve(2);
+  expect(respond.mock.calls).toEqual([["first", "accept"]]);
+  await approve(1);
+  expect(respond).toHaveBeenLastCalledWith("second", "accept");
 });

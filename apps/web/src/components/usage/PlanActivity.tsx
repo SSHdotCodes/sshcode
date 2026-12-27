@@ -46,7 +46,7 @@ export function PlanActivity(props: Props) {
     <section
       ref={section}
       aria-label={props.label ? props.label + " activity" : "Plan activity"}
-      className="min-w-0 space-y-3 border-t border-border/65 pt-3 text-xs"
+      className="min-w-0 space-y-1.5 border-t border-border/60 pt-2 text-xs"
     >
       {props.label ? <h3 className="font-medium">{props.label}</h3> : null}
       {visible ? (
@@ -104,8 +104,8 @@ function ActivityRows({ query, account, now }: Props) {
   const scopes = planWorkScopes(account, now);
   return (
     <>
-      <div>
-        <h3 className="mb-1 font-medium text-foreground">Using it now</h3>
+      <div className={running.length === 0 ? "flex flex-wrap items-baseline gap-x-4" : undefined}>
+        <h3 className="mb-1 min-w-34 font-medium text-foreground">Using it now</h3>
         {running.length > 0 ? (
           <>
             <ul className="max-h-40 overflow-y-auto overflow-x-hidden px-1.5 -mx-1.5">
@@ -139,7 +139,7 @@ function ActivityRows({ query, account, now }: Props) {
         <ScopeWork key={scope.key} scope={scope} account={account} now={now} />
       ))}
       <details className="group/details text-muted-foreground">
-        <summary className="flex w-fit cursor-pointer list-none items-center gap-1 py-1 hover:text-foreground focus-visible:text-foreground">
+        <summary className="flex w-fit cursor-pointer list-none items-center gap-1 rounded-sm py-1 hover:text-foreground focus-visible:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
           <ChevronRightIcon className="size-3.5 group-open/details:rotate-90" aria-hidden /> Details
         </summary>
         <div className="mt-2 space-y-1.5 leading-relaxed">

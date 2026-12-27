@@ -25,10 +25,8 @@ import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime"
 import { buildThreadRouteParams } from "../threadRoutes";
 import { everySecond } from "../lib/everySecond";
 import { DraftId, useComposerDraftStore } from "../composerDraftStore";
-import {
-  deriveLatestContextWindowSnapshot,
-  latestProviderTurnTokenUsage,
-} from "../lib/contextWindow";
+import { latestProviderTurnTokenUsage } from "@t3tools/shared/orchestrationV2Timeline";
+import { deriveLatestContextWindowSnapshot } from "../lib/contextWindow";
 import { formatContextWindowCost } from "./chat/ContextWindowMeter.logic";
 import { isElectron } from "../env";
 import { WorkspacePageHeader } from "./WorkspacePageHeader";
@@ -88,8 +86,14 @@ function MemberStatus({ thread }: { thread: EnvironmentThreadShell }) {
     );
     return deriveLatestContextWindowSnapshot(
       detail.visibleTurnItems,
-      latestProviderTurnTokenUsage(detail.providerTurns, activeProviderThread),
+      latestProviderTurnTokenUsage(
+        detail.providerTurns,
+        activeProviderThread,
+        detail.attempts,
+        detail.runs,
+      ),
       activeProviderThread,
+      detail,
     );
   }, [projection]);
   const run = thread.latestRun;

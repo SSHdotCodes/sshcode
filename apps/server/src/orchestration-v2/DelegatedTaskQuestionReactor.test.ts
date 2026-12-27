@@ -278,6 +278,7 @@ it.live("relays a question its child asked before the reactor started exactly on
     assert.include(notice?.text, JSON.stringify(questions));
     assert.include(notice?.text, "t3_pending_request_respond");
     assert.notInclude(notice?.text, "t3_pending_request_read");
+    assert.lengthOf(notice!.text.split(taskReference(task.id)), 2);
 
     // Later questions arrive on the live tail.
     const later = question("startup-later");
@@ -319,6 +320,10 @@ it.live("follows only the run and question updates it handles", () =>
     );
     const [notice] = yield* notices;
     assert.include(notice?.text, "question (codex/gpt-5.1-codex), blocked");
+    // Without an inline card the lead needs two tools, both addressing the same request.
+    assert.include(notice?.text, "t3_pending_request_read");
+    assert.include(notice?.text, "t3_pending_request_respond");
+    assert.lengthOf(notice!.text.split(blocked.payload.id), 2);
     // A busy parent never leaves the reactor buffering every other thread's transcript.
     assert.sameMembers(subscriptions, ["run.updated", "runtime-request.updated"]);
   }).pipe(Effect.provide(layerTest)),
@@ -355,6 +360,45 @@ it.effect("retries a question notice whose dispatch failed, a bounded number of 
     assert.deepEqual(yield* Queue.clear(attempts), []);
     assert.lengthOf(yield* notices, 1);
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each(["answered", "stopped"] as const)(
+  "does not wake the lead when a question was %s before a retry",
+  (outcome) =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { question, notices, parentThreadId, task } = yield* setup("withdrawn-question");
+      const asked = question("withdrawn");
+      yield* sink.write({ events: [asked] });
+      const { reactor, attempts } = yield* makeReactor(() => 1);
+      const sending = yield* reactor
+        .handle(asked)
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Queue.take(attempts);
+      if (outcome === "answered") {
+        yield* sink.write({
+          events: [
+            {
+              ...asked,
+              id: EventId.make("event:answered"),
+              payload: { ...asked.payload, status: "resolved", resolvedAt: yield* DateTime.now },
+            },
+          ],
+        });
+      } else {
+        yield* orchestrator.dispatch({
+          type: "delegated_task.completion-delivery.dispose",
+          commandId: CommandId.make("cancel-task"),
+          parentThreadId,
+          taskId: task.id,
+        });
+      }
+      yield* TestClock.adjust("1 minute");
+      yield* Fiber.join(sending);
+      assert.lengthOf(yield* notices, 0);
+      assert.deepEqual(yield* Queue.clear(attempts), []);
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("a parent finishing ignores closed tasks and tasks from other runs", () =>

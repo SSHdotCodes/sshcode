@@ -114,10 +114,19 @@ export const makeSweep = Effect.gen(function* () {
     (resumes.get(threadId)?.length ?? 0) < MAX_RESUMES_PER_THREAD;
 
   const stillStopped = Effect.fnUntraced(function* (stop: ProjectionStore.ProjectionSignedOutStop) {
-    return ProjectionStore.isCurrentRecoveryStop(
-      stop,
-      yield* projections.getThreadShell(stop.threadId),
-      yield* DateTime.now,
+    return (
+      ProjectionStore.isCurrentRecoveryStop(
+        stop,
+        yield* projections.getThreadShell(stop.threadId),
+        yield* DateTime.now,
+      ) &&
+      // Asking the account takes a while, and an agent can stop the chat meanwhile.
+      !ProjectionStore.stopWasRequested(
+        (yield* projections.getThreadRecords(stop.threadId, ["turnItems"], {
+          turnItemRunIds: [stop.runId],
+          turnItemTypes: ["run_interrupt_request"],
+        })).turnItems,
+      )
     );
   });
 
@@ -224,7 +233,7 @@ export const makeSweep = Effect.gen(function* () {
 
   return Effect.fn("SignInRecoveryWorker.sweep")(function* () {
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    if (nowMs - lastSweepMs < SWEEP_INTERVAL_MS) return;
+    if (!Scheduler.intervalPassed(lastSweepMs, nowMs, SWEEP_INTERVAL_MS)) return;
     lastSweepMs = nowMs;
     yield* tryLoginAgain(nowMs);
     const autoResume = (yield* settings.getSettings).autoResumeLimitedThreads;
@@ -295,7 +304,9 @@ export const makeSweep = Effect.gen(function* () {
       }
       if (!autoResume) continue;
       const previous = checks.get(account);
-      if (nowMs < nextCheckDueMs(newestStopMs, previous)) continue;
+      const waitMs = nextCheckDueMs(newestStopMs, previous) - nowMs;
+      // A longer wait dates from before the computer's clock was set back.
+      if (waitMs > 0 && waitMs <= CHECK_DELAYS_MS.at(-1)!) continue;
       // A failed child can switch the account to its fallback above. Only probe the
       // login when a chat we can actually continue is waiting for it.
       // One that was continued as often as allowed waits for the user, so it asks nothing more.

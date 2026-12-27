@@ -147,7 +147,7 @@ const cleanRepository = Effect.fn("GitLeftovers.cleanRepository")(function* (
   yield* git.execute({
     operation: "GitLeftovers.deleteRefs",
     cwd,
-    args: ["update-ref", "--stdin"],
+    args: [...GitVcsDriver.HOOKS_OFF, "update-ref", "--no-deref", "--stdin"],
     // Naming the commit makes Git refuse a ref that changed since it was listed.
     stdin: obsolete.map(({ commit, ref }) => `delete ${ref} ${commit}\n`).join(""),
   });

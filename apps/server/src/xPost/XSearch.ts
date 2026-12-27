@@ -50,7 +50,8 @@ const POST_LINK =
   /https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/(?:[A-Za-z0-9_]{1,15}|i(?:\/web)?)\/status\/(\d{5,25})\b/giu;
 const POST_LINKS_MAX = 25;
 const POST_READ_TIMEOUT = "8 seconds";
-const POST_READ_CONCURRENCY = 5;
+/** A usual answer names ten posts: one slow read then costs its own time, not a second round. */
+const POST_READ_CONCURRENCY = 10;
 /** Searches repeat (an agent checking an account every few minutes); read posts are reused briefly. */
 const POST_CACHE_TTL_MS = 10 * 60_000;
 const POST_CACHE_MAX = 500;
@@ -322,7 +323,7 @@ const make = Effect.gen(function* () {
       for (const { id } of links) skip.add(id);
       const posts = yield* Effect.forEach(links, ({ id, url }) => readPost(id, url), {
         concurrency: POST_READ_CONCURRENCY,
-      });
+      }).pipe(Effect.withSpan("x.search.posts"));
       return posts.join("\n\n");
     });
 

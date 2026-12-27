@@ -12,6 +12,7 @@ import {
   RunId,
   ThreadId,
   type OrchestrationMessageContext,
+  type OrchestrationV2ThreadProjection,
   type TurnItemId,
 } from "@t3tools/contracts";
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
@@ -35,11 +36,14 @@ import { create, type ReactTestRenderer } from "react-test-renderer";
 import { shouldUseRestingComposerLayout } from "../composerFooterLayout";
 import { useComposerFocusState } from "./useComposerFocusState";
 import { KeptChatPane } from "./KeptChatPane";
+import { ThreadFindTimelineContext } from "./ThreadFindProvider";
 import { TIMELINE_ARRIVAL_MS } from "./timelineArrivals";
 import { rememberTimelinePosition } from "./timelineScrollAnchoring";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type { LegendListRef } from "@legendapp/list/react";
 import * as DateTime from "effect/DateTime";
+import { Atom } from "effect/reactivity";
+import { environmentThreadDetails } from "../../state/threads";
 
 const activityTestState = vi.hoisted(() => ({
   expanded: false,
@@ -144,6 +148,7 @@ beforeEach(() => {
 });
 
 const legendListTestState = vi.hoisted(() => ({
+  onRowRender: undefined as ((id: string) => void) | undefined,
   data: undefined as unknown,
   onScroll: undefined as (() => void) | undefined,
   onLoad: undefined as (() => void) | undefined,
@@ -251,7 +256,15 @@ vi.mock("@legendapp/list/react", async () => {
       >
         {props.ListHeaderComponent}
         {props.data.map((item) => (
-          <div key={props.keyExtractor(item)}>{props.renderItem({ item })}</div>
+          <div key={props.keyExtractor(item)}>
+            {legendListTestState.onRowRender ? (
+              <Profiler id={item.id} onRender={legendListTestState.onRowRender}>
+                {props.renderItem({ item })}
+              </Profiler>
+            ) : (
+              props.renderItem({ item })
+            )}
+          </div>
         ))}
         {props.ListFooterComponent}
       </div>
@@ -276,7 +289,9 @@ function MockFileDiff(props: {
   );
 }
 
+const diffViewer = vi.hoisted(() => ({ loaded: false }));
 vi.mock("@pierre/diffs/react", () => {
+  diffViewer.loaded = true;
   return { FileDiff: MockFileDiff };
 });
 
@@ -289,7 +304,6 @@ function matchMedia() {
 }
 
 let MessagesTimeline: typeof import("./MessagesTimeline").MessagesTimeline;
-let resolvePreviewAnnotationImage: typeof import("./MessagesTimeline").resolvePreviewAnnotationImage;
 
 const ElementStub = class ElementStub {};
 function stubDomGlobals() {
@@ -328,6 +342,8 @@ function stubDomGlobals() {
       classList,
       offsetHeight: 0,
     },
+    addEventListener: () => {},
+    removeEventListener: () => {},
   });
 }
 
@@ -335,7 +351,8 @@ beforeEach(stubDomGlobals);
 // Load the chat graph outside the hook budget, which should measure test setup rather than
 // cold Vite transforms. matchMedia must be available before the timeline's dependencies load.
 Object.defineProperty(window, "matchMedia", { value: matchMedia, configurable: true });
-({ MessagesTimeline, resolvePreviewAnnotationImage } = await import("./MessagesTimeline"));
+({ MessagesTimeline } = await import("./MessagesTimeline"));
+const loadedWithTimeline = diffViewer.loaded;
 
 const ACTIVE_THREAD_ENVIRONMENT_ID = EnvironmentId.make("environment-local");
 const MESSAGE_CREATED_AT = "2026-03-17T19:12:28.000Z";
@@ -601,6 +618,86 @@ const EARLIER_PROMPT = {
 };
 
 describe("MessagesTimeline", () => {
+  it("loads the diff viewer for a review comment without making every chat load it", async () => {
+    expect(loadedWithTimeline).toBe(false);
+    vi.unstubAllGlobals();
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const comment = buildUserTimelineEntry(
+      [
+        '<review_comment sectionId="turn:1" sectionTitle="Turn 1" filePath="src/example.ts" startIndex="0" endIndex="1" rangeLabel="+1">',
+        "Change this",
+        "```diff",
+        "@@ -0,0 +1 @@",
+        "+const n = 1;",
+        "```",
+        "</review_comment>",
+      ].join("\n"),
+    );
+    try {
+      await act(() =>
+        root.render(<MessagesTimeline {...buildProps()} timelineEntries={[comment]} />),
+      );
+      await vi.dynamicImportSettled();
+      expect(diffViewer.loaded).toBe(true);
+      const button = host.querySelector<HTMLButtonElement>('button[aria-label^="Review comment"]');
+      await act(() => button!.click());
+      expect(document.querySelector('[data-testid="file-diff"]')?.textContent).toContain(
+        "example.ts",
+      );
+    } finally {
+      await act(() => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([
+    ["failed", "Failed"],
+    ["interrupted", "Stopped"],
+  ] as const)("says how a turn that just ended %s went", async (status, label) => {
+    vi.unstubAllGlobals();
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("requestAnimationFrame", () => 0);
+    vi.stubGlobal("cancelAnimationFrame", () => {});
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    const props = buildProps();
+    const entries = [buildUserTimelineEntry("First prompt")];
+    const runId = RunId.make("run-1");
+    const run = { runId, startedAt: MESSAGE_CREATED_AT };
+    try {
+      await act(() =>
+        root.render(
+          <MessagesTimeline
+            {...props}
+            isWorking
+            runningRunId={runId}
+            activeTurnStartedAt={MESSAGE_CREATED_AT}
+            latestRun={{ ...run, status: "running", completedAt: null }}
+            timelineEntries={entries}
+          />,
+        ),
+      );
+      await act(() =>
+        root.render(
+          <MessagesTimeline
+            {...props}
+            mascotState="failed"
+            latestRun={{ ...run, status, completedAt: MESSAGE_CREATED_AT }}
+            timelineEntries={entries}
+          />,
+        ),
+      );
+      expect(host.querySelector('[data-timeline-row-kind="working"]')?.textContent).toBe(label);
+    } finally {
+      await act(() => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("seeds rows added while a kept chat was out of view without animating them", async () => {
     vi.unstubAllGlobals();
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -681,6 +778,8 @@ describe("MessagesTimeline", () => {
       id: "live-reply",
       message: { ...reply.message, id: MessageId.make("reply") },
     };
+    const draws: string[] = [];
+    legendListTestState.onRowRender = (id) => draws.push(id);
     const pending = new Promise<never>(() => {});
     let attempts = 0;
     function LoadingPanel(): never {
@@ -706,10 +805,13 @@ describe("MessagesTimeline", () => {
       expect(
         host.querySelector('[data-timeline-row-id="live-reply"][data-arrived]'),
       ).not.toBeNull();
+      draws.length = 0;
       await act(() => vi.advanceTimersByTime(TIMELINE_ARRIVAL_MS));
       expect(host.querySelector("[data-arrived]")).toBeNull();
+      expect(new Set(draws)).toEqual(new Set(["live-reply"]));
       expect(host.textContent).toContain("Live reply");
     } finally {
+      legendListTestState.onRowRender = undefined;
       await act(() => root.unmount());
       vi.useRealTimers();
       vi.unstubAllGlobals();
@@ -2027,6 +2129,7 @@ describe("MessagesTimeline", () => {
     const timeline = {
       props,
       scrollTop: 1400,
+      measureRow: vi.fn((): { top: number } => ({ top: -timeline.scrollTop })),
       flushFrame: () =>
         act(() => {
           const callbacks = [...frames.values()];
@@ -2050,7 +2153,7 @@ describe("MessagesTimeline", () => {
         indexByKey: () => 0,
         positionAtIndex: () => 0,
         sizeAtIndex: () => 2000,
-        elementAtIndex: () => ({ getBoundingClientRect: () => ({ top: -timeline.scrollTop }) }),
+        elementAtIndex: () => ({ getBoundingClientRect: timeline.measureRow }),
       }),
     } as unknown as LegendListRef;
     return timeline;
@@ -2126,6 +2229,7 @@ describe("MessagesTimeline", () => {
       });
       await timeline.flushFrame();
       expect(readTimelinePosition(props.routeThreadKey)?.atEnd).toBe(true);
+      expect(timeline.measureRow).not.toHaveBeenCalled();
 
       // The scroll event lands before the follow opt-out renders.
       timeline.scrollTop = 1300;
@@ -2138,6 +2242,7 @@ describe("MessagesTimeline", () => {
 
       expect(readTimelinePosition(props.routeThreadKey)).toMatchObject({
         atEnd: false,
+        offsetWithinRow: 1300,
         scrollOffset: 1300,
       });
     } finally {
@@ -3409,6 +3514,56 @@ describe("MessagesTimeline", () => {
     }
   });
 
+  it("aligns an opening row before a second index scroll could finish measuring", async () => {
+    vi.unstubAllGlobals();
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (frame: FrameRequestCallback) => frames.push(frame));
+    vi.stubGlobal("cancelAnimationFrame", () => {});
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    const viewport = document.createElement("div");
+    Object.defineProperties(viewport, {
+      scrollHeight: { value: 5000 },
+      clientHeight: { value: 800 },
+    });
+    const row = document.createElement("div");
+    row.getBoundingClientRect = () => new DOMRect(0, 1000 - viewport.scrollTop, 300, 200);
+    const props = { ...buildProps(), routeThreadKey: "environment-local:opening-row" };
+    let finishScroll = () => {};
+    const indexScroll = new Promise<void>((resolve) => {
+      finishScroll = resolve;
+    });
+    props.listRef.current = {
+      getScrollableNode: () => viewport,
+      getState: () => ({ data: [], indexByKey: () => 1, elementAtIndex: () => row }),
+      scrollToIndex: () => indexScroll,
+      scrollToOffset: async ({ offset }: { offset: number }) => {
+        viewport.scrollTop = offset;
+      },
+    } as unknown as LegendListRef;
+    const entry = buildAssistantTimelineEntry("Return here");
+    rememberTimelinePosition(props.routeThreadKey, {
+      rowId: entry.id,
+      offsetWithinRow: 38,
+      scrollOffset: 997,
+      atEnd: false,
+    });
+    try {
+      await act(async () =>
+        root.render(<MessagesTimeline {...props} timelineEntries={[EARLIER_PROMPT, entry]} />),
+      );
+      await act(async () => {
+        for (const frame of frames.splice(0)) frame(0);
+      });
+      expect(row.getBoundingClientRect().top).toBe(-38);
+    } finally {
+      finishScroll();
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
   it("returns to the saved place once a list that had no height yet mounts its row", async () => {
     vi.unstubAllGlobals();
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -3440,11 +3595,12 @@ describe("MessagesTimeline", () => {
       scrollToOffset,
     } as unknown as LegendListRef;
     const entry = buildAssistantTimelineEntry("An answer");
-    rememberTimelinePosition(
-      props.routeThreadKey,
-      { rowId: entry.id, offsetWithinRow: 106, scrollOffset: 1_106, atEnd: false },
-      false,
-    );
+    rememberTimelinePosition(props.routeThreadKey, {
+      rowId: entry.id,
+      offsetWithinRow: 106,
+      scrollOffset: 1_106,
+      atEnd: false,
+    });
     try {
       await act(async () =>
         root.render(<MessagesTimeline {...props} timelineEntries={[EARLIER_PROMPT, entry]} />),
@@ -4286,11 +4442,206 @@ describe("MessagesTimeline", () => {
     },
   );
 
-  it("announces mixed group counts and keeps question and failure lines reachable while folded", async () => {
+  it.each(["paged", "inherited", "retry", "later question"] as const)(
+    "shows the saved team and its results when a child has newer work (%s)",
+    async (scenario) => {
+      activityTestState.expandedRuns = true;
+      activityTestState.subagentTooltips = true;
+      vi.stubGlobal("HTMLElement", ElementStub);
+      window.HTMLElement = ElementStub as typeof HTMLElement;
+      vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+      vi.stubGlobal("requestAnimationFrame", () => 0);
+      vi.stubGlobal("cancelAnimationFrame", () => {});
+      const inherited = scenario === "inherited";
+      const retry = scenario === "retry";
+      if (scenario === "later question") {
+        entityTestState.childThreadInputs = [
+          { id: "child-0", lineage: { parentThreadId: "thread-1" } },
+        ];
+      }
+      const timelineEntries = Array.from({ length: 3 }, (_, index) => ({
+        id: `team-${scenario}-${index}`,
+        kind: "event" as const,
+        createdAt: MESSAGE_CREATED_AT,
+        projectedItem: {
+          position: index,
+          visibility: inherited ? "inherited" : "local",
+          sourceThreadId: "thread-1",
+          sourceItemId: `team-${scenario}-${index}`,
+          item: {
+            id: `team-${scenario}-${index}`,
+            threadId: "thread-1",
+            runId: "run-1",
+            providerTurnId: "turn-1",
+            ordinal: index,
+            status: retry && index === 0 ? "failed" : "completed",
+            title: "Package audit",
+            startedAt: null,
+            completedAt: null,
+            type: "subagent",
+            subagentId: `node-${index}`,
+            origin: "app_owned",
+            driver: "claudeAgent",
+            providerInstanceId: "claudeAgent",
+            childThreadId: `child-${index}`,
+            prompt: "Audit",
+            result: `Saved result ${index}`,
+          },
+        } as never,
+      }));
+      // A page carries the old cards but no old roster. A fork may even have a
+      // live update of the exact same assignment in its original chat.
+      const roster = vi.spyOn(environmentThreadDetails, "threadAtom").mockReturnValue(
+        Atom.make({
+          environmentId: ACTIVE_THREAD_ENVIRONMENT_ID,
+          projection: {
+            subagents: [
+              {
+                id: inherited ? "node-0" : "follow-up",
+                origin: "app_owned",
+                childThreadId: "child-0",
+                status: "running",
+                progress: "Later work",
+                title: "Package audit",
+                updatedAt: DateTime.makeUnsafe(MESSAGE_CREATED_AT),
+                startedAt: null,
+                completedAt: null,
+                result: null,
+              },
+            ],
+          } as unknown as OrchestrationV2ThreadProjection,
+        }),
+      );
+      let renderer: ReactTestRenderer | undefined;
+      try {
+        await act(() => {
+          renderer = create(
+            <MessagesTimeline {...buildProps()} timelineEntries={timelineEntries} />,
+          );
+        });
+        const group = renderer!.root.find(
+          (node) => node.type === "button" && node.props["aria-label"]?.startsWith("3 subagents:"),
+        );
+        expect(group.props["aria-label"]).toBe(
+          `3 subagents: Package audit, ${retry ? "1 working · 2 done" : "3 done"}`,
+        );
+        expect(group.props["aria-expanded"]).toBe(false);
+        await act(() => group.props.onClick({ nativeEvent: new Event("click") }));
+        const text = renderer!.root
+          .findAll((node) => typeof node.type === "string")
+          .flatMap((node) => node.children.filter((child) => typeof child === "string"))
+          .join("");
+        expect(text).toContain(retry ? "Later work" : "Saved result 0");
+        if (!retry) expect(text).not.toContain("Later work");
+      } finally {
+        await act(() => renderer?.unmount());
+        roster.mockRestore();
+      }
+    },
+  );
+
+  it("opens a folded team for the member that find in chat goes to, past the first 24 too", async () => {
+    activityTestState.expandedRuns = true;
+    vi.stubGlobal("HTMLElement", ElementStub);
+    window.HTMLElement = ElementStub as typeof HTMLElement;
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("requestAnimationFrame", () => 0);
+    vi.stubGlobal("cancelAnimationFrame", () => {});
+    const timelineEntries = Array.from({ length: 30 }, (_, index) => ({
+      id: `subagent-found-${index}`,
+      kind: "event" as const,
+      createdAt: MESSAGE_CREATED_AT,
+      projectedItem: {
+        position: 0,
+        visibility: "local",
+        sourceThreadId: "thread-1",
+        sourceItemId: `subagent-found-${index}`,
+        item: {
+          id: `subagent-found-${index}`,
+          threadId: "thread-1",
+          runId: "run-1",
+          providerTurnId: "provider-turn-1",
+          ordinal: index,
+          status: "completed",
+          title: `Package audit ${index + 1}`,
+          startedAt: null,
+          completedAt: null,
+          updatedAt: {},
+          type: "subagent",
+          subagentId: `node-found-${index}`,
+          origin: "app_owned",
+          driver: "claudeAgent",
+          providerInstanceId: "claudeAgent",
+          childThreadId: `thread-found-${index}`,
+          prompt: "Audit",
+          result: `Audit ${index + 1} finished`,
+        },
+      } as never,
+    }));
+    const props = buildProps();
+    const timeline = (found: number | null, navigationId = found ?? 0) => (
+      <ThreadFindTimelineContext
+        value={{
+          findOpen: found !== null,
+          findExpanded: found !== null,
+          findPositionReaderRef: { current: null },
+          findQuery: found === null ? "" : "audit",
+          activeFindMatch:
+            found === null
+              ? null
+              : { entryId: `subagent-found-${found}`, runId: null, occurrence: 0 },
+          findNavigationId: navigationId,
+        }}
+      >
+        <MessagesTimeline {...props} timelineEntries={timelineEntries} />
+      </ThreadFindTimelineContext>
+    );
+    let renderer: ReactTestRenderer | undefined;
+    const shown = (entry: number) =>
+      renderer!.root
+        .findAll((node) => node.props["data-thread-find-entry"] === `subagent-found-${entry}`)
+        .flatMap((node) => (typeof node.type === "string" ? node.children : []))
+        .join("|");
+    try {
+      await act(() => {
+        renderer = create(timeline(null));
+      });
+      expect(shown(2)).toBe("");
+      await act(() => renderer!.update(timeline(2)));
+      expect(shown(2)).toBe("Package audit 3|Audit 3 finished");
+      const fold = () =>
+        act(() =>
+          renderer!.root
+            .findAllByType("button")
+            .find((node) => node.props["aria-label"]?.startsWith("30 subagents:"))!
+            .props.onClick({ nativeEvent: new Event("click") }),
+        );
+      await fold();
+      await act(() => renderer!.update(timeline(2)));
+      expect(shown(2)).toBe("");
+      // Another navigation to the same member should reveal it again.
+      await act(() => renderer!.update(timeline(2, 3)));
+      expect(shown(2)).toBe("Package audit 3|Audit 3 finished");
+      await fold();
+      expect(shown(28)).toBe("");
+      await act(() => renderer!.update(timeline(28)));
+      expect(shown(28)).toBe("Package audit 29|Audit 29 finished");
+      // It stays as find left it, like a folded turn does.
+      await act(() => renderer!.update(timeline(null)));
+      expect(shown(28)).toBe("Package audit 29|Audit 29 finished");
+    } finally {
+      await act(() => renderer?.unmount());
+      vi.stubGlobal("HTMLElement", undefined);
+    }
+  });
+
+  it.each([9, 30])("keeps questions and failures visible among %i subagents", async (count) => {
+    const waiting = count === 9 ? 0 : count - 2;
+    const failed = waiting + 1;
     activityTestState.expandedRuns = true;
     activityTestState.subagentTooltips = true;
     entityTestState.childThreadInputs = [
-      { id: "thread-subagent-0", lineage: { parentThreadId: "thread-1" } },
+      { id: `thread-subagent-${waiting}`, lineage: { parentThreadId: "thread-1" } },
     ];
     vi.stubGlobal("HTMLElement", ElementStub);
     window.HTMLElement = ElementStub as typeof HTMLElement;
@@ -4303,9 +4654,9 @@ describe("MessagesTimeline", () => {
         renderer = create(
           <MessagesTimeline
             {...buildProps()}
-            timelineEntries={Array.from({ length: 9 }, (_, index) => {
+            timelineEntries={Array.from({ length: count }, (_, index) => {
               const status: "waiting" | "failed" | "completed" =
-                index === 0 ? "waiting" : index === 1 ? "failed" : "completed";
+                index === waiting ? "waiting" : index === failed ? "failed" : "completed";
               return {
                 id: `subagent-mixed-${index}`,
                 kind: "event",
@@ -4337,11 +4688,11 @@ describe("MessagesTimeline", () => {
                     providerInstanceId: "claudeAgent",
                     childThreadId: `thread-subagent-${index}`,
                     prompt: `Audit package ${index + 1}`,
-                    progress: index === 0 ? "Which migration should ship?" : null,
+                    progress: index === waiting ? "Which migration should ship?" : null,
                     result:
-                      index === 1
+                      index === failed
                         ? "The package audit failed"
-                        : index > 1
+                        : index !== waiting
                           ? `Audit ${index + 1} finished`
                           : null,
                   },
@@ -4351,7 +4702,7 @@ describe("MessagesTimeline", () => {
           />,
         );
       });
-      const groupLabel = "9 subagents: Package audit, 1 needs you · 7 done · 1 failed";
+      const groupLabel = `${count} subagents: Package audit, 1 needs you · ${count - 2} done · 1 failed`;
       const group = () =>
         renderer!.root.find(
           (node) => node.type === "button" && node.props["aria-label"] === groupLabel,
@@ -4365,20 +4716,28 @@ describe("MessagesTimeline", () => {
         );
 
       expect(group().props["aria-expanded"]).toBe(false);
-      expect(memberButtons().map((node) => node.props["aria-label"])).toEqual([
-        "Open Package audit 1",
-        "Open Package audit 2",
-      ]);
+      const urgent = [`Open Package audit ${waiting + 1}`, `Open Package audit ${failed + 1}`];
+      const labels = () => memberButtons().map((node) => node.props["aria-label"]);
+      expect(labels()).toEqual(urgent);
       expect(memberButtons()[0]?.props["aria-description"]).toBe("Needs your answer");
       expect(memberButtons()[1]?.props["aria-description"]).toBe("Failed");
 
       await act(() => group().props.onClick({ nativeEvent: new Event("click") }));
       expect(group().props["aria-expanded"]).toBe(true);
-      expect(memberButtons()).toHaveLength(9);
+      expect(labels()).toEqual(expect.arrayContaining(urgent));
+      if (count === 30) {
+        const more = renderer!.root.find(
+          (node) => node.type === "button" && node.children.join("") === "Show 4 more",
+        );
+        await act(() => more.props.onClick());
+      }
+      expect(labels()).toEqual(
+        Array.from({ length: count }, (_, index) => `Open Package audit ${index + 1}`),
+      );
 
       await act(() => group().props.onClick({ nativeEvent: new Event("click") }));
       expect(group().props["aria-expanded"]).toBe(false);
-      expect(memberButtons()).toHaveLength(2);
+      expect(labels()).toEqual(urgent);
     } finally {
       await act(() => renderer?.unmount());
       vi.stubGlobal("HTMLElement", undefined);

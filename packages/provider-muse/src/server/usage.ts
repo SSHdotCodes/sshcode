@@ -83,6 +83,8 @@ function parseRecord(parsed: unknown): readonly UsageRecord[] {
 }
 
 export const museUsageFormat: TranscriptUsageFormat<unknown> = {
+  // A moved session can also be present in the saved history at its old path.
+  sharedSessionsAcrossFiles: true,
   selectFields: {
     record_type: true,
     payload_type: true,

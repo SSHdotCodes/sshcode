@@ -220,6 +220,24 @@ describe("nested Discord activity", () => {
 });
 
 describe("unseen agent output", () => {
+  it("leaves settled chats out of unread navigation until a live request brings them back", () => {
+    const done = thread("done", {
+      settledOverride: "settled",
+      lastVisitedAt: "2026-10-25T11:59:00Z",
+      latestRun: {
+        runId: RunId.make("run"),
+        status: "completed",
+        requestedAt: null,
+        startedAt: null,
+        completedAt: "2026-10-25T12:00:00Z",
+        assistantMessageId: null,
+      },
+    });
+    expect(threadIsUnread(done, {})).toBe(false);
+    expect(threadIsUnread({ ...done, pendingSubagentRequest: "approval" }, {})).toBe(true);
+    expect(threadIsUnread({ ...done, settledOverride: null }, {})).toBe(true);
+  });
+
   it("notices assistant output before completion, without marking user text or new chats unread", () => {
     const base = thread("streaming");
     const message = {
@@ -276,8 +294,16 @@ describe("tab servers", () => {
       [server("Second", ["mac:b"]), server("First", ["mac:a"]), server("Empty", [])],
       [a, b],
       {},
+      Date.parse("2026-10-25T12:01:00Z"),
     );
     expect(views.map(({ unread }) => unread)).toEqual([true, false, false]);
+    const asleep = { ...b, snoozedUntil: "2026-10-25T12:01:30Z" };
+    const wakes = (now: string) =>
+      discordServers([server("Second", ["mac:b"])], [asleep], {}, Date.parse(now)).map(
+        ({ unread, needsYou }) => ({ unread, needsYou }),
+      );
+    expect(wakes("2026-10-25T12:01:29Z")).toEqual([{ unread: false, needsYou: 0 }]);
+    expect(wakes("2026-10-25T12:01:31Z")).toEqual([{ unread: true, needsYou: 1 }]);
     expect(views.map(({ tab, needsYou }) => [tab.name, needsYou])).toEqual([
       ["Second", 1],
       ["First", 1],

@@ -1,4 +1,5 @@
 import { fileBasename, workspaceRelativeFilePath } from "@t3tools/shared/path";
+import { isWorkspaceBrowserPreviewPath } from "@t3tools/shared/filePreview";
 import {
   inlineCodeFilePathCandidate,
   inlineCodePathNamesFromWorkspaceRoot,
@@ -28,7 +29,9 @@ export function shouldOpenMarkdownFileLinkInEditor(
 }
 
 export function shouldOpenMarkdownFileLinkInBrowserByDefault(path: string): boolean {
-  return /\.pdf$/i.test(path.split(/[?#]/, 1)[0] ?? "");
+  // A decoded file link may have a literal # or ? in the folder or filename.
+  const file = isWorkspaceBrowserPreviewPath(path) ? path : path.split(/[?#]/, 1)[0];
+  return /\.pdf$/i.test(file ?? "");
 }
 
 export function rewriteMarkdownFileUriHref(href: string | undefined): string | null {

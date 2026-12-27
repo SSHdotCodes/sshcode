@@ -409,6 +409,7 @@ it.effect("expires baselines and safely falls back after eviction or an unknown 
     const observations = yield* BrowserObservations.BrowserObservations;
     const first = yield* observations.observe("agent-a", snapshot(tree), {});
     yield* TestClock.adjust("16 minutes");
+    expect(yield* observations.observeActionChange("agent-a", snapshot(tree))).toBeUndefined();
     expect(
       (yield* observations.observe("agent-a", snapshot(tree), { since: first.snapshotId })).tree,
     ).toBe(tree);
@@ -536,6 +537,21 @@ it.effect("reports an action's page change against the caller's latest snapshot"
     });
     const after = yield* observations.observeActionChange("agent-a", snapshot(clicked));
     expect(after).toMatchObject({ baseSnapshotId: again!.snapshotId, unchanged: true });
+  }).pipe(Effect.provide(BrowserObservations.layer.pipe(Layer.provide(NodeCrypto.layer)))),
+);
+
+it.effect("shows a short changed page even when a patch would be longer", () =>
+  Effect.gen(function* () {
+    const observations = yield* BrowserObservations.BrowserObservations;
+    yield* observations.observe("agent-a", snapshot('- button "Save" [ref=e1]'), {});
+    const saved = snapshot("- status: Saved");
+    const change = yield* observations.observeActionChange("agent-a", saved);
+    expect(change).toMatchObject({ tree: "- status: Saved" });
+    expect(change?.snapshotId).toBeDefined();
+    expect(yield* observations.observeActionChange("agent-a", saved)).toMatchObject({
+      baseSnapshotId: change!.snapshotId,
+      unchanged: true,
+    });
   }).pipe(Effect.provide(BrowserObservations.layer.pipe(Layer.provide(NodeCrypto.layer)))),
 );
 

@@ -284,6 +284,21 @@ describe("window capture target resolution", () => {
     expect(resolveExistingSnapShotTarget(draftId, null)).toEqual(promotedRef);
   });
 
+  it("delivers a capture begun on a draft after the first send has finished opening its chat", async () => {
+    const draftId = DraftId.make("capture-before-send");
+    const thread = scopeThreadRef(environmentId, ThreadId.make("started"));
+    const store = useComposerDraftStore.getState();
+    store.setProjectDraftThreadId(projectRef, draftId, { threadId: thread.threadId });
+    const targets = new Map<string, Promise<DraftId | typeof thread | null>>();
+    await resolveSnapShotDeliveryTarget(targets, "picture", async () => draftId);
+
+    store.markDraftThreadPromoting(draftId, thread);
+    store.finalizePromotedDraftThread(draftId);
+    expect(store.getDraftSession(draftId)).toBeNull();
+    const pinned = await resolveSnapShotDeliveryTarget(targets, "picture", async () => null);
+    expect(pinned && resolveExistingSnapShotTarget(pinned, thread)).toEqual(thread);
+  });
+
   it("keeps the routed server thread before its shell loads", () => {
     const routeThreadRef = scopeThreadRef(environmentId, ThreadId.make("snap-shot-routed-thread"));
 

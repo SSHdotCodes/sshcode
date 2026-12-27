@@ -124,7 +124,7 @@ it("ranks literal message matches ahead of workspace and meaning matches", () =>
     { ...item("workspace", "Recent work", "thread"), searchAboutTerms: ["blur"] },
     item("meaning", "Image effects", "thread"),
     item("closest", "Hiding faces", "thread"),
-    item("message", "Build Prompt Based Image Redaction App", "thread"),
+    item("message", "Build Prompt Based Image Cropping App", "thread"),
   ];
   const matches = new Map([
     ["meaning", { literal: false, matchStrength: 0, closeness: 36 }],
@@ -139,7 +139,7 @@ it("ranks literal message matches ahead of workspace and meaning matches", () =>
   ]);
 });
 
-it("ranks the BetterWright title first and uses activity for passing matches", () => {
+it("ranks the SilverBridge title first and uses activity for passing matches", () => {
   const results = filterCommandPaletteItems(
     [
       {
@@ -147,16 +147,16 @@ it("ranks the BetterWright title first and uses activity for passing matches", (
         activityAt: "2026-11-27T11:45:00.000Z",
       },
       {
-        ...item("old-title", "Review and Fix BetterWright Issues", "thread"),
+        ...item("old-title", "Review and Fix SilverBridge Issues", "thread"),
         activityAt: "2026-10-20T12:00:00.000Z",
       },
       {
-        ...item("wanted", "Review Pi Prompt Parts Change", "thread"),
+        ...item("wanted", "Review Pi Prompt Layout Change", "thread"),
         activityAt: "2026-11-25T12:00:00.000Z",
       },
       item("nine-minutes", "Recent discussion", "thread"),
     ],
-    "betterwright",
+    "silverbridge",
     new Map([
       ["wanted", { about: true }],
       ["fifteen-minutes", { about: false }],

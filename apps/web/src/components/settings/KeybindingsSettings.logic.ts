@@ -5,9 +5,11 @@ import {
   type KeybindingWhenNode,
   type ResolvedKeybindingRule,
   type ResolvedKeybindingsConfig,
+  type ServerUpsertKeybindingInput,
 } from "@t3tools/contracts";
 import {
   DEFAULT_RESOLVED_KEYBINDINGS,
+  compileResolvedKeybindingRule,
   parseKeybindingWhenExpression,
 } from "@t3tools/shared/keybindings";
 
@@ -163,6 +165,16 @@ function isSameBinding(left: ResolvedKeybindingRule, right: ResolvedKeybindingRu
   );
 }
 
+/** Another selected computer may never have had the displayed shortcut. Add it there. */
+export function keybindingForOtherComputer(
+  input: ServerUpsertKeybindingInput,
+  bindings: ResolvedKeybindingsConfig,
+): ServerUpsertKeybindingInput {
+  const { replace, ...add } = input;
+  const previous = replace && compileResolvedKeybindingRule(replace);
+  return previous && !bindings.some((entry) => isSameBinding(entry, previous)) ? add : input;
+}
+
 /**
  * The default a binding goes back to. A command can have several: one that is still in the list
  * is not what this binding was changed from, and resetting to it would only drop the binding.
@@ -286,6 +298,10 @@ const MODIFIER_NAMES: ReadonlyMap<string, string> = new Map([
   ["shift", "shift"],
 ]);
 
+export function isShortcutModifier(word: string): boolean {
+  return MODIFIER_NAMES.has(word);
+}
+
 /** Finds a shortcut by its keys as people write them: "⌘K", "cmd+k" or "ctrl shift p". */
 export function shortcutHasKeys(
   shortcut: KeybindingShortcut,
@@ -297,7 +313,7 @@ export function shortcutHasKeys(
     .split(/[\s+]+/)
     .filter(Boolean);
   // Without a modifier these are ordinary words, not keys.
-  if (!words.some((word) => MODIFIER_NAMES.has(word))) return false;
+  if (!words.some(isShortcutModifier)) return false;
   const keys = new Set([
     shortcutToKeybindingInput({ ...NO_MODIFIERS, key: shortcut.key }),
     ...shortcutKeycaps(shortcut, platform).map((cap) => {

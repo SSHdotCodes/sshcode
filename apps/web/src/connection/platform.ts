@@ -53,7 +53,7 @@ import * as Stream from "effect/Stream";
 import { FetchHttpClient } from "effect/http";
 
 import { APP_VERSION } from "../branding";
-import { readDesktopPrimaryBearerToken } from "../environments/primary/desktopAuth";
+import { desktopTokenToConnect } from "../environments/primary/auth";
 import {
   readPrimaryEnvironmentTarget,
   type PrimaryEnvironmentTarget,
@@ -426,7 +426,7 @@ const layerCapabilities = Layer.effectContext(
     });
     const primaryAuth = ClientCapabilities.PrimaryEnvironmentAuth.of({
       bearerToken: Effect.tryPromise({
-        try: readDesktopPrimaryBearerToken,
+        try: desktopTokenToConnect,
         catch: (cause) =>
           new ConnectionTransientError({
             reason: "remote-unavailable",

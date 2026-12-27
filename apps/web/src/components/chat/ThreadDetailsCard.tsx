@@ -21,6 +21,15 @@ import {
 import { observeResize } from "../../lib/observeResize";
 import { useElementState } from "../../hooks/useElementState";
 
+// Activity detaches refs on hide. Only a new card gets the entrance animation:
+// the same card returning with its chat must already be visible on the first frame.
+function rememberCard(card: HTMLElement | null) {
+  if (!card) return;
+  return () => {
+    card.dataset.entered = "";
+  };
+}
+
 /** One card owns its placement and folds content only when that content cannot fit. */
 export function ThreadDetailsCard({
   threadRef,
@@ -197,12 +206,13 @@ export function ThreadDetailsCard({
       {placement ? (
         inlineOpen ? (
           <aside
+            ref={rememberCard}
             aria-label="Chat details"
             // Slides down to make room for the find bar, but returns in the same frame
             // the bar closes: a floating preview below moves up at once and would
             // otherwise overlap the card mid-slide.
             className={cn(
-              "absolute z-20 transition-[opacity,translate,scale] duration-150 ease-drawer starting:opacity-0 starting:translate-x-1.5 starting:scale-98 motion-reduce:transition-none motion-reduce:starting:opacity-100 motion-reduce:starting:translate-x-0 motion-reduce:starting:scale-100",
+              "absolute z-20 transition-[opacity,translate,scale] duration-150 ease-drawer motion-safe:starting:not-data-entered:opacity-0 motion-safe:starting:not-data-entered:translate-x-1.5 motion-safe:starting:not-data-entered:scale-98 motion-reduce:transition-none",
               topInset > 0 && "transition-[top,opacity,translate,scale]",
             )}
             style={{

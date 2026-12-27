@@ -290,6 +290,21 @@ describe("overviewAskModel", () => {
     }
   });
 
+  it("does not promise that a quota will reset at the next recheck", () => {
+    const limited = claude("claudeAgent", {
+      recentFailure: {
+        kind: "usage_limit",
+        message: "limit",
+        occurredAt: "2026-11-28T11:59:00.000Z",
+        resetAt: "2026-11-28T12:04:00.000Z",
+        resetIsRecheck: true,
+      },
+    });
+    expect(overviewAskModel([limited], NOW)).toEqual({
+      unavailable: "Asking is paused: Claude is at its usage limit.",
+    });
+  });
+
   it("skips an account out of quota and says when asking comes back", () => {
     const limited = claude("claudeAgent", {
       recentFailure: {
@@ -465,6 +480,20 @@ describe("overviewFailure", () => {
         NOW,
       ),
     ).toBe("Couldn't answer. boom.");
+  });
+
+  it("stops asking people to wait once the reset time has passed", () => {
+    expect(
+      overviewFailure(
+        {
+          status: "failed",
+          lastError: "429",
+          lastErrorClass: "usage_limit",
+          usageLimitResetAt: "2026-11-28T11:59:00.000Z",
+        },
+        NOW,
+      ),
+    ).toBe("Couldn't answer. Hit its usage limit.");
   });
 
   it("does not say the question failed while it is about to be tried again by itself", () => {

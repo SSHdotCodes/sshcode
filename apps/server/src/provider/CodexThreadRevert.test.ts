@@ -3,7 +3,7 @@ import * as CodexClient from "effect-codex-app-server/client";
 import * as CodexReplay from "effect-codex-app-server/replay";
 import * as Effect from "effect/Effect";
 
-import { revertCodexThread } from "./CodexThreadRevert.ts";
+import { codexTurnBefore, revertCodexThread } from "./CodexThreadRevert.ts";
 
 const page = (
   id: number,
@@ -90,6 +90,38 @@ it.effect("rejects repeated cursors instead of looping or reverting incomplete h
     ),
     Effect.scoped,
   ),
+);
+
+it.effect.each(["missing turn", "repeated cursor"] as const)(
+  "refuses to discard imported history when the fork point is unknown (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const client = yield* CodexClient.CodexAppServerClient;
+      const error = yield* codexTurnBefore(client, "thread", "first-local").pipe(Effect.flip);
+      assert.equal(
+        error.message,
+        scenario === "missing turn"
+          ? "Turn first-local is missing from Codex thread thread."
+          : "Thread history pagination repeated a cursor.",
+      );
+    }).pipe(
+      Effect.provide(
+        CodexReplay.layerReplay({
+          provider: "codex",
+          protocol: "codex.app-server",
+          version: "test",
+          scenario,
+          entries:
+            scenario === "missing turn"
+              ? page(1, null, 100, ["newest", "imported"], null)
+              : [
+                  ...page(1, null, 100, ["first-local"], "older"),
+                  ...page(2, "older", 100, [], "older"),
+                ],
+        }),
+      ),
+      Effect.scoped,
+    ),
 );
 
 it.effect.each(["missing anchor", "gap before removed"] as const)(

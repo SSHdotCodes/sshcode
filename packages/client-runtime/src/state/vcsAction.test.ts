@@ -6,7 +6,7 @@ import {
   ProjectId,
   WS_METHODS,
   type GitActionProgressEvent,
-  type GitRunStackedActionInput,
+  GitRunStackedActionInput,
   type GitRunStackedActionResult,
   GitCommandError,
   SourceControlProviderKind,
@@ -59,6 +59,7 @@ import {
 } from "./vcsAction.ts";
 import { vcsGitChangesAtom, vcsRefsCacheStateAtom } from "./vcsRefInvalidation.ts";
 
+const encodeGitAction = Schema.encodeSync(GitRunStackedActionInput);
 const actionId = "action-123";
 const action = "commit_push" as const;
 const cwd = "/repo";
@@ -686,10 +687,11 @@ describe("vcsActionState", () => {
           targetKey,
           interruptedActionId,
         );
-        const rpcInputs = new Array<GitRunStackedActionInput>();
+        const rpcInputs = new Array<typeof GitRunStackedActionInput.Encoded>();
         const client = {
-          [WS_METHODS.gitRunStackedAction]: (input: GitRunStackedActionInput) =>
-            (rpcInputs.push(input), input.actionId === successfulTransportActionId)
+          [WS_METHODS.gitRunStackedAction]: (input: GitRunStackedActionInput) => {
+            rpcInputs.push(encodeGitAction(input));
+            return input.actionId === successfulTransportActionId
               ? Stream.make(
                   progress({
                     kind: "action_finished",
@@ -710,7 +712,8 @@ describe("vcsActionState", () => {
                       phase: "push",
                       message: "push failed after creating the branch",
                     }),
-                  ),
+                  );
+          },
         } as unknown as WsRpcProtocolClient;
         const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
           target,
@@ -758,6 +761,7 @@ describe("vcsActionState", () => {
           manager.runStackedAction(targetKey).run(registry, {
             actionId: successfulActionId,
             action,
+            expectedBranch: "topic",
             threadId,
             projectId,
           }),
@@ -770,17 +774,26 @@ describe("vcsActionState", () => {
         expect(removed).toEqual([`${environmentId}:*`]);
         // The server links a created pull request to this thread, so the id must ride along.
         expect(rpcInputs).toEqual([
-          { actionId: successfulTransportActionId, cwd, action, threadId, projectId },
+          {
+            actionId: successfulTransportActionId,
+            cwd,
+            action,
+            expectedBranch: "topic",
+            threadId,
+            projectId,
+          },
         ]);
 
         const failedResult = yield* Effect.promise(() =>
           manager.runStackedAction(targetKey).run(registry, {
             actionId: failedActionId,
             action,
+            expectedBranch: null,
           }),
         );
 
         expect(AsyncResult.isFailure(failedResult)).toBe(true);
+        expect(rpcInputs.at(-1)).toMatchObject({ expectedBranch: null });
         expect(registry.get(manager.stateAtom(targetKey))).toMatchObject({
           isRunning: false,
           operation: "run_change_request",
@@ -804,6 +817,18 @@ describe("vcsActionState", () => {
         expect(registry.get(manager.stateAtom(targetKey))).toEqual(EMPTY_VCS_ACTION_STATE);
         expect(registry.get(state).revision).toBe(3);
         expect(removed).toEqual([`${environmentId}:*`, `${environmentId}:*`, `${environmentId}:*`]);
+
+        // An RPC encoding defect (for example, a very long commit message) can
+        // end the stream before Git has a chance to report a failure.
+        const rejected = yield* Effect.promise(() =>
+          manager.runStackedAction(targetKey).run(registry, {
+            actionId: "cannot-encode",
+            action: "commit",
+            commitMessage: "x".repeat(10_001),
+          }),
+        );
+        expect(AsyncResult.isFailure(rejected)).toBe(true);
+        expect(registry.get(manager.stateAtom(targetKey)).isRunning).toBe(false);
       }),
     ),
   );

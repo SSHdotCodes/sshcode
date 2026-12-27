@@ -17,7 +17,7 @@ interface Post {
 }
 const host = vi.hoisted(() => ({
   posts: [] as Array<Post>,
-  answers: [] as Array<{ readonly _tag: string }>,
+  answers: [] as Array<{ readonly _tag: string } | Promise<{ readonly _tag: string }>>,
 }));
 vi.mock("~/state/use-atom-command", () => ({
   useAtomCommand: () => async (post: Post) => {
@@ -83,19 +83,21 @@ const refused = (detail: string) =>
   );
 const sentIds = () => host.posts.map((sent) => sent.input.clientRequestId);
 
+const commentForm = (
+  <PullRequestCommentForm
+    environmentId={environmentId}
+    reference={reference}
+    detail={detail}
+    actionPending={false}
+    textareaRef={{ current: null }}
+    onCommentAction={async () => ({ commentPosted: false })}
+    onCommented={() => {}}
+    onClose={() => {}}
+  />
+);
+
 it("posts a comment again under the id it had when its answer was lost", async () => {
-  await open(
-    <PullRequestCommentForm
-      environmentId={environmentId}
-      reference={reference}
-      detail={detail}
-      actionPending={false}
-      textareaRef={{ current: null }}
-      onCommentAction={async () => ({ commentPosted: false })}
-      onCommented={() => {}}
-      onClose={() => {}}
-    />,
-  );
+  await open(commentForm);
   host.answers = [lost(), AsyncResult.success(undefined), AsyncResult.success(undefined)];
   await write("Looks good");
   await post();
@@ -108,6 +110,24 @@ it("posts a comment again under the id it had when its answer was lost", async (
   expect(again).toBe(first);
   expect(another).toBeTruthy();
   expect(another).not.toBe(first);
+});
+
+it("keeps the next comment after reopening while a post is still going out", async () => {
+  let posted!: () => void;
+  host.answers = [
+    new Promise<{ readonly _tag: string }>((resolve) => {
+      posted = () => resolve(AsyncResult.success(undefined));
+    }),
+  ];
+  await open(commentForm);
+  await write("First");
+  await post();
+  await act(() => renderer!.unmount());
+  await open(commentForm);
+  await write("Second");
+  await act(async () => posted());
+  expect(renderer!.root.findByType("textarea").props.value).toBe("Second");
+  await write("");
 });
 
 it("submits a review again under the id it had when its answer was lost", async () => {
@@ -252,4 +272,47 @@ it("reviews the commit its line comments were written on, unless the host refuse
     "after-push",
   ]);
   store.clear(key);
+});
+
+it.each([
+  ["a push", "second", "trunk"],
+  ["a different base branch", "first", "release"],
+])("requires a fresh approval after %s while keeping the review text", async (_, head, base) => {
+  const form = (headSha: string, baseBranch: string) => (
+    <PullRequestReviewForm
+      environmentId={environmentId}
+      reference={reference}
+      headSha={headSha}
+      baseBranch={baseBranch}
+      onRefused={() => {}}
+      verdicts={["comment", "approve"]}
+      requestChangesSummaryRequired={false}
+      textareaRef={{ current: null }}
+      pending={false}
+      onPendingChange={() => {}}
+      onSubmitted={() => {}}
+    />
+  );
+  const approve = () =>
+    act(() => {
+      renderer!.root
+        .find((node) => typeof node.props.onValueChange === "function")
+        .props.onValueChange("approve");
+    });
+  await open(form("first", "trunk"));
+  host.answers = [AsyncResult.success(undefined), AsyncResult.success(undefined)];
+  await write("Checked these lines");
+  await approve();
+  await act(() => renderer!.update(form(head, base)));
+  await post();
+  expect(host.posts).toHaveLength(0);
+  expect(renderer!.root.findByType("textarea").props.value).toBe("Checked these lines");
+
+  await approve();
+  await post();
+  expect(host.posts[0]?.input).toMatchObject({ verdict: "approve", headSha: head });
+  // The composer stays mounted. The next review must not repeat a previous approval.
+  await write("One more question");
+  await post();
+  expect(host.posts[1]?.input).toMatchObject({ verdict: "comment", body: "One more question" });
 });

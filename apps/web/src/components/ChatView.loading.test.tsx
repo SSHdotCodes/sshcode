@@ -175,7 +175,7 @@ it("speaks of a worktree only when the chat has one", async () => {
   expect(timeline.props.isPreparingWorktree).toBe(false);
 });
 
-// Last: every later chat view starts from the height measured here.
+// Keep the measurement tests last: later chat views start from the last measured height.
 it("opens the window's first chat above the composer, not behind it", async () => {
   timeline.insets = [];
   const measure = vi
@@ -186,4 +186,30 @@ it("opens the window's first chat above the composer, not behind it", async () =
   await show(idle);
   measure.mockRestore();
   expect([...new Set(timeline.insets)]).toEqual([172]);
+});
+
+it("shows comparison replies without reserving the previous draft's full-height composer", async () => {
+  const measure = vi
+    .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+    .mockImplementation(function (this: HTMLElement) {
+      return new DOMRect(0, 0, 500, this.dataset.chatComposerOverlay === "true" ? 748 : 0);
+    });
+  await show(idle);
+  measure.mockRestore();
+  expect(timeline.props.contentInsetEndAdjustment).toBe(748);
+  await act(async () => root.render(null));
+  timeline.insets = [];
+  await act(async () =>
+    root.render(
+      <RouterContextProvider router={router}>
+        <ChatView
+          routeKind="server"
+          environmentId={idle.environmentId}
+          threadId={idle.id}
+          comparisonColumn
+        />
+      </RouterContextProvider>,
+    ),
+  );
+  expect([...new Set(timeline.insets)]).toEqual([0]);
 });

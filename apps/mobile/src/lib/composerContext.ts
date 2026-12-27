@@ -66,6 +66,12 @@ export function composerMentionPath(source: string, context?: OrchestrationMessa
   return token?.type === "mention" && token.source === source ? token.value : null;
 }
 
+/** A draft with no written message is named for its attachments. */
+export function attachmentOnlyTitle(count: number, photosOnly: boolean): string {
+  if (photosOnly) return count === 1 ? "1 photo" : `${count} photos`;
+  return count === 1 ? "1 attachment" : `${count} attachments`;
+}
+
 export interface ComposerDocumentAttachment {
   readonly attachmentId: string;
   readonly name: string;

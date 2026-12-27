@@ -112,6 +112,7 @@ export function useProjectScriptSettings(
           input: {
             patch: project
               ? {
+                  projectSettingsOverrideKeys: ["defaultProjectScripts"],
                   projectSettingsOverrides: {
                     [project.id]:
                       nextScripts === null
@@ -128,6 +129,8 @@ export function useProjectScriptSettings(
           },
         });
         if (result._tag === "Failure") return reportScriptFailure(result);
+        // Editing one action omits an untouched shortcut. Clearing it sends null.
+        if (scriptId !== undefined && keybinding === undefined) continue;
         const changedIds = scriptId
           ? [scriptId]
           : current

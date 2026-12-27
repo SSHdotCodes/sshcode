@@ -13,7 +13,22 @@ import { HttpServer, HttpServerRequest } from "effect/http";
 
 import { assetFileResponse } from "../http.ts";
 import { keepIdleTunnelConnections } from "../httpResponseErrorGuard.ts";
-import { openMediaFile } from "./MediaFile.ts";
+import { openMediaFile, readMediaFileBytes } from "./MediaFile.ts";
+
+it.effect("never returns the remaining prefix of a picture as the complete question image", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const dir = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const source = path.join(dir, "chart.png");
+    yield* fs.writeFileString(source, "header and image");
+    const file = yield* openMediaFile(source);
+    if (!file) return yield* Effect.die("not opened");
+    yield* fs.truncate(source, 6);
+    const error = yield* readMediaFileBytes(source, file).pipe(Effect.flip);
+    expect(error._tag).toBe("MediaFileReadError");
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 const layerTest = Layer.mergeAll(
   NodeHttpServer.layer(() => keepIdleTunnelConnections(NodeHttp.createServer()), {

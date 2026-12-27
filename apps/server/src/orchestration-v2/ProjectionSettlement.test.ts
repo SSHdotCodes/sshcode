@@ -1,12 +1,14 @@
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { makeLocalFileTracer } from "@t3tools/shared/observability";
 import * as FileSystem from "effect/FileSystem";
 import {
   EventId,
   MessageId,
   NodeId,
   type OrchestrationV2AppThread,
+  type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
   ProjectId,
   ProviderDriverKind,
@@ -26,6 +28,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 
+import * as Observability from "../observability/Observability.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { isAutoSettlementCandidate, resolveAutoSettlementAt } from "./ThreadSettlementService.ts";
@@ -74,6 +77,46 @@ const createThread = Effect.fn(function* (
     occurredAt: old,
     payload: thread,
   });
+  return threadId;
+});
+
+const createProviderThread = Effect.fn(function* (
+  threadId: ThreadId,
+  id: string,
+  overrides: Partial<OrchestrationV2ProviderThread> = {},
+) {
+  const store = yield* ProjectionStore.ProjectionStoreV2;
+  yield* store.apply({
+    id: EventId.make(`event:${id}`),
+    type: "provider-thread.updated",
+    threadId,
+    occurredAt: old,
+    payload: {
+      id: ProviderThreadId.make(id),
+      appThreadId: threadId,
+      ownerNodeId: null,
+      driver: ProviderDriverKind.make("codex"),
+      providerInstanceId,
+      providerSessionId: null,
+      nativeThreadRef: null,
+      nativeConversationHeadRef: null,
+      status: "idle",
+      firstRunOrdinal: null,
+      lastRunOrdinal: null,
+      handoffIds: [],
+      forkedFrom: null,
+      createdAt: old,
+      updatedAt: old,
+      ...overrides,
+    },
+  });
+});
+
+/** A chat whose agent record is there. Without one a message needs the whole history. */
+const createStartedThread = Effect.fn(function* (name: string) {
+  const id = `provider-thread:${name}`;
+  const threadId = yield* createThread(name, { activeProviderThreadId: ProviderThreadId.make(id) });
+  yield* createProviderThread(threadId, id);
   return threadId;
 });
 
@@ -285,29 +328,8 @@ it.effect.each([
       yield* createRun(rolledBack, "completed", 2);
       const roster = yield* createThread("provider-roster");
       yield* createRun(roster);
-      yield* store.apply({
-        id: EventId.make("event:settlement:roster"),
-        type: "provider-thread.updated",
-        threadId: roster,
-        occurredAt: old,
-        payload: {
-          id: ProviderThreadId.make("provider-thread:settlement"),
-          appThreadId: roster,
-          ownerNodeId: null,
-          driver: ProviderDriverKind.make("codex"),
-          providerInstanceId,
-          providerSessionId: null,
-          nativeThreadRef: null,
-          nativeConversationHeadRef: null,
-          status: "idle",
-          firstRunOrdinal: null,
-          lastRunOrdinal: null,
-          handoffIds: [],
-          forkedFrom: null,
-          createdAt: old,
-          updatedAt: old,
-          pendingBackgroundTasks: [{ taskId: "running-task", kind: "subagent" }],
-        },
+      yield* createProviderThread(roster, "provider-thread:settlement", {
+        pendingBackgroundTasks: [{ taskId: "running-task", kind: "subagent" }],
       });
       const candidates = yield* store.getSettlementCandidates();
       const shell = yield* store.getShellSnapshot({ location: "active" });
@@ -603,6 +625,61 @@ it.effect.each([
   }).pipe(Effect.provide(testLayer)),
 );
 
+it.effect.each([
+  ["sql", layerSql],
+  ["memory", ProjectionStore.layerMemory],
+] as const)("%s: read just the changed chat rows, including ones that settled", ([, testLayer]) =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const settled = yield* createThread("finished", { settledOverride: "settled", settledAt: old });
+    yield* createRun(settled);
+    const busy = yield* createThread("busy");
+    yield* createRun(busy, "running");
+    yield* createRun(yield* createThread("other"), "running");
+    const archived = yield* createThread("archived", { archivedAt: old });
+    const changed = yield* store.getShellSnapshot({
+      location: "active",
+      threadIds: [settled, busy, busy, archived, ThreadId.make("missing")],
+    });
+    assert.deepEqual(changed.archivedThreads, []);
+    assert.sameDeepMembers(
+      [...changed.threads],
+      [yield* store.getThreadShell(settled), yield* store.getThreadShell(busy)],
+    );
+    assert.deepEqual((yield* store.getShellSnapshot({ threadIds: [] })).threads, []);
+  }).pipe(Effect.provide(testLayer)),
+);
+
+it.effect("a quick refresh of changed chat rows writes nothing to the local trace", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const id = yield* createThread("refresh");
+    yield* createRun(id, "running");
+    const written: string[] = [];
+    const tracer = yield* makeLocalFileTracer({
+      filePath: "unused",
+      maxBytes: 1024,
+      maxFiles: 1,
+      batchWindowMs: 10_000,
+      sink: {
+        filePath: "unused",
+        push: (record) => {
+          if (record.type === "effect-span") written.push(record.name);
+        },
+        flush: Effect.void,
+        close: () => Effect.void,
+      },
+      routineSpanNames: Observability.ROUTINE_TRACE_SPANS,
+      routineSpanMinDurationMs: Observability.ROUTINE_TRACE_SPAN_MIN_DURATION_MS,
+    });
+    const snapshot = yield* store
+      .getShellSnapshot({ location: "active", threadIds: [id] })
+      .pipe(Effect.withTracer(tracer));
+    assert.equal(snapshot.threads[0]?.id, id);
+    assert.deepEqual(written, []);
+  }).pipe(Effect.provide(Layer.merge(layerSql, NodeServices.layer))),
+);
+
 it.effect(
   "reads settlement candidates and thread metadata without loading historical or archived payloads",
   () =>
@@ -722,7 +799,7 @@ it.effect(
     Effect.gen(function* () {
       const store = yield* ProjectionStore.ProjectionStoreV2;
       const sql = yield* SqlClient.SqlClient;
-      const threadId = yield* createThread("dispatch-witnesses");
+      const threadId = yield* createStartedThread("dispatch-witnesses");
       const ids: RunId[] = [];
       for (let n = 1; n <= 40; n++) ids.push(yield* createRun(threadId, "completed", n));
       const messageId = MessageId.make("legacy-id");
@@ -763,7 +840,7 @@ it.effect(
         .runs[0]!;
       const attempt = RunAttemptId.make("active-attempt");
       const root = NodeId.make("active-root");
-      const providerThreadId = ProviderThreadId.make("provider-thread");
+      const providerThreadId = ProviderThreadId.make("provider-thread:dispatch-witnesses");
       yield* store.apply({
         id: EventId.make("activate"),
         type: "run.updated",
@@ -1036,7 +1113,7 @@ it.effect("rebuilds a historical dispatch witness after another SQLite connectio
     const database = SqlitePersistence.layerFromPath(filename);
     yield* Effect.gen(function* () {
       const store = yield* ProjectionStore.ProjectionStoreV2;
-      const threadId = yield* createThread("external-writer");
+      const threadId = yield* createStartedThread("external-writer");
       const first = yield* createRun(threadId);
       for (let ordinal = 2; ordinal <= 40; ordinal++)
         yield* createRun(threadId, "completed", ordinal);

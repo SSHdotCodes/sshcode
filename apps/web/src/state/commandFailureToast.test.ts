@@ -1,3 +1,4 @@
+import { CONNECTION_DROPPED_MESSAGE } from "@t3tools/client-runtime/errors";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { beforeEach, expect, it, vi } from "vite-plus/test";
@@ -17,6 +18,19 @@ it("shows the title with the server's reason", () => {
     title: "Could not X",
     description: "Plan is out.",
   });
+});
+
+it("does not claim the model change failed when the computer lost the reply", () => {
+  toastCommandFailure(
+    AsyncResult.failure(Cause.fail(new Error(CONNECTION_DROPPED_MESSAGE))),
+    "Could not change the model",
+  );
+  expect(add).toHaveBeenCalledWith(
+    expect.objectContaining({
+      title: "That may not have gone through",
+      description: `${CONNECTION_DROPPED_MESSAGE} Check before trying again.`,
+    }),
+  );
 });
 
 it("says nothing for a success or an action its own caller cancelled", () => {

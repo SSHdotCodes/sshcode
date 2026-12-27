@@ -37,6 +37,7 @@ import {
   type ProviderInstanceEntry,
 } from "../../providerInstances";
 import { usePrimaryEnvironmentId } from "../../state/environments";
+import { isRuntimeModelDefaultAlias } from "../../providerModels";
 import { serverEnvironment } from "../../state/server";
 import {
   ComposerControl,
@@ -86,6 +87,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   activeModelOptions?: ReadonlyArray<ProviderOptionSelection> | undefined;
   /** The chat the pick is for and whether new chats balance accounts; see `ModelPickerContent`. */
   accountSession?: "new" | "running" | undefined;
+  usedInstanceIds?: ReadonlyArray<string> | undefined;
   balanceAccounts?: boolean | undefined;
   accountPinned?: boolean | undefined;
   /**
@@ -99,6 +101,8 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   autoSelected?: boolean | undefined;
   /** How Auto started this running chat: tags its model and heads the menu. */
   autoMenu?: AutoModelMenu | null | undefined;
+  /** Whether the model still wears Auto's tag: only until the chat's second prompt. */
+  autoTag?: boolean | undefined;
   /** Receives the trigger, for the suggestion the composer anchors to it. Keep it stable. */
   onAutoModelAnchor?: (anchor: HTMLButtonElement | null) => void;
   /** The effort shown after the model name on the trigger. */
@@ -141,9 +145,13 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
       options: selectedInstanceOptions,
     }) ??
     retainedModelDisplay(activeInstanceId, props.model, selectedInstanceOptions) ??
-    (activeEntry?.driverKind === "opencode" || activeEntry?.driverKind === "antigravity"
-      ? undefined
-      : selectedInstanceOptions[0]);
+    (props.accountSession &&
+    props.model &&
+    !(activeEntry && isRuntimeModelDefaultAlias(activeEntry.driverKind, props.model))
+      ? { slug: props.model, name: props.model, isUnavailable: true }
+      : activeEntry?.driverKind === "opencode" || activeEntry?.driverKind === "antigravity"
+        ? undefined
+        : selectedInstanceOptions[0]);
   // Comparing names its own models, so Auto steps aside until the comparison closes.
   const autoShown =
     onSelectAuto !== undefined &&
@@ -154,6 +162,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     props.selectedModels === undefined && props.triggerLabel === undefined && !autoShown
       ? (props.autoMenu ?? null)
       : null;
+  const autoTag = props.autoTag === true && autoMenu?.onPick === true;
   const triggerTitle = autoShown
     ? AUTO_MODEL_LABEL
     : selectedModel
@@ -259,7 +268,16 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
       props.onToggleModel(instanceId, model, options);
       return;
     }
-    props.onInstanceModelChange(instanceId, model, options, accountPick, effort);
+    // Picking the current row can just be the first step to changing its effort.
+    // An empty list keeps Default even when another chat remembered options.
+    const sameModel = !autoShown && instanceId === activeInstanceId && model === props.model;
+    props.onInstanceModelChange(
+      instanceId,
+      model,
+      options ?? (sameModel ? (props.activeModelOptions ?? []) : undefined),
+      accountPick,
+      effort,
+    );
     if (!showReasoningColumn) setIsMenuOpen(false);
   };
 
@@ -298,7 +316,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     ? `Compare: ${selectedEntries.map((selection) => selection.label).join(", ") || "choose models"}`
     : undefined;
   const effortLabel = effort ? `Effort: ${effort.label}` : null;
-  const triggerDetail = [effortLabel, autoMenu?.onPick ? "picked by Auto" : null].filter(
+  const triggerDetail = [effortLabel, autoTag ? "picked by Auto" : null].filter(
     (part) => part !== null,
   );
   const fullTriggerLabel = effortLabel ? `${triggerLabel} · ${effortLabel}` : triggerLabel;
@@ -421,7 +439,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
               <TooltipPopup side="top">{effortLabel}</TooltipPopup>
             </Tooltip>
           ) : null}
-          {autoMenu?.onPick ? (
+          {autoTag ? (
             <Tooltip>
               <TooltipTrigger render={<QuietTag aria-hidden="true" data-auto-model-tag="true" />}>
                 {AUTO_MODEL_LABEL}
@@ -507,6 +525,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
             : {})}
           activeModelOptions={props.activeModelOptions}
           accountSession={props.accountSession}
+          usedInstanceIds={props.usedInstanceIds}
           balanceAccounts={props.balanceAccounts}
           accountPinned={props.accountPinned}
           {...(showReasoningColumn ? { reasoningColumn: props.reasoningColumn } : {})}

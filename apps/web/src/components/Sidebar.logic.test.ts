@@ -48,9 +48,11 @@ import {
   resolveSidebarThreadStatus,
   resolveSidebarDisplayStatus,
   resolveCollapsedGroupStatus,
+  resolveSidebarHoverFailureText,
+  resolveSidebarInputStatusLabel,
   resolveSidebarV2TopStatus,
+  isSidebarUsageLimitReset,
   resolveThreadLastVisitedAt,
-  resolveThreadRowClassName,
   resolveThreadStatusPill,
   resolveWorkingStartedAt,
   pullRequestMatchesSearchQuery,
@@ -75,7 +77,6 @@ import {
   holdSidebarOrder,
   sidebarSessionNeedsYou,
   sortSidebarV2ProjectGroups,
-  shouldCreateNewThreadInCurrentProject,
   nextThreadKeyAfterPark,
   shouldNavigateAfterThreadPark,
   THREAD_JUMP_HINT_SHOW_DELAY_MS,
@@ -91,7 +92,6 @@ import {
   statusSlotIdentity,
   pausableListeners,
 } from "./Sidebar.logic";
-import { sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
 import {
   CommandId,
   EnvironmentId,
@@ -99,6 +99,8 @@ import {
   ProjectId,
   ProviderInstanceId,
   RunId,
+  RuntimeRequestId,
+  SECRET_REQUEST_TURN_ITEM_ID_PREFIX,
   ThreadId,
 } from "@t3tools/contracts";
 
@@ -377,6 +379,18 @@ describe("sidebar quick filters", () => {
     ]);
   });
 
+  it("keeps a failed attempt out of Unread while the chat retries", () => {
+    const retrying = {
+      ...completed,
+      latestRun: { ...completed.latestRun!, status: "failed" as const },
+      runtime: { ...failed.runtime!, retryAt: "2026-10-26T01:02:00.000Z" },
+    };
+    expect(filterSidebarThreads([retrying], "unread", {}).unreadCount).toBe(0);
+    expect(
+      filterSidebarThreads([{ ...retrying, runtime: failed.runtime }], "unread", {}).unreadCount,
+    ).toBe(1);
+  });
+
   it("stops counting a failure once the chat has been opened, and keeps its label", () => {
     const failedAt = "2026-10-26T01:00:00.000Z";
     const run = {
@@ -465,6 +479,25 @@ describe("sidebar quick filters", () => {
     ).toEqual([legacy]);
   });
 
+  it("looks up a local visit only for a chat missing the server's read mark", () => {
+    let lookups = 0;
+    const visits = {
+      get [`${completed.environmentId}:${completed.id}`]() {
+        lookups++;
+        return "2026-10-25T00:00:00.000Z";
+      },
+    };
+    const legacy = { ...completed };
+    delete legacy.lastVisitedAt;
+    expect(filterSidebarThreads([completed], "unread", visits).unreadCount).toBe(1);
+    expect(
+      filterSidebarThreads([{ ...completed, lastVisitedAt: null }], "unread", visits).unreadCount,
+    ).toBe(0);
+    expect(lookups).toBe(0);
+    expect(filterSidebarThreads([legacy], "unread", visits).unreadCount).toBe(1);
+    expect(lookups).toBe(1);
+  });
+
   it("retains the Discord layout's assistant-message unread semantics", () => {
     const message = {
       id: "summary" as NonNullable<Thread["source"]["latestVisibleMessage"]>["id"],
@@ -499,7 +532,7 @@ describe("sidebar quick filters", () => {
       hasPendingApprovals: index % 100 === 0,
     }));
     const result = filterSidebarThreads(many, "needs-you", {});
-    expect(result.unreadCount).toBe(1_200);
+    expect(result.unreadCount).toBe(612);
     expect(result.needsYouCount).toBe(12);
     expect(result.threads.map((thread) => thread.id)).toEqual(
       Array.from({ length: 12 }, (_, index) => `thread-${index * 100}`),
@@ -508,6 +541,23 @@ describe("sidebar quick filters", () => {
       threads: [],
       unreadCount: 0,
       needsYouCount: 0,
+    });
+  });
+
+  it("clears Unread for quiet settled chats while keeping settled chats with live requests", () => {
+    const quietSettled = { ...completed, settledOverride: "settled" as const };
+    const busySettled = {
+      ...completed,
+      id: ThreadId.make("settled-approval"),
+      settledOverride: "settled" as const,
+      hasPendingApprovals: true,
+    };
+    expect(sidebarThreadIsUnread(quietSettled, undefined)).toBe(false);
+    expect(sidebarThreadIsUnread(busySettled, undefined)).toBe(true);
+    expect(filterSidebarThreads([completed, quietSettled, busySettled], "unread", {})).toEqual({
+      threads: [completed, busySettled],
+      unreadCount: 2,
+      needsYouCount: 1,
     });
   });
 });
@@ -1630,6 +1680,16 @@ describe("resolveThreadStatusPill", () => {
     expect(resolveThreadStatusPill({ thread: { ...baseThread, runtime: failed } })).toBeNull();
     expect(
       resolveThreadStatusPill({
+        thread: {
+          ...baseThread,
+          runtime: failed,
+          latestRun: { ...makeLatestRun(), status: "failed" },
+          lastVisitedAt: "2026-03-09T10:04:00.000Z",
+        },
+      }),
+    ).toBeNull();
+    expect(
+      resolveThreadStatusPill({
         thread: { ...baseThread, runtime: { ...failed, retryAt: "2026-03-09T10:05:00.000Z" } },
       }),
     ).toMatchObject({ label: "Working" });
@@ -1720,6 +1780,17 @@ describe("resolveThreadStatusPill", () => {
   });
 
   it("shows plan ready when a settled plan turn has a proposed plan ready for follow-up", () => {
+    expect(
+      resolveThreadStatusPill({
+        thread: {
+          ...baseThread,
+          hasActionableProposedPlan: true,
+          latestRun: makeLatestRun(),
+          runtime: { ...baseThread.runtime, status: "idle", activeRunId: null },
+          pendingBackgroundTasks: [{ taskId: "watch", kind: "monitor" }],
+        },
+      }),
+    ).toMatchObject({ label: "Plan Ready" });
     expect(
       resolveThreadStatusPill({
         thread: {
@@ -1933,6 +2004,7 @@ describe("getFallbackThreadIdAfterDelete", () => {
       ],
       deletedThreadId: ThreadId.make("thread-active"),
       sortOrder: "created_at",
+      now: "2026-03-10T00:00:00.000Z",
     });
 
     expect(fallbackThreadId).toBe(ThreadId.make("thread-newest"));
@@ -1963,6 +2035,7 @@ describe("getFallbackThreadIdAfterDelete", () => {
       deletedThreadId: ThreadId.make("thread-active"),
       deletedThreadIds: new Set([ThreadId.make("thread-active"), ThreadId.make("thread-newest")]),
       sortOrder: "created_at",
+      now: "2026-03-10T00:00:00.000Z",
     });
 
     expect(fallbackThreadId).toBe(ThreadId.make("thread-next"));
@@ -2012,6 +2085,7 @@ describe("getFallbackThreadIdAfterDelete", () => {
       ],
       deletedThreadId: rootId,
       sortOrder: "created_at",
+      now: "2026-03-10T00:00:00.000Z",
     });
 
     expect(fallbackThreadId).toBe(ThreadId.make("thread-sibling"));
@@ -2041,6 +2115,7 @@ describe("getFallbackThreadIdAfterDelete", () => {
         threads,
         deletedThreadId: deletedId,
         sortOrder: "created_at",
+        now: "2026-03-10T00:00:00.000Z",
       }),
     ).toBe(leadId);
   });
@@ -2071,9 +2146,48 @@ describe("getFallbackThreadIdAfterDelete", () => {
       ],
       deletedThreadId: rootId,
       sortOrder: "created_at",
+      now: "2026-03-10T00:00:00.000Z",
     });
 
     expect(fallbackThreadId).toBe(forkId);
+  });
+
+  it("goes to the newest chat still in the list, not to one put away", () => {
+    const deleted = makeThread({ id: ThreadId.make("deleted") });
+    const inList = makeThread({
+      id: ThreadId.make("in-list"),
+      createdAt: "2026-03-09T09:00:00.000Z",
+    });
+    const awake = makeThread({
+      id: ThreadId.make("awake-again"),
+      createdAt: "2026-03-09T08:00:00.000Z",
+      snoozedUntil: "2026-03-09T12:00:00.000Z",
+    });
+    const newer = { createdAt: "2026-03-09T11:00:00.000Z" };
+    const putAway = [
+      makeThread({ ...newer, id: ThreadId.make("settled"), settledOverride: "settled" }),
+      makeThread({
+        ...newer,
+        id: ThreadId.make("snoozed"),
+        snoozedUntil: "2026-03-11T00:00:00.000Z",
+      }),
+      makeThread({
+        ...newer,
+        id: ThreadId.make("archived"),
+        archivedAt: "2026-03-09T12:00:00.000Z",
+      }),
+    ];
+    const after = (threads: ReadonlyArray<Thread>) =>
+      getFallbackThreadIdAfterDelete({
+        threads: [deleted, ...threads],
+        deletedThreadId: deleted.id,
+        sortOrder: "created_at",
+        now: "2026-03-10T00:00:00.000Z",
+      });
+
+    expect(after([...putAway, awake, inList])).toBe(inList.id);
+    expect(after([...putAway, awake])).toBe(awake.id);
+    expect(after(putAway)).toBeNull();
   });
 });
 describe("sortProjectsForSidebar", () => {
@@ -3224,6 +3338,33 @@ it("keeps archived search rows inside the selected machine and All Chats", () =>
   expect(search("release", "all")).toEqual([]);
 });
 
+it("keeps sidebar hits under the pointer when another computer answers, until release", () => {
+  const local = {
+    environmentId: localEnvironmentId,
+    id: ThreadId.make("same"),
+    title: "Garden plans for spring",
+    createdAt: "2026-10-02T12:00:00.000Z",
+    updatedAt: "2026-10-02T12:00:00.000Z",
+  };
+  const late = {
+    environmentId: EnvironmentId.make("second"),
+    threadId: local.id,
+    projectId: ProjectId.make("p"),
+    title: "Garden plans",
+    source: "user" as const,
+    snippet: "Garden plans",
+    messageId: null,
+    messageCreatedAt: null,
+    archived: true,
+    activityAt: "2026-10-03T12:00:00.000Z",
+  };
+  const input = { query: "garden plans", known: [local], matches: [late] };
+  const held = { ...input, heldKeys: [`${local.environmentId}:${local.id}`] };
+  expect(rankSidebarSearchResults(held)).toEqual([local, late]);
+  expect(rankSidebarSearchResults({ ...held, known: [] })).toEqual([late]);
+  expect(rankSidebarSearchResults(input)).toEqual([late, local]);
+});
+
 it("puts a live chat above the loaded archived chat it moved from", () => {
   const tower = EnvironmentId.make("tower");
   const chat = (
@@ -3278,13 +3419,13 @@ it("merges loaded chats and archived matches by topic, then by the row activity"
     pinnedAt: "2026-11-27T12:00:00.000Z",
   });
   const known = [
-    chat("pinned-old-title", "Review and Fix BetterWright Issues", "2026-10-20T12:00:00.000Z"),
+    chat("pinned-old-title", "Review and Fix SilverBridge Issues", "2026-10-20T12:00:00.000Z"),
     chat("newer-mention", "Release notes", "2026-11-27T11:51:00.000Z"),
     chat(
       "wanted",
-      "Review Pi Prompt Parts Change",
+      "Review Pi Prompt Layout Change",
       "2026-11-25T12:00:00.000Z",
-      "/work/https-github-com-betterwright-betterwright",
+      "/work/https-github-com-silverbridge-silverbridge",
     ),
   ];
   const matches = [
@@ -3296,12 +3437,12 @@ it("merges loaded chats and archived matches by topic, then by the row activity"
     threadId: ThreadId.make(String(id)),
     projectId: ProjectId.make("p"),
     source: "user" as const,
-    snippet: "BetterWright",
+    snippet: "SilverBridge",
     messageCreatedAt: null,
     about: Boolean(about),
     activityAt: String(activityAt),
   }));
-  const result = rankSidebarSearchResults({ query: "betterwright", known, matches });
+  const result = rankSidebarSearchResults({ query: "silverbridge", known, matches });
   expect(result.map((row) => ("id" in row ? row.id : row.threadId))).toEqual([
     "pinned-old-title",
     "wanted",
@@ -3315,13 +3456,13 @@ it("keeps title relevance when merging loaded chats and archived search hits", (
   const known = [
     {
       id: ThreadId.make("mention"),
-      title: "SSHCode megathread",
+      title: "Kitchen megathread",
       activityAt: "2026-12-02T12:00:00.000Z",
       matchStrength: 1,
     },
     {
       id: ThreadId.make("wanted"),
-      title: "Find the Prompt for Bhbench",
+      title: "Find the Prompt for Orbitlab",
       activityAt: "2026-11-25T12:00:00.000Z",
       matchStrength: 3,
     },
@@ -3336,7 +3477,7 @@ it("keeps title relevance when merging loaded chats and archived search hits", (
     {
       environmentId: localEnvironmentId,
       threadId: ThreadId.make("archived"),
-      title: "AI Garden Bot megathread",
+      title: "AI Garden Log megathread",
       archived: true,
       matchStrength: 0,
       activityAt: "2026-12-01T12:00:00.000Z",
@@ -3351,10 +3492,31 @@ it("keeps title relevance when merging loaded chats and archived search hits", (
   }));
   const result = rankSidebarSearchResults({ query: "find black hole prompt", known, matches });
   expect(result.map(({ title }) => title)).toEqual([
-    "Find the Prompt for Bhbench",
-    "SSHCode megathread",
-    "AI Garden Bot megathread",
+    "Find the Prompt for Orbitlab",
+    "Kitchen megathread",
+    "AI Garden Log megathread",
   ]);
+});
+
+it("finds untitled chats displayed as New chat when searching for New chat", () => {
+  const untitled = makeThreadFixture({
+    id: ThreadId.make("untitled"),
+    environmentId: localEnvironmentId,
+    title: "New thread",
+    updatedAt: "2026-12-01T10:00:00.000Z",
+  });
+  const other = makeThreadFixture({
+    id: ThreadId.make("other"),
+    environmentId: localEnvironmentId,
+    title: "Refactor router",
+    updatedAt: "2026-12-01T12:00:00.000Z",
+  });
+  const result = rankSidebarSearchResults({
+    query: "New chat",
+    known: [other, untitled],
+    matches: [],
+  });
+  expect(result.map((entry) => ("id" in entry ? entry.id : entry.threadId))).toEqual(["untitled"]);
 });
 
 describe("removed checkout presentation", () => {
@@ -3578,6 +3740,167 @@ describe("resolveCollapsedGroupStatus", () => {
     expect(
       resolveCollapsedGroupStatus([seenFailure], {}, Date.parse("2026-03-09T12:00:00.000Z")),
     ).toBeNull();
+  });
+  it("labels a collapsed limited group as Limit reset once its reset time has passed", () => {
+    const resetLimited = {
+      ...base,
+      id: ThreadId.make("limited-reset"),
+      latestRun: {
+        ...makeLatestRun({ completedAt: "2026-03-09T11:00:00.000Z" }),
+        status: "failed" as const,
+      },
+      lastVisitedAt: "2026-03-09T10:00:00.000Z",
+      runtime: {
+        ...makeRuntime("failed", "usage_limit"),
+        usageLimitResetAt: "2026-03-09T12:00:00.000Z",
+      },
+    };
+    expect(
+      resolveCollapsedGroupStatus([resetLimited], {}, Date.parse("2026-03-09T11:30:00.000Z"))
+        ?.label,
+    ).toBe("Limited");
+    expect(
+      resolveCollapsedGroupStatus([resetLimited], {}, Date.parse("2026-03-09T12:30:00.000Z"))
+        ?.label,
+    ).toBe("Limit reset");
+  });
+});
+
+describe("sidebar overnight status labels and hover failure text", () => {
+  const base = makeThreadFixture({
+    environmentId: EnvironmentId.make("env-1"),
+    id: ThreadId.make("thread-status"),
+    updatedAt: "2026-03-09T11:00:00.000Z",
+    latestRun: {
+      ...makeLatestRun({ completedAt: "2026-03-09T11:00:00.000Z" }),
+      status: "failed" as const,
+    },
+  });
+
+  it("distinguishes API key and secret requests from general Needs you questions", () => {
+    expect(
+      resolveSidebarInputStatusLabel({
+        source: {
+          pendingRuntimeRequest: {
+            id: RuntimeRequestId.make(`${SECRET_REQUEST_TURN_ITEM_ID_PREFIX}api-key:stripe`),
+            kind: "user_input",
+            createdAt: DateTime.makeUnsafe("2026-03-09T11:00:00.000Z"),
+          },
+        },
+      }),
+    ).toBe("API key");
+
+    expect(
+      resolveSidebarInputStatusLabel({
+        source: {
+          pendingRuntimeRequest: {
+            id: RuntimeRequestId.make(`${SECRET_REQUEST_TURN_ITEM_ID_PREFIX}token:gh`),
+            kind: "user_input",
+            createdAt: DateTime.makeUnsafe("2026-03-09T11:00:00.000Z"),
+          },
+        },
+      }),
+    ).toBe("Secret");
+
+    expect(
+      resolveSidebarInputStatusLabel({
+        source: {
+          pendingRuntimeRequest: {
+            id: RuntimeRequestId.make("req-question-1"),
+            kind: "user_input",
+            createdAt: DateTime.makeUnsafe("2026-03-09T11:00:00.000Z"),
+          },
+        },
+      }),
+    ).toBe("Needs you");
+
+    expect(resolveSidebarInputStatusLabel({ source: { pendingRuntimeRequest: null } })).toBe(
+      "Needs you",
+    );
+  });
+
+  it("reports when a usage limit reset time has passed", () => {
+    const limited = {
+      ...base,
+      runtime: {
+        providerInstanceId: base.modelSelection.instanceId,
+        providerName: "Claude",
+        status: "failed" as const,
+        activeRunId: null,
+        hasPendingBackgroundWork: false,
+        activeSubagentCount: 0,
+        lastError: "Usage limit reached",
+        lastErrorClass: "usage_limit" as const,
+        usageLimitResetAt: "2026-03-09T12:00:00.000Z",
+        updatedAt: "2026-03-09T11:00:00.000Z",
+      },
+    };
+    expect(isSidebarUsageLimitReset(limited, Date.parse("2026-03-09T11:59:00.000Z"))).toBe(false);
+    expect(isSidebarUsageLimitReset(limited, Date.parse("2026-03-09T12:00:00.000Z"))).toBe(true);
+    expect(
+      isSidebarUsageLimitReset(
+        { ...limited, runtime: { ...limited.runtime, usageLimitResetAt: null } },
+        Date.parse("2026-03-09T13:00:00.000Z"),
+      ),
+    ).toBe(false);
+  });
+
+  it("explains the concrete failure reason in the sidebar hover card", () => {
+    const now = Date.parse("2026-03-09T12:30:00.000Z");
+    const makeFailed = (
+      lastError: string | null,
+      lastErrorClass: NonNullable<SidebarThreadSummary["runtime"]>["lastErrorClass"] = null,
+      usageLimitResetAt: string | null = null,
+    ) => ({
+      ...base,
+      runtime: {
+        providerInstanceId: base.modelSelection.instanceId,
+        providerName: "Claude",
+        status: "failed" as const,
+        activeRunId: null,
+        hasPendingBackgroundWork: false,
+        activeSubagentCount: 0,
+        lastError,
+        lastErrorClass,
+        usageLimitResetAt,
+        updatedAt: "2026-03-09T11:00:00.000Z",
+      },
+    });
+
+    expect(resolveSidebarHoverFailureText(makeFailed(null), now)).toBe("");
+    expect(
+      resolveSidebarHoverFailureText(
+        makeFailed("ENOSPC: no space left on device, write '/tmp/build.tar'", "provider_error"),
+        now,
+      ),
+    ).toBe("Stopped: the disk is full");
+    expect(
+      resolveSidebarHoverFailureText(
+        makeFailed("401 Incorrect API key provided: sk-***.", "authentication_error"),
+        now,
+      ),
+    ).toBe("Stopped: the API key was refused");
+    expect(
+      resolveSidebarHoverFailureText(
+        makeFailed("ECONNRESET: socket hang up", "transport_error"),
+        now,
+      ),
+    ).toBe("Lost the connection to the provider");
+    expect(
+      resolveSidebarHoverFailureText(
+        makeFailed("Usage limit reached", "usage_limit", "2026-03-09T12:00:00.000Z"),
+        now,
+      ),
+    ).toBe("Limit has reset");
+    expect(
+      resolveSidebarHoverFailureText(
+        makeFailed("Usage limit reached", "usage_limit", "2026-03-09T14:00:00.000Z"),
+        now,
+      ),
+    ).toMatch(/^Usage limit · Resets /);
+    expect(
+      resolveSidebarHoverFailureText(makeFailed("Rate limit exceeded", "usage_limit", null), now),
+    ).toBe("Usage limit reached");
   });
 });
 

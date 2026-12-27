@@ -27,8 +27,13 @@ describe("compactDynamicToolOutput", () => {
     ).toBeUndefined();
   });
 
-  it("extracts IDs through the MCP result envelopes used by T3 summaries", () => {
-    const metadata = { threadId: "thread-1", messageId: "message-1" };
+  it("extracts IDs and watch outcomes through the MCP result envelopes used by T3 summaries", () => {
+    const metadata = {
+      threadId: "thread-1",
+      messageId: "message-1",
+      watching: false,
+      state: "merged" as const,
+    };
     const json = JSON.stringify({ ...metadata, response: "Private response body" });
     for (const value of [
       { ...metadata, response: "Private response body" },

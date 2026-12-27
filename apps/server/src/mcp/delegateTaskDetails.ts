@@ -1,7 +1,14 @@
-import type { OrchestratorMcpDelegateTaskResult, RunId, ThreadId } from "@t3tools/contracts";
+import type {
+  OrchestrationV2ProviderFailure,
+  OrchestratorMcpDelegateTaskResult,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts";
 
 /** Long ids the server needs. MCP handlers strip them and the context transfer ids: no tool takes one. */
-export type DelegateTaskDetails = OrchestratorMcpDelegateTaskResult & {
+export type DelegateTaskDetails = Omit<OrchestratorMcpDelegateTaskResult, "failure"> & {
+  /** Whole here and between computers; an agent's answer leaves out what its text says. */
+  readonly failure?: OrchestrationV2ProviderFailure | undefined;
   readonly childThreadId: ThreadId;
   readonly childRunId: RunId | null;
 };
@@ -29,6 +36,24 @@ export const clipSummary = (
   return { text: text.slice(0, read), nextOffset: offset + read };
 };
 
+type TaskFailure = NonNullable<OrchestratorMcpDelegateTaskResult["failure"]>;
+
+/** The failure without what `text` beside it already says, and without a bare protocol number. */
+function agentFailure(
+  { message, summary, code, retryable, ...failure }: TaskFailure,
+  text: string,
+): TaskFailure {
+  const said = (words: string | undefined) => words === undefined || text.includes(words);
+  return {
+    ...failure,
+    ...(said(message) ? {} : { message }),
+    // The report words the next step for an agent; `summary` words it for the person.
+    ...(said(message) || said(summary) ? {} : { summary }),
+    ...(code == null || /^-?\d+$/u.test(code) || said(code) ? {} : { code }),
+    ...(retryable == null ? {} : { retryable }),
+  } as TaskFailure;
+}
+
 export const compactDelegateTaskResult = (
   result: OrchestratorMcpDelegateTaskResult &
     Partial<Pick<DelegateTaskDetails, "childThreadId" | "childRunId">>,
@@ -54,6 +79,7 @@ export const compactDelegateTaskResult = (
   return {
     ...compact,
     summary: text,
+    ...(compact.failure === undefined ? {} : { failure: agentFailure(compact.failure, text) }),
     ...(nextOffset === undefined ? {} : { nextSummaryOffset: nextOffset }),
   };
 };

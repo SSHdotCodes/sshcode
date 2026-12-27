@@ -57,4 +57,27 @@ describe("desktop media download", () => {
     ).rejects.toThrow("too large");
     expect(cancel).toHaveBeenCalledOnce();
   });
+  it.each([
+    { status: 200, type: "video/mp4", length: 2 ** 31 },
+    { status: 200, type: "text/html", length: 1024 },
+    { status: 503, type: "text/plain", length: 1024 },
+  ])(
+    "stops a rejected $type download as soon as the headers arrive",
+    async ({ status, type, length }) => {
+      const cancel = vi.fn();
+      const body = new ReadableStream<Uint8Array>({ cancel });
+      vi.stubGlobal(
+        "fetch",
+        async () =>
+          new Response(body, {
+            status,
+            headers: { "content-type": type, "content-length": String(length) },
+          }),
+      );
+      await expect(
+        readBoundedDesktopMedia("https://example.test/clip.mp4", new AbortController().signal),
+      ).rejects.toThrow();
+      expect(cancel).toHaveBeenCalledOnce();
+    },
+  );
 });

@@ -27,6 +27,9 @@ export function clampSnapshotUserTurnLimit(limit?: number): number {
 }
 
 export const OLDER_THREAD_USER_TURN_LIMIT = 20;
+/** Targeted jumps (`throughEntryId`) widen up to the byte budget so a 20k-message chat doesn't take hundreds of round-trips. */
+export const TARGETED_THREAD_USER_TURN_LIMIT = 400;
+export const TARGETED_THREAD_MAX_TURN_ITEMS = 800;
 
 /** An older page leaves out the file list of a turn that changed more files than this. */
 export const THREAD_HISTORY_MAX_CHECKPOINT_FILES = 1_000;
@@ -220,6 +223,7 @@ export function isThreadHistoryUserTurn(item: HistoryRow["item"]): boolean {
  */
 function selectOlderTimelinePage<Row extends HistoryRow>(input: {
   readonly items: ReadonlyArray<Row>;
+  readonly hasMoreBefore?: boolean;
   readonly exclusiveEndIndex: number;
   readonly snapshotSequence: number;
   readonly policy?: ThreadHistoryPagePolicy | undefined;
@@ -243,13 +247,16 @@ function selectOlderTimelinePage<Row extends HistoryRow>(input: {
     : undefined;
   const maxItems =
     turnLimit === undefined ? policy.maxItems : (policy.maxTurnItems ?? policy.maxItems);
+  const rawTurnLimit =
+    turnLimit === undefined
+      ? THREAD_HISTORY_MAX_RAW_TURNS
+      : Math.max(THREAD_HISTORY_MAX_RAW_TURNS, turnLimit);
   for (let index = end - 1; index >= 0; index -= 1) {
     const row = input.items[index]!;
     if (
       selected.length > 0 &&
       (selected.length >= maxItems ||
-        (turnLimit !== undefined &&
-          (userTurns >= turnLimit || rawTurns >= THREAD_HISTORY_MAX_RAW_TURNS)))
+        (turnLimit !== undefined && (userTurns >= turnLimit || rawTurns >= rawTurnLimit)))
     ) {
       break;
     }
@@ -273,7 +280,7 @@ function selectOlderTimelinePage<Row extends HistoryRow>(input: {
           row.sourceThreadId === oldest.sourceThreadId && row.sourceItemId === oldest.sourceItemId,
       )
     : -1;
-  const hasMoreHistory = oldestIndex > 0;
+  const hasMoreHistory = oldestIndex > 0 || (oldestIndex === 0 && input.hasMoreBefore === true);
   const nextCursor =
     hasMoreHistory && oldest
       ? encodeThreadHistoryCursor({
@@ -293,12 +300,15 @@ function selectOlderTimelinePage<Row extends HistoryRow>(input: {
 
 export function selectRecentTimelineWindow<Row extends HistoryRow>(input: {
   readonly items: ReadonlyArray<Row>;
+  /** The caller stopped reading older batches, even if the newest row alone fills a page. */
+  readonly hasMoreBefore?: boolean;
   readonly snapshotSequence: number;
   readonly policy?: ThreadHistoryPagePolicy | undefined;
   readonly rowEncodedBytes?: ((row: Row) => number) | undefined;
 }): SelectTimelinePageResult<Row> {
   return selectOlderTimelinePage({
     items: input.items,
+    hasMoreBefore: input.hasMoreBefore === true,
     exclusiveEndIndex: input.items.length,
     snapshotSequence: input.snapshotSequence,
     ...(input.policy === undefined ? {} : { policy: input.policy }),
@@ -324,6 +334,11 @@ function findCursorIndex(
   return Math.min(cursor.p, items.length);
 }
 
+/** Media links name an item directly. Search results may name its message instead. */
+export function matchesHistoryTarget(row: HistoryRow, id: string): boolean {
+  return row.sourceItemId === id || row.item.id === id || row.item.messageId === id;
+}
+
 /**
  * Older pages allow twice the turns, and a targeted page widens further so it
  * reaches `throughEntryId`. Callers that re-bound a page must reuse this policy
@@ -339,11 +354,10 @@ export function olderHistoryPagePolicy<Row extends HistoryRow>(input: {
     ...THREAD_HISTORY_PAGE_POLICY,
     maxUserTurns: OLDER_THREAD_USER_TURN_LIMIT,
   };
-  if (input.throughEntryId === undefined) return policy;
+  const target = input.throughEntryId;
+  if (target === undefined) return policy;
   const anchorIndex = findCursorIndex(input.items, decodeThreadHistoryCursor(input.cursor));
-  const targetIndex = input.items.findIndex(
-    (row) => (row.item.messageId ?? row.item.id) === input.throughEntryId,
-  );
+  const targetIndex = input.items.findIndex((row) => matchesHistoryTarget(row, target));
   if (targetIndex < 0 || targetIndex >= anchorIndex) return policy;
   return reachingHistoryPagePolicy(policy, input.items.slice(targetIndex, anchorIndex));
 }
@@ -357,14 +371,14 @@ export function reachingHistoryPagePolicy(
   return {
     ...policy,
     maxUserTurns: Math.min(
-      OLDER_THREAD_USER_TURN_LIMIT * 2,
+      TARGETED_THREAD_USER_TURN_LIMIT,
       Math.max(
         OLDER_THREAD_USER_TURN_LIMIT,
         turns + (rows[0] !== undefined && isThreadHistoryUserTurn(rows[0].item) ? 0 : 1),
       ),
     ),
-    maxItems: policy.maxItems * 2,
-    maxTurnItems: (policy.maxTurnItems ?? policy.maxItems) * 2,
+    maxItems: TARGETED_THREAD_MAX_TURN_ITEMS,
+    maxTurnItems: TARGETED_THREAD_MAX_TURN_ITEMS,
   };
 }
 

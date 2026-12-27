@@ -70,6 +70,7 @@ import {
   makeAntigravityUpdateStepsPlans,
   makeAntigravityUserInputResponse,
   normalizeAntigravityPromptUsage,
+  antigravityPlanFile,
   normalizeAntigravityToolCall,
 } from "../../provider/acp/AntigravityProtocol.ts";
 import { isAntigravitySignInRequiredError } from "../../provider/antigravityAuthSupport.ts";
@@ -103,6 +104,7 @@ export interface AntigravityAdapterV2Options {
   readonly mediaSpawner?: AntigravityMediaSpawner;
   readonly instanceId: ProviderInstanceId;
   readonly selfInvocation: SelfInvocation;
+  readonly environment?: NodeJS.ProcessEnv;
   /** Spawns the official agent with the instance's Google profile. */
   readonly makeRuntime: (
     input: Omit<AntigravityAcpRuntimeInput, "spawn" | "childProcessSpawner">,
@@ -428,6 +430,7 @@ export function makeAntigravityAcpAdapterFlavor(
     replyEndsWithUsageUpdate: true,
     toolOutlivesPrompt: antigravityCommandOutlivesPrompt,
     isBackgroundCommand: isAntigravityOpenCommand,
+    wakeOnBackgroundCommandEnd: true,
     // Older agy can lose the final update for a command after end_turn.
     postSettleCommandTimeout: "30 minutes",
     foregroundStdinCommand: (tool) =>
@@ -523,6 +526,7 @@ export function makeAntigravityAcpAdapterFlavor(
     // ask_question sends a generic form message and puts each question in its field title.
     useElicitationFieldTitleAsQuestion: true,
     normalizeToolCall: normalizeAntigravityToolCall,
+    planFile: antigravityPlanFile,
     trackAgentStoppedTools: makeAntigravityStoppedTools,
     extractSubagentUpdate: extractAntigravitySubagentUpdate,
     supportsImagePrompts: true,
@@ -548,6 +552,7 @@ export const makeAntigravityAdapterV2 = Effect.fn("makeAntigravityAdapterV2")(fu
     instanceId: options.instanceId,
     flavor: makeAntigravityAcpAdapterFlavor({ ...options, ...services }),
     selfInvocation: options.selfInvocation,
+    ...(options.environment === undefined ? {} : { environment: options.environment }),
     ...(options.testHooks === undefined ? {} : { testHooks: options.testHooks }),
     ...(options.nativeLogging === undefined ? {} : { nativeLogging: options.nativeLogging }),
     ...(options.continuationRequests === undefined

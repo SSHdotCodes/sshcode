@@ -2,11 +2,14 @@ import {
   EnvironmentId,
   ProjectId,
   DEFAULT_SERVER_SETTINGS,
+  ProviderDriverKind,
   type ServerConfig,
   ProviderInstanceId,
   ScheduledTaskId,
   type ScheduledTask,
 } from "@t3tools/contracts";
+import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts/settings";
+import { getCustomModelOptionsByInstance } from "../../modelSelection";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import type {
@@ -28,11 +31,13 @@ import {
   scheduledTaskModelSelection,
   matchesScheduledTaskScope,
   scheduleFromDraft,
+  mergeTaskDraft,
   taskToDraft,
   missedRunLabel,
   scheduleLabel,
   relativeLabel,
   pastLabel,
+  nextRunLabel,
   onceLabel,
   missingWebhookUrlText,
 } from "./scheduledTasksSettings.logic";
@@ -106,6 +111,14 @@ describe("scheduled task labels", () => {
       clock.mockRestore();
     }
   });
+});
+
+it("distinguishes a due task from a future run while waiting for the next schedule", () => {
+  const now = Date.parse("2026-12-24T22:24:00.000Z");
+  expect(nextRunLabel("2026-12-24T22:21:00.000Z", now)).toBe("Due 3m ago");
+  expect(nextRunLabel("2026-12-24T22:24:00.000Z", now)).toBe("Due now");
+  expect(nextRunLabel("2026-12-24T22:31:00.000Z", now)).toBe("Next run in 7m");
+  expect(nextRunLabel(null, now)).toBe("Not scheduled");
 });
 
 it("never says that a run from this minute is still to come", () => {
@@ -271,6 +284,19 @@ describe("editing scheduled task branch settings", () => {
     expect(taskToDraft(legacyTask).autoModel).toBe(false);
   });
 
+  it("sees no conflict when two windows switch the same limits off", () => {
+    const base = { ...taskToDraft(legacyTask), limitHours: true, intervalDays: new Set([1]) };
+    const here = {
+      ...base,
+      title: "Mine",
+      limitHours: false,
+      intervalDays: new Set([0, 1, 2, 3, 4, 5, 6]),
+    };
+    const { limitHours: _hours, intervalDays: _days, ...there } = base;
+    expect(mergeTaskDraft(base, here, there)).toMatchObject({ title: "Mine", limitHours: false });
+    expect(mergeTaskDraft(base, here, { ...there, baseRef: "other" })).toBeNull();
+  });
+
   it("keeps an omitted origin flag on the local base branch", () => {
     const draft = taskToDraft(legacyTask);
     expect(draft.baseRef).toBe("release");
@@ -380,6 +406,15 @@ describe("scheduled task model defaults", () => {
       },
     ],
   } as unknown as ServerConfig;
+  const options = (value: Pick<ServerConfig, "settings" | "providers">) =>
+    getCustomModelOptionsByInstance(
+      {
+        ...DEFAULT_UNIFIED_SETTINGS,
+        providerInstances: value.settings.providerInstances,
+        providerModelPreferences: value.settings.providerModelPreferences ?? {},
+      },
+      value.providers,
+    );
   const resolve = (
     value: ServerConfig,
     project: { id: typeof projectId; defaultModelSelection?: typeof projectSelection } | null,
@@ -388,7 +423,57 @@ describe("scheduled task model defaults", () => {
       value.settings,
       project,
       deriveProviderInstanceEntries(value.providers),
+      options(value),
     );
+  it("skips hidden defaults on new tasks while keeping the model of a saved task", () => {
+    const instanceId = ProviderInstanceId.make("orchard");
+    const saved = { instanceId, model: "pear", options: [{ id: "effort", value: "high" }] };
+    const entries = deriveProviderInstanceEntries([
+      {
+        ...config.providers[0]!,
+        instanceId,
+        driver: ProviderDriverKind.make("orchard"),
+        displayName: "Orchard",
+        models: [
+          { slug: "pear", name: "Pear", isDefault: true, isCustom: false, capabilities: null },
+          { slug: "plum", name: "Plum", isCustom: false, capabilities: null },
+        ],
+      },
+    ]);
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      defaultModelSelection: saved,
+      providerModelPreferences: { [instanceId]: { hiddenModels: ["pear"], modelOrder: [] } },
+    };
+    const providers = entries.map((entry) => entry.snapshot);
+    const listed = options({ settings, providers });
+    expect(
+      scheduledTaskModelSelection(settings, null, entries, listed, {
+        selection: saved,
+        accountPinned: false,
+      }),
+    ).toEqual(saved);
+    expect(scheduledTaskModelSelection(settings, null, entries, listed)).toEqual({
+      instanceId,
+      model: "plum",
+    });
+    const allHidden = {
+      ...settings,
+      defaultModelSelection: null,
+      providerModelPreferences: {
+        [instanceId]: { hiddenModels: ["pear", "plum"], modelOrder: [] },
+      },
+    };
+    expect(
+      scheduledTaskModelSelection(
+        allHidden,
+        null,
+        entries,
+        options({ settings: allHidden, providers }),
+      ),
+    ).toBeNull();
+  });
+
   it("retains a stored schedule pin when editing while that account is unavailable", () => {
     const selection = {
       instanceId: ProviderInstanceId.make("codex_work"),
@@ -397,13 +482,13 @@ describe("scheduled task model defaults", () => {
     };
     const entries = deriveProviderInstanceEntries(config.providers);
     expect(
-      scheduledTaskModelSelection(config.settings, null, entries, {
+      scheduledTaskModelSelection(config.settings, null, entries, options(config), {
         selection,
         accountPinned: true,
       }),
     ).toEqual(selection);
     expect(
-      scheduledTaskModelSelection(config.settings, null, entries, {
+      scheduledTaskModelSelection(config.settings, null, entries, options(config), {
         selection,
         accountPinned: false,
       }),
@@ -447,6 +532,90 @@ describe("scheduled task model defaults", () => {
       }),
     ).toEqual(environmentSelection);
   });
+  it("keeps the configured effort when the current model is listed by an alias", () => {
+    const provider = config.providers[0]!;
+    const renamed = {
+      ...provider.models[2]!,
+      slug: "renamed",
+      aliases: [environmentSelection.model],
+    };
+    const providers = [{ ...provider, models: [provider.models[1]!, renamed] }];
+    expect(resolve({ ...config, providers }, null)).toEqual({
+      ...environmentSelection,
+      model: "renamed",
+    });
+  });
+
+  it("uses a listed model for a new task after the default disappeared", () => {
+    const { settings, providers } = config;
+    const removed = { instanceId, model: "retired" };
+    expect(
+      resolve({ ...config, settings: { ...settings, defaultModelSelection: removed } }, null),
+    ).toEqual({
+      instanceId,
+      model: "catalog-default",
+    });
+    expect(
+      scheduledTaskModelSelection(
+        settings,
+        null,
+        deriveProviderInstanceEntries(providers),
+        options(config),
+        {
+          selection: removed,
+          accountPinned: false,
+        },
+      ),
+    ).toEqual(removed);
+  });
+
+  it("tracks custom model edits before the provider refreshes", () => {
+    const custom = { instanceId, model: "local" };
+    const settings = { ...config.settings, defaultModelSelection: custom };
+    const providers = [
+      {
+        ...config.providers[0]!,
+        models: [
+          ...config.providers[0]!.models,
+          { slug: "local", name: "Local", isCustom: true, capabilities: null },
+        ],
+      },
+    ];
+    expect(resolve({ ...config, providers, settings }, null)).toEqual({
+      instanceId,
+      model: "catalog-default",
+    });
+    expect(
+      resolve(
+        {
+          ...config,
+          settings: {
+            ...settings,
+            providerInstances: {
+              [instanceId]: {
+                driver: ProviderDriverKind.make("codex"),
+                config: { customModels: ["local"] },
+              },
+            },
+          },
+        },
+        null,
+      ),
+    ).toEqual(custom);
+  });
+
+  it("does not default to the cached models of a broken provider", () => {
+    const working = ProviderInstanceId.make("other");
+    const providers = [
+      { ...config.providers[0]!, status: "error" as const },
+      { ...config.providers[0]!, instanceId: working },
+    ];
+    expect(resolve({ ...config, providers }, null)).toEqual({
+      instanceId: working,
+      model: "catalog-default",
+    });
+  });
+
   it("does not choose an implicit model on a disabled provider", () => {
     expect(
       resolve(
@@ -467,6 +636,18 @@ it("round trips a scheduled message without changing its target workspace intent
   };
   expect(scheduleFromDraft(taskToDraft(task))).toEqual(task.schedule);
   expect(scheduleLabel(task.schedule, "12-hour")).toContain("Once");
+});
+
+it("keeps the exact run time when only the name of a one-time task changes", () => {
+  const schedule = { type: "once" as const, runAt: "2027-01-15T14:30:45.123Z" };
+  const draft = { ...taskToDraft({ ...legacyTask, schedule }), title: "New name" };
+  expect(scheduleFromDraft(draft)).toEqual(schedule);
+
+  const later = "2027-01-15T14:35:00.000Z";
+  expect(scheduleFromDraft({ ...draft, onceAt: scheduledMessageLocalDateTime(later) })).toEqual({
+    type: "once",
+    runAt: later,
+  });
 });
 
 it("computes empty draft one-shot default from the current time rather than module load time", () => {
@@ -495,6 +676,19 @@ describe("finished one-time tasks", () => {
       true,
     );
     expect(isFinishedOnceTask(once(past, { enabled: false }), now)).toBe(true);
+  });
+
+  it("counts a one-time task sent early via Send now as finished before its scheduled time", () => {
+    const future = "2026-11-02T15:00:00.000Z";
+    const sentEarly = once(future, {
+      nextRunAt: null,
+      lastRunStatus: "succeeded",
+      lastRunAt: "2026-10-31T11:55:00.000Z",
+      runCount: 1,
+    });
+    expect(isFinishedOnceTask(sentEarly, now)).toBe(true);
+    // A paused future one-time task that has not run yet is still resumable, so it stays active.
+    expect(isFinishedOnceTask(once(future, { enabled: false, nextRunAt: null }), now)).toBe(false);
   });
 
   it("keeps upcoming, overdue, running and failed ones", () => {
@@ -537,5 +731,21 @@ describe("a new task closed before it was saved", () => {
     });
     keepUnfinishedTask(null);
     expect(createNewTaskDraft("open")).toMatchObject({ title: "", prompt: "" });
+  });
+});
+
+it("shows interval limits and keeps them through an edit", () => {
+  const schedule = {
+    type: "interval",
+    everyMs: 900_000,
+    hours: "22:00-02:00",
+    weekdays: [1, 5],
+  } as const;
+  const draft = taskToDraft({ ...legacyTask, schedule });
+  expect(scheduleFromDraft(draft)).toEqual(schedule);
+  expect(scheduleLabel(schedule, "12-hour")).toBe("Every 15 min · Mon, Fri · 10:00 PM–2:00 AM");
+  expect(scheduleFromDraft({ ...createEmptyDraft("test"), scheduleMode: "interval" })).toEqual({
+    type: "interval",
+    everyMs: 900_000,
   });
 });

@@ -11,6 +11,19 @@ describe("timeline arrivals", () => {
     expect(observe("chat", rows("a", "b", "c"))).toBeNull();
   });
 
+  it("shows a local follow-up immediately and does not fade it in again on acknowledgement", () => {
+    const observe = createTimelineArrivalTracker();
+    const local = { id: "prompt", kind: "message", message: { role: "user", runId: null } };
+    const saved = { ...local, message: { role: "user", runId: "run" } };
+    observe("chat", rows("old"));
+    expect(observe("chat", [...rows("old"), local])).toEqual([]);
+    expect(observe("chat", [...rows("old"), saved, ...rows("reply")])).toEqual(["reply"]);
+    // A prompt arriving from another window still gets its usual entrance.
+    expect(
+      observe("chat", [...rows("old"), saved, ...rows("reply"), { ...saved, id: "remote" }]),
+    ).toEqual(["remote"]);
+  });
+
   it("marks a row appended to an open chat", () => {
     const observe = createTimelineArrivalTracker();
     observe("chat", rows("a", "b"));

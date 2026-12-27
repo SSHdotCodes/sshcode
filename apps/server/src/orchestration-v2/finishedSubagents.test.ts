@@ -89,6 +89,11 @@ it.effect("reads every finished subagent of a lead, also the ones on the other c
       threadId: ThreadId.make("other"),
     });
 
+    // Saved after the clock was set back, so the newer one says it started earlier.
+    yield* chat("clock");
+    yield* record("before", "clock", 12);
+    yield* record("after", "clock", 11);
+
     const found = yield* readFinishedSubagents(sql, lead);
     assert.deepEqual(
       found.map((subagent) => [subagent.title, subagent.childThreadId]),
@@ -96,6 +101,7 @@ it.effect("reads every finished subagent of a lead, also the ones on the other c
         ["on tower", "there"],
         ["woken again", "here"],
         ["a team", "team there"],
+        ["after", "clock"],
       ],
     );
     assert.equal(found[1]?.result, "second answer");

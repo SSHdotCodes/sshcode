@@ -133,6 +133,7 @@ it.layer(SqlitePersistence.layerMemory)("NeedsYou", (it) => {
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const params: Record<keyof typeof NeedsYou.NEEDS_YOU_SQL, ReadonlyArray<unknown>> = {
+        restartLimits: [],
         pendingRequests: [],
         pendingSecrets: [],
         activePlans: [JSON.stringify(["thread-a"])],

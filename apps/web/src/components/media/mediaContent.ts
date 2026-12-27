@@ -8,7 +8,7 @@ export function resolveProtocolRelativeMediaUrl(src: string): string {
 }
 
 /** Reads media only for an explicit save/copy/markup action; remote hosts must allow browser CORS. */
-export async function readMediaBlob(src: string): Promise<Blob> {
+export async function readMediaResponse(src: string): Promise<Response> {
   let response: Response;
   try {
     response = await environmentFetch(src);
@@ -18,12 +18,17 @@ export async function readMediaBlob(src: string): Promise<Blob> {
       { cause },
     );
   }
-  if (!response.ok) throw new Error(`The file could not be fetched (HTTP ${response.status}).`);
-  const blob = await response.blob();
-  if (blob.type.split(";", 1)[0] === "text/html") {
+  const type = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+  if (!response.ok || type === "text/html") {
+    void response.body?.cancel().catch(() => undefined);
+    if (!response.ok) throw new Error(`The file could not be fetched (HTTP ${response.status}).`);
     throw new Error("This link returned a web page instead of media. Open the original URL.");
   }
-  return blob;
+  return response;
+}
+
+export async function readMediaBlob(src: string): Promise<Blob> {
+  return (await readMediaResponse(src)).blob();
 }
 
 /** Downloads the original bytes with their original filename, without changing playback URLs. */

@@ -22,11 +22,16 @@ const chunk = vi.hoisted(() => {
 vi.mock("../lib/lazyWithPreload", async () => {
   const { lazy, Suspense } = await import("react");
   const { CommandDialogPopup } = await import("./ui/command");
+  type Props = { readonly opening: number; readonly returnFocusTarget: Element | null };
   const Dialog = lazy(async () => {
     await chunk.arrived;
     return {
-      default: ({ opening }: { readonly opening: number }) => (
-        <CommandDialogPopup aria-label="Command palette" data-command-palette="true">
+      default: ({ opening, returnFocusTarget }: Props) => (
+        <CommandDialogPopup
+          aria-label="Command palette"
+          data-command-palette="true"
+          finalFocus={() => (returnFocusTarget instanceof HTMLElement ? returnFocusTarget : false)}
+        >
           <input key={opening} aria-label="Search" />
         </CommandDialogPopup>
       ),
@@ -35,7 +40,7 @@ vi.mock("../lib/lazyWithPreload", async () => {
   return {
     lazyWithPreload: () =>
       Object.assign(
-        (props: { readonly opening: number }) => (
+        (props: Props) => (
           <Suspense fallback={null}>
             <Dialog {...props} />
           </Suspense>
@@ -46,6 +51,11 @@ vi.mock("../lib/lazyWithPreload", async () => {
 });
 
 import { openCommandPalette } from "../commandPaletteBus";
+import {
+  registerConfirmDialogHost,
+  requestConfirmDialog,
+  respondToConfirmDialog,
+} from "../confirmDialog";
 import { CommandPalette } from "./CommandPaletteHost";
 
 let root: Root;
@@ -112,11 +122,12 @@ it("keeps the keyboard while the app behind it is not inert yet", async () => {
   expect(container.querySelector("[inert]")).toBeNull();
 });
 
-it("starts with an empty search when it is opened again before it has faded out", async () => {
+it("reopens during a fade with an empty search and the original focus target", async () => {
   // jsdom has no animations, so the closed palette would be gone at once.
   const fading = { finished: new Promise(() => {}), pending: false, playState: "running" };
   Element.prototype.getAnimations = () => [fading as unknown as Animation];
   await act(async () => chunk.arrive());
+  const opener = document.activeElement;
   await act(() => openCommandPalette());
   await settle();
   const search = () => document.querySelector<HTMLInputElement>("[aria-label=Search]");
@@ -131,6 +142,11 @@ it("starts with an empty search when it is opened again before it has faded out"
   expect(search()?.value).toBe("");
   expect(document.activeElement).toBe(search());
   Reflect.deleteProperty(Element.prototype, "getAnimations");
+  await act(() => {
+    search()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  });
+  await settle();
+  expect(document.activeElement).toBe(opener);
 });
 
 it("stays open while its shortcut is held", async () => {
@@ -151,4 +167,26 @@ it("stays open while its shortcut is held", async () => {
   await press(true);
   await settle();
   expect(document.querySelector("[data-command-palette]")).not.toBeNull();
+});
+
+it("waits until an open question is answered, which would lie above it", async () => {
+  await act(async () => chunk.arrive());
+  const unregister = registerConfirmDialogHost();
+  const answer = requestConfirmDialog("Close terminal?");
+  const pressShortcut = () =>
+    act(async () =>
+      document.body.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true }),
+      ),
+    );
+  await pressShortcut();
+  await act(() => openCommandPalette());
+  await settle();
+  expect(document.querySelector("[data-command-palette]")).toBeNull();
+  respondToConfirmDialog(false);
+  expect(await answer).toBe(false);
+  await pressShortcut();
+  await settle();
+  expect(document.querySelector("[data-command-palette]")).not.toBeNull();
+  unregister();
 });

@@ -127,10 +127,7 @@ export function htmlRenderFrameHeight(
   contentHeight?: number,
 ) {
   if (contentHeight !== undefined) {
-    return Math.min(
-      HTML_RENDER_MAX_FIT_HEIGHT,
-      Math.max(HTML_RENDER_MIN_HEIGHT, Math.ceil(contentHeight)),
-    );
+    return clampHtmlRenderFitHeight(contentHeight);
   }
   const heights = reference.heights;
   if (heights === undefined || heights.length === 0) {
@@ -141,6 +138,11 @@ export function htmlRenderFrameHeight(
       ? reference.height
       : HTML_RENDER_MAX_HEIGHT;
   return clampHtmlRenderHeight(Math.min(cap, measuredHeight(heights, width)));
+}
+
+/** Clamps a live page's reported content height to the frame's fit range. */
+export function clampHtmlRenderFitHeight(height: number): number {
+  return Math.min(HTML_RENDER_MAX_FIT_HEIGHT, Math.max(HTML_RENDER_MIN_HEIGHT, Math.ceil(height)));
 }
 
 /** A readable download name: the title without characters file systems reject. */
@@ -305,6 +307,90 @@ export function readHtmlRenderContentHeight(data: unknown): number | undefined {
       ? (params as { height?: unknown }).height
       : undefined;
   return typeof height === "number" && Number.isFinite(height) && height > 0 ? height : undefined;
+}
+
+const GROWTH_PAUSE_MS = 300;
+
+/**
+ * Holds the frame of a page that chases its height: for good once it keeps changing direction, or
+ * until it shrinks or changes width once it keeps growing. A chasing page is quiet while the frame
+ * pauses and grows right after; the second pause is longer, so steady growth cannot match both.
+ */
+export function htmlRenderHeightFollower(): {
+  readonly follow: (reported: number, width: number, apply: (height: number) => void) => void;
+  readonly dispose: () => void;
+} {
+  let previous: number | undefined;
+  let previousWidth: number | undefined;
+  let direction = 0;
+  let flips: number[] = [];
+  let flipHeld = false;
+  let grows: number[] = [];
+  let chases = 0;
+  let resumedAt = -Infinity;
+  let pause: ReturnType<typeof setTimeout> | undefined;
+  return {
+    follow(reported, width, apply) {
+      const now = performance.now();
+      const paused = pause !== undefined;
+      clearTimeout(pause);
+      pause = undefined;
+      if (flipHeld) {
+        apply(previous!);
+        return;
+      }
+      // Changes count as the frame shows them, so a page past the fit cap is never held.
+      const height = clampHtmlRenderFitHeight(reported);
+      const shown = previous ?? height;
+      const next = Math.sign(height - shown);
+      const resized = width !== previousWidth;
+      previousWidth = width;
+      if (next !== 0 && next === -direction) {
+        flips = [...flips.filter((at) => now - at < 1000), now];
+        flipHeld = flips.length >= 4;
+      }
+      if (next !== 0) direction = next;
+      if (flipHeld) {
+        previous = Math.max(height, shown);
+        apply(previous);
+        return;
+      }
+      if (resized || next < 0 || paused) {
+        grows = [];
+        chases = 0;
+      } else if (next > 0) {
+        if (chases === 2) {
+          apply(shown);
+          return;
+        }
+        grows = [...grows.filter((at) => now - at < 2000), now];
+        chases = now - resumedAt <= GROWTH_PAUSE_MS ? chases + 1 : 0;
+        if (chases > 0 || grows.length >= 8) {
+          if (chases < 2) {
+            // @effect-diagnostics-next-line globalTimers:off -- runs in the browser, outside Effect
+            pause = setTimeout(
+              () => {
+                pause = undefined;
+                grows = [];
+                resumedAt = performance.now();
+                previous = height;
+                apply(height);
+              },
+              GROWTH_PAUSE_MS * (chases + 1),
+            );
+          }
+          apply(shown);
+          return;
+        }
+      }
+      previous = height;
+      apply(height);
+    },
+    dispose() {
+      clearTimeout(pause);
+      pause = undefined;
+    },
+  };
 }
 
 /**

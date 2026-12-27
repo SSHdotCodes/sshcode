@@ -97,12 +97,14 @@ export function timelineContentOverflowsViewport(
   return lastBottom > visibleScrollLength;
 }
 
-export interface RememberedTimelinePosition {
-  readonly rowId: string;
-  readonly offsetWithinRow: number;
-  readonly scrollOffset: number;
-  readonly atEnd: boolean;
-}
+export type RememberedTimelinePosition =
+  | { readonly atEnd: true }
+  | {
+      readonly atEnd: false;
+      readonly rowId: string;
+      readonly offsetWithinRow: number;
+      readonly scrollOffset: number;
+    };
 
 interface TimelineDisclosures {
   readonly runs: ReadonlySet<RunId>;
@@ -144,12 +146,6 @@ export function rememberTimelineDisclosures(threadKey: string, disclosures: Time
   rememberTimelineViewState(threadKey, { disclosures });
 }
 
-export function rememberTimelinePosition(
-  threadKey: string,
-  position: RememberedTimelinePosition,
-  liveFollowEnabled: boolean,
-) {
-  rememberTimelineViewState(threadKey, {
-    position: { ...position, atEnd: liveFollowEnabled || position.atEnd },
-  });
+export function rememberTimelinePosition(threadKey: string, position: RememberedTimelinePosition) {
+  rememberTimelineViewState(threadKey, { position });
 }

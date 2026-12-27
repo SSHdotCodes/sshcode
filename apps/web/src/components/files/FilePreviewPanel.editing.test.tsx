@@ -98,12 +98,15 @@ vi.mock("~/state/projects", async (original) => {
     },
   };
 });
-vi.mock("~/state/use-atom-command", () => ({
-  useAtomCommand: (command: unknown) => async (request: unknown) => {
-    if (command === "writeFile") mocks.write(request);
+vi.mock("~/state/use-atom-command", () => {
+  const write = async (request: unknown) => {
+    mocks.write(request);
     return AsyncResult.success({ relativePath: "" });
-  },
-}));
+  };
+  return {
+    useAtomCommand: (command: unknown) => (command === "writeFile" ? write : vi.fn()),
+  };
+});
 
 import { useComposerDraftStore } from "~/composerDraftStore";
 import { setLocalStorageItem } from "~/hooks/useLocalStorage";
@@ -148,6 +151,7 @@ const showAgain = (relativePath: string) =>
           onPendingChange={() => {}}
           selectedFilePending={false}
           workspaceMutationId={null}
+          fileChange={null}
         />
       </AppAtomRegistryProvider>,
     ),
@@ -368,6 +372,35 @@ it("never saves the first part of a long Markdown file over the whole file", asy
   expect(mocks.tasks).toBeDefined();
 });
 
+it.each(["source", "task"])(
+  "protects an agent's update that arrives in the same frame as a %s edit",
+  async (mode) => {
+    setLocalStorageItem("t3code.renderMarkdown", mode === "task", Schema.Boolean);
+    await show("todo.md", { contents: "- [ ] old\n", revision: "before" });
+    await act(async () => {
+      // A read completes before the editor has painted the new contents.
+      appAtomRegistry.set(
+        mocks.readFile as Atom.Writable<unknown>,
+        AsyncResult.success({
+          relativePath: "todo.md",
+          contents: "- [ ] new\n",
+          byteLength: 10,
+          truncated: false,
+          revision: "after",
+        }),
+      );
+      if (mode === "task") mocks.tasks!({ markerOffset: 2, checked: true });
+      else file().onEditChange({ file: { contents: "- [x] old\n" } });
+      window.dispatchEvent(new Event("beforeunload"));
+    });
+    expect(mocks.write).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        input: expect.objectContaining({ contents: "- [x] old\n", ifRevision: "before" }),
+      }),
+    );
+  },
+);
+
 it("goes on with the same editor when the interface turns dark while someone types", async () => {
   await show("notes.ts", { contents: "one\ntwo\n" });
   await typeInFile("one!\ntwo\n");
@@ -399,4 +432,123 @@ it("reads a file that could not be read once more, without closing its panel", a
   reread.mockClear();
   await press("Try again");
   expect(reread).toHaveBeenCalledWith(failing);
+});
+
+it("finds the file that was missing when a link opened, on return to the window", async () => {
+  const focused = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+  let exists = false;
+  mocks.optimisticFile = Atom.make(null);
+  mocks.readFile = Atom.make(() =>
+    exists
+      ? AsyncResult.success({
+          relativePath: "appeared.ts",
+          contents: "restored",
+          byteLength: 8,
+          truncated: false,
+        })
+      : AsyncResult.failure(
+          Cause.fail(
+            new ProjectReadFileError({
+              cwd: "/repo",
+              relativePath: "appeared.ts",
+              failure: "operation_failed",
+              operation: "realpath-target",
+            } as ConstructorParameters<typeof ProjectReadFileError>[0]),
+          ),
+        ),
+  );
+  try {
+    await showAgain("appeared.ts");
+    expect(container.querySelector('[role="alert"]')).not.toBeNull();
+    exists = true;
+    focused.mockReturnValue(true);
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(file().file.contents).toBe("restored");
+  } finally {
+    focused.mockRestore();
+  }
+});
+
+it("shows a plain no-preview state for binary workspace files instead of a broken-link alert", async () => {
+  mocks.optimisticFile = Atom.make(null);
+  mocks.readFile = Atom.make(
+    AsyncResult.failure(
+      Cause.fail(
+        new ProjectReadFileError({
+          cwd: "/repo",
+          relativePath: "archives/bundle.zip",
+          failure: "binary_file",
+          resolvedPath: "/repo/archives/bundle.zip",
+        } as ConstructorParameters<typeof ProjectReadFileError>[0]),
+      ),
+    ),
+  );
+  await showAgain("archives/bundle.zip");
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+  expect(container.textContent).toContain("No preview for this file");
+  expect(container.textContent).not.toContain("Check the link's path");
+  expect(container.textContent).not.toContain("Try again");
+});
+
+it("stops offering the previous text when an agent replaces the file with binary data", async () => {
+  const relativePath = "report.log";
+  await show(relativePath, { contents: "previous text", truncated: true, byteLength: 2_000_000 });
+  expect(container.textContent).toContain("Preview limited");
+  const atom = mocks.readFile as Atom.Writable<AsyncResult.AsyncResult<unknown, unknown>>;
+  const binary = new ProjectReadFileError({ cwd: "/repo", relativePath, failure: "binary_file" });
+  const replace = () =>
+    act(async () =>
+      appAtomRegistry.set(
+        atom,
+        AsyncResult.failureWithPrevious(Cause.fail(binary), {
+          previous: Option.some(appAtomRegistry.get(atom)),
+        }),
+      ),
+    );
+  await replace();
+  expect(container.textContent).toContain("No preview for this file");
+  expect(container.textContent).not.toContain("Preview limited");
+  await changeOnDisk(relativePath, "text again");
+  const copy = () => container.querySelector('button[aria-label="Copy contents"]');
+  expect(copy()).not.toBeNull();
+  await replace();
+  expect(copy()).toBeNull();
+  expect(container.querySelector('button[aria-label*="word wrap" i]')).toBeNull();
+});
+
+it("rereads a binary file when returning to find an agent has replaced it with text", async () => {
+  const focused = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+  const relativePath = "output.log";
+  const binary = new ProjectReadFileError({ cwd: "/repo", relativePath, failure: "binary_file" });
+  let ready = false;
+  mocks.optimisticFile = Atom.make(null);
+  mocks.readFile = Atom.make(() =>
+    ready
+      ? AsyncResult.success({ relativePath, contents: "ready", byteLength: 5, truncated: false })
+      : AsyncResult.failure(Cause.fail(binary)),
+  );
+  try {
+    await showAgain(relativePath);
+    expect(container.textContent).toContain("No preview for this file");
+    ready = true;
+    focused.mockReturnValue(true);
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(container.textContent).not.toContain("No preview for this file");
+    expect(file().file.contents).toBe("ready");
+  } finally {
+    focused.mockRestore();
+  }
+});
+
+it("hides the word-wrap toggle on SVG image previews", async () => {
+  await show("media/diagram.svg", {
+    contents: '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+    byteLength: 43,
+  });
+  expect(container.querySelector('button[aria-label*="word wrap" i]')).toBeNull();
 });

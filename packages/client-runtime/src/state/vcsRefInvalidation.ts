@@ -47,8 +47,8 @@ const gitChangesByFolder = Atom.family((key: string) =>
 );
 
 /**
- * Counts this app's commits, pulls and branch switches in a folder. No agent turn reports those,
- * so whatever shows the folder's files or changes reads them again when this moves.
+ * Counts commits, pulls, branch switches and editor saves that leave Git's counts unchanged.
+ * An open file or diff needs to read again even without a turn in its own chat.
  */
 export function vcsGitChangesAtom(target: CachedVcsRefsInvalidationTarget) {
   return gitChangesByFolder(JSON.stringify([target.environmentId, target.cwd]));

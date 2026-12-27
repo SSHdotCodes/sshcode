@@ -108,7 +108,20 @@ function useResolvedSettingsScope(rawSearch: SettingsScopeSearch, singleEnvironm
       ) ??
       targets[0] ??
       null;
-    return { scope, groups, search, ...selected, targets, target };
+    // While every connection is down, the page still shows what the computer last said. The
+    // defaults in its place looked like settings that were lost.
+    const known =
+      target === null
+        ? resolveScopedSettingsTargets(
+            scope,
+            selected.environments.filter(({ serverConfig }) => serverConfig !== null),
+            projectFiles,
+          )
+        : [];
+    const lastKnownSettings =
+      (known.find(({ environmentId }) => environmentId === primaryEnvironmentId) ?? known[0])
+        ?.settings ?? null;
+    return { scope, groups, search, ...selected, targets, target, lastKnownSettings };
   }, [availableEnvironments, groups, primaryEnvironmentId, projectFiles, scope, search]);
 }
 

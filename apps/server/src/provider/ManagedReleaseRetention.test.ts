@@ -3,13 +3,16 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeModule from "node:module";
 import * as NodeUtil from "node:util";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { expect, it } from "@effect/vitest";
+import { expect, it as one } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import { managedReleaseRetention } from "./ManagedReleaseRetention.ts";
+import { sideBySide } from "../testUtils/sideBySide.ts";
+
+const it = sideBySide(one);
 
 const makeHarness = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;

@@ -15,6 +15,8 @@ import {
   type OrchestrationV2ShellSnapshot,
 } from "@t3tools/contracts";
 
+import { afterDelay } from "./afterDelay.ts";
+import { threadArrayIndexMap } from "./shellReducer.ts";
 import { createOptimisticThreadLifecycle } from "./threadLifecycle.ts";
 import * as DateTime from "effect/DateTime";
 
@@ -109,6 +111,7 @@ import {
   pinnedMessagePreview,
   unsettleThread,
   unsnoozeThread,
+  allocateCommandId,
   updateThreadMetadata,
   visitThread,
   watchThreadPullRequest,
@@ -165,6 +168,7 @@ export type {
 export function createThreadEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | Crypto.Crypto | R, E>,
   snapshotAtom: (environmentId: EnvironmentId) => Atom.Atom<OrchestrationV2ShellSnapshot | null>,
+  onTitleFailure?: (message: string) => void,
 ) {
   const scheduler = createAtomCommandScheduler();
   const concurrency = {
@@ -291,7 +295,31 @@ export function createThreadEnvironmentAtoms<R, E>(
     }),
     updateMetadata: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:update-metadata",
-      execute: (input: UpdateThreadMetadataInput) => updateThreadMetadata(input),
+      execute: (input: UpdateThreadMetadataInput, registry, environmentId) => {
+        if (!input.regenerateTitle || !onTitleFailure) return updateThreadMetadata(input);
+        return Effect.gen(function* () {
+          const commandId = yield* allocateCommandId(input);
+          const { sequence } = yield* updateThreadMetadata({ ...input, commandId });
+          // The command is accepted. Don't hold up messages or Stop while the model works.
+          // This window alone watches for its reply, even if it arrived before the receipt.
+          const source = snapshotAtom(environmentId);
+          const observe = (snapshot: OrchestrationV2ShellSnapshot | null) => {
+            if (!snapshot || snapshot.snapshotSequence < sequence) return;
+            const index = threadArrayIndexMap(snapshot.threads).get(input.threadId);
+            const thread = index === undefined ? undefined : snapshot.threads[index];
+            if (thread?.titleRegeneration?.requestId === commandId) return;
+            unsubscribe();
+            cancelTimeout();
+            const failure = thread?.titleRegenerationFailure;
+            if (failure?.requestId === commandId) onTitleFailure(failure.message);
+          };
+          const unsubscribe = registry.subscribe(source, observe);
+          // The server gives the model two minutes. Let a disconnected client catch up.
+          const cancelTimeout = afterDelay(5 * 60_000, unsubscribe, { whileHidden: true });
+          observe(registry.get(source));
+          return { sequence };
+        });
+      },
       scheduler,
       concurrency,
     }),
@@ -590,7 +618,14 @@ export function createThreadEnvironmentAtoms<R, E>(
       ...thread,
       settledOverride: input.reason === "user" ? "active" : null,
       settledAt: null,
-      unsettledAt: thread.settledOverride === "active" ? (thread.unsettledAt ?? null) : now,
+      unsettledAt:
+        thread.settledOverride === "active"
+          ? (thread.unsettledAt ?? null)
+          : input.unsettledAt === undefined
+            ? now
+            : input.unsettledAt === null
+              ? null
+              : DateTime.makeUnsafe(input.unsettledAt),
     })),
     snooze: optimistic.wrap(commands.snooze, (thread, input, now, accepted) =>
       (!accepted &&

@@ -1,3 +1,4 @@
+import { isSlashCommand } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 
 /**
@@ -26,10 +27,10 @@ const SLASH_MENTION_PATTERN = /(^|\s)\/([a-zA-Z0-9][a-zA-Z0-9:_-]*)(?=\s|$)/gu;
  * mid-sentence; move the first known skill to the front as `/name`, keep the
  * rest of the text as its arguments, and rewrite other mentions to `/name` so
  * the model can still start them. Unknown names stay literal (`$HOME`,
- * `/usr`), and a prompt that already opens with a slash is left alone.
+ * `/usr`), and a prompt that already opens with a command is left alone.
  */
 export function dispatchAcpSkillMention(prompt: string, skills: ReadonlySet<string>): string {
-  if (skills.size === 0 || prompt.trimStart().startsWith("/")) return prompt;
+  if (skills.size === 0 || isSlashCommand(prompt)) return prompt;
   const mentions = [
     ...prompt.matchAll(SKILL_MENTION_PATTERN),
     ...prompt.matchAll(SLASH_MENTION_PATTERN),

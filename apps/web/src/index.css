@@ -207,6 +207,16 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --text-4xs--line-height: 1;
   --text-5xs: 0.4375rem;
   --text-5xs--line-height: 1;
+  /* The year in review keeps its own light in every theme: its words stand in a painted
+     landscape. sky is the word over the number, as the slide's sky needs it. */
+  --color-year-night: #0a0b0c;
+  --color-year-deep: #1a1b24;
+  --color-year-light: #fff1d6;
+  --color-year-word: #f3e6cd;
+  --color-year-soft: #d9c3a4;
+  --color-year-quiet: #b9ad98;
+  --color-year-moon: #a9b3c9;
+  --color-year-sky: var(--year-sky);
   /* Motion. drawer is the decelerating curve for surfaces that slide or pop in
      (composer context, pills). */
   --inset-shadow-control-highlight: 0 1px rgb(255 255 255 / 16%);
@@ -436,24 +446,35 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   }
 }
 
-/* Paint find results without changing rendered markdown or copied text. Highlight rules wait
-   for data-text-highlights: unscoped, they double the cost of styling every element. */
-:root[data-text-highlights] ::highlight(t3-thread-find) {
+/* Only the pane painting results needs the extra style for each highlighted element. */
+[data-thread-find-highlights] ::highlight(t3-thread-find) {
   color: var(--app-theme-search-match-foreground, oklch(0.216164 0.028283 77.423));
   background-color: var(--app-theme-search-match-background, oklch(0.915 0.11 85));
 }
 
-:root.dark[data-text-highlights] ::highlight(t3-thread-find) {
+:root.dark [data-thread-find-highlights] ::highlight(t3-thread-find) {
   color: var(--app-theme-search-match-foreground, oklch(0.970151 0 0));
   background-color: var(--app-theme-search-match-background, oklch(0.55 0.1 85));
 }
 
-:root[data-text-highlights] ::highlight(t3-thread-find-active) {
+[data-thread-find-highlights] ::highlight(t3-thread-find-active) {
   color: var(--app-theme-search-match-active-foreground, oklch(0.216164 0.028283 77.423));
   background-color: var(
     --app-theme-search-match-active-background,
     oklch(0.774202 0.151946 74.331)
   );
+}
+
+/* Electron 44.13.2+ crashes the window when a size container inside a content-visibility:auto row has
+   its style update postponed to a layout that never reaches it (electron/electron#56405). Chromium
+   does not postpone containers that set scroll-marker-group. The marker group itself stays hidden:
+   it would take up a flex gap next to a clipped container. */
+@utility container-unskipped {
+  scroll-marker-group: after;
+
+  &::scroll-marker-group {
+    display: none;
+  }
 }
 
 @utility dialog-glass {
@@ -2496,11 +2517,7 @@ code {
   opacity: 0 !important;
 }
 
-/* Diagnostics-style tables: row separators only, uppercase headers, and a
-   scroll-fade container for horizontal overflow. The root chat-markdown
-   wrapping rules (overflow-wrap: anywhere) would let columns shrink to single
-   characters and defeat the overflow — restore word-boundary wrapping so the
-   min column width is the longest word. */
+/* Wide comparisons scroll rather than squeezing each column to a word. */
 .chat-markdown table {
   width: 100%;
   min-width: max-content;
@@ -2543,9 +2560,18 @@ code {
   white-space: nowrap;
 }
 
-.chat-markdown .chat-markdown-table-container[data-expanded="true"] td {
+/* A short table can use the available width. Keep whole words as the minimum
+   column width so a narrow chat never stacks the letters of a word. */
+.chat-markdown
+  .chat-markdown-table-container[data-expanded="true"]
+  table:has(> thead > tr > :last-child:nth-child(-n + 3)) {
+  min-width: auto;
+}
+
+.chat-markdown .chat-markdown-table-container[data-expanded="true"] :is(th, td) {
   max-width: 24rem;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  white-space: normal;
 }
 
 /* Harness themes (harnessThemes.ts): a focused chat whose harness wears a
@@ -2858,6 +2884,15 @@ html[data-harness-density="comfortable"] [data-message-role="assistant"] .chat-m
       );
     }
   }
+}
+
+/* The canvas sets these again at every step of a resize. Nothing in the transcript reads them, and
+   without this each step works out the style of every message again. */
+[data-chat-canvas] .messages-timeline-scroll > * {
+  --chat-lane-inset-start: initial;
+  --chat-lane-inset-end: initial;
+  --chat-timeline-gutter: initial;
+  --chat-canvas-height: initial;
 }
 
 /* An open chat's embers glow behind the composer, so instead of a solid floor the
@@ -4012,6 +4047,16 @@ html[data-ui-mode="discord"] [data-dc-members-dialog] {
     display: block;
     animation: effort-ember 1.3s ease-out infinite backwards;
   }
+}
+
+/* A message in Arabic or Hebrew alone reads from the right (see composerReadingDirection.ts). */
+.composer-tiptap[data-reads-from-right] :is(p, h1, h2, h3, h4, h5, h6) {
+  direction: rtl;
+}
+/* Code reads from the left, also inside such words. */
+.composer-tiptap :is(code, pre) {
+  direction: ltr;
+  unicode-bidi: isolate;
 }
 
 /* Composer autocorrect: a quiet mark on words it changed; click one to change it back. */

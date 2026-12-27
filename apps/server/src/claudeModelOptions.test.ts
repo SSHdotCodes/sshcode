@@ -100,4 +100,16 @@ describe("compileClaudeModelSelection", () => {
         .settings,
     ).toEqual({ alwaysThinkingEnabled: false });
   });
+
+  it.each(["claude-opus-5-6", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"])(
+    "maps ultracode to xhigh effort with the ultracode setting for %s",
+    (model) => {
+      expect(
+        compileClaudeModelSelection(selection(model, [{ id: "effort", value: "ultracode" }])),
+      ).toMatchObject({
+        effort: "xhigh",
+        settings: { ultracode: true },
+      });
+    },
+  );
 });

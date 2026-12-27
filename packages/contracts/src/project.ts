@@ -447,6 +447,8 @@ export class ProjectListEntriesError extends Schema.TaggedError<ProjectListEntri
 
 export const ProjectReadFileInput = Schema.Struct({
   cwd: TrimmedNonEmptyString,
+  /** A save conflict needs to identify the entire file, even beyond the preview. */
+  includeTruncatedRevision: Schema.optionalKey(Schema.Literal(true)),
   // Workspace-relative, or an absolute host path for a file outside the
   // workspace. Only workspace-relative paths can be written back.
   relativePath: TrimmedNonEmptyString.check(Schema.isMaxLength(PROJECT_READ_FILE_PATH_MAX_LENGTH)),
@@ -576,6 +578,8 @@ export const ProjectWriteFileInput = Schema.Struct({
   contents: Schema.String,
   /** Write only while the file still has this revision, so nobody else's change is lost. */
   ifRevision: Schema.optionalKey(ProjectFileRevision),
+  /** Recreate a deleted file only if nothing else has taken its place. */
+  createOnly: Schema.optionalKey(Schema.Literal(true)),
 });
 export type ProjectWriteFileInput = typeof ProjectWriteFileInput.Type;
 

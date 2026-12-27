@@ -12,6 +12,7 @@ import { useMemo } from "react";
 
 import { environmentCatalog } from "../connection/catalog";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { displayLabelsAtom } from "./environmentLabels";
 import {
   environmentPresentations,
   environmentSummaries,
@@ -32,11 +33,12 @@ export interface EnvironmentPresentation extends BaseEnvironmentPresentation {
 function projectEnvironmentPresentation(
   environmentId: EnvironmentId,
   presentation: BaseEnvironmentPresentation,
+  label: string | undefined,
 ): EnvironmentPresentation {
   return {
     ...presentation,
     environmentId,
-    label: presentation.entry.target.label,
+    label: label ?? presentation.entry.target.label,
     displayUrl: connectionCatalogDisplayUrl(presentation.entry),
     relayManaged: hasRelayRoute(presentation.entry),
   };
@@ -46,13 +48,14 @@ export function useEnvironments() {
   const catalog = useEnvironmentQuery(environmentCatalog.catalogAtom);
   const networkStatus = useAtomValue(environmentCatalog.networkStatusValueAtom);
   const presentationById = useAtomValue(environmentPresentations.presentationsAtom);
+  const labels = useAtomValue(displayLabelsAtom);
 
   const environments = useMemo(
     () =>
       [...presentationById.entries()].map(([environmentId, presentation]) =>
-        projectEnvironmentPresentation(environmentId, presentation),
+        projectEnvironmentPresentation(environmentId, presentation, labels.get(environmentId)),
       ),
-    [presentationById],
+    [presentationById, labels],
   );
 
   return {
@@ -61,6 +64,7 @@ export function useEnvironments() {
     refresh: catalog.refresh,
     networkStatus,
     environments,
+    labels,
     presentationById,
   };
 }
@@ -88,12 +92,15 @@ export function useEnvironment(
   environmentId: EnvironmentId | null,
 ): EnvironmentPresentation | null {
   const { presentation } = useEnvironmentPresentation(environmentId);
+  const label = useAtomValue(displayLabelsAtom, (labels) =>
+    environmentId === null ? undefined : labels.get(environmentId),
+  );
   return useMemo(
     () =>
       environmentId === null || presentation === null
         ? null
-        : projectEnvironmentPresentation(environmentId, presentation),
-    [environmentId, presentation],
+        : projectEnvironmentPresentation(environmentId, presentation, label),
+    [environmentId, presentation, label],
   );
 }
 
@@ -120,7 +127,16 @@ export function useEnvironmentIds() {
 }
 
 export function useEnvironmentIdentities() {
-  return useAtomValue(environmentSummaries.identitiesAtom);
+  const identities = useAtomValue(environmentSummaries.identitiesAtom);
+  const labels = useAtomValue(displayLabelsAtom);
+  return useMemo(
+    () =>
+      identities.map(({ environmentId, label }) => ({
+        environmentId,
+        label: labels.get(environmentId) ?? label,
+      })),
+    [identities, labels],
+  );
 }
 
 export function usePullRequestsSupported() {

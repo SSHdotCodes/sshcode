@@ -591,6 +591,20 @@ export const ClipboardFileSchema = Schema.Struct({
   path: Schema.optionalKey(Schema.String),
 });
 
+/**
+ * Puts a file itself on the clipboard. A file on this Mac is named there; one from elsewhere is
+ * first written here piece by piece. Only one copy is made at a time: a call for an older one
+ * answers false.
+ */
+export interface DesktopCopyFileBridge {
+  /** False when the path is no plain file on this Mac. */
+  original: (path: string) => Promise<boolean>;
+  start: () => Promise<string>;
+  write: (token: string, bytes: Uint8Array) => Promise<boolean>;
+  finish: (token: string, name: string) => Promise<boolean>;
+  drop: (token: string) => Promise<void>;
+}
+
 export interface DesktopWslDistro {
   name: string;
   isDefault: boolean;
@@ -1243,6 +1257,10 @@ export interface DesktopBridge {
   dragDesktopMedia?: (token: string) => void;
   previewDesktopMedia?: (token: string) => Promise<boolean>;
   closeDesktopMediaPreview?: (token: string) => Promise<void>;
+  /** Only in the Mac app. */
+  copyFile?: DesktopCopyFileBridge;
+  /** Puts what this page keeps in `localStorage` on disk now; Chromium can wait a minute. */
+  writeLocalStorage?: () => Promise<void>;
   getAppBranding: () => DesktopAppBranding | null;
   /** Absolute path of a dropped or picked file; absent on desktop builds predating it. */
   getPathForFile?: (file: File) => string;
@@ -1292,7 +1310,8 @@ export interface DesktopBridge {
   setLocalEnvironmentEnabled?: (enabled: boolean) => Promise<void>;
   /** The environment ID recorded in this app's SSHCode home, such as its own machine's background service. */
   getHostEnvironmentId?: () => Promise<string | null>;
-  getLocalEnvironmentBearerToken: () => Promise<string>;
+  /** `refused` is a token the local server no longer takes: it is replaced, never given out again. */
+  getLocalEnvironmentBearerToken: (refused?: string) => Promise<string>;
   getClientSettings: () => Promise<ClientSettings | null>;
   setClientSettings: (settings: ClientSettings) => Promise<void>;
   getConnectionCatalog?: () => Promise<string | null>;
@@ -1392,6 +1411,11 @@ export interface DesktopBridge {
    * them.
    */
   onQuitShortcut?: (listener: (event: QuitShortcutHintEvent) => void) => () => void;
+  /** Native focus includes the embedded browser. Undefined until the main window reports. */
+  windowFocus?: {
+    get: () => boolean | undefined;
+    subscribe: (listener: () => void) => () => void;
+  };
   getWindowFullscreenState: () => boolean;
   onWindowFullscreenStateChange: (listener: (fullscreen: boolean) => void) => () => void;
   getUpdateState: () => Promise<DesktopUpdateState>;

@@ -3,7 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeZlib from "node:zlib";
 
-// Run after `bun run build` in apps/web. Include the bootstrap's dynamic main entry.
+// Run after `vp build` in apps/web. Include the bootstrap's dynamic main entry.
 const directory = NodePath.resolve(import.meta.dirname, "../../apps/web/dist");
 const manifest = JSON.parse(
   NodeFS.readFileSync(NodePath.join(directory, ".vite/manifest.json"), "utf8"),
@@ -35,3 +35,17 @@ console.log(
     2,
   ),
 );
+
+// A shared shortcut or route can pull an entire settings page into every chat.
+// Check the production chunks, since the router splits components during the build.
+for (const { file } of chunks) {
+  const map = NodePath.join(directory, `${file}.map`);
+  if (!NodeFS.existsSync(map)) continue;
+  const { sources } = JSON.parse(NodeFS.readFileSync(map, "utf8")) as { sources: string[] };
+  for (const source of sources) {
+    if (/\/components\/settings\/(scopedSettings|settingsSearch)\.ts$/.test(source)) {
+      console.error(`Startup loads ${source} through ${file}`);
+      process.exitCode = 1;
+    }
+  }
+}

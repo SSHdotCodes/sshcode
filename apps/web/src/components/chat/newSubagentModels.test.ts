@@ -67,6 +67,48 @@ const claude = provider("claudeAgent", "claudeAgent", [
 ]);
 
 describe("newSubagentCandidates", () => {
+  it("skips a previous subagent model while its quota window is closed", () => {
+    const orchard = provider(
+      "orchard",
+      "orchard",
+      [
+        { slug: "pear", name: "Pear" },
+        { slug: "plum", name: "Plum" },
+      ],
+      {
+        usageLimits: {
+          checkedAt: "2026-11-17T12:00:00Z",
+          windows: [
+            {
+              id: "weekly",
+              kind: "weekly",
+              label: "Weekly",
+              usedPercent: 100,
+              limited: true,
+              modelIds: ["pear"],
+              resetsAt: "2026-11-18T12:00:00Z",
+            },
+          ],
+        },
+      },
+    );
+    const choices = (time: number) =>
+      newSubagentCandidates({
+        providers: [orchard],
+        settings: {
+          ...DEFAULT_UNIFIED_SETTINGS,
+          providerInstances: {
+            [orchard.instanceId]: { driver: orchard.driver, enabled: true, config: {} },
+          },
+        },
+        subagents: [subagent("orchard", "pear", 1), subagent("orchard", "plum", 2)],
+        history: [],
+        now: time,
+      }).map((candidate) => candidate.model);
+    expect(choices(now)).toEqual(["plum"]);
+    expect(choices(now + 86_400_000)).toEqual(["pear", "plum"]);
+  });
+
   it("offers this chat's subagent models first, then the models chats start on", () => {
     const candidates = newSubagentCandidates({
       providers: [claude, codex],

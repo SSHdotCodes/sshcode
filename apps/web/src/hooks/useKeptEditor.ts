@@ -1,5 +1,13 @@
-import { Editor, type EditorOptions } from "@tiptap/react";
+import { Editor, type EditorOptions, PureEditorContent } from "@tiptap/react";
 import { useEffect, useInsertionEffect, useLayoutEffect, useState } from "react";
+
+/** Use only with useKeptEditor. The content and its editor always mount and leave together. */
+export class KeptEditorContent extends PureEditorContent {
+  override componentWillUnmount() {
+    // React also calls this on Activity hide. Tiptap would rebuild the document, move it
+    // out of the page and discard its node views. useKeptEditor destroys them on eviction.
+  }
+}
 
 /** Callbacks forwarded to the latest render's options, as Tiptap's useEditor does. */
 const CALLBACK_OPTIONS = [

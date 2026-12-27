@@ -608,9 +608,11 @@ it.layer(layerOpenCodeTextGenerationTest)("OpenCodeTextGeneration", (it) => {
           _tag: "OpenCodeTextGenerationSessionRequestError",
           operation: "generateCommitMessage",
           cwd: process.cwd(),
-          cause: sdkCause,
         });
-        expect((error.cause as { cause: unknown }).cause).toBe(sdkCause);
+        const cause = (error.cause as { cause: unknown }).cause;
+        expect(cause).toBeInstanceOf(Error);
+        expect((cause as Error).message).toBe("session endpoint unavailable");
+        expect(cause).not.toBe(sdkCause);
       }),
     ),
   );
@@ -653,9 +655,53 @@ it.layer(layerOpenCodeTextGenerationTest)("OpenCodeTextGeneration", (it) => {
           sessionId: "http://127.0.0.1:4301/session",
           providerId: "openai",
           modelId: "gpt-5",
-          cause: sdkCause,
         });
-        expect((error.cause as { cause: unknown }).cause).toBe(sdkCause);
+        const cause = (error.cause as { cause: unknown }).cause;
+        expect(cause).toBeInstanceOf(Error);
+        expect((cause as Error).message).toBe("prompt endpoint unavailable");
+        expect(cause).not.toBe(sdkCause);
+      }),
+    ),
+  );
+
+  it.effect("strips request headers and secrets from session and prompt failure causes", () =>
+    withOpenCodeTextGeneration(EXISTING_SERVER_OPENCODE_SETTINGS, (textGeneration) =>
+      Effect.gen(function* () {
+        const authSecret = `Basic ${btoa("opencode:super-secret-password")}`;
+        const rawError = {
+          response: { status: 502 },
+          request: { headers: { Authorization: authSecret } },
+          error: { message: "upstream rejected Bearer sk-secret-token-1234567890" },
+        };
+
+        runtimeMock.state.sessionCreateError = rawError;
+        const sessionFailure = yield* textGeneration
+          .generateCommitMessage(DEFAULT_COMMIT_MESSAGE_INPUT)
+          .pipe(Effect.flip);
+        const sessionSerialized = JSON.stringify(sessionFailure, (_k, value) =>
+          value instanceof Error
+            ? { name: value.name, message: value.message, cause: value.cause }
+            : value,
+        );
+        expect(sessionSerialized).not.toContain(authSecret);
+        expect(sessionSerialized).not.toContain("super-secret-password");
+        expect(sessionSerialized).not.toContain("sk-secret-token-1234567890");
+        expect(sessionSerialized).toContain("502");
+
+        runtimeMock.state.sessionCreateError = undefined;
+        runtimeMock.state.promptRequestError = rawError;
+        const promptFailure = yield* textGeneration
+          .generateCommitMessage(DEFAULT_COMMIT_MESSAGE_INPUT)
+          .pipe(Effect.flip);
+        const promptSerialized = JSON.stringify(promptFailure, (_k, value) =>
+          value instanceof Error
+            ? { name: value.name, message: value.message, cause: value.cause }
+            : value,
+        );
+        expect(promptSerialized).not.toContain(authSecret);
+        expect(promptSerialized).not.toContain("super-secret-password");
+        expect(promptSerialized).not.toContain("sk-secret-token-1234567890");
+        expect(promptSerialized).toContain("502");
       }),
     ),
   );

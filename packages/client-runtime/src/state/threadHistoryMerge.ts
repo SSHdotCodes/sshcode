@@ -9,6 +9,8 @@ export type ThreadHistoryMeta = {
   readonly hasMoreHistory: boolean;
   readonly loading: boolean;
   readonly error: string | null;
+  /** A deleted jump target leaves ordinary scrolling and other jumps available. */
+  readonly unavailableEntryId?: string;
   /** True after at least one older page was merged; skip monolithic cache growth. */
   readonly expanded: boolean;
   /**

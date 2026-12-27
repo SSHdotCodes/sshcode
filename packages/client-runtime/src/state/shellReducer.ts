@@ -1,5 +1,6 @@
 import type {
   OrchestrationProjectShell,
+  OrchestrationV2PendingBackgroundTask,
   OrchestrationV2ShellSnapshot,
   OrchestrationV2ShellStreamItem,
   OrchestrationV2ThreadShell,
@@ -113,6 +114,9 @@ export function attachShellThreadsDelta(
   replacements: ReadonlyArray<ShellThreadReplacement>,
 ): void {
   if (replacements.length === 0) return;
+  // Replacement keeps every id in place, including for local previews.
+  const indexMap = threadArrayIndices.get(previous);
+  if (indexMap !== undefined) threadArrayIndices.set(next, indexMap);
   shellThreadsDeltas.set(next, {
     previousToken: threadArrayToken(previous),
     replacements,
@@ -161,8 +165,6 @@ export function withFamilyThreads(
   if (delta === undefined || delta.previousToken !== threadArrayToken(previous.threads)) {
     return merged;
   }
-  const indexMap = threadArrayIndices.get(previous.merged);
-  if (indexMap !== undefined) threadArrayIndices.set(merged, indexMap);
   attachShellThreadsDelta(previous.merged, merged, delta.replacements);
   return merged;
 }
@@ -171,13 +173,11 @@ function replaceThreadAt(
   threads: ReadonlyArray<OrchestrationV2ThreadShell>,
   index: number,
   thread: OrchestrationV2ThreadShell,
-  indexMap: ReadonlyMap<ThreadId, number>,
 ): ReadonlyArray<OrchestrationV2ThreadShell> {
   const previous = threads[index]!;
   const row = keepUnchangedValues(previous, thread);
   const next = threads.slice();
   next[index] = row;
-  threadArrayIndices.set(next, indexMap);
   attachShellThreadsDelta(threads, next, [{ index, previous, next: row }]);
   return next;
 }
@@ -301,6 +301,19 @@ export function carryOmittedShellDecorations(
   return to;
 }
 
+const isAppMonitor = (task: OrchestrationV2PendingBackgroundTask) =>
+  task.kind === "monitor" && task.taskId.startsWith("app-monitor:");
+
+function sameAppMonitors(left: OrchestrationV2ThreadShell, right: OrchestrationV2ThreadShell) {
+  const a = left.pendingBackgroundTasks;
+  const b = right.pendingBackgroundTasks;
+  return (
+    a === b ||
+    (!a?.length && !b?.length) ||
+    sameValue(a?.filter(isAppMonitor) ?? [], b?.filter(isAppMonitor) ?? [])
+  );
+}
+
 /** Whether two thread shells carry identical enrichment decoration fields. */
 export function sameThreadDecoration(
   left: OrchestrationV2ThreadShell,
@@ -313,6 +326,7 @@ export function sameThreadDecoration(
     sameChatTab(left.chatTab, right.chatTab) &&
     sameComparison(left.comparison, right.comparison) &&
     sameChatControls(left, right) &&
+    sameAppMonitors(left, right) &&
     sameValue(left.liveProgress, right.liveProgress)
   );
 }
@@ -339,6 +353,16 @@ export function applyThreadDecoration(
     ...(sameLongRunningWork(named.longRunningWork, thread.longRunningWork)
       ? {}
       : { longRunningWork: named.longRunningWork }),
+    // A manual stop sends no new message. Refresh the roster too, leaving provider
+    // work to the ordered transcript events even if this frame is older.
+    ...(sameAppMonitors(thread, named)
+      ? {}
+      : {
+          pendingBackgroundTasks: [
+            ...(thread.pendingBackgroundTasks ?? []).filter((task) => !isAppMonitor(task)),
+            ...(named.pendingBackgroundTasks ?? []).filter(isAppMonitor),
+          ],
+        }),
     subagentsEnabled: named.subagentsEnabled !== false,
     firstSubagentAsk: named.firstSubagentAsk,
     // Progress reports (token use High) change no transcript; omitted clears it.
@@ -450,8 +474,6 @@ export function mergeShellSnapshotProjects(
         (replacements ??= []).push({ index, previous: thread, next: decorated });
       }
       if (nextThreads !== undefined && replacements !== undefined) {
-        const priorIndices = threadArrayIndices.get(previous.threads);
-        if (priorIndices !== undefined) threadArrayIndices.set(nextThreads, priorIndices);
         attachShellThreadsDelta(previous.threads, nextThreads, replacements);
         threads = nextThreads;
       }
@@ -556,7 +578,7 @@ export function applyShellStreamEvent(
       const nextThreads =
         event.location === "active"
           ? existingIndex !== undefined
-            ? replaceThreadAt(snapshot.threads, existingIndex, event.thread, indexMap)
+            ? replaceThreadAt(snapshot.threads, existingIndex, event.thread)
             : [...snapshot.threads, event.thread]
           : withoutThreadById(snapshot.threads, event.thread.id);
       const nextArchived = withoutThreadById(snapshot.archivedThreads, event.thread.id);
@@ -651,7 +673,6 @@ export function applyShellStreamEvents(
       }
     }
     if (nextThreads !== undefined && replacedByIndex !== undefined) {
-      threadArrayIndices.set(nextThreads, indexMap);
       attachShellThreadsDelta(snapshot.threads, nextThreads, [...replacedByIndex.values()]);
     }
     const next: OrchestrationV2ShellSnapshot = {

@@ -75,10 +75,36 @@ export const layerFromPath = Effect.fn("makeSqlitePersistenceLive")(function* (d
   );
 }, Layer.unwrap);
 
-export const layerMemory = Layer.provideMerge(
-  layerSetup,
-  NodeSqliteClient.layer({ filename: ":memory:" }),
-);
+/** What Node's types leave out: a database's whole content as one piece of memory. */
+interface CopyableDatabase {
+  readonly serialize?: () => Uint8Array;
+  readonly deserialize?: (content: Uint8Array) => void;
+}
+
+let migrated: Uint8Array | undefined;
+
+/**
+ * A database in memory, for tests. The first one of a process runs every migration, and those
+ * after it start with a copy of what that left, which takes a tenth of the time.
+ */
+export const layerMemory = Layer.suspend(() => {
+  let database: CopyableDatabase | undefined;
+  const keepMigrated = Effect.sync(() => {
+    migrated ??= database?.serialize?.();
+  });
+  return Layer.effectDiscard(keepMigrated).pipe(
+    Layer.provideMerge(layerSetup),
+    Layer.provideMerge(
+      NodeSqliteClient.layer({
+        filename: ":memory:",
+        onOpen: (opened) => {
+          database = opened as CopyableDatabase;
+          if (migrated !== undefined) database.deserialize?.(migrated);
+        },
+      }),
+    ),
+  );
+});
 
 export const layerConfig = Layer.unwrap(
   Effect.gen(function* () {

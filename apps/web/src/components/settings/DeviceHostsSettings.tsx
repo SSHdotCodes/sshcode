@@ -6,6 +6,7 @@ import { Tooltip, TooltipTrigger, TooltipPopup } from "../ui/tooltip";
 import { AppleIcon, AndroidIcon } from "../Icons";
 import { Spinner } from "../ui/spinner";
 import type { EnvironmentId, SshDeviceHostConfig } from "@t3tools/contracts";
+import { AsyncResult } from "effect/reactivity";
 import { randomUUID } from "../../lib/utils";
 import { useState } from "react";
 import { deviceEnvironment, useDeviceState } from "../../state/device";
@@ -32,8 +33,19 @@ export function DeviceHostsSettings(props: { environmentId: EnvironmentId | null
   const canConfigure = useEnvironmentScope(props.environmentId, AuthSettingsWriteScope);
   const projectScope = scope.kind === "project" || scope.kind === "checkout";
   const update = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });
-  const [editing, setEditing] = useState<SshDeviceHostConfig | null>(null);
-  const [originalHost, setOriginalHost] = useState<SshDeviceHostConfig | null>(null);
+  const [editing, setEditing] = useState<{
+    host: SshDeviceHostConfig;
+    isNew: boolean;
+    lists: ReadonlyMap<EnvironmentId, readonly SshDeviceHostConfig[] | undefined>;
+  } | null>(null);
+  const openEditor = (host: SshDeviceHostConfig, isNew: boolean) =>
+    setEditing({
+      host,
+      isNew,
+      lists: new Map(
+        environments.map((env) => [env.environmentId, env.serverConfig?.settings.deviceHosts]),
+      ),
+    });
   const [busy, setBusy] = useState(false);
   const targets = environments.map((environment) => ({
     environmentId: environment.environmentId,
@@ -41,8 +53,9 @@ export function DeviceHostsSettings(props: { environmentId: EnvironmentId | null
     connected: environment.connection.phase === "connected",
   }));
   const { checks, testConnection } = useHostConnectionChecks(targets);
-  const save = async (host: SshDeviceHostConfig, remove = false, original = host) => {
+  const save = async (host: SshDeviceHostConfig, remove = false) => {
     if (!props.environmentId || projectScope) return;
+    const original = !remove && editing && !editing.isNew ? editing.host : undefined;
     setBusy(true);
     try {
       const results = await Promise.allSettled(
@@ -53,18 +66,14 @@ export function DeviceHostsSettings(props: { environmentId: EnvironmentId | null
           if (!readEnvironmentScope(environment.environmentId, AuthSettingsWriteScope)) {
             throw new Error("This connection cannot change device settings.");
           }
+          const expectedDeviceHosts =
+            editing?.lists.get(environment.environmentId) ??
+            environment.serverConfig.settings.deviceHosts;
+          const deviceHosts = updateDeviceHosts(expectedDeviceHosts, host, remove, original);
+          if (deviceHosts === expectedDeviceHosts) return AsyncResult.success(undefined);
           return update({
             environmentId: environment.environmentId,
-            input: {
-              patch: {
-                deviceHosts: updateDeviceHosts(
-                  environment.serverConfig.settings.deviceHosts,
-                  host,
-                  remove,
-                  original,
-                ),
-              },
-            },
+            input: { patch: { expectedDeviceHosts, deviceHosts } },
           });
         }),
       );
@@ -104,10 +113,7 @@ export function DeviceHostsSettings(props: { environmentId: EnvironmentId | null
           disabled={
             !canConfigure || projectScope || busy || !props.environmentId || editing !== null
           }
-          onClick={() => {
-            setOriginalHost(null);
-            setEditing({ id: randomUUID(), label: "", target: "" });
-          }}
+          onClick={() => openEditor({ id: randomUUID(), label: "", target: "" }, true)}
         >
           <PlusIcon className="size-3.5" /> Add host
         </Button>
@@ -150,22 +156,19 @@ export function DeviceHostsSettings(props: { environmentId: EnvironmentId | null
                     });
                     return results;
                   }}
-                  onEdit={(host) => {
-                    setOriginalHost(host);
-                    setEditing(host);
-                  }}
+                  onEdit={(host) => openEditor(host, false)}
                   onRemove={(host) => void removeHost(host)}
                 />
               </div>
             ))}
             {editing ? (
               <DeviceHostEditor
-                key={editing.id}
-                host={editing}
-                isNew={originalHost === null}
+                key={editing.host.id}
+                host={editing.host}
+                isNew={editing.isNew}
                 targets={targets}
                 busy={busy}
-                onSave={(host) => void save(host, false, originalHost ?? host)}
+                onSave={(host) => void save(host)}
                 onClose={() => setEditing(null)}
               />
             ) : null}

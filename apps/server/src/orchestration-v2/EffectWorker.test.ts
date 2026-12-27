@@ -34,6 +34,8 @@ import { CodexAppServerUnresponsiveError } from "./Adapters/CodexAdapterV2.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
+import * as ResourceCleanupService from "./ResourceCleanupService.ts";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import { EffectWorkerSlot } from "./EffectWorkerSlot.ts";
@@ -270,6 +272,36 @@ it.effect("settles a stopped run when its adapter has already lost the native tu
       });
     }).pipe(Effect.provide(layer));
     assert.deepEqual(yield* Ref.get(events), ["thread.background-work.settle"]);
+  }),
+);
+
+it.effect("ends what an idle agent left running when a project takes its chat with it", () =>
+  Effect.gen(function* () {
+    const events = yield* Ref.make<ReadonlyArray<string>>([]);
+    const record = (event: string) => Ref.update(events, (current) => [...current, event]);
+    yield* Effect.gen(function* () {
+      const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+      yield* executor.execute({
+        ...restartEffect(yield* DateTime.now, { type: "detach" }),
+        request: { type: "terminal.cleanup" },
+      });
+    }).pipe(
+      Effect.provide(
+        layerExecutorFor({ events }).pipe(
+          Layer.provideMerge(
+            Layer.mock(ResourceCleanupService.ResourceCleanupService)({
+              cleanupTerminals: () => record("terminals"),
+              trackThread: () => undefined,
+            }),
+          ),
+        ),
+      ),
+      Effect.provideService(AgentScope, {
+        ...AgentScope.defaultValue(),
+        endLeft: (owner) => record("threadId" in owner ? owner.threadId : "account"),
+      }),
+    );
+    assert.deepEqual(yield* Ref.get(events), ["terminals", threadId]);
   }),
 );
 

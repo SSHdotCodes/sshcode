@@ -66,6 +66,8 @@ export function QueuedRunsControl({
   >;
   /** The saved queue entry stays visible while its draft is edited in the composer. */
   readonly editingRunId: RunId | null;
+  /** What that entry said when its edit began, or null while the edit is being saved. */
+  readonly editingFromText?: string | null;
   readonly onEditQueuedRun: (request: EditQueuedRunRequest) => void;
   readonly onCancelEdit: () => void;
   readonly onImageExpand: (preview: ExpandedImagePreview) => void;
@@ -335,6 +337,8 @@ export function QueuedRunsControl({
               <Button
                 size="xs"
                 variant="ghost-muted"
+                // The button disappears on success. Keep the caret in the composer.
+                onPointerDown={(event) => event.preventDefault()}
                 disabled={resuming || busyRunId !== null}
                 onClick={async () => {
                   setResuming(true);
@@ -374,6 +378,9 @@ export function QueuedRunsControl({
               const rowRunId = item.runId;
               const rowServerIndex = item.serverIndex;
               const isEditing = rowRunId !== null && rowRunId === props.editingRunId;
+              // Words typed here stay, so saving them would take the other device's away unseen.
+              const changedElsewhere =
+                isEditing && props.editingFromText != null && item.text !== props.editingFromText;
               const rowDraggable =
                 rowRunId !== null && rowServerIndex !== null && canReorder && busyRunId === null;
               return (
@@ -502,6 +509,18 @@ export function QueuedRunsControl({
                         ))}
                       </span>
                     ) : null}
+                    {changedElsewhere ? (
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={<span className="text-xs text-warning-foreground" />}
+                        >
+                          Changed on another device
+                        </TooltipTrigger>
+                        <TooltipPopup side="top">
+                          Saving replaces it with your text. Cancel keeps it.
+                        </TooltipPopup>
+                      </Tooltip>
+                    ) : null}
                     {item.steerWhenLive ? (
                       <span className="text-xs text-muted-foreground">
                         Steers when the agent starts
@@ -572,6 +591,7 @@ export function QueuedRunsControl({
                                 size="xs"
                                 variant="ghost-muted"
                                 disabled={busyRunId !== null}
+                                onPointerDown={(event) => event.preventDefault()}
                                 onClick={() => void deliver(rowRunId, deliveryAction)}
                               >
                                 {deliveryAction === "sendNow" ? (
@@ -594,6 +614,7 @@ export function QueuedRunsControl({
                             render={
                               <ComposerBanner.Dismiss
                                 aria-label="Remove queued message"
+                                onPointerDown={(event) => event.preventDefault()}
                                 disabled={item.runId === null || busyRunId !== null}
                                 onClick={() => {
                                   if (item.runId !== null) void remove(item.runId);

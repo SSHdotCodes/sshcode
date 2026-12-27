@@ -2,7 +2,7 @@
  * Durable per-file scan cache.
  *
  * Transcripts are append-only and a file that has not changed can never yield
- * different usage, so parsed records are keyed by `(size, mtime)` and reused.
+ * different usage, so parsed records are reused by file identity, size, mtime and ctime.
  * Without this every server restart re-parses the whole window: roughly 3.5s
  * for a 30-day scan here, against ~11ms to reload this cache.
  *
@@ -62,6 +62,9 @@ export interface CachedFile {
   readonly tailDetails?: readonly UsageSessionDetail[];
   readonly size: number;
   readonly mtimeMs: number;
+  /** Older caches predate the replacement check. */
+  readonly fileId?: string;
+  readonly ctimeMs?: number;
   readonly provider: UsageProviderKind;
   /** Records from newline-terminated lines, up to `position.resumeOffset`. */
   readonly records: readonly UsageRecord[];
@@ -128,6 +131,8 @@ interface SerializedFile {
   readonly td?: readonly UsageSessionDetail[];
   readonly s: number;
   readonly m: number;
+  readonly i?: string;
+  readonly c?: number;
   readonly p: UsageProviderKind;
   readonly r: readonly SerializedRecord[];
   /** Tail records; see `CachedFile.tailRecords`. */
@@ -194,6 +199,9 @@ function serializeFile(entry: CachedFile, tables: InternTables): SerializedFile 
     ...(entry.details ? { d: entry.details, td: entry.tailDetails ?? [] } : {}),
     s: entry.size,
     m: entry.mtimeMs,
+    ...(entry.fileId === undefined || entry.ctimeMs === undefined
+      ? {}
+      : { i: entry.fileId, c: entry.ctimeMs }),
     p: entry.provider,
     r: entry.records.map(serializeRecord),
     t: entry.tailRecords.map(serializeRecord),
@@ -447,6 +455,9 @@ export function decodeScanCache(
       ...(details ? { details, tailDetails: tailDetails ?? [] } : {}),
       size: legacy ? -1 : entry.s,
       mtimeMs: entry.m,
+      ...(typeof entry.i === "string" && typeof entry.c === "number"
+        ? { fileId: entry.i, ctimeMs: entry.c }
+        : {}),
       provider,
       records,
       tailRecords,

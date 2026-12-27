@@ -916,7 +916,7 @@ function TooltipPopupContent({
               : "border bg-popover not-dark:bg-clip-padding shadow-md/5",
             // One wrap width for prose; code dumps get more room and break anywhere.
             variant === "code"
-              ? "max-w-120 wrap-anywhere text-left font-mono text-[11px] leading-relaxed"
+              ? "max-w-120 wrap-anywhere text-left font-mono text-[0.6875rem] leading-relaxed"
               : "max-w-80 wrap-anywhere whitespace-normal leading-snug",
             still && "transition-none data-ending-style:scale-100 data-starting-style:scale-100",
             className,

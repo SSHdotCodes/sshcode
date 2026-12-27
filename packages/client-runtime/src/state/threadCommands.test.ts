@@ -29,6 +29,7 @@ import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { EnvironmentRpcUnavailableError } from "../rpc/client.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { ThreadHistoryController } from "./threadHistoryController.ts";
+import { shellThreadsDelta, threadArrayIndexMap, threadArrayToken } from "./shellReducer.ts";
 import { createThreadEnvironmentAtoms } from "./threadCommands.ts";
 
 const ENVIRONMENT_ID = EnvironmentId.make("remote");
@@ -137,15 +138,127 @@ const makeHarness = Effect.fn("TestThreadCommands.makeHarness")(function* (
     ),
   );
   const snapshotAtom = Atom.family((_environmentId: EnvironmentId) => Atom.make(SNAPSHOT));
-  const commands = createThreadEnvironmentAtoms(runtime, snapshotAtom);
+  const titleFailures: string[] = [];
+  const commands = createThreadEnvironmentAtoms(runtime, snapshotAtom, (message) =>
+    titleFailures.push(message),
+  );
   const registry = AtomRegistry.make();
   yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
   const visibleAtom = commands.snapshotAtom(ENVIRONMENT_ID);
   registry.mount(visibleAtom);
-  return { registry, commands, snapshotAtom, visibleAtom, requests, supervisor };
+  return { registry, commands, snapshotAtom, visibleAtom, requests, supervisor, titleFailures };
 });
 
 describe("remote thread lifecycle commands", () => {
+  it.effect.each(["after", "before", "other", "success"] as const)(
+    "reports a title failure only to the window that requested it (%s)",
+    (timing) =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const source = h.snapshotAtom(ENVIRONMENT_ID);
+        const submitted = h.commands.updateMetadata.run(h.registry, {
+          environmentId: ENVIRONMENT_ID,
+          input: { threadId: THREAD_ID, regenerateTitle: true },
+        });
+        const { command, reply } = yield* Queue.take(h.requests);
+        const row = SNAPSHOT.threads[0]!;
+        const requestId = command.commandId;
+        const completed = {
+          ...SNAPSHOT,
+          snapshotSequence: 3,
+          threads: [
+            {
+              ...row,
+              titleRegeneration: null,
+              ...(timing === "success"
+                ? {}
+                : {
+                    titleRegenerationFailure: {
+                      requestId: timing === "other" ? CommandId.make("other-window") : requestId,
+                      message: "The title model failed. Try again.",
+                    },
+                  }),
+            },
+          ],
+        };
+        if (timing === "before") h.registry.set(source, completed);
+        yield* Deferred.succeed(reply, { sequence: 2 });
+        expect((yield* Effect.promise(() => submitted))._tag).toBe("Success");
+        if (timing !== "before") {
+          h.registry.set(source, {
+            ...SNAPSHOT,
+            snapshotSequence: 2,
+            threads: [{ ...row, titleRegeneration: { requestId, startedAt: NOW } }],
+          });
+          expect(h.titleFailures).toEqual([]);
+          h.registry.set(source, completed);
+        }
+        h.registry.set(source, { ...completed, snapshotSequence: 4 });
+        expect(h.titleFailures).toEqual(
+          timing === "other" || timing === "success" ? [] : ["The title model failed. Try again."],
+        );
+      }),
+  );
+
+  it.effect("does not publish the same rename twice while the list catches up", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const saving = h.commands.updateMetadata.run(h.registry, {
+        environmentId: ENVIRONMENT_ID,
+        input: { threadId: THREAD_ID, title: "Updated" },
+      });
+      const shown = h.registry.get(h.visibleAtom);
+      expect(shown!.threads[0]!.title).toBe("Updated");
+      const request = yield* Queue.take(h.requests);
+      yield* Deferred.succeed(request.reply, { sequence: 2 });
+      yield* Effect.promise(() => saving);
+      expect(h.registry.get(h.visibleAtom)).toBe(shown);
+    }),
+  );
+
+  it.effect("updates the chosen row without rebuilding the index of every chat", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const source = h.snapshotAtom(ENVIRONMENT_ID);
+      const other = { ...SNAPSHOT.threads[0]!, id: ThreadId.make("other") };
+      const initial = { ...SNAPSHOT, threads: [other, ...SNAPSHOT.threads] };
+      h.registry.set(source, initial);
+      const originalIndex = threadArrayIndexMap(initial.threads);
+      const saving = h.commands.updateMetadata.run(h.registry, {
+        environmentId: ENVIRONMENT_ID,
+        input: { threadId: THREAD_ID, title: "Updated" },
+      });
+      const rows = h.registry.get(h.visibleAtom)!.threads;
+      expect(rows[1]!.title).toBe("Updated");
+      expect(rows[0]).toBe(other);
+      expect(shellThreadsDelta(rows)).toEqual({
+        previousToken: threadArrayToken(initial.threads),
+        replacements: [{ index: 1, previous: initial.threads[1], next: rows[1] }],
+      });
+      expect(threadArrayIndexMap(rows)).toBe(originalIndex);
+      const request = yield* Queue.take(h.requests);
+      yield* Deferred.fail(request.reply, new Error("Name refused"));
+      yield* Effect.promise(() => saving);
+      expect(h.registry.get(h.visibleAtom)).toBe(initial);
+    }),
+  );
+
+  it.effect("leaves the list untouched when a pending command has no visible row", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const initial = h.registry.get(h.visibleAtom);
+      const saving = h.commands.archive.run(h.registry, {
+        environmentId: ENVIRONMENT_ID,
+        input: { threadId: ThreadId.make("absent") },
+      });
+      expect(h.registry.get(h.visibleAtom)).toBe(initial);
+      const request = yield* Queue.take(h.requests);
+      yield* Deferred.succeed(request.reply, { sequence: 2 });
+      yield* Effect.promise(() => saving);
+      expect(h.registry.get(h.visibleAtom)).toBe(initial);
+    }),
+  );
+
   it.effect.each([true, false])(
     "hides the account tip immediately and reconciles the server result (accepted=%s)",
     (accepted) =>
@@ -360,7 +473,21 @@ describe("remote thread lifecycle commands", () => {
   const actions = [
     ["archive", {}, { archivedAt: expect.anything() }],
     ["settle", {}, { settledOverride: "settled", pinnedAt: null, snoozedUntil: null }],
-    ["unsettle", { reason: "user" }, { settledOverride: "active", settledAt: null }],
+    [
+      "unsettle",
+      { reason: "user" },
+      { settledOverride: "active", unsettledAt: expect.any(Object) },
+    ],
+    [
+      "unsettle",
+      { reason: "user", unsettledAt: "2099-01-01T00:00:00.000Z" },
+      { settledOverride: "active", settledAt: null, unsettledAt: FUTURE },
+    ],
+    [
+      "unsettle",
+      { reason: "user", unsettledAt: null },
+      { settledOverride: "active", settledAt: null, unsettledAt: null },
+    ],
     ["snooze", { snoozedUntil: "2099-01-01T00:00:00.000Z" }, { snoozedUntil: FUTURE }],
     ["unsnooze", { reason: "user" }, { snoozedUntil: null, snoozedAt: null }],
     ["pin", { orderKey: "a" }, { pinnedAt: expect.any(Object), pinOrderKey: "a" }],
@@ -586,6 +713,27 @@ describe("remote thread lifecycle commands", () => {
       yield* Deferred.fail(request.reply, new Error("Thread removed"));
       yield* Effect.promise(() => result);
       expect(h.registry.get(h.visibleAtom)).toBe(removed);
+    }),
+  );
+
+  it.effect("leaves the rows of chats still settling as they are when another one is done", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const ids = ["settling-1", "settling-2", "settling-3"].map((id) => ThreadId.make(id));
+      const threads = ids.map((id) => ({ ...SNAPSHOT.threads[0]!, id }));
+      h.registry.set(h.snapshotAtom(ENVIRONMENT_ID), { ...SNAPSHOT, threads });
+      const results = ids.map((threadId) =>
+        h.commands.settle.run(h.registry, { environmentId: ENVIRONMENT_ID, input: { threadId } }),
+      );
+      const row = (index: number) => h.registry.get(h.visibleAtom)!.threads[index];
+      const waiting = [row(1), row(2)];
+      const first = yield* Queue.take(h.requests);
+      expect(first.command).toMatchObject({ threadId: ids[0] });
+      yield* Deferred.succeed(first.reply, { sequence: 2 });
+      yield* Effect.promise(() => results[0]!);
+      expect(row(0)).toMatchObject({ settledOverride: "settled" });
+      expect(row(1)).toBe(waiting[0]);
+      expect(row(2)).toBe(waiting[1]);
     }),
   );
 

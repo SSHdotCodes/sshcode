@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- A stub installer's stage step is a plain promise.
 import * as NodeFSP from "node:fs/promises";
 import { describe, it, assert } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   ProviderDriverKind,
@@ -32,7 +33,7 @@ import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
 import * as ModelManifest from "./ModelManifest.ts";
 import * as ProviderMaintenanceRunner from "./providerMaintenanceRunner.ts";
-import { HarnessUpdateDeferredError } from "./HarnessRollout.ts";
+import { HarnessUpdateDeferredError, installRelease, lastUpdate } from "./HarnessRollout.ts";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import type { ProviderInstallation } from "@t3tools/provider-core/server/maintenance";
 import {
@@ -1092,6 +1093,52 @@ describe("providerMaintenanceRunner", () => {
       ),
   );
 
+  it.effect(
+    "two servers refuse to start installers without a working shared lock, then retry",
+    () => {
+      let attempts = 0;
+      return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "updates-lock-" });
+        const blocked = path.join(root, "t3code-provider-updates");
+        yield* fs.writeFileString(blocked, "not a folder");
+        const a = yield* makeTestRunner((yield* makeRegistry(baseNativeCliProvider)).registry);
+        const b = yield* makeTestRunner((yield* makeRegistry(baseNativeCliProvider)).registry);
+        try {
+          vi.stubEnv("TMPDIR", root).stubEnv("TEMP", root).stubEnv("TMP", root);
+          const results = yield* Effect.all(
+            [a.updateProvider(NATIVE_CLI_DRIVER), b.updateProvider(NATIVE_CLI_DRIVER)],
+            { concurrency: 2 },
+          );
+          assert.strictEqual(attempts, 0);
+          for (const result of results) {
+            const state = result.providers[0]?.updateState;
+            assert.strictEqual(state?.status, "failed");
+            assert.include(state?.message ?? "", "try again");
+          }
+          yield* fs.remove(blocked);
+          const retry = yield* a.updateProvider(NATIVE_CLI_DRIVER);
+          assert.strictEqual(retry.providers[0]?.updateState?.status, "succeeded");
+          assert.strictEqual(attempts, 1);
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      }).pipe(
+        Effect.scoped,
+        Effect.provide([
+          NodeServices.layer,
+          layerNonWindowsPlatform,
+          layerLatestVersionHttpClient("0.0.0"),
+          layerMockSpawner(() => {
+            attempts++;
+            return { stdout: "updated" };
+          }),
+        ]),
+      );
+    },
+  );
+
   it.effect("prevents concurrent updates for the same provider", () => {
     const startedLatch: { resolve: () => void } = { resolve: () => {} };
     const releaseLatch: { resolve: () => void } = { resolve: () => {} };
@@ -1832,7 +1879,7 @@ it.effect("updating one of two accounts on the same program settles both", () =>
     };
     const noted: Array<readonly [string, string | null | undefined]> = [];
     let otherRead = yield* Deferred.make<void>();
-    const runner = yield* makeTestRunner({
+    const shared: ProviderRegistry.ProviderRegistry["Service"] = {
       ...registry,
       getProviderMaintenanceCapabilitiesForInstance: () =>
         fs.readFileString(entry).pipe(
@@ -1855,7 +1902,8 @@ it.effect("updating one of two accounts on the same program settles both", () =>
         Effect.suspend(() => {
           return id === other ? Deferred.succeed(otherRead, undefined) : Effect.void;
         }).pipe(Effect.asVoid),
-    });
+    };
+    const runner = yield* makeTestRunner(shared);
     const update = (instanceId: ProviderInstanceId) =>
       runner
         .updateProvider({ provider: CODEX_DRIVER, instanceId })
@@ -1869,6 +1917,18 @@ it.effect("updating one of two accounts on the same program settles both", () =>
       concurrency: "unbounded",
     });
     assert.deepStrictEqual([first?.status, second?.status], ["succeeded", "succeeded"]);
+    // A replacement by hand at the same version is no longer the verified installation.
+    assert.ok(first?.undoId && second?.undoId);
+    yield* fs.remove(entry);
+    yield* fs.writeFileString(entry, "0.0.1");
+    yield* ProviderMaintenanceRunner.checkInstalledHarnesses(shared, runner, {
+      enabled: Effect.succeed(true),
+      automatic: Effect.succeed(false),
+    });
+    assert.deepStrictEqual(
+      (yield* shared.getProviders).map((p) => p.updateState?.undoId),
+      [undefined, undefined],
+    );
     noted.length = 0;
     otherRead = yield* Deferred.make<void>();
 
@@ -1887,12 +1947,92 @@ it.effect("updating one of two accounts on the same program settles both", () =>
     Effect.provide([
       NodeServices.layer,
       layerNonWindowsPlatform,
+      ProviderLatestVersions.layer,
       layerLatestVersionHttpClient("0.0.1"),
       layerMockSpawner(() => {
         throw new Error("unexpected command");
       }),
     ]),
   ),
+);
+
+it.effect.each([{ latestVersion: null }, { latestVersion: "0.0.1" }, { latestVersion: "0.0.2" }])(
+  "a manual retry finishes a cut switch before comparing versions (latest $latestVersion)",
+  ({ latestVersion }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { registry } = yield* makeRegistry();
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "runner-cut-" }));
+      const entry = path.join(root, "tool");
+      yield* fs.writeFileString(entry, "0.0.0");
+      const stop = new AbortController();
+      const downloads: string[] = [];
+      const installation: ProviderInstallation = {
+        key: "cut",
+        root: path.join(root, "releases"),
+        entry,
+        stage: async (folder, version) => {
+          downloads.push(version);
+          const file = path.join(folder, "tool");
+          await NodeFSP.writeFile(file, version);
+          return file;
+        },
+        check: async (file, version) => {
+          if (file === entry && version === "0.0.1") {
+            stop.abort();
+            throw new Error("cannot start");
+          }
+          assert.strictEqual(await NodeFSP.readFile(file, "utf8"), version);
+        },
+      };
+      // The process stops just after the switch. Only the next server sees the startup failure.
+      const cut = yield* Effect.tryPromise(() =>
+        installRelease(
+          installation,
+          "0.0.0",
+          "0.0.1",
+          async () => {},
+          AbortSignal.timeout(12000),
+          stop.signal,
+        ),
+      ).pipe(Effect.flip);
+      assert.instanceOf(cut.cause, HarnessUpdateDeferredError);
+      const runner = yield* makeTestRunner({
+        ...registry,
+        getProviderMaintenanceCapabilitiesForInstance: () =>
+          fs.readFileString(entry).pipe(
+            Effect.orDie,
+            Effect.map((installedVersion) => {
+              const caps = lifecycleFor(CODEX_DRIVER);
+              return {
+                ...caps,
+                installedVersion,
+                latestVersion,
+                update: { ...caps.update!, installation },
+              };
+            }),
+          ),
+      });
+      const response = yield* runner.updateProvider(CODEX_DRIVER);
+      assert.strictEqual(yield* fs.readFileString(entry), "0.0.0");
+      assert.deepStrictEqual(downloads, ["0.0.1"]);
+      assert.strictEqual(
+        (yield* Effect.promise(() => lastUpdate(installation)))?.phase,
+        "restored",
+      );
+      assert.include(response.providers[0]?.updateState?.message ?? "", "Restored 0.0.0");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide([
+        NodeServices.layer,
+        layerNonWindowsPlatform,
+        layerLatestVersionHttpClient("0.0.1"),
+        layerMockSpawner(() => {
+          throw new Error("unexpected command");
+        }),
+      ]),
+    ),
 );
 
 it.effect("rechecks a pending unattended install under the Settings lock", () =>

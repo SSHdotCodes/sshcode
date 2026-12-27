@@ -8,12 +8,14 @@ import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NetService from "@t3tools/shared/Net";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { hasEnded } from "@t3tools/shared/testing/processEnds";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Sink from "effect/Sink";
@@ -1304,6 +1306,66 @@ describe("remote port picker", () => {
       assert.isBelow(picked, heldPort + 20);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+
+  it.effect("redacts secrets in tunnel exit stderr and remote log tails", () => {
+    const logged: Array<string> = [];
+    const secretProxyPass = "s3cr3tTunnelProxyPass99";
+    const secretBearer = "tok_tunnel_secret_987654321";
+    const secretLogToken = "pairing_secret_from_remote_log";
+    const spawner = ChildProcessSpawner.make((command) =>
+      Effect.sync(() => {
+        const args = commandArgs(command);
+        if (args.includes("-G")) return makeSuccessfulProcess("");
+        if (args.some((arg, index) => arg === "-s" && args[index + 1] === "--")) {
+          return makeSuccessfulProcess('{"remotePort":3773}\n');
+        }
+        if (args.includes("-N")) {
+          return {
+            ...makeSuccessfulProcess(""),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(255)),
+            stderr: Stream.make(
+              new TextEncoder().encode(
+                `Proxy https://alice:${secretProxyPass}@proxy.example.com rejected Bearer ${secretBearer}\n`,
+              ),
+            ),
+          };
+        }
+        return makeSuccessfulProcess(
+          `Server started\nToken: ${secretLogToken}\nhttps://host.example.com/#token=${secretLogToken}\n`,
+        );
+      }),
+    );
+    const layer = Layer.mergeAll(
+      NodeServices.layer,
+      Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Layer.succeed(HttpClient.HttpClient, testHttpClient),
+      Layer.succeed(NetService.NetService, testNetService),
+      SshAuth.SshPasswordPrompt.disabledLayer,
+      SshTunnel.SshEnvironmentManager.layer({ resolveCliRunner: Effect.succeed(ARCHIVE) }),
+      Layer.succeed(ServerDownloadsPublished, true),
+      Logger.layer([
+        Logger.make((options) => {
+          logged.push(JSON.stringify(options.message));
+        }),
+      ]),
+    );
+    return Effect.gen(function* () {
+      const manager = yield* SshTunnel.SshEnvironmentManager;
+      const error = yield* manager
+        .ensureEnvironment({
+          alias: "devbox",
+          hostname: "devbox.example.com",
+          username: "dev",
+          port: 2222,
+        })
+        .pipe(Effect.flip);
+      assert.instanceOf(error, SshCommandError);
+      const combined = `${error.message}\n${error.stderr}\n${logged.join("\n")}`;
+      assert.notInclude(combined, secretProxyPass);
+      assert.notInclude(combined, secretBearer);
+      assert.notInclude(combined, secretLogToken);
+    }).pipe(Effect.scoped, Effect.provide(layer));
+  });
 });
 
 // Runs a generated script with an isolated HOME, as an SSH remote would.
@@ -2296,7 +2358,8 @@ describe("pairing script", () => {
 
 describe("launch script", () => {
   const windowsHost = HostProcess.Platform.defaultValue() === "win32";
-  const FAKE_SERVER = `const fs = require("node:fs");
+  const FAKE_SERVER = `const { spawnSync } = require("node:child_process");
+const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const args = process.argv.slice(2);
@@ -2309,10 +2372,11 @@ const truncateOnce = args.includes("--truncate-once");
 // With this file a server takes a while to stop, and like the real one refuses a home in use.
 if (fs.existsSync(path.join(flag("--base-dir"), "slow-stop"))) {
   const runtimeFile = path.join(flag("--base-dir"), "userdata", "server-runtime.json");
-  try {
-    process.kill(JSON.parse(fs.readFileSync(runtimeFile, "utf8")).pid, 0);
-    process.exit(75);
-  } catch {}
+  if (fs.existsSync(runtimeFile)) {
+    const { pid } = JSON.parse(fs.readFileSync(runtimeFile, "utf8"));
+    const { stdout } = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+    if (stdout.trim() !== "" && !stdout.trim().startsWith("Z")) process.exit(75);
+  }
   process.on("SIGTERM", () => setTimeout(() => process.exit(0), 3500));
 }
 let truncated = false;
@@ -2366,14 +2430,9 @@ if (command === "serve") {
 }
 `;
 
-  const isAlive = (pid: number) => {
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch {
-      return false;
-    }
-  };
+  // Launched servers belong to nobody, and an ended one stays listed until the system collects it.
+  // The launch script does not count that as running either.
+  const isAlive = (pid: number) => !hasEnded(pid);
 
   const freeLoopbackPort = Effect.callback<number>((resume) => {
     const server = NodeNet.createServer();
@@ -2878,7 +2937,9 @@ if (command === "serve") {
         );
         assert.isTrue(Number.isSafeInteger(zombie) && zombie > 1);
         process.kill(zombie, "SIGKILL");
-        assert.include((yield* runScript(home, ["-c", `ps -o stat= -p ${zombie}`])).stdout, "Z");
+        // A Mac under load shows it as exiting first.
+        const dead = `until ps -o stat= -p ${zombie} | grep Z; do sleep 0.01; done`;
+        assert.include((yield* runScript(home, ["-c", dead])).stdout, "Z");
         yield* fs.writeFileString(`${stateDir}/pid`, `${zombie}\n`);
         yield* fs.writeFileString(
           `${home}/.sshcode/userdata/server-runtime.json`,

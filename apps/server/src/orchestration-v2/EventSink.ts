@@ -66,6 +66,7 @@ import {
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { replayAndBufferProjectedLiveEvents } from "./LiveStreamBudget.ts";
 import { ResourceCleanupService } from "./ResourceCleanupService.ts";
+import { encodedPayloadLength } from "../persistence/encodedEventPayload.ts";
 import type { UnsequencedProjectEvent } from "../persistence/OrchestrationEventStore.ts";
 import {
   boundCommandOutputForStorage,
@@ -88,6 +89,7 @@ import {
   isLinkWorkTool,
   linkById,
   linksOf,
+  mergeLinkedEdits,
   ThreadLinkDeliveryBlocked,
   ThreadLinkMutationDenied,
   type ThreadLinkAwarenessReceipt,
@@ -256,6 +258,8 @@ export interface EventSinkV2Shape {
   readonly mayHaveThreadLink: (threadId?: ThreadId) => Effect.Effect<boolean>;
   readonly write: (input: {
     readonly unlessMovedRunId?: RunId;
+    /** Place imported history after this turn without associating it with the local run. */
+    readonly appendAfterRunOrdinal?: number;
     readonly guardPendingUserInputCancellations?: boolean;
     readonly moveTurnItemToEnd?: TurnItemId;
     readonly commandId?: CommandId;
@@ -1233,6 +1237,9 @@ const layerBase: Layer.Layer<
     const endAfterEarlierRuns = Effect.fnUntraced(function* (run: OrchestrationV2Run) {
       const { completedAt, startedAt } = run;
       if (completedAt === null) return run;
+      // Archiving keeps the queue position. Its time identifies the entries to restore
+      // even when the clock went back since the last turn.
+      if (run.status === "cancelled" && startedAt === null && run.queuePosition != null) return run;
       const end = DateTime.formatIso(completedAt);
       const [saved] = yield* sql<{ readonly latest: string | null; readonly own: string | null }>`
         SELECT MAX(CASE WHEN run_id <> ${run.id} THEN completed_at END) AS latest,
@@ -1460,10 +1467,12 @@ const layerBase: Layer.Layer<
         effects = [],
         admittingMessage = false,
         moveTurnItemToEnd,
+        appendAfterRunOrdinal,
       }: {
         readonly effects?: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
         readonly admittingMessage?: boolean;
         readonly moveTurnItemToEnd?: TurnItemId;
+        readonly appendAfterRunOrdinal?: number;
       } = {},
     ) {
       const visible = input.some(
@@ -1524,7 +1533,7 @@ const layerBase: Layer.Layer<
                 )
               : turnItemPositions.normalize(
                   item,
-                  item.runId === null ? undefined : runOrdinals.get(item.runId),
+                  item.runId === null ? appendAfterRunOrdinal : runOrdinals.get(item.runId),
                   item.id === moveTurnItemToEnd,
                 );
           const normalized = position.pipe(Effect.map((payload) => ({ ...event, payload })));
@@ -1645,17 +1654,39 @@ const layerBase: Layer.Layer<
                   }),
                 );
                 const rows: Array<StreamedRowEvent> = [];
-                for (const slice of slices)
-                  for (const { event } of slice) if (isStreamedRowEvent(event)) rows.push(event);
+                let length = 0;
+                for (const slice of slices) {
+                  for (const { event } of slice) {
+                    if (!isStreamedRowEvent(event)) continue;
+                    rows.push(event);
+                    length += encodedPayloadLength(event.payload);
+                  }
+                }
+                // A screenshot can take several milliseconds each to log, project and commit.
+                // Let readers in between the copies, still holding the transaction and the
+                // same place in line. As in moveLine, avoid an extra round for a waiting Stop.
+                if (length >= 2_000_000 && !line.some(({ group }) => group === undefined)) {
+                  return Effect.gen(function* () {
+                    yield* Effect.yieldNow;
+                    yield* NodeSqliteClient.direct(
+                      sql,
+                      (writer) => applyNow(writer, rows),
+                      identity,
+                    );
+                    if (!line.some(({ group }) => group === undefined)) yield* Effect.yieldNow;
+                    return slices;
+                  });
+                }
                 applyNow(db, rows);
-                return slices;
+                return Effect.succeed(slices);
               },
               identity,
-            );
+            ).pipe(Effect.flatten);
 
     const writeEffect = Effect.fn("orchestrationV2.EventSink.write")(function* (
       input: Parameters<EventSinkV2Shape["writeWithEffects"]>[0] & {
         readonly unlessMovedRunId?: RunId;
+        readonly appendAfterRunOrdinal?: number;
         readonly prepareEvents?: Parameters<EventSinkV2Shape["write"]>[0]["prepareEvents"];
         /** Set when the caller already has its turn. */
         readonly place?: Place;
@@ -2032,7 +2063,8 @@ const layerBase: Layer.Layer<
       const expectedJson = yield* ProjectionStore.encodeTurnItemPayload(input.expected);
       return yield* writeIfStoredPayloadMatches(
         sql<{ readonly payload_json: string }>`
-          SELECT payload_json
+          SELECT CASE WHEN type = 'assistant_message' THEN rtrim(payload_json)
+            ELSE payload_json END AS payload_json
           FROM orchestration_v2_projection_turn_items
           WHERE turn_item_id = ${input.expected.id}
           LIMIT 1
@@ -2439,6 +2471,15 @@ const layerBase: Layer.Layer<
       const changes: OrchestrationV2DomainEvent[] = [];
       for (const event of events) {
         if (event.type !== "thread.archived" && event.type !== "thread.deleted") continue;
+        // A linked computer may belong to someone else. Schedules stay here,
+        // paused in the same transaction that seals their chat against new turns.
+        if (event.type === "thread.archived" && event.payload.movedTo?.linkId !== undefined) {
+          yield* sql`
+            UPDATE scheduled_tasks SET enabled = 0, next_run_at = NULL,
+              updated_at = ${DateTime.formatIso(event.occurredAt)}
+            WHERE thread_id = ${event.threadId} AND enabled = 1
+          `;
+        }
         if (!possibleLinks.has(event.threadId)) continue;
         const stored = yield* readLinkThread(event.threadId);
         const updated = new Map<ThreadId, OrchestrationV2AppThread>();
@@ -2987,7 +3028,7 @@ const layerBase: Layer.Layer<
         }),
         (result) =>
           Effect.gen(function* () {
-            yield* effectOutbox.signalCancellations(result.cancelledEffectIds);
+            yield* effectOutbox.signalCancellations(result.cancelledEffectIds, input.threadId);
             if (result.interrupts > 0) yield* effectOutbox.notifyAvailable(result.interrupts);
             if (result.committed) yield* publishStoredEvents(result.storedEvents);
           }),
@@ -3205,6 +3246,7 @@ const layerBase: Layer.Layer<
         ),
       write: (input) =>
         input.prepareEvents === undefined &&
+        input.appendAfterRunOrdinal === undefined &&
         input.unlessMovedRunId === undefined &&
         input.moveTurnItemToEnd === undefined
           ? writeGrouped(input)
@@ -3360,12 +3402,16 @@ const layerBase: Layer.Layer<
         commitThenPublish(
           Effect.gen(function* () {
             const thread = yield* readLinkThread(input.threadId);
-            if (thread === undefined || linksOf(thread).length === 0) return [];
+            if (thread === undefined || thread.deletedAt !== null) return [];
             const occurredAt = yield* DateTime.now;
-            const key = String(input.messageId);
+            // Each attempt can give back the same message's notes, just as it can take them.
+            const key = `${input.messageId}:${NodeCrypto.randomUUID()}`;
             let next = thread;
-            if (input.linkedEditNote !== undefined && next.linkedEditNote === undefined)
-              next = { ...next, linkedEditNote: input.linkedEditNote };
+            // The files changed even if the link ended or another edit arrived meanwhile.
+            if (input.linkedEditNote !== undefined) {
+              const note = mergeLinkedEdits(thread.linkedEditNote, input.linkedEditNote);
+              if (note !== thread.linkedEditNote) next = { ...thread, linkedEditNote: note };
+            }
             for (const receipt of input.receipts ?? []) {
               const link = linkById(next, receipt.linkId);
               if (link === undefined || link.awarenessReceipt !== receipt.key) continue;

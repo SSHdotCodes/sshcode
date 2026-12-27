@@ -6,6 +6,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as FileSystem from "effect/FileSystem";
+import * as TestClock from "effect/testing/TestClock";
 import { openSearchIndex, type SearchDocument, type SaidSearch } from "./ThreadSearchIndex.ts";
 
 const doc = (messageId: string, threadId: string, text: string): SearchDocument => ({
@@ -29,9 +30,9 @@ it.effect("ranks title phrases and distinct title words before message hits acro
     const index = yield* openSearchIndex(":memory:");
     yield* index.syncThreads(
       [
-        { threadId: "mention", title: "SSHCode megathread", activityAt: "2026-12-02" },
+        { threadId: "mention", title: "Kitchen megathread", activityAt: "2026-12-02" },
         { threadId: "weak-title", title: "Prompt prompting prompt", activityAt: "2026-12-01" },
-        { threadId: "wanted", title: "Find the Prompt for Bhbench", activityAt: "2026-11-25" },
+        { threadId: "wanted", title: "Find the Prompt for Orbitlab", activityAt: "2026-11-25" },
         { threadId: "build", title: "Build a Black Hole Simulation", activityAt: "2026-11-24" },
         { threadId: "reordered", title: "Black Hole Prompt Finder", activityAt: "2026-11-23" },
         {
@@ -75,13 +76,13 @@ it.effect("ranks title phrases and distinct title words before message hits acro
   }).pipe(Effect.scoped),
 );
 
-it.effect("finds chats about BetterWright above newer passing mentions across pages", () =>
+it.effect("finds chats about SilverBridge above newer passing mentions across pages", () =>
   Effect.gen(function* () {
     const index = yield* openSearchIndex(":memory:");
     const cases = [
-      ["old-title", "Review and Fix BetterWright Issues", "2026-10-20T12:00:00.000Z"],
-      ["prompt-parts", "Review Pi Prompt Parts Change", "2026-11-25T12:00:00.000Z"],
-      ["chromium", "Update BetterChromium Security Fixes", "2026-11-01T12:00:00.000Z"],
+      ["old-title", "Review and Fix SilverBridge Issues", "2026-10-20T12:00:00.000Z"],
+      ["prompt-parts", "Review Pi Prompt Layout Change", "2026-11-25T12:00:00.000Z"],
+      ["chromium", "Update SilverChromium Security Fixes", "2026-11-01T12:00:00.000Z"],
       ["workspace-only", "Workspace check", "2026-10-19T12:00:00.000Z"],
       ["one-day", "Follow up", "2026-11-26T12:00:00.000Z"],
       ["nine-minutes", "Investigate formatting", "2026-11-27T11:51:00.000Z"],
@@ -96,34 +97,34 @@ it.effect("finds chats about BetterWright above newer passing mentions across pa
         activityAt: activityAt!,
         context:
           threadId === "prompt-parts" || threadId === "workspace-only"
-            ? ["https-github-com-betterwright-betterwright"]
+            ? ["https-github-com-silverbridge-silverbridge"]
             : [],
         firstUserMessageId: `${threadId}:opening`,
       })),
     );
     yield* index.upsert([
-      doc("nine-minutes:mention", "nine-minutes", "A reference to BetterWright in passing."),
+      doc("nine-minutes:mention", "nine-minutes", "A reference to SilverBridge in passing."),
       doc(
         "prompt-parts:opening",
         "prompt-parts",
-        "https://github.com/BetterWright/BetterWright/pull/23",
+        "https://github.com/SilverBridge/SilverBridge/pull/23",
       ),
-      doc("chromium:opening", "chromium", "Check the BetterWright release for this change."),
-      doc("fifteen-minutes:mention", "fifteen-minutes", "BetterWright BetterWright BetterWright"),
-      doc("one-day:mention", "one-day", "See BetterWright for an example."),
+      doc("chromium:opening", "chromium", "Check the SilverBridge release for this change."),
+      doc("fifteen-minutes:mention", "fifteen-minutes", "SilverBridge SilverBridge SilverBridge"),
+      doc("one-day:mention", "one-day", "See SilverBridge for an example."),
     ]);
-    const first = yield* index.keyword("betterwright", 3);
+    const first = yield* index.keyword("silverbridge", 3);
     assert.deepEqual(
       first.matches.map((match) => match.threadId),
       ["prompt-parts", "chromium", "old-title"],
     );
     assert.equal(first.matches[0]?.messageId, "prompt-parts:opening");
-    const second = yield* index.keyword("betterwright", 3, first.nextCursor);
+    const second = yield* index.keyword("silverbridge", 3, first.nextCursor);
     assert.deepEqual(
       second.matches.map((match) => match.threadId),
       ["nine-minutes", "fifteen-minutes", "one-day"],
     );
-    const third = yield* index.keyword("betterwright", 3, second.nextCursor);
+    const third = yield* index.keyword("silverbridge", 3, second.nextCursor);
     assert.deepEqual(
       third.matches.map((match) => match.threadId),
       ["workspace-only"],
@@ -244,7 +245,7 @@ it.effect(
       yield* index.syncThreads([
         { ...threads[0]!, title: "Blur Example notes" },
         { ...threads[1]!, title: "Unrelated" },
-        { ...threads[2]!, title: "Build Prompt Based Image Redaction App" },
+        { ...threads[2]!, title: "Build Prompt Based Image Cropping App" },
       ]);
       yield* index.upsert([
         doc("blur", "three", "Added blur to the redaction tool."),
@@ -265,7 +266,7 @@ it.effect("keeps literal message hits ahead of title-only partial matches", () =
     const index = yield* openSearchIndex(":memory:");
     yield* index.syncThreads([
       { ...threads[0]!, title: "Blur Example notes", context: ["blur example dev"] },
-      { ...threads[2]!, title: "Build Prompt Based Image Redaction App" },
+      { ...threads[2]!, title: "Build Prompt Based Image Cropping App" },
     ]);
     yield* index.upsert([doc("host", "three", "Deployed to blur.example.dev.")]);
     const first = yield* index.keyword("blur example dev", 1);
@@ -393,6 +394,54 @@ it.effect("finds named chats before message hits and explains model and spelling
     yield* index.syncThreads([{ ...threads[0]!, title: "Archive resolver", model: "claude-opus" }]);
     assert.lengthOf((yield* index.keyword("muse wonder")).matches, 0);
     assert.equal((yield* index.keyword("opus")).matches[0]?.matchedModel, "claude-opus");
+  }).pipe(Effect.scoped),
+);
+
+it.effect("prefers a pasted path to the same words in a title or a shorter message", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads([{ ...threads[1]!, title: "Src charts axis tsx" }, threads[0]!]);
+    yield* index.upsert([
+      doc("plain", "one", "src charts axis tsx"),
+      doc("path", "one", "The change to src/charts/axis.tsx fixes the chart labels."),
+    ]);
+    const first = yield* index.keyword("src/charts/axis.tsx", 1);
+    assert.equal(first.matches[0]?.messageId, "path");
+    assert.isDefined(first.nextCursor);
+    const next = yield* index.keyword("src/charts/axis.tsx", 1, first.nextCursor);
+    assert.equal(next.matches[0]?.threadId, "two");
+  }).pipe(Effect.scoped),
+);
+
+it.effect("finds the model and harness of an old archived chat after a full refresh", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    const oldest = { ...threads[2]!, model: "fern-large", harness: "Workbench" };
+    yield* index.syncThreads([
+      ...Array.from({ length: 4_096 }, (_, i) => ({ ...threads[0]!, threadId: `recent-${i}` })),
+      oldest,
+    ]);
+    assert.deepInclude((yield* index.keyword("workbench fern")).matches[0], {
+      threadId: ThreadId.make(oldest.threadId),
+      matchedModel: oldest.model,
+      matchedHarness: oldest.harness,
+      archived: true,
+    });
+  }).pipe(Effect.scoped),
+);
+
+it.effect("keeps model and harness matches after syncing thousands of chats", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    const target = { ...threads[2]!, title: "Resolver", model: "qa-balanced", harness: "Fixture" };
+    yield* index.patchThreads({ upsert: [target], remove: [] });
+    const before = yield* index.keyword("fixture balanced resolver");
+    assert.equal(before.matches[0]?.threadId, target.threadId);
+    yield* index.syncThreads([
+      ...Array.from({ length: 4_100 }, (_, i) => ({ ...threads[0]!, threadId: `chat-${i}` })),
+      target,
+    ]);
+    assert.deepEqual(yield* index.keyword("fixture balanced resolver"), before);
   }).pipe(Effect.scoped),
 );
 
@@ -637,6 +686,75 @@ it.effect("a snippet names the message's chips instead of showing their links", 
   }).pipe(Effect.scoped),
 );
 
+it.effect("later pages reuse the search only while the chats and scope still match", () =>
+  Effect.gen(function* () {
+    let scans = 0;
+    const index = yield* openSearchIndex(":memory:", { onKeywordScan: () => scans++ });
+    yield* index.syncThreads(threads);
+    yield* index.upsert(threads.map(({ threadId }) => doc(threadId, threadId, "saffron")));
+    const first = yield* index.keyword("saffron", 1);
+    assert.equal(first.matches[0]?.threadId, "two");
+    assert.isDefined(first.nextCursor);
+    const next = () => index.keyword("saffron", 1, first.nextCursor);
+    assert.equal((yield* next()).matches[0]?.threadId, "one");
+    assert.equal(scans, 1);
+    const restricted = yield* index.keyword("saffron", 1, first.nextCursor, undefined, [
+      ThreadId.make("three"),
+    ]);
+    assert.equal(restricted.matches[0]?.threadId, "three");
+    const elsewhere = yield* index.keyword(
+      "saffron",
+      1,
+      first.nextCursor,
+      ProjectId.make("elsewhere"),
+    );
+    assert.isEmpty(elsewhere.matches);
+    assert.equal((yield* next()).matches[0]?.threadId, "one");
+    yield* index.removeMessage("one");
+    assert.equal((yield* next()).matches[0]?.threadId, "three");
+    yield* index.upsert([doc("one", "one", "saffron")]);
+    assert.equal((yield* next()).matches[0]?.threadId, "one");
+    yield* index.updateActivity({ threadId: "one", activityAt: "2026-10-28T00:00:00.000Z" });
+    assert.equal((yield* next()).matches[0]?.threadId, "three");
+    yield* index.removeMessage("three");
+    assert.isEmpty((yield* next()).matches);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("a search that names yesterday keeps every chat across its pages", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-10-28T18:00:00.000Z"));
+    const index = yield* openSearchIndex(":memory:");
+    const chats = ["1", "2", "3", "4", "5"].map((threadId, i) => ({
+      threadId,
+      projectId: "project",
+      title: `Chat ${threadId}`,
+      archived: false,
+      // Three chats of yesterday, then two older ones.
+      activityAt: `2026-10-${i < 3 ? 27 : 25}T1${9 - i}:00:00.000Z`,
+    }));
+    yield* index.syncThreads(chats);
+    yield* index.upsert(chats.map(({ threadId }) => doc(threadId, threadId, "saffron")));
+    const pages = Effect.fn(function* (query: string) {
+      const found: string[] = [];
+      let page = yield* index.keyword(query, 1);
+      while (true) {
+        found.push(...page.matches.map((match) => match.threadId));
+        if (!page.nextCursor || found.length > 5) return found;
+        page = yield* index.keyword(query, 1, page.nextCursor);
+      }
+    });
+    assert.deepEqual(yield* pages("the chat from yesterday about saffron"), [
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
+    ]);
+    assert.deepEqual(yield* pages("saffron"), ["1", "2", "3", "4", "5"]);
+  }).pipe(Effect.scoped),
+);
+
 it.effect(
   "handles limit 0 cleanly and pages identical-timestamp tiers without drops or duplicates",
   () =>
@@ -839,6 +957,28 @@ it.effect("forgets the meaning of edited and removed messages, keeping every oth
   }).pipe(Effect.scoped),
 );
 
+it.effect("an old model refusal cannot skip an edit, a rename or a successful retry", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads(threads);
+    yield* index.upsert([doc("a", "one", "First draft")]);
+    const draft = (yield* index.pending())[0]!;
+    yield* index.upsert([doc("a", "one", "Revised draft")]);
+    yield* index.skipVector(draft);
+    const revised = (yield* index.pending())[0]!;
+    assert.equal(revised?.text, "Revised draft");
+
+    yield* index.patchThreads({ upsert: [{ ...threads[0]!, title: "Final" }], remove: [] });
+    yield* index.skipVector(revised);
+    const renamed = (yield* index.pending())[0]!;
+    assert.equal(renamed?.title, "Final");
+
+    yield* index.storeVectors([{ ...renamed, vector: [1, 0] }]);
+    yield* index.skipVector(renamed);
+    assert.equal((yield* index.semantic([1, 0])).matches[0]?.messageId, "a");
+  }).pipe(Effect.scoped),
+);
+
 it.effect("gives the newest messages to the model first", () =>
   Effect.gen(function* () {
     const index = yield* openSearchIndex(":memory:");
@@ -848,7 +988,9 @@ it.effect("gives the newest messages to the model first", () =>
       (yield* index.pending(3)).map(({ text }) => text),
       ["text 19", "text 18", "text 17"],
     );
-    yield* index.skipVector("m19:0");
+    const newest = (yield* index.pending(1))[0]!;
+    assert.equal(newest.id, "m19:0");
+    yield* index.skipVector(newest);
     assert.equal((yield* index.pending(1))[0]?.text, "text 18");
     assert.deepEqual(yield* index.stats, { totalChunks: 20, embeddedChunks: 1 });
   }).pipe(Effect.scoped),
@@ -1150,4 +1292,34 @@ it.effect("stops looking for a word found everywhere, with the newest chats in h
       [["two", "newer-1999"]],
     );
   }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "shows the opening question on a full first page and finds later mentions on the next",
+  () =>
+    Effect.gen(function* () {
+      const index = yield* openSearchIndex(":memory:");
+      const chats = [
+        { ...threads[0]!, title: "Horizon report" },
+        { ...threads[1]!, firstUserMessageId: "opening" },
+        { ...threads[2]!, title: "Horizon sketches" },
+        { ...threads[0]!, threadId: "mention" },
+      ];
+      yield* index.syncThreads(chats);
+      yield* index.upsert([
+        doc("opening", "two", "How can I make the horizon of the city appear less hazy?"),
+        { ...doc("echo", "two", "Horizon"), source: "assistant" },
+        doc("later", "mention", "Under the horizon"),
+      ]);
+      const first = yield* index.keyword("horizon", 2);
+      assert.equal(first.matches[0]?.messageId, "opening");
+      assert.isDefined(first.nextCursor);
+      const next = yield* index.keyword("horizon", 2, first.nextCursor);
+      assert.deepEqual([...idsOf(first), ...idsOf(next)], ["two", "one", "three", "mention"]);
+      // If the opening stops matching, the later message cannot keep it in the first tier.
+      yield* index.updateActivity({ ...chats[1]!, firstUserMessageId: null });
+      assert.deepEqual(idsOf(yield* index.keyword("horizon", 2)), ["one", "three"]);
+      yield* index.patchThreads({ upsert: [{ ...chats[3]!, context: ["horizon"] }], remove: [] });
+      assert.equal((yield* index.keyword("horizon", 1)).matches[0]?.messageId, "later");
+    }).pipe(Effect.scoped),
 );

@@ -61,6 +61,25 @@ function press(editor: Editor, key: string) {
 }
 
 describe("composer emoji", () => {
+  it("leaves a word being confirmed with Enter alone while emoji suggestions are open", async () => {
+    const editor = await mount("great :ta");
+    await vi.waitFor(() =>
+      expect(document.querySelector('[role="option"]')?.textContent).toContain(":tada:"),
+    );
+    await act(async () => {
+      editor.view.dom.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          keyCode: 229,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(serializeEditorDoc(editor.state.doc).value).toBe("great :ta");
+    expect(commandKey).not.toHaveBeenCalled();
+  });
+
   it.each(["Enter", "Tab"])(
     "inserts the highlighted emoji with %s without submitting",
     async (key) => {
@@ -207,5 +226,23 @@ describe("composer emoji", () => {
     });
     expect(commandKey).toHaveBeenCalled();
     expect(serializeEditorDoc(editor.state.doc).value).toBe(":ta");
+  });
+
+  it("does not open emoji suggestions during IME composition and re-checks after composition ends", async () => {
+    const editor = await mount("");
+    const composing = vi.spyOn(editor.view, "composing", "get").mockReturnValue(true);
+    await act(async () => {
+      editor.view.dispatch(editor.state.tr.insertText(":ta"));
+    });
+    expect(document.querySelector('[role="listbox"][aria-label="Emoji suggestions"]')).toBeNull();
+
+    composing.mockReturnValue(false);
+    await act(async () => {
+      editor.view.dom.dispatchEvent(new Event("compositionend"));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+    await vi.waitFor(() =>
+      expect(document.querySelector('[role="option"]')?.textContent).toContain(":tada:"),
+    );
   });
 });

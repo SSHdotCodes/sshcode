@@ -12,7 +12,6 @@ import {
   type ApiKeyScope,
   type ThreadId,
 } from "@t3tools/contracts";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   active,
   metadata,
@@ -419,7 +418,13 @@ const make = (machine?: Writer) =>
         ) {
           // Unfinished again, and in no chat, it is no one's key while its value waits to go.
           const ended = { ...item, staged: true as const, scope: "chat" as const, threadId: null };
-          const marker = yield* orLater(discard(item, now), ended);
+          // Derive the tombstone timestamp from the persisted record so a full disk cannot cause
+          // repeated sweeps to emit different revision timestamps for the same version vector.
+          const endedAt =
+            item.expiresAt !== null && item.expiresAt <= now
+              ? Math.max(0, Math.floor(item.expiresAt), item.revision?.at ?? 0)
+              : Math.max(0, Math.floor(item.createdAt) + 86400000, item.revision?.at ?? 0);
+          const marker = yield* orLater(discard(item, endedAt), ended);
           if (marker) live.push(marker);
           dirty ||= !Equal.equals(marker, item);
         } else if (machine === "Mac" && item.scope === "all" && !item.revision && !item.staged) {
@@ -429,7 +434,7 @@ const make = (machine?: Writer) =>
             revised(
               item.name === "GEMINI_API_KEY_AUTO" ? item : { ...item, macManaged: true },
               machine,
-              now,
+              Math.max(0, Math.floor(item.createdAt)),
             ),
           );
           dirty = true;
@@ -487,6 +492,8 @@ const make = (machine?: Writer) =>
         )
           return yield* new ApiKeyError({ reason: "unavailable" });
         yield* listedValue(id);
+        const finalNow = yield* Clock.currentTimeMillis;
+        if (expired(item, finalNow)) return yield* new ApiKeyError({ reason: "unavailable" });
         const previous = items.filter(
           (old) =>
             old.id !== id &&
@@ -501,25 +508,26 @@ const make = (machine?: Writer) =>
           if (machine === "Remote" && previous.some((row) => row.macManaged))
             return yield* new ApiKeyError({ reason: "owner_required" });
           const prior = previous[0];
-          // A replacement from Settings keeps the provider, as it keeps connections.
-          const provider = item.provider ?? (prior && active(prior) ? prior.provider : undefined);
+          const livePrior = prior && active(prior) && !expired(prior, finalNow) ? prior : undefined;
+          // A replacement from Settings keeps the provider, as it keeps connections,
+          // only while the replaced key is still live and unexpired.
+          const provider = item.provider ?? livePrior?.provider;
           const kept = provider === undefined ? {} : { provider };
           // A provider named on the request card can narrow where a custom-named
           // key may go. Keep only the connections and default it still allows.
-          const connections = prior?.connections?.filter((c) =>
+          const connections = livePrior?.connections?.filter((c) =>
             validateConnection(c, { name: item.name, provider }),
           );
           const projectKey =
-            prior?.projectKey &&
-            !allowedProjectKey({ ...item, ...kept, connections }, prior.projectKey)
+            livePrior?.projectKey &&
+            !allowedProjectKey({ ...item, ...kept, connections }, livePrior.projectKey)
               ? undefined
-              : prior?.projectKey;
+              : livePrior?.projectKey;
           const projectPermissions =
-            prior &&
-            active(prior) &&
-            !prior.projectKey?.pairId &&
-            sameDestination(prior, { provider, projectKey, connections })
-              ? prior.projectPermissions
+            livePrior &&
+            !livePrior.projectKey?.pairId &&
+            sameDestination(livePrior, { provider, projectKey, connections })
+              ? livePrior.projectPermissions
               : undefined;
           // A previously local Remote entry remains local when rotated.
           const accepted =
@@ -537,12 +545,12 @@ const make = (machine?: Writer) =>
                     ...kept,
                     revision: prior?.revision,
                     connections,
-                    projectKey: prior && active(prior) ? projectKey : undefined,
+                    projectKey,
                     projectPermissions,
                     ...(prior?.macManaged ? { macManaged: true as const } : {}),
                   },
                   machine,
-                  yield* Clock.currentTimeMillis,
+                  finalNow,
                 );
           const next = [
             ...items.filter((row) => row !== item && !previous.includes(row)),

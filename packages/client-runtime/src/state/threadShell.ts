@@ -526,7 +526,9 @@ export function createEnvironmentThreadShellAtoms(input: {
         delta.replacements.every(
           (r) =>
             subagentRequest(r.previous) === subagentRequest(r.next) &&
-            (r.previous.title === r.next.title || subagentRequest(r.next) === null) &&
+            (subagentRequest(r.next) === null ||
+              (r.previous.title === r.next.title &&
+                r.previous.pendingRuntimeRequest?.id === r.next.pendingRuntimeRequest?.id)) &&
             sameSubagentLineage(r.previous, r.next),
         )
       ) {
@@ -801,14 +803,17 @@ export function createEnvironmentThreadShellAtoms(input: {
         }
       }
       if (away !== undefined) next.push(...away);
-      // Indicators read only ids, titles and the request kind, so other shell
-      // updates keep the old array.
+      // A second approval can replace the first without a gap. Keep the request identity
+      // for alerts, but ignore progress that changes neither the alert nor the indicator.
       if (
         previous.length === next.length &&
         previous.every(
           (thread, index) =>
             thread.id === next[index]?.id &&
+            thread.environmentId === next[index]?.environmentId &&
             thread.title === next[index]?.title &&
+            thread.source.pendingRuntimeRequest?.id ===
+              next[index]?.source.pendingRuntimeRequest?.id &&
             thread.hasPendingApprovals === next[index]?.hasPendingApprovals,
         )
       ) {
@@ -818,6 +823,21 @@ export function createEnvironmentThreadShellAtoms(input: {
       return next;
     }).pipe(Atom.withLabel(`environment-child-thread-inputs:${key}`));
   });
+
+  // One alert per lead, for the same request kind the chat list shows.
+  const subagentAlertSourcesAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) => {
+      const sources = new Map<ThreadId, EnvironmentThreadShell>();
+      for (const [threadId, kind] of get(pendingSubagentRequestsAtom(environmentId))) {
+        const children = get(childThreadInputsAtomFamily(threadKey({ environmentId, threadId })));
+        const source = children.find(
+          (child) => child.hasPendingApprovals === (kind === "approval"),
+        );
+        if (source) sources.set(threadId, source);
+      }
+      return sources;
+    }).pipe(Atom.withLabel(`environment-subagent-alert-sources:${environmentId}`)),
+  );
 
   const workingSubagentsAtomFamily = Atom.family((key: string) => {
     const lead = parseThreadKey(key);
@@ -1052,6 +1072,7 @@ export function createEnvironmentThreadShellAtoms(input: {
 
   return {
     pendingSubagentRequestsAtom,
+    subagentAlertSourcesAtom,
     modelManagerThreadRefAtom,
     environmentThreadsAtom,
     hiddenOnlyProjectIdsAtom,

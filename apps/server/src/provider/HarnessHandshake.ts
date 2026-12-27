@@ -36,12 +36,18 @@ const SIGN_IN =
  * Why a program that starts can't open a chat, or null when it can. A release with a missing part,
  * such as MiniMax without its database module, says hello like a whole one and fails every chat.
  */
-export function sessionProblem(answer: Record<string, unknown>) {
-  if (!answer.error) return null;
+function sessionProblem(kind: ProbeKind, answer: Record<string, unknown>) {
+  const codex = kind === "@openai/codex";
+  if (!answer.error) {
+    const result = object(answer.result);
+    const id = codex ? object(result.thread).id : result.sessionId;
+    return typeof id === "string" && id.trim() ? null : "It didn't open a chat.";
+  }
   const { code, message, data } = object(answer.error);
   const details = typeof data === "string" ? data : object(data).details;
   const said = [message, details].filter((text) => typeof text === "string" && text !== "");
-  if (code === -32000 || SIGN_IN.test(said.join(" "))) return null;
+  // Only ACP reserves this code for authentication. Codex uses it for other failures too.
+  if ((!codex && code === -32000) || SIGN_IN.test(said.join(" "))) return null;
   return "It can't open a chat: " + (said.at(-1) ?? "no reason given");
 }
 
@@ -284,7 +290,7 @@ export async function verifyStartup(
           }
           if (opening) {
             if (message.id !== 2 || message.method !== undefined) continue;
-            const problem = sessionProblem(message);
+            const problem = sessionProblem(kind, message);
             return stop(problem === null ? undefined : new Error(problem));
           }
           if (!spec.accepts(message)) continue;

@@ -6,6 +6,7 @@ import {
   type SelectProviderOptionDescriptor,
 } from "@t3tools/contracts";
 import type { CustomModelDefinition } from "@t3tools/shared/model";
+import * as Equal from "effect/Equal";
 
 /** Editable mirror of a `ProviderOptionChoice`. `key` is only a React key. */
 export interface EditorChoice {
@@ -259,7 +260,16 @@ export function validateDraft(draft: CustomModelDraft): string | null {
 }
 
 /** Convert a validated draft back into a definition. Blank name → slug. */
-export function definitionFromDraft(draft: CustomModelDraft): CustomModelDefinition {
+export function definitionFromDraft(
+  draft: CustomModelDraft,
+  edit?: { original: CustomModelDraft; latest: CustomModelDefinition },
+): CustomModelDefinition {
+  const name =
+    edit && draft.name.trim() === edit.original.name.trim()
+      ? edit.latest.name
+      : draft.name.trim() || draft.slug;
+  if (edit && Equal.equals(draft.descriptors, edit.original.descriptors))
+    return { ...edit.latest, name };
   const descriptors: ProviderOptionDescriptor[] = draft.descriptors.map((descriptor) => {
     const id = descriptor.id.trim();
     const label = descriptor.label.trim();
@@ -292,14 +302,46 @@ export function definitionFromDraft(draft: CustomModelDraft): CustomModelDefinit
       ...descriptor.meaning,
     };
   });
-  const name = draft.name.trim();
+  const { optionDescriptors: _, ...facts } = edit?.latest.capabilities ?? {};
   const capabilities: ModelCapabilities = {
-    ...draft.facts,
+    ...(edit ? facts : draft.facts),
     ...(descriptors.length > 0 ? { optionDescriptors: descriptors } : {}),
   };
   return {
     slug: draft.slug,
-    name: name || draft.slug,
+    name,
     capabilities: Object.keys(capabilities).length > 0 ? capabilities : null,
   };
+}
+
+/** Merge edits to different options. A renamed, added or deleted option makes a concurrent
+ * option edit ambiguous, so leave the draft open instead of overwriting the other window. */
+export function resolveCustomModelEdit(
+  draft: CustomModelDraft,
+  opened: { entry: CustomModelDefinition; draft: CustomModelDraft },
+  latest: CustomModelDefinition,
+): CustomModelDefinition | null {
+  const next = definitionFromDraft(draft, { original: opened.draft, latest });
+  if (latest.name !== opened.entry.name && next.name !== latest.name) return null;
+
+  const before = opened.entry.capabilities?.optionDescriptors ?? [];
+  const current = latest.capabilities?.optionDescriptors ?? [];
+  const requested = next.capabilities?.optionDescriptors ?? [];
+  if (Equal.equals(before, current) || Equal.equals(requested, current)) return next;
+  if (before.length !== current.length || before.length !== requested.length) return null;
+
+  const merged: ProviderOptionDescriptor[] = [];
+  for (const [index, option] of before.entries()) {
+    const theirs = current[index]!;
+    const ours = requested[index]!;
+    if (option.id !== theirs.id || option.id !== ours.id) return null;
+    if (Equal.equals(draft.descriptors[index], opened.draft.descriptors[index])) {
+      merged.push(theirs);
+    } else if (Equal.equals(option, theirs) || Equal.equals(ours, theirs)) {
+      merged.push(ours);
+    } else {
+      return null;
+    }
+  }
+  return { ...next, capabilities: { ...next.capabilities, optionDescriptors: merged } };
 }

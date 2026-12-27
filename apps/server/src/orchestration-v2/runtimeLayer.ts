@@ -7,6 +7,7 @@ import * as ForgetDeletedChats from "../sessionBoxes/ForgetDeletedChats.ts";
 import * as EventLogCompaction from "./EventLogCompaction.ts";
 import * as ProviderHealthReactor from "./ProviderHealthReactor.ts";
 import * as ProviderRecentUseReactor from "./ProviderRecentUseReactor.ts";
+import * as InternetReach from "../provider/internetReach.ts";
 import * as ProviderRetryWorker from "./ProviderRetryWorker.ts";
 import * as DelegatedTaskReconcileWorker from "./DelegatedTaskReconcileWorker.ts";
 import * as TerminalHandoffState from "./TerminalHandoffState.ts";
@@ -177,10 +178,11 @@ const layerProviderSessionManagerProvided = ProviderSessionManager.layer.pipe(
 );
 
 const layerProviderAuthServiceProvided = ProviderAuthService.layer.pipe(
-  Layer.provide(Layer.merge(ProjectionStore.layer, layerProviderSessionManagerProvided)),
+  Layer.provide(layerProviderSessionManagerProvided),
 );
 
 const layerRunExecutionServiceProvided = RunExecutionService.layer.pipe(
+  Layer.provide(InternetReach.layer),
   Layer.provide(
     Layer.mergeAll(
       McpAppModelContext.layer,
@@ -198,6 +200,7 @@ const layerHandoffBriefsProvided = HandoffBriefService.layer.pipe(
 );
 
 const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pipe(
+  Layer.provide(InternetReach.layer),
   Layer.provide(TerminalHandoffState.layer),
   Layer.provide(
     Layer.mergeAll(
@@ -503,6 +506,7 @@ export const layerProduction = Layer.mergeAll(
   layerScheduledTaskProvided,
   layerSecretRequestsProvided,
   ProviderRetryWorker.layer.pipe(
+    Layer.provide(InternetReach.layer),
     Layer.provide(Layer.mergeAll(ProjectionStore.layer, layerThreadManagementProvided)),
   ),
   DelegatedTaskReconcileWorker.layer.pipe(
@@ -512,7 +516,9 @@ export const layerProduction = Layer.mergeAll(
     Layer.provide(Layer.merge(layerOrchestratorProvided, ProjectionStore.layer)),
   ),
   LiveProgress.layerReactor.pipe(Layer.provide(layerOrchestratorProvided)),
-  ForgetDeletedChats.layer.pipe(Layer.provide(layerOrchestratorProvided)),
+  ForgetDeletedChats.layer.pipe(
+    Layer.provide(Layer.merge(layerOrchestratorProvided, ComposerSync.layer)),
+  ),
   ProviderHealthReactor.layer.pipe(Layer.provide(layerOrchestratorProvided)),
   ProviderRecentUseReactor.layer,
   layerAccountLoad,

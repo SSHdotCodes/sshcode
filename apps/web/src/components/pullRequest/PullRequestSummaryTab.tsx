@@ -587,7 +587,7 @@ export function PullRequestSummaryTab({
       toastCommandFailure(result, "Could not save the description", { cutOffToo: true });
       return;
     }
-    dropPullRequestEdit(bodyEditKey);
+    dropPullRequestEdit(bodyEditKey, body);
     setBodyScope(null);
     onRefresh();
   };
@@ -618,7 +618,7 @@ export function PullRequestSummaryTab({
         toastCommandFailure(result, "Could not save the comment", { cutOffToo: true });
         return;
       }
-      dropPullRequestEdit(editKey);
+      dropPullRequestEdit(editKey, body);
       setCommentScope(null);
       onRefresh();
     },

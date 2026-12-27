@@ -1,39 +1,33 @@
 import type {
   OrchestrationV2ProviderThread,
-  OrchestrationV2ProviderTurn,
   OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
+import { latestProviderTurnTokenUsage } from "@t3tools/shared/orchestrationV2Timeline";
+
+type UsageInput = Parameters<typeof latestProviderTurnTokenUsage>;
 
 /** Shows context for the provider conversation this chat will resume. */
 export function resolveThreadUsageContext(
   projection: {
-    readonly providerTurns: ReadonlyArray<
-      Pick<OrchestrationV2ProviderTurn, "providerThreadId" | "tokenUsage">
-    >;
+    readonly providerTurns: UsageInput[0];
+    readonly attempts?: UsageInput[2];
+    readonly runs?: UsageInput[3];
     readonly providerThreads: ReadonlyArray<
-      Pick<OrchestrationV2ProviderThread, "id" | "contextUsage">
+      Pick<OrchestrationV2ProviderThread, "id" | "contextUsage"> &
+        Partial<Pick<OrchestrationV2ProviderThread, "nativeThreadRef">>
     >;
   },
   activeProviderThreadId: OrchestrationV2ThreadProjection["thread"]["activeProviderThreadId"],
 ) {
-  let latest: OrchestrationV2ProviderTurn["tokenUsage"];
-  let latestUpdatedAt = Number.NEGATIVE_INFINITY;
-  for (const { providerThreadId, tokenUsage } of projection.providerTurns) {
-    if (
-      !tokenUsage ||
-      (activeProviderThreadId !== null && providerThreadId !== activeProviderThreadId)
-    )
-      continue;
-    const updatedAt = Date.parse(tokenUsage.updatedAt);
-    if (!latest || updatedAt >= latestUpdatedAt) {
-      latest = tokenUsage;
-      latestUpdatedAt = updatedAt;
-    }
-  }
+  const active = projection.providerThreads.find((thread) => thread.id === activeProviderThreadId);
   return (
-    latest ??
-    projection.providerThreads.find((thread) => thread.id === activeProviderThreadId)
-      ?.contextUsage ??
+    latestProviderTurnTokenUsage(
+      projection.providerTurns,
+      active ?? (activeProviderThreadId === null ? null : { id: activeProviderThreadId }),
+      projection.attempts,
+      projection.runs,
+    ) ??
+    active?.contextUsage ??
     null
   );
 }

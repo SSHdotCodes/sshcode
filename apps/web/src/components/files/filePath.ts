@@ -58,3 +58,37 @@ export function fileBreadcrumbParent(directoryPath: string): string | null {
   const separatorIndex = directoryPath.lastIndexOf("/");
   return separatorIndex === -1 ? "" : directoryPath.slice(0, separatorIndex);
 }
+
+export const MAX_BREADCRUMB_MENU_ENTRIES = 200;
+
+export interface VisibleBreadcrumbChildren {
+  readonly entries: ReadonlyArray<FileBreadcrumbChild>;
+  readonly currentEntryOutsideLimit: FileBreadcrumbChild | null;
+  readonly omittedCount: number;
+}
+
+/**
+ * Bounds a breadcrumb dropdown so opening a huge folder never mounts tens of
+ * thousands of menu items, while keeping the open file reachable when it sits
+ * past the cutoff.
+ */
+export function visibleBreadcrumbChildren(
+  children: ReadonlyArray<FileBreadcrumbChild>,
+  currentFilePath: string,
+  limit = MAX_BREADCRUMB_MENU_ENTRIES,
+): VisibleBreadcrumbChildren {
+  if (children.length <= limit) {
+    return { entries: children, currentEntryOutsideLimit: null, omittedCount: 0 };
+  }
+  const entries = children.slice(0, limit);
+  const currentIndex = children.findIndex(
+    (entry) => entry.kind === "file" && entry.path === currentFilePath,
+  );
+  const currentEntryOutsideLimit = currentIndex >= limit ? (children[currentIndex] ?? null) : null;
+  const shownCount = entries.length + (currentEntryOutsideLimit ? 1 : 0);
+  return {
+    entries,
+    currentEntryOutsideLimit,
+    omittedCount: Math.max(0, children.length - shownCount),
+  };
+}

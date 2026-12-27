@@ -5,6 +5,7 @@
 //
 //   node scripts/performance/ui-bench-load.ts <seeded-folder> <port> [--subagents 60] [--seconds 90]
 //     [--interval-ms 100] [--chat chat-1]
+//     [--chats 10] stream only in ordinary chats with seed-ui-home.ts --window-actions
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
@@ -29,6 +30,7 @@ import {
 const { positionals, values: options } = NodeUtil.parseArgs({
   allowPositionals: true,
   options: {
+    chats: { type: "string" },
     subagents: { type: "string", default: "60" },
     seconds: { type: "string", default: "90" },
     "interval-ms": { type: "string", default: "100" },
@@ -43,8 +45,15 @@ const origin = `http://127.0.0.1:${port}`;
 const pairing = NodeChildProcess.execFileSync(
   process.execPath,
   [
-    ...["src/bin.ts", "auth", "pairing", "create", "--base-dir", NodePath.join(directory, "base")],
-    ...["--ttl", "10m", "--json"],
+    "src/bin.ts",
+    "auth",
+    "pairing",
+    "create",
+    "--base-dir",
+    NodePath.join(directory, "base"),
+    "--ttl",
+    "10m",
+    "--json",
   ],
   {
     cwd: NodePath.resolve(import.meta.dirname, "../../apps/server"),
@@ -103,6 +112,16 @@ await Effect.runPromise(
         attachments: [],
         dispatchMode: { type: "start_immediately" },
       });
+    if (options.chats) {
+      // With seed-ui-home --window-actions the first ten ordinary chats run the streaming fixture.
+      for (let index = 0; index < Number(options.chats); index++) {
+        yield* start(
+          `chat-${index}`,
+          `Write it up. durationMs=${durationMs} intervalMs=${options["interval-ms"]} agent=${index} toolEvery=30 thoughtEvery=0 text=markdown`,
+        );
+      }
+      return;
+    }
     if (options.chat !== "none") {
       yield* start(
         options.chat,
@@ -121,5 +140,9 @@ await Effect.runPromise(
     );
   }).pipe(Effect.provide(protocol), Effect.scoped),
 );
-console.log(`${subagents} subagents and ${options.chat} stream for ${options.seconds} s`);
+console.log(
+  options.chats
+    ? `${options.chats} chats stream for ${options.seconds} s`
+    : `${subagents} subagents and ${options.chat} stream for ${options.seconds} s`,
+);
 process.exit(0);

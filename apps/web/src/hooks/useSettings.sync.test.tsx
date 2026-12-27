@@ -3,6 +3,7 @@ import {
   AuthSettingsWriteScope,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  ProjectId,
   type AuthEnvironmentScope,
   type AuthSessionState,
   type ServerSettings,
@@ -82,20 +83,20 @@ const session = (scopes: ReadonlyArray<AuthEnvironmentScope>): AuthSessionState 
 });
 let renderer: ReactTestRenderer | undefined;
 
-function SettingsEditor() {
+function SettingsEditor({ edit }: { edit: ServerSettingsPatch }) {
   const updateSettings = useUpdatePrimarySettings();
-  return <button onClick={() => updateSettings(patch)}>Save shared setting</button>;
+  return <button onClick={() => updateSettings(edit)}>Save shared setting</button>;
 }
 
 function saveSharedSettings() {
   renderer!.root.findByType("button").props.onClick();
 }
 
-async function mountEditor() {
+async function mountEditor(edit: ServerSettingsPatch = patch) {
   await act(() => {
     renderer = create(
       <RegistryContext.Provider value={state.registry!}>
-        <SettingsEditor />
+        <SettingsEditor edit={edit} />
       </RegistryContext.Provider>,
     );
   });
@@ -133,6 +134,19 @@ afterEach(async () => {
 });
 
 describe("shared settings writes", () => {
+  it("sends the list of edited project fields with the provider change", async () => {
+    const edit = {
+      projectSettingsOverrideKeys: ["providerInstances"],
+      projectSettingsOverrides: { [ProjectId.make("sample")]: null },
+    } satisfies ServerSettingsPatch;
+    await mountEditor(edit);
+    await act(async () => saveSharedSettings());
+    expect(state.persist).toHaveBeenCalledExactlyOnceWith({
+      environmentId: primaryId,
+      input: { patch: edit },
+    });
+  });
+
   it("waits for the remaining target before reporting a partial save", async () => {
     let finishRemote = () => {};
     const remote = new Promise((resolve) => {

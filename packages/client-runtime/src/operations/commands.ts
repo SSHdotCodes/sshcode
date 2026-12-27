@@ -19,6 +19,7 @@ import {
   type ModelSelection,
   type ModelPickerChoice,
   type NodeId,
+  type OrchestrationV2Checkpoint,
   type OrchestrationV2Command,
   type OrchestrationV2CreationSource,
   type PlanId,
@@ -40,16 +41,18 @@ import { modelSelectionCommandType } from "@t3tools/shared/model";
 import { backgroundWorkInterruptTarget } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import * as Crypto from "effect/Crypto";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import { getInitialServerConfig, request } from "../rpc/client.ts";
 import {
   awaitSendSession,
-  sendStopWithSocketRecovery,
+  sendConnectedCommand,
   sendWithSocketRecovery,
   withSendTimeout,
 } from "../rpc/pendingSend.ts";
+import { checkpointAtTurn } from "../state/threadCheckpoints.ts";
 import { runToStop } from "../state/threadExecution.ts";
 
 interface CommandMetadata {
@@ -107,6 +110,8 @@ export type SettleThreadInput = ThreadCommandInput;
 
 export interface UnsettleThreadInput extends ThreadCommandInput {
   readonly reason: "user";
+  /** Undo of a settle: the chat's `unsettledAt` from before it. Left out, the chat is back "now". */
+  readonly unsettledAt?: string | null;
 }
 
 export interface PinThreadInput extends ThreadCommandInput {
@@ -266,6 +271,8 @@ export interface RevertThreadCheckpointInput extends ThreadCommandInput {
   readonly checkpointId?: string;
   readonly scopeId?: string;
   readonly turnCount?: number;
+  /** The open chat may already identify the target. Older pages can lack its checkpoint. */
+  readonly knownCheckpoints?: ReadonlyArray<OrchestrationV2Checkpoint>;
 }
 
 export type StopThreadSessionInput = ThreadCommandInput;
@@ -317,7 +324,7 @@ export interface EditQueuedRunInput extends ThreadCommandInput {
   };
 }
 
-const allocateCommandId = Effect.fn("EnvironmentCommands.allocateCommandId")(function* (
+export const allocateCommandId = Effect.fn("EnvironmentCommands.allocateCommandId")(function* (
   input: CommandMetadata,
 ) {
   if (input.commandId !== undefined) return input.commandId;
@@ -480,7 +487,12 @@ function simpleThreadCommand(
   input: ThreadCommandInput,
 ) {
   return allocateCommandId(input).pipe(
-    Effect.flatMap((commandId) => dispatch({ type, commandId, threadId: input.threadId })),
+    Effect.flatMap((commandId) => {
+      const attempt = dispatch({ type, commandId, threadId: input.threadId });
+      return type === "thread.pin" || type === "thread.unpin"
+        ? attempt
+        : sendConnectedCommand(attempt);
+    }),
   );
 }
 
@@ -594,34 +606,45 @@ export const unpinThread = Effect.fn("EnvironmentCommands.unpinThread")(function
 export const unsettleThread = Effect.fn("EnvironmentCommands.unsettleThread")(function* (
   input: UnsettleThreadInput,
 ) {
-  return yield* dispatch({
-    type: "thread.unsettle",
-    commandId: yield* allocateCommandId(input),
-    threadId: input.threadId,
-    reason: input.reason,
-  });
+  return yield* sendConnectedCommand(
+    dispatch({
+      type: "thread.unsettle",
+      commandId: yield* allocateCommandId(input),
+      threadId: input.threadId,
+      reason: input.reason,
+      ...(input.unsettledAt === undefined
+        ? {}
+        : {
+            unsettledAt: input.unsettledAt === null ? null : DateTime.makeUnsafe(input.unsettledAt),
+          }),
+    }),
+  );
 });
 
 export const snoozeThread = Effect.fn("EnvironmentCommands.snoozeThread")(function* (
   input: SnoozeThreadInput,
 ) {
-  return yield* dispatch({
-    type: "thread.snooze",
-    commandId: yield* allocateCommandId(input),
-    threadId: input.threadId,
-    snoozedUntil: input.snoozedUntil,
-  });
+  return yield* sendConnectedCommand(
+    dispatch({
+      type: "thread.snooze",
+      commandId: yield* allocateCommandId(input),
+      threadId: input.threadId,
+      snoozedUntil: input.snoozedUntil,
+    }),
+  );
 });
 
 export const unsnoozeThread = Effect.fn("EnvironmentCommands.unsnoozeThread")(function* (
   input: UnsnoozeThreadInput,
 ) {
-  return yield* dispatch({
-    type: "thread.unsnooze",
-    commandId: yield* allocateCommandId(input),
-    threadId: input.threadId,
-    reason: input.reason,
-  });
+  return yield* sendConnectedCommand(
+    dispatch({
+      type: "thread.unsnooze",
+      commandId: yield* allocateCommandId(input),
+      threadId: input.threadId,
+      reason: input.reason,
+    }),
+  );
 });
 
 export const visitThread = Effect.fn("EnvironmentCommands.visitThread")(function* (
@@ -938,7 +961,7 @@ export const interruptThreadTurn = Effect.fn("EnvironmentCommands.interruptThrea
     const projection = yield* getProjection(input.threadId);
     const subagent = projection.subagents.find((agent) => agent.id === input.subagentId);
     if (subagent?.runId == null) return { sequence: 0 };
-    return yield* sendStopWithSocketRecovery(
+    return yield* sendConnectedCommand(
       dispatch({
         type: "subagent.stop",
         commandId: yield* allocateCommandId(input),
@@ -979,7 +1002,7 @@ export const interruptThreadTurn = Effect.fn("EnvironmentCommands.interruptThrea
   }
   if (runId === undefined) return { sequence: 0 };
   // A Stop lost with its connection would leave the agent working without a word.
-  return yield* sendStopWithSocketRecovery(
+  return yield* sendConnectedCommand(
     dispatch({
       type: "run.interrupt",
       commandId: yield* allocateCommandId(input),
@@ -1051,51 +1074,36 @@ export const keepThreadUserInputOpen = Effect.fn("EnvironmentCommands.keepThread
 
 export const revertThreadCheckpoint = Effect.fn("EnvironmentCommands.revertThreadCheckpoint")(
   function* (input: RevertThreadCheckpointInput) {
-    if (
-      input.checkpointId !== undefined &&
-      input.scopeId !== undefined &&
-      (yield* supportsServerResolvedCommandContext())
-    ) {
-      return yield* sendWithSocketRecovery(
-        dispatch({
-          type: "checkpoint.rollback",
-          ...(input.restoreFiles === undefined ? {} : { restoreFiles: input.restoreFiles }),
-          commandId: yield* allocateCommandId(input),
+    const atTurn = (checkpoints: ReadonlyArray<OrchestrationV2Checkpoint>) =>
+      input.turnCount === undefined ? undefined : checkpointAtTurn(checkpoints, input.turnCount);
+    const known = input.knownCheckpoints && atTurn(input.knownCheckpoints);
+    let checkpoint =
+      input.checkpointId !== undefined && input.scopeId !== undefined
+        ? {
+            id: CheckpointId.make(input.checkpointId),
+            scopeId: CheckpointScopeId.make(input.scopeId),
+          }
+        : known?.threadId === input.threadId &&
+            (known.status === "ready" || known.status === "missing")
+          ? known
+          : undefined;
+    if (!checkpoint || !(yield* supportsServerResolvedCommandContext())) {
+      const { checkpoints } = yield* getProjection(input.threadId);
+      const persisted =
+        checkpoints.find(
+          (candidate) => candidate.id === input.checkpointId && candidate.scopeId === input.scopeId,
+        ) ?? atTurn(checkpoints);
+      // A missing checkpoint (no git repository) still rewinds the conversation.
+      if (!persisted || (persisted.status !== "ready" && persisted.status !== "missing")) {
+        return yield* new OrchestrationV2CheckpointUnavailableError({
           threadId: input.threadId,
-          scopeId: CheckpointScopeId.make(input.scopeId),
-          checkpointId: CheckpointId.make(input.checkpointId),
-        }),
-      );
-    }
-    const projection = yield* getProjection(input.threadId);
-    let checkpoint = projection.checkpoints.find(
-      (candidate) => candidate.id === input.checkpointId && candidate.scopeId === input.scopeId,
-    );
-    for (
-      let index = projection.checkpoints.length - 1;
-      checkpoint === undefined && index >= 0;
-      index--
-    ) {
-      const candidate = projection.checkpoints[index]!;
-      const matches =
-        input.turnCount === 0
-          ? candidate.ordinalWithinScope === 0 && candidate.appRunOrdinal === null
-          : candidate.appRunOrdinal === input.turnCount;
-      if (matches) checkpoint = candidate;
-    }
-    // A missing checkpoint (no git repository) still rewinds the conversation.
-    if (
-      checkpoint === undefined ||
-      (checkpoint.status !== "ready" && checkpoint.status !== "missing")
-    ) {
-      const target =
-        input.checkpointId === undefined
-          ? `run ordinal ${input.turnCount ?? "unknown"}`
-          : `checkpoint ${input.checkpointId}`;
-      return yield* new OrchestrationV2CheckpointUnavailableError({
-        threadId: input.threadId,
-        target,
-      });
+          target:
+            input.checkpointId === undefined
+              ? `run ordinal ${input.turnCount ?? "unknown"}`
+              : `checkpoint ${input.checkpointId}`,
+        });
+      }
+      checkpoint = persisted;
     }
     // Only the answer can be lost. The message is gone then, and the caller has to hear of it.
     return yield* sendWithSocketRecovery(

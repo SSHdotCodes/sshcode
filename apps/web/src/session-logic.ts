@@ -540,6 +540,9 @@ export interface TimelineEntriesProjection {
   readonly entries: TimelineEntry[];
 }
 
+// Queued messages belong to the composer until the server starts their turns.
+const appearsInTimeline = (message: ChatMessage) => message.inputIntent !== "queued_turn";
+
 export function deriveTimelineEntriesFromVisibleTurnItems(
   input: TimelineEntriesInput,
 ): TimelineEntry[] {
@@ -821,7 +824,7 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
   }
 
   for (const message of input.optimisticMessages) {
-    if (message.inputIntent !== "queued_turn" && !retainedMessageIds.has(message.id)) {
+    if (appearsInTimeline(message) && !retainedMessageIds.has(message.id)) {
       retainedMessageIds.add(message.id);
       entries.push({
         id: message.id,
@@ -1013,7 +1016,11 @@ function reuseTimelineEntries(
   const before = previous.input;
   if (
     input.visibleTurnItems.length < before.visibleTurnItems.length ||
-    !shallow(input.optimisticMessages, before.optimisticMessages) ||
+    (input.optimisticMessages !== before.optimisticMessages &&
+      !shallow(
+        input.optimisticMessages.filter(appearsInTimeline),
+        before.optimisticMessages.filter(appearsInTimeline),
+      )) ||
     !shallow(input.anchoredMessages, before.anchoredMessages) ||
     !shallow(input.attachmentUrlById, before.attachmentUrlById) ||
     !shallow(input.attempts, before.attempts) ||
@@ -1023,12 +1030,13 @@ function reuseTimelineEntries(
   ) {
     return null;
   }
+  if (input.visibleTurnItems === before.visibleTurnItems) return previous.entries;
   const appended = input.visibleTurnItems.length > before.visibleTurnItems.length;
   // Anchored and optimistic messages need to be interleaved/deduplicated when
   // committed items arrive. Keep the full projection for that transition.
   if (
     appended &&
-    (input.optimisticMessages.length > 0 || (input.anchoredMessages?.length ?? 0) > 0)
+    (input.optimisticMessages.some(appearsInTimeline) || (input.anchoredMessages?.length ?? 0) > 0)
   ) {
     return null;
   }

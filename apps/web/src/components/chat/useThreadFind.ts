@@ -52,7 +52,10 @@ export function useThreadFind({
   enabled: boolean;
   progressive?: boolean;
   skills?: readonly InlineSkill[];
-  content: Pick<OrchestrationV2ThreadProjection, "visibleTurnItems" | "runs"> | undefined;
+  content:
+    | (Pick<OrchestrationV2ThreadProjection, "visibleTurnItems" | "runs"> &
+        Partial<Pick<OrchestrationV2ThreadProjection, "updatedAt">>)
+    | undefined;
 }) {
   const findPositionReaderRef = useRef<ThreadFindPositionReader | null>(null);
   const lastContentRef = useRef(content);
@@ -242,9 +245,21 @@ export function useThreadFind({
     if (!remote.error) refreshLiveResultsRef.current();
   }, [remote.isPending, remote.error]);
   useEffect(() => {
-    if (lastContentRef.current === content) return;
+    const previous = lastContentRef.current;
+    if (previous === content) return;
     lastContentRef.current = content;
     if (!isOpen || !state.query.trim() || refreshTimerRef.current !== null) return;
+    // Find already searched the whole chat. Merging older pages, including the
+    // second pass that fills in gaps, keeps the live revision and the last item.
+    if (
+      previous &&
+      content &&
+      previous.runs === content.runs &&
+      previous.updatedAt === content.updatedAt &&
+      previous.visibleTurnItems.length < content.visibleTurnItems.length &&
+      previous.visibleTurnItems.at(-1)?.item === content.visibleTurnItems.at(-1)?.item
+    )
+      return;
     refreshTimerRef.current = setTimeout(() => {
       refreshTimerRef.current = null;
       refreshLiveResultsRef.current();
@@ -363,6 +378,7 @@ function useServerResults(
               ...(start ? { start } : {}),
               ...(offset !== 0 ? { offset } : {}),
               skills: skillLabels,
+              subagents: true,
             },
           })
         : null,

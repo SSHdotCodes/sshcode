@@ -24,6 +24,15 @@ function feed(chunks: ReadonlyArray<string>, maxChars?: number): TerminalOutputS
 const plain = (input: string) => terminalOutputPlainText(normalizeTerminalOutput(input).text);
 
 describe("appendTerminalOutput", () => {
+  it("omits split PTY size changes from timeline and search text", () => {
+    const raw = "before\x1b]7770;100;24\x07after";
+    for (let cut = 0; cut <= raw.length; cut++) {
+      expect(terminalOutputPlainText(feed([raw.slice(0, cut), raw.slice(cut)]).text)).toBe(
+        "beforeafter",
+      );
+    }
+  });
+
   it("keeps colours as canonical codes that reset at each line end", () => {
     expect(normalizeTerminalOutput("\u001b[1;32mPASS\u001b[0m ok\u001b]0;title\u0007\n").text).toBe(
       "\u001b[0;1;32mPASS\u001b[0m ok\n",

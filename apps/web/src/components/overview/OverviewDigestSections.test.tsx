@@ -6,9 +6,11 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 
 const answers = vi.hoisted(() => new Map<string, unknown>());
+const privacy = vi.hoisted(() => ({ hidden: false }));
+vi.mock("../../hooks/usePrivacyMode", () => ({ usePrivacyMode: () => privacy.hidden }));
 vi.mock("../../state/environments", async (original) => ({
   ...(await original<typeof import("../../state/environments")>()),
-  useEnvironment: () => undefined,
+  useEnvironment: (id: string) => ({ label: id === "here" ? "Desk" : "Studio" }),
 }));
 vi.mock("../../state/entities", async (original) => ({
   ...(await original<typeof import("../../state/entities")>()),
@@ -34,6 +36,54 @@ vi.mock("@tanstack/react-router", async (original) => ({
 }));
 
 import { OverviewDigestSection } from "./OverviewDigestSections";
+
+it("tells same-named chats apart on two computers without expanding their updates", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const rows = Array.from({ length: 8 }, (_, index) => ({
+    environmentId: EnvironmentId.make(index % 2 ? "away" : "here"),
+    at: 1,
+    detail: null,
+    shell: {
+      id: ThreadId.make("chat-" + Math.floor(index / 2)),
+      title: "Check export",
+      activeRunId: "run",
+    } as never,
+  }));
+  const show = (namesComputers: boolean) =>
+    act(async () =>
+      root.render(
+        <OverviewDigestSection
+          title="In progress"
+          rows={rows}
+          now={100}
+          since={null}
+          opened={0}
+          namesComputers={namesComputers}
+        />,
+      ),
+    );
+  try {
+    await show(true);
+    const chats = container.querySelectorAll("li");
+    expect(chats).toHaveLength(8);
+    expect(chats[0]?.textContent).toContain("Desk");
+    expect(chats[1]?.textContent).toContain("Studio");
+    privacy.hidden = true;
+    await show(true);
+    expect(container.textContent).not.toContain("Desk");
+    expect(container.textContent).not.toContain("Studio");
+    expect(container.textContent).toContain("Computer ");
+    privacy.hidden = false;
+    await show(false);
+    expect(container.textContent).not.toContain("Desk");
+  } finally {
+    privacy.hidden = false;
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
 
 it("keeps a row's history while coming back to the window asks for it again", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);

@@ -8,7 +8,7 @@ import {
 } from "@t3tools/contracts";
 import { reportLabel } from "@t3tools/provider-core/server/notification";
 import * as Schema from "effect/Schema";
-import { subagentName } from "./NotificationMailbox.ts";
+import { subagentLabel } from "./NotificationMailbox.ts";
 import { taskReference } from "./taskReference.ts";
 
 const encodeQuestionArray = Schema.encodeSync(Schema.Array(OrchestrationV2UserInputQuestion));
@@ -36,13 +36,14 @@ export const delegatedTaskQuestionNotice = (
 ) => {
   const label = reportLabel(task.title?.trim() || task.prompt);
   const state = responseType === "message" ? "still working" : "blocked";
-  const id = taskReference(task.id);
-  const target = `{threadId:"${id}",requestId:"${requestId}"}`;
+  const title = subagentLabel(task);
+  const name = title === undefined ? "Subagent" : `Subagent "${title}"`;
+  const target = `{threadId:${JSON.stringify(taskReference(task.id))},requestId:${JSON.stringify(requestId)}}`;
   const question =
-    questions.length > 0 ? encodeQuestions(questions) : `Read t3_pending_request_read(${target}).`;
+    questions.length > 0 ? `${encodeQuestions(questions)}\n` : "t3_pending_request_read then ";
   return {
     ...delegatedTaskQuestionIds(task.threadId, requestId),
-    text: `${subagentName(task)}: question (${task.providerInstanceId}/${task.model ?? "default"}), ${state}.\n${question}\nAnswer via t3_pending_request_respond with ${target} and answers from task/user instructions; otherwise ask_user and relay the reply.`,
+    text: `${name}: question (${task.providerInstanceId}/${task.model ?? "default"}), ${state}.\n${question}t3_pending_request_respond ${target} with answers from task/user instructions. If unclear, ask_user and relay.`,
     notification: {
       source: { kind: "delegated_task" as const, taskIds: [task.id], childThreadId },
       outcome: "updated" as const,

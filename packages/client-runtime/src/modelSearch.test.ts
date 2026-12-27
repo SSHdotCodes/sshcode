@@ -221,6 +221,23 @@ function search(query: string, models: ReadonlyArray<CatalogModel> = catalog): s
 }
 
 describe("rankModelPickerSearch", () => {
+  it("finds a joined name without conflating different release numbers", () => {
+    const names = instanceModels("orchard", "Orchard", ["Winter Pear 1.2", "Winter Pear 12"]);
+    expect(search("winterpear 1.2", names)).toEqual(["Winter Pear 1.2"]);
+    expect(search("winterpear12", names)).toEqual(["Winter Pear 12"]);
+    expect(search("wiper12", names)).toEqual([]);
+  });
+
+  it("keeps a literal name ahead of an alias or a favorite with different spacing", () => {
+    const [spaced, joined] = instanceModels("orchard", "Orchard", ["Winter Pear", "WinterPear"]);
+    const rows = [
+      { ...spaced!, isFavorite: true },
+      { ...spaced!, name: "Summer", aliases: ["WinterPear"] },
+      joined!,
+    ];
+    expect(search("WinterPear", rows)).toEqual(["WinterPear", "Winter Pear", "Summer"]);
+  });
+
   it.each([
     [
       "opus",
@@ -333,6 +350,12 @@ describe("model id search", () => {
   it("finds a model by its id when the search has a slash", () => {
     expect(scoreModelPickerSearch(hy4, "tencent/hy4")).not.toBeNull();
     expect(scoreModelPickerSearch(hy4, "openrouter/tencent/hy4")).not.toBeNull();
+  });
+
+  it("finds a renamed model by its full ID without matching fragments of the ID", () => {
+    const renamed = { ...hy4, name: "Spruce", slug: "qa-painter" };
+    expect(scoreModelPickerSearch(renamed, "qa-painter")).not.toBeNull();
+    expect(scoreModelPickerSearch(renamed, "painter")).toBeNull();
   });
 
   it("leaves plain searches to names", () => {

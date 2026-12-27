@@ -36,12 +36,14 @@ lines.on("line", (line) => {
             session: {},
             subscription_type: "pro",
             rate_limits_available: true,
-            rate_limits: {
-              five_hour: {
-                utilization: marker && NodeFS.existsSync(marker) ? 0 : 100,
-                resets_at: null,
-              },
-            },
+            rate_limits: process.env.T3_CLAUDE_RATE_LIMITS_FILE
+              ? JSON.parse(NodeFS.readFileSync(process.env.T3_CLAUDE_RATE_LIMITS_FILE, "utf8"))
+              : {
+                  five_hour: {
+                    utilization: marker && NodeFS.existsSync(marker) ? 0 : 100,
+                    resets_at: null,
+                  },
+                },
           },
         },
       }) + "\n",

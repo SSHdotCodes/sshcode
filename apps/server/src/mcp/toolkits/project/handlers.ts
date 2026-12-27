@@ -11,6 +11,7 @@ import {
   type SourceControlCloneRepositoryInput,
   type SourceControlCloneRepositoryResult,
 } from "@t3tools/contracts";
+import { replaceHiddenModel, selectionMayBeHidden } from "@t3tools/shared/listedModels";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -19,6 +20,7 @@ import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts"
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import * as Claims from "../../../orchestration-v2/AttachmentClaims.ts";
 import * as Project from "../../../project/ProjectService.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import type { GitCloneProgressLine } from "../../../project/gitCloneProgress.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
@@ -272,9 +274,19 @@ export const layer = McpToolAccess.toLayer(
                   Effect.flatMap((service) => service.getSettings),
                   Effect.mapError(unavailable),
                 );
-                modelSelection =
-                  resolveProjectSettings(settings, project.id, project).settings
-                    .defaultModelSelection ?? undefined;
+                const configured = resolveProjectSettings(settings, project.id, project).settings
+                  .defaultModelSelection;
+                if (configured !== null && selectionMayBeHidden(settings, configured)) {
+                  const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+                  const providers = Option.isSome(registry)
+                    ? yield* registry.value.getProviders
+                    : [];
+                  modelSelection =
+                    replaceHiddenModel({ settings, providers }, project.id, configured) ??
+                    undefined;
+                } else {
+                  modelSelection = configured ?? undefined;
+                }
               }
             }
             if (modelSelection === undefined)
@@ -357,9 +369,10 @@ export const layer = McpToolAccess.toLayer(
           return result.value;
         }),
       ),
-      t3_project_create: McpToolAccess.writesEnvironment(({ workspaceRoot, ...input }, check) =>
+      t3_project_create: McpToolAccess.writesEnvironment((params, check) =>
         Effect.gen(function* () {
-          const { caller, threads } = yield* check;
+          const { workspaceRoot, clientRequestId, ...input } = params;
+          const { caller, threads, scope } = yield* check;
           yield* refuseRestrictedCaller(threads, caller, PROJECT_MUTATION_REFUSAL);
           const projects = yield* Project.ProjectService;
           if (workspaceRoot === undefined) {
@@ -373,18 +386,25 @@ export const layer = McpToolAccess.toLayer(
               return yield* new OrchestratorMcpFailure({
                 code: "invalid_request",
                 message:
-                  "A project started from its title takes only a title; set scripts or defaultModelSelection afterwards with t3_project_update.",
+                  "For a new folder, set scripts or defaultModelSelection afterwards with t3_project_update.",
               });
             const folders = yield* ManagedProjectFolders.ManagedProjectFolders;
-            const created = yield* folders.createNamedProject({ name: input.title }).pipe(
-              Effect.mapError(
-                (error) =>
-                  new OrchestratorMcpFailure({
-                    code: "orchestration_error",
-                    message: error.message,
-                  }),
-              ),
-            );
+            const created = yield* folders
+              .createNamedProject({
+                name: input.title,
+                ...(clientRequestId === undefined
+                  ? {}
+                  : { clientRequestId: `mcp:${scope.requestNamespace}:${clientRequestId}` }),
+              })
+              .pipe(
+                Effect.mapError(
+                  (error) =>
+                    new OrchestratorMcpFailure({
+                      code: "orchestration_error",
+                      message: error.message,
+                    }),
+                ),
+              );
             const project = yield* projects.getById(created.projectId).pipe(
               Effect.mapError(unavailable),
               Effect.flatMap(

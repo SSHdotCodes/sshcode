@@ -621,6 +621,32 @@ describe("GitHubSourceControlProvider writes", () => {
     }).pipe(Effect.provide(layer));
   });
 
+  it.effect("creates no repository for the address of another host", () => {
+    const requests: Array<string> = [];
+    const { layer } = harness({
+      remotes: "",
+      api: {
+        rest: (input) =>
+          Effect.sync(() => {
+            requests.push(input.path);
+            return restResponse({ login: "me" });
+          }),
+      },
+    });
+    return Effect.gen(function* () {
+      const gh = yield* GitHubSourceControlProvider.make;
+      const error = yield* gh
+        .createRepository({
+          cwd: "/repo",
+          repository: "git@gitlab.com:acme/new.git",
+          visibility: "private",
+        })
+        .pipe(Effect.flip);
+      assert.include(error.message, "Repositories are named owner/name.");
+      assert.deepStrictEqual(requests, []);
+    }).pipe(Effect.provide(layer));
+  });
+
   it.effect("looks up a bare repository name under the signed-in account on that host", () => {
     const requests: Array<string> = [];
     return Effect.gen(function* () {

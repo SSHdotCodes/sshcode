@@ -46,11 +46,11 @@ export function subagentChatState(
         };
   }
   // Its turn ended, and a command or subagent of its own still runs.
-  if (shell.runtime?.waitingOnBackgroundWork)
+  if (shell.runtime?.waitingOnBackgroundWork || shell.runtime?.status === "idle")
     return {
       label: "Waiting",
       tone: "plain",
-      since: shell.runtime.activityStartedAt ?? since,
+      since: shell.source.backgroundWaitStartedAt ?? shell.runtime.activityStartedAt ?? since,
       at: null,
     };
   // Its turn failed and is about to be tried again by itself.

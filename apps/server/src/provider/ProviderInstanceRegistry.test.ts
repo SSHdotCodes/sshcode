@@ -47,8 +47,10 @@ import type { CursorSettings } from "@t3tools/provider-cursor/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import { HttpClient, HttpClientResponse } from "effect/http";
@@ -577,6 +579,95 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       }),
   );
 
+  it.live.skipIf(windowsHost)(
+    "dates usage Claude answers from its saved copy by when that was saved",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const fixtures = yield* makeTildeProviderFixtures();
+        const rateLimitsFile = path.join(fixtures.claudeHomePath, "rate-limits.json");
+        const startedAt = DateTime.toEpochMillis(yield* DateTime.now);
+        const minutesAgo = (minutes: number) => startedAt - minutes * 60_000;
+        const claudeSaved = (accountUuid: string, savedAt: number) =>
+          fs.writeFileString(
+            path.join(fixtures.claudeHomePath, ".claude.json"),
+            JSON.stringify({
+              oauthAccount: { accountUuid: "account-a", organizationUuid: "org-a" },
+              cachedUsageUtilization: { accountUuid, fetchedAtMs: savedAt, utilization: {} },
+            }),
+          );
+        // Only an answer of the plan endpoint itself names the scoped models.
+        const claudeAnswers = (used: number | null, from: "endpoint" | "saved copy") =>
+          fs.writeFileString(
+            rateLimitsFile,
+            JSON.stringify(
+              used === null
+                ? null
+                : {
+                    five_hour: { utilization: used, resets_at: null },
+                    ...(from === "endpoint" ? { model_scoped: [] } : {}),
+                  },
+            ),
+          );
+        const instanceId = ProviderInstanceId.make("claude_saved_usage");
+        const { registry } = yield* makeProviderInstanceRegistry({
+          drivers: [ClaudeDriver],
+          configMap: {
+            [instanceId]: {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              enabled: true,
+              environment: [
+                { name: "T3_CLAUDE_RATE_LIMITS_FILE", value: rateLimitsFile, sensitive: false },
+              ],
+              config: makeClaudeConfig({
+                enabled: true,
+                binaryPath: fixtures.claudeBinaryPath,
+                homePath: fixtures.claudeHomePath,
+              }),
+            },
+          },
+        });
+        const instance = (yield* registry.getInstance(instanceId))!;
+        const check = instance.invalidateCaches!.pipe(
+          Effect.andThen(instance.snapshot.refresh),
+          Effect.map(({ usageLimits }) => ({
+            used: usageLimits?.windows[0]?.usedPercent,
+            checkedAt: Date.parse(usageLimits?.checkedAt ?? ""),
+          })),
+        );
+
+        yield* claudeSaved("account-a", minutesAgo(40));
+        yield* claudeAnswers(40, "saved copy");
+        expect(yield* check).toEqual({ used: 40, checkedAt: minutesAgo(40) });
+
+        // The endpoint still refuses; a reply told more since.
+        yield* instance.snapshot.applyUsageLimits({
+          checkedAt: DateTime.formatIso(DateTime.makeUnsafe(minutesAgo(1))),
+          windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 99 }],
+        });
+        expect(yield* check).toEqual({ used: 99, checkedAt: minutesAgo(1) });
+
+        // An answer of the endpoint is new, whatever was saved before it.
+        yield* claudeAnswers(5, "endpoint");
+        const fresh = yield* check;
+        expect(fresh.used).toBe(5);
+        expect(fresh.checkedAt).toBeGreaterThanOrEqual(startedAt);
+
+        // Another login's saved copy says nothing about this one's answer.
+        yield* claudeSaved("account-b", minutesAgo(40));
+        yield* claudeAnswers(6, "saved copy");
+        expect((yield* check).checkedAt).toBeGreaterThanOrEqual(startedAt);
+
+        // Refused, with a copy too old for Claude to use: a failed check, made now.
+        yield* claudeSaved("account-a", minutesAgo(3 * 24 * 60));
+        yield* claudeAnswers(null, "endpoint");
+        const refused = yield* check;
+        expect(refused.used).toBeUndefined();
+        expect(refused.checkedAt).toBeGreaterThanOrEqual(startedAt);
+      }).pipe(Effect.provideService(HostProcess.Platform, "linux"), Effect.provide(layerTest)),
+  );
+
   it.live(
     "shadows instances whose driver is not registered in this build without failing boot",
     () =>
@@ -689,6 +780,54 @@ describe("ProviderInstanceRegistry — all drivers slice", () => {
   const layerBase = ProviderHostLive.layer.pipe(Layer.provideMerge(layerBaseDeps));
   const layerTest = ProviderOrchestrationAdapterInfrastructure.layer.pipe(
     Layer.provideMerge(layerBase),
+  );
+
+  it.live(
+    "renaming an OpenCode account updates existing listeners without replacing the adapter",
+    () =>
+      Effect.gen(function* () {
+        const id = ProviderInstanceId.make("opencode_work");
+        const original = {
+          driver: OpenCodeDriver.driverKind,
+          enabled: false,
+          config: makeOpenCodeConfig({}),
+          displayName: "Work",
+        };
+        const { registry, mutator } = yield* makeProviderInstanceRegistry<OpenCodeDriverEnv>({
+          drivers: [OpenCodeDriver],
+          configMap: { [id]: original },
+        });
+        const first = (yield* registry.getInstance(id))!;
+        const changes = yield* first.snapshot.streamChanges.pipe(
+          Stream.filter((snapshot) => snapshot.displayName === "Second"),
+          Stream.runHead,
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* mutator.reconcile({ [id]: { ...original, displayName: "Second" } });
+        const renamed = (yield* registry.getInstance(id))!;
+        expect(renamed.orchestrationAdapter).toBe(first.orchestrationAdapter);
+        expect(renamed.displayName).toBe("Second");
+        expect(Option.getOrThrow(yield* Fiber.join(changes)).displayName).toBe("Second");
+        yield* mutator.reconcile({
+          [id]: { ...original, accentColor: "red", hideLimitRing: true },
+        });
+        expect(yield* first.snapshot.getSnapshot).toMatchObject({
+          displayName: "Work",
+          accentColor: "red",
+          hideLimitRing: true,
+        });
+        yield* mutator.reconcile({ [id]: { ...original, displayName: undefined } });
+        const cleared = yield* first.snapshot.getSnapshot;
+        expect(cleared.displayName).toBeUndefined();
+        expect(cleared.accentColor).toBeUndefined();
+        expect(cleared.hideLimitRing).toBeUndefined();
+        yield* mutator.reconcile({
+          [id]: { ...original, config: makeOpenCodeConfig({ binaryPath: "another" }) },
+        });
+        expect((yield* registry.getInstance(id))?.orchestrationAdapter).not.toBe(
+          first.orchestrationAdapter,
+        );
+      }).pipe(Effect.provide(layerTest)),
   );
 
   it.live("boots one instance of every shipped driver from a single config map", () =>

@@ -154,6 +154,34 @@ describe("mobile slash commands", () => {
     },
   );
 
+  it("deduplicates native /plan against built-in /plan when interaction mode toggle is enabled", () => {
+    const providerWithToggle = {
+      ...antigravity,
+      showInteractionModeToggle: true,
+    };
+    const withLegacyMode = buildComposerSlashCommandItems({
+      query: "pl",
+      atMessageStart: true,
+      hasThread: true,
+      allowInteractionMode: true,
+      selectedProviderStatus: providerWithToggle,
+    });
+    expect(withLegacyMode).toHaveLength(1);
+    expect(withLegacyMode[0]?.type).toBe("slash-command");
+    expect(withLegacyMode[0]?.label).toBe("/plan");
+
+    const withoutLegacyMode = buildComposerSlashCommandItems({
+      query: "pl",
+      atMessageStart: true,
+      hasThread: true,
+      allowInteractionMode: false,
+      selectedProviderStatus: providerWithToggle,
+    });
+    expect(withoutLegacyMode).toHaveLength(1);
+    expect(withoutLegacyMode[0]?.type).toBe("provider-slash-command");
+    expect(withoutLegacyMode[0]?.label).toBe("/plan");
+  });
+
   it("does not offer a native command inside the message", () => {
     expect(
       buildComposerSlashCommandItems({
@@ -933,7 +961,7 @@ describe("mentioning a chat on the other computer", () => {
       projectId: ProjectId.make("project"),
       source: "assistant" as const,
       messageCreatedAt: null,
-      title: "Build Prompt Based Image Redaction App",
+      title: "Build Prompt Based Image Cropping App",
       snippet: "Published at blur.example.dev",
       archived: true,
       literal: true,

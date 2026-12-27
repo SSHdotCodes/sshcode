@@ -737,6 +737,43 @@ it("takes a changed count of running work from a metadata refresh", () => {
   expect(ended.threads[0]?.longRunningWork?.monitorCount).toBe(0);
 });
 
+it("clears a stopped app monitor without waiting for another message or dropping provider work", () => {
+  const monitor = { kind: "monitor", taskId: "app-monitor:build", description: "Build" } as const;
+  const provider = { kind: "monitor", taskId: "provider-job" } as const;
+  const thread = {
+    ...v2ThreadShell,
+    pendingBackgroundTasks: [provider, monitor],
+    longRunningWork: { monitorCount: 2, backgroundTaskCount: 0, runningSubagentCount: 0 },
+  };
+  const ended = mergeShellSnapshotProjects(
+    { ...v2ShellSnapshot, threads: [thread] },
+    {
+      ...v2ShellSnapshot,
+      threads: [
+        {
+          ...thread,
+          pendingBackgroundTasks: [],
+          longRunningWork: { ...thread.longRunningWork, monitorCount: 1 },
+        },
+      ],
+    },
+    { resolvedRepositoryIdentityRoots: [] },
+  );
+  expect(ended.threads[0]?.pendingBackgroundTasks).toEqual([provider]);
+});
+
+it("refreshes the monitor that a chat is watching even if the count did not change", () => {
+  const first = { kind: "monitor", taskId: "app-monitor:first" } as const;
+  const second = { kind: "monitor", taskId: "app-monitor:second" } as const;
+  const thread = { ...v2ThreadShell, pendingBackgroundTasks: [first] };
+  const next = mergeShellSnapshotProjects(
+    { ...v2ShellSnapshot, threads: [thread] },
+    { ...v2ShellSnapshot, threads: [{ ...thread, pendingBackgroundTasks: [second] }] },
+    { resolvedRepositoryIdentityRoots: [] },
+  );
+  expect(next.threads[0]?.pendingBackgroundTasks).toEqual([second]);
+});
+
 it("takes live progress from a metadata refresh, and clears it when the refresh omits it", () => {
   // A report_progress call (token use High) changes no transcript, so only a refresh carries it.
   const progress = {

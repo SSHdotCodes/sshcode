@@ -1,9 +1,11 @@
+import { usePrivacyLabel } from "../hooks/usePrivacyMode";
 import { Outlet, createFileRoute, redirect, useLocation } from "@tanstack/react-router";
 import { useState, type ReactNode } from "react";
 import { RotateCcwIcon } from "lucide-react";
 import { Button } from "../components/ui/button";
 import { useSettingsRestore } from "../components/settings/SettingsPanels";
 
+import { RefusedSettings } from "../components/settings/refusedSettings";
 import { SettingsBreadcrumb } from "../components/settings/SettingsBreadcrumb";
 import { PanelLoading } from "../components/ui/panel-loading";
 import { SidebarInset } from "../components/ui/sidebar";
@@ -16,7 +18,12 @@ import {
   useSettingsScope,
 } from "../components/settings/SettingsScopeContext";
 import { useAllEnvironmentShellsBootstrapped } from "../state/entities";
-import { useEnvironments } from "../state/environments";
+import {
+  useEnvironments,
+  usePrimaryEnvironmentId,
+  usePrimaryEnvironmentPending,
+} from "../state/environments";
+import { scopedSettingsArriving } from "../components/settings/scopedSettings";
 import { SettingsScopeNotice } from "../components/settings/SettingsScopeNotice";
 import { SETTINGS_DEVICE_ONLY_PATHS } from "../components/settings/SettingsScopeSentence";
 import { SettingsPageContainer } from "../components/settings/settingsLayout";
@@ -28,7 +35,6 @@ import {
   getSettingsSearchTargetScope,
   getThreadAutoSettlementSearchAvailability,
   isSettingsSearchScopeAvailable,
-  resolveMovedSettingsPath,
 } from "../components/settings/settingsSearch";
 
 function RestoreDeviceDefaultsButton({ onRestored }: { onRestored: () => void }) {
@@ -47,8 +53,11 @@ function RestoreDeviceDefaultsButton({ onRestored }: { onRestored: () => void })
 }
 
 function SettingsScopeBoundary({ pathname, children }: { pathname: string; children: ReactNode }) {
-  const { scope, connectedEnvironments } = useSettingsScope();
-  const { environments } = useEnvironments();
+  const { scope, connectedEnvironments, lastKnownSettings } = useSettingsScope();
+  const privateLabel = usePrivacyLabel();
+  const { environments, isReady: listRead } = useEnvironments();
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const primaryPending = usePrimaryEnvironmentPending();
   const chatsLoaded = useAllEnvironmentShellsBootstrapped();
   const hash = useLocation({ select: (location) => location.hash });
   const searchTarget = getSettingsSearchTargetScope(hash);
@@ -95,16 +104,19 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
   if (SETTINGS_DEVICE_ONLY_PATHS.has(pathname) || pathname === "/settings/projects") {
     return children;
   }
-  // Computers and their projects arrive after the page: until then a missing one may still come.
+  // Computers and their projects arrive after the page: until then a missing one may still come,
+  // and the page would show the defaults as if they were chosen.
   const arriving =
     scope.kind === "unavailable"
       ? !chatsLoaded
-      : scope.kind === "environment" &&
-        connectedEnvironments.length === 0 &&
-        environments.some(
-          ({ environmentId, connection }) =>
-            environmentId === scope.environmentId && connection.phase === "connecting",
-        );
+      : connectedEnvironments.length === 0 &&
+        (scope.kind === "environment" || lastKnownSettings === null) &&
+        scopedSettingsArriving({
+          environmentIds: scope.environmentIds,
+          environments,
+          primaryEnvironmentId,
+          listPending: !listRead || primaryPending,
+        });
   if (arriving) return <PanelLoading label="Loading settings…" toolbar={false} />;
   // Keep the scope sentence on screen so the selection can be changed back.
   if (scope.kind === "unavailable")
@@ -117,7 +129,8 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
     return (
       <SettingsPageContainer>
         <p className="text-sm text-muted-foreground">
-          Reconnect {scope.label} to change its settings.
+          Reconnect {privateLabel("Computer", scope.environmentId, scope.label)} to change its
+          settings.
         </p>
       </SettingsPageContainer>
     );
@@ -157,11 +170,13 @@ function SettingsContentLayout() {
           </div>
         </WorkspacePageHeader>
 
-        <div key={`${contentScopeKey}:${restoreSignal}`} className="min-h-0 flex flex-1 flex-col">
-          <SettingsScopeBoundary pathname={location.pathname}>
-            <Outlet />
-          </SettingsScopeBoundary>
-        </div>
+        <RefusedSettings key={restoreSignal}>
+          <div key={contentScopeKey} className="min-h-0 flex flex-1 flex-col">
+            <SettingsScopeBoundary pathname={location.pathname}>
+              <Outlet />
+            </SettingsScopeBoundary>
+          </div>
+        </RefusedSettings>
       </div>
     </SidebarInset>
   );
@@ -215,6 +230,9 @@ export const Route = createFileRoute("/settings")({
     if (location.pathname === "/settings") {
       throw redirect({ to: "/settings/general", replace: true });
     }
+    // beforeLoad ships in the startup bundle. Only a fragment can name a moved setting.
+    if (!location.hash) return;
+    const { resolveMovedSettingsPath } = await import("../components/settings/settingsSearch");
     const movedTo = resolveMovedSettingsPath(location.pathname, location.hash);
     if (movedTo) {
       throw redirect({

@@ -5,6 +5,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
 import {
+  ScheduledTaskDeleteInput,
   ScheduledTaskUpsertInput,
   ScheduledTaskId,
   ScheduledTaskWebhookDeliveryId,
@@ -39,6 +40,7 @@ import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 import { makeWebhookCredentials } from "./WebhookCredentials.ts";
 
 const decodeUpsertInput = Schema.decodeUnknownEffect(ScheduledTaskUpsertInput);
+const decodeDeleteInput = Schema.decodeUnknownEffect(ScheduledTaskDeleteInput);
 
 type LaunchInput = ThreadLaunchService.ThreadLaunchInput;
 
@@ -470,12 +472,52 @@ it.effect("rate limits a hook past 60 deliveries a minute", () =>
   ),
 );
 
+it.effect("a signing secret change guards edits and deletes but accepts a lost-reply retry", () =>
+  withService(({ service }) =>
+    Effect.gen(function* () {
+      const signed = (secret: string, expectedEditMark?: string) =>
+        webhookTaskInput({
+          expectedEditMark,
+          schedule: {
+            type: "webhook",
+            signature: { header: "x-signature", encoding: "hex", prefix: "", secret },
+          },
+        });
+      const { task } = yield* service.upsert(yield* signed("first"));
+      const edit = yield* signed("second", task.editMark);
+      const saved = yield* service.upsert(edit);
+      yield* TestClock.adjust("1 second");
+      const retry = yield* service.upsert(edit);
+      const stale = yield* signed("third", task.editMark);
+      const overwritten = yield* service.upsert(stale).pipe(Effect.result);
+      const removed = yield* service
+        .delete({ id: task.id, expectedEditMark: task.editMark })
+        .pipe(Effect.result);
+      assert.deepEqual([overwritten._tag, removed._tag], ["Failure", "Failure"]);
+      assert.notEqual(saved.task.editMark, task.editMark);
+      assert.deepEqual(retry, saved);
+      assert.deepEqual((yield* service.list()).tasks, [saved.task]);
+    }),
+  ),
+);
+
 it.effect("a save carrying a stale token cannot undo a rotation", () =>
   withService(({ service }) =>
     Effect.gen(function* () {
       const { task } = yield* service.upsert(yield* webhookTaskInput());
       const rotated = yield* service.rotateWebhookToken({ id: task.id });
-      // The editor was opened before the rotation and saves afterwards.
+      assert.isString(task.editMark);
+      assert.notInclude(task.editMark!, requestFor(task).token);
+      assert.notEqual(rotated.task.editMark, task.editMark);
+      const pending = yield* webhookTaskInput({ title: "Stale", expectedEditMark: task.editMark });
+      assert.equal((yield* service.upsert(pending).pipe(Effect.result))._tag, "Failure");
+      assert.equal(
+        (yield* service
+          .delete({ id: task.id, expectedEditMark: task.editMark })
+          .pipe(Effect.result))._tag,
+        "Failure",
+      );
+      // An older editor omits the mark.
       const saved = yield* service.upsert(yield* webhookTaskInput({ title: "Edited" }));
       assert.equal(saved.task.webhook?.path, rotated.task.webhook?.path);
       assert.equal((yield* service.triggerWebhook(requestFor(task)))._tag, "not_found");
@@ -865,6 +907,27 @@ it.effect("runs a held request of any age when no max age is set", () =>
         }),
       );
       assert.equal(result._tag, "accepted");
+    }),
+  ),
+);
+
+it.effect("a stale delete question leaves a renamed webhook and its history intact", () =>
+  withService(({ service }) =>
+    Effect.gen(function* () {
+      const { task } = yield* service.upsert(yield* webhookTaskInput({ enabled: false }));
+      const asked = yield* decodeDeleteInput({ id: task.id, expectedEditMark: task.editMark });
+      yield* service.triggerWebhook(requestFor(task));
+      const { task: edited } = yield* service.upsert(
+        yield* webhookTaskInput({ enabled: false, title: "Changed" }),
+      );
+      assert.equal((yield* service.delete(asked).pipe(Effect.result))._tag, "Failure");
+      assert.equal((yield* service.list()).tasks[0]?.title, "Changed");
+      assert.equal((yield* service.listWebhookDeliveries({ id: task.id })).deliveries.length, 1);
+      const fresh = yield* decodeDeleteInput({ id: task.id, expectedEditMark: edited.editMark });
+      yield* service.delete(fresh);
+      yield* service.delete(fresh);
+      assert.isEmpty((yield* service.list()).tasks);
+      assert.isEmpty((yield* service.listWebhookDeliveries({ id: task.id })).deliveries);
     }),
   ),
 );

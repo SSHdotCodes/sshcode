@@ -2851,26 +2851,34 @@ export const make = Effect.gen(function* () {
           ...(input.title === undefined ? {} : { title: input.title }),
           ...(input.body === undefined ? {} : { body: input.body }),
         });
-        if (input.body === undefined || input.expectedBody === undefined) {
+        const checkTitle = input.title !== undefined && input.expectedTitle !== undefined;
+        const checkBody = input.body !== undefined && input.expectedBody !== undefined;
+        if (!checkTitle && !checkBody) {
           return write.pipe(Effect.mapError(toPullRequestError("update")));
         }
-        // GitHub keeps Windows line endings, which a text box takes out.
+        // GitHub keeps Windows line endings, which a text box takes out. A retry after
+        // a lost answer can find the submitted text already in place.
         const plain = (text: string) => text.replaceAll("\r\n", "\n").trim();
-        const known = new Set([plain(input.expectedBody), plain(input.body)]);
+        const changed = (current: string, expected: string, next: string) =>
+          plain(current) !== plain(expected) && plain(current) !== plain(next);
         return project.api.getChangeRequest(target).pipe(
           Effect.mapError(toPullRequestError("update")),
-          Effect.flatMap(({ body }) =>
-            known.has(plain(body))
-              ? write.pipe(Effect.mapError(toPullRequestError("update")))
-              : Effect.fail(
-                  new PullRequestOperationError({
-                    operation: "update",
-                    reason: "changed",
-                    detail:
-                      "Someone changed the description while you were editing. Save again to replace it.",
-                  }),
-                ),
-          ),
+          Effect.flatMap(({ body, title }) => {
+            const conflict =
+              checkTitle && changed(title, input.expectedTitle, input.title)
+                ? "title"
+                : checkBody && changed(body, input.expectedBody, input.body)
+                  ? "description"
+                  : null;
+            if (conflict === null) return write.pipe(Effect.mapError(toPullRequestError("update")));
+            return Effect.fail(
+              new PullRequestOperationError({
+                operation: "update",
+                reason: "changed",
+                detail: `Someone changed the ${conflict} while you were editing. Save again to replace it.`,
+              }),
+            );
+          }),
         );
       }),
     );
@@ -4002,13 +4010,14 @@ export const make = Effect.gen(function* () {
     }),
   );
   const diff: PullRequestService["Service"]["diff"] = (input) => {
+    const reference = refCacheKey(input);
     const key = JSON.stringify([
-      refCacheKey(input),
+      reference,
       input.cursor ?? null,
       input.commit ?? null,
-      input.commit === undefined
-        ? (lastGoodSummary.peek(refCacheKey(input))?.updatedAt ?? null)
-        : null,
+      input.commit === undefined ? lastGoodSummary.peek(reference)?.updatedAt : null,
+      // Azure keeps the creation date until close. Other hosts can date two pushes alike.
+      input.commit === undefined ? lastGoodDetail.peek(reference)?.headSha : null,
     ]);
     const read = Cache.get(diffCache, key).pipe(
       Effect.tap((value) =>
@@ -4247,7 +4256,8 @@ export const make = Effect.gen(function* () {
         projectId: input.projectId,
         repository,
         number: input.number,
-        mergedAt: DateTime.formatIso(yield* DateTime.now),
+        // A message written after the merge but before confirmation keeps its thread open.
+        mergedAt: confirmed.mergedAt ?? DateTime.formatIso(yield* DateTime.now),
       });
     }
   });

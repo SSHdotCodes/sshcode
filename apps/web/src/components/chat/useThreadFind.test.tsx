@@ -111,6 +111,7 @@ describe("V2 find state", () => {
     const { input } = vi.mocked(orchestrationEnvironment.threadFind).mock.lastCall![0];
     expect(isSearchThreadInput(input)).toBe(true);
     expect(input.skills?.[0]).toEqual({ name: "skill-0" });
+    expect(input.subagents).toBe(true);
   });
 
   it("reveals an early match and updates its count without requesting another jump", async () => {
@@ -154,6 +155,50 @@ describe("V2 find state", () => {
     expect(orchestrationEnvironment.threadFindProgressive).toHaveBeenCalledTimes(requests + 1);
   });
 
+  it("finds the earliest of 5,000 messages once while older pages arrive", async () => {
+    vi.useFakeTimers();
+    queries.results.set(a, { ...messageResult(0), totalMatches: 1 });
+    type Content = NonNullable<Parameters<typeof Probe>[0]["content"]>;
+    const items = Array.from({ length: 5_000 }, (_, i) => ({
+      type: "assistant_message",
+      messageId: `message:${i + 2}`,
+      text: i === 0 ? "needle" : "other",
+    }));
+    const runs: Content["runs"] = [];
+    const page = (first: number) => (
+      <Probe
+        environmentId={a}
+        progressive
+        content={{
+          runs,
+          visibleTurnItems: items.slice(first).map((item, position) => ({
+            item,
+            position,
+          })) as unknown as Content["visibleTurnItems"],
+        }}
+      />
+    );
+    await act(async () => {
+      renderer = create(page(4800));
+    });
+    await act(async () => find.open());
+    await act(async () => find.barProps.onQueryChange("needle"));
+    const requests = () =>
+      vi.mocked(orchestrationEnvironment.threadFindProgressive).mock.calls.length +
+      queries.refresh.mock.calls.length;
+    for (let first = 4560; first >= 0; first -= 240) {
+      await act(async () => renderer?.update(page(first)));
+      await act(async () => vi.advanceTimersByTime(350));
+    }
+    expect(requests()).toBe(1);
+    expect(find.timelineProps.activeFindMatch?.entryId).toBe("message:2");
+    // A real edit, even if the number of messages stays the same, still refreshes.
+    items[0] = { ...items[0]!, text: "edited" };
+    await act(async () => renderer?.update(page(0)));
+    await act(async () => vi.advanceTimersByTime(350));
+    expect(requests()).toBe(2);
+  });
+
   it("coalesces incoming pages until the progressive scan finishes", async () => {
     vi.useFakeTimers();
     queries.pending = true;
@@ -183,6 +228,7 @@ describe("V2 find state", () => {
         threadId,
         query: "needle",
         skills: [],
+        subagents: true,
         start: { entryId: "message:2", occurrence: 0 },
       },
     });
@@ -208,7 +254,13 @@ describe("V2 find state", () => {
     expect(find.timelineProps.activeFindMatch).toEqual(firstMatch);
     expect(orchestrationEnvironment.threadFind).toHaveBeenLastCalledWith({
       environmentId: a,
-      input: { threadId, query: "COD4", skills: [], start: { entryId: "bottom", occurrence: 0 } },
+      input: {
+        threadId,
+        query: "COD4",
+        skills: [],
+        subagents: true,
+        start: { entryId: "bottom", occurrence: 0 },
+      },
     });
     const repeatedNavigationId = find.timelineProps.findNavigationId;
     find.timelineProps.findPositionReaderRef.current = () => ({
@@ -224,6 +276,7 @@ describe("V2 find state", () => {
         threadId,
         query: "COD4",
         skills: [],
+        subagents: true,
         start: { entryId: "new-bottom", occurrence: 0 },
       },
     });
@@ -325,6 +378,7 @@ describe("V2 find state", () => {
         threadId,
         query: "COD4",
         skills: [],
+        subagents: true,
         start: { entryId: "first", occurrence: 1 },
         offset: 2,
       },
@@ -361,7 +415,13 @@ describe("V2 find state", () => {
     await act(async () => vi.advanceTimersByTime(300));
     expect(orchestrationEnvironment.threadFind).toHaveBeenLastCalledWith({
       environmentId: a,
-      input: { threadId, query: "COD4", skills: [], start: { entryId: "second", occurrence: 0 } },
+      input: {
+        threadId,
+        query: "COD4",
+        skills: [],
+        subagents: true,
+        start: { entryId: "second", occurrence: 0 },
+      },
     });
     queries.results.set(a, {
       ...initial,
@@ -404,6 +464,7 @@ describe("V2 find state", () => {
         threadId,
         query: "COD4",
         skills: [],
+        subagents: true,
         start: { entryId: "message:2", occurrence: 0 },
         offset: 1,
       },
@@ -427,6 +488,7 @@ describe("V2 find state", () => {
         threadId,
         query: "COD4",
         skills: [],
+        subagents: true,
         start: { entryId: "message:6", occurrence: 1 },
       },
     });
@@ -439,6 +501,7 @@ describe("V2 find state", () => {
         threadId,
         query: "COD4",
         skills: [],
+        subagents: true,
         start: { entryId: "message:6", occurrence: 0 },
         offset: 1,
       },
@@ -453,6 +516,7 @@ describe("V2 find state", () => {
         threadId,
         query: "COD4",
         skills: [],
+        subagents: true,
         start: { entryId: "message:7", occurrence: 0 },
         offset: -1,
       },
@@ -476,6 +540,7 @@ describe("V2 find state", () => {
         threadId,
         query: "COD4",
         skills: [],
+        subagents: true,
         start: { entryId: "message:6", occurrence: 0 },
         offset: 2,
       },
@@ -508,6 +573,7 @@ describe("V2 find state", () => {
         threadId,
         query: "COD4",
         skills: [],
+        subagents: true,
         start: { entryId: "message:6", occurrence: 0 },
       },
     });
@@ -526,6 +592,7 @@ describe("V2 find state", () => {
         threadId,
         query: "COD4",
         skills: [],
+        subagents: true,
         start: { entryId: "message:6", occurrence: 0 },
         offset: 1,
       },
@@ -554,6 +621,7 @@ describe("V2 find state", () => {
         threadId,
         query: "COD4",
         skills: [],
+        subagents: true,
         start: { entryId: "message:6", occurrence: 0 },
         offset: 1,
       },
@@ -606,6 +674,7 @@ describe("V2 find state", () => {
         threadId,
         query: "COD4",
         skills: [],
+        subagents: true,
         start: { entryId: "message:6", occurrence: 1 },
       },
     });

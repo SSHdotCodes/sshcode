@@ -51,7 +51,6 @@ import {
   TriangleAlertIcon,
 } from "lucide-react";
 import {
-  lazy,
   Suspense,
   type MouseEvent as ReactMouseEvent,
   useCallback,
@@ -143,6 +142,7 @@ import { DiffPanelLoadingState } from "../DiffPanelShell";
 import { PullRequestsUnavailableState } from "./PullRequestsUnavailableState";
 import type { PullRequestAgentSelectionInput } from "./PullRequestCodeTab";
 import { openOnHostLabel, showPullRequestLinkContextMenu } from "./pullRequestLinkContextMenu";
+import { RefreshFailedNotice } from "../files/fileSurfaceChrome";
 import { PullRequestMarkdownContext } from "./PullRequestMarkdown";
 import { PullRequestComposer } from "./PullRequestComposer";
 import { PullRequestSummaryTab } from "./PullRequestSummaryTab";
@@ -160,6 +160,7 @@ import {
   latestPullRequestReviewOutcomes,
   loadingPullRequestCheckoutCommand,
   isPullRequestNotFound,
+  isPullRequestTextChanged,
   isStackedPullRequestBase,
   pullRequestActionMenuHasGroup,
   pullRequestActionNeedsHostRefresh,
@@ -623,7 +624,6 @@ export function PullRequestDetailPanel({
   const setMergeMethod = (method: PullRequestMergeMethod) => {
     setMergeMethodSelection({ pullRequestKey, method });
   };
-  const inlineConfirm = useInlineActionConfirm(pullRequestKey);
   // Which handoff is preparing, keyed so a per-finding button can say "Preparing..." on itself
   // alone. One at a time whatever the key: they all check the same pull request out.
   const [handoff, setHandoff] = useState<string | null>(null);
@@ -875,6 +875,7 @@ export function PullRequestDetailPanel({
   });
   const activityPending = activityQuery.isPending && activity === null;
   const activityError = activity === null ? activityQuery.error : null;
+  const refreshError = detailQuery.error ?? (activity === null ? null : activityQuery.error);
   const refreshDetail = useCallback(() => {
     detailQuery.refresh();
     activityQuery.refresh();
@@ -951,18 +952,23 @@ export function PullRequestDetailPanel({
   // Scoped to the pull request it was typed against, since this one panel shows a different one
   // every time it is opened and a half-written title must not follow it there.
   const [titleScope, setTitleScope] = useState<{
-    readonly pullRequestKey: string;
-    readonly text: string;
+    readonly key: string;
+    readonly from: string;
+    readonly replace?: boolean;
   } | null>(null);
   const titleEditKey = pullRequestEditKey(environmentId, reference, "title");
-  const halfWrittenTitle = usePullRequestEdits((edits) => {
-    const edit = edits[titleEditKey];
-    return edit?.from === detail?.title ? edit?.text : undefined;
-  });
-  const isTitleOpened = titleScope?.pullRequestKey === pullRequestKey;
-  const titleDraft = isTitleOpened ? titleScope.text : (halfWrittenTitle ?? null);
+  const keptTitle = usePullRequestEdits((edits) => edits[titleEditKey]);
+  const isTitleOpened = titleScope?.key === titleEditKey;
+  // A refresh can bring another writer's title, or our own after a lost answer.
+  const confirmedTitle =
+    !isTitleOpened && keptTitle?.text.trim() === detail?.title ? keptTitle : undefined;
+  useEffect(() => {
+    if (confirmedTitle) dropPullRequestEdit(titleEditKey, confirmedTitle.text);
+  }, [confirmedTitle, titleEditKey]);
+  const titleFrom = isTitleOpened ? titleScope.from : confirmedTitle ? undefined : keptTitle?.from;
+  const titleDraft = titleFrom === undefined ? null : (keptTitle?.text ?? titleFrom);
   const writeTitle = (from: string, text: string) => {
-    setTitleScope({ pullRequestKey, text });
+    if (!isTitleOpened) setTitleScope({ key: titleEditKey, from });
     if (text === from) dropPullRequestEdit(titleEditKey);
     else keepPullRequestEdit(titleEditKey, { from, text });
   };
@@ -1133,22 +1139,31 @@ export function PullRequestDetailPanel({
       return;
     }
     setTitleSaving(true);
-    const result = await update({ environmentId, input: { ...reference, title } });
+    const result = await update({
+      environmentId,
+      input: {
+        ...reference,
+        title,
+        ...(isTitleOpened && titleScope.replace ? {} : { expectedTitle: titleFrom }),
+      },
+    });
     setTitleSaving(false);
     if (result._tag === "Failure") {
+      const failure = squashAtomCommandFailure(result);
+      if (isPullRequestTextChanged(failure)) {
+        setTitleScope({ key: titleEditKey, from: titleFrom ?? detail.title, replace: true });
+      }
       // The draft stays open with the words still in it: retyping a title somebody has just
       // rewritten is the one thing a failed save must not cost them.
       toastManager.add({
         type: "error",
         title: "The title could not be saved",
-        description: readableFailure(
-          squashAtomCommandFailure(result),
-          "The host refused the new title.",
-        ),
+        description: readableFailure(failure, "The host refused the new title."),
       });
       return;
     }
-    closeTitle();
+    dropPullRequestEdit(titleEditKey, next);
+    setTitleScope(null);
     refreshDetail();
   };
 
@@ -1165,7 +1180,7 @@ export function PullRequestDetailPanel({
     checkoutProjectId !== undefined &&
     prepareThread.isAllowed &&
     canOperateThread;
-  const canFixFindings = attachTarget !== null || canPrepareWorktree;
+  const canFixFindings = detail?.state === "open" && (attachTarget !== null || canPrepareWorktree);
   const handoffLabels = pullRequestHandoffLabels(attachTarget !== null);
   // The guide is written from the menu as well as its tab, so a reader can ask for a rewrite
   // without the tour carrying a control for it.
@@ -1588,6 +1603,10 @@ export function PullRequestDetailPanel({
     lastSelectedMergeMethod,
   );
   const selectedMergeMethodLabel = PULL_REQUEST_MERGE_METHOD_LABELS[selectedMergeMethod];
+  // A refresh between clicks can replace the commits or retarget the merge.
+  const inlineConfirm = useInlineActionConfirm(
+    JSON.stringify([tabScopeKey, detail?.headSha, detail?.baseBranch, selectedMergeMethod]),
+  );
   const pendingAutoMergeLabel = `Auto-merge (${selectedMergeMethodLabel.toLowerCase()})`;
   const conflicting = detail?.state === "open" && detail.mergeability === "conflicting";
   // Only an outright yes arms it. A host that reports nothing has not said the merge is already
@@ -2689,7 +2708,7 @@ export function PullRequestDetailPanel({
                       <Tooltip>
                         <TooltipTrigger
                           render={
-                            <h1 className="min-w-0 flex-1 truncate text-base font-semibold leading-snug">
+                            <h1 className="min-w-0 flex-1 line-clamp-2 text-base leading-snug font-semibold wrap-anywhere [@media(max-height:30rem)]:line-clamp-1">
                               {detail.title}
                             </h1>
                           }
@@ -2714,7 +2733,9 @@ export function PullRequestDetailPanel({
                         disabled={titleSaving}
                         value={titleDraft}
                         aria-label="Pull request title"
-                        onChange={(event) => writeTitle(detail.title, event.target.value)}
+                        onChange={(event) =>
+                          writeTitle(titleFrom ?? detail.title, event.target.value)
+                        }
                         onKeyDown={(event) => {
                           // Enter and Escape belong to an input method while it converts a word.
                           if (event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -3003,6 +3024,7 @@ export function PullRequestDetailPanel({
         ) : null}
       </div>
 
+      {detail && refreshError ? <RefreshFailedNotice error={refreshError} /> : null}
       <div
         className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
         onScrollCapture={(event) => {

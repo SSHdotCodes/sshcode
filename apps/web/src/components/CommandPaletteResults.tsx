@@ -1,9 +1,11 @@
+import { useAtomValue } from "@effect/atom-react";
+import type { Atom } from "effect/reactivity";
 import { RelativeTimeLabel } from "./RelativeTimeLabel";
 import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import { type ResolvedKeybindingsConfig } from "@t3tools/contracts";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import { ChevronRightIcon } from "lucide-react";
-import { type RefObject, useCallback, useState } from "react";
+import { type ComponentProps, type RefObject, useCallback, useState } from "react";
 import { cn } from "~/lib/utils";
 import { shortcutLabelForCommand } from "../keybindings";
 import {
@@ -92,7 +94,11 @@ export function scrollCommandPaletteRowIntoView(list: LegendListRef | null, rowI
   void list?.scrollIndexIntoView?.({ index: rowIndex, animated: false });
 }
 
-interface CommandPaletteVirtualizedResultsProps extends Omit<CommandPaletteResultsProps, "groups"> {
+interface CommandPaletteVirtualizedResultsProps extends Omit<
+  CommandPaletteResultsProps,
+  "groups" | "highlightedItemValue"
+> {
+  highlight: Atom.Atom<string | null>;
   rows: ReadonlyArray<CommandPaletteRow>;
   listRef: RefObject<LegendListRef | null>;
 }
@@ -127,7 +133,6 @@ export function CommandPaletteVirtualizedResults(props: CommandPaletteVirtualize
         data={props.rows}
         keyExtractor={(row) => row.key}
         getItemType={(row) => row.kind}
-        extraData={props.highlightedItemValue}
         renderItem={({ item: row }) =>
           row.kind === "label" ? (
             <div className={row.first ? undefined : "pt-1.5"}>
@@ -136,11 +141,11 @@ export function CommandPaletteVirtualizedResults(props: CommandPaletteVirtualize
           ) : row.itemIndex === null ? (
             <DisabledCommandPaletteResultRow item={row.item} />
           ) : (
-            <CommandPaletteResultRow
+            <VirtualizedResultRow
               index={row.itemIndex}
               item={row.item}
               keybindings={props.keybindings}
-              isActive={props.highlightedItemValue === row.item.value}
+              highlight={props.highlight}
               onExecuteItem={props.onExecuteItem}
             />
           )
@@ -229,6 +234,16 @@ function DisabledCommandPaletteResultRow(props: {
       {item.titleTrailingContent}
     </div>
   );
+}
+
+function VirtualizedResultRow({
+  highlight,
+  ...props
+}: Omit<ComponentProps<typeof CommandPaletteResultRow>, "isActive"> & {
+  highlight: Atom.Atom<string | null>;
+}) {
+  const isActive = useAtomValue(highlight, (value) => value === props.item.value);
+  return <CommandPaletteResultRow {...props} isActive={isActive} />;
 }
 
 function CommandPaletteResultRow(props: {

@@ -52,7 +52,7 @@ describe("sessionBoxName", () => {
       meaningful: false,
       topic: "general",
     });
-    expect(sessionBoxName("[AI Garden Bot megathread](t3-context://v1/thread/x)").label).toContain(
+    expect(sessionBoxName("[AI Garden Log megathread](t3-context://v1/thread/x)").label).toContain(
       "Garden",
     );
   });

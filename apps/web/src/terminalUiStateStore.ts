@@ -10,8 +10,8 @@ import type { KnownTerminalSession } from "@t3tools/client-runtime/state/termina
 import { type ScopedThreadRef } from "@t3tools/contracts";
 import { useEffect, useRef } from "react";
 import { create } from "zustand";
-import { createJSONStorage, persist } from "zustand/middleware";
-import { windowLayoutStorage } from "./lib/storage";
+import { persist } from "zustand/middleware";
+import { windowLayoutRecords } from "./lib/storage";
 import {
   DEFAULT_THREAD_TERMINAL_HEIGHT,
   DEFAULT_THREAD_TERMINAL_ID,
@@ -468,6 +468,80 @@ function closeThreadTerminal(
   });
 }
 
+// The server sends session IDs, not splits. A background window can have separate
+// tabs for the same panes. Save just the changes it heard, leaving both windows'
+// own focus alone, even when more sessions appear before the next reload.
+const serverChanges = new WeakSet<ThreadTerminalUiState>();
+
+function fromServer(before: ThreadTerminalUiState, after: ThreadTerminalUiState) {
+  if (after !== before) serverChanges.add(after);
+  return after;
+}
+
+function mergeTerminalLayout(next: unknown, saved: unknown, previous: unknown) {
+  const layout = (saved ?? DEFAULT_THREAD_TERMINAL_UI_STATE) as ThreadTerminalUiState;
+  const before = (previous ?? DEFAULT_THREAD_TERMINAL_UI_STATE) as ThreadTerminalUiState;
+  const local = (next ?? DEFAULT_THREAD_TERMINAL_UI_STATE) as ThreadTerminalUiState;
+  if (!Array.isArray(layout.terminalIds) || !Array.isArray(layout.terminalGroups)) return next;
+
+  // A window can resize the drawer or close its last pane before it hears about a
+  // new split. Only remove sessions this window actually knew about.
+  const ended = before.terminalIds.filter((id) => !local.terminalIds.includes(id));
+  const added = local.terminalIds.filter(
+    (id) => !before.terminalIds.includes(id) && !layout.terminalIds.includes(id),
+  );
+  const remaining = layout.terminalIds.filter((id) => !ended.includes(id));
+  if ((!next || !saved) && remaining.length === 0 && added.length === 0) return undefined;
+  if (!next || serverChanges.has(local)) {
+    if (added.length === 0) return ended.reduce(closeThreadTerminal, layout);
+    return reconcileThreadTerminalSessionIds(layout, [...remaining, ...added]);
+  }
+
+  // Keep saved groups unless this window explicitly split a pane. A new tab
+  // gets its own group during normalization, as do any other ungrouped IDs.
+  const groups = layout.terminalGroups.slice();
+  for (const split of local.terminalGroups) {
+    if (split.terminalIds.length < 2 || !split.terminalIds.some((id) => added.includes(id)))
+      continue;
+    const index = groups.findIndex((group) =>
+      group.terminalIds.some((id) => split.terminalIds.includes(id)),
+    );
+    if (index < 0) {
+      groups.push(split);
+    } else {
+      const source = groups[index]!;
+      groups.splice(
+        index,
+        1,
+        {
+          ...source,
+          terminalIds: source.terminalIds.filter((id) => !split.terminalIds.includes(id)),
+        },
+        split,
+      );
+    }
+  }
+  const terminalIds = [...remaining, ...added];
+  // Closing its last pane also closes this window's drawer. Panes it never knew stay visible.
+  const closedLast = ended.length > 0 && local.terminalIds.length === 0;
+  const merged = normalizeThreadTerminalUiState({
+    ...local,
+    // Without a pane there is nothing to show, whichever window closed the last one.
+    terminalOpen:
+      terminalIds.length === 0
+        ? false
+        : closedLast || local.terminalOpen === before.terminalOpen
+          ? layout.terminalOpen
+          : local.terminalOpen,
+    terminalHeight:
+      local.terminalHeight === before.terminalHeight ? layout.terminalHeight : local.terminalHeight,
+    terminalIds,
+    terminalGroups: groups,
+    activeTerminalGroupId: "",
+  });
+  return isDefaultThreadTerminalUiState(merged) ? undefined : merged;
+}
+
 function reconcileThreadTerminalSessionIds(
   state: ThreadTerminalUiState,
   nextIds: string[],
@@ -596,6 +670,8 @@ interface TerminalUiStateStoreState {
   setActiveTerminal: (threadRef: ScopedThreadRef, terminalId: string) => void;
   closeTerminal: (threadRef: ScopedThreadRef, terminalId: string) => void;
   reconcileTerminalIds: (threadRef: ScopedThreadRef, nextIds: string[]) => void;
+  /** Takes away tabs whose terminals ended elsewhere, as closing them here would. */
+  removeEndedTerminalIds: (threadRef: ScopedThreadRef, endedIds: readonly string[]) => void;
   forgetClosedTerminalIds: (threadRef: ScopedThreadRef, endedIds: readonly string[]) => void;
   clearTerminalUiState: (threadRef: ScopedThreadRef) => void;
 }
@@ -708,7 +784,7 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
         reconcileTerminalIds: (threadRef, nextIds) =>
           updateTerminal(threadRef, (state, suppressedTerminalIds) => {
             if (suppressedTerminalIds.length === 0) {
-              return reconcileThreadTerminalSessionIds(state, nextIds);
+              return fromServer(state, reconcileThreadTerminalSessionIds(state, nextIds));
             }
             const suppressedIds = new Set(suppressedTerminalIds);
             const openIds = nextIds.filter((terminalId) => !suppressedIds.has(terminalId));
@@ -720,8 +796,12 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
             ) {
               return state;
             }
-            return reconcileThreadTerminalSessionIds(state, openIds);
+            return fromServer(state, reconcileThreadTerminalSessionIds(state, openIds));
           }),
+        removeEndedTerminalIds: (threadRef, endedIds) =>
+          updateTerminal(threadRef, (state) =>
+            fromServer(state, endedIds.reduce(closeThreadTerminal, state)),
+          ),
         forgetClosedTerminalIds: (threadRef, endedIds) =>
           set((state) => {
             const suppressedTerminalIdsByThreadKey = endedIds.reduce(
@@ -762,7 +842,7 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
     {
       name: TERMINAL_UI_STATE_STORAGE_KEY,
       version: 4,
-      storage: createJSONStorage(windowLayoutStorage),
+      storage: windowLayoutRecords(mergeTerminalLayout),
       migrate: migratePersistedTerminalUiStateStoreState,
       partialize: (state) => ({
         terminalUiStateByThreadKey: state.terminalUiStateByThreadKey,
@@ -834,40 +914,63 @@ function serverTerminalIdsStrictSubsetOfClient(
 }
 
 /**
- * Takes over the terminals the server lists for the chat, `sessions`, as tabs. After a restart the
- * server lists only what was opened since, by this window or another device, so a tab here goes
- * only once the server was seen to end its terminal, or when the side panel shows it.
+ * Takes over the terminals the server lists for the chat, `sessions`, as tabs; null while that is
+ * not known. A restarted server lists only what was opened since, by this window or another
+ * device, so a tab here goes only once the server was seen to end its terminal, or when the side
+ * panel shows it. `serverStart` tells a restart from a gap in the connection; an older server
+ * does not say.
  */
 export function useReconcileTerminalIds(
   threadRef: ScopedThreadRef,
-  sessions: ReadonlyArray<KnownTerminalSession>,
+  sessions: ReadonlyArray<KnownTerminalSession> | null,
+  serverStart: string | null,
   tabIds: readonly string[],
   panelIds: ReadonlySet<string>,
 ): void {
   const reconcileTerminalIds = useTerminalUiStateStore((state) => state.reconcileTerminalIds);
+  const removeEndedTerminalIds = useTerminalUiStateStore((state) => state.removeEndedTerminalIds);
   const threadKey = terminalThreadKey(threadRef);
-  const seenRef = useRef({ threadKey, sessions, endedIds: new Set<string>() });
+  const seenRef = useRef({ threadKey, sessions: sessions ?? [], serverStart });
   useEffect(() => {
-    if (seenRef.current.threadKey !== threadKey)
-      seenRef.current = { threadKey, sessions, endedIds: new Set() };
-    const seen = seenRef.current;
+    if (sessions === null) return;
     const listed = new Map(sessions.map((session) => [session.target.terminalId, session]));
+    const seen = seenRef.current;
+    seenRef.current = { threadKey, sessions, serverStart };
     // Taking one off the list leaves the others as they were; a restarted server sends all anew.
-    const sameServer = seen.sessions.some(
-      (session) => listed.get(session.target.terminalId)?.state.summary === session.state.summary,
-    );
-    for (const { target } of seen.sessions) {
-      if (sameServer && !listed.has(target.terminalId)) seen.endedIds.add(target.terminalId);
+    const sameServer =
+      seen.threadKey === threadKey &&
+      (serverStart === null
+        ? seen.sessions.some(
+            (session) =>
+              listed.get(session.target.terminalId)?.state.summary === session.state.summary,
+          )
+        : serverStart === seen.serverStart);
+    const endedTabIds = sameServer
+      ? seen.sessions
+          .map((session) => session.target.terminalId)
+          .filter((id) => !listed.has(id) && tabIds.includes(id) && !panelIds.has(id))
+      : [];
+    if (endedTabIds.length > 0) {
+      // The tabs left come back here to be compared with the list.
+      removeEndedTerminalIds(threadRef, endedTabIds);
+      return;
     }
-    for (const id of listed.keys()) seen.endedIds.delete(id);
-    seen.sessions = sessions;
 
     const serverIds = [...listed.keys()];
     if (terminalIdListsEqual(serverIds, tabIds)) return;
     if (serverTerminalIdsStrictSubsetOfClient(serverIds, tabIds)) return;
     reconcileTerminalIds(threadRef, [
       ...serverIds,
-      ...tabIds.filter((id) => !listed.has(id) && !seen.endedIds.has(id) && !panelIds.has(id)),
+      ...tabIds.filter((id) => !listed.has(id) && !panelIds.has(id)),
     ]);
-  }, [panelIds, reconcileTerminalIds, sessions, tabIds, threadKey, threadRef]);
+  }, [
+    panelIds,
+    reconcileTerminalIds,
+    removeEndedTerminalIds,
+    serverStart,
+    sessions,
+    tabIds,
+    threadKey,
+    threadRef,
+  ]);
 }

@@ -12,7 +12,12 @@ import {
   resolveTimelineMinimapPreview,
   resolveTimelinePromptJump,
 } from "./timelineMinimapItems";
-import { resolveTimelineMinimapIndexFromPointer } from "./MessagesTimeline.logic";
+import {
+  resolveTimelineMinimapIndexFromPointer,
+  resolveTimelineMinimapPreviousIndex,
+  shouldShowTimelineMinimap,
+  timelineMinimapHasPrevious,
+} from "./MessagesTimeline.logic";
 import type { ChatMessage } from "../../types";
 
 function rows(
@@ -90,6 +95,81 @@ describe("timeline minimap buckets", () => {
     ]);
     expect(deriveTimelineMinimapBuckets(1000, 0)).toEqual([]);
     expect(deriveTimelineMinimapBuckets(0, 720)).toEqual([]);
+  });
+
+  it("shows the turn rail for a 1-2 turn chat when its answer spans multiple screens", () => {
+    expect(
+      shouldShowTimelineMinimap({
+        itemCount: 2,
+        hitStripWidth: 32,
+        spansScreens: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowTimelineMinimap({
+        itemCount: 2,
+        hitStripWidth: 32,
+        spansScreens: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowTimelineMinimap({
+        itemCount: 1,
+        hitStripWidth: 32,
+        spansScreens: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowTimelineMinimap({
+        itemCount: 0,
+        hitStripWidth: 32,
+        spansScreens: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowTimelineMinimap({
+        itemCount: 5,
+        hitStripWidth: 0,
+        spansScreens: true,
+      }),
+    ).toBe(false);
+  });
+
+  it("only needs the first prompt's position to enable Previous while scrolling", () => {
+    const unexpectedRead = () => {
+      throw new Error("Reading a prompt would force layout during streaming");
+    };
+    expect(timelineMinimapHasPrevious(null, unexpectedRead)).toBe(false);
+    expect(timelineMinimapHasPrevious(1, unexpectedRead)).toBe(true);
+    expect(timelineMinimapHasPrevious(0, () => false)).toBe(false);
+    expect(timelineMinimapHasPrevious(0, () => true)).toBe(true);
+  });
+
+  it("jumps to the current turn's prompt first when scrolled down inside a long answer", () => {
+    expect(
+      resolveTimelineMinimapPreviousIndex({
+        currentIndex: 2,
+        scrolledPastCurrentPrompt: true,
+      }),
+    ).toBe(2);
+    expect(
+      resolveTimelineMinimapPreviousIndex({
+        currentIndex: 0,
+        scrolledPastCurrentPrompt: true,
+      }),
+    ).toBe(0);
+    expect(
+      resolveTimelineMinimapPreviousIndex({
+        currentIndex: 2,
+        scrolledPastCurrentPrompt: false,
+      }),
+    ).toBe(1);
+    expect(
+      resolveTimelineMinimapPreviousIndex({
+        currentIndex: 0,
+        scrolledPastCurrentPrompt: false,
+      }),
+    ).toBeNull();
   });
 });
 

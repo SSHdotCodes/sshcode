@@ -1,4 +1,4 @@
-import { createFileRoute, redirect, useLocation, useNavigate } from "@tanstack/react-router";
+import { createFileRoute, redirect, useLocation, useRouter } from "@tanstack/react-router";
 import { useState } from "react";
 import { EnvironmentId } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
@@ -6,6 +6,7 @@ import * as Option from "effect/Option";
 
 import { NoProjectsHero } from "../components/NoProjectsHero";
 import { WelcomeWizard } from "../components/onboarding/WelcomeWizard";
+import { useNavigateToMainApp } from "../components/sidebar/mainAppLocation";
 import { useNewThreadHandler } from "../hooks/useHandleNewThread";
 
 const decodeEnvironmentId = Schema.decodeOption(EnvironmentId);
@@ -23,7 +24,8 @@ export const Route = createFileRoute("/welcome")({
 
 function WelcomeRouteView() {
   const { authGateState } = Route.useRouteContext();
-  const navigate = useNavigate();
+  const router = useRouter();
+  const returnToChat = useNavigateToMainApp({ replace: true });
   const hash = useLocation({ select: (location) => location.hash });
   const resumeEnvironmentId = hash.startsWith("agents:")
     ? Option.getOrUndefined(decodeEnvironmentId(hash.slice("agents:".length)))
@@ -46,14 +48,17 @@ function WelcomeRouteView() {
           localAvailable={localAvailable}
           resumeEnvironmentId={resumeEnvironmentId}
           onDone={async (projectRef) => {
+            const origin = router.state.location;
+            if (origin.pathname !== "/welcome") return;
             setDismissed(true);
             if (projectRef !== undefined) {
-              await openNewThread(projectRef, { replace: true }).catch(() =>
-                navigate({ to: "/", replace: true }),
-              );
-              return;
+              const opened = await openNewThread(projectRef, { replace: true }).catch(() => null);
+              // The project can disappear while its settings load, or another chat can open.
+              if (opened !== null || router.state.location !== origin) return;
             }
-            await navigate({ to: "/", replace: true });
+            // Home opens a fresh draft when the user has already typed a message.
+            if (resumeEnvironmentId) await returnToChat();
+            else await router.navigate({ to: "/", replace: true });
           }}
         />
       ) : null}

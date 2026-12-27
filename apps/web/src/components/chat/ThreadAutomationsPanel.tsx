@@ -11,6 +11,10 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import {
+  isFinishedOnceTask,
+  scheduledTaskRunAction,
+} from "@t3tools/client-runtime/scheduled-message";
+import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
@@ -126,7 +130,10 @@ export function ThreadAutomationsPanel(props: {
   };
 
   const runNow = async (task: ScheduledTask) => {
+    const action = scheduledTaskRunAction(task);
     if (
+      action === null ||
+      action.done ||
       busyTaskId !== null ||
       !readEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope)
     )
@@ -145,6 +152,8 @@ export function ThreadAutomationsPanel(props: {
     const status = threadAutomationStatus(task, nowMs);
     const schedule = scheduleLabel(task.schedule, timestampFormat, task.nextRunAt);
     const missed = missedRunLabel(task, timestampFormat, nowMs);
+    const finished = isFinishedOnceTask(task, nowMs);
+    const runAction = scheduledTaskRunAction(task);
     return (
       <li
         key={task.id}
@@ -236,7 +245,7 @@ export function ThreadAutomationsPanel(props: {
               <TooltipPopup>Edit automation</TooltipPopup>
             </Tooltip>
             {/* A webhook task runs from its URL; there is no request to run it with. */}
-            {task.schedule.type === "webhook" ? null : (
+            {runAction === null ? null : (
               <Tooltip>
                 <TooltipTrigger
                   render={
@@ -246,7 +255,10 @@ export function ThreadAutomationsPanel(props: {
                       part="icon"
                       aria-label={`Run ${task.title} now`}
                       disabled={
-                        !canOperate || busyTaskId !== null || task.lastRunStatus === "running"
+                        !canOperate ||
+                        busyTaskId !== null ||
+                        task.lastRunStatus === "running" ||
+                        runAction.done
                       }
                       onClick={() => void runNow(task)}
                     >
@@ -254,16 +266,18 @@ export function ThreadAutomationsPanel(props: {
                     </ThreadDetailsControl>
                   }
                 />
-                <TooltipPopup>Run now</TooltipPopup>
+                <TooltipPopup>{runAction.label}</TooltipPopup>
               </Tooltip>
             )}
-            <Switch
-              size="sm"
-              checked={task.enabled}
-              disabled={!canOperate || busyTaskId !== null}
-              aria-label={task.enabled ? `Pause ${task.title}` : `Resume ${task.title}`}
-              onCheckedChange={(enabled) => void toggleEnabled(task, enabled)}
-            />
+            {finished ? null : (
+              <Switch
+                size="sm"
+                checked={task.enabled}
+                disabled={!canOperate || busyTaskId !== null}
+                aria-label={task.enabled ? `Pause ${task.title}` : `Resume ${task.title}`}
+                onCheckedChange={(enabled) => void toggleEnabled(task, enabled)}
+              />
+            )}
           </div>
         </div>
       </li>

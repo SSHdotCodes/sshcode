@@ -82,6 +82,8 @@ const watch = Effect.fnUntraced(function* (
 const reviewFixture = Effect.fnUntraced(function* (
   name: string,
   options: {
+    readonly separateThirdAccount?: boolean;
+    readonly fixedSelection?: boolean;
     readonly secondSwitchBlocker?: "disabled" | "signed-out" | "limited";
     readonly usageProbes?: Ref.Ref<number>;
     readonly databaseLayer?: NonNullable<
@@ -152,6 +154,9 @@ const reviewFixture = Effect.fnUntraced(function* (
   const base = adapter(old);
   const source: ProviderAdapter.ProviderAdapterV2["Service"] = {
     ...base,
+    planSelectionTransition: options.fixedSelection
+      ? () => Effect.succeed({ type: "reject", reason: "This session has a fixed model." })
+      : base.planSelectionTransition,
     openSession: (input) =>
       Effect.gen(function* () {
         const session = yield* base.openSession(input);
@@ -403,11 +408,14 @@ const reviewFixture = Effect.fnUntraced(function* (
       return {
         get: (id) => Effect.succeed(id === old.instanceId ? sourceWithWake : replacement),
         list: () => Effect.succeed([old.instanceId, target.instanceId]),
-        getMetadata: () =>
+        getMetadata: (id) =>
           (options.onSwitchPlan ?? Effect.void).pipe(
             Effect.as({
               driver,
-              continuationKey: "fixture-home",
+              continuationKey:
+                options.separateThirdAccount && id === third.instanceId
+                  ? "other-home"
+                  : "fixture-home",
               enabled: true,
               capabilities,
             }),
@@ -1468,6 +1476,70 @@ it.live("the continuation and its queued message both use the latest account and
       );
     }).pipe(Effect.provide(fixture.layer));
   }).pipe(Effect.scoped),
+);
+
+it.live("choosing another model on the way back does not change the running model", () =>
+  Effect.gen(function* () {
+    const workspace = yield* checkpointWorkspace("return-to-running-model");
+    const fixture = yield* reviewFixture("return-to-running-model", {
+      separateThirdAccount: true,
+      fixedSelection: true,
+    });
+    yield* Effect.gen(function* () {
+      const { o, run } = yield* startSource(workspace);
+      yield* queueMessage("keep queued");
+      yield* select({ ...third, model: "different-model" }, "other-model");
+      yield* select(old, "back-to-running-model");
+      const after = yield* o.getThreadProjection(root);
+      assert.deepEqual(after.thread.modelSelection, old);
+      assert.isUndefined(after.thread.pendingAccountMove);
+      assert.equal(after.runs[0]?.id, run.id);
+      assert.equal(after.runs[0]?.status, "running");
+      assert.deepEqual(after.runs[1]?.modelSelection, old);
+      assert.equal(after.runs[1]?.providerThreadId, run.providerThreadId);
+    }).pipe(Effect.provide(fixture.layer));
+  }).pipe(Effect.scoped),
+);
+
+it.live(
+  "returning to a compatible account before sending moves the running turn and its queue",
+  () =>
+    Effect.gen(function* () {
+      const workspace = yield* checkpointWorkspace("change-before-send");
+      const fixture = yield* reviewFixture("change-before-send", { separateThirdAccount: true });
+      yield* Effect.gen(function* () {
+        const { o, run } = yield* startSource(workspace);
+        yield* queueMessage("follow the selection");
+        yield* select(third, "different-home");
+        const away = yield* o.getThreadProjection(root);
+        assert.deepEqual(away.thread.modelSelection, third);
+        assert.equal(away.runs[0]?.providerInstanceId, old.instanceId);
+        assert.deepEqual(away.runs[1]?.modelSelection, third);
+        yield* select(target, "back-to-original-home");
+        const pending = (yield* o.getThreadProjection(root)).thread.pendingAccountMove;
+        assert.equal(pending?.sourceRunId, run.id);
+        assert.deepEqual(pending?.modelSelection, target);
+        const delivered = yield* watch(
+          (e) =>
+            e.type === "run.updated" &&
+            e.payload.userMessageId === "follow the selection" &&
+            e.payload.status === "completed",
+        );
+        yield* EffectWorker.runDaemon.pipe(Effect.forkScoped({ startImmediately: true }));
+        yield* fixture.emitSourceStep.get(root)!("completed");
+        yield* Fiber.join(delivered);
+        const after = yield* o.getThreadProjection(root);
+        assert.isUndefined(after.thread.pendingAccountMove);
+        assert.deepEqual(after.thread.modelSelection, target);
+        assert.deepEqual(
+          (yield* Ref.get(fixture.captured)).map((t) => [t.text, t.modelSelection]),
+          [
+            ["Continue.", target],
+            ["follow the selection", target],
+          ],
+        );
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped),
 );
 
 it.live("switching the account of an idle chat does not wait on a usage-limit refresh", () =>
@@ -2572,4 +2644,62 @@ it.effect.each(["usage_limit", "transient"] as const)(
         );
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.live("changing accounts carries a waiting retry and the news queued behind it", () =>
+  Effect.gen(function* () {
+    const workspace = yield* checkpointWorkspace("waiting-retry");
+    const fixture = yield* reviewFixture("waiting-retry");
+    yield* Effect.gen(function* () {
+      const { o, worker, run } = yield* startSource(workspace);
+      const failure = yield* watch(
+        (e) => e.type === "run.updated" && e.payload.id === run.id && e.payload.status === "failed",
+      );
+      yield* fixture.failSourceTurn.get(root)!({
+        class: "provider_error",
+        message: "Temporary upstream error",
+        code: "500",
+        retryable: true,
+      });
+      yield* Fiber.join(failure);
+      yield* worker.drain();
+      const read = o.getThreadProjection(root);
+      assert.equal((yield* read).runs[0]?.automaticProviderRetry?.status, "scheduled");
+      const news = "The build finished";
+      yield* o.dispatch({
+        type: "message.dispatch",
+        createdBy: "agent",
+        creationSource: "server",
+        commandId: CommandId.make("build-news"),
+        threadId: root,
+        messageId: MessageId.make("build-news"),
+        text: news,
+        notification: { source: { kind: "monitor" }, outcome: "updated", summary: news },
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+      });
+      assert.equal((yield* read).runs[1]?.queueHoldReason?.kind, "failure");
+      const queued = yield* watch(
+        (e) =>
+          e.type === "run.updated" &&
+          e.payload.userMessageId === "build-news" &&
+          e.payload.status === "completed",
+      );
+      yield* select(target, "switch-after-failure");
+      yield* worker.drain();
+      yield* select(target, "switch-after-failure");
+      assert.lengthOf(
+        (yield* read).runs.filter((r) => r.restartContinuationOfRunId === run.id),
+        1,
+      );
+      yield* EffectWorker.runDaemon.pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Fiber.join(queued);
+      assert.deepEqual(
+        (yield* Ref.get(fixture.captured)).map((turn) => turn.text),
+        ["Continue.", news],
+      );
+      assert.lengthOf(fixture.sourceStarts, 1);
+      assert.equal((yield* read).runs[0]?.automaticProviderRetry?.status, "cancelled");
+    }).pipe(Effect.provide(fixture.layer));
+  }).pipe(Effect.scoped),
 );

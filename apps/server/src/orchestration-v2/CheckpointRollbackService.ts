@@ -175,15 +175,19 @@ export const layer: Layer.Layer<
     const execute = Effect.fn("orchestrationV2.checkpointRollback.execute")(function* (
       input: CheckpointRollbackInput,
     ) {
-      const projection = yield* projections.getThreadRecords(input.threadId, [
-        "providerThreads",
-        "providerSessions",
-        "checkpoints",
-        "checkpointScopes",
-        "runs",
-        "attempts",
-        "providerTurns",
-      ]);
+      const projection = yield* projections.getThreadRecords(
+        input.threadId,
+        [
+          "providerThreads",
+          "providerSessions",
+          "checkpoints",
+          "checkpointScopes",
+          "runs",
+          "attempts",
+          "providerTurns",
+        ],
+        { rollback: { checkpointId: input.checkpointId, phase: "execute" } },
+      );
       const providerThread = projection.providerThreads.find(
         (candidate) => candidate.id === input.providerThreadId,
       );
@@ -309,6 +313,7 @@ export const layer: Layer.Layer<
           .map((attempt) => attempt.id),
       );
       const undoneRunIds = new Set(runsToRollback.map((run) => run.id));
+      const attemptsByRun = Map.groupBy(projection.attempts, (attempt) => attempt.runId);
       // Long chats keep much text in these, so they are read only when one can matter: something
       // came along with an undone message, or an agent went on in another session meanwhile.
       const sessionsOf = ({ providerThread: rewound, kept }: RollbackPlan["rewinds"][number]) =>
@@ -316,9 +321,7 @@ export const layer: Layer.Layer<
           projection.runs.flatMap((run) =>
             run.id === kept?.run.id ||
             (undoneRunIds.has(run.id) && run.providerThreadId === rewound.id)
-              ? projection.attempts
-                  .filter((attempt) => attempt.runId === run.id)
-                  .flatMap((attempt) => attempt.nativeThreadId ?? [])
+              ? (attemptsByRun.get(run.id) ?? []).flatMap((attempt) => attempt.nativeThreadId ?? [])
               : [],
           ),
         );
@@ -525,7 +528,9 @@ export const layer: Layer.Layer<
           const current =
             !restoreFiles &&
             runsToRollback.some((run) => run.status !== "completed" && run.checkpointId === null)
-              ? (yield* projections.getThreadRecords(input.threadId, ["checkpoints"])).checkpoints
+              ? (yield* projections.getThreadRecords(input.threadId, ["checkpoints"], {
+                  rollback: { checkpointId: input.checkpointId, phase: "execute" },
+                })).checkpoints
               : projection.checkpoints;
           const undone = current.filter(
             (candidate) =>
@@ -575,6 +580,19 @@ export const layer: Layer.Layer<
           }
           // What came along with an undone message, a fork's or a merged chat's history, has left
           // the session with it. It goes along with the next message instead.
+          // A message admitted while the provider rewound already passed the step that
+          // consumes pending transfers. Its start waits behind us in the outbox.
+          const starting =
+            contextTransfers.length === 0
+              ? undefined
+              : (yield* projections.getThreadRecords(input.threadId, ["runs"], {
+                  activeRunsOnly: true,
+                })).runs.find(
+                  (run) =>
+                    (run.status === "preparing" || run.status === "starting") &&
+                    !undoneRunIds.has(run.id),
+                );
+          let carried = starting?.contextHandoffId;
           for (const transfer of contextTransfers) {
             if (
               (transfer.type !== "fork" && transfer.type !== "merge_back") ||
@@ -585,6 +603,52 @@ export const layer: Layer.Layer<
               transfer.resolution.strategy === "native_fork"
             )
               continue;
+            const previousId = transfer.resolution.contextHandoffId;
+            const previous = contextHandoffs.find((handoff) => handoff.id === previousId);
+            if (starting?.providerThreadId != null && previous?.status === "ready") {
+              const id = yield* ids.allocate.contextHandoff({
+                threadId: input.threadId,
+                fromProviderInstanceId:
+                  transfer.sourceProviderInstanceId ?? starting.providerInstanceId,
+                toProviderInstanceId: starting.providerInstanceId,
+              });
+              carried ??= id;
+              const target = {
+                threadId: input.threadId,
+                runId: starting.id,
+                providerInstanceId: starting.providerInstanceId,
+                occurredAt: now,
+              };
+              events.push(
+                yield* makeEvent({
+                  ...target,
+                  type: "context-handoff.updated",
+                  payload: {
+                    ...previous,
+                    id,
+                    targetRunId: starting.id,
+                    toProviderThreadId: starting.providerThreadId,
+                    delivery: undefined,
+                    createdAt: now,
+                    updatedAt: now,
+                  },
+                }),
+                yield* makeEvent({
+                  ...target,
+                  type: "context-transfer.updated",
+                  payload: {
+                    ...transfer,
+                    targetRunId: starting.id,
+                    targetProviderInstanceId: starting.providerInstanceId,
+                    status: "consumed",
+                    resolution: { ...transfer.resolution, contextHandoffId: id },
+                    consumedAt: now,
+                    updatedAt: now,
+                  },
+                }),
+              );
+              continue;
+            }
             events.push(
               yield* makeEvent({
                 type: "context-transfer.updated",
@@ -603,6 +667,17 @@ export const layer: Layer.Layer<
               }),
             );
           }
+          if (starting && carried != null && starting.contextHandoffId === null)
+            events.push(
+              yield* makeEvent({
+                type: "run.updated",
+                threadId: input.threadId,
+                runId: starting.id,
+                providerInstanceId: starting.providerInstanceId,
+                occurredAt: now,
+                payload: { ...starting, contextHandoffId: carried },
+              }),
+            );
           for (const staleCheckpoint of staleCheckpoints) {
             events.push(
               yield* makeEvent({

@@ -3,9 +3,12 @@ import {
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
   OrchestrationV2ThreadBoundedSnapshot,
+  OrchestrationV2ThreadDetailSnapshot,
+  type OrchestrationV2ShellSnapshot,
   type OrchestrationProjectShell,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
@@ -43,8 +46,9 @@ import {
   idleSubagentOmissionMarkers,
   type IdleSubagentOmission,
 } from "./ShellStream.ts";
+import { snapshotBytes } from "./snapshotJson.ts";
 import { boundedSnapshotResponseFields } from "./ThreadStream.ts";
-import { projectThreadProjectionForWire } from "./WireProjection.ts";
+import { projectFullThreadForWire, projectThreadProjectionForWire } from "./WireProjection.ts";
 
 const isThreadTranscriptTooLargeError = Schema.is(
   ThreadManagementService.ThreadTranscriptTooLargeError,
@@ -53,6 +57,23 @@ const isThreadTranscriptTooLargeError = Schema.is(
 const encodeBoundedThreadSnapshotJson = Schema.encodeEffect(
   Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadBoundedSnapshot)),
 );
+
+const encodeDetail = Schema.encodeUnknownExit(
+  Schema.toCodecJson(OrchestrationV2ThreadDetailSnapshot),
+);
+
+const jsonResponse = (bytes: Uint8Array) =>
+  HttpServerResponse.uint8Array(bytes, { contentType: "application/json" });
+
+export const shellSnapshotResponse = (snapshot: OrchestrationV2ShellSnapshot) => {
+  if (snapshot.threads.length < 128) return HttpServerResponse.json(snapshot);
+  return snapshotBytes(snapshot).pipe(
+    Effect.flatMap((bytes) =>
+      bytes === undefined ? HttpServerResponse.json(snapshot) : Effect.succeed(jsonResponse(bytes)),
+    ),
+    Effect.catchDefect(() => HttpServerResponse.json(snapshot)),
+  );
+};
 
 function isThreadNotFound(error: unknown): boolean {
   return (
@@ -132,10 +153,11 @@ export const layer = HttpApiBuilder.group(
         | "orchestration_thread_history_failed",
     ) {
       return yield* threadManagement.getThreadSnapshot(threadId).pipe(
-        Effect.map((snapshot) => ({
-          ...snapshot,
-          projection: projectThreadProjectionForWire(snapshot.projection),
-        })),
+        Effect.flatMap((snapshot) =>
+          projectFullThreadForWire(snapshot.projection).pipe(
+            Effect.map((projection) => ({ ...snapshot, projection })),
+          ),
+        ),
         Effect.catch(
           Effect.fnUntraced(function* (error) {
             if (isThreadNotFound(error)) {
@@ -193,7 +215,7 @@ export const layer = HttpApiBuilder.group(
             // Its DateTime values serialize as ISO strings. Avoid rewalking
             // every chat through the success codec just to produce identical JSON.
             Effect.flatMap((snapshot) =>
-              HttpServerResponse.json(snapshot).pipe(
+              shellSnapshotResponse(snapshot).pipe(
                 Effect.withSpan("http.orchestration.encodeShellSnapshot"),
               ),
             ),
@@ -212,10 +234,15 @@ export const layer = HttpApiBuilder.group(
             args.params.threadId,
             "orchestration_thread_snapshot_failed",
           ).pipe(traceLocalHandlerWork);
-          return {
-            snapshotSequence: snapshot.snapshotSequence,
-            projection: snapshot.projection,
-          };
+          const { snapshotSequence, projection } = snapshot;
+          if (projection.visibleTurnItems.length >= 128) {
+            const bytes = yield* snapshotBytes(projection, "projection", (rows) => {
+              const result = encodeDetail({ snapshotSequence, projection: rows });
+              return Exit.isSuccess(result) ? result.value : undefined;
+            });
+            if (bytes !== undefined) return jsonResponse(bytes);
+          }
+          return { snapshotSequence, projection };
         }),
       )
       .handle(
@@ -351,6 +378,12 @@ export const layer = HttpApiBuilder.group(
                 Effect.fnUntraced(function* (cause) {
                   if (isThreadNotFound(cause))
                     return yield* failEnvironmentNotFound("thread_not_found");
+                  if (
+                    Predicate.hasProperty(cause, "cause") &&
+                    Predicate.hasProperty(cause.cause, "_tag") &&
+                    cause.cause._tag === "ProjectionStoreHistoryTargetNotFoundError"
+                  )
+                    return yield* failEnvironmentNotFound("history_target_not_found");
                   return yield* failEnvironmentInternal(
                     "orchestration_thread_history_failed",
                     cause,

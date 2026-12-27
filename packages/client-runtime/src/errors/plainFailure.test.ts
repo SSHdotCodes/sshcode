@@ -58,7 +58,7 @@ describe("plainFailure", () => {
       expect(failureMessage(plain, "")).toBe("This connection cannot use terminals.");
     }
     const own = new EnvironmentAuthorizationError({
-      message: "Use a direct owner connection for this action.",
+      message: "This only works in SSHCode on the computer itself, or on a phone you added.",
       requiredScope: "access:write",
     });
     expect(plainFailure(own)).toBe(own);

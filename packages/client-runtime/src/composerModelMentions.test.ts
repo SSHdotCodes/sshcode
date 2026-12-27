@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   collectComposerModelMentions,
+  collectModelMentionsOutsideCodeBlocks,
   detectComposerModelPlanTrigger,
   formatComposerModelMention,
   rankComposerModelMentions,
@@ -234,6 +235,22 @@ describe("collectComposerModelMentions", () => {
       expect(collectComposerModelMentions(text)).toEqual([]);
     },
   );
+
+  it("excludes model mentions inside closed or unclosed fenced code blocks", () => {
+    const text = [
+      "Use model:codex/gpt-5.4 here",
+      "```ts",
+      "const x = 'model:claude/sonnet-4';",
+      "```",
+      "~~~",
+      "model:codex/ignored",
+    ].join("\n");
+    expect(
+      collectModelMentionsOutsideCodeBlocks(text).map(
+        ({ instanceId, model }) => `${instanceId}/${model}`,
+      ),
+    ).toEqual(["codex/gpt-5.4"]);
+  });
 });
 
 describe("model mention picker rules", () => {

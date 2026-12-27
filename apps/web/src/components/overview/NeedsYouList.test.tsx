@@ -166,6 +166,107 @@ it("answers only the clicked request when the click is a double click", async ()
   }
 });
 
+it("keeps an answer under the pointer as new requests arrive, while dropping resolved ones", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const base = twoQuestions();
+  const ids = ["one", "two", "three", "four"];
+  const now = Date.now();
+  const questions = ids.map((id, i) => ({
+    ...question(id),
+    at: DateTime.makeUnsafe(now - (5 - i) * 60000),
+  }));
+  Object.assign(state, base, {
+    shells: ids.map((id) => ({ ...base.shells[0], id: "chat-" + id, title: id })),
+  });
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  const show = (items: typeof questions) => {
+    state.items = items;
+    return act(async () =>
+      root.render(<NeedsYouList onRowsChange={() => undefined} stuckRows={[]} />),
+    );
+  };
+  const hover = (type: string) =>
+    act(async () => {
+      container
+        .querySelector("ul")!
+        .dispatchEvent(new MouseEvent(type, { bubbles: true, relatedTarget: document.body }));
+    });
+  const order = () =>
+    [...container.querySelectorAll("li")].map((el) =>
+      ids.find((id) => el.textContent?.startsWith(id)),
+    );
+  try {
+    await show(questions.slice(0, 2));
+    expect(order()).toEqual(["two", "one"]);
+    await hover("pointerover");
+    await show(questions.slice(0, 3));
+    await show(questions);
+    expect(order()).toEqual(["two", "one", "three", "four"]);
+    await act(async () =>
+      [...container.querySelectorAll("button")]
+        .find((button) => button.textContent === "Yes")!
+        .click(),
+    );
+    expect(state.sent).toEqual(["two"]);
+    expect(order()).toEqual(["one", "three", "four"]);
+    await hover("pointerout");
+    expect(order()).toEqual(["four", "three", "one"]);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it("jumps to results or opens earlier stops and counts only the requests still on screen", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => callback(0));
+  const base = twoQuestions();
+  Object.assign(state, base);
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <NeedsYouList
+          onRowsChange={() => undefined}
+          workingCount={40}
+          finishedCount={12}
+          stuckRows={[<li key="stopped">Build stopped</li>]}
+        >
+          <h2 tabIndex={-1} data-overview-jump="finished">
+            Recently finished
+          </h2>
+        </NeedsYouList>,
+      ),
+    );
+    const jump = (name: string) =>
+      [...container.querySelectorAll<HTMLButtonElement>("nav button")].find((b) =>
+        b.textContent!.startsWith(name),
+      );
+    expect(jump("Needs you")?.textContent).toMatch(/2$/);
+    expect(jump("In progress")?.textContent).toMatch(/40$/);
+    expect(jump("Finished")?.textContent).toMatch(/12$/);
+    const finished = container.querySelector<HTMLElement>('[data-overview-jump="finished"]')!;
+    finished.scrollIntoView = vi.fn();
+    await act(async () => jump("Finished")!.click());
+    expect(document.activeElement).toBe(finished);
+    expect(finished.scrollIntoView).toHaveBeenCalledOnce();
+    expect(container.textContent).not.toContain("Build stopped");
+    container.querySelector<HTMLElement>('[data-overview-jump="earlier"]')!.scrollIntoView =
+      vi.fn();
+    await act(async () => jump("Earlier")!.click());
+    expect(container.textContent).toContain("Build stopped");
+    await act(async () =>
+      [...container.querySelectorAll("button")].find((b) => b.textContent === "Yes")!.click(),
+    );
+    expect(jump("Needs you")?.textContent).toMatch(/1$/);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
 it("keeps what a computer asked while its connection is away, and drops it once it says so", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const container = document.createElement("div");
@@ -182,6 +283,48 @@ it("keeps what a computer asked while its connection is away, and drops it once 
     const back = [EnvironmentId.make("here")];
     expect(await rowsWith({ connected: back, answered: false, items: undefined })).toBe(2);
     expect(await rowsWith({ answered: true, items: [question("two")] })).toBe(1);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("opens the real lead of a delegated question across computers with matching chat ids", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const base = twoQuestions();
+  const child = base.shells[0]!;
+  const lead = base.shells[1]!;
+  const away = EnvironmentId.make("away");
+  const lineage = {
+    rootThreadId: child.id,
+    parentThreadId: lead.id,
+    parentEnvironmentId: away,
+    relationshipToParent: "subagent",
+  };
+  Object.assign(state, base, {
+    connected: ["here", away],
+    items: [question("one")],
+    shells: [
+      { ...child, lineage, source: { ...child.source, lineage, creationSource: "mcp" } },
+      { ...lead, title: "Unrelated chat" },
+      { ...lead, environmentId: away, title: "Actual lead" },
+    ],
+  });
+  state.navigate.mockClear();
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(<NeedsYouList onRowsChange={() => undefined} stuckRows={[]} />),
+    );
+    expect(container.textContent).toContain("Actual lead");
+    expect(container.textContent).not.toContain("Unrelated chat");
+    expect(container.textContent).not.toContain("Yes");
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[aria-label="Open Chat one"]')!.click(),
+    );
+    expect(state.navigate).toHaveBeenCalledWith(
+      expect.objectContaining({ params: { environmentId: away, threadId: lead.id } }),
+    );
   } finally {
     await act(async () => root.unmount());
   }

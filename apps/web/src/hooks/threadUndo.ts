@@ -1,5 +1,6 @@
 // Shared across hook instances so sidebar, header and menu actions invalidate each other.
-const currentActions = new Map<string, symbol>();
+const currentActions = new Map<string, number>();
+let nextOrder = 0;
 const listeners = new Set<() => void>();
 
 export function subscribe(listener: () => void) {
@@ -16,11 +17,12 @@ function notify() {
 /** Claims one kind of thread action; a later claim of that kind expires its Undo. */
 export function begin(kind: string, threadKey: string) {
   const key = JSON.stringify([kind, threadKey]);
-  const token = Symbol();
-  currentActions.set(key, token);
+  const order = nextOrder++;
+  currentActions.set(key, order);
   notify();
-  const isCurrent = () => currentActions.get(key) === token;
+  const isCurrent = () => currentActions.get(key) === order;
   return {
+    order,
     isCurrent,
     finish: () => {
       if (isCurrent()) {

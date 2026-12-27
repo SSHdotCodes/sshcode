@@ -1,4 +1,4 @@
-import { collectComposerModelMentions } from "@t3tools/client-runtime/composerModelMentions";
+import { collectModelMentionsOutsideCodeBlocks } from "@t3tools/client-runtime/composerModelMentions";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { ModelMentionChip } from "./ModelMentionChip";
 import { formatProviderSkillDisplayName } from "@t3tools/shared/inlineSkills";
@@ -22,7 +22,7 @@ export function SkillInlineText(props: {
       end,
       node: <SkillChip key={`${start}:${skill.name}`} skill={skill} rawText={rawText} />,
     })),
-    ...collectComposerModelMentions(props.text).map((mention) => ({
+    ...collectModelMentionsOutsideCodeBlocks(props.text).map((mention) => ({
       start: mention.start,
       end: mention.end,
       node: (

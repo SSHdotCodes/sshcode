@@ -128,7 +128,7 @@ describe("a chat described in brackets", () => {
       source: "assistant" as const,
       messageCreatedAt: null,
       snippet: "Published at blur.example.dev",
-      title: "Build Prompt Based Image Redaction App",
+      title: "Build Prompt Based Image Cropping App",
       archived: true,
     };
     const items = rankComposerChatMentions({
@@ -147,7 +147,7 @@ describe("a chat described in brackets", () => {
       otherEnvironmentLabel: (id: EnvironmentId) => (id === otherEnv ? "Mac Studio" : null),
     });
     expect(items.map((item) => [item.thread.environmentId, item.label])).toEqual([
-      [otherEnv, "Build Prompt Based Image Redaction App"],
+      [otherEnv, "Build Prompt Based Image Cropping App"],
       [env, "Review Nadir Model Quality"],
     ]);
     expect(items[0]?.description).toContain("Mac Studio");

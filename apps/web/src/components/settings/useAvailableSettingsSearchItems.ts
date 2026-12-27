@@ -20,6 +20,12 @@ import {
 export function useAvailableSettingsSearchItems(scopeSearch: SettingsScopeSearch = {}) {
   const { environments } = useEnvironments();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const shortcutComputer = scopeSearch.machine ?? primaryEnvironmentId;
+  const keybindings = environments.find((entry) =>
+    shortcutComputer !== null
+      ? entry.environmentId === shortcutComputer
+      : entry.connection.phase === "connected" && entry.serverConfig !== null,
+  )?.serverConfig?.keybindings;
   const localEnvironmentDisabled = isLocalEnvironmentDisabled();
   const canMaintain = useEnvironmentScope(primaryEnvironmentId, AuthEnvironmentMaintainScope);
   const canManageLocalBackend = !localEnvironmentDisabled && canMaintain;
@@ -35,6 +41,7 @@ export function useAvailableSettingsSearchItems(scopeSearch: SettingsScopeSearch
   return useMemo(
     () =>
       filterAvailableSettingsSearchItems({
+        keybindings,
         localEnvironmentDisabled,
         hasCloudPublicConfig: hasCloudPublicConfig(),
         hasEnvironment: environments.some((environment) => environment.serverConfig !== null),
@@ -43,6 +50,13 @@ export function useAvailableSettingsSearchItems(scopeSearch: SettingsScopeSearch
             connectionPhase: environment.connection.phase,
             hasServerConfig: environment.serverConfig !== null,
           }),
+        ),
+        hasMcpServerSettings: environments.some(
+          (environment) =>
+            (scopeSearch.machine === undefined ||
+              environment.environmentId === scopeSearch.machine) &&
+            environment.connection.phase === "connected" &&
+            environment.serverConfig?.mcpServerSettings === true,
         ),
         hasMacProviderSettingsEnvironment: environments.some(
           (environment) =>
@@ -73,6 +87,7 @@ export function useAvailableSettingsSearchItems(scopeSearch: SettingsScopeSearch
       desktopWsl.data,
       desktopWsl.error,
       environments,
+      keybindings,
       localEnvironmentDisabled,
       primaryEnvironmentId,
       scopeSearch.machine,

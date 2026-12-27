@@ -11,6 +11,7 @@ import {
 } from "@t3tools/contracts";
 import { delegatedTaskHandle } from "@t3tools/shared/delegatedTaskHandle";
 import { shownRunStatus } from "@t3tools/shared/orchestrationV2ThreadError";
+import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { sessionBoxActivity } from "@t3tools/shared/sessionBoxes";
 import * as DateTime from "effect/DateTime";
 
@@ -121,6 +122,17 @@ export function hasActiveRun(shell: OrchestrationV2ThreadShell): boolean {
   );
 }
 
+/** A command left running, such as a dev server, doesn't hold the result. Older
+ * snapshots may only have counts, without the tasks that say what wakes the agent. */
+function waitingForWork(shell: OrchestrationV2ThreadShell): boolean {
+  if (!shell.pendingBackgroundTasks?.length) return hasBackgroundWork(shell);
+  return (
+    backgroundWorkHoldsCompletion(shell.pendingBackgroundTasks) ||
+    (shell.longRunningWork?.monitorCount ?? 0) > 0 ||
+    (shell.longRunningWork?.runningSubagentCount ?? 0) > 0
+  );
+}
+
 function finishedWaitAt(
   shell: OrchestrationV2ThreadShell,
   byId: ReadonlyMap<string, OrchestrationV2ThreadShell>,
@@ -135,7 +147,7 @@ function finishedWaitAt(
     child.lineage.parentThreadId !== shell.id ||
     child.lineage.parentEnvironmentId !== undefined ||
     hasActiveRun(child) ||
-    hasBackgroundWork(child)
+    waitingForWork(child)
       ? 0
       : at(child.latestRunCompletedAt);
   let finishedAt = 0;
@@ -190,7 +202,7 @@ export function overviewDigest(
       relationshipToParent !== "subagent" ||
       parentEnvironmentId !== undefined ||
       parentThreadId === null ||
-      (!hasActiveRun(shell) && !hasBackgroundWork(shell))
+      (!hasActiveRun(shell) && !waitingForWork(shell))
     )
       continue;
     let parentId: ThreadId | null = parentThreadId;
@@ -212,14 +224,17 @@ export function overviewDigest(
     if (
       shell.deletedAt !== null ||
       shell.archivedAt !== null ||
-      (shell.settledAt !== null && shell.settledOverride !== "active") ||
-      shell.settledOverride === "settled" ||
       isHelperThreadId(shell.id) ||
       needsYou.has(shell.id)
     )
       continue;
     const active = hasActiveRun(shell);
-    const background = hasBackgroundWork(shell) || workingParents.has(shell.id);
+    const background = waitingForWork(shell) || workingParents.has(shell.id);
+    const settled =
+      (shell.settledAt !== null && shell.settledOverride !== "active") ||
+      shell.settledOverride === "settled";
+    // Settling puts quiet chats away; a lead with a turn or subagents still running stays visible.
+    if (settled && !active && !background) continue;
     const completedAt = at(shell.latestRunCompletedAt);
     const waitingSince = finishedWaitAt(shell, byId, byTask);
     const startedAt =
@@ -245,6 +260,7 @@ export function overviewDigest(
         detail: `No new output for ${Math.floor((now - lastOutputAt) / MINUTE)} min`,
       });
     } else if (
+      shell.lineage.relationshipToParent !== "subagent" &&
       shell.status === "failed" &&
       !active &&
       completedAt > 0 &&
@@ -325,7 +341,12 @@ export function overviewDigestByEnvironment(
   const stuck: OverviewScopedStuckRow[] = [];
   for (const [environmentId, group] of grouped) {
     const attention = needsYou.filter((row) => row.environmentId === environmentId);
-    const threadIds = new Set(attention.flatMap((row) => (row.threadId ? [row.threadId] : [])));
+    // The chat can keep working or finish independently of a failed watch or schedule.
+    const threadIds = new Set<ThreadId>();
+    for (const row of attention) {
+      if (row.threadId && row.kind !== "monitor-died" && row.kind !== "scheduled-task")
+        threadIds.add(row.threadId);
+    }
     const digest = overviewDigest(group, since, now, threadIds);
     finished.push(...digest.finished.map((row) => ({ ...row, environmentId })));
     working.push(...digest.working.map((row) => ({ ...row, environmentId })));

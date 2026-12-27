@@ -22,7 +22,12 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as TeamBoard from "../teamBoard/TeamBoard.ts";
-import { NeedsYouTracker, type DiedMonitor, type StoppedRun } from "./NeedsYouTracker.ts";
+import {
+  NEEDS_YOU_TRACKER_LIMIT,
+  NeedsYouTracker,
+  type DiedMonitor,
+  type StoppedRun,
+} from "./NeedsYouTracker.ts";
 
 /**
  * Every read is bounded by an index: the pending-only request index, the
@@ -68,6 +73,17 @@ export const NEEDS_YOU_SQL = {
       INDEXED BY orchestration_v2_projection_plans_thread_idx
     WHERE plan.thread_id IN (SELECT value FROM json_each(?))
       AND plan.kind = 'proposed_plan' AND plan.status = 'active'`,
+  restartLimits: `
+    SELECT item.thread_id, item.run_id, item.updated_at
+    FROM orchestration_v2_projection_turn_items AS item
+    CROSS JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = item.thread_id
+    WHERE item.turn_item_id >= 'turn-item:restart-limit:' AND item.turn_item_id < 'turn-item:restart-limit;'
+      AND item.type = 'system_notice' AND item.run_id IS NOT NULL
+      AND thread.archived_at IS NULL AND thread.deleted_at IS NULL
+      AND COALESCE(json_extract(thread.payload_json, '$.lastVisitedAt'), '') < item.updated_at
+      AND item.run_id = (SELECT run.run_id FROM orchestration_v2_projection_runs AS run
+        WHERE run.thread_id = thread.thread_id ORDER BY run.ordinal DESC LIMIT 1)
+    ORDER BY item.updated_at DESC LIMIT ${NEEDS_YOU_TRACKER_LIMIT}`,
   trackedThreads: `
     SELECT thread.thread_id AS thread_id,
       thread.archived_at IS NOT NULL OR thread.deleted_at IS NOT NULL AS gone,
@@ -258,8 +274,19 @@ export const make = Effect.gen(function* () {
   const readTracked = Effect.fn("NeedsYou.readTracked")(function* () {
     const tracker = yield* NeedsYouTracker;
     const stopped = tracker.stoppedRuns();
+    const limits = yield* sql.unsafe<{ thread_id: string; run_id: string; updated_at: string }>(
+      NEEDS_YOU_SQL.restartLimits,
+    );
+    const restored = limits.map((row) =>
+      stoppedRunRow({
+        threadId: ThreadId.make(row.thread_id),
+        runId: RunId.make(row.run_id),
+        at: DateTime.makeUnsafe(row.updated_at),
+        reason: "limit",
+      }),
+    );
     const monitors = tracker.diedMonitors();
-    if (stopped.length === 0 && monitors.length === 0) return [];
+    if (stopped.length === 0 && monitors.length === 0) return restored;
     const threadIds = [...new Set([...stopped, ...monitors].map((entry) => entry.threadId))];
     const rows = yield* sql.unsafe<{
       readonly thread_id: string;
@@ -280,11 +307,12 @@ export const make = Effect.gen(function* () {
         },
       ]),
     );
-    const items: NeedsYouItem[] = [];
+    const items: NeedsYouItem[] = restored;
     for (const entry of stopped) {
       if (trackedEntryCleared(entry, states.get(entry.threadId))) {
         tracker.forgetStoppedRun(entry.threadId);
-      } else items.push(stoppedRunRow(entry));
+      } else if (!limits.some((row) => row.run_id === entry.runId))
+        items.push(stoppedRunRow(entry));
     }
     for (const entry of monitors) {
       if (trackedEntryCleared(entry, states.get(entry.threadId))) {

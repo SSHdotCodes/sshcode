@@ -1031,6 +1031,37 @@ const answeredBy =
     };
   };
 
+it.effect("rewinding a long chat does not scan its history for every discarded run", () => {
+  const history = answeredBy(Array(100).fill("provider"));
+  let reads = 0;
+  const { calls, request, layerTest } = rewindWithFailures({}, {}, (projection) => {
+    const records = history(projection);
+    return {
+      ...records,
+      attempts: records.attempts.map((attempt) => ({
+        ...attempt,
+        get runId() {
+          reads++;
+          return attempt.runId;
+        },
+      })),
+      providerTurns: records.providerTurns.map((turn) => ({
+        ...turn,
+        get runAttemptId() {
+          reads++;
+          return turn.runAttemptId;
+        },
+      })),
+    };
+  });
+  return Effect.gen(function* () {
+    const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+    yield* service.execute({ ...request, restoreFiles: false });
+    assert.deepEqual(calls, ["provider", "projection"]);
+    assert.isBelow(reads, 1_000);
+  }).pipe(Effect.provide(layerTest));
+});
+
 it.effect("the Git status and file list are read again after a rewind that restored files", () => {
   const { calls, request, layerTest } = rewindWithFailures({});
   const asked: Array<object> = [];

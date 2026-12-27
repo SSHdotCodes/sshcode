@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - synchronous real-git fixtures.
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it } from "@effect/vitest";
+import { assert, it as one } from "@effect/vitest";
 import {
   EnvironmentId,
   NodeId,
@@ -35,8 +35,11 @@ import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import * as MergeTaskMcpService from "./MergeTaskMcpService.ts";
 import type { DelegateTaskDetails } from "./delegateTaskDetails.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
+import { sideBySide } from "../testUtils/sideBySide.ts";
 
-const tempDir = useTempDirs();
+const it = sideBySide(one);
+
+const tempDir = useTempDirs({ sideBySide: true });
 class TestGitError extends Data.TaggedError("TestGitError")<{ readonly cause: unknown }> {}
 
 const execFileAsync = NodeUtil.promisify(NodeChildProcess.execFile);
@@ -429,7 +432,7 @@ it.effect("several tasks merge in one call, checked once, and the rest are named
         "Tasks: one, two",
         `Merge: ${merge}`,
         "Left out:",
-        "running: The task is still running.",
+        "running: The task is still running. Merge it once its result arrives.",
         `dirty: The task's worktree has uncommitted changes:\nlate.txt\nCommit them in ${dirty.worktree!.path} or ask the task to.`,
         "clash: Merge conflict in: one.txt.",
       ].join("\n"),
@@ -654,6 +657,33 @@ it.effect("an invalid base t3.json refuses validation without writing a merge re
     const result = yield* mergeWith(repo, taskDetails("task/one", worktree));
     assert.equal(result.text, "Check failed: t3.json is invalid. Nothing changed.");
     assert.throws(() => gitSync(repo, ["show-ref", "--verify", "refs/t3/merge-task/task-1"]));
+  }),
+);
+
+it.effect("a merge check refuses uncommitted submodule edits hidden by Git settings", () =>
+  Effect.gen(function* () {
+    const repo = makeRepo();
+    const worktree = makeTask(repo);
+    const library = makeRepo();
+    gitSync(worktree, [
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      "--quiet",
+      library,
+      "lib",
+    ]);
+    gitSync(worktree, ["commit", "-m", "use library"]);
+    gitSync(worktree, ["config", "submodule.lib.ignore", "all"]);
+    const edited = NodePath.join(worktree, "lib", "file.txt");
+    NodeFS.writeFileSync(edited, "only in the submodule");
+    assert.equal(gitSync(worktree, ["status", "--porcelain"]), "");
+    const result = yield* Effect.result(mergeWith(repo, taskDetails("task/one", worktree)));
+    if (Result.isSuccess(result)) return assert.fail(result.success.text);
+    assert.include(result.failure.message, "uncommitted changes:\nlib");
+    assert.equal(NodeFS.readFileSync(edited, "utf8"), "only in the submodule");
+    assert.equal(gitSync(repo, ["for-each-ref", "refs/t3/merge-task"]), "");
   }),
 );
 

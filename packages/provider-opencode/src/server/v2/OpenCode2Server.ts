@@ -27,6 +27,8 @@ export interface OpenCode2Connection extends OpenCode2Client.OpenCode2Api {
   /** Lifetime of a server spawned here. External servers have bounded retries. */
   readonly processExit?: Effect.Effect<void>;
   readonly external: boolean;
+  /** What a server T3 started inherits. An external one has its own. */
+  readonly environment: NodeJS.ProcessEnv;
 }
 
 export class OpenCode2Server extends Context.Service<
@@ -178,7 +180,13 @@ export const make = Effect.fn("OpenCode2Server.make")(function* (input: {
     Effect.gen(function* () {
       const api = yield* opencode.connect({ baseUrl: url, password });
       const version = yield* verifyServer(api.client);
-      return { ...api, url, version, external } satisfies OpenCode2Connection;
+      return {
+        ...api,
+        url,
+        version,
+        external,
+        environment: input.environment,
+      } satisfies OpenCode2Connection;
     });
   let latest: OpenCode2Connection | undefined;
   const remember = (connection: OpenCode2Connection) =>
@@ -235,6 +243,6 @@ export const make = Effect.fn("OpenCode2Server.make")(function* (input: {
   });
 });
 
-/** Built once per provider instance from its settings; closing it stops a spawned server. */
+/** Built once per provider instance from its settings; a spawned server stays until its last chat leaves. */
 export const layer = (input: Parameters<typeof make>[0]) =>
   Layer.effect(OpenCode2Server, make(input));

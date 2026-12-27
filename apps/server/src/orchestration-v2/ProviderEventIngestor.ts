@@ -940,10 +940,12 @@ export const layer: Layer.Layer<
           });
           // Even after a carrier was admitted, a later native read prevents another
           // restart from carrying the original prompt through a silent continuation.
-          // Only a matched Claude prompt UUID or Codex client id can exclude a
-          // message from replay. Pi and older Codex infer the row in FIFO order.
+          // Only a matched Claude prompt UUID, Codex client id or Muse command id can exclude
+          // a message from replay. Pi and older Codex infer the row in FIFO order.
           const confirmsRead =
-            (input.event.driver === "claudeAgent" || input.event.driver === "codex") &&
+            (input.event.driver === "claudeAgent" ||
+              input.event.driver === "codex" ||
+              input.event.driver === "muse") &&
             item?.type === "user_message" &&
             input.event.status === "completed" &&
             !input.event.unconfirmed &&
@@ -1032,6 +1034,34 @@ export const layer: Layer.Layer<
             undefined,
             input.event.retainedRuntimeRequestIds,
           );
+          if (input.event.status === "completed" && input.event.emptyWakeMessageId !== undefined) {
+            const item = yield* projections.getTurnItem({
+              threadId: input.threadId,
+              itemId: idAllocator.derive.userTurnItem({
+                messageId: input.event.emptyWakeMessageId,
+              }),
+            });
+            // Keep the delivery complete. Cancelling it would requeue the notification.
+            if (
+              item?.type === "notification" &&
+              item.runId === input.runId &&
+              item.source.kind === "background_task" &&
+              item.outcome === "updated" &&
+              item.status === "completed" &&
+              !item.emptyWake &&
+              !item.modelSwitch
+            ) {
+              return [
+                ...dismissed,
+                yield* makeDomainEvent(input, {
+                  type: "turn-item.updated",
+                  payload: { ...item, emptyWake: true, updatedAt: yield* DateTime.now },
+                  runId: item.runId,
+                  nodeId: item.nodeId,
+                }),
+              ];
+            }
+          }
           if (input.event.status !== "failed") {
             return dismissed;
           }

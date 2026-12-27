@@ -150,7 +150,7 @@ function ProjectGroupLabel(props: {
         projectIcon={props.project.projectIcon}
         projectTitle={props.project.title}
         size={18}
-        workspaceRoot={props.project.workspaceRoot}
+        workspaceRoot={props.project.workspaceRoot || null}
       />
       <Text
         className="flex-1 text-xs font-t3-medium tracking-[0.5px] uppercase text-foreground-muted"

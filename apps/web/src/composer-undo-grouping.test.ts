@@ -90,12 +90,23 @@ function composer(text = "") {
     },
     /** IME input replaces its own range on every keystroke. */
     compose: (s: string) => {
-      const start = state.selection.from;
+      const { from: start, to } = state.selection;
       for (let i = 1; i <= s.length; i += 1) {
         clock += 80;
         dispatch(
-          state.tr.insertText(s.slice(0, i), start, start + i - 1).setMeta("composition", 1),
+          state.tr
+            .insertText(s.slice(0, i), start, i === 1 ? to : start + i - 1)
+            .setMeta("composition", 1),
         );
+      }
+      return api;
+    },
+    reviseSelection: (composition: number, ...revisions: string[]) => {
+      const start = state.selection.from;
+      for (const text of revisions) {
+        clock += 80;
+        const tr = state.tr.insertText(text).setMeta("composition", composition);
+        dispatch(tr.setSelection(TextSelection.create(tr.doc, start, start + text.length)));
       }
       return api;
     },
@@ -149,8 +160,27 @@ describe("composer undo grouping", () => {
     expect(editor.undo().text()).toBe("hello world");
   });
 
+  it("restores the selected words when undoing live dictation over fresh typing", () => {
+    const editor = composer().type("send a letter").select(7, 13).compose("message");
+    expect(editor.text()).toBe("send a message");
+    expect(editor.undo().text()).toBe("send a letter");
+    expect(editor.undo().text()).toBe("");
+  });
+
   it("keeps IME composition as one run of typing", () => {
     expect(composer().type("go ").compose("にほん").undo().text()).toBe("");
+  });
+
+  it("undoes each composition once when the browser keeps its interim text selected", () => {
+    const editor = composer()
+      .type("send a letter")
+      .select(7, 13)
+      .reviseSelection(1, "mess", "mes", "message")
+      .reviseSelection(2, "no", "note");
+    expect(editor.text()).toBe("send a note");
+    expect(editor.undo().text()).toBe("send a message");
+    expect(editor.undo().text()).toBe("send a letter");
+    expect(editor.undo().text()).toBe("");
   });
 
   it("merges typing across a short pause and splits it across a long one", () => {

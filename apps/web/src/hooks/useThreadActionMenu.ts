@@ -1,3 +1,5 @@
+import { isChatOnSettledShelf } from "@t3tools/client-runtime/state/chat-order";
+import { settleAndAdvance } from "../settleAndAdvance";
 import { chatDeletionQuestion } from "../worktreeCleanup";
 import { serverEnvironment } from "../state/server";
 import {
@@ -5,7 +7,6 @@ import {
   supportsRemoteThreadLinks,
   threadLinkActionMenuItems,
 } from "@t3tools/client-runtime/thread-links";
-import { useUiMode } from "./useTheme";
 import { useTerminalHandoff } from "../state/terminalHandoff";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { hasSubagentsToMessage, openBroadcast } from "../state/broadcast";
@@ -98,7 +99,8 @@ function failureToast(title: string, error: unknown) {
  */
 export function useThreadActionMenu(input: {
   readonly threadRef: ScopedThreadRef | null;
-  readonly onStartRename: () => void;
+  /** Renames in place; the item shows only where the title can be typed over. */
+  readonly onStartRename?: (() => void) | undefined;
   readonly onLinkChat?: () => void;
   readonly onOpenLinkedChat?: ((linkId?: string) => void) | undefined;
   readonly onUnlinkChat?: ((linkId?: string) => void) | undefined;
@@ -115,7 +117,6 @@ export function useThreadActionMenu(input: {
     onLinkSettings,
     onChangeLook,
   } = input;
-  const [uiMode] = useUiMode();
   const terminalHandoff = useTerminalHandoff(threadRef);
   const router = useRouter();
   const projects = useProjects();
@@ -198,7 +199,8 @@ export function useThreadActionMenu(input: {
           (candidate) =>
             candidate.environmentId === thread.environmentId && candidate.id === thread.projectId,
         );
-        const items = buildThreadActionMenuItems({
+        const isOnSettledShelf = supports.settlement && isChatOnSettledShelf(thread);
+        const allItems = buildThreadActionMenuItems({
           canOperate: readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope),
           operateRefusal: readOperateRefusal(threadRef.environmentId),
           branch: thread.branch ?? null,
@@ -210,7 +212,9 @@ export function useThreadActionMenu(input: {
               serverConfigs.get(thread.environmentId)?.scratchWorkspaceRoot,
             ),
           isPinned: thread.pinnedAt != null,
-          isSettled: supports.settlement && thread.settledOverride === "settled",
+          isSettled:
+            isOnSettledShelf || (supports.settlement && thread.settledOverride === "settled"),
+          isOnSettledShelf,
           autoSettleEnabled: thread.autoSettleDisabledAt == null,
           isSnoozed: supports.snooze && effectiveSnoozed(thread, { now: now.toISOString() }),
           isMuted: thread.notificationsMuted === true,
@@ -221,6 +225,15 @@ export function useThreadActionMenu(input: {
           supports,
           snoozePresets,
         });
+        // Rename starts its group, so the line above it goes to the item after it.
+        const renameAt = allItems.findIndex((item) => item.id === "rename");
+        const items =
+          onStartRename !== undefined
+            ? allItems
+            : allItems.toSpliced(renameAt, 2, {
+                ...allItems[renameAt + 1]!,
+                separatorBefore: true,
+              });
         // Bots on this chat's server, offered while they are on unless this chat is a bot's own.
         const botsView = serverBotsView(serverConfigs.get(threadRef.environmentId));
         const sendToBotItems =
@@ -414,6 +427,7 @@ export function useThreadActionMenu(input: {
             return;
           }
           case "settle":
+            if (settleAndAdvance(threadRef)) return;
             await reportFailure("Could not settle chat", () => settleThread(threadRef));
             return;
           case "unsettle":
@@ -449,7 +463,7 @@ export function useThreadActionMenu(input: {
             return;
           }
           case "rename":
-            onStartRename();
+            onStartRename?.();
             return;
           case "regenerate-title":
             if (isRegeneratingTitle) return;

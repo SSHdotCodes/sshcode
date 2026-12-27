@@ -14,7 +14,14 @@ import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import { modelPickerJumpIndexFromCommand, resolveShortcutCommand } from "../../keybindings";
 import { providerModelKey, sortProviderModelItems } from "../../modelOrdering";
-import { pickerFavoriteRefs, favoriteMovePeer } from "./modelPickerFavorites";
+import {
+  favoriteMoveAnswered,
+  favoriteMovePeer,
+  favoriteMoveStarted,
+  pickerFavoriteRefs,
+  shownFavoriteOrder,
+  type PendingFavoriteOrder,
+} from "./modelPickerFavorites";
 
 const mac = EnvironmentId.make("mac");
 const tower = EnvironmentId.make("tower");
@@ -157,4 +164,38 @@ it("keeps Command-1 on the moved favorite after a refresh with older rows hidden
     slug: "astra",
   });
   expect(settings.favorites?.[1]?.model).toBe("retired");
+});
+
+describe("two moves of a favorite in a row", () => {
+  const start = ["a", "b", "c"];
+  const first = ["b", "a", "c"];
+  const both = ["c", "b", "a"];
+
+  it("shows the last place all the time, whichever of answer and settings comes first", () => {
+    for (const steps of [
+      ["settings 1", "answer 1", "settings 2", "answer 2"],
+      ["answer 1", "settings 1", "answer 2", "settings 2"],
+      ["answer 1", "answer 2", "settings 2"],
+    ]) {
+      let saved: ReadonlyArray<string> = start;
+      let pending: PendingFavoriteOrder<string> | null = null;
+      pending = favoriteMoveStarted(pending, saved, first);
+      expect(shownFavoriteOrder(pending, saved)).toEqual(first);
+      pending = favoriteMoveStarted(pending, saved, both);
+      for (const step of steps) {
+        const order = step.endsWith("1") ? [...first] : [...both];
+        if (step.startsWith("settings")) saved = order;
+        else pending = favoriteMoveAnswered(pending, saved, order);
+        expect(shownFavoriteOrder(pending, saved), step).toEqual(both);
+      }
+      // A change made elsewhere afterwards shows.
+      const elsewhere = ["b", "c", "a"];
+      expect(shownFavoriteOrder(pending, elsewhere)).toEqual(elsewhere);
+    }
+  });
+
+  it("goes back to the saved order when a move was not saved", () => {
+    const pending = favoriteMoveStarted(null, start, first);
+    expect(shownFavoriteOrder(favoriteMoveAnswered(pending, start, null), start)).toEqual(start);
+  });
 });

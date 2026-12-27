@@ -8,6 +8,11 @@ import * as DateTime from "effect/DateTime";
 import { Atom } from "effect/reactivity";
 
 import type { AtomCommand } from "./runtime.ts";
+import {
+  attachShellThreadsDelta,
+  threadArrayIndexMap,
+  type ShellThreadReplacement,
+} from "./shellReducer.ts";
 
 interface PendingThreadUpdate {
   readonly threadId: ThreadId;
@@ -36,15 +41,20 @@ export function createOptimisticThreadLifecycle(
         byThread.set(update.threadId, updates);
       }
       if (byThread.size === 0) return snapshot;
-      return {
-        ...snapshot,
-        threads: snapshot.threads.map((thread) =>
-          (byThread.get(thread.id) ?? []).reduce(
-            (current, update) => update.apply(current),
-            thread,
-          ),
-        ),
-      };
+      const indices = threadArrayIndexMap(snapshot.threads);
+      const replacements: ShellThreadReplacement[] = [];
+      for (const [id, updates] of byThread) {
+        const index = indices.get(id);
+        if (index === undefined) continue;
+        const previous = snapshot.threads[index]!;
+        const next = updates.reduce((row, update) => update.apply(row), previous);
+        if (next !== previous) replacements.push({ index, previous, next });
+      }
+      if (replacements.length === 0) return snapshot;
+      const threads = snapshot.threads.slice();
+      for (const { index, next } of replacements) threads[index] = next;
+      attachShellThreadsDelta(snapshot.threads, threads, replacements);
+      return { ...snapshot, threads };
     }),
   );
 
@@ -67,9 +77,23 @@ export function createOptimisticThreadLifecycle(
         const now = DateTime.nowUnsafe();
         const pending = pendingAtom(target.environmentId);
         const source = sourceSnapshotAtom(target.environmentId);
+        // One chat's answer applies every waiting update again. The rows of the others stay the
+        // same objects, so nothing that shows them is drawn again.
+        let held:
+          | {
+              readonly from: OrchestrationV2ThreadShell;
+              readonly accepted: boolean;
+              readonly row: OrchestrationV2ThreadShell;
+            }
+          | undefined;
         const update: PendingThreadUpdate = {
           threadId: target.input.threadId,
-          apply: (thread) => apply(thread, target.input, now, update.sequence !== undefined),
+          apply: (from) => {
+            const accepted = update.sequence !== undefined;
+            if (held?.from !== from || held.accepted !== accepted)
+              held = { from, accepted, row: apply(from, target.input, now, accepted) };
+            return held.row;
+          },
         };
         const remove = () =>
           registry.update(pending, (current) => current.filter((item) => item !== update));
@@ -79,7 +103,6 @@ export function createOptimisticThreadLifecycle(
           const result = await command.run(registry, target);
           if (result._tag === "Success") {
             update.sequence = result.value.sequence;
-            registry.update(pending, (current) => [...current]);
             const reconcile = (snapshot: OrchestrationV2ShellSnapshot | null) => {
               if (snapshot === null || snapshot.snapshotSequence >= result.value.sequence) {
                 remove();
@@ -87,7 +110,18 @@ export function createOptimisticThreadLifecycle(
               }
             };
             const unsubscribe = registry.subscribe(source, reconcile);
-            reconcile(registry.get(source));
+            const snapshot = registry.get(source);
+            // Only actions withheld until acceptance need to appear now. A change
+            // already on screen stays in place until the list catches up.
+            if (
+              snapshot &&
+              snapshot.snapshotSequence < result.value.sequence &&
+              held &&
+              held.from === held.row
+            ) {
+              registry.update(pending, (current) => [...current]);
+            }
+            reconcile(snapshot);
             confirmed = true;
           }
           return result;

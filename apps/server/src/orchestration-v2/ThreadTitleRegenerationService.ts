@@ -111,6 +111,7 @@ const make = Effect.gen(function* () {
     | {
         readonly type: "complete";
         readonly title?: string;
+        readonly failure?: string;
         readonly pick?: ReturnType<typeof titleAppearance>;
         /** The model failed, or could not tell what the chat is about. */
         readonly unclear?: boolean;
@@ -178,7 +179,7 @@ const make = Effect.gen(function* () {
 
       const project = yield* projects.get(projection.thread.projectId);
       if (Option.isNone(project)) {
-        return { type: "complete" as const };
+        return { type: "complete" as const, failure: "This project is no longer available." };
       }
 
       let context: {
@@ -203,7 +204,7 @@ const make = Effect.gen(function* () {
         context = formatThreadTitleContext(titleContextMessages(projection.messages));
       }
       if (context.message.length === 0 && context.attachments.length === 0) {
-        return { type: "complete" as const };
+        return { type: "complete" as const, failure: "This chat has no finished messages yet." };
       }
 
       const settings = resolveProjectSettings(
@@ -232,11 +233,14 @@ const make = Effect.gen(function* () {
           now: yield* Clock.currentTimeMillis,
         });
       }
-      if (
-        !generatedTitle ||
-        generatedTitle === "New thread" ||
-        generatedTitle === projection.thread.title.trim()
-      ) {
+      if (!generatedTitle || generatedTitle === "New thread") {
+        return {
+          type: "complete" as const,
+          failure: "The model returned no title. Try again.",
+          unclear: result.needsRefinement === true,
+        };
+      }
+      if (generatedTitle === projection.thread.title.trim()) {
         return { type: "complete" as const, unclear: result.needsRefinement === true };
       }
       return {
@@ -257,26 +261,37 @@ const make = Effect.gen(function* () {
           Effect.logWarning("Thread title generation took too long", {
             threadId: input.threadId,
             requestId: input.requestId,
-          }).pipe(Effect.as({ type: "complete" as const, unclear: true })),
+          }).pipe(
+            Effect.as({
+              type: "complete" as const,
+              unclear: true,
+              failure: "The title model took too long. Try again.",
+            }),
+          ),
       }),
-      Effect.catchCause((cause) =>
-        Cause.hasInterruptsOnly(cause)
-          ? Effect.interrupt
-          : Effect.logWarning("Thread title generation failed", {
-              threadId: input.threadId,
-              requestId: input.requestId,
-              cause,
-            }).pipe(Effect.as({ type: "complete" as const, unclear: true })),
-      ),
+      Effect.catchCause((cause) => {
+        if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
+        const error = Option.getOrUndefined(Cause.findErrorOption(cause));
+        const failure =
+          error?._tag === "TextGenerationError" && error.reason === "usage_limit"
+            ? "The title model reached its usage limit. Try again later."
+            : "The title model failed. Try again.";
+        return Effect.logWarning("Thread title generation failed", {
+          threadId: input.threadId,
+          requestId: input.requestId,
+          cause,
+        }).pipe(Effect.as({ type: "complete" as const, unclear: true, failure }));
+      }),
     );
 
-    const { tries, triedAfter } = unclearTitles.get(input.threadId) ?? { tries: 0 };
-    unclearTitles.delete(input.threadId);
     if (outcome.type === "stale") {
       return;
     }
+    const automatic =
+      input.kind.type === "initial" || input.requestId.startsWith(TITLE_AGAIN_PREFIX);
     const { storedEvents } = yield* threads.dispatch({
       type: "thread.title.regeneration.complete",
+      ...(!automatic && outcome.failure ? { failure: outcome.failure } : {}),
       commandId: CommandId.make(`${input.requestId}:title-complete`),
       threadId: input.threadId,
       requestId: input.requestId,
@@ -285,20 +300,16 @@ const make = Effect.gen(function* () {
     });
     // A manual rename or newer request may have superseded this one during the model call.
     if (
-      outcome.pick?.face &&
-      storedEvents.some(
+      !storedEvents.some(
         ({ event }) =>
-          event.type === "thread.metadata-updated" &&
-          event.payload.id === input.threadId &&
-          event.payload.title === outcome.title,
+          event.type === "thread.metadata-updated" && event.payload.id === input.threadId,
       )
     )
-      boxFaces.set(input.threadId, outcome.pick.face);
-    if (
-      outcome.unclear &&
-      tries < TITLE_TRIES_AFTER_TURNS &&
-      (input.kind.type === "initial" || input.requestId.startsWith(TITLE_AGAIN_PREFIX))
-    ) {
+      return;
+    const { tries, triedAfter } = unclearTitles.get(input.threadId) ?? { tries: 0 };
+    unclearTitles.delete(input.threadId);
+    if (outcome.pick?.face) boxFaces.set(input.threadId, outcome.pick.face);
+    if (outcome.unclear && tries < TITLE_TRIES_AFTER_TURNS && automatic) {
       const { thread, runs } = yield* threads.getThreadRecords(input.threadId, ["runs"]);
       unclearTitles.set(input.threadId, { title: thread.title, tries, triedAfter });
       // The turn may have ended while the title was being written.

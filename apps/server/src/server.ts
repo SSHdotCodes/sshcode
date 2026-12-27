@@ -122,6 +122,7 @@ import * as MonitorDelivery from "./monitors/MonitorDelivery.ts";
 import * as ApiKeyHttp from "./secrets/ApiKeyHttp.ts";
 import { countWorkingThreads } from "./orchestration-v2/WorkingThreads.ts";
 import * as WorkingThreadsHttp from "./orchestration-v2/WorkingThreadsHttp.ts";
+import * as CommandRelay from "./mcp/CommandRelay.ts";
 import * as McpHttpServer from "./mcp/McpHttpServer.ts";
 import * as MergeTaskMcpService from "./mcp/MergeTaskMcpService.ts";
 import * as AgentTokenCost from "./provider/AgentTokenCost.ts";
@@ -243,6 +244,7 @@ import * as CursorKeychain from "@t3tools/provider-cursor/server/CursorKeychain"
 import * as CursorUsageAccounts from "@t3tools/provider-cursor/server/CursorUsageAccounts";
 import * as UsageService from "./usage/UsageService.ts";
 import * as ThreadUsageService from "./usage/ThreadUsageService.ts";
+import * as WrappedService from "./wrapped/WrappedService.ts";
 import * as RuntimeLayer from "./orchestration-v2/runtimeLayer.ts";
 import * as SubagentRankings from "./subagentRankings/SubagentRankings.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
@@ -839,7 +841,7 @@ const layerRuntimeCoreDependenciesWithBoxNamer = Layer.mergeAll(
   // Names session boxes with the local model when it is installed; off otherwise.
   BoxNamer.layer,
   // Optional local model routing hook; no-op when inactive.
-  ModelRoutingHook.layer,
+  ModelRoutingHook.layer.pipe(Layer.provide(layerPersistence)),
 ).pipe(Layer.provideMerge(layerRuntimeCoreDependenciesBase));
 // Picks the model of a new chat on Auto; offered only while the hook above has a router. A
 // scheduled message that starts a chat asks it too.
@@ -877,6 +879,7 @@ const layerRuntimeCoreDependencies = Layer.merge(WorkflowsService.layer, BotServ
       ResetCreditCoordinator.layer,
       ProviderLatestVersions.layer,
       McpProviderSessions.layer,
+      CommandRelay.layer,
     ),
   ),
   // `OpenCodeDriver.create()` yields `OpenCodeRuntime`; previously the old
@@ -922,6 +925,7 @@ const layerRuntimeDependencies = OverviewSummary.layer.pipe(
   // Usage reads provider history through the ProviderHost, which needs the
   // background policy below it.
   Layer.provideMerge(layerUsage),
+  Layer.provideMerge(WrappedService.layer),
   Layer.provideMerge(layerBackground),
   Layer.provideMerge(layerResourceDiagnostics),
   Layer.provideMerge(TraceDiagnostics.layer),
@@ -972,6 +976,8 @@ export const layerMakeRoutes = Layer.mergeAll(
     WorkingThreadsHttp.layer,
     ServerBrowserStream.routeLayer,
     LinkHostHttp.layerRoutes,
+    // The addresses of the command servers T3 starts for its agents.
+    CommandRelay.layerRoute,
     ServerHttp.layerStaticAndDevRoute,
     // Both transports and the automatic checker must share one installation
     // queue, including when Settings connects over an encrypted socket.

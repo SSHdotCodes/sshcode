@@ -622,5 +622,8 @@ const installPinnedRuntime = Effect.fn("cloud.pinned_runtime.ensure_installed")(
   );
 });
 
+/** Runs without an install of this process adding or replacing a version meanwhile. */
+export const withoutPinnedRuntimeInstalls = pinnedRuntimeInstallLock.withPermit;
+
 export const ensurePinnedRuntimeInstalled = (input: PinnedRuntimeInstallInput) =>
   pinnedRuntimeInstallLock.withPermit(installPinnedRuntime(input));

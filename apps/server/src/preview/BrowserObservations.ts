@@ -368,6 +368,7 @@ export type ActionPageChange = {
   readonly baseSnapshotId?: string;
   readonly unchanged?: boolean;
   readonly changes?: Observation["changes"];
+  readonly tree?: string;
   readonly note?: string;
 };
 
@@ -379,6 +380,11 @@ export class BrowserObservations extends Context.Service<
       snapshot: PreviewAutomationSnapshot,
       options: PreviewObservationOptions,
     ) => Effect.Effect<Observation>;
+    /** Full observations need element boxes in the next capture too. */
+    readonly actionMode: (
+      namespace: string,
+      tabId: string,
+    ) => Effect.Effect<PreviewObservationOptions["mode"]>;
     /**
      * After an action: the lines that changed since the caller's latest
      * observation of the tab, in that observation's mode. Undefined when the
@@ -401,7 +407,20 @@ const make = Effect.gen(function* () {
   const baselines = new Map<string, Baseline>();
   // The newest observation per session and tab, which an action diffs against.
   const latestByScope = new Map<string, string>();
+  const current = Effect.fnUntraced(function* (scope: string) {
+    const since = latestByScope.get(scope);
+    const baseline = since === undefined ? undefined : baselines.get(since);
+    if (
+      since === undefined ||
+      baseline === undefined ||
+      baseline.expiresAt <= (yield* Clock.currentTimeMillis)
+    )
+      return undefined;
+    return { since, baseline };
+  });
   const service = BrowserObservations.of({
+    actionMode: (namespace, tabId) =>
+      current(encode([namespace, tabId])).pipe(Effect.map((latest) => latest?.baseline.input.mode)),
     observe: Effect.fn("BrowserObservations.observe")(function* (namespace, snapshot, input) {
       const now = yield* Clock.currentTimeMillis;
       for (const [id, baseline] of baselines) {
@@ -525,9 +544,9 @@ const make = Effect.gen(function* () {
       function* (namespace, snapshot) {
         if (snapshot.tabId === undefined) return undefined;
         const scope = encode([namespace, snapshot.tabId]);
-        const since = latestByScope.get(scope);
-        const baseline = since === undefined ? undefined : baselines.get(since);
-        if (since === undefined || baseline === undefined) return undefined;
+        const latest = yield* current(scope);
+        if (!latest) return undefined;
+        const { since, baseline } = latest;
         const observation = yield* service.observe(namespace, snapshot, {
           ...baseline.input,
           since,
@@ -555,6 +574,13 @@ const make = Effect.gen(function* () {
             baseSnapshotId: since,
             changes: observation.changes,
           };
+        }
+        // observe returns the new tree when sending a patch would cost more.
+        if (
+          observation.tree !== undefined &&
+          encode(observation.tree).length <= MAX_ACTION_CHANGE_CHARS
+        ) {
+          return { ...page, snapshotId: observation.snapshotId, tree: observation.tree };
         }
         // The caller never sees this tree, so nothing may be diffed against it.
         baselines.delete(observation.snapshotId);

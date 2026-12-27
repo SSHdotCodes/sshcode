@@ -301,7 +301,9 @@ export function previewAnnotationContextRecord(
   };
 }
 
-export function imageContextReference(image: ComposerImageAttachment): ComposerContextReference {
+export function imageContextReference(
+  image: Pick<ComposerImageAttachment, "id" | "name">,
+): ComposerContextReference {
   return {
     kind: "image",
     contextId: toKindScopedComposerContextId("image", image.id),

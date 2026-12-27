@@ -48,12 +48,13 @@ export function workspacePreparationRetryRunIds(
   return retryable;
 }
 
-/** Codex withdraws a streamed reply when a reconnect replaces it. */
+/** A replaced streamed reply or the placeholder for a wake that did nothing. */
 export function turnItemIsWithdrawnReply(item: OrchestrationV2TurnItem): boolean {
   return (
-    item.type === "assistant_message" &&
-    item.status === "cancelled" &&
-    !item.text &&
-    !item.attachments?.length
+    (item.type === "notification" && item.emptyWake === true) ||
+    (item.type === "assistant_message" &&
+      item.status === "cancelled" &&
+      !item.text &&
+      !item.attachments?.length)
   );
 }

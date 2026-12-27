@@ -1,9 +1,11 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
+  clampHtmlRenderFitHeight,
   HTML_RENDER_MAX_FIT_HEIGHT,
   htmlRenderFileName,
   htmlRenderFrameHeight,
+  htmlRenderHeightFollower,
   htmlRenderReferencesEqual,
   htmlRenderTheme,
   htmlRenderThemeFragment,
@@ -302,5 +304,99 @@ describe("htmlRenderFrameHeight", () => {
     const copy = readHtmlRenderReference(JSON.parse(JSON.stringify(measured)))!;
     expect(htmlRenderReferencesEqual(measured, copy)).toBe(true);
     expect(htmlRenderReferencesEqual(measured, { ...copy, heights: [[390, 1290]] })).toBe(false);
+  });
+});
+
+describe("htmlRenderHeightFollower", () => {
+  it("holds an oscillating page at the taller of its last two heights", () => {
+    vi.useFakeTimers();
+    try {
+      const follower = htmlRenderHeightFollower();
+      const applied: number[] = [];
+      const report = (h: number) => follower.follow(h, 728, (shown) => applied.push(shown));
+      report(300);
+      report(320);
+      report(300);
+      report(320);
+      report(300);
+      report(320);
+      // After 4 direction flips within 1s, subsequent changes stay held at 320.
+      report(280);
+      report(400);
+      expect(applied.at(-1)).toBe(320);
+      expect(applied.at(-2)).toBe(320);
+      follower.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("holds a page that grows in response to each frame resize, and releases on width change", () => {
+    vi.useFakeTimers();
+    try {
+      const follower = htmlRenderHeightFollower();
+      let shown = 0;
+      const report = (h: number, width = 728) =>
+        follower.follow(h, width, (height) => {
+          shown = height;
+        });
+
+      // 8 rapid grows trigger the first 300ms pause.
+      for (let i = 0; i < 9; i += 1) {
+        report(300 + i * 20);
+        vi.advanceTimersByTime(50);
+      }
+      const heldAtFirstPause = shown;
+      expect(heldAtFirstPause).toBe(440);
+
+      // Page stays quiet during the 300ms pause, then grows right after the frame resumes.
+      vi.advanceTimersByTime(300);
+      expect(shown).toBe(460);
+      vi.advanceTimersByTime(50);
+      report(480); // triggers second (600ms) pause
+      expect(shown).toBe(460);
+
+      // Quiet during 600ms pause, grows right after resume -> now held as a chasing page.
+      vi.advanceTimersByTime(600);
+      expect(shown).toBe(480);
+      vi.advanceTimersByTime(50);
+      report(500);
+      expect(shown).toBe(480);
+      vi.advanceTimersByTime(2000);
+      report(520);
+      expect(shown).toBe(480);
+
+      // A width change releases the hold.
+      report(520, 900);
+      expect(shown).toBe(520);
+      expect(clampHtmlRenderFitHeight(99_999)).toBe(HTML_RENDER_MAX_FIT_HEIGHT);
+      follower.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps following a page that grows steadily during a pause", () => {
+    vi.useFakeTimers();
+    try {
+      const follower = htmlRenderHeightFollower();
+      let shown = 0;
+      const report = (h: number) =>
+        follower.follow(h, 728, (height) => {
+          shown = height;
+        });
+
+      for (let i = 0; i < 9; i += 1) {
+        report(300 + i * 20);
+        vi.advanceTimersByTime(50);
+      }
+      // Still paused; another report arrives during the pause, proving growth is independent.
+      vi.advanceTimersByTime(50);
+      report(480);
+      expect(shown).toBe(480);
+      follower.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

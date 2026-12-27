@@ -251,7 +251,7 @@ describe("ask_user with a key used before", () => {
       );
       assert.equal(
         other.message,
-        'clientRequestId target already asked "Which target?". Use a new one for another question.',
+        `clientRequestId already used for ${first.requestId}. Use a new key for a different card.`,
       );
 
       yield* orchestrator.dispatch({

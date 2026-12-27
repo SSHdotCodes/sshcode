@@ -77,6 +77,27 @@ function stopButton() {
     '[aria-label="Stop generation"], [aria-label="Stopping"], [aria-label="Stopped"]',
   )!;
 }
+it.each([false, true])(
+  "leaves the caret in the composer when clicking Stop (draft %s)",
+  async (draft) => {
+    await render(null, true, { draft });
+    const editor = document.createElement("textarea");
+    container.prepend(editor);
+    editor.focus();
+    const button = stopButton();
+    await act(async () => {
+      // jsdom does not apply the browser's default focus action on pointerdown.
+      if (
+        button.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, cancelable: true }))
+      ) {
+        button.focus();
+      }
+      button.click();
+    });
+    expect(stop).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(editor);
+  },
+);
 it("stops immediately when there are no helpers", async () => {
   await render(null);
   await openStop();
@@ -214,4 +235,28 @@ it("keeps the same button element across Send <-> Stop transitions for smooth mo
   const returnButton = container.querySelector<HTMLButtonElement>("[data-composer-primary-mode]")!;
   expect(returnButton).toBe(initialButton);
   expect(returnButton.getAttribute("data-composer-primary-mode")).toBe("send");
+});
+
+it("offers Stop again as soon as the server refuses it", async () => {
+  stop.mockResolvedValueOnce(false);
+  await render(null);
+  await openStop();
+  expect(stopButton().disabled).toBe(false);
+  await openStop();
+  expect(stop).toHaveBeenCalledTimes(2);
+});
+
+it("does not release a newer Stop when a previous attempt fails late", async () => {
+  let fail!: () => void;
+  const previous = new Promise<boolean>((resolve) => {
+    fail = () => resolve(false);
+  });
+  stop.mockReturnValueOnce(previous);
+  await render(null);
+  await openStop();
+  await render(null, true, { runId: "run-2" });
+  await openStop();
+  await act(async () => fail());
+  expect(stopButton().getAttribute("aria-label")).toBe("Stopping");
+  expect(stopButton().disabled).toBe(true);
 });

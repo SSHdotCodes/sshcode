@@ -14,6 +14,9 @@ import { uuidv4 } from "../lib/uuid";
 /** For messages sent outside the outbox: pressed again after a lost answer, it is the same one. */
 export const sendOnce = makeSendOnce(uuidv4);
 
+/** `sendOnce` for what can be wanted once more later in the day, in the same words. */
+export const sendOnceWithinMinutes = makeSendOnce(uuidv4, undefined, 10 * 60_000);
+
 const SAME_RUN_MS = 10 * 60_000;
 /**
  * "Run now" on a schedule. Pressed again right after a lost answer it is the same run; later in

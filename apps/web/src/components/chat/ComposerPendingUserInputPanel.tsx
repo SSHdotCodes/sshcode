@@ -17,7 +17,9 @@ import {
 import { CheckIcon } from "lucide-react";
 import { Badge } from "../ui/badge";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { isEditableFocused } from "~/lib/editableFocus";
+import { ignoreSecondClick } from "~/lib/secondClick";
 import { cn } from "~/lib/utils";
 import { ComposerBanner } from "./ComposerBanner";
 import ChatMarkdown from "../ChatMarkdown";
@@ -196,6 +198,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
     );
     if (preview) onExpandImage?.(preview);
   };
+  const firstClickQuestionRef = useRef<string | null>(null);
   const autoAdvanceTimerRef = useRef<number | null>(null);
   const clearAutoAdvance = useCallback(() => {
     if (autoAdvanceTimerRef.current === null) return;
@@ -280,6 +283,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
         event.defaultPrevented ||
         event.repeat ||
         event.isComposing ||
+        event.keyCode === 229 ||
         event.metaKey ||
         event.ctrlKey ||
         event.altKey
@@ -337,7 +341,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
           ref={toggleRef}
           render={<ComposerBanner.Row render={<button type="button" />} />}
           className="min-w-0 flex-1"
-          title={
+          aria-description={
             isCollapsed ? "Show the question and its options" : "Hide the question and its options"
           }
           data-pending-user-input-toggle={isCollapsed ? "collapsed" : "expanded"}
@@ -349,9 +353,18 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
             </ComposerBanner.Icon>
           ) : null}
           <ComposerBanner.Content>
-            <span className="shrink-0 font-medium text-muted-foreground">
-              {activeQuestion.header}
-            </span>
+            <Tooltip>
+              <TooltipTrigger
+                render={<span />}
+                className={cn(
+                  "max-w-full shrink-0 font-medium text-muted-foreground",
+                  isCollapsed ? "truncate" : "line-clamp-2 wrap-anywhere",
+                )}
+              >
+                {activeQuestion.header}
+              </TooltipTrigger>
+              <TooltipPopup>{activeQuestion.header}</TooltipPopup>
+            </Tooltip>
             {isCollapsed ? (
               <span className="min-w-0 flex-1 truncate text-secondary-label">
                 {activeQuestion.question}
@@ -418,6 +431,19 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
               />
             ) : null}
             <div
+              onClickCapture={(event) => {
+                const target = event.target;
+                if (!(target instanceof Element) || !target.closest("[data-question-option]"))
+                  return;
+                // A rapid uncheck counts only if this question also got the first click.
+                if (event.detail === 1) firstClickQuestionRef.current = activeQuestion.id;
+                if (
+                  !activeQuestion.multiSelect ||
+                  firstClickQuestionRef.current !== activeQuestion.id
+                ) {
+                  ignoreSecondClick(event);
+                }
+              }}
               className={
                 hasOptionImages
                   ? cn(

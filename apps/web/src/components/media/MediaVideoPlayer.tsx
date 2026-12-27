@@ -59,9 +59,13 @@ export function MediaVideoPlayer({
   const playback = useMediaSource(latestSrc, revision, { failed: sourceFailed });
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
-  const [loadAttempt, setLoadAttempt] = useState(0);
+  const { attempt: loadAttempt } = playback;
   const [preloadedSrc, setPreloadedSrc] = useState<string | null>(null);
-  const { url: src, error: loadError } = useEnvironmentObjectUrl(playback.src);
+  const { url: src, error: loadError } = useEnvironmentObjectUrl(
+    playback.src,
+    undefined,
+    loadAttempt,
+  );
   const failed = loadError !== null || (src !== null ? failedSrc === src : sourceFailed);
 
   useEffect(() => {
@@ -114,9 +118,8 @@ export function MediaVideoPlayer({
     setRetrying(true);
     try {
       await onRetry?.();
-      playback.reset();
+      playback.retry();
       setFailedSrc(null);
-      setLoadAttempt((current) => current + 1);
     } catch {
       setFailedSrc(src);
     } finally {
@@ -183,12 +186,19 @@ export function MediaVideoPlayer({
           onTimeUpdate={(event) => {
             // A new link first reports the start, before anything of it is loaded.
             if (event.currentTarget.readyState > 0)
-              placeRef.current = { time: event.currentTarget.currentTime, revision };
+              placeRef.current = {
+                time: event.currentTarget.currentTime,
+                revision: playback.revision,
+              };
           }}
           onLoadedMetadata={(event) => {
             // Its link was renewed. The video goes on from where it was.
             const { time, revision: placeRevision } = placeRef.current;
-            if (placeRevision === revision && time > 0 && time < event.currentTarget.duration)
+            if (
+              placeRevision === playback.revision &&
+              time > 0 &&
+              time < event.currentTarget.duration
+            )
               event.currentTarget.currentTime = time;
             prepareVideoFirstFrame(event.currentTarget);
             playback.loaded();

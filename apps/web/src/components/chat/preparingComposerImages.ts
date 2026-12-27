@@ -32,11 +32,23 @@ export function countPreparingComposerImages(targetKey: string): number {
 export function addPreparingComposerImages(
   targetKey: string,
   images: ReadonlyArray<PreparingComposerImage>,
+  clipboardPreviewId?: string,
 ): void {
+  const current =
+    usePreparingComposerImageStore.getState().byTargetKey[targetKey] ?? NO_PREPARING_IMAGES;
+  // Finder first gives us a preview, then the actual files. Removing the preview and
+  // appending the files would let a later drop through while they change places.
+  const index = clipboardPreviewId
+    ? current.findIndex((image) => image.id === clipboardPreviewId)
+    : -1;
+  if (index >= 0) current[index]!.onFinish();
   usePreparingComposerImageStore.setState((state) => ({
     byTargetKey: {
       ...state.byTargetKey,
-      [targetKey]: [...(state.byTargetKey[targetKey] ?? NO_PREPARING_IMAGES), ...images],
+      [targetKey]:
+        index < 0
+          ? [...current, ...images]
+          : [...current.slice(0, index), ...images, ...current.slice(index + 1)],
     },
   }));
 }
@@ -87,6 +99,29 @@ export function cancelPreparingComposerImages(targetKey: string): void {
     const byTargetKey = { ...state.byTargetKey };
     delete byTargetKey[targetKey];
     return { byTargetKey };
+  });
+}
+
+/**
+ * Resolves once every image attached before these has joined the draft or was cancelled. A small
+ * picture is ready sooner than a large one, and would take its place in the message.
+ */
+export function earlierImagesJoined(
+  targetKey: string,
+  images: ReadonlyArray<PreparingComposerImage>,
+): Promise<void> {
+  const own = new Set(images.map((image) => image.id));
+  const joined = () => {
+    const preparing = usePreparingComposerImageStore.getState().byTargetKey[targetKey];
+    return !preparing?.some((image) => own.has(image.id)) || own.has(preparing[0]!.id);
+  };
+  return new Promise((resolve) => {
+    if (joined()) return resolve();
+    const unsubscribe = usePreparingComposerImageStore.subscribe(() => {
+      if (!joined()) return;
+      unsubscribe();
+      resolve();
+    });
   });
 }
 

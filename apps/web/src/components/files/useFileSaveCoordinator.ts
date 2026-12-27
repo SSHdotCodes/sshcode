@@ -5,6 +5,7 @@ import {
   ProjectWriteFileError,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
+import { AsyncResult } from "effect/reactivity";
 import { createRef, useEffect, useMemo } from "react";
 
 import { useConnectedEnvironmentIds } from "~/state/environments";
@@ -16,7 +17,7 @@ import { askWhichFileToKeep, withdrawFileQuestion } from "./askWhichFileToKeep";
 import { FileSaveCoordinator } from "./fileSaveCoordinator";
 import {
   confirmProjectFileQueryData,
-  getProjectFileBaseRevision,
+  getProjectFileWriteCondition,
   getUnsavedProjectFileQueryData,
   rebaseProjectFileQueryData,
   setProjectFileBase,
@@ -50,23 +51,26 @@ export function useFileSaveCoordinator({
       change: (contents: string) => coordinatorRef.current?.change(contents),
       setup: () => {
         const file = [environmentId, cwd, relativePath] as const;
-        let saved = "";
+        let saved: string | undefined;
         const coordinator = new FileSaveCoordinator({
           debounceMs: FILE_SAVE_DEBOUNCE_MS,
           canPersist: () => readEnvironmentScope(environmentId, AuthFilesystemWriteScope),
           onPendingChange: (pending) => onPendingChange(relativePath, pending),
-          persist: async (nextContents) => {
-            // The draft holds what a merge added, also after a save that failed with both changes.
-            let contents = getUnsavedProjectFileQueryData(...file)?.contents ?? nextContents;
+          persist: async () => {
+            // A second editor can pick up the same draft before this save starts. Once
+            // either confirms or drops it, the queued copy has no revision to write against.
+            saved = undefined;
+            const draft = getUnsavedProjectFileQueryData(...file);
+            if (!draft) return AsyncResult.success(undefined);
+            let contents = draft.contents;
             for (;;) {
-              const ifRevision = getProjectFileBaseRevision(...file);
               const result = await writeFile({
                 environmentId,
                 input: {
                   cwd,
                   relativePath,
                   contents,
-                  ...(ifRevision === undefined ? {} : { ifRevision }),
+                  ...getProjectFileWriteCondition(...file),
                   resendAfterSocketLoss: true,
                 },
               });
@@ -87,7 +91,10 @@ export function useFileSaveCoordinator({
               contents = both.contents;
             }
           },
-          onConfirmed: () => confirmProjectFileQueryData(...file, saved),
+          onConfirmed: () =>
+            saved === undefined
+              ? !getUnsavedProjectFileQueryData(...file)
+              : confirmProjectFileQueryData(...file, saved),
         });
         coordinatorRef.current = coordinator;
         // The window is about to go, and the app waits a moment for what is still being saved.

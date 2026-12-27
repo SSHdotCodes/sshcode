@@ -22,7 +22,13 @@ export function useEscapeToGoBack(onEscape?: () => void) {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.repeat || event.isComposing || event.key !== "Escape")
+      if (
+        event.defaultPrevented ||
+        event.repeat ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        event.key !== "Escape"
+      )
         return;
       event.preventDefault();
 

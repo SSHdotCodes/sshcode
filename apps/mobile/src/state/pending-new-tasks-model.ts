@@ -1,6 +1,7 @@
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 
+import { attachmentOnlyTitle } from "../lib/composerContext";
 import { deriveThreadTitleFromPrompt } from "../lib/projectThreadStartTurn";
 import type { QueuedThreadCreation, QueuedThreadMessage } from "./thread-outbox-model";
 import { isNewTaskDraftKey } from "./new-task-draft-key";
@@ -70,10 +71,10 @@ export function derivePendingTaskTitle(input: {
   if (count === 0) {
     return deriveThreadTitleFromPrompt(written);
   }
-  if (input.attachments.every((attachment) => attachment.type === "image")) {
-    return count === 1 ? "1 photo" : `${count} photos`;
-  }
-  return count === 1 ? "1 attachment" : `${count} attachments`;
+  return attachmentOnlyTitle(
+    count,
+    input.attachments.every((attachment) => attachment.type === "image"),
+  );
 }
 
 export function buildPendingNewTasks(input: {

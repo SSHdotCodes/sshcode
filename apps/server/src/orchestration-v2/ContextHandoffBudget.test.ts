@@ -990,6 +990,87 @@ describe("handoff delivery", () => {
     },
   );
 
+  // Run 1 failed on the way out. Runs 2 and 3 are retries with its request in their own words.
+  it.each([
+    { third: "failed", accepted: false, now: false, missed: [1], untold: [1, 2, 3] },
+    { third: "failed", accepted: false, now: true, missed: [], untold: [1, 2, 3] },
+    { third: "completed", accepted: true, now: false, missed: [], untold: [1, 2] },
+  ] as const)(
+    "gives a request its retries carried back once ($third, accepted $accepted, carried now $now)",
+    ({ third, accepted, now: carriedNow, missed, untold }) => {
+      const run = (ordinal: number, status: OrchestrationV2Run["status"]): OrchestrationV2Run => ({
+        id: RunId.make(`run:${ordinal}`),
+        threadId,
+        ordinal,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
+        providerThreadId: providerThread.id,
+        userMessageId: MessageId.make(`message:${ordinal}`),
+        rootNodeId: null,
+        activeAttemptId: RunAttemptId.make(`attempt:${ordinal}`),
+        status,
+        requestedAt: now,
+        startedAt: now,
+        completedAt: null,
+        checkpointId: null,
+        contextHandoffId: null,
+        ...(ordinal === 2 || ordinal === 3 || carriedNow
+          ? { carriesRequestOfRunId: RunId.make("run:1") }
+          : {}),
+      });
+      const { carriesRequestOfRunId: _, ...first } = run(1, "failed");
+      const runs = [first, run(2, "failed"), run(3, third), run(4, "running")];
+      const state = nativeContextState({
+        projection: {
+          runs,
+          attempts: [
+            {
+              id: RunAttemptId.make("attempt:3"),
+              runId: RunId.make("run:3"),
+              attemptOrdinal: 1,
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              providerThreadId: providerThread.id,
+              nativeThreadId: "native:target",
+              providerTurnId: null,
+              rootNodeId: NodeId.make("node:3"),
+              reason: "initial",
+              status: third,
+              startedAt: now,
+              completedAt: now,
+            },
+          ],
+          providerTurns: accepted
+            ? [
+                {
+                  id: ProviderTurnId.make("turn:3"),
+                  runAttemptId: RunAttemptId.make("attempt:3"),
+                  nodeId: NodeId.make("node:3"),
+                  providerThreadId: providerThread.id,
+                  ordinal: 1,
+                  nativeTurnRef: null,
+                  status: "completed",
+                  startedAt: now,
+                  completedAt: now,
+                },
+              ]
+            : [],
+          contextHandoffs: [],
+        },
+        providerThread,
+        run: runs[3]!,
+        nativeThreadId: "native:target",
+      });
+      assert.deepEqual(
+        state.missedRuns.map((source) => source.ordinal),
+        [...missed],
+      );
+      assert.sameMembers(
+        [...state.untoldRunIds],
+        untold.map((ordinal) => `run:${ordinal}`),
+      );
+    },
+  );
+
   it.effect("loads the history budget only when a handoff needs delivery", () =>
     Effect.gen(function* () {
       let reads = 0;
@@ -1112,6 +1193,46 @@ describe("handoff delivery", () => {
         yield* next.delivered;
         assert.equal(durable.delivery?.status, "inline");
       }),
+  );
+
+  it.effect("overlapping handoffs tell the agent once how to find the missing work", () =>
+    Effect.gen(function* () {
+      const missing = TurnItemId.make("item:missing");
+      const pending = [
+        { source: threadId, kept: [messages[0]!], omittedItemIds: [missing, messages[1]!.itemId] },
+        { source: threadId, kept: messages, omittedItemIds: [missing] },
+        {
+          source: ThreadId.make("thread:fork"),
+          kept: [],
+          omittedItemIds: [TurnItemId.make("item:fork-missing")],
+        },
+      ].map(({ source, kept, omittedItemIds }, index) => ({
+        ...handoff,
+        id: ContextHandoffId.make(`handoff:${index}`),
+        history: {
+          coverage: handoffCoverage({
+            threadId: source,
+            coveredRunOrdinals: handoff.coveredRunOrdinals,
+          }),
+          messages: kept,
+          omittedItems: omittedItemIds.length,
+          omittedItemIds,
+        },
+      }));
+      const { context } = yield* deliverContextHandoffs({
+        handoffs: pending,
+        providerThread,
+        budget: 32_000,
+        alreadyDeliveredItemIds: new Set(),
+        persist: () => Effect.void,
+      });
+      assert.isBelow(Buffer.byteLength(context), 1_500);
+      assert.include(context, threadId);
+      assert.include(context, "thread:fork");
+      assert.equal(context.split("t3_thread_read").length - 1, 1);
+      assert.include(context, "Selected 2 items; omitted 2 items");
+      for (const item of messages) assert.equal(context.split(item.text).length - 1, 1);
+    }),
   );
 
   it.effect("bounds accumulated recovery markers while keeping omitted history discoverable", () =>

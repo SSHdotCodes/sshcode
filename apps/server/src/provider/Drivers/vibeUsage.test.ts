@@ -129,24 +129,51 @@ describe("vibe usage", () => {
     ]);
   });
 
-  it("uses the snapshot before a journal, not a later one", () => {
+  it("resumes a growing journal from its saved model without loading the snapshot again", async () => {
+    snapshot("busy", 1, { active_model: "glm-5-3" });
+    const journal = writeFile(
+      "logs/session/unified/busy/journal/0000000000000002.jsonl",
+      completion("first", 1_792_278_041_773, 128, 8, 5) + "\n",
+    );
+    const first = await readTranscriptRecords(journal, vibeUsageFormat);
+    NodeFS.appendFileSync(journal, completion("next", 1_792_278_042_773, 256, 16, 10) + "\n");
+    const resumed = await readTranscriptRecords(
+      journal,
+      {
+        ...vibeUsageFormat,
+        state: {
+          ...vibeUsageFormat.state!,
+          initial: () => {
+            throw new Error("snapshot unavailable");
+          },
+        },
+      },
+      first?.position,
+    );
+    expect(resumed?.resumed).toBe(true);
+    const full = await readTranscriptRecords(journal, vibeUsageFormat);
+    expect([...first!.records, ...resumed!.records]).toEqual(full?.records);
+    expect(resumed?.records[0]?.totals.outputTokens).toBe(10);
+  });
+
+  it("uses the snapshot before a journal, not a later one", async () => {
     snapshot("parent", 4, { active_model: "mistral-large-4" });
     snapshot("parent", 9, { active_model: "glm-5-3" });
 
     expect(
-      vibeJournalState(
+      await vibeJournalState(
         NodePath.join(home, "logs/session/unified/parent/journal/0000000000000005.jsonl"),
       ),
     ).toMatchObject({ model: "mistral-large-4", rateModel: "mistral/mistral-large-4" });
   });
 
-  it("runs a session with no model on the routed default, then the built-in one", () => {
+  it("runs a session with no model on the routed default, then the built-in one", async () => {
     snapshot("unset", 1, { active_model: "" });
     const journal = NodePath.join(
       home,
       "logs/session/unified/unset/journal/0000000000000002.jsonl",
     );
-    expect(vibeJournalState(journal)).toMatchObject({ model: VIBE_DEFAULT_MODEL });
+    expect(await vibeJournalState(journal)).toMatchObject({ model: VIBE_DEFAULT_MODEL });
 
     writeFile(
       "experiment_eval_cache.json",
@@ -173,31 +200,31 @@ describe("vibe usage", () => {
         },
       }),
     );
-    expect(vibeJournalState(journal)).toEqual({
+    expect(await vibeJournalState(journal)).toEqual({
       sessionId: "unset",
       model: "glm-5-3",
       rateModel: "mistral/zai-glm-5-3",
     });
     snapshot("preview", 1, { active_model: "large-preview" });
     expect(
-      vibeJournalState(
+      await vibeJournalState(
         NodePath.join(home, "logs/session/unified/preview/journal/0000000000000002.jsonl"),
       ),
     ).toMatchObject({ rateModel: "mistral/mistral-large-4" });
   });
 
-  it("runs subagents on their parent's model and unset sessions on Vibe's default", () => {
+  it("runs subagents on their parent's model and unset sessions on Vibe's default", async () => {
     snapshot("parent", 1, { active_model: "glm-5-3" });
     snapshot("child-abc", 5, { active_model: null, parent_session_id: "parent" });
     snapshot("lonely", 1, { active_model: null });
 
     expect(
-      vibeJournalState(
+      await vibeJournalState(
         NodePath.join(home, "logs/session/unified/child-abc/journal/0000000000000006.jsonl"),
       ),
     ).toEqual({ sessionId: "child-abc", model: "glm-5-3", rateModel: "mistral/zai-glm-5-3" });
     expect(
-      vibeJournalState(
+      await vibeJournalState(
         NodePath.join(home, "logs/session/unified/lonely/journal/0000000000000002.jsonl"),
       ),
     ).toEqual({

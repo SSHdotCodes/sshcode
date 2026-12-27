@@ -1,18 +1,9 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import {
-  CommandId,
-  EnvironmentId,
-  EventId,
-  LINK_CAPABILITIES,
-  LINK_LIMITS,
-  ProviderDriverKind,
-  ThreadId,
-} from "@t3tools/contracts";
+import { CommandId, LINK_CAPABILITIES, LINK_LIMITS, ThreadId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Crypto from "effect/Crypto";
-import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -21,29 +12,10 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
-import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
-import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
-import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
-import * as EventSink from "../orchestration-v2/EventSink.ts";
-import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
-import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
-import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
-import {
-  makeTestAdapter,
-  type CapturedTurn,
-} from "../orchestration-v2/testkit/ProviderSwitch.testkit.ts";
-import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
-import * as Sqlite from "../persistence/Sqlite.ts";
-import * as ProcessRunner from "../processRunner.ts";
-import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
-import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
-import * as ServerSettings from "../serverSettings.ts";
-import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { makeInMemoryWirePair } from "./fakeLinkHost.test-utils.ts";
 import {
   LINK_HOST_MAX_ENDED,
@@ -52,7 +24,7 @@ import {
   makeLinkHostRedactor,
   type LinkHostShape,
 } from "./LinkHost.ts";
-import { LinkRuntime, makeLinkRuntime } from "./LinkRuntime.ts";
+import { makeLinkRuntime } from "./LinkRuntime.ts";
 import { layerFixed } from "./RemoteLinksSwitch.ts";
 import { parseLinkInviteUrl } from "./inviteUrl.ts";
 

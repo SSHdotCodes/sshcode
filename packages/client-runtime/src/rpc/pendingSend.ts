@@ -150,15 +150,14 @@ export const sendWithSocketRecovery = Effect.fn("EnvironmentRpc.sendWithSocketRe
   }
 });
 
-/**
- * `sendWithSocketRecovery` for a Stop: one the connection drops under is sent again once it is
- * back, while one pressed without a connection says so at once instead of waiting for minutes.
- */
-export const sendStopWithSocketRecovery = Effect.fn("EnvironmentRpc.sendStopWithSocketRecovery")(
-  function* <A, E, R>(operation: Effect.Effect<A, E, R>) {
-    const { session } = yield* EnvironmentSupervisor;
-    if (Option.isNone(yield* SubscriptionRef.get(session)))
-      return yield* unavailable("is not connected.");
-    return yield* sendWithSocketRecovery(operation);
-  },
-);
+/** Replay an identified command after a dropped connection, but never queue it while offline. */
+export const sendConnectedCommand = Effect.fn("EnvironmentRpc.sendConnectedCommand")(function* <
+  A,
+  E,
+  R,
+>(operation: Effect.Effect<A, E, R>) {
+  const { session } = yield* EnvironmentSupervisor;
+  if (Option.isNone(yield* SubscriptionRef.get(session)))
+    return yield* unavailable("is not connected.");
+  return yield* sendWithSocketRecovery(operation);
+});

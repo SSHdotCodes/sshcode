@@ -292,14 +292,19 @@ export function useSelectedThreadGitActions({ observeRepository = true } = {}) {
   );
 
   const onCreateSelectedThreadBranch = useCallback(
-    async (branch: string) => {
+    async (branch: string, expectedBranch?: string) => {
       return runSelectedThreadGitMutation(
         "create_ref",
         "Creating branch",
         async ({ thread, cwd }) => {
           const result = await createRef({
             environmentId: thread.environmentId,
-            input: { cwd, refName: branch, switchRef: true },
+            input: {
+              cwd,
+              refName: branch,
+              switchRef: true,
+              ...(expectedBranch ? { expectedBranch } : {}),
+            },
           });
           if (AsyncResult.isFailure(result)) {
             return result;
@@ -394,6 +399,7 @@ export function useSelectedThreadGitActions({ observeRepository = true } = {}) {
           const result = await runStackedAction({
             actionId,
             action: input.action,
+            ...(input.expectedBranch !== undefined ? { expectedBranch: input.expectedBranch } : {}),
             ...(input.commitMessage ? { commitMessage: input.commitMessage } : {}),
             ...(input.featureBranch ? { featureBranch: input.featureBranch } : {}),
             ...(input.filePaths?.length ? { filePaths: [...input.filePaths] } : {}),

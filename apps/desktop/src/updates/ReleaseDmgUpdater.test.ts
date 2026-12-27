@@ -112,7 +112,13 @@ describe("createReleaseDmgUpdater", () => {
   });
 
   const setup = async (
-    options: { readonly checksum?: string; readonly latest?: string; readonly feed?: boolean } = {},
+    options: {
+      readonly checksum?: string;
+      readonly latest?: string;
+      readonly feed?: boolean;
+      readonly arch?: "x64" | "arm64";
+      readonly format?: string;
+    } = {},
   ) => {
     const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "release-updater-"));
     roots.push(root);
@@ -126,6 +132,7 @@ describe("createReleaseDmgUpdater", () => {
       );
     }
     const latest = options.latest ?? "0.1.1";
+    const arch = options.arch ?? "arm64";
     const dmgBytes = new TextEncoder().encode("disk image bytes");
     const checksum =
       options.checksum ?? NodeCrypto.createHash("sha256").update(dmgBytes).digest("hex");
@@ -138,10 +145,14 @@ describe("createReleaseDmgUpdater", () => {
         calls.push(`fetch ${url}`);
         if (url.endsWith("/releases/latest")) {
           return Response.json(
-            release(latest, [`SSHCode-${latest}-arm64.dmg`, `SSHCode-${latest}-arm64.dmg.sha256`]),
+            release(latest, [
+              `SSHCode-${latest}-${arch}.dmg`,
+              `SSHCode-${latest}-${arch}.dmg.sha256`,
+            ]),
           );
         }
-        if (url.endsWith(".sha256")) return new Response(`${checksum}  SSHCode-0.1.1-arm64.dmg\n`);
+        if (url.endsWith(".sha256"))
+          return new Response(`${checksum}  SSHCode-${latest}-${arch}.dmg\n`);
         return new Response(dmgBytes, { headers: { "content-length": String(dmgBytes.length) } });
       }) as unknown as typeof globalThis.fetch,
       run: async (command, args) => {
@@ -151,9 +162,16 @@ describe("createReleaseDmgUpdater", () => {
           await NodeFSP.mkdir(NodePath.join(mount, "SSHCode.app", "Contents"), { recursive: true });
         }
         if (command === "ditto") await NodeFSP.cp(args[0]!, args[1]!, { recursive: true });
+        if (command === "/usr/bin/file") {
+          expect(args[1]).toBe(
+            NodePath.join(root, "updates", latest, "SSHCode.app/Contents/MacOS/SSHCode"),
+          );
+          return options.format ?? "Mach-O 64-bit executable arm64";
+        }
         if (command === "plutil") {
           const [, key, , plistPath] = args;
           const staged = !plistPath!.startsWith(app);
+          if (key === "CFBundleExecutable") return "SSHCode";
           if (key === "CFBundleShortVersionString") return staged ? "0.1.1\n" : "0.1.0\n";
           return plist.identifier ?? "com.example.sshcode\n";
         }
@@ -164,7 +182,7 @@ describe("createReleaseDmgUpdater", () => {
         quit += 1;
       },
       currentVersion: () => "0.1.0",
-      arch: "arm64",
+      arch,
       execPath: NodePath.join(app, "Contents", "MacOS", "SSHCode"),
       pid: 4242,
       appUpdateYmlPath: appUpdateYml,
@@ -212,6 +230,44 @@ describe("createReleaseDmgUpdater", () => {
     expect(quitCount()).toBe(1);
   });
 
+  it("claims the download before checking the disk, even for two requests in the same turn", async () => {
+    const { updater, calls } = await setup();
+    await updater.checkForUpdates();
+    const results = await Promise.allSettled([updater.downloadUpdate(), updater.downloadUpdate()]);
+    expect(calls.filter((call) => call.endsWith(".sha256"))).toHaveLength(1);
+    expect(results[0]?.status).toBe("fulfilled");
+    expect(results[1]).toMatchObject({
+      status: "rejected",
+      reason: { message: expect.stringContaining("already in progress") },
+    });
+    updater.quitAndInstall();
+  });
+
+  it("never hands the same staged bundle to two installers", async () => {
+    const { updater, spawned, quitCount } = await setup();
+    await updater.checkForUpdates();
+    await updater.downloadUpdate();
+    updater.quitAndInstall();
+    expect(() => updater.quitAndInstall()).toThrow();
+    expect(spawned).toHaveLength(1);
+    expect(quitCount()).toBe(1);
+  });
+
+  it("cannot install while another download is replacing the staged bundle", async () => {
+    const { updater, spawned } = await setup();
+    await updater.checkForUpdates();
+    await updater.downloadUpdate();
+    const second = updater.downloadUpdate();
+    try {
+      expect(() => updater.quitAndInstall()).toThrow();
+      expect(spawned).toHaveLength(0);
+    } finally {
+      await second;
+    }
+    updater.quitAndInstall();
+    expect(spawned).toHaveLength(1);
+  });
+
   it("downloads again after the app ended with the disk image still open", async () => {
     const { updater, calls, root } = await setup();
     const mount = NodePath.join(root, "updates", "0.1.1", "mount");
@@ -226,6 +282,31 @@ describe("createReleaseDmgUpdater", () => {
     await updater.checkForUpdates();
     await expect(updater.downloadUpdate()).rejects.toThrow("didn't match its published checksum");
     expect(events.some(([name]) => name === "update-downloaded")).toBe(false);
+  });
+
+  it.each([
+    ["arm64", "Mach-O 64-bit executable x86_64"],
+    ["x64", "Mach-O 64-bit executable arm64"],
+    ["arm64", "data"],
+  ] as const)("rejects a mislabeled %s disk image containing %s", async (arch, format) => {
+    const { updater, events, quitCount } = await setup({ arch, format });
+    await updater.checkForUpdates();
+    await expect(updater.downloadUpdate()).rejects.toThrow("this Mac");
+    expect(events.some(([name]) => name === "update-downloaded")).toBe(false);
+    expect(() => updater.quitAndInstall()).toThrow("No downloaded update");
+    expect(quitCount()).toBe(0);
+  });
+
+  it.each(["x64", "arm64"] as const)("allows a universal app on %s", async (arch) => {
+    const { updater, quitCount } = await setup({
+      arch,
+      format:
+        "Mach-O universal binary with 2 architectures: [x86_64:Mach-O 64-bit executable x86_64] [arm64:Mach-O 64-bit executable arm64]",
+    });
+    await updater.checkForUpdates();
+    await updater.downloadUpdate();
+    updater.quitAndInstall();
+    expect(quitCount()).toBe(1);
   });
 
   it("reports no update when the latest release isn't newer", async () => {
@@ -428,6 +509,9 @@ describe("createReleaseDmgUpdater", () => {
     );
   });
 
+  // No process is running for these fixtures. Never probe a made-up PID on the test machine.
+  const stopped = 4194300;
+  const afterQuit = "kill() { return 1; }\nps() { return 1; }\n" + INSTALL_SCRIPT;
   it("install script restores the original app cleanly when moving the staged app leaves a partial target", async () => {
     const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "release-updater-script-"));
     roots.push(root);
@@ -442,15 +526,21 @@ describe("createReleaseDmgUpdater", () => {
     await NodeFSP.mkdir(bin, { recursive: true });
 
     const script = NodePath.join(root, "install.sh");
-    await NodeFSP.writeFile(script, INSTALL_SCRIPT, { mode: 0o755 });
+    await NodeFSP.writeFile(script, afterQuit, { mode: 0o755 });
     // Simulate cross-device mv failing halfway while leaving a partial target directory behind.
+    await NodeFSP.writeFile(
+      NodePath.join(bin, "stat"),
+      '#!/bin/sh\ncase "$3" in */staged/*) echo 2;; *) echo 1;; esac\n',
+      { mode: 0o755 },
+    );
+    await NodeFSP.writeFile(NodePath.join(bin, "xattr"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     const fakeMv = NodePath.join(bin, "mv");
     await NodeFSP.writeFile(
       fakeMv,
       `#!/bin/sh
-if [ "$1" = "${staged}" ] && [ "$2" = "${app}" ]; then
-  mkdir -p "${app}/Contents"
-  echo "partial" > "${app}/Contents/partial"
+if [ "$1" = "${staged}" ]; then
+  mkdir -p "$2/Contents"
+  echo "partial" > "$2/Contents/partial"
   exit 1
 fi
 exec /bin/mv "$@"
@@ -464,7 +554,7 @@ exec /bin/mv "$@"
       { mode: 0o755 },
     );
 
-    NodeChildProcess.execFileSync("/bin/sh", [script, "999999", app, staged, backup], {
+    NodeChildProcess.execFileSync("/bin/sh", [script, String(stopped), app, staged, backup], {
       env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` },
     });
 
@@ -472,12 +562,20 @@ exec /bin/mv "$@"
       "old-app",
     );
     await expect(NodeFSP.stat(NodePath.join(app, "previous.app"))).rejects.toThrow();
+    expect(
+      (await NodeFSP.readdir(root)).filter((name) => name.startsWith("SSHCode.app.update.")),
+    ).toEqual([]);
     await expect(NodeFSP.readFile(openedLog, "utf8")).resolves.toContain(app);
   });
 
   describe("install script", () => {
     /** Runs it with real bundles and a fake `open`, which refuses the versions in `broken`. */
-    const install = async (pid: number, broken: ReadonlyArray<string> = []) => {
+    const install = async (
+      pid: number,
+      broken: ReadonlyArray<string> = [],
+      fault?: "cut" | "corrupt" | "cannot swap",
+    ) => {
+      const cut = fault === "cut";
       const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "install-script-"));
       roots.push(root);
       const app = NodePath.join(root, "SSHCode.app");
@@ -499,9 +597,23 @@ exec /bin/mv "$@"
         `for app; do :; done; v=$(cat "$app/version"); echo "open $v" >> "${log}"
 case " ${broken.join(" ")} " in *" $v "*) exit 1;; esac`,
       );
-      await tool("osascript", `echo "say $*" >> "${log}"`);
+      await tool("codesign", fault === "corrupt" ? "exit 1" : "exit 0");
+      await tool("stat", "echo 1");
+      await tool("xattr", "exit 0");
+      // A fake system call. The test never opens a window or swaps a real app.
+      await tool(
+        "osascript",
+        `if [ "$1" = -l ]; then
+  ${fault === "cannot swap" ? "echo -1; exit" : ""}
+  /bin/mv "$5" "$5.tmp" && /bin/mv "$6" "$5" && /bin/mv "$5.tmp" "$6" && echo 0
+else echo "say $*" >> "${log}"; fi`,
+      );
       const script = NodePath.join(root, "install.sh");
-      await NodeFSP.writeFile(script, INSTALL_SCRIPT);
+      if (cut) {
+        // Stop immediately after the first move, before the installer can run its next command.
+        await tool("mv", '/bin/mv "$@" || exit 1; echo moved; read -r resume');
+      }
+      await NodeFSP.writeFile(script, pid === stopped ? afterQuit : INSTALL_SCRIPT);
       const installer = NodeChildProcess.spawn(
         "/bin/sh",
         [script, String(pid), app, staged, NodePath.join(root, "updates", "previous.app")],
@@ -511,17 +623,47 @@ case " ${broken.join(" ")} " in *" $v "*) exit 1;; esac`,
             PATH: `${bin}:${process.env.PATH ?? ""}`,
             SSHCODE_QUIT_TENTHS: "5",
           },
-          stdio: "ignore",
+          stdio: "pipe",
         },
       );
-      await new Promise((resolve) => installer.once("exit", resolve));
-      const lines = (await NodeFSP.readFile(log, "utf8")).trim().split("\n");
+      const ended = new Promise<void>((resolve, reject) => {
+        installer.once("exit", () => resolve());
+        installer.once("error", reject);
+      });
+      if (cut) {
+        const moved = await Promise.race([
+          new Promise<string>((resolve) =>
+            installer.stdout.once("data", (chunk: Buffer) => resolve(chunk.toString().trim())),
+          ),
+          ended,
+        ]);
+        installer.kill("SIGKILL");
+        installer.stdin.end();
+        await ended;
+        expect(moved).toBe("moved");
+      } else await ended;
+      const lines = cut ? [] : (await NodeFSP.readFile(log, "utf8")).trim().split("\n");
       return {
         installed: await NodeFSP.readFile(NodePath.join(app, "version"), "utf8"),
         first: lines[0],
         last: lines.at(-1),
       };
     };
+
+    it("leaves the original app in place if the installer dies after its first move", async () => {
+      expect((await install(stopped, [], "cut")).installed).toBe("old");
+    });
+
+    it.each(["corrupt", "cannot swap"] as const)(
+      "reopens the old app after a failed switch (%s)",
+      async (fault) => {
+        expect(await install(stopped, [], fault)).toEqual({
+          installed: "old",
+          first: "open old",
+          last: "open old",
+        });
+      },
+    );
 
     it("ends an app that doesn't quit, then updates and opens it", async () => {
       const stuck = NodeChildProcess.spawn(
@@ -540,7 +682,7 @@ case " ${broken.join(" ")} " in *" $v "*) exit 1;; esac`,
     }, 20_000);
 
     it("goes back to the old app when the new one can't be opened", async () => {
-      expect(await install(999_999, ["new"])).toEqual({
+      expect(await install(stopped, ["new"])).toEqual({
         installed: "old",
         first: "open new",
         last: "open old",
@@ -548,7 +690,7 @@ case " ${broken.join(" ")} " in *" $v "*) exit 1;; esac`,
     });
 
     it("says so when nothing can be opened", async () => {
-      const result = await install(999_999, ["new", "old"]);
+      const result = await install(stopped, ["new", "old"]);
       expect(result.installed).toBe("old");
       expect(result.last).toContain("Open it from your Applications folder.");
     });
@@ -590,6 +732,7 @@ case " ${broken.join(" ")} " in *" $v "*) exit 1;; esac`,
           await NodeFSP.mkdir(NodePath.join(mount, "SSHCode.app", "Contents"), { recursive: true });
         }
         if (command === "ditto") await NodeFSP.cp(args[0]!, args[1]!, { recursive: true });
+        if (command === "/usr/bin/file") return "Mach-O 64-bit executable arm64";
         if (command === "plutil") {
           const [, key, , plistPath] = args;
           if (key === "CFBundleShortVersionString")
@@ -648,6 +791,7 @@ case " ${broken.join(" ")} " in *" $v "*) exit 1;; esac`,
           await NodeFSP.mkdir(NodePath.join(mount, "SSHCode.app", "Contents"), { recursive: true });
         }
         if (command === "ditto") await NodeFSP.cp(args[0]!, args[1]!, { recursive: true });
+        if (command === "/usr/bin/file") return "Mach-O 64-bit executable arm64";
         if (command === "plutil") {
           const [, key, , plistPath] = args;
           if (key === "CFBundleShortVersionString")
@@ -757,6 +901,7 @@ case " ${broken.join(" ")} " in *" $v "*) exit 1;; esac`,
           }
         }
         if (command === "ditto") await NodeFSP.cp(args[0]!, args[1]!, { recursive: true });
+        if (command === "/usr/bin/file") return "Mach-O 64-bit executable arm64";
         if (command === "plutil") {
           const [, key, , plistPath] = args;
           if (key === "CFBundleShortVersionString")

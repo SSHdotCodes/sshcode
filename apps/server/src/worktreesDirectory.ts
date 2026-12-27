@@ -1,4 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's realPath keeps the caller's letter case.
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's realPath keeps the caller's letter case and FileSystem lacks statfs.
 import * as NodeFSP from "node:fs/promises";
 
 import type * as Path from "effect/Path";
@@ -10,6 +10,36 @@ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 export const WARM_WORKTREES_DIRECTORY = ".warm-worktrees";
 export const LEGACY_PARKED_WORKTREES_DIRECTORY = ".parked";
 export const warmWorktreeRecordName = (worktreeName: string) => `${worktreeName}.pool.json`;
+
+/**
+ * On APFS, Git can skip reading unchanged directories by checking their mtimes.
+ * Seed just the new index at checkout. Git's default "keep" carries the cache across
+ * later commands without changing config or starting a watcher for each worktree.
+ */
+export const macWorktreeCacheArgs = Effect.fnUntraced(function* <E>(
+  path: Path.Path,
+  directory: string,
+  readSetting: Effect.Effect<{ readonly exitCode: number }, E>,
+) {
+  const onApfs = yield* Effect.tryPromise(async () => {
+    const system = await NodeFSP.statfs("/");
+    let folder = path.dirname(directory);
+    for (;;) {
+      try {
+        return (await NodeFSP.statfs(folder)).type === system.type;
+      } catch (error) {
+        const parent = path.dirname(folder);
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === folder) return false;
+        folder = parent;
+      }
+    }
+  }).pipe(Effect.orElseSucceed(() => false));
+  if (!onApfs) return [];
+  const setting = yield* Effect.option(readSetting);
+  return setting._tag === "Some" && setting.value.exitCode === 1
+    ? ["-c", "core.untrackedCache=true"]
+    : [];
+});
 
 /** A recycled checkout keeps its original path so its installed launchers still resolve. */
 export function recycledWorktreeRecordName(

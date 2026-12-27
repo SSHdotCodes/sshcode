@@ -66,6 +66,16 @@ beforeEach(() => {
 });
 
 describe("thread read actions", () => {
+  it("explains why Mark unread is off for a quiet settled chat", () => {
+    const settled = { ...thread, settledOverride: "settled" as const };
+    expect(threadReadMenuAction(settled, false)).toMatchObject({
+      subtitle: expect.stringMatching(/un-settle/i),
+      attributes: { disabled: true },
+    });
+    const live = { ...settled, hasPendingApprovals: true };
+    expect(threadReadMenuAction(live, false)).not.toHaveProperty("attributes.disabled", true);
+  });
+
   it("offers both directions and hides unsupported server actions", () => {
     expect(threadReadMenuAction(thread, true)?.id).toBe("mark-read");
     expect(threadReadMenuAction({ lastVisitedAt: null }, false)?.id).toBe("mark-unread");

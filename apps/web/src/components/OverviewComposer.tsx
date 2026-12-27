@@ -34,6 +34,7 @@ import {
 } from "./chat/ComposerCommandMenu";
 import { useComposerTriggerState } from "./chat/useComposerTriggerState";
 import { Button } from "./ui/button";
+import { toastManager } from "./ui/toast";
 
 const NO_THREADS: ReadonlyArray<ThreadContextRecord> = [];
 
@@ -116,6 +117,11 @@ export function OverviewComposer(props: {
   }, [props.autoFocus]);
 
   const send = () => {
+    const warning = editorRef.current?.pendingInputWarning();
+    if (warning) {
+      toastManager.add({ id: "composer-input-pending", type: "info", title: warning });
+      return;
+    }
     const text = editorRef.current?.readSnapshot().value ?? draft.text;
     if (props.busy || text.trim().length === 0 || text.length > 4_000) return;
     props.onSend(text, overviewMessageContext(text, threads));
@@ -192,7 +198,9 @@ export function OverviewComposer(props: {
             contextRecords={contextRecords}
             skills={[]}
             disabled={false}
-            placeholder="Ask about your chats… @ to mention a chat"
+            placeholder="Ask about your chats… @ adds one"
+            // The box is one line high while empty, also in a narrow window.
+            placeholderClassName="truncate"
             ariaLabel="Ask Overview"
             suggestionListId={listId}
             activeSuggestionId={
@@ -206,7 +214,7 @@ export function OverviewComposer(props: {
               setTrigger(suppressTrigger ? null : detectComposerTrigger(text, expandedCursor));
             }}
             onCommandKeyDown={(key, event) => {
-              if (event.isComposing) return false;
+              if (event.isComposing || event.keyCode === 229) return false;
               if (key === "Enter" && (event.metaKey || event.ctrlKey)) {
                 send();
                 return true;

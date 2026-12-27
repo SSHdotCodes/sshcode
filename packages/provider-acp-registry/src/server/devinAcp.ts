@@ -1,6 +1,7 @@
 import type { ProviderDriverKind, ServerProviderModel } from "@t3tools/contracts";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import type * as AcpSchema from "effect-acp/compat";
+import { acpPermissionDisposition } from "@t3tools/provider-acp/server/clientPolicy";
 import type { AcpToolCallState } from "@t3tools/provider-acp/server/runtimeModel";
 import type {
   AcpAdapterV2Flavor,
@@ -227,12 +228,97 @@ export const steerDevinTurn = Effect.fn("steerDevinTurn")(function* (input: Devi
   return yield* unsupported;
 });
 
-// Devin's plan exit offers several allow_once options in no promised order; T3 never answers with bypass.
+// Devin offers to switch to its bypass mode next to the other ways to allow a plan or a tool, in no
+// promised order. T3 never answers with it.
+const BYPASS_OPTIONS = new Set(["plan_bypass", "switch_bypass"]);
+const PLAN_APPROVAL_OPTIONS = new Set(["plan_normal", "plan_accept_edits", "plan_bypass"]);
+
 export function devinAnswerablePermissionOptions(
   request: AcpSchema.RequestPermissionRequest,
 ): ReadonlyArray<AcpSchema.PermissionOption> {
-  return request.options.filter((option) => option.optionId.trim() !== "plan_bypass");
+  return request.options.filter((option) => !BYPASS_OPTIONS.has(option.optionId.trim()));
 }
+
+function nonEmptyText(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+export function isDevinExitPlanRequest(request: AcpSchema.RequestPermissionRequest): boolean {
+  const meta = record(request.toolCall._meta);
+  return (
+    meta?.["cognition.ai/isExitPlan"] === true ||
+    meta?.["cognition.ai/inferenceToolName"] === "exit_plan_mode" ||
+    ((request.toolCall.kind === "switch_mode" ||
+      nonEmptyText(record(request.toolCall.rawInput)?.plan) !== undefined) &&
+      request.options.some((option) => PLAN_APPROVAL_OPTIONS.has(option.optionId.trim())))
+  );
+}
+
+/**
+ * Devin asks to exit Plan mode with `exit_plan_mode`, carrying the plan in `rawInput.plan` (or text
+ * content blocks). Capture it as a plan card and answer `reject_once` so Devin stays in Plan mode
+ * even under Full access until the user chooses Implement or Change it.
+ */
+export const extractDevinPlanReview: NonNullable<AcpAdapterV2Flavor["extractPlanReview"]> = (
+  request,
+  turn,
+) => {
+  if (!isDevinExitPlanRequest(request)) return undefined;
+  const answer = request.options.find((option) => option.kind === "reject_once");
+  const optionId = answer?.optionId ?? null;
+  const fromInput = nonEmptyText(record(request.toolCall.rawInput)?.plan);
+  const fromContent = nonEmptyText(
+    request.toolCall.content
+      ?.flatMap((entry) =>
+        entry.type === "content" && entry.content.type === "text" ? [entry.content.text] : [],
+      )
+      .join("\n\n"),
+  );
+  const markdown = fromInput ?? fromContent ?? turn?.previous;
+  if (markdown !== undefined) return { markdown, optionId };
+  // An approval cannot be answered by the lead. Leave the human fallback to ordinary chats.
+  return turn?.delegated
+    ? { failure: "Devin requested approval but sent no plan.", optionId }
+    : undefined;
+};
+
+/** Never auto-approve Devin's exit_plan_mode request even if inline plan text was absent. */
+export const devinPermissionDisposition: NonNullable<
+  AcpAdapterV2Flavor["permissionDisposition"]
+> = (policy, request) =>
+  isDevinExitPlanRequest(request) ? "ask" : acpPermissionDisposition(policy, request);
+
+/** Devin marks edits to its plan file with `cognition.ai/isPlanFileEdit`. */
+export const devinPlanFile: NonNullable<AcpAdapterV2Flavor["planFile"]> = (tool) => {
+  const meta = record(tool.data.meta);
+  if (meta?.["cognition.ai/isPlanFileEdit"] !== true) return undefined;
+  const input = record(tool.data.rawInput);
+  const content = Array.isArray(tool.data.content) ? tool.data.content : [];
+  let diffNewText: string | undefined;
+  for (const entry of content) {
+    const item = record(entry);
+    if (item?.type === "diff") {
+      diffNewText = nonEmptyText(item.newText);
+      if (diffNewText !== undefined) break;
+    }
+  }
+  const markdown = diffNewText ?? nonEmptyText(input?.content);
+  return markdown === undefined ? {} : { markdown };
+};
+
+/** Devin marks backgrounded `exec` calls with `cognition.ai/background` and `backgroundShellId`. */
+export const isDevinBackgroundCommand: NonNullable<AcpAdapterV2Flavor["isBackgroundCommand"]> = (
+  tool,
+) => {
+  if (tool.status === "completed" || tool.status === "failed") return false;
+  const meta = record(tool.data.meta);
+  return (
+    meta?.["cognition.ai/background"] === true ||
+    typeof meta?.["cognition.ai/backgroundShellId"] === "string"
+  );
+};
 
 // Devin invokes skills as `/name`; T3 composers insert `$name`.
 export function rewriteDevinSkillMentions(text: string, skillNames: ReadonlySet<string>): string {

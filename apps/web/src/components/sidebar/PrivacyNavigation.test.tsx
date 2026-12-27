@@ -20,16 +20,34 @@ vi.mock("../ui/tooltip", () => ({
 vi.mock("~/lib/observeResize", () => ({ observeResize: () => () => {} }));
 
 import { SidebarChatTabs } from "./SidebarChatTabs";
+import { receiveWindowMessage } from "../../chatWindow/windowMessages";
+import { dismissContextMenu, showContextMenuFallback } from "../../contextMenuFallback";
 import {
   __resetClientSettingsPersistenceForTests,
+  __setClientSettingsForTests,
   ensureClientSettingsHydrated,
   persistClientSettingsPatch,
 } from "../../hooks/useSettings";
 
 afterEach(() => {
+  dismissContextMenu();
   __resetClientSettingsPersistenceForTests();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+it("closes a browser menu with real tab names as soon as another window hides names", async () => {
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+  const choice = showContextMenuFallback([
+    { id: "move", label: "Move to tab", children: [{ id: "work", label: "Project Finch" }] },
+  ]);
+  document.activeElement?.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+  );
+  expect(document.body.textContent).toContain("Project Finch");
+  receiveWindowMessage({ type: "settings", patch: { screenRecordingPrivacy: true } });
+  expect(document.body.textContent).not.toContain("Project Finch");
+  expect(await choice).toBeNull();
 });
 
 it("masks saved names before hydration, persists the toggle, and keeps navigation identities", async () => {

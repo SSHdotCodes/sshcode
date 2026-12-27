@@ -60,6 +60,8 @@ function makeKnownSession(input: {
         : null,
       output: EMPTY_TERMINAL_BUFFER_STATE.output,
       status: input.status,
+      exitCode: null,
+      exitSignal: null,
       error: null,
       hasRunningSubprocess: false,
       updatedAt: input.updatedAt ?? "2026-04-15T20:00:00.000Z",

@@ -212,6 +212,17 @@ export function delegatedTaskRuns(
   return runs;
 }
 
+export const WAITING_FOR_INTERNET = "Waiting for internet";
+
+/** A turn an outage cut goes on by itself once the provider answers again. */
+export const waitsForInternet = (
+  runs: ReadonlyArray<Pick<OrchestrationV2Run, "automaticProviderRetry">>,
+) =>
+  runs.some(
+    ({ automaticProviderRetry: retry }) =>
+      retry?.status === "scheduled" && retry.networkDeadline !== undefined,
+  );
+
 export function delegatedTaskProgressForTask(
   child: Pick<
     OrchestrationV2ThreadProjection,
@@ -243,6 +254,7 @@ export function delegatedTaskProgressForTask(
     };
   });
   return {
+    waitingForInternet: waitsForInternet(runs),
     ...delegatedTaskProgress({
       runs,
       initialRunId: runs.toSorted((a, b) => a.ordinal - b.ordinal)[0]?.id,

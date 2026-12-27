@@ -7,6 +7,7 @@ import {
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { resolveNewChatModelSelection } from "@t3tools/shared/projectSettings";
 import { startCpuTimer } from "@t3tools/shared/testing/cpuTime";
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -16,6 +17,7 @@ import {
   accountRoomLabel,
   accountRouteStep,
   balancedStickyModelRerouter,
+  chatAccounts,
   foldProviderPlanRoutes,
   pickProviderPlanRoute,
   providerPlanGroupKey,
@@ -147,6 +149,42 @@ describe("accountRouteStep", () => {
     expect(defaultModelRoute(fable, { account: elsewhere })?.source.instanceId).toBe(
       "claudeAgent_work",
     );
+  });
+
+  it("brings a chat back to the account it was on after another provider's model", () => {
+    const back = (usedInstanceIds: ReadonlyArray<string>, pool = providers) =>
+      defaultModelRoute(fable, {
+        account: accountRouteStep(pool, { now: NOW, instanceId: "codex", usedInstanceIds }),
+      })?.source.instanceId;
+    expect(back(["codex", "claudeAgent"])).toBe("claudeAgent");
+    // The latest of the two counts.
+    expect(back(["codex", "claudeAgent_work", "claudeAgent"])).toBe("claudeAgent_work");
+    expect(back(["codex", "claudeAgent", "claudeAgent_work"])).toBe("claudeAgent");
+    // Never on this provider before: the account with the most to spare.
+    expect(back(["codex"])).toBe("claudeAgent_work");
+    // Used up: the other one goes on with the chat.
+    const spent = account("claudeAgent", "Max 1", 100);
+    expect(back(["codex", "claudeAgent"], [spent, second, gateway])).toBe("claudeAgent_work");
+  });
+
+  it("knows the accounts a chat has talked on, the latest first", () => {
+    const thread = (providerInstanceId: string, minute: number, extra: object = {}) =>
+      ({
+        providerInstanceId,
+        ownerNodeId: null,
+        nativeThreadRef: { nativeId: providerInstanceId },
+        updatedAt: DateTime.makeUnsafe(minute * 60_000),
+        ...extra,
+      }) as unknown as Parameters<typeof chatAccounts>[0][number];
+    expect(
+      chatAccounts([
+        thread("claudeAgent", 1),
+        thread("codex", 3),
+        thread("claudeAgent", 2),
+        thread("claudeAgent_work", 4, { nativeThreadRef: null }),
+        thread("grok", 5, { ownerNodeId: "node:subagent" }),
+      ]),
+    ).toEqual(["codex", "claudeAgent"]);
   });
 
   it("moves nothing by the balance where accounts are picked by hand", () => {

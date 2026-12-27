@@ -231,3 +231,62 @@ it("goes on naming a tab when Enter only ends a word in an input method", async 
   container.remove();
   vi.unstubAllGlobals();
 });
+
+it("creates a new tab only on confirmation and cancels cleanly on Escape", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("CSS", { escape: (value: string) => value });
+  HTMLElement.prototype.scrollIntoView = vi.fn();
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const created = vi.fn();
+  const cancelled = vi.fn();
+  const renderWithDraft = (creatingTabName: string | null) =>
+    act(() =>
+      root.render(
+        <SidebarChatTabs
+          enabled
+          ref={createRef()}
+          tabs={[]}
+          selected=""
+          dropTarget={null}
+          renaming={null}
+          creatingTabName={creatingTabName}
+          onCreateTab={created}
+          onCreateTabCancel={cancelled}
+          onSelect={() => {}}
+          onContextMenu={() => {}}
+          onRename={() => {}}
+          onRenameEnd={() => {}}
+        />,
+      ),
+    );
+  await renderWithDraft("Pinned chat #1");
+  const input = container.querySelector<HTMLInputElement>('[aria-label="Tab name"]');
+  expect(input?.value).toBe("Pinned chat #1");
+  // Escape cancels without creating any tab.
+  await act(() => {
+    input?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  });
+  expect(cancelled).toHaveBeenCalledOnce();
+  expect(created).not.toHaveBeenCalled();
+
+  // Re-opening and confirming submits the final name directly.
+  await renderWithDraft(null);
+  await renderWithDraft("Pinned chat #1");
+  const second = container.querySelector<HTMLInputElement>('[aria-label="Tab name"]')!;
+  await act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+      second,
+      "Old Favorites",
+    );
+    second.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(() => {
+    second.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  });
+  expect(created).toHaveBeenCalledExactlyOnceWith("Old Favorites");
+  await act(() => root.unmount());
+  container.remove();
+  vi.unstubAllGlobals();
+});

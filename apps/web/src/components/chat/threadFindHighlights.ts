@@ -1,5 +1,4 @@
 import { observeResize } from "~/lib/observeResize";
-import { deleteTextHighlight, setTextHighlight } from "~/lib/textHighlights";
 import { findThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { THREAD_FIND_BLOCK_TAGS } from "@t3tools/shared/threadFindText";
@@ -9,8 +8,21 @@ const THREAD_FIND_ACTIVE_HIGHLIGHT_NAME = "t3-thread-find-active";
 
 const THREAD_FIND_TEXT_SELECTOR = "[data-thread-find-text]";
 const THREAD_FIND_IGNORE_SELECTOR = "[data-thread-find-ignore]";
+/** Names the entry a text belongs to, where one row shows several: the cards of subagents. */
+const THREAD_FIND_ENTRY_ATTRIBUTE = "data-thread-find-entry";
+
+/** Marks one text on a subagent's card for find. Nothing where the card stands for a notice. */
+export const threadFindEntryProps = (entryId: string | undefined) =>
+  entryId === undefined
+    ? {}
+    : { "data-thread-find-text": "true", [THREAD_FIND_ENTRY_ATTRIBUTE]: entryId };
+
+/** Whether the row's texts belong to entries of their own instead of the row's. */
+export const rowNamesFindEntries = (row: Element) =>
+  row.querySelector(`[${THREAD_FIND_ENTRY_ATTRIBUTE}]`) !== null;
 
 interface ThreadFindRange {
+  /** The entry it counts for; most rows show one entry under its own id. */
   readonly rowId: string;
   readonly occurrence: number;
   readonly range: Range;
@@ -25,7 +37,9 @@ export function collectThreadFindRanges(container: HTMLElement, query: string): 
 
   for (const scope of container.querySelectorAll(THREAD_FIND_TEXT_SELECTOR)) {
     if (scope.parentElement?.closest(THREAD_FIND_TEXT_SELECTOR)) continue;
-    const rowId = scope.closest("[data-timeline-row-id]")?.getAttribute("data-timeline-row-id");
+    const rowId =
+      scope.getAttribute(THREAD_FIND_ENTRY_ATTRIBUTE) ??
+      scope.closest("[data-timeline-row-id]")?.getAttribute("data-timeline-row-id");
     if (!rowId) continue;
 
     let text = "";
@@ -155,13 +169,8 @@ export function useThreadFindHighlights(input: {
       selectionRef.current.onActiveRange(null);
       return;
     }
-    const clearHighlights = () => {
-      deleteTextHighlight(THREAD_FIND_HIGHLIGHT_NAME);
-      deleteTextHighlight(THREAD_FIND_ACTIVE_HIGHLIGHT_NAME);
-    };
     if (!container || query.length === 0) {
       selectionRef.current.onActiveRange(null);
-      clearHighlights();
       return;
     }
 
@@ -229,21 +238,23 @@ export function useThreadFindHighlights(input: {
         "data-thread-find-fold",
         "data-timeline-row-id",
         "data-thread-find-text",
+        THREAD_FIND_ENTRY_ATTRIBUTE,
         "data-thread-find-ignore",
       ],
     });
-    container.addEventListener("scroll", schedule, { passive: true });
+    // The virtual list scrolls inside the viewport. Its scroll events do not bubble.
+    container.addEventListener("scroll", schedule, { passive: true, capture: true });
     const stopResize = observeResize(container, schedule);
     // Revealing the first match can synchronously mount or recycle list rows.
     repaint();
     return () => {
       observer.disconnect();
       stopResize();
-      container.removeEventListener("scroll", schedule);
+      container.removeEventListener("scroll", schedule, true);
       if (frame !== null) cancelAnimationFrame(frame);
       cache.clear();
       paintRef.current = null;
-      clearHighlights();
+      paint.dispose();
     };
   }, [container, query]);
 
@@ -369,15 +380,34 @@ function matchesInZone(
   }
 }
 
+// Highlight names belong to the document. Each split pane owns only its own ranges,
+// and may have none while its next matching row is mounting.
+let paintingPanes = 0;
+
 function makeThreadFindHighlightPainter(container: HTMLElement) {
-  const inactive = new Highlight();
-  const active = new Highlight();
+  const inactive = CSS.highlights.get(THREAD_FIND_HIGHLIGHT_NAME) ?? new Highlight();
+  const active = CSS.highlights.get(THREAD_FIND_ACTIVE_HIGHLIGHT_NAME) ?? new Highlight();
   const zoned = new Set<Range>();
   const windows = new Map<Element, Set<Range>>();
   const rangesByRow = new Map<string, Range[]>();
   let selected: Range | null = null;
-  setTextHighlight(THREAD_FIND_HIGHLIGHT_NAME, inactive);
-  setTextHighlight(THREAD_FIND_ACTIVE_HIGHLIGHT_NAME, active);
+  // Only this pane contains these ranges. Toggling highlight styles on the document
+  // forces a restyle of every kept chat and sidebar row on each query change.
+  container.setAttribute("data-thread-find-highlights", "");
+  if (paintingPanes++ === 0) {
+    CSS.highlights.set(THREAD_FIND_HIGHLIGHT_NAME, inactive);
+    CSS.highlights.set(THREAD_FIND_ACTIVE_HIGHLIGHT_NAME, active);
+  }
+  const dispose = () => {
+    container.removeAttribute("data-thread-find-highlights");
+    if (--paintingPanes === 0) {
+      CSS.highlights.delete(THREAD_FIND_HIGHLIGHT_NAME);
+      CSS.highlights.delete(THREAD_FIND_ACTIVE_HIGHLIGHT_NAME);
+    } else {
+      if (selected) active.delete(selected);
+      for (const range of zoned) inactive.delete(range);
+    }
+  };
   const show = (range: Range) => {
     zoned.add(range);
     if (range !== selected && foldsHiding(range, container).length === 0) inactive.add(range);
@@ -411,8 +441,8 @@ function makeThreadFindHighlightPainter(container: HTMLElement) {
     if (selected && selected !== next && zoned.has(selected)) {
       if (foldsHiding(selected, container).length === 0) inactive.add(selected);
     }
+    if (selected) active.delete(selected);
     selected = next;
-    active.clear();
     if (next) inactive.delete(next);
     if (next && revealFolded(next, container)) {
       selection.onActiveRange(null);
@@ -435,5 +465,5 @@ function makeThreadFindHighlightPainter(container: HTMLElement) {
     place(rows);
     select(selection);
   };
-  return { update, place, select };
+  return { update, place, select, dispose };
 }

@@ -10,6 +10,9 @@ import { messagePreviewExcerpt } from "@t3tools/shared/messagePreview";
 import { formatLocalClockTime } from "@t3tools/shared/liveProgress";
 import * as DateTime from "effect/DateTime";
 import type { NeedsYouRow } from "./needsYou.ts";
+import { chatIsUnread } from "./state/chatOrder.ts";
+import { presentThreadShell } from "./state/models.ts";
+import { providerRetryLabel } from "./state/providerErrorPresentation.ts";
 import { reportedStepText } from "./state/sessionBoxes.ts";
 import { activeSubagentProgress, monitorReport } from "./state/threadExecution.ts";
 
@@ -175,6 +178,9 @@ export function overviewWork(
   const lastDone = progress?.stages.findLast((s) => s.status === "done");
   const status: string[] = [];
   if (working) {
+    if (shell.status === "failed" && shell.providerRetryAt !== undefined) {
+      status.push(providerRetryLabel(shell.providerRetryAt, now));
+    }
     const counts = shell.longRunningWork;
     const agents = activeSubagentProgress(background);
     const children = counts?.runningSubagentCount ?? agents.running;
@@ -241,14 +247,27 @@ export function overviewJob(
   hidden: boolean,
   machine: string | null,
   history?: ThreadCatchUp,
+  localLastVisitedAt?: string,
 ) {
   const work = hidden ? null : overviewWork(row.shell, working, now, history);
   const latest = work?.latest ?? null;
   const age = latest?.at ? updateAge(latest.at, now) : null;
   const visitedAt = row.shell.lastVisitedAt;
-  // A result already read in its chat is not new here either, as in the chat list.
-  const seenAt = Math.max(since ?? 0, visitedAt ? DateTime.toEpochMillis(visitedAt) : 0);
-  const changed = since !== null && (working ? (latest?.at ?? 0) : row.at) > seenAt;
+  // Live updates have their own time. A new completion must also be unread in the chat list.
+  const seenAt = Math.max(
+    since ?? 0,
+    visitedAt
+      ? DateTime.toEpochMillis(visitedAt)
+      : visitedAt === undefined && localLastVisitedAt
+        ? Date.parse(localLastVisitedAt) || 0
+        : 0,
+  );
+  const changed =
+    since !== null &&
+    (working
+      ? (latest?.at ?? 0) > seenAt
+      : row.at > since &&
+        chatIsUnread(presentThreadShell(row.environmentId, row.shell), localLastVisitedAt, now));
   const computer = machine && privacyLabel(hidden, "Computer", row.environmentId, machine);
   const updated = working && age ? (changed ? "New update " : "Updated ") + age : null;
   const isNew = changed && updated === null;

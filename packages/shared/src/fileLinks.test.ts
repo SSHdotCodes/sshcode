@@ -75,6 +75,25 @@ describe("resolvePathLinkTarget", () => {
   ])("resolves home paths against the Windows cwd %s", (cwd, expected) => {
     expect(resolvePathLinkTarget("~/notes.md:3", cwd)).toBe(expected);
   });
+
+  it("normalizes . and .. segments when resolving relative links", () => {
+    expect(resolvePathLinkTarget("../odd/hash#file.txt", "/repo/docs")).toBe(
+      "/repo/odd/hash#file.txt",
+    );
+    expect(resolvePathLinkTarget("./notes.md:14", "/repo/docs")).toBe("/repo/docs/notes.md:14");
+    expect(resolvePathLinkTarget("../../outside/note.md", "/var/tmp/repo/docs")).toBe(
+      "/var/tmp/outside/note.md",
+    );
+    expect(resolvePathLinkTarget("../odd/file.txt", "C:\\repo\\docs")).toBe(
+      "C:\\repo\\odd\\file.txt",
+    );
+    expect(resolvePathLinkTarget("../../file.txt", "\\\\server\\share\\docs")).toBe(
+      "\\\\server\\share\\file.txt",
+    );
+    expect(resolvePathLinkTarget("/repo/docs/../odd/file.txt:5", "/repo")).toBe(
+      "/repo/odd/file.txt:5",
+    );
+  });
 });
 
 describe("storedAttachmentName", () => {

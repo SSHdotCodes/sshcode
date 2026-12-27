@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vite-plus/test";
+import { chatRowDetailsFor } from "@t3tools/client-runtime/chat-row-details";
 import { EnvironmentId } from "@t3tools/contracts";
+import { compileResolvedKeybindingsConfig } from "@t3tools/shared/keybindings";
 
 import {
   filterAvailableSettingsSearchItems,
@@ -72,6 +74,78 @@ describe("searchSettings", () => {
       localeLowerCase.mockRestore();
     }
     expect(searchSettings("xyzzy")).toEqual([]);
+  });
+
+  it.each([
+    ["Delete settled worktrees", "storage-worktrees"],
+    ["Reclaim space", "storage-delete-now"],
+    ["Checkouts", "project-overview"],
+    ["Resource monitor", "diagnostics"],
+    ["ChatGPT account", "providers"],
+    ["Tool groups", "tools"],
+    ["All SSHCode tools", "tools"],
+    ["Enable Computer use", "computer-use"],
+    ["Enable network access", "network-access"],
+    ["Use advanced theme colors", "theme"],
+    ["Pause when the computer is locked", "background-activity"],
+    ["Pause when the computer saves power", "background-activity"],
+    ["Pause when your device saves power", "background-activity"],
+    ["Pause on battery", "background-activity"],
+    ["Power check while idle", "background-activity"],
+    ["Power check while in use", "background-activity"],
+    ["Subagent grading", "subagent-grading"],
+    ["Default choice", "providers"],
+    ["Task category", "model-rankings"],
+    ["Third-party notices", "open-source-licenses"],
+    ["OS permissions", "computer-use"],
+    ["Use SSHCode in another app (MCP)", "outside-agents"],
+    ["Link chats with other computers", "connections-environment"],
+  ])("finds the row titled %s, which has no entry of its own", (title, id) => {
+    expect(searchSettings(title).map((item) => item.id)).toContain(id);
+  });
+
+  it.each([
+    ["Last user message", "project-order"],
+    ["Ctrl + Enter always", "send-shortcut"],
+    ["Cmd + Enter always", "send-shortcut"],
+    ["⌘ + Enter always", "send-shortcut"],
+    ["Show finished paragraphs", "response-streaming"],
+    ["Wait for the full response", "response-streaming"],
+    ["System default", "time-format"],
+    ["Red & green (default)", "diff-color-scheme"],
+    ["Notifications only", "thread-notifications"],
+    ["Sound only", "thread-notifications"],
+    ["Only when a chat needs you", "notification-sound"],
+    ["Also when a chat finishes", "notification-sound"],
+    ["Keep composer context visible in active chats", "composer-context"],
+    ["Share right panel width across all chats", "shared-panel-width"],
+    ["Confirm chat unpinning", "unpin-confirmation"],
+    ["Confirm chat archiving", "archive-confirmation"],
+    ["Confirm chat deletion", "delete-confirmation"],
+    ["Disable animations", "panel-animations"],
+    ["Stop animations", "panel-animations"],
+    ["Harness defaults", "default-harness"],
+    ["Last used", "default-harness"],
+    ["Pause checks", "background-activity"],
+    ["When to run", "background-activity"],
+    ["Visible chats", "legacy-sidebar"],
+    ["Sort chats", "legacy-sidebar"],
+  ])("finds the control for %s", (label, id) => {
+    expect(searchSettings(label).map((item) => item.id)).toContain(id);
+  });
+
+  it.each(chatRowDetailsFor("web"))("finds the row checkbox for $label", ({ label }) => {
+    expect(searchSettings(label).map((item) => item.id)).toContain("chat-row-details");
+  });
+
+  it.each([
+    ["MCP servers", "mcp-servers"],
+    ["Add server", "mcp-servers"],
+    ["Skill defaults", "skill-defaults"],
+  ])("jumps to %s instead of scrolling past it to tool groups", (query, id) => {
+    const [item] = searchSettings(query);
+    expect(item?.targetId ?? item?.id).toBe(id);
+    expect(item?.to).toBe("/settings/tools");
   });
 
   it("keeps catalog order for multiple title matches", () => {
@@ -161,6 +235,8 @@ describe("searchSettings", () => {
       "follow-change-request-templates",
       "git-fetch-interval",
       "network-access",
+      "mcp-servers",
+      "skill-defaults",
       "publish-agent-activity",
       "provider-health-check-interval",
       "cursor-keychain-usage",
@@ -302,7 +378,7 @@ describe("searchSettings", () => {
       }
     }
     // Keys nothing is bound to, and a key that is only a word here.
-    for (const query of ["cmd ,", "option", "c#"])
+    for (const query of ["cmd ,", "Ctrl ,", "option", "c#"])
       expect(searchSettingsAndSections(query, SETTINGS_SEARCH_ITEMS, everyPage)).toEqual([]);
     vi.unstubAllGlobals();
   });
@@ -313,6 +389,46 @@ describe("searchSettings", () => {
     expect(ids.indexOf("keybinding-modelPicker.toggle")).toBeGreaterThan(
       ids.indexOf("text-generation-model"),
     );
+  });
+
+  it("finds edited and newly bound shortcuts and restores the defaults after reset", () => {
+    const custom = compileResolvedKeybindingsConfig([
+      { command: "notes.open", key: "mod+shift+y" },
+      { command: "thread.stop", key: "mod+shift+j" },
+    ]);
+    const available = (keybindings: typeof custom) =>
+      filterAvailableSettingsSearchItems({
+        hasCloudPublicConfig: false,
+        hasEnvironment: true,
+        hasProviderSettingsEnvironment: true,
+        hasMacProviderSettingsEnvironment: false,
+        canManageLocalBackend: false,
+        isWslSettingsRowVisible: false,
+        hasThreadAutoSettlement: true,
+        keybindings,
+      });
+    const items = available(custom);
+    try {
+      for (const [platform, modifier] of [
+        ["Win32", "Ctrl"],
+        ["MacIntel", "Cmd"],
+      ] as const) {
+        vi.stubGlobal("navigator", { platform });
+        const previous = modifier + "+Shift+I";
+        expect(searchSettings(modifier + "+Shift+Y", items)[0]?.id).toBe("keybinding-notes.open");
+        expect(searchSettings(previous, items).map((item) => item.id)).not.toContain(
+          "keybinding-notes.open",
+        );
+        const newlyBound = searchSettings(modifier + "+Shift+J", items).find(
+          (item) => item.id === "keybinding-thread.stop",
+        );
+        expect(newlyBound).toBeDefined();
+        expect(newlyBound?.targetId).toBeUndefined();
+        expect(searchSettings(previous, available([]))[0]?.id).toBe("keybinding-notes.open");
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("sends commands without a default binding to the section", () => {
@@ -410,6 +526,15 @@ describe("settings search targets", () => {
       expect(isSettingsSearchScopeAvailable(item.scope, "project")).toBe(false);
     }
   });
+
+  it.each(["auto-model", "auto-model-decision"])(
+    "explains the scope when %s is missing in a project",
+    (id) => {
+      const target = getSettingsSearchTargetScope(id)!;
+      expect(isSettingsSearchScopeAvailable(target.scope, "project")).toBe(false);
+      expect(isSettingsSearchScopeAvailable(target.scope, "all")).toBe(true);
+    },
+  );
 
   it("keeps environment-wide settings out of project scopes", () => {
     const updates = getSettingsSearchTargetScope("provider-update-checks")!;
@@ -575,6 +700,7 @@ it.each([
   ["auto archive", "auto-settle-inactive-threads"],
   ["hide models", "providers"],
   ["add account", "providers"],
+  ["install Gemini", "providers"],
   ["rename provider", "providers"],
   ["training", "providers"],
   ["text size", "interface-font"],
@@ -594,6 +720,9 @@ describe("page results", () => {
   const allPaths = SETTINGS_NAV_GROUPS.flatMap((group) => group.paths);
 
   it("offers a page by its label or the words people use for it", () => {
+    expect(searchSettingsSections("Restore device defaults", allPaths)).toEqual([
+      "/settings/general",
+    ]);
     expect(searchSettingsSections("appearance", allPaths)).toEqual(["/settings/appearance"]);
     expect(searchSettingsSections("dark mode", allPaths)).toEqual(["/settings/appearance"]);
     expect(searchSettingsSections("pair phone", allPaths)).toEqual(["/settings/connections"]);
@@ -637,6 +766,8 @@ describe("page results", () => {
       "/settings/connections",
       "remote-environments",
     ]);
+    expect(ids("Gemini sign in")[0]).toBe("/settings/providers");
+    expect(ids("Antigravity login")[0]).toBe("/settings/providers");
     expect(ids("qwertyuiop")).toEqual([]);
   });
 });

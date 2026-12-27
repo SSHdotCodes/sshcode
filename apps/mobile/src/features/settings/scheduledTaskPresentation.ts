@@ -96,19 +96,28 @@ export function describeSchedule(
 ): string {
   if (schedule.type === "webhook") return "On webhook";
   if (schedule.type === "once") return `Once · ${formatInstant(schedule.runAt)}`;
-  if (schedule.type === "interval") return formatScheduledTaskInterval(schedule.everyMs);
+  if (schedule.type === "interval") {
+    const hours = schedule.hours?.split("-").map(formatTime).join("–");
+    const days = schedule.weekdays?.length ? repeatLabel(schedule.weekdays) : null;
+    return [formatScheduledTaskInterval(schedule.everyMs), days, hours].filter(Boolean).join(" · ");
+  }
   const days = schedule.weekdays?.length ? repeatLabel(schedule.weekdays) : "Every day";
   return `${days} at ${formatTime(schedule.timeOfDay)}`;
 }
 
 /** The line under a task's name on both phones: when it runs, and what comes next. */
 export function describeScheduledTask(
-  task: Pick<ScheduledTask, "schedule" | "enabled" | "nextRunAt" | "lastRunStatus" | "missedRunAt">,
+  task: Pick<
+    ScheduledTask,
+    "schedule" | "enabled" | "nextRunAt" | "lastRunStatus" | "missedRunAt"
+  > & { readonly lastRunAt?: ScheduledTask["lastRunAt"] },
   now: number,
   formatInstant: (instant: string) => string = (instant) => new Date(instant).toLocaleString(),
 ): string {
   if (task.schedule.type === "once" && isFinishedOnceTask(task, now)) {
-    const when = formatInstant(task.schedule.runAt);
+    const when = formatInstant(
+      task.lastRunStatus === "succeeded" && task.lastRunAt ? task.lastRunAt : task.schedule.runAt,
+    );
     return task.lastRunStatus === "succeeded" ? `Sent ${when}` : `Paused before it ran · ${when}`;
   }
   const next = !task.enabled

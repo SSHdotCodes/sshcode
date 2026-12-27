@@ -19,9 +19,7 @@ import * as Cause from "effect/Cause";
 import { InfoIcon, Trash2Icon } from "lucide-react";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { useComposerDraftStore } from "../../composerDraftStore";
-import { releaseProjectDraftUploads } from "../../lib/composerDraftUploads";
-import { forgetUnsentTextsOfProject } from "../../lib/forgetUnsentTexts";
+import { settleRemovedProjectDrafts } from "../../lib/settleRemovedProjectDrafts";
 import { readLocalApi } from "../../localApi";
 import {
   type SidebarProjectGroupMember,
@@ -158,18 +156,20 @@ export function ProjectSettingsPanel({
     <ProjectDetail
       key={`${selected.projectKey}:${environmentId ?? "all"}:${checkoutKey ?? "all"}`}
       group={scopedGroup}
-      hasOtherMembers={members.length < selected.memberProjects.length}
+      allMembers={selected.memberProjects}
     />
   );
 }
 
 function ProjectDetail({
   group,
-  hasOtherMembers,
+  allMembers,
 }: {
   group: SidebarProjectSnapshot;
-  hasOtherMembers: boolean;
+  /** Every checkout of the project, also those outside the selected computer or folder. */
+  allMembers: ReadonlyArray<SidebarProjectGroupMember>;
 }) {
+  const hasOtherMembers = group.memberProjects.length < allMembers.length;
   const navigate = useNavigate({ from: "/settings" });
   const router = useRouter();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
@@ -378,43 +378,45 @@ function ProjectDetail({
       if (confirmed._tag === "Failure" || !confirmed.value) return;
       if (checkProjectAccess(members, "Could not remove project")) return;
 
-      const draftStore = useComposerDraftStore.getState();
-      for (const member of members) {
-        if (checkProjectAccess([member], "Could not remove project")) return;
-        const memberThreads = projectThreads.filter(
-          (thread) =>
-            thread.environmentId === member.environmentId && thread.projectId === member.id,
-        );
-        const result = mapAtomCommandResult(
-          await deleteProject({
-            environmentId: member.environmentId,
-            input: {
-              projectId: member.id,
-              force: true,
-            },
-          }),
-          () => undefined,
-        );
-        if (result._tag === "Failure") {
-          reportFailure(
-            `Could not remove "${privateNameNow("Project", member.id, member.title)}"`,
-            result,
+      const removed: SidebarProjectGroupMember[] = [];
+      const removeAll = async () => {
+        for (const member of members) {
+          if (checkProjectAccess([member], "Could not remove project")) return false;
+          const result = mapAtomCommandResult(
+            await deleteProject({
+              environmentId: member.environmentId,
+              input: {
+                projectId: member.id,
+                force: true,
+              },
+            }),
+            () => undefined,
           );
-          return;
+          if (result._tag === "Failure") {
+            reportFailure(
+              `Could not remove "${privateNameNow("Project", member.id, member.title)}"`,
+              result,
+            );
+            return false;
+          }
+          removed.push(member);
+          await waitForProjectRemoval(scopeProjectRef(member.environmentId, member.id));
         }
-        const projectRef = scopeProjectRef(member.environmentId, member.id);
-        await waitForProjectRemoval(projectRef);
-        const memberThreadRefs = memberThreads.map((thread) =>
-          scopeThreadRef(thread.environmentId, thread.id),
-        );
-        releaseProjectDraftUploads(projectRef, memberThreadRefs);
-        forgetUnsentTextsOfProject(projectRef, memberThreadRefs);
-        const projectDraftThread = draftStore.getDraftThreadByProjectRef(projectRef);
-        if (projectDraftThread) {
-          draftStore.clearDraftThread(projectDraftThread.draftId);
-        }
-        draftStore.clearProjectDraftThreadId(projectRef);
-      }
+        return true;
+      };
+      const allRemoved = await removeAll();
+      settleRemovedProjectDrafts({
+        removed,
+        checkouts: allMembers,
+        threadRefsOf: (checkout) =>
+          projectThreads
+            .filter(
+              (thread) =>
+                thread.environmentId === checkout.environmentId && thread.projectId === checkout.id,
+            )
+            .map((thread) => scopeThreadRef(thread.environmentId, thread.id)),
+      });
+      if (!allRemoved) return;
 
       // Removal can take a while: leave only a reader who is still on this project.
       const { pathname, search } = router.state.location;
@@ -428,6 +430,7 @@ function ProjectDetail({
       }
     },
     [
+      allMembers,
       checkProjectAccess,
       deleteProject,
       group.displayName,

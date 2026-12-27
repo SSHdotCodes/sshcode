@@ -64,3 +64,16 @@ it("gives up after a while", () => {
   vi.advanceTimersByTime(4_000);
   expect(inserted).toEqual([{ into: oldChat, text: "hi" }]);
 });
+
+it("carries German Mac Option characters and AltGr characters into the new field", async () => {
+  const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+  try {
+    expect(press("@", { altKey: true, code: "KeyL" })).toBe(false);
+    expect(press("[", { altKey: true, code: "Digit5" })).toBe(false);
+    newChat.focus();
+    await Promise.resolve();
+    expect(inserted).toEqual([{ into: newChat, text: "@[" }]);
+  } finally {
+    platform.mockRestore();
+  }
+});

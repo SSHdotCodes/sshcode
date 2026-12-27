@@ -18,6 +18,8 @@ const NEEDS_OWN_PROCESS = [
   /\bsyncBuiltinESMExports\b/,
   // Measurements of the whole process.
   /\b(?:setFlagsFromString|getHeapStatistics|queryObjects|memoryUsage)\b/,
+  // Waits until the whole process has no command or disk call out, also none that another file left.
+  /\/FaultHarness\.ts"/,
   // Deletes the program it built after the first file that imports it.
   /\/acpMockAgent\.ts"/,
   // Said in a comment, with the reason.

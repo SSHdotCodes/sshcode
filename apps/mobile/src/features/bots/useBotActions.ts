@@ -10,6 +10,7 @@ import { useCallback } from "react";
 import { Alert } from "react-native";
 
 import { showConfirmDialog } from "../../components/ConfirmDialogHost";
+import { sendOnceWithinMinutes } from "../../state/sendOnce";
 import { useAtomCommand } from "../../state/use-atom-command";
 import type { BotEntry } from "./botVisibility";
 import { mutateBots } from "./state";
@@ -31,7 +32,12 @@ export function useBotMutation() {
       operation: BotOperation,
       failureTitle: string,
     ): Promise<BotOperationResult | null> => {
-      const result = await mutate({ environmentId, input: operation });
+      const result =
+        operation.type === "send" || operation.type === "create"
+          ? await sendOnceWithinMinutes([environmentId, operation], (clientRequestId) =>
+              mutate({ environmentId, input: { ...operation, clientRequestId } }),
+            )
+          : await mutate({ environmentId, input: operation });
       if (result._tag === "Success") return result.value;
       if (!isAtomCommandInterrupted(result)) {
         const cause = squashAtomCommandFailure(result);

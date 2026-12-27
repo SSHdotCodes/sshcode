@@ -4,7 +4,8 @@
 // rows (most are subagents), one chat with 1,769 subagents and 5,700 turns, and 370 settled chats.
 // Every row goes through the server's own event sink, so the real server opens it unchanged.
 //
-//   node scripts/performance/seed-ui-home.ts <empty-folder> [scale, default 1] [open chats, default 100]
+//   node scripts/performance/seed-ui-home.ts <empty-folder> [scale, default 1] [open chats, default 100] [--window-actions]
+//   node scripts/performance/seed-ui-home.ts <empty-folder> --window-days  (small, supervised, accepts steers)
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -34,13 +35,17 @@ import {
   TurnItemId,
 } from "../../packages/contracts/src/index.ts";
 
-const [target, scaleText = "1", openText = "100"] = process.argv.slice(2);
+const windowDays = process.argv.includes("--window-days");
+const windowActions = process.argv.includes("--window-actions");
+const [target, scaleText = "1", openText = "100"] = process.argv
+  .slice(2)
+  .filter((v) => v !== "--window-actions" && v !== "--window-days");
 if (!target) throw new Error("Usage: seed-ui-home.ts <empty-folder> [scale] [open chats]");
 const directory = NodePath.resolve(target);
 if (NodeFS.existsSync(directory) && NodeFS.readdirSync(directory).length > 0) {
   throw new Error(`${directory} is not empty.`);
 }
-const scale = Number(scaleText);
+const scale = windowDays ? 0.001 : Number(scaleText);
 const count = (value: number) => Math.max(1, Math.round(value * scale));
 
 const NOW = Date.now();
@@ -83,7 +88,17 @@ NodeFS.writeFileSync(
         config: {
           source: "local",
           commandPath: process.execPath,
-          commandArgs: [NodePath.join(repositoryRoot, "apps/server/scripts/acp-mock-agent.ts")],
+          commandArgs: windowActions
+            ? [
+                NodePath.join(repositoryRoot, "scripts/performance/streaming-acp-agent.mjs"),
+                "qa-balanced",
+                "qa-fast",
+                "qa-large",
+              ]
+            : [
+                NodePath.join(repositoryRoot, "apps/server/scripts/acp-mock-agent.ts"),
+                ...(windowDays ? ["--qa-steering", NodePath.join(directory, "steers")] : []),
+              ],
         },
       },
     },
@@ -129,7 +144,7 @@ const threadCreated = (input: {
       instanceId: ProviderInstanceId.make(input.look.instance),
       model: input.look.model,
     },
-    runtimeMode: "full-access",
+    runtimeMode: windowDays ? "approval-required" : "full-access",
     interactionMode: "default",
     branch: null,
     worktreePath: null,
@@ -380,7 +395,9 @@ const turn = (input: {
   return events;
 };
 
-const projectIds = Array.from({ length: 12 }, (_, index) => ProjectId.make(`project-${index}`));
+const projectIds = Array.from({ length: windowDays ? 2 : 12 }, (_, index) =>
+  ProjectId.make(`project-${index}`),
+);
 const PICTURE = NodePath.join(directory, "projects/project-0/screen.png");
 
 const program = Effect.gen(function* () {
@@ -500,12 +517,12 @@ const program = Effect.gen(function* () {
       look: LOOKS[0],
       ordinal,
       startedAt: bigStart + ordinal * step,
-      tools: 4 + (ordinal % 5),
+      tools: windowActions && ordinal === turns ? 80 : 4 + (ordinal % 5),
       subagents: direct.slice(
         Math.floor(((ordinal - 1) * children) / turns),
         Math.floor((ordinal * children) / turns),
       ),
-      ...(ordinal === turns ? { image: PICTURE } : {}),
+      ...(ordinal === turns || (windowActions && ordinal % 3 === 0) ? { image: PICTURE } : {}),
     });
   const TURNS_PER_COMMIT = 50;
   for (let first = 1; first <= turns; first += TURNS_PER_COMMIT) {
@@ -517,7 +534,7 @@ const program = Effect.gen(function* () {
   }
 
   // Ordinary chats: the open ones from the last days, then the settled ones behind them.
-  const open = count(Number(openText));
+  const open = windowDays ? 10 : count(Number(openText));
   const settled = count(370);
   for (let index = 0; index < open + settled; index += 1) {
     const isSettled = index >= open;
@@ -526,8 +543,18 @@ const program = Effect.gen(function* () {
       : NOW - 700_000 - index * (40 / open) * HOUR;
     const id = ThreadId.make(`chat-${index}`);
     // The first ten run on the scripted agent, so the benchmark can stream in them.
-    const look = index < 10 ? LOOKS[0] : pick(LOOKS, index);
-    const chatTurns = isSettled ? 2 : index % 10 === 0 ? 60 : 8;
+    const look = windowDays && index === 7 ? LOOKS[2] : index < 10 ? LOOKS[0] : pick(LOOKS, index);
+    // Edit from here needs a provider's real history. Leave 8 empty so all of it comes
+    // from the fixture. Chat 7, with its driver disabled, only opens the side panel.
+    const chatTurns = windowDays
+      ? index === 8
+        ? 0
+        : 2
+      : isSettled
+        ? 2
+        : index % 10 === 0
+          ? 60
+          : 8;
     yield* sink.write({
       events: [
         threadCreated({

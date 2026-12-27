@@ -274,7 +274,7 @@ it.effect("filters and refuses tools on the same MCP session as settings change"
         capabilities: ReadonlySet<"device" | "orchestration">,
       ) =>
         Effect.gen(function* () {
-          const credential = yield* McpSessionRegistry.issueActiveMcpCredential({
+          const credential = yield* McpSessionRegistry.__testing.issue({
             threadId: ThreadId.make(thread),
             providerInstanceId: ProviderInstanceId.make(provider),
             capabilities,
@@ -941,7 +941,7 @@ it.effect(
 
         const openAndList = (thread: string, provider: string, id: number) =>
           Effect.gen(function* () {
-            const cred = yield* McpSessionRegistry.issueActiveMcpCredential({
+            const cred = yield* McpSessionRegistry.__testing.issue({
               threadId: ThreadId.make(thread),
               providerInstanceId: ProviderInstanceId.make(provider),
               capabilities: new Set(["orchestration"]),
@@ -1228,7 +1228,7 @@ it.effect(
             const auth =
               provider === null
                 ? `Bearer ${externalToken}`
-                : (yield* McpSessionRegistry.issueActiveMcpCredential({
+                : (yield* McpSessionRegistry.__testing.issue({
                     threadId: ThreadId.make(`thread-out-${provider}`),
                     providerInstanceId: ProviderInstanceId.make(provider),
                     capabilities: new Set(["orchestration", "device", "preview"]),

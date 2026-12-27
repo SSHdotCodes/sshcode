@@ -9,12 +9,10 @@ import {
   ThreadId,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
-import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { reachesOtherPerson } from "../orchestration-v2/ThreadLinks.ts";
@@ -133,7 +131,6 @@ it.effect(
   "reads deleted ancestor lineage so a normal fork of a deleted chat stays unrestricted while shared/linked descendants stay restricted",
   () =>
     Effect.gen(function* () {
-      const otherSharedId = ThreadId.make("thread:del-other-shared");
       const deletedRootId = ThreadId.make("thread:del-unshared-root");
       const deletedMidId = ThreadId.make("thread:del-unshared-mid");
       const liveForkId = ThreadId.make("thread:del-live-fork");
@@ -475,7 +472,6 @@ it.effect(
   "handles Layer.mock ThreadManagementService with or without getThreadLineageNode without swallowing real defects",
   () =>
     Effect.gen(function* () {
-      const sharedId = ThreadId.make("thread:mock-shared");
       const deletedParentId = ThreadId.make("thread:mock-deleted-parent");
       const childId = ThreadId.make("thread:mock-child");
       const deletedParent: OrchestrationV2ThreadShell = {

@@ -3,10 +3,15 @@ import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
+  type ModelSelection,
   type OrchestrationV2ThreadShell,
   type Project as ProjectRecord,
+  type ProjectCreateNewInput,
+  type ProjectCreateNewResult,
+  type ServerProvider,
 } from "@t3tools/contracts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -19,11 +24,13 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import { makePostedOnce } from "../../../postedOnce.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ServerConfig from "../../../config.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as Project from "../../../project/ProjectService.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as SourceControlRepositoryService from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
@@ -259,15 +266,18 @@ it.effect("starts a project from just a title when workspaceRoot is omitted", ()
       }),
       Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
         namedProjectsRoot: "/projects",
-        createNamedProject: (input) =>
-          Effect.sync(() => {
-            named.push(input.name);
-            return {
-              projectId: createdProjectId,
-              workspaceRoot: createdProject.workspaceRoot,
-              commitError: "Git has no name or email on this machine.",
-            };
-          }),
+        createNamedProject: makePostedOnce<never, ProjectCreateNewResult>()(
+          "create",
+          (input: ProjectCreateNewInput) =>
+            Effect.sync(() => {
+              named.push(input.name);
+              return {
+                projectId: createdProjectId,
+                workspaceRoot: createdProject.workspaceRoot,
+                commitError: "Git has no name or email on this machine.",
+              };
+            }),
+        ),
       }),
       Layer.mock(GitVcsDriver.GitVcsDriver)({}),
       NodeServices.layer,
@@ -317,6 +327,15 @@ it.effect("starts a project from just a title when workspaceRoot is omitted", ()
       expect(rejected.at(-1)?.result).toMatchObject({ code: "invalid_request" });
     }
     expect(named).toEqual(["Pinball Stats"]);
+
+    // The first answer was lost. Only a new request should claim a second folder.
+    const request = { title: "Replay", clientRequestId: "first" };
+    const first = yield* handle(request);
+    const again = yield* handle(request);
+    expect(again.at(-1)?.result).toEqual(first.at(-1)?.result);
+    expect(named).toEqual(["Pinball Stats", "Replay"]);
+    yield* handle({ ...request, clientRequestId: "second" });
+    expect(named).toEqual(["Pinball Stats", "Replay", "Replay"]);
   }),
 );
 
@@ -911,5 +930,92 @@ it.effect("a clone that takes long says how far it is, and the next call gets it
         McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(deps)),
       ),
     );
+  }),
+);
+
+it.effect("t3_thread_launch skips a hidden environment default model", () =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("project-hidden-default");
+    const instanceId = ProviderInstanceId.make("claudeAgent");
+    const provider: ServerProvider = {
+      instanceId,
+      driver: ProviderDriverKind.make("claudeAgent"),
+      enabled: true,
+      installed: true,
+      status: "ready",
+      version: null,
+      auth: { status: "authenticated" },
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      models: ["claude-opus", "claude-sonnet"].map((slug) => ({
+        slug,
+        name: slug,
+        isCustom: false,
+        capabilities: null,
+      })),
+      slashCommands: [],
+      skills: [],
+    };
+    let launchedModel: ModelSelection | undefined;
+    const deps = Layer.mergeAll(
+      ServerSettings.layerTest({
+        defaultModelSelection: { instanceId, model: "claude-opus" },
+        providerModelPreferences: {
+          [instanceId]: { hiddenModels: ["claude-opus"], modelOrder: [] },
+        },
+      }),
+      NodeCrypto.layer,
+      Layer.succeed(McpInvocationContext.McpInvocationContext, {
+        environmentId: EnvironmentId.make("environment"),
+        requestNamespace: "client",
+        thread: undefined,
+        client: { sessionId: "client", label: "Test", access: "full-access" },
+        issuedAt: 0,
+        capabilities: new Set(["orchestration" as const]),
+      }),
+      Layer.mock(ThreadManagement.ThreadManagementService)({}),
+      Layer.mock(ThreadLaunch.ThreadLaunchService)({
+        launch: (input) => {
+          launchedModel = input.modelSelection;
+          return Effect.succeed({
+            threadId: input.threadId,
+            projection: {
+              thread: { id: input.threadId, projectId, modelSelection: input.modelSelection },
+              runs: [],
+            },
+            resumed: false,
+          } as unknown as ThreadLaunch.ThreadLaunchResult);
+        },
+      }),
+      Layer.mock(Project.ProjectService)({
+        getById: (id) =>
+          Effect.succeed(
+            Option.some({
+              id,
+              title: "Target",
+              workspaceRoot: "/projects/target",
+              defaultModelSelection: null,
+              deletedAt: null,
+            } as unknown as ProjectRecord),
+          ),
+      }),
+      Layer.mock(ProviderRegistry.ProviderRegistry)({
+        getProviders: Effect.succeed([provider]),
+      }),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/projects" }),
+      Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+      NodeServices.layer,
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-hidden-default-" }).pipe(
+        Layer.provide(NodeServices.layer),
+      ),
+    );
+    const toolkit = yield* ProjectToolkit.pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(deps)),
+      ),
+    );
+    yield* toolkit
+      .handle("t3_thread_launch", { projectId, title: "Hidden default" })
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(deps));
+    expect(launchedModel).toEqual({ instanceId, model: "claude-sonnet" });
   }),
 );

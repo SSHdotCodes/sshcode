@@ -15,38 +15,6 @@ import { runHeavyCommand } from "../heavy/queue.ts";
 const tempDir = useTempDirs();
 const BIN = NodePath.resolve(import.meta.dirname, "../bin.ts");
 
-const waitForFile = (filePath: string) =>
-  new Promise<void>((resolve, reject) => {
-    const directory = NodePath.dirname(filePath);
-    const basename = NodePath.basename(filePath);
-    let done = false;
-    const finish = () => {
-      if (done || !NodeFS.existsSync(filePath)) return;
-      done = true;
-      watcher.close();
-      resolve();
-    };
-    const watcher = NodeFS.watch(directory, (_event, file) => {
-      if (file === basename) finish();
-    });
-    watcher.once("error", reject);
-    finish();
-  });
-
-const waitForCount = (directory: string, count: number) =>
-  new Promise<void>((resolve, reject) => {
-    let done = false;
-    const check = () => {
-      if (done || NodeFS.readdirSync(directory).length !== count) return;
-      done = true;
-      watcher.close();
-      resolve();
-    };
-    const watcher = NodeFS.watch(directory, check);
-    watcher.once("error", reject);
-    check();
-  });
-
 const cliEnv = (root: string, slots: number, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => {
   NodeFS.mkdirSync(NodePath.join(root, "home", "userdata"), { recursive: true });
   NodeFS.writeFileSync(
@@ -66,11 +34,15 @@ const cliEnv = (root: string, slots: number, extra: NodeJS.ProcessEnv = {}): Nod
 const spawnCli = (
   args: ReadonlyArray<string>,
   env: NodeJS.ProcessEnv,
-  options: { readonly detached?: boolean; readonly input?: string } = {},
+  options: {
+    readonly detached?: boolean;
+    readonly input?: string;
+    readonly holdOpen?: boolean;
+  } = {},
 ) => {
   const child = NodeChildProcess.spawn(process.execPath, [BIN, "heavy", ...args], {
     env,
-    stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+    stdio: [options.input === undefined && !options.holdOpen ? "ignore" : "pipe", "pipe", "pipe"],
     detached: options.detached ?? false,
   });
   let stdout = "";
@@ -87,11 +59,30 @@ const spawnCli = (
 };
 
 const nodeScript = (script: string) => [process.execPath, "-e", script] as const;
-/** A command that writes `ready` once it can see `release`, and ends when that file is there. */
-const holdUntil = (ready: string, release: string) =>
-  nodeScript(
-    `const fs=require("fs");const done=()=>{if(fs.existsSync(${JSON.stringify(release)}))process.exit(0)};fs.watch(${JSON.stringify(NodePath.dirname(release))},done);done();fs.writeFileSync(${JSON.stringify(ready)},"");setInterval(()=>{},1000)`,
-  );
+/** The real command reports startup on stdout and holds its slot until stdin is released. */
+const holdSlot = (env: NodeJS.ProcessEnv, detached = false, marker?: string) => {
+  const command = nodeScript(`
+    const fs = require("node:fs");
+    const marker = process.argv[1];
+    if (marker) fs.writeFileSync(marker, "");
+    process.stdin.resume();
+    process.stdin.once("end", () => {
+      if (marker) fs.unlinkSync(marker);
+      process.exit(0);
+    });
+    console.log("ready");
+  `);
+  const run = spawnCli(["--", ...command, marker ?? ""], env, { detached, holdOpen: true });
+  const ready = new Promise<void>((resolve, reject) => {
+    let text = "";
+    run.child.stdout!.on("data", (bytes) => {
+      text += bytes.toString();
+      if (text.includes("ready\n")) resolve();
+    });
+    run.child.once("close", () => reject(new Error("Command closed before it was ready")));
+  });
+  return { ...run, ready, release: () => run.child.stdin!.end() };
+};
 // oxlint-disable-next-line t3code/no-global-process-runtime -- process-boundary test is host-specific.
 const isLinux = process.platform === "linux";
 
@@ -122,25 +113,25 @@ describe("t3 heavy lock-file CLI", () => {
     NodeFS.mkdirSync(starts);
     const env = cliEnv(root, 2);
     const total = 6;
-    const script = `const fs=require("fs"),path=require("path");const i=process.argv[1],start=process.argv[2],release=process.argv[3];fs.writeFileSync(path.join(start,i),"");const base=path.basename(release),dir=path.dirname(release);const done=()=>{if(fs.existsSync(release)){fs.unlinkSync(path.join(start,i));process.exit(0)}};fs.watch(dir,(e,f)=>{if(f===base)done()});done();setInterval(()=>{},1000)`;
-    const runners = Array.from({ length: total }, (_, index) => {
-      const release = NodePath.join(root, `release-${index}`);
-      return spawnCli(["--", ...nodeScript(script), String(index), starts, release], env, {
-        detached: true,
-      });
-    });
-
-    await waitForCount(starts, 2);
-    expect(NodeFS.readdirSync(starts).length).toBe(2);
-    const releaseStarted = () => {
-      for (const file of NodeFS.readdirSync(starts)) {
-        NodeFS.writeFileSync(NodePath.join(root, `release-${file}`), "go");
-      }
-    };
-    releaseStarted();
-    const watcher = NodeFS.watch(starts, releaseStarted);
-    const results = await Promise.all(runners.map((runner) => runner.closed));
-    watcher.close();
+    const runners = Array.from({ length: total }, (_, index) =>
+      holdSlot(env, true, NodePath.join(starts, String(index))),
+    );
+    const bothRunning = Promise.withResolvers<number>();
+    let started = 0;
+    const results = await Promise.all(
+      runners.map(async (runner) => {
+        await runner.ready;
+        if (++started === 2) {
+          bothRunning.resolve(NodeFS.readdirSync(starts).length);
+        }
+        await bothRunning.promise;
+        const running = NodeFS.readdirSync(starts).length;
+        runner.release();
+        expect(running).toBeLessThanOrEqual(2);
+        return runner.closed;
+      }),
+    );
+    expect(await bothRunning.promise).toBe(2);
     expect(results.map((result) => result.code)).toEqual(Array(total).fill(0));
   }, 45_000);
 
@@ -195,19 +186,9 @@ describe("t3 heavy lock-file CLI", () => {
   it("stops the command and frees the slot when the wrapper group is SIGKILLed", async () => {
     const root = tempDir("t3-heavy-group-kill-");
     const env = cliEnv(root, 1);
-    const ready = NodePath.join(root, "ready");
     const after = NodePath.join(root, "after");
-    const holder = spawnCli(
-      [
-        "--",
-        ...nodeScript(
-          `require("fs").writeFileSync(${JSON.stringify(ready)},"");setInterval(()=>{},1000)`,
-        ),
-      ],
-      env,
-      { detached: true },
-    );
-    await waitForFile(ready);
+    const holder = holdSlot(env, true);
+    await holder.ready;
     process.kill(-holder.child.pid!, "SIGKILL");
     await holder.closed;
 
@@ -222,18 +203,9 @@ describe("t3 heavy lock-file CLI", () => {
   it("SIGTERM to stage 1 alone stops the command, exits 143 and frees the slot", async () => {
     const root = tempDir("t3-heavy-stage-term-");
     const env = cliEnv(root, 1);
-    const ready = NodePath.join(root, "ready");
     const after = NodePath.join(root, "after");
-    const holder = spawnCli(
-      [
-        "--",
-        ...nodeScript(
-          `require("fs").writeFileSync(${JSON.stringify(ready)},"");setInterval(()=>{},1000)`,
-        ),
-      ],
-      env,
-    );
-    await waitForFile(ready);
+    const holder = holdSlot(env);
+    await holder.ready;
     const exited = new Promise<void>((resolve) => holder.child.once("exit", () => resolve()));
     holder.child.kill("SIGTERM");
     await exited;
@@ -318,10 +290,8 @@ describe("t3 heavy lock-file CLI", () => {
     const immediate = await spawnCli(["--", ...nodeScript("process.exit(0)")], env).closed;
     expect(immediate.stderr).toBe("");
 
-    const ready = NodePath.join(root, "ready");
-    const release = NodePath.join(root, "release");
-    const holder = spawnCli(["--", ...holdUntil(ready, release)], env);
-    await waitForFile(ready);
+    const holder = holdSlot(env);
+    await holder.ready;
     const waiter = spawnCli(["--", ...nodeScript("process.exit(0)")], env);
     const waiterSawWait = new Promise<void>((resolve) => {
       let seen = "";
@@ -331,7 +301,7 @@ describe("t3 heavy lock-file CLI", () => {
       });
     });
     await waiterSawWait;
-    NodeFS.writeFileSync(release, "go");
+    holder.release();
     expect((await holder.closed).code).toBe(0);
     expect((await waiter.closed).code).toBe(0);
   }, 30_000);
@@ -348,11 +318,9 @@ describe("t3 heavy lock-file CLI", () => {
   it("exits 143 when SIGTERM reaches a waiting stage 1 before any ready line", async () => {
     const root = tempDir("t3-heavy-early-signal-");
     const env = cliEnv(root, 1);
-    const ready = NodePath.join(root, "ready");
-    const release = NodePath.join(root, "release");
     const marker = NodePath.join(root, "waiter-ran");
-    const holder = spawnCli(["--", ...holdUntil(ready, release)], env);
-    await waitForFile(ready);
+    const holder = holdSlot(env);
+    await holder.ready;
     const waiter = spawnCli(
       ["--", ...nodeScript(`require("fs").writeFileSync(${JSON.stringify(marker)},"ran")`)],
       env,
@@ -365,7 +333,7 @@ describe("t3 heavy lock-file CLI", () => {
       });
     });
     waiter.child.kill("SIGTERM");
-    NodeFS.writeFileSync(release, "go");
+    holder.release();
     expect((await waiter.closed).code).toBe(143);
     expect(NodeFS.existsSync(marker)).toBe(false);
     expect((await holder.closed).code).toBe(0);
@@ -398,10 +366,8 @@ describe("t3 heavy lock-file CLI", () => {
     async () => {
       const root = tempDir("t3-heavy-linux-busy-");
       const env = cliEnv(root, 1);
-      const ready = NodePath.join(root, "ready");
-      const release = NodePath.join(root, "release");
-      const holder = spawnCli(["--", ...holdUntil(ready, release)], env);
-      await waitForFile(ready);
+      const holder = holdSlot(env);
+      await holder.ready;
       const waiter = spawnCli(["--", ...nodeScript("process.exit(0)")], env);
       const waiting = new Promise<string>((resolve) => {
         let seen = "";
@@ -412,7 +378,7 @@ describe("t3 heavy lock-file CLI", () => {
       });
       const closed = waiter.closed.then(() => "closed");
       expect(await Promise.race([waiting, closed])).toBe("waiting");
-      NodeFS.writeFileSync(release, "go");
+      holder.release();
       expect((await holder.closed).code).toBe(0);
       expect((await waiter.closed).code).toBe(0);
     },
@@ -461,15 +427,13 @@ describe("t3 heavy lock-file CLI", () => {
     expect(nested.stdout).toBe("inner\n");
     expect(nested.stderr).toBe("");
 
-    const ready = NodePath.join(root, "held-ready");
-    const release = NodePath.join(root, "release-holder");
-    const holder = spawnCli(["--", ...holdUntil(ready, release)], cliEnv(root, 1));
-    await waitForFile(ready);
+    const holder = holdSlot(cliEnv(root, 1));
+    await holder.ready;
     const missingPath = NodePath.join(root, "no-such-command");
     const missing = await spawnCli(["--", missingPath], cliEnv(root, 1)).closed;
     expect(missing.code).toBe(127);
     expect(missing.stderr).toBe(`t3 heavy: command not found: ${missingPath}\n`);
-    NodeFS.writeFileSync(release, "go");
+    holder.release();
     expect((await holder.closed).code).toBe(0);
   }, 30_000);
 });

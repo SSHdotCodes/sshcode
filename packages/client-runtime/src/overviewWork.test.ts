@@ -77,6 +77,17 @@ describe("Overview work", () => {
     expect(groups.current).toEqual([rows[3], rows[4], rows[1]]);
     expect(groups.earlier).toEqual([rows[5], rows[2], rows[0]]);
   });
+  it("shows an automatic retry instead of waiting for a first report", () => {
+    const retrying = {
+      ...shell,
+      status: "failed" as const,
+      activeRunId: null,
+      currentStep: null,
+      providerRetryAt: iso(-3),
+    };
+    expect(overviewWork(retrying, true, now).current).toMatch(/^Trying again at /);
+    expect(overviewWork(retrying, true, now + 4 * minute).current).toBe("Trying again");
+  });
   it("uses a clear reason and keeps an error response out of the list", () => {
     expect(
       failureWords(
@@ -209,21 +220,59 @@ describe("Overview work", () => {
     expect(job.current).toBe("Watching Workstation");
     expect(job.source).toBe("Workstation · New update 1m ago");
     expect(job).toMatchObject({ note: job.source, isNew: false });
-    const finished = overviewJob(row, false, now, row.at - 1, false, "Workstation", history);
+    const completed = {
+      ...row,
+      shell: {
+        ...watching,
+        status: "completed" as const,
+        latestRunId: RunId.make("completed"),
+        latestRunCompletedAt: DateTime.makeUnsafe(row.at),
+        lastVisitedAt: DateTime.makeUnsafe(row.at - 2),
+      },
+    };
+    const finished = overviewJob(completed, false, now, row.at - 1, false, "Workstation", history);
     expect(finished).toMatchObject({
       source: "Workstation · New",
       note: "Workstation",
       isNew: true,
     });
-    expect(overviewJob(row, false, now, row.at, false, null, history).isNew).toBe(false);
-    // Read in its chat since it finished: the chat list has no unread mark for it either.
-    const read = {
-      ...row,
-      shell: { ...row.shell, lastVisitedAt: DateTime.makeUnsafe(row.at + 1) },
-    };
-    expect(overviewJob(read, false, now, row.at - 1, false, "Workstation", history).isNew).toBe(
-      false,
+    expect(overviewJob(completed, false, now, row.at, false, null, history).isNew).toBe(false);
+    const local = DateTime.formatIso(DateTime.makeUnsafe(row.at - 2));
+    const { lastVisitedAt: _serverVisit, ...oldShell } = completed.shell;
+    const oldServer = { ...completed, shell: oldShell };
+    expect(overviewJob(oldServer, false, now, row.at - 1, false, null, history, local).isNew).toBe(
+      true,
     );
+    const seen = DateTime.formatIso(DateTime.makeUnsafe(now));
+    expect(
+      overviewJob(
+        { ...row, shell: { ...oldShell, status: watching.status } },
+        true,
+        now,
+        now - 90_000,
+        false,
+        "Workstation",
+        history,
+        seen,
+      ).source,
+    ).toBe("Workstation · Updated 1m ago");
+    const readLocally = DateTime.formatIso(DateTime.makeUnsafe(row.at + 1));
+    expect(
+      overviewJob(oldServer, false, now, row.at - 1, false, null, history, readLocally).isNew,
+    ).toBe(false);
+    expect(
+      overviewJob(completed, false, now, row.at - 1, false, null, history, readLocally).isNew,
+    ).toBe(true);
+    // Like the chat list, neither a result already read nor a never-opened chat gets a badge.
+    for (const lastVisitedAt of [DateTime.makeUnsafe(row.at + 1), null]) {
+      const read = { ...completed, shell: { ...completed.shell, lastVisitedAt } };
+      expect(overviewJob(read, false, now, row.at - 1, false, "Workstation", history).isNew).toBe(
+        false,
+      );
+      expect(
+        overviewJob(read, false, now, row.at - 1, false, "Workstation", history, local).isNew,
+      ).toBe(false);
+    }
     expect(job.earlier[0]?.text).toContain("167 of 171 passed.");
     expect(overviewReportAt(row, history)).toBe(now - minute);
     expect(overviewJob(row, true, now, 0, true, "Workstation", history).latest).toBeNull();

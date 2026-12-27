@@ -27,7 +27,10 @@ export function isKeyboardShortcutsHelpEvent(event: ShortcutEventLike, platform:
     event.shiftKey &&
     !event.altKey &&
     (isMacPlatform(platform) ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) &&
-    (event.code === "Slash" || event.key === "?" || event.key === "/")
+    (event.key === "?" ||
+      event.key === "/" ||
+      // The key it is on in the US layout, unless that types a minus: German zooms out with it.
+      (event.code === "Slash" && event.key !== "_" && event.key !== "-"))
   );
 }
 

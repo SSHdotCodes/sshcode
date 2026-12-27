@@ -9,6 +9,7 @@ const settingsMock = vi.hoisted(() => ({
   update: vi.fn<(patch: unknown) => Promise<void>>(async () => undefined),
 }));
 
+vi.mock("~/hooks/usePrivacyMode", () => import("~/test/namesShown"));
 vi.mock("~/hooks/useSettings", () => ({
   useEnvironmentServerSettings: () => settingsMock.settings,
   useUpdateEnvironmentSettings: () => settingsMock.update,

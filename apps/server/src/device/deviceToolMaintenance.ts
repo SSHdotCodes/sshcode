@@ -9,8 +9,33 @@ import {
 } from "@t3tools/shared/managedToolRetention";
 import { AGENT_DEVICE_VERSION, DEVICE_HUB_VERSION } from "./DeviceToolchain.ts";
 
+// Also sent to the standalone SSH bootstrap, so this comparison needs no imports.
+// A release follows all its prereleases. Within a prerelease, only whole numeric
+// identifiers compare as numbers (rc.10 follows rc.2).
+function compareDeviceVersions(left: string, right: string) {
+  const [a = "", aTag] = left.split("+", 1)[0]!.split(/-(.*)/, 2);
+  const [b = "", bTag] = right.split("+", 1)[0]!.split(/-(.*)/, 2);
+  const core = a.localeCompare(b, "en", { numeric: true });
+  if (core !== 0) return core;
+  if (!aTag || !bTag) return aTag === bTag ? 0 : aTag ? -1 : 1;
+  const first = aTag.split(".");
+  const second = bTag.split(".");
+  for (let i = 0; i < Math.min(first.length, second.length); i++) {
+    const x = first[i]!;
+    const y = second[i]!;
+    if (x === y) continue;
+    const nx = /^\d+$/.test(x);
+    const ny = /^\d+$/.test(y);
+    if (nx && ny) return x.localeCompare(y, "en", { numeric: true });
+    if (nx !== ny) return nx ? -1 : 1;
+    return x < y ? -1 : 1;
+  }
+  return first.length - second.length;
+}
+
 /** Standalone SSH bootstrap, which runs on a host without the server bundle. */
 export const deviceToolMaintenanceScript = String.raw`
+const compareDeviceVersions = ${compareDeviceVersions.toString()};
 const maintenanceFs = require('node:fs');
 const maintenancePath = require('node:path');
 const maintenanceAlive = pid => {
@@ -81,6 +106,8 @@ function pruneTools(root, specs, flat) {
       for (const item of names) {
         const version = flat ? (item.startsWith(name + '@') ? item.slice(name.length + 1) : '') : item;
         if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]+)?$/.test(version)) continue;
+        // Another computer can already need a newer tool. Keep it out of this one's rollback slot, too.
+        if (compareDeviceVersions(version, required) > 0) continue;
         const directory = maintenancePath.join(parent, item);
         try {
           if (!maintenanceFs.lstatSync(directory).isDirectory()) continue;
@@ -90,7 +117,7 @@ function pruneTools(root, specs, flat) {
       }
       // Never prune until the required install has completed. Retain the last other successful install.
       if (!completed.some(value => value.version === required)) continue;
-      const previous = completed.filter(value => value.version !== required).sort((a, b) => b.modified - a.modified || b.version.localeCompare(a.version, 'en', { numeric: true }))[0]?.version;
+      const previous = completed.filter(value => value.version !== required).sort((a, b) => b.modified - a.modified || compareDeviceVersions(b.version, a.version))[0]?.version;
       for (const { version, directory } of completed) {
         if (version === required || version === previous || scan.stdout.includes(directory + maintenancePath.sep)) continue;
         maintenanceFs.rmSync(directory, { recursive: true, force: true });
@@ -117,7 +144,7 @@ export const pruneLocalDeviceTools = Effect.fn("DeviceToolchain.prune")(function
     versionsDirectory: path.join(toolsDirectory, name),
     current,
     isVersion: (version) =>
-      isManagedToolVersion(version) && version.localeCompare(current, "en", { numeric: true }) <= 0,
+      isManagedToolVersion(version) && compareDeviceVersions(version, current) <= 0,
     completed: (version, directory) =>
       fs.readFileString(path.join(directory, ".install-complete")).pipe(
         Effect.map((sentinel) => sentinel.trim() === version),

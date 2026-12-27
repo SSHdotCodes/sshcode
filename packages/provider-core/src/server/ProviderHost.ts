@@ -82,6 +82,8 @@ export class ProviderHost extends Context.Service<
     ) => Effect.Effect<A, E, R>;
     /** In `[0, 1)`: how much sooner a provider's first timed check comes, so they don't all come at once. */
     readonly nextPeriodicProbeOffsetFraction?: () => number;
+    /** Whether this computer reaches the internet; asked only after a check failed. Absent means it does. */
+    readonly internetReachable?: Effect.Effect<boolean>;
     /** Whether background work for `scope` should run now (client demand and host power). */
     readonly shouldRunBackgroundWork: (scope: BackgroundScope) => Effect.Effect<boolean>;
     /**

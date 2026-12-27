@@ -9,6 +9,7 @@ import {
   MessageId,
   EventId,
   TurnItemId,
+  PlanId,
   type OrchestrationV2Run,
   type OrchestrationV2AppThread,
   ProjectId,
@@ -133,6 +134,46 @@ it("keeps a subagent child awake when its parent thread is snoozed", () => {
   });
 });
 
+it("a subagent has its own usage limit pauses, and no part in what its lead is in the middle of", () => {
+  const sourceRunId = RunId.make("lead-run");
+  const requestId = CommandId.make("lead-request");
+  const ownState = {
+    delegatedLimitWaits: [{ runId: sourceRunId, armedAtMs: 1 }],
+    limitRecovery: {
+      runId: sourceRunId,
+      resetAt: DateTime.formatIso(snoozedAt),
+      autoResume: true,
+    },
+    pendingAccountMove: {
+      requestId,
+      sourceRunId,
+      modelSelection: parentModelSelection,
+      accountName: "Second account",
+      requestedAtMs: 1,
+      waitingForCommand: true,
+    },
+    rollbackRequestId: requestId,
+    rollbackFailure: { requestId, message: "The files changed since." },
+    createdChat: { creatorThreadId: parentThreadId, firstRunId: sourceRunId, startup: "pending" },
+    agentSelectionAfterRunId: sourceRunId,
+    agentSelectionAt: snoozedAt,
+    lastSnoozeWakeAt: snoozedAt,
+  } satisfies Partial<OrchestrationV2AppThread>;
+  const child = makeSubagentChildThread({
+    parentThread: { ...makeParentThread(), ...ownState },
+    childThreadId,
+    parentNodeId: NodeId.make("node:subagent-parent"),
+    activeProviderThreadId: null,
+    providerInstanceId: childProviderInstanceId,
+    modelSelection: childModelSelection,
+    title: "New subagent",
+    now: childCreatedAt,
+    createdBy: "agent",
+    creationSource: "mcp",
+  });
+  for (const name of Object.keys(ownState)) assert.notProperty(child, name);
+});
+
 it("creates subagents without their parent's move metadata or picture", () => {
   const environmentId = EnvironmentId.make("mac");
   const movedAt = DateTime.formatIso(snoozedAt);
@@ -170,6 +211,45 @@ it("creates subagents without their parent's move metadata or picture", () => {
   // The lead's picture file is deleted with the chat it names.
   assert.isUndefined(child.appearance);
   assert.isUndefined(child.detectedPicture);
+});
+
+it("starts a nested review with its own usage waits and account", () => {
+  const runId = RunId.make("run:lead");
+  const armedAtMs = DateTime.toEpochMillis(parentCreatedAt);
+  const parentThread = {
+    ...makeParentThread(),
+    delegatedLimitWaits: [
+      { runId: RunId.make("run:earlier"), armedAtMs },
+      { runId, armedAtMs },
+    ],
+    limitRecovery: { runId, resetAt: DateTime.formatIso(snoozedUntil), autoResume: false },
+    pendingAccountMove: {
+      requestId: CommandId.make("command:move"),
+      sourceRunId: runId,
+      modelSelection: parentModelSelection,
+      accountName: "Other account",
+      requestedAtMs: armedAtMs,
+      waitingForCommand: true,
+    },
+  };
+  const child = makeSubagentChildThread({
+    parentThread,
+    childThreadId,
+    parentNodeId: NodeId.make("node:review"),
+    activeProviderThreadId: null,
+    providerInstanceId: childProviderInstanceId,
+    modelSelection: childModelSelection,
+    title: "Check review",
+    now: childCreatedAt,
+    createdBy: "agent",
+    creationSource: "mcp",
+  });
+
+  assert.deepEqual(child.delegatedLimitWaits ?? [], []);
+  assert.isUndefined(child.limitRecovery);
+  assert.isUndefined(child.pendingAccountMove);
+  assert.deepEqual(child.modelSelection, childModelSelection);
+  assert.lengthOf(parentThread.delegatedLimitWaits, 2);
 });
 
 it("attributes native subagent prompts to their parent thread", () => {
@@ -246,25 +326,78 @@ it("reports the run that ended last, not the highest ordinal", () => {
   assert.equal(progress.resultRun?.ordinal, 3);
 });
 
+it("a result waiting in a queue that a person has to resume is no work the task still owes", () => {
+  const { projection, run } = taskFixture();
+  const below = NodeId.make("task:below");
+  const message = MessageId.make("message:below");
+  const state = (queueHoldReason: OrchestrationV2Run["queueHoldReason"]) =>
+    delegatedTaskProgress({
+      ...projection,
+      runs: [
+        { ...run, status: "failed" },
+        {
+          ...run,
+          id: RunId.make("run:wake"),
+          ordinal: 2,
+          userMessageId: message,
+          status: "queued",
+          startedAt: null,
+          completedAt: null,
+          queueHeld: true,
+          queueHoldReason,
+        },
+      ],
+      messages: [
+        {
+          id: message,
+          runId: RunId.make("run:wake"),
+          delegatedCompletion: { parentRunId: run.id, generation: 1, taskIds: [below] },
+        },
+      ],
+      subagents: [
+        {
+          id: below,
+          status: "completed",
+          completionDelivery: { state: "claimed", observedByRunId: null },
+        },
+      ],
+    }).state;
+  assert.equal(state({ kind: "failure", sourceRunId: run.id }), "result_available");
+  assert.equal(state({ kind: "manual" }), "result_available");
+  // These go on by themselves.
+  assert.equal(
+    state({
+      kind: "restart",
+      sourceRunId: run.id,
+      worktreePath: null,
+      requiresWorktree: false,
+    }),
+    "waiting_for_children",
+  );
+});
+
 it("waits for nested work and retains the report across monitor acknowledgements", () => {
   const { projection, run } = taskFixture();
+  const below = NodeId.make("task:below");
   assert.equal(
-    delegatedTaskProgress({ ...projection, subagents: [{ status: "running" }] }).state,
+    delegatedTaskProgress({ ...projection, subagents: [{ id: below, status: "running" }] }).state,
     "waiting_for_children",
   );
   assert.equal(
-    delegatedTaskProgress({ ...projection, subagents: [{ status: "completed" }] }).state,
+    delegatedTaskProgress({ ...projection, subagents: [{ id: below, status: "completed" }] }).state,
     "result_available",
   );
   assert.equal(
-    delegatedTaskProgress({ ...projection, subagents: [{ status: "idle" }] }).state,
+    delegatedTaskProgress({ ...projection, subagents: [{ id: below, status: "idle" }] }).state,
     "result_available",
   );
   for (const state of ["pending", "claimed"] as const) {
     assert.equal(
       delegatedTaskProgress({
         ...projection,
-        subagents: [{ status: "completed", completionDelivery: { state, observedByRunId: null } }],
+        subagents: [
+          { id: below, status: "completed", completionDelivery: { state, observedByRunId: null } },
+        ],
       }).state,
       "waiting_for_children",
     );
@@ -273,7 +406,9 @@ it("waits for nested work and retains the report across monitor acknowledgements
     assert.equal(
       delegatedTaskProgress({
         ...projection,
-        subagents: [{ status: "completed", completionDelivery: { state, observedByRunId: null } }],
+        subagents: [
+          { id: below, status: "completed", completionDelivery: { state, observedByRunId: null } },
+        ],
       }).state,
       "result_available",
     );
@@ -472,6 +607,54 @@ describe("a wake reply never replaces the task's report", () => {
   const first = taskRun(1);
   const wake = taskRun(2);
 
+  it("delivers the child’s final plan to the lead once, even with no assistant text", () => {
+    const markdown = "# Plan\n\n1. Write a.txt";
+    const note = reply(first, "Ready for review.");
+    if (note.turnItem.type !== "assistant_message") return assert.fail("Expected a reply");
+    const card = {
+      ...note.turnItem,
+      id: TurnItemId.make("card"),
+      type: "proposed_plan" as const,
+      planId: PlanId.make("proposal"),
+      markdown,
+      streaming: false,
+      ordinal: 2,
+    };
+    const context = { runs: [first], messages: [] };
+    const only = delegatedTaskResult({ messages: [], turnItems: [card] }, first, context);
+    assert.equal(only.text, markdown);
+    assert.equal(only.turnItemId, card.id);
+    const report = delegatedTaskResult(
+      { messages: [note.message], turnItems: [note.turnItem, card] },
+      first,
+      context,
+    );
+    assert.equal(report.text, note.message.text + "\n\n" + markdown);
+    const repeated = reply(first, markdown);
+    assert.equal(
+      delegatedTaskResult(
+        { messages: [repeated.message], turnItems: [card, repeated.turnItem] },
+        first,
+        context,
+      ).text,
+      markdown,
+    );
+    for (const draft of [
+      { ...card, streaming: true },
+      { ...card, runId: wake.id },
+      { ...card, parentItemId: note.turnItem.id },
+    ]) {
+      assert.equal(
+        delegatedTaskResult(
+          { messages: [note.message], turnItems: [note.turnItem, draft] },
+          first,
+          context,
+        ).text,
+        note.message.text,
+      );
+    }
+  });
+
   it("reports the last of two messages that ended in the same millisecond", () => {
     const stored = [first, first].map((target, index) => {
       const { message, turnItem } = reply(target, index === 0 ? "I start now." : "All tests pass.");
@@ -608,6 +791,41 @@ describe("a wake reply never replaces the task's report", () => {
       result.text,
       `Subagent done; nothing to add.\n\nEarlier reply in this task:\n\n${report}`,
     );
+    assert.equal(result.earlierReply?.messageId, records[0]!.message.id);
+  });
+
+  it.each([
+    { name: "two notices in one turn", count: 2, end: first },
+    { name: "one notice followed by a separate wake", count: 1, end: wake },
+  ])("keeps the report through $name", ({ count, end }) => {
+    const records = [report, "Noted.", "Thanks."].slice(0, count + 1).map((text, index) => {
+      const { message, turnItem } = reply(first, text);
+      const messageId = MessageId.make(`part:${index}`);
+      return {
+        message: { ...message, id: messageId, updatedAt: at(index) },
+        turnItem: { ...turnItem, id: TurnItemId.make(`part:${index}`), messageId, ordinal: index },
+      };
+    });
+    const replies = end === wake ? [...records, reply(wake, "Thanks.")] : records;
+    const result = delegatedTaskResult(
+      {
+        messages: replies.map(({ message }) => message),
+        turnItems: replies.map(({ turnItem }) => turnItem),
+      },
+      end,
+      {
+        runs: end === wake ? [first, wake] : [first],
+        messages: [
+          ...Array.from({ length: count }, (_, index) => ({
+            ...wakeMessage(first),
+            id: MessageId.make(`news:${index}`),
+            runId: first.id,
+          })),
+          ...(end === wake ? [wakeMessage(wake)] : []),
+        ],
+      },
+    );
+    assert.equal(result.text, `Thanks.\n\nEarlier reply in this task:\n\n${report}`);
     assert.equal(result.earlierReply?.messageId, records[0]!.message.id);
   });
 

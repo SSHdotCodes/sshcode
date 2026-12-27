@@ -6,6 +6,32 @@ import {
 } from "./secretArguments.ts";
 
 const REDACTED = "[REDACTED]";
+const ESC = String.fromCharCode(0x1b);
+const BEL = String.fromCharCode(0x07);
+const ANSI_ESCAPE_RE = new RegExp(
+  `${ESC}(?:\\[[0-9;?]*[ -/]*[@-~]|\\][^${BEL}${ESC}\\r\\n]*(?:${BEL}|${ESC}\\\\)|[@-Z\\\\-_])`,
+  "g",
+);
+const PGPASS_CODE_EXTS =
+  "ts|tsx|js|jsx|mjs|cjs|py|go|rs|rb|java|kt|swift|c|cc|cpp|h|hpp|cs|php|sh|md|json|ya?ml|toml|xml|html|css|scss|sql|txt|log";
+const PGPASS_RE = new RegExp(
+  `(^|[\\s"'\`+-])((?:localhost|\\*|(?:\\d{1,3}\\.){3}\\d{1,3}|(?:[a-z0-9-]{1,63}\\.)+(?!(?:${PGPASS_CODE_EXTS})\\b)[a-z]{2,}):(?:\\*|[1-9]\\d{2,4}):(?:\\*|[A-Za-z_][A-Za-z0-9_.-]*):(?:\\*|[A-Za-z_][A-Za-z0-9_.@-]*):)(?!\\[REDACTED\\])((?:\\\\:|[^\\s"'\`:])+)(?=$|[\\s"'\`;])`,
+  "gim",
+);
+
+function withAnsiHandled(text: string, hide: (part: string) => string): string {
+  if (!text.includes(ESC)) return hide(text);
+  const plain = text.replace(ANSI_ESCAPE_RE, "");
+  const redacted = hide(plain);
+  if (redacted === plain) return text;
+  const origLines = text.split("\n");
+  const plainLines = plain.split("\n");
+  const redactedLines = redacted.split("\n");
+  if (origLines.length !== redactedLines.length) return redacted;
+  return origLines
+    .map((line, i) => (redactedLines[i] === plainLines[i] ? line : redactedLines[i]!))
+    .join("\n");
+}
 
 const BENIGN_TOKEN_COUNT_RE =
   /^(?:max|min|num|n|total|input|output|prompt|completion|cache|cached|reasoning|context|target|budget|used|remaining|avg|mean)[-_]?tokens?$/i;
@@ -26,7 +52,7 @@ const BENIGN_KEY_ENV_RE =
 // `SECRET_KEY_BASE`, `MY_TOKEN_VALUE` or `--api-key-v2`.
 const SENSITIVE_NAME_RE = new RegExp(
   [
-    "(?:^|[-_.])(?:token|secret|password|passwd|passphrase|api[-_]?keys?|access[-_]?key|account[-_]?key|secret[-_]?key|private[-_]?key|signing[-_]?key|encryption[-_]?key|master[-_]?key|auth[-_]?key|client[-_]?key(?:[-_]?data)?|preshared[-_]?key|session[-_]?key|webhook[-_]?key|license[-_]?key|provision(?:ing)?[-_]?key|service[-_]?key|ssh[-_]?key|tls[-_]?key|ssl[-_]?key|jwt[-_]?key|hmac[-_]?key|app[-_]?key|consumer[-_]?key|credential|credentials|bearer|oauth2?[-_]?bearer|cookie|cookies|dpop|jwt|basic[-_]?auth|authorization|proxy[-_]?authorization)(?:[-_](?:base|value|v?\\d+))?$",
+    "(?:^|[-_.])(?:token|secret|password|passwd|passphrase|pass(?:word|phrase)[-_]?(?:command|cmd)|passcommand|api[-_]?keys?|access[-_]?key|account[-_]?key|secret[-_]?key|private[-_]?key|signing[-_]?key|encryption[-_]?key|master[-_]?key|auth[-_]?key|client[-_]?key(?:[-_]?data)?|preshared[-_]?key|session[-_]?key|webhook[-_]?key|license[-_]?key|provision(?:ing)?[-_]?key|service[-_]?key|ssh[-_]?key|tls[-_]?key|ssl[-_]?key|jwt[-_]?key|hmac[-_]?key|app[-_]?key|consumer[-_]?key|credential|credentials|bearer|oauth2?[-_]?bearer|cookie|cookies|dpop|jwt|basic[-_]?auth|authorization|proxy[-_]?authorization)(?:[-_](?:base|value|v?\\d+))?$",
     // Written as one word: `--authtoken`, `--dbpassword`, `-storepass`.
     "(?:^|[-_.])[a-z0-9]*(?:(?:auth|access|refresh|api|bot|session|client|bearer|user|service)token|(?:db|root|user|admin|store|key|my|new|old|sql|mysql|proxy|http|smtp|ssh|vault|require|master)pass(?:word|wd|phrase)?|clientsecret|appsecret|requirepass|masterauth)$",
     "(?:^|[-_.])(?:db|database|mysql|postgres|pg|redis|mongo|smtp|imap|mail|email|ftp|sftp|ssh|ldap|admin|root|user|login|proxy|http|web|app|api|sudo|store|key|ks|cert|vpn|wifi|rabbitmq|amqp|mqtt|server|registry|docker|git|github|auth)[-_]?(?:pass|pwd|pw)$",
@@ -257,7 +283,8 @@ const redactLines = (block: string) =>
   block.replace(/^(?![+ -]?-{4})([+ -]?).+$/gm, (_line, mark: string) => `${mark}${REDACTED}`);
 
 /** A value after `NAME=`. It ends before a next one: `API_KEY=x,DEBUG=1`. */
-const ASSIGNED_VALUE_RE = /"[^"]*"|'[^']*'|(?:(?!,[A-Za-z_][\w.-]{0,80}=|\\"|<\/)[^\s"'`;)&|])+/y;
+const ASSIGNED_VALUE_RE =
+  /"[^"]*"|'[^']*'|(?:(?!,[A-Za-z_][\w.[\]-]{0,80}=|\\"|<\/)[^\s"'`;)&|])+/y;
 
 /** Where the word of `chars` that ends at `end` begins; -1 when no name can stand there. */
 function nameStart(text: string, end: number, chars: RegExp, before: RegExp): number {
@@ -334,7 +361,7 @@ function redactAssignments(text: string, code: boolean): string {
   let done = 0;
   let unquoted: UnquotedSpan | undefined;
   for (let at = text.indexOf("="); at !== -1; at = text.indexOf("=", at + 1)) {
-    const start = nameStart(text, at, /\w/, /[\s"'`;(&|,{[=.:]/);
+    const start = nameStart(text, at, /[\w-]/, /[\s"'`;(&|,{[=.:]/);
     if (start < done) continue;
     const name = text.slice(start, at);
     if (!isSensitiveEnvName(name)) continue;
@@ -608,6 +635,8 @@ function sanitizeInlineSecrets(text: string, code = false): string {
     )
     .replace(/\b((?:requirepass|masterauth)\s+)[^\s"']+/g, `$1${REDACTED}`)
     .replace(/\b(machine\s+\S+\s+login\s+\S+\s+password\s+)(?:(?!\\")[^\s"'])+/g, `$1${REDACTED}`);
+  // PostgreSQL `.pgpass` entries: `hostname:port:database:username:password`.
+  if (result.includes(":")) result = result.replace(PGPASS_RE, `$1$2${REDACTED}`);
 
   // A secret on its way into another program: `echo SECRET | docker login --password-stdin`.
   if (/\||<<</.test(result))
@@ -871,8 +900,9 @@ function redactSplitHeaderValueTokens(
  * non-secret flags, paths, and subcommands intact for diagnostics.
  */
 export function sanitizeProcessCommand(command: string): string {
+  const plain = command.includes(ESC) ? command.replace(ANSI_ESCAPE_RE, "") : command;
   const shown = hideAlsoInEscapedText(
-    command,
+    plain,
     (text) => redactCommand(namesProgram(text) ? redactWordLists(text) : text, 0),
     sanitizeDiagnosticText,
   );
@@ -1145,8 +1175,9 @@ function redactCommand(command: string, depth: number): string {
     }
 
     // Inline env assignment: `OPENAI_API_KEY=sk-...`, `PGPASSWORD=...`, `MYSQL_PWD=...`, `STRIPE_KEY=...`
+    // Leave comma-separated lists like `A_KEY=x,B_KEY=y` to `redactAssignments` so each pair is handled on its own.
     const envMatch = /^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/.exec(token);
-    if (envMatch && isSensitiveEnvName(envMatch[1]!)) {
+    if (envMatch && !envMatch[2]!.includes(",") && isSensitiveEnvName(envMatch[1]!)) {
       const { quote, inner } = stripOuterQuotes(envMatch[2]!);
       if (isPlainValue(envMatch[1]!, inner)) continue;
       part.value = `${envMatch[1]}=${wrapWithQuote(quote, REDACTED)}`;
@@ -1272,13 +1303,15 @@ export const isSecretField = (name: string, value: string): boolean =>
  */
 export function hideSecretsFromReaders(text: string): string {
   if (text.length < 6) return text;
-  const hide = (part: string) => sanitizeInlineSecrets(redactQuotedCommands(part), true);
-  const hideAll = (part: string) => {
-    const whole = hide(part);
-    if (whole === part || countLines(whole) === countLines(part)) return whole;
-    return part.replace(PEM_PRIVATE_KEY_RE, redactLines).replace(/[^\r\n]+/g, hide);
-  };
-  return hideAlsoInEscapedText(text, hideAll, hideSecretsFromReaders);
+  return withAnsiHandled(text, (input) => {
+    const hide = (part: string) => sanitizeInlineSecrets(redactQuotedCommands(part), true);
+    const hideAll = (part: string) => {
+      const whole = hide(part);
+      if (whole === part || countLines(whole) === countLines(part)) return whole;
+      return part.replace(PEM_PRIVATE_KEY_RE, redactLines).replace(/[^\r\n]+/g, hide);
+    };
+    return hideAlsoInEscapedText(input, hideAll, hideSecretsFromReaders);
+  });
 }
 
 const countLines = (text: string) => text.split("\n").length;
@@ -1412,13 +1445,15 @@ const ASIDE_RE = /"\u{e000}(\d+)\u{e000}"/gu;
  */
 export function sanitizeDiagnosticText(text: string): string {
   if (text.length < 6) return text;
-  // An id or a plain word, as most fields of a log record are.
-  if (!/[\s=:@/,$]/.test(text)) return text.replace(KNOWN_TOKEN_RE, REDACTED);
-  return hideAlsoInEscapedText(
-    text,
-    (part) => sanitizeInlineSecrets(redactQuotedCommands(part)),
-    sanitizeDiagnosticText,
-  );
+  return withAnsiHandled(text, (input) => {
+    // An id or a plain word, as most fields of a log record are.
+    if (!/[\s=:@/,$]/.test(input)) return input.replace(KNOWN_TOKEN_RE, REDACTED);
+    return hideAlsoInEscapedText(
+      input,
+      (part) => sanitizeInlineSecrets(redactQuotedCommands(part)),
+      sanitizeDiagnosticText,
+    );
+  });
 }
 
 /** The same for a log record. Copies only what holds a secret; other values are returned as they came. */

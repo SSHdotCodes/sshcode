@@ -13,9 +13,11 @@ vi.mock("../../state/presentation", async () => {
           [
             "mac",
             {
-              entry: { target: { label: "Mac" } },
+              entry: { target: { _tag: "PrimaryConnectionTarget", label: "Orchard" } },
               connection: { phase: "connected" },
-              serverConfig: { environment: { capabilities: { usagePriceOverrides: true } } },
+              serverConfig: {
+                environment: { label: "Garden", capabilities: { usagePriceOverrides: true } },
+              },
             },
           ],
         ]),
@@ -85,6 +87,10 @@ const clickBeside = () =>
     beside.dispatchEvent(new MouseEvent("mouseup", at));
     beside.dispatchEvent(new MouseEvent("click", at));
   });
+
+it("names the selected computer by its current name before prices are saved", async () => {
+  expect(document.querySelector("#usage-prices-selection")?.textContent).toBe("Garden");
+});
 
 it("keeps typed prices when the click goes beside the window", async () => {
   await type("1.25");

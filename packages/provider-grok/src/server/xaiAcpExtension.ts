@@ -1,4 +1,9 @@
-import type { ProviderUserInputAnswers, UserInputQuestion } from "@t3tools/contracts";
+import type {
+  OrchestrationV2ProviderGoal,
+  OrchestrationV2WorkflowAgent,
+  ProviderUserInputAnswers,
+  UserInputQuestion,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -12,6 +17,7 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 import type {
   AcpAdapterV2CompactionReport,
   AcpAdapterV2ExtensionContext,
+  AcpAdapterV2SubagentUpdate,
 } from "@t3tools/provider-acp/server/adapter";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import type { AcpToolCallState } from "@t3tools/provider-acp/server/runtimeModel";
@@ -60,12 +66,24 @@ const XAiSessionUpdateNotification = Schema.Struct({
     // auto_compact_*, retry_state and hook_annotation
     type: Schema.optional(Schema.Unknown),
     tokens_used: Schema.optional(Schema.Unknown),
+    context_window: Schema.optional(Schema.Unknown),
     tokens_before: Schema.optional(Schema.Unknown),
     tokens_after: Schema.optional(Schema.Unknown),
     attempt: Schema.optional(Schema.Unknown),
     max_retries: Schema.optional(Schema.Unknown),
     reason: Schema.optional(Schema.Unknown),
     message: Schema.optional(Schema.Unknown),
+    // goal_updated, with `status` and `tokens_used`
+    objective: Schema.optional(Schema.Unknown),
+    token_budget: Schema.optional(Schema.Unknown),
+    elapsed_ms: Schema.optional(Schema.Unknown),
+    // workflow_updated, with `status` and `objective`
+    run_id: Schema.optional(Schema.Unknown),
+    name: Schema.optional(Schema.Unknown),
+    phases: Schema.optional(Schema.Unknown),
+    agents: Schema.optional(Schema.Unknown),
+    pause_message: Schema.optional(Schema.Unknown),
+    result_summary: Schema.optional(Schema.Unknown),
   }),
   _meta: Schema.optional(Schema.Unknown),
 });
@@ -122,12 +140,15 @@ export function isXAiTaskCompletedWakeNotification(
 }
 
 /**
- * Turns Grok opens itself with something to say: a report on finished work, or the answer to
- * a message steered in after a turn's last step. Its turns on monitor events are not among them.
+ * Turns Grok opens itself with something to say: a report on finished work, the next round on a
+ * goal, a plan answered after a restart, or the answer to a message steered in after a turn's last
+ * step. Its turns on monitor events (`notifications-<id>`) are not among them.
  */
 const isWakeReportPromptId = (promptId: unknown): boolean =>
   typeof promptId === "string" &&
-  /^(?:(?:task|subagent|workflow)-completed|interject-fallback)-/u.test(promptId);
+  /^(?:(?:task|subagent|workflow)-completed|interject-fallback|goal-summary|goal-classifier-nudge|notifications-goal|plan-resume)-/u.test(
+    promptId,
+  );
 
 export function isXAiWakeReportNotification(
   notification: EffectAcpSchema.SessionNotification,
@@ -704,6 +725,115 @@ const textOrUndefined = (value: unknown) => (typeof value === "string" ? value :
 const positiveCount = (value: unknown) =>
   typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 
+/** Grok names why it paused (`user_paused`, `infra_paused`, …). */
+const xAiGoalStatus = (status: string | undefined) =>
+  status?.endsWith("paused") || status === "interrupted"
+    ? "paused"
+    : status === "active" ||
+        status === "blocked" ||
+        status === "budget_limited" ||
+        status === "complete"
+      ? status
+      : undefined;
+
+/** Undefined for an update that is not about the goal, null for a goal that is gone. */
+export function xAiGoalReport({
+  update,
+}: XAiSessionUpdateNotification): OrchestrationV2ProviderGoal | null | undefined {
+  if (update.sessionUpdate !== "goal_updated") return undefined;
+  if (update.status === "cleared") return null;
+  const objective = textOrUndefined(update.objective)?.trim();
+  const status = xAiGoalStatus(update.status);
+  if (!objective || status === undefined) return undefined;
+  const tokensUsed = positiveCount(update.tokens_used);
+  const tokenBudget = positiveCount(update.token_budget);
+  const elapsed = positiveCount(update.elapsed_ms);
+  return {
+    objective,
+    status,
+    ...(tokensUsed === undefined ? {} : { tokensUsed }),
+    ...(tokenBudget === undefined ? {} : { tokenBudget }),
+    ...(elapsed === undefined ? {} : { timeUsedSeconds: Math.floor(elapsed / 1000) }),
+  };
+}
+
+const XAI_WORKFLOW_AGENT_STATES: Record<string, OrchestrationV2WorkflowAgent["state"]> = {
+  starting: "queued",
+  running: "running",
+  done: "completed",
+  completed: "completed",
+  failed: "failed",
+  cancelled: "failed",
+};
+
+const XAI_WORKFLOW_STATUSES: Record<string, AcpAdapterV2SubagentUpdate["status"]> = {
+  active: "running",
+  complete: "completed",
+  failed: "failed",
+  cancelled: "cancelled",
+};
+
+/** Undefined for an update that is not about a workflow. */
+export function xAiWorkflowReport({
+  update,
+}: XAiSessionUpdateNotification): AcpAdapterV2SubagentUpdate | undefined {
+  if (update.sessionUpdate !== "workflow_updated") return undefined;
+  const runId = nonEmptyString(update.run_id);
+  const name = nonEmptyString(update.name);
+  if (runId === undefined || name === undefined) return undefined;
+  const phases = (Array.isArray(update.phases) ? update.phases : []).flatMap((entry, index) => {
+    const title = nonEmptyString(unknownRecord(entry)?.title);
+    return title === undefined ? [] : [{ index, title }];
+  });
+  const agents = (Array.isArray(update.agents) ? update.agents : []).flatMap(
+    (entry, index): ReadonlyArray<OrchestrationV2WorkflowAgent> => {
+      const agent = unknownRecord(entry);
+      const label = nonEmptyString(agent?.label);
+      if (label === undefined) return [];
+      const agentId = nonEmptyString(agent?.agent_id);
+      const phase = phases.find((candidate) => candidate.title === agent?.phase);
+      const model = nonEmptyString(agent?.model);
+      const totalTokens = positiveCount(agent?.tokens_used);
+      const durationMs = positiveCount(agent?.duration_ms);
+      return [
+        {
+          index,
+          label,
+          state: XAI_WORKFLOW_AGENT_STATES[nonEmptyString(agent?.state) ?? ""] ?? "running",
+          ...(agentId === undefined ? {} : { agentId }),
+          ...(phase === undefined ? {} : { phaseIndex: phase.index, phaseTitle: phase.title }),
+          ...(model === undefined ? {} : { model }),
+          ...(totalTokens === undefined ? {} : { totalTokens }),
+          ...(durationMs === undefined ? {} : { durationMs }),
+        },
+      ];
+    },
+  );
+  const durationMs = positiveCount(update.elapsed_ms);
+  return {
+    nativeTaskId: runId,
+    title: name,
+    prompt: nonEmptyString(update.objective) ?? name,
+    model: null,
+    // The rest are ways to pause; it goes on after `/workflow resume`.
+    status: XAI_WORKFLOW_STATUSES[update.status ?? ""] ?? "idle",
+    childSessionId: null,
+    result: nonEmptyString(update.result_summary) ?? nonEmptyString(update.pause_message) ?? null,
+    workflow: { name, phases, agents, ...(durationMs === undefined ? {} : { durationMs }) },
+  };
+}
+
+/**
+ * Grok answers `/deep-research`, `/workflow` and a saved workflow's name without a model, so the
+ * reply counts no tokens. So does it for a few commands that start nothing.
+ */
+export const xAiReplyStartsWork = (
+  text: string,
+  response: EffectAcpSchema.PromptResponse,
+): boolean =>
+  response._meta?.usage === undefined &&
+  /^\s*\/(?!(?:compact|context|feedback|goal|session-info)\b)/u.test(text);
+
 /** Null for an update that is not about Grok shortening its own context. */
 export function xAiCompactionReport(
   notification: XAiSessionUpdateNotification,
@@ -712,10 +842,12 @@ export function xAiCompactionReport(
   switch (update.sessionUpdate) {
     case "auto_compact_started": {
       const beforeTokens = positiveCount(update.tokens_used);
+      const contextWindow = positiveCount(update.context_window);
       return {
         sessionId,
         status: "running",
         ...(beforeTokens === undefined ? {} : { beforeTokens }),
+        ...(contextWindow === undefined ? {} : { contextWindow }),
       };
     }
     case "auto_compact_completed": {
@@ -758,8 +890,10 @@ export const registerXAiSessionUpdates = (
     | "endReply"
     | "finishSubagent"
     | "reportCompaction"
+    | "reportGoal"
     | "reportNotice"
     | "reportProviderRetry"
+    | "reportWorkflow"
   > & {
     readonly runtime: Pick<AcpSessionRuntime.AcpSessionRuntime["Service"], "handleExtNotification">;
   },
@@ -776,6 +910,11 @@ export const registerXAiSessionUpdates = (
           if (finished !== null) return context.finishSubagent(finished);
           const compaction = xAiCompactionReport(notification);
           if (compaction !== null) return context.reportCompaction(compaction);
+          const goal = xAiGoalReport(notification);
+          if (goal !== undefined) return context.reportGoal({ sessionId, goal });
+          const workflow = xAiWorkflowReport(notification);
+          if (workflow !== undefined)
+            return context.reportWorkflow({ sessionId, update: workflow });
           if (update.sessionUpdate === "retry_state" && update.type === "retrying") {
             const attempt = positiveCount(update.attempt);
             const maxAttempts = positiveCount(update.max_retries);
@@ -939,7 +1078,11 @@ export function normalizeXAiAcpToolCallState(incoming: AcpToolCallState): AcpToo
       .map((key) => rawOutput?.[key])
       .find((value) => typeof value === "number" && Number.isInteger(value));
     if (typeof exitCode === "number") {
-      if (exitCode === 0 && (xAiToolOutputText(withTitle)?.trim().length ?? 0) === 0) {
+      // Older Grok acknowledges a permission this way before the command runs. A finished
+      // command always names its output, also when it printed nothing.
+      const namesOutput =
+        rawOutput?.output !== undefined || rawOutput?.output_for_prompt !== undefined;
+      if (exitCode === 0 && !namesOutput && !xAiToolOutputText(withTitle)?.trim()) {
         return { ...withTitle, status: "inProgress" };
       }
       return {
@@ -1421,9 +1564,15 @@ export const XAiExitPlanModeRequest = Schema.Union([
 type XAiExitPlanModeRequestParams = typeof XAiExitPlanModeParams.Type;
 type XAiExitPlanModeRequest = typeof XAiExitPlanModeRequest.Type;
 
-function unwrapExitPlanModeParams(params: XAiExitPlanModeRequest): XAiExitPlanModeRequestParams {
+export function unwrapExitPlanModeParams(
+  params: XAiExitPlanModeRequest,
+): XAiExitPlanModeRequestParams {
   return "params" in params ? params.params : params;
 }
+
+/** The call that hands in a plan, which the chat shows as a plan card. */
+export const isXAiPlanHandIn = (toolCall: AcpToolCallState): boolean =>
+  toolCall.data.name === "exit_plan_mode" || /^CreatePlan\b/u.test(toolCall.title ?? "");
 
 /** Empty-state copy when Grok exits plan mode without a plan file. */
 export const XAI_EMPTY_PLAN_MARKDOWN =
@@ -1434,7 +1583,11 @@ export function extractXAiExitPlanMarkdown(
   fallback?: string | null,
 ): string {
   const content = unwrapExitPlanModeParams(params).planContent;
-  const fromRequest = typeof content === "string" ? trimmed(content) : undefined;
+  // Grok 2 repeats the plan's name and to-dos as front matter.
+  const fromRequest =
+    typeof content === "string"
+      ? trimmed(content.replace(/^---\r?\n[\w-]+:[\s\S]*?\r?\n---\r?\n/u, ""))
+      : undefined;
   if (fromRequest) {
     return fromRequest;
   }
@@ -1445,25 +1598,15 @@ export function extractXAiExitPlanMarkdown(
   return XAI_EMPTY_PLAN_MARKDOWN;
 }
 
-export type XAiExitPlanModeOutcome = "approved" | "abandoned" | "request_changes";
-
-export interface XAiExitPlanModeResponse {
-  readonly outcome: XAiExitPlanModeOutcome;
-  readonly feedback?: string;
-}
-
 /**
- * Client captured the plan for T3's proposed-plan card. Abandon the native
- * Grok plan-approval gate so the turn unblocks; the user implements via T3 UI.
+ * The chat shows the plan as a card, and the person answers it in their next message. `abandoned`
+ * would tell Grok that they dropped the plan, and it drops this text.
  */
-export function makeXAiExitPlanModeCapturedResponse(feedback?: string): XAiExitPlanModeResponse {
-  return {
-    outcome: "abandoned",
-    feedback:
-      feedback ??
-      "The client captured your proposed plan. Stop here and wait for the user's feedback or implementation request in a later turn.",
-  };
-}
+export const XAI_PLAN_TAKEN = {
+  outcome: "cancelled",
+  feedback:
+    "No changes yet: I can see the plan and am reading it. End your turn; I answer in my next message.",
+} as const;
 
 function normalizeFsPath(value: string): string {
   return value.trim().replace(/\\/g, "/").replace(/\/+$/, "");
@@ -1551,6 +1694,15 @@ export function isGrokPlanMarkdownPath(
   return (
     win32 ? CASE_INSENSITIVE_CANONICAL_HOME_GROK_SESSION_PATH : CANONICAL_HOME_GROK_SESSION_PATH
   ).test(haystack);
+}
+
+/** Whether a tool call writes Grok's session plan file, which the chat shows as a plan card. */
+export function writesGrokPlanFile(toolCall: AcpToolCallState, host: GrokPlanPathHost): boolean {
+  const input = unknownRecord(toolCall.data.rawInput);
+  return (
+    [input?.content, input?.new_string].some((text) => typeof text === "string") &&
+    isGrokPlanMarkdownPath(nonEmptyString(input?.file_path ?? input?.path), host)
+  );
 }
 
 /**

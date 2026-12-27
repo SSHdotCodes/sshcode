@@ -157,7 +157,11 @@ describe("first screen shell cache", () => {
 
   it("counts an actionable plan in the machine chip before and after hydration", () => {
     const environmentId = EnvironmentId.make("plans");
-    const planChat = { ...v2ThreadShell, hasActionableProposedPlan: true };
+    const planChat = {
+      ...v2ThreadShell,
+      hasActionableProposedPlan: true,
+      interactionMode: "plan" as const,
+    };
     const preview = firstScreenShellSnapshot(
       { ...v2ShellSnapshot, threads: [planChat] },
       environmentId,

@@ -30,7 +30,7 @@ export function applyNotificationBadge(
         if (!window.isDestroyed()) {
           window.setOverlayIcon(
             overlay?.isEmpty() ? null : overlay,
-            count > 0 ? `${count} chats with new notifications` : "",
+            count > 0 ? `${count} ${count === 1 ? "chat" : "chats"} with new notifications` : "",
           );
         }
       }

@@ -46,13 +46,14 @@ vi.mock("../state/environments", () => ({
 vi.mock("../state/notificationRequests", () => ({ notificationThreadProjection: "load" }));
 vi.mock("../state/threads", () => ({
   botThreadIdsAtom: (id: string) => [id, "bots"],
-  environmentThreadShells: { pendingSubagentRequestsAtom: (id: string) => [id, "requests"] },
+  environmentThreadShells: { subagentAlertSourcesAtom: (id: string) => [id, "requests"] },
   threadFamilies: { snapshotAtom: (id: string) => [id, "snapshot"] },
   threadEnvironment: {},
 }));
 vi.mock("../state/use-atom-command", () => ({ useAtomCommand: () => state.loadProjection }));
 vi.mock("../state/use-orchestration-command", () => ({ useOrchestrationCommand: () => vi.fn() }));
 vi.mock("../hooks/useSettings", () => ({
+  useClientSettingsHydrated: () => true,
   useClientSettings: (
     select: (settings: { notificationMode: string; inAppNotificationsEnabled: boolean }) => unknown,
   ) => select({ notificationMode: state.mode, inAppNotificationsEnabled: state.inApp }),
@@ -609,7 +610,7 @@ it("retracts the alert and badge when a question is answered or a chat is read e
   expect(state.badge).toHaveBeenLastCalledWith(0);
 });
 
-it.each(["snoozed", "archived", "deleted"] as const)(
+it.each(["snoozed", "archived", "deleted", "settled"] as const)(
   "retracts the alert and badge when a chat is %s",
   async (action) => {
     enableNative();
@@ -627,7 +628,9 @@ it.each(["snoozed", "archived", "deleted"] as const)(
       const { snapshot: oneSnapshot }: ReturnType<typeof shell> = state.shells.get("one");
       const threads = Option.getOrThrow(oneSnapshot).threads.map((chat) => ({
         ...chat,
-        snoozedUntil: DateTime.makeUnsafe(Date.now() + 60 * 60_000),
+        ...(action === "settled"
+          ? { settledOverride: "settled", settledAt: DateTime.makeUnsafe("2026-09-13T08:05:00Z") }
+          : { snoozedUntil: DateTime.makeUnsafe(Date.now() + 60 * 60_000) }),
       }));
       state.shells.set("one", { status: "live", snapshot: Option.some({ threads }) });
     }

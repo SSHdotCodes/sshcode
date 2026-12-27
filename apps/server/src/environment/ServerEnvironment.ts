@@ -253,6 +253,7 @@ export const make = Effect.gen(function* () {
       environmentThemes: true,
       usageLimitSources: true,
       usageContributors: true,
+      wrapped: true,
       threadCatchUp: true,
       usagePriceOverrides: true,
       usageModelAliases: true,

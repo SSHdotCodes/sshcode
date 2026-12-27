@@ -63,9 +63,11 @@ export class AcpRegistryRuntimeCoordinator extends Context.Service<
     readonly publishAvailableCommands: (
       instanceId: ProviderInstanceId,
       commands: AcpRegistryAvailableCommands,
+      sessionId?: string,
     ) => Effect.Effect<void>;
     readonly getAvailableCommands: (
       instanceId: ProviderInstanceId,
+      sessionId?: string,
     ) => Effect.Effect<Option.Option<AcpRegistryAvailableCommands>>;
     readonly watchAvailableCommands: (
       instanceId: ProviderInstanceId,
@@ -106,7 +108,15 @@ const make = Effect.gen(function* () {
   const activeForegroundCounts = yield* Ref.make(new Map<string, number>());
   const availableCommandsUpdates = yield* PubSub.unbounded<AvailableCommandsUpdate>();
   const availableCommandsByInstance = yield* Ref.make(
-    new Map<ProviderInstanceId, AcpRegistryAvailableCommands>(),
+    new Map<
+      ProviderInstanceId,
+      {
+        commands: AcpRegistryAvailableCommands;
+        sessionId: string | undefined;
+        /** What the last probe saw. It holds for every session of the instance. */
+        probed: AcpRegistryAvailableCommands | undefined;
+      }
+    >(),
   );
   const liveConfigurationUpdates = yield* PubSub.unbounded<LiveConfigurationUpdate>();
   const liveConfigurationByInstance = yield* Ref.make(
@@ -186,10 +196,11 @@ const make = Effect.gen(function* () {
       });
 
   const publishAvailableCommands: AcpRegistryRuntimeCoordinator["Service"]["publishAvailableCommands"] =
-    (instanceId, commands) =>
+    (instanceId, commands, sessionId) =>
       Ref.update(availableCommandsByInstance, (current) => {
         const next = new Map(current);
-        next.set(instanceId, commands);
+        const probed = sessionId === undefined ? commands : current.get(instanceId)?.probed;
+        next.set(instanceId, { commands, sessionId, probed });
         return next;
       }).pipe(
         Effect.andThen(
@@ -202,9 +213,14 @@ const make = Effect.gen(function* () {
       );
 
   const getAvailableCommands: AcpRegistryRuntimeCoordinator["Service"]["getAvailableCommands"] =
-    Effect.fn("AcpRegistryRuntimeCoordinator.getAvailableCommands")(function* (instanceId) {
-      return Option.fromNullishOr((yield* Ref.get(availableCommandsByInstance)).get(instanceId));
-    });
+    Effect.fn("AcpRegistryRuntimeCoordinator.getAvailableCommands")(
+      function* (instanceId, sessionId) {
+        const last = (yield* Ref.get(availableCommandsByInstance)).get(instanceId);
+        // Probes speak for the instance. A live session can only speak for itself.
+        const own = sessionId === undefined || last?.sessionId === sessionId;
+        return Option.fromNullishOr(own ? last?.commands : last?.probed);
+      },
+    );
 
   const watchAvailableCommands: AcpRegistryRuntimeCoordinator["Service"]["watchAvailableCommands"] =
     (instanceId, onUpdate) =>

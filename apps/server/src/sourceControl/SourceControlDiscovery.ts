@@ -1,5 +1,8 @@
 import {
+  type SourceControlDiscoveryInput,
   type SourceControlDiscoveryResult,
+  type SourceControlProviderDiscoveryItem,
+  type SourceControlProviderKind,
   type VcsDiscoveryItem,
   type VcsDriverKind,
 } from "@t3tools/contracts";
@@ -8,8 +11,8 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Ref from "effect/Ref";
 
+import { BUILT_IN_SOURCE_CONTROL_KINDS } from "./builtInDrivers.ts";
 import * as ServerConfig from "../config.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { detailFromCause, firstNonEmptyLine } from "@t3tools/source-control-core/server/discovery";
@@ -63,6 +66,9 @@ export class SourceControlDiscovery extends Context.Service<
   SourceControlDiscovery,
   {
     readonly discover: Effect.Effect<SourceControlDiscoveryResult>;
+    readonly scan: (
+      input: SourceControlDiscoveryInput,
+    ) => Effect.Effect<SourceControlDiscoveryResult>;
     readonly cached: Effect.Effect<SourceControlDiscoveryResult | null>;
   }
 >()("t3/sourceControl/SourceControlDiscovery") {}
@@ -73,7 +79,26 @@ export const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
   const process = yield* VcsProcess.VcsProcess;
   const sourceControlProviders = yield* SourceControlProviderRegistry.SourceControlProviderRegistry;
-  const cached = yield* Ref.make<SourceControlDiscoveryResult | null>(null);
+  // Snapshot readers need a complete inventory even when Settings checks
+  // tools separately. Replace each row as it answers, in registry order.
+  const systems = new Map<VcsDriverKind, VcsDiscoveryItem>();
+  const providers = new Map<SourceControlProviderKind, SourceControlProviderDiscoveryItem>();
+  const remember = (result: SourceControlDiscoveryResult) =>
+    Effect.sync(() => {
+      for (const item of result.versionControlSystems) systems.set(item.kind, item);
+      for (const item of result.sourceControlProviders) providers.set(item.kind, item);
+      return result;
+    });
+  const cached = Effect.sync(() => {
+    const versionControlSystems = VCS_PROBES.flatMap(({ kind }) => systems.get(kind) ?? []);
+    const sourceControlProviders = BUILT_IN_SOURCE_CONTROL_KINDS.flatMap(
+      (kind) => providers.get(kind) ?? [],
+    );
+    return versionControlSystems.length === VCS_PROBES.length &&
+      sourceControlProviders.length === BUILT_IN_SOURCE_CONTROL_KINDS.length
+      ? { versionControlSystems, sourceControlProviders }
+      : null;
+  });
 
   const probe = <Kind extends VcsDriverKind>(
     input: DiscoveryProbe & { readonly kind: Kind },
@@ -134,25 +159,54 @@ export const make = Effect.gen(function* () {
       );
   };
 
-  return SourceControlDiscovery.of({
-    cached: Ref.get(cached),
-    discover: Effect.all({
+  const vcsProbes = VCS_PROBES.map((entry) => ({
+    kind: entry.kind,
+    run: probe(
+      entry.kind === "git" && platform === "darwin"
+        ? { ...entry, installHint: "Run `xcode-select --install` in Terminal to install Git." }
+        : entry,
+    ),
+  }));
+  const discover = Effect.all(
+    {
       versionControlSystems: Effect.all(
-        VCS_PROBES.map((entry) =>
-          probe(
-            entry.kind === "git" && platform === "darwin"
-              ? {
-                  ...entry,
-                  installHint: "Run `xcode-select --install` in Terminal to install Git.",
-                }
-              : entry,
-          ),
-        ) as ReadonlyArray<Effect.Effect<VcsDiscoveryItem>>,
+        vcsProbes.map((entry) => entry.run),
         { concurrency: "unbounded" },
       ),
       sourceControlProviders: sourceControlProviders.discover,
-    }).pipe(Effect.tap((result) => Ref.set(cached, result))),
+    },
+    { concurrency: "unbounded" },
+  ).pipe(Effect.flatMap(remember));
+
+  const scan: SourceControlDiscovery["Service"]["scan"] = Effect.fnUntraced(function* ({ probe }) {
+    if (probe === undefined) return yield* discover;
+    if (probe === "list") {
+      return {
+        probes: [
+          ...vcsProbes.map(({ kind }) => ({ vcs: kind })),
+          ...BUILT_IN_SOURCE_CONTROL_KINDS.map((provider) => ({ provider })),
+        ],
+        versionControlSystems: [],
+        sourceControlProviders: [],
+      };
+    }
+    if ("vcs" in probe) {
+      const entry = vcsProbes.find(({ kind }) => kind === probe.vcs);
+      return yield* remember({
+        versionControlSystems: entry ? [yield* entry.run] : [],
+        sourceControlProviders: [],
+      });
+    }
+    const host = yield* (
+      sourceControlProviders.discoverProvider?.(probe.provider) ?? Effect.undefined
+    );
+    return yield* remember({
+      versionControlSystems: [],
+      sourceControlProviders: host ? [host] : [],
+    });
   });
+
+  return SourceControlDiscovery.of({ cached, discover, scan });
 });
 
 export const layer = Layer.effect(SourceControlDiscovery, make);

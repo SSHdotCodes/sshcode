@@ -33,6 +33,7 @@ import {
   type NeedsYouEnvironment,
 } from "./needsYou.ts";
 import { selectHappeningNow } from "./newChatDashboard.ts";
+import { overviewDigestByEnvironment } from "./overviewDigest.ts";
 import { overviewAttention } from "./overviewWork.ts";
 import { chatNeedsYou } from "./state/chatOrder.ts";
 import { presentThreadShell, type EnvironmentThreadShell } from "./state/models.ts";
@@ -204,7 +205,7 @@ describe("needs you rows", () => {
     const rows = buildNeedsYouRows(
       [
         env({
-          shells: [shell("a"), shell("b", failed(30))],
+          shells: [shell("a", { interactionMode: "plan" }), shell("b", failed(30))],
           items: [
             item({ kind: "plan", id: "plan:1", at: at(50), text: "Plan" }),
             item({ kind: "approval", id: "request:new", at: at(5), responseCapability: "live" }),
@@ -391,6 +392,51 @@ describe("needs you rows", () => {
       openThreadId: "lead",
     });
     expect(row?.actions.map((action) => action.label)).toEqual(["Open"]);
+  });
+
+  it("omits a leftover question on a finished local subagent, matching the sidebar", () => {
+    const finishedLocal = subagent("child-done", "lead", {
+      forkedFrom: { type: "node" } as never,
+      latestRun: {
+        runId: RunId.make("run-child"),
+        status: "completed",
+        requestedAt: iso(10),
+        startedAt: iso(10),
+        completedAt: iso(5),
+        assistantMessageId: null,
+      },
+      runtime: {
+        providerName: "codex",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        status: "completed",
+        activeRunId: null,
+        lastError: null,
+        lastErrorClass: null,
+        usageLimitResetAt: null,
+        updatedAt: iso(5),
+      },
+    });
+    const finishedRemote = subagent("child-remote", "lead", {
+      lineage: {
+        rootThreadId: ThreadId.make("lead"),
+        parentThreadId: ThreadId.make("lead"),
+        parentEnvironmentId: tower,
+        relationshipToParent: "subagent",
+      },
+      latestRun: finishedLocal.latestRun,
+      runtime: finishedLocal.runtime,
+    });
+    const rows = needsYouEnvironmentRows(
+      env({
+        shells: [shell("lead"), finishedLocal, finishedRemote],
+        items: [
+          { ...question(2), id: "request:q-local", threadId: finishedLocal.id },
+          { ...question(2), id: "request:q-remote", threadId: finishedRemote.id },
+        ],
+      }),
+      now,
+    );
+    expect(rows.map((row) => row.threadId)).toEqual([finishedRemote.id]);
   });
 
   it("lists a failure until the chat is opened; Retry only for a limit that has reset", () => {
@@ -629,6 +675,62 @@ describe("needs you rows", () => {
     ]);
   });
 
+  it("drops cached stops after a visit elsewhere or a new run", () => {
+    const items = [
+      item({ kind: "monitor-died", id: "monitor:1" }),
+      item({ kind: "restart-stopped", id: "restart:1", runId: RunId.make("run-1") }),
+    ];
+    const list = (chat: EnvironmentThreadShell) =>
+      needsYouEnvironmentRows(env({ shells: [chat], items }), now).map((row) => row.kind);
+    const chat = shell("a", { latestRun: { ...failed(10).latestRun, status: "interrupted" } });
+    expect(list(chat)).toEqual(["monitor-died", "restart-stopped"]);
+    expect(list({ ...chat, settledOverride: "settled", settledAt: iso(1) })).toEqual([]);
+    expect(list({ ...chat, lastVisitedAt: iso(10) })).toEqual([]);
+    expect(
+      list({ ...chat, latestRun: { ...chat.latestRun!, runId: RunId.make("run-2") } }),
+    ).toEqual(["monitor-died"]);
+  });
+
+  it("keeps a chat's current work and results visible beside older monitor and schedule failures", () => {
+    const chat = presentThreadShell(mac, {
+      ...v2ThreadShell,
+      id: ThreadId.make("a"),
+      latestRunId: RunId.make("run"),
+      status: "completed",
+      latestRunCompletedAt: at(2),
+    });
+    const running = presentThreadShell(mac, {
+      ...v2ThreadShell,
+      id: ThreadId.make("b"),
+      latestRunId: RunId.make("active"),
+      status: "running",
+      activeRunId: RunId.make("active"),
+      updatedAt: at(1),
+    });
+    const shells = [chat, running];
+    const rows = needsYouEnvironmentRows(
+      env({
+        shells,
+        items: [item({ kind: "monitor-died", id: "monitor:1" })],
+        scheduledTasks: [
+          {
+            id: ScheduledTaskId.make("report"),
+            threadId: running.id,
+            title: "Weekly report",
+            enabled: true,
+            lastRunStatus: "failed",
+            lastRunAt: iso(30),
+          } as ScheduledTask,
+        ],
+      }),
+      now,
+    );
+    expect(rows.map((row) => row.kind)).toEqual(["monitor-died", "scheduled-task"]);
+    const digest = overviewDigestByEnvironment(shells, rows, now - 3600000, now);
+    expect(digest.finished.map((row) => row.shell.id)).toEqual(["a"]);
+    expect(digest.working.map((row) => row.shell.id)).toEqual(["b"]);
+  });
+
   it("tells once of a schedule that turned itself off, not of one the person paused", () => {
     const task = {
       id: ScheduledTaskId.make("gone"),
@@ -692,8 +794,74 @@ describe("needs you rows", () => {
     ).toEqual([]);
   });
 
+  it("keeps a question in Needs you when the list is unavailable, without guessing answers", () => {
+    const requestId = RuntimeRequestId.make("q2");
+    const waiting = presentThreadShell(mac, {
+      ...v2ThreadShell,
+      id: ThreadId.make("a"),
+      status: "running",
+      activeRunId: RunId.make("run"),
+      pendingRuntimeRequest: { id: requestId, kind: "user_input", createdAt: at(10) },
+    });
+    const shells = [waiting];
+    const list = (items: NeedsYouEnvironment["items"]) =>
+      needsYouEnvironmentRows(env({ shells, items }), now);
+    const fallback = list(null);
+    expect(fallback).toMatchObject([
+      { kind: "question", openThreadId: "a", since: now - 600000, actions: [{ type: "open" }] },
+    ]);
+    expect(list([])).toEqual(fallback);
+    expect(overviewDigestByEnvironment(shells, fallback, now - 3600000, now).working).toEqual([]);
+    const full = list([question(2)]);
+    expect(full).toHaveLength(1);
+    expect(full[0]?.key).toBe(fallback[0]?.key);
+    expect(needsYouButtons(full[0]!)).toHaveLength(2);
+    expect(withoutResolved(fallback, new Set([full[0]!.key]))).toEqual([]);
+  });
+
+  it("keeps missing approvals and key requests distinct and skips internal work", () => {
+    const pending = (
+      id: string,
+      kind: "command" | "user_input" | "dynamic_tool_call" | "auth_refresh",
+    ) =>
+      presentThreadShell(mac, {
+        ...v2ThreadShell,
+        id: ThreadId.make(id),
+        pendingRuntimeRequest: { id: RuntimeRequestId.make(id), kind, createdAt: at(4) },
+      });
+    const shells = [
+      pending("first", "command"),
+      pending("turn-item:secret-request:api-key:second", "user_input"),
+      pending("third", "dynamic_tool_call"),
+      pending("fourth", "auth_refresh"),
+    ];
+    const rows = needsYouEnvironmentRows(env({ shells, items: null }), now);
+    expect(rows.map(needsYouKindLabel)).toEqual(["Approval", "API key"]);
+    expect(rows.flatMap(needsYouButtons)).toEqual([]);
+  });
+
+  it("offers an active plan only in Plan mode, even while the server list catches up", () => {
+    const plan = item({ kind: "plan", id: "plan:1", threadId: v2ThreadShell.id });
+    for (const interactionMode of ["default", "plan"] as const) {
+      const chat = presentThreadShell(mac, {
+        ...v2ThreadShell,
+        interactionMode,
+        hasActionableProposedPlan: true,
+      });
+      const expected = interactionMode === "plan";
+      expect(chatNeedsYou(chat, undefined, now)).toBe(expected);
+      expect(needsYouPlanThreadIds([chat])).toEqual(expected ? [chat.id] : []);
+      for (const items of [null, [plan]]) {
+        const rows = needsYouEnvironmentRows(env({ shells: [chat], items }), now);
+        expect(rows.map((row) => row.kind)).toEqual(expected ? ["plan"] : []);
+      }
+    }
+  });
+
   it("shows a plan from the shell when the server list is behind or missing", () => {
-    const planShell = shell("a", { hasActionableProposedPlan: true });
+    const planShell = shell("a", { interactionMode: "plan", hasActionableProposedPlan: true });
+    const unavailable = needsYouEnvironmentRows(env({ shells: [planShell], items: null }), now);
+    expect(unavailable.map((row) => row.kind)).toEqual(["plan"]);
     const fromShell = needsYouEnvironmentRows(env({ shells: [planShell], items: [] }), now);
     expect(fromShell.map((row) => [row.kind, row.text])).toEqual([["plan", "Ready to review"]]);
     const listed = needsYouEnvironmentRows(
@@ -723,15 +891,40 @@ describe("needs you rows", () => {
     expect(withoutResolved(rows, new Set())).toBe(rows);
   });
 
+  it("takes settled work out of Needs you but keeps a subagent's live approval", () => {
+    const settled = { settledOverride: "settled" as const, settledAt: iso(1) };
+    const leads = [
+      shell("failed", { ...failed(30), ...settled }),
+      shell("plan", { interactionMode: "plan", hasActionableProposedPlan: true, ...settled }),
+      shell("lead", { pendingSubagentRequest: "approval", ...settled }),
+    ];
+    const chats = [...leads, subagent("child", "lead", { hasPendingApprovals: true })];
+    const items = [
+      item({ kind: "plan", id: "plan:1", threadId: ThreadId.make("plan") }),
+      item({ kind: "approval", id: "approval:1", threadId: ThreadId.make("child") }),
+    ];
+    const rows = buildNeedsYouRows([env({ shells: chats, items })], now);
+    expect(rows.map((row) => row.threadId)).toEqual(["child"]);
+    expect(needsYouPlanThreadIds(chats)).toEqual([]);
+    expect(
+      leads.filter((chat) => chatNeedsYou(chat, undefined, now)).map((chat) => chat.id),
+    ).toEqual(["lead"]);
+    expect(selectHappeningNow(chats, { now, connectionPhase: () => "connected" }).needsYou).toBe(1);
+  });
+
   it("leads Overview with the chats every other place counts as needing you", () => {
     const running = { ...failed(0).runtime, status: "running" as const, lastError: null };
     const chats = [
       shell("question", { hasPendingUserInput: true, runtime: running }),
-      shell("plan", { hasActionableProposedPlan: true }),
+      shell("plan", { interactionMode: "plan", hasActionableProposedPlan: true }),
       shell("failed", failed(30)),
       // None of these: opened since, at work again on its plan, put away, only finished.
       shell("failed-opened", { ...failed(30), lastVisitedAt: iso(5) }),
-      shell("plan-replanning", { hasActionableProposedPlan: true, runtime: running }),
+      shell("plan-replanning", {
+        interactionMode: "plan",
+        hasActionableProposedPlan: true,
+        runtime: running,
+      }),
       shell("snoozed", { hasPendingApprovals: true, snoozedUntil: iso(-60) }),
       shell("finished"),
       subagent("failed-subagent", "finished", failed(30)),
@@ -872,6 +1065,12 @@ describe("Link pause row actions", () => {
   it("shows the pause text alone and other rows after their kind", () => {
     expect(needsYouDetailText(row!)).toBe("Paused after 30 messages with no work in between.");
     expect(needsYouDetailText({ kind: "plan", item: null, text: "Ready" })).toBe("Plan · Ready");
+    expect(
+      needsYouDetailText({ kind: "failed", item: null, text: "Stopped: the disk is full" }),
+    ).toBe("Failed · The disk is full");
+    expect(
+      needsYouDetailText({ kind: "failed", item: null, text: "Stopped: the API key was refused" }),
+    ).toBe("Failed · The API key was refused");
   });
 });
 

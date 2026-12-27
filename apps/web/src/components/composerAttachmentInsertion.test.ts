@@ -145,3 +145,34 @@ it.each([
     }
   },
 );
+
+it.each([
+  { name: "a divider", above: { type: "horizontalRule" }, text: "---" },
+  {
+    name: "a code block",
+    above: { type: "codeBlock", content: [{ type: "text", text: "code" }] },
+    text: "```\ncode\n```",
+  },
+  {
+    name: "a divider that is still being typed",
+    above: { type: "paragraph", content: [{ type: "text", text: "---" }] },
+    text: "---",
+    caretOnItsLine: true,
+  },
+])("keeps $name when a reference lands below it", ({ above, text, caretOnItsLine }) => {
+  const editor = createEditor({
+    type: "doc",
+    content: caretOnItsLine ? [above] : [above, { type: "paragraph" }],
+  });
+  try {
+    using _alive = vi.spyOn(editor, "isDestroyed", "get").mockReturnValue(false);
+    editor.view.dispatch(editor.state.tr.setSelection(TextSelection.atEnd(editor.state.doc)));
+    expect(captureComposerAttachmentInsertion(editor).insert([image])).toBe(true);
+    expect(serializeEditorDoc(editor.state.doc).value).toBe(
+      `${text}\n${formatInlineContextReference(image)} `,
+    );
+    expect(editor.state.doc.childCount).toBe(2);
+  } finally {
+    editor.destroy();
+  }
+});

@@ -244,9 +244,11 @@ export const make = Effect.gen(function* () {
         ),
       );
     const source = yield* optionOnNotFound(
-      fileSystem
-        .stream(sourcePath.absolutePath, { bytesToRead: ICON_SOURCE_MAX_BYTES })
-        .pipe(Stream.decodeText, Stream.mkString),
+      WorkspacePaths.projectFileProbe(
+        fileSystem
+          .stream(sourcePath.absolutePath, { bytesToRead: ICON_SOURCE_MAX_BYTES })
+          .pipe(Stream.decodeText, Stream.mkString),
+      ),
     ).pipe(
       Effect.mapError(
         (cause) =>
@@ -313,7 +315,17 @@ export const make = Effect.gen(function* () {
     }
 
     // A t3.json iconPath takes precedence over the well-known locations.
-    const projectFile = yield* projectFileLoader.load(projectCwd);
+    const projectFile = yield* projectFileLoader.load(projectCwd).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ProjectFaviconResolutionError({
+            operation: "read-source",
+            workspaceRoot: projectCwd,
+            absolutePath: cause.filePath,
+            cause,
+          }),
+      ),
+    );
     if (Option.isSome(projectFile) && projectFile.value.iconPath !== undefined) {
       const existing = yield* findExistingFile(
         projectCwd,

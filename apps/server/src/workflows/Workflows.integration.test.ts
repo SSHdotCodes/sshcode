@@ -64,10 +64,14 @@ it.live.each([
   { stopFirst: true, withOptions: false },
   { stopFirst: false, withOptions: true },
   { stopFirst: false, withOptions: false, stopRun: true },
+  { stopFirst: false, withOptions: true, omitTarget: "active" },
+  { stopFirst: false, withOptions: true, omitTarget: "reopen" },
+  { stopFirst: false, withOptions: true, omitTarget: "ordinary" },
 ])(
-  "runs and retries a workflow through real delegation (stop first: $stopFirst, effort: $withOptions, stop run: $stopRun)",
-  ({ stopFirst, withOptions, stopRun = false }) =>
+  "runs and retries a workflow through real delegation (stop first: $stopFirst, effort: $withOptions, stop run: $stopRun, omit target: $omitTarget)",
+  ({ stopFirst, withOptions, stopRun = false, omitTarget }) =>
     Effect.gen(function* () {
+      const reopen = omitTarget === "reopen" || omitTarget === "ordinary";
       const cwd = yield* checkpointWorkspace("workflows-e2e");
       const captured = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const leadStarted = yield* Deferred.make<void>(),
@@ -101,6 +105,7 @@ it.live.each([
           modelSelection: leadSelection,
           responseByRunOrdinal: { 1: "Lead finished" },
           capturedTurns: captured,
+          holdRunOrdinal: reopen ? 2 : 1,
           holdFirstTurn: leadStarted,
           releaseFirstTurn: releaseLead,
           ...(stopRun ? { interruptedRunOrdinals: new Set([1]) } : {}),
@@ -239,25 +244,64 @@ it.live.each([
           mcp = yield* Mcp.OrchestratorMcpService,
           worker = yield* Worker.OrchestrationEffectWorkerV2;
         const source = workflowFixture();
+        const drawnWorker =
+          omitTarget && omitTarget !== "ordinary"
+            ? { ...childSelection, ...selection }
+            : childSelection;
         const workflow: WorkflowDefinition = {
           ...source,
           nodes: source.nodes
             .slice(0, 2)
             .map((n) =>
               n.kind === "agent"
-                ? { ...n, model: n.id === "worker" ? childSelection : leadSelection }
+                ? { ...n, model: n.id === "worker" ? drawnWorker : leadSelection }
                 : n,
             ),
           edges: source.edges.slice(0, 1),
         };
         yield* service.mutate({ type: "save", workflow });
+        const chat = ThreadId.make("normal-chat");
+        const createChat = (modelSelection: typeof leadSelection) =>
+          orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("normal-chat"),
+            threadId: chat,
+            projectId,
+            title: "Normal chat",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+        if (reopen) yield* createChat(leadSelection);
         const started = yield* service.start({
           workflowId: workflow.id,
           task: "Finish the drawn workflow",
+          ...(reopen ? { chatThreadId: chat } : {}),
         });
+        if (reopen) {
+          yield* service.subscribe().pipe(
+            Stream.filter((s) => s.runs[0]?.status === "completed"),
+            Stream.runHead,
+          );
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("continue"),
+            threadId: started.leadThreadId,
+            messageId: MessageId.make("continue"),
+            text: "Continue",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+            dispatchMode: { type: "queue_after_active" },
+          });
+        }
         yield* Deferred.await(leadStarted);
         const lead = yield* orchestrator.getThreadProjection(started.leadThreadId);
-        expect(lead.thread.creationSource).toBe("workflows");
+        expect(lead.thread.creationSource).toBe(reopen ? "web" : "workflows");
         expect(lead.thread.modelSelection).toEqual(leadSelection);
         const scope: McpInvocationScope = {
           environmentId: EnvironmentId.make("workflow-test"),
@@ -271,6 +315,38 @@ it.live.each([
           capabilities: new Set(["orchestration"]),
           issuedAt: 1,
         };
+        if (omitTarget) {
+          const handoff = Mcp.delegateAsLead(
+            mcp,
+            scope,
+            {
+              task: "Work",
+              title: "worker",
+              clientRequestId: "worker",
+              mode: "async",
+            },
+            true,
+          );
+          if (omitTarget === "ordinary") {
+            // The chat's own delegation still asks for Auto. This test server has no router.
+            const refused = yield* handoff.pipe(Effect.flip);
+            expect(refused.message).toContain('No model "auto"');
+          } else {
+            const { started: child } = yield* handoff;
+            const projection = yield* orchestrator.getThreadProjection(child.childThreadId);
+            expect(projection.thread.modelSelection).toEqual(drawnWorker);
+            const state = yield* service
+              .subscribe()
+              .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+            expect(state.runs[0]).toMatchObject({
+              id: started.runId,
+              agents: [{ nodeId: "lead" }, { nodeId: "worker", threadId: child.childThreadId }],
+            });
+          }
+          yield* Deferred.succeed(releaseLead, undefined);
+          yield* worker.drain();
+          return;
+        }
         const wrong = yield* mcp
           .delegateTask(scope, {
             task: "Work",
@@ -283,14 +359,25 @@ it.live.each([
         const fs = yield* FileSystem.FileSystem;
         const clip = (yield* Path.Path).join(cwd, "recording.wav");
         yield* fs.writeFileString(clip, "workflow recording");
-        const delegated = yield* mcp.delegateTask(scope, {
-          attachmentPaths: ["recording.wav"],
-          task: "Work",
-          title: "worker",
-          target: { providerInstanceId: childSelection.instanceId, model: childSelection.model },
-          mode: stopFirst || stopRun ? "async" : "wait",
-          clientRequestId: "worker",
-        });
+        // Auto would choose a different worker. The lead must use the drawn model and
+        // the router must not learn it as the lead's personal choice.
+        const { started: delegated } = yield* Mcp.delegateAsLead(
+          {
+            ...mcp,
+            autoObjection: () => Effect.succeed("Auto would pick another model."),
+            noteOverruledAuto: () => Effect.die("Workflow choice reported as a lead override"),
+          },
+          scope,
+          {
+            attachmentPaths: ["recording.wav"],
+            task: "Work",
+            title: "worker",
+            target: { providerInstanceId: childSelection.instanceId, model: childSelection.model },
+            mode: stopFirst || stopRun ? "async" : "wait",
+            clientRequestId: "worker",
+          },
+          true,
+        );
         yield* fs.remove(clip);
         if (stopRun) {
           // The worker is done, and its result waits for the lead's turn to end.
@@ -479,21 +566,7 @@ it.live.each([
           parentAfter.subagents.find((t) => t.childThreadId === retry.threadId)?.completionWake,
         ).toBe("always");
         if (stopFirst) return;
-        const chat = ThreadId.make("normal-chat");
-        yield* orchestrator.dispatch({
-          type: "thread.create",
-          commandId: CommandId.make("normal-chat"),
-          threadId: chat,
-          projectId,
-          title: "Normal chat",
-          modelSelection: childSelection,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          branch: null,
-          worktreePath: null,
-          createdBy: "user",
-          creationSource: "web",
-        });
+        yield* createChat(childSelection);
         const fromChat = yield* service.start({
           workflowId: workflow.id,
           task: "Use my chat model",

@@ -9,6 +9,7 @@ import {
   resolveMarkdownFileLinkTarget,
   isWindowsDrivePathHref,
 } from "./markdownLinks.ts";
+import { startCpuTimer } from "./testing/cpuTime.ts";
 
 import {
   inlineCodeFilePathCandidate,
@@ -157,13 +158,13 @@ describe("splitFilePathPosition", () => {
 });
 
 it("reads long paths with a pattern in them at once", () => {
-  const started = performance.now();
+  const spent = startCpuTimer();
   // Each letter once doubled the time, so a path this long took minutes.
   for (const name of ["{Chats,Overview}Screen.tsx", "**/*.test.ts"])
     expect(
       inlineCodeFilePathCandidate(`apps/mobile-nitro/src/sshcode/screens/git/${name}`),
     ).toBeNull();
-  expect(performance.now() - started).toBeLessThan(1_000);
+  expect(spent()).toBeLessThan(1_000);
 });
 
 describe("parseMarkdownFileLink", () => {
@@ -511,8 +512,8 @@ describe("expandAbbreviatedInlineCodePaths", () => {
 describe("inlineCodeUrlHref", () => {
   it.each([
     [
-      "x.com/aitrackerbot/status/2112087621501329627",
-      "https://x.com/aitrackerbot/status/2112087621501329627",
+      "x.com/examplenews/status/2112087621501329627",
+      "https://x.com/examplenews/status/2112087621501329627",
     ],
     ["https://example.com/a?b=1", "https://example.com/a?b=1"],
     ["http://localhost:3000/app", "http://localhost:3000/app"],

@@ -99,7 +99,7 @@ row, SSHCode asks whether to pause it, in its chat and under
 **Settings → Scheduled tasks**. It keeps running until you answer. After **Keep
 running** it is not asked about again until you edit the schedule.
 
-## Scheduled tasks on mobile
+## Scheduled tasks
 
 Open **Settings → Scheduled tasks** to create recurring tasks or manage existing
 ones across your connected environments. Use the settings filter to narrow the
@@ -107,9 +107,16 @@ list by environment or project. Each task runs on the environment you choose,
 using its project, model, and workspace settings. Fixed-time schedules use that
 environment's time zone, which may differ from your phone's.
 
-A fixed time that passes while the computer is off or asleep is skipped once it is
-more than 10 minutes late. Its row then says **Missed**; use **Run now** if you still
-want that run.
+By default, the computer skips a fixed time missed by more than 10 minutes.
+Its row says **Missed** and you can choose **Run now**. On desktop and web,
+turn on **Run once when the computer is back** under **At a time** to catch up
+automatically. Even after several missed days, the task runs just once before
+returning to its usual schedule.
+
+On desktop and web, choose **Every interval** to repeat on selected days.
+**Limit hours** uses the running computer’s local time. The end time is
+excluded. For example, Friday from 10 PM until 2 AM includes early Saturday.
+**Run now** still works outside those hours.
 
 You can edit, pause, resume, run immediately, or delete a task from the list.
 Webhook tasks only run when their URL is called, so they can't be run

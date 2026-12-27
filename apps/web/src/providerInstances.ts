@@ -82,9 +82,15 @@ export interface ProviderInstanceEntry {
  * `ready` probe status can remain in the streamed snapshot until reconciliation.
  */
 export function isProviderInstancePickerReady(
-  entry: Pick<ProviderInstanceEntry, "enabled" | "isAvailable" | "status">,
+  entry: Pick<ProviderInstanceEntry, "enabled" | "isAvailable" | "status" | "snapshot">,
 ): boolean {
-  return entry.enabled && entry.isAvailable && entry.status === "ready";
+  return (
+    entry.enabled &&
+    entry.isAvailable &&
+    entry.status === "ready" &&
+    entry.snapshot.installed &&
+    entry.snapshot.auth.status !== "unauthenticated"
+  );
 }
 
 /** Picker rails contain configured, enabled instances only. */

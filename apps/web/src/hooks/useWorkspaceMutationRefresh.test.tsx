@@ -74,3 +74,19 @@ it("lets a read that is under way answer, then reads once for all edits made dur
   await at("edit-3", false);
   expect(refresh).toHaveBeenCalledTimes(2);
 });
+
+it("rereads a changed file when it leaves Git's list and when it reappears with the same counts", async () => {
+  const resourceKey = "file:notes.md";
+  const changed = JSON.stringify([null, "1:1"]);
+  await show({ resourceKey, mutationId: changed, firstLoad: true });
+  expect(refresh).not.toHaveBeenCalled();
+
+  // No turn has run yet. Undoing the edit leaves no other source of mutations.
+  await show({ resourceKey, mutationId: null });
+  expect(refresh).toHaveBeenCalledTimes(1);
+  await show({ resourceKey, mutationId: changed });
+  expect(refresh).toHaveBeenCalledTimes(2);
+
+  await show({ resourceKey: "file:other.md", mutationId: null });
+  expect(refresh).toHaveBeenCalledTimes(2);
+});

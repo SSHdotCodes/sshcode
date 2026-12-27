@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
 import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts/settings";
-import { EnvironmentId } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+} from "@t3tools/contracts";
+import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
@@ -39,9 +45,8 @@ vi.mock("../../state/session", () => ({
   readEnvironmentScope: () => true,
   useEnvironmentScope: () => true,
 }));
-vi.mock("../../state/use-atom-command", () => ({
-  useAtomCommand: () => async () => AsyncResult.failure(Cause.fail(new Error("The disk is full."))),
-}));
+const save = vi.hoisted(() => vi.fn());
+vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => save }));
 vi.mock("../../hooks/useSettings", () => ({
   useEnvironmentSettings: (_id: string, select?: (value: unknown) => unknown) =>
     select ? select(settings.current) : settings.current,
@@ -85,6 +90,9 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("matchMedia", () => Object.assign(new EventTarget(), { matches: false }));
   toast.mockReset();
+  save
+    .mockReset()
+    .mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("The disk is full."))));
   confirm.mockReset().mockResolvedValue(true);
   settings.current = { ...DEFAULT_UNIFIED_SETTINGS };
   container = document.body.appendChild(document.createElement("div"));
@@ -109,6 +117,26 @@ const type = (selector: string, value: string) =>
   });
 
 const host = sourceControlClients.find("bitbucket")!;
+
+it("adding a ChatGPT account leaves a provider added in another window in place", async () => {
+  await show(
+    <AddCodexAccountDialog
+      environmentId={environmentId}
+      onClose={vi.fn()}
+      renderSetup={() => null}
+    />,
+  );
+  const id = ProviderInstanceId.make("other");
+  const other = { driver: ProviderDriverKind.make("codex"), displayName: "Other" };
+  const latest = { ...DEFAULT_SERVER_SETTINGS, providerInstances: { [id]: other } };
+  await click(button("Continue"));
+  const { patch, providerInstanceMutation } = save.mock.calls[0]![0].input;
+  expect(applyServerSettingsPatch(latest, patch).providerInstances[id]).toEqual(other);
+  expect(providerInstanceMutation).toMatchObject({
+    operation: "create",
+    instance: { displayName: "ChatGPT - Personal", driver: "codex" },
+  });
+});
 
 it.each<[string, () => Promise<void>]>([
   [

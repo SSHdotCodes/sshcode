@@ -29,6 +29,30 @@ function warningProvider(): ServerProvider {
 }
 
 describe("ProviderStatusBanner", () => {
+  it("waits for the first check before saying an agent is missing", () => {
+    const checking: ServerProvider = {
+      ...warningProvider(),
+      installed: false,
+      version: null,
+      refreshing: true,
+      auth: { status: "unknown" },
+      message: "Checking this agent…",
+    };
+    expect(shouldShowProviderStatusBanner(checking, null)).toBe(false);
+    expect(
+      shouldShowProviderStatusBanner(
+        { ...checking, refreshing: false, message: "Could not find the program." },
+        null,
+      ),
+    ).toBe(true);
+    expect(
+      shouldShowProviderStatusBanner(
+        { ...checking, status: "error", message: "The program did not answer in time." },
+        null,
+      ),
+    ).toBe(true);
+  });
+
   it("waits for an Antigravity auth result before showing a sign-in warning", () => {
     const status: ServerProvider = {
       ...warningProvider(),

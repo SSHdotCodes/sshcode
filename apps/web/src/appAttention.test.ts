@@ -152,6 +152,10 @@ describe("app attention", () => {
     document.body.append(webview);
     webview.focus();
     expect(appHasAttention()).toBe(true);
+    // It stays the active element while another app is in front.
+    vi.stubGlobal("desktopBridge", { windowFocus: { get: () => false } });
+    expect(appHasAttention()).toBe(false);
+    vi.unstubAllGlobals();
     webview.remove();
   });
 

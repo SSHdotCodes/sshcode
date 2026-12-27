@@ -29,6 +29,7 @@ import {
 import { commandDisplayText } from "@t3tools/client-runtime/work-log/command-label";
 import {
   indexTimelineRuns,
+  isRestartNoticeItem,
   resumedRestartNoticeIds,
 } from "@t3tools/client-runtime/work-log/restart-notice";
 import {
@@ -1361,6 +1362,7 @@ function deriveThreadFeedRunFolds(
     RunId,
     { entries: ThreadFeedEntry[]; startBoundary: string | null }
   >();
+  const restartInterruptedRunIds = new Set<RunId>();
   // Fold state is keyed by run, so each runless prompt lends its response a
   // stable key of its own. Decide per prompt, not per thread: a V1 thread's
   // first V2 run must not unfold every imported turn above it.
@@ -1405,6 +1407,7 @@ function deriveThreadFeedRunFolds(
     for (const activity of entry.activities) {
       const item = activity.projectedItem.item;
       if (item.type === "run_interrupt_result") interruptedRunIds.add(runId);
+      if (isRestartNoticeItem(item)) restartInterruptedRunIds.add(item.runId);
       if (
         runId === runlessKey &&
         item.type === "error" &&
@@ -1416,7 +1419,7 @@ function deriveThreadFeedRunFolds(
     }
   }
 
-  const { runsById, stoppedLabel } = indexTimelineRuns(runs);
+  const { runsById, stoppedLabel } = indexTimelineRuns(runs, restartInterruptedRunIds);
   const activeRunId = unsettledRunId(latestRun);
   const foldsByAnchorId = new Map<string, ThreadFeedRunFold>();
   for (const [runId, group] of groupsByRunId) {

@@ -52,7 +52,7 @@ const RESERVED_STEP_LAUNCH_ARGUMENTS = new Set([
   "--tool-override",
 ]);
 
-const STEP_FILE_CHANGE_TOOLS = ["write_file", "edit_file"] as const;
+const STEP_FILE_CHANGE_TOOLS = ["write_file", "edit_file", "apply_patch"] as const;
 export const isStepFileChangeTool = (name: string) =>
   STEP_FILE_CHANGE_TOOLS.some((tool) => tool === name);
 
@@ -412,7 +412,11 @@ export function buildPiRpcLaunch(input: {
   delete environment[T3_PI_SUBAGENT_ENV];
   delete environment[T3_PI_INSTRUCTIONS_ENV];
   delete environment[T3_PI_TOKENS_LOW_ENV];
-  if (stepCode && fullAccess) delete environment.STEP_APPROVAL_MODE;
+  if (stepCode) {
+    delete environment.STEP_APPROVAL_MODE;
+    delete environment.STEP_PERMISSION_MODE;
+    delete environment.STEP_NONINTERACTIVE_APPROVAL;
+  }
 
   return {
     args,
@@ -421,6 +425,9 @@ export function buildPiRpcLaunch(input: {
       ...(stepCode
         ? {
             STEP_PERMISSION_PRESET: fullAccess ? "full-access" : auto ? "approve-for-me" : "ask",
+            ...(fullAccess ? {} : { STEP_APPROVAL_MODE: auto ? "auto" : "confirm" }),
+            STEP_NON_INTERACTIVE_APPROVAL: fullAccess || auto ? "allow" : "deny",
+            STEP_NON_INTERACTIVE_DENIAL: "continue",
           }
         : {}),
       ...(hasT3Extension && input.extensionPath !== undefined

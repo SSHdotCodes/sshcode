@@ -35,13 +35,16 @@ import {
   type ScopedSettingsUpdate,
 } from "./scopedSettings";
 
-/** Effective settings for the representative target: project overrides applied on top of its environment. */
+/**
+ * Effective settings for the representative target: project overrides applied on top of its
+ * environment. Without a connection, the ones it had last.
+ */
 export function useScopedSettings<T = UnifiedSettings>(
   selector?: (settings: UnifiedSettings) => T,
 ): T {
-  const { target } = useSettingsScope();
+  const { target, lastKnownSettings } = useSettingsScope();
   const clientSettings = useClientSettings();
-  const serverSettings = target?.settings ?? DEFAULT_SERVER_SETTINGS;
+  const serverSettings = target?.settings ?? lastKnownSettings ?? DEFAULT_SERVER_SETTINGS;
   useMigrateModelPreferences(target?.environmentId ?? null, target?.settings ?? null);
   const settings = useMemo(
     () => mergeEnvironmentSettings(serverSettings, clientSettings),

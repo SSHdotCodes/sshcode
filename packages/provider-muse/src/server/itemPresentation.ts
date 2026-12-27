@@ -5,6 +5,7 @@ import type {
 } from "@t3tools/contracts";
 import { workspaceRelativeFilePath } from "@t3tools/shared/path";
 import { resolveT3McpDispatch } from "@t3tools/shared/t3McpToolPresentation";
+import { toolTitleWithDetail } from "@t3tools/shared/toolActivity";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
@@ -78,6 +79,48 @@ type MuseToolPresentation = {
   | Fields<"web_search", "type" | "patterns" | "results">
   | Fields<"dynamic_tool", "type" | "toolName" | "input" | "output">
 );
+
+/** What each of Muse's own tools did, for the ones whose bare name says little to a person. */
+const MUSE_TOOL_TITLES: Readonly<
+  Record<string, (args: Record<string, unknown> | undefined) => string>
+> = {
+  add_memory: (args) => toolTitleWithDetail("Added to memory", args?.path),
+  bash_input: (args) =>
+    args?.terminate === true
+      ? "Stopped a running command"
+      : toolTitleWithDetail("Typed into a running command", args?.chars),
+  create_goal: (args) => toolTitleWithDetail("Set a goal", args?.objective),
+  cron_create: (args) => toolTitleWithDetail("Scheduled a prompt", args?.prompt),
+  cron_delete: () => "Removed a scheduled prompt",
+  cron_list: () => "Listed scheduled prompts",
+  get_goal: () => "Read the goal",
+  monitor: (args) => toolTitleWithDetail("Started watching", args?.description),
+  nothing_to_do: () => "Had nothing to report",
+  read_memory: (args) => toolTitleWithDetail("Read memory", args?.path),
+  read_skill: (args) => toolTitleWithDetail("Skill", args?.name),
+  report_progress: (args) =>
+    toolTitleWithDetail(
+      typeof args?.percent_complete === "number"
+        ? `Goal ${args.percent_complete}% done`
+        : "Goal progress",
+      args?.current_work,
+    ),
+  snooze_reminder: () => "Put off a reminder",
+  subagent_cancel: () => "Stopped a subagent",
+  subagent_read_result: () => "Read a subagent's report",
+  subagent_send_message: (args) =>
+    toolTitleWithDetail("Sent a message to a subagent", args?.message),
+  subagent_status: () => "Checked on its subagents",
+  subagent_wait: () => "Waited for a subagent",
+  update_goal: (args) =>
+    args?.status === "complete"
+      ? "Marked the goal complete"
+      : args?.status === "blocked"
+        ? "Marked the goal blocked"
+        : "Updated the goal",
+  work_list: () => "Listed background work",
+  work_stop: () => "Stopped background work",
+};
 
 /** Converts the stored native hunks to the same unified diff used by other providers. */
 export function museFilePatch(content: string, workspaceRoot: string) {
@@ -153,12 +196,16 @@ export function museToolPresentation(
       output: item.visibleOutput ?? item.result?.summary ?? item.failureReason ?? "",
     };
   }
+  const ownTitle =
+    item.kind === "toolCall" && status !== "failed" && Object.hasOwn(MUSE_TOOL_TITLES, toolName)
+      ? MUSE_TOOL_TITLES[toolName]!(args)
+      : undefined;
   const title =
     item.kind === "subagent"
       ? item.objective || item.role || "Muse agent"
       : item.kind === "workflow"
         ? item.entryId || "Workflow"
-        : toolName;
+        : (ownTitle ?? toolName);
   const detail =
     status === "failed"
       ? item.failureReason ||
@@ -181,7 +228,10 @@ export function museToolPresentation(
   const withDetail = (shown: string) =>
     detail ? [detail, shown].filter(Boolean).join("\n") : shown;
 
-  if (item.kind === "userShell" || /shell|bash|exec_command/i.test(item.tool ?? "")) {
+  if (
+    item.kind === "userShell" ||
+    (/shell|bash|exec_command/i.test(item.tool ?? "") && item.tool !== "bash_input")
+  ) {
     const shell = Option.getOrUndefined(decodeShellOutput(text));
     const exitCode = item.exitCode ?? shell?.exit_code;
     return {

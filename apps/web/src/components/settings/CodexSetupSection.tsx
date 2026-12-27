@@ -1,4 +1,5 @@
 import { useNowMinuteMs } from "../../hooks/useNowMinute";
+import { usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { AuthProvidersManageScope } from "@t3tools/contracts";
 import { useEnvironmentScope, useOwnerActionsRefused } from "../../state/session";
 import {
@@ -58,6 +59,13 @@ interface CodexSetupSectionProps {
   readonly onSignInCancelled?: (() => void) | undefined;
 }
 
+/** Startup errors can quote a path from the user's configuration. */
+function CodexCheckProblem({ provider }: Pick<CodexSetupSectionProps, "provider">) {
+  const hideNames = usePrivacyMode();
+  const reason = provider?.unavailableReason ?? provider?.message;
+  return !hideNames && reason ? reason : "Check Codex in Settings › Providers.";
+}
+
 /** Welcome and provider settings run the same environment-owned setup flow. */
 export function CodexSetupSection(props: CodexSetupSectionProps) {
   const [requested, setRequested] = useState(false);
@@ -67,6 +75,20 @@ export function CodexSetupSection(props: CodexSetupSectionProps) {
   const existingChecking = existingState === "checking";
   const nowMs = useNowMinuteMs();
   const existingSummary = getProviderSummary(props.provider, nowMs);
+  if (
+    props.presentation === "onboarding" &&
+    props.mode === "managed" &&
+    props.provider?.setup === undefined &&
+    existingState === "attention"
+  ) {
+    return (
+      <CodexWelcomeCard
+        title={props.displayName || props.provider?.displayName || "Codex"}
+        description={<CodexCheckProblem provider={props.provider} />}
+        control={<span className="text-xs text-muted-foreground">{existingSummary.headline}</span>}
+      />
+    );
+  }
   const content =
     props.mode === "existing" && props.presentation === "onboarding" ? (
       <CodexWelcomeCard
@@ -90,6 +112,8 @@ export function CodexSetupSection(props: CodexSetupSectionProps) {
             )
           ) : existingChecking ? (
             "Checking your Codex CLI…"
+          ) : existingState === "attention" ? (
+            <CodexCheckProblem provider={props.provider} />
           ) : props.provider?.installed ? (
             existingSummary.headline
           ) : (
@@ -239,6 +263,11 @@ function ManagedCodexSetup({
   const hasSavedAccount = auth?.methods?.some((method) => method.id.startsWith("chatgpt-profile:"));
   const url = auth?.interaction?.type === "browser" ? auth.interaction.url : auth?.authorizationUrl;
   const installation = installQuery.data;
+  const hideNames = usePrivacyMode();
+  const installFailure =
+    installation?.phase === "failed"
+      ? (!hideNames && installation.message) || "Could not install Codex. Try again."
+      : null;
   const httpBaseUrl = useEnvironmentHttpBaseUrl(environmentId);
   const local = httpBaseUrl !== null && isLoopbackHost(new URL(httpBaseUrl).hostname);
   const options = { reportFailure: false, reportDefect: false };
@@ -636,7 +665,7 @@ function ManagedCodexSetup({
           ? "Checking Codex."
           : installed
             ? `${installation?.source === "local" ? "Using your installed Codex" : "Managed by SSHCode"}${installation?.installedVersion ? ` · v${installation.installedVersion}` : ""}.`
-            : (installation?.message ?? "SSHCode downloads and manages Codex for you.");
+            : (installFailure ?? "SSHCode downloads and manages Codex for you.");
   const accountDescription = finishingSignIn ? (
     "Finishing sign-in…"
   ) : installActive ? (
@@ -832,20 +861,21 @@ function ManagedCodexSetup({
     auth?.phase === "idle" && auth.message?.startsWith("Signed out locally.") ? auth.message : null;
 
   const shownError =
-    error ??
+    (hideNames && error ? "Codex setup failed. Try again." : error) ??
     (interrupted && !authenticated && auth?.phase === "idle"
       ? "Sign-in was interrupted. Try again."
       : null);
 
   if (presentation === "onboarding") {
+    // A saved ChatGPT account can still have a Codex that fails to start.
+    const providerState = getOnboardingProviderState(provider);
     const setupError =
       logoutWarning ??
       shownError ??
-      (authQuery.error || installQuery.error
-        ? setupReadError
-        : installation?.phase === "failed"
-          ? installation.message
-          : null);
+      (authQuery.error || installQuery.error ? setupReadError : installFailure) ??
+      (authenticated && !busy && providerState === "attention" ? (
+        <CodexCheckProblem provider={provider} />
+      ) : null);
     return (
       <>
         {accountPicker}
@@ -889,7 +919,11 @@ function ManagedCodexSetup({
             )
           }
           control={
-            authenticated && !busy ? (
+            authenticated && !busy && providerState !== "ready" ? (
+              <span className="text-xs text-muted-foreground">
+                {providerState === "checking" ? "Checking…" : "Needs attention"}
+              </span>
+            ) : authenticated && !busy ? (
               <span className="inline-flex items-center gap-1.5 text-xs font-medium text-success-foreground">
                 <CheckIcon className="size-3.5" />
                 Ready
@@ -960,7 +994,7 @@ function ManagedCodexSetup({
         >
           {needsManualCallback ? callbackFallback : callbackHelpContent}
           {setupError ? (
-            <p role="alert" className="text-xs text-destructive">
+            <p role="alert" className="text-xs break-words text-destructive">
               {setupError}
             </p>
           ) : null}
@@ -1094,9 +1128,9 @@ function ManagedCodexSetup({
         </p>
       ) : null}
       {callbackFallback ? <div className="px-3 py-3 sm:px-4">{callbackFallback}</div> : null}
-      {shownError || authQuery.error || installQuery.error || installation?.phase === "failed" ? (
+      {shownError || authQuery.error || installQuery.error || installFailure ? (
         <p role="alert" className="px-3 py-2 text-xs text-destructive sm:px-4">
-          {shownError ?? (installation?.phase === "failed" ? installation.message : setupReadError)}
+          {shownError ?? installFailure ?? setupReadError}
         </p>
       ) : null}
     </section>
@@ -1223,7 +1257,9 @@ function CodexWelcomeCard({
         <OpenAI className="size-5 shrink-0 fill-foreground" />
         <div className="min-w-0 flex-1">
           <h3 className="text-sm font-medium">{title}</h3>
-          <div className="mt-0.5 text-xs leading-relaxed text-muted-foreground">{description}</div>
+          <div className="mt-0.5 text-xs leading-relaxed break-words text-muted-foreground">
+            {description}
+          </div>
         </div>
         {control || secondaryControl ? (
           <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 has-[button]:w-full has-[button]:flex-col-reverse has-[button]:items-end sm:has-[button]:w-auto sm:has-[button]:flex-row sm:has-[button]:items-center">

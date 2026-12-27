@@ -50,7 +50,51 @@ export const MAX_UNCHANGED_REFRESH_INTERVALS = 6;
  */
 export const ERROR_RECHECK_WAITS_MS: ReadonlyArray<number> = [30_000, 120_000, 600_000];
 
+/** How often a check that came due while nobody was there looks whether somebody is back. */
+const OVERDUE_DEMAND_CHECK_MS = 30_000;
+
 const inError = (snapshot: ServerProvider) => snapshot.status === "error";
+
+/** While the internet is out, how often to see whether it is back. */
+export const INTERNET_RECHECK_MS = 10_000;
+
+export const NO_INTERNET_MESSAGE =
+  "This computer has no internet connection. SSHCode checks again by itself when it is back.";
+
+/** A check whose bad answer could come from a missing connection instead of the account. */
+const couldBeOffline = (snapshot: ServerProvider) =>
+  snapshot.enabled &&
+  snapshot.installed &&
+  (snapshot.status !== "ready" || snapshot.auth.status === "unauthenticated");
+
+/**
+ * What to show after a check without internet. It says nothing about the account, so the last
+ * working status, its account and its models stay. With none to keep, the sign-in is unknown.
+ */
+const withoutInternet = (last: ServerProvider, checked: ServerProvider): ServerProvider => {
+  const worked =
+    last.enabled &&
+    last.installed &&
+    !last.refreshing &&
+    !inError(last) &&
+    last.auth.status !== "unauthenticated";
+  const sameAccount =
+    checked.auth.email === undefined ||
+    last.auth.email === undefined ||
+    checked.auth.email.toLowerCase() === last.auth.email.toLowerCase();
+  if (worked && sameAccount)
+    return {
+      ...last,
+      status: "warning",
+      checkedAt: checked.checkedAt,
+      message: NO_INTERNET_MESSAGE,
+    };
+  return {
+    ...checked,
+    ...(checked.auth.status === "unauthenticated" ? { auth: { status: "unknown" as const } } : {}),
+    message: NO_INTERNET_MESSAGE,
+  };
+};
 
 /**
  * Why a status check was asked for. `explicit` comes from a client or agent,
@@ -161,6 +205,8 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     ? host.nextPeriodicProbeOffsetFraction()
     : 0;
   let appliedPeriodicOffset = false;
+  // The last check whose follow-up came due while nobody was there, until a newer one is made.
+  let overdueSinceCheckAt: number | null | undefined;
   let activeEnrichmentGeneration: number | null = null;
   const refreshSemaphore = yield* Semaphore.make(1);
   const changesPubSub = yield* Effect.acquireRelease(
@@ -188,6 +234,8 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   const consecutivePeriodicFailures = yield* Ref.make(0);
   // Checks made on their own because the provider was left in `error`.
   const errorRechecks = yield* Ref.make(0);
+  // The last check ran without internet: check again as soon as that is back.
+  const waitingForInternet = yield* Ref.make(false);
   const refreshIntervalChanges = yield* Queue.sliding<void>(1);
   // Bumped whenever settings, watched sign-in files, or caches are invalidated
   // so a post-invalidation refresh never coalesces with an older in-flight one.
@@ -255,7 +303,19 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
       return Ref.set(signInFingerprintsRef, null);
     }
     return readSignInFingerprints.pipe(
-      Effect.flatMap((next) => Ref.set(signInFingerprintsRef, next)),
+      Effect.flatMap((next) =>
+        Ref.update(signInFingerprintsRef, (previous) => {
+          // A program can touch its file on every check. A file appearing or disappearing
+          // mid-check can instead be a sign-in or sign-out the result missed. Let the poll see it.
+          if (
+            previous?.some(
+              (file, i) => file.path === next[i]?.path && file.exists !== next[i]?.exists,
+            )
+          )
+            return previous;
+          return next;
+        }),
+      ),
     );
   };
 
@@ -349,11 +409,13 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
                         yield* rebaselineSignInFiles(
                           (yield* Ref.get(snapshotStateRef)).snapshot.enabled,
                         );
+                        const now = yield* Clock.currentTimeMillis;
                         const next = yield* Ref.modify(snapshotStateRef, (state) => {
                           if (state.enrichmentGeneration !== expectedGeneration) {
                             return [null, state] as const;
                           }
                           const limits = resolveUsageLimitsAfterProbe({
+                            now,
                             published: state.snapshot.usageLimits,
                             probed,
                           });
@@ -491,9 +553,22 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     }
 
     const previousProbedFindings = yield* Ref.get(lastProbedFindingsRef);
-    const probedSnapshot = yield* isBackground && host.withBackgroundProbePermit
+    const checkedSnapshot = yield* isBackground && host.withBackgroundProbePermit
       ? host.withBackgroundProbePermit(input.checkProvider)
       : input.checkProvider;
+    const offline =
+      couldBeOffline(checkedSnapshot) &&
+      host.internetReachable !== undefined &&
+      !(yield* host.internetReachable);
+    yield* Ref.set(waitingForInternet, offline);
+    const lastSnapshot = (yield* Ref.get(snapshotStateRef)).snapshot;
+    const probedSnapshot = !offline
+      ? checkedSnapshot
+      : withoutInternet(
+          // Changed settings can name another account or program: nothing to keep.
+          forceRefresh ? lastSnapshot : { ...lastSnapshot, installed: false },
+          checkedSnapshot,
+        );
     const nextProbedFindings = snapshotFindings(probedSnapshot);
     const keepRunningEnrichment =
       isBackground &&
@@ -504,7 +579,8 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     // must not join the old check while its enrichment fiber is starting.
     yield* Ref.update(refreshEpochRef, (epoch) => epoch + 1);
     yield* Ref.set(lastProbedFindingsRef, nextProbedFindings);
-    yield* Ref.set(lastRefreshCompletedAtRef, yield* Clock.currentTimeMillis);
+    const now = yield* Clock.currentTimeMillis;
+    yield* Ref.set(lastRefreshCompletedAtRef, now);
     yield* rebaselineAfterCheck(probedSnapshot);
     const { snapshot: nextSnapshot, generation: nextGeneration } = yield* Ref.modify(
       snapshotStateRef,
@@ -528,9 +604,10 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
         const usageLimits = switchedAccount
           ? probedSnapshot.usageLimits
           : resolveUsageLimitsAfterProbe({
+              now,
               published: state.snapshot.usageLimits,
               probed:
-                input.checkUsageLimits && probedSnapshot.usageLimits === undefined
+                offline || (input.checkUsageLimits && probedSnapshot.usageLimits === undefined)
                   ? state.snapshot.usageLimits
                   : probedSnapshot.usageLimits,
             });
@@ -570,10 +647,13 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     refreshSemaphore.withPermits(1)(
       Effect.gen(function* () {
         const before = (yield* Ref.get(snapshotStateRef)).snapshot;
+        const wasWaiting = yield* Ref.get(waitingForInternet);
         const next = yield* applySnapshotBase(nextSettings, options);
+        const waiting = yield* Ref.get(waitingForInternet);
         if (!inError(next)) {
           yield* Ref.set(errorRechecks, 0);
-        } else if (!inError(before)) {
+        }
+        if (waiting ? !wasWaiting : inError(next) && !inError(before)) {
           // The check loop may be in a long wait: a new failure starts its own.
           yield* Queue.offer(refreshIntervalChanges, undefined);
         }
@@ -799,11 +879,31 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
       Ref.get(consecutivePeriodicFailures),
       Ref.get(snapshotStateRef),
       Ref.get(errorRechecks),
+      Ref.get(waitingForInternet),
       Ref.get(lastRefreshCompletedAtRef),
       Clock.currentTimeMillis,
     ]).pipe(
       Effect.flatMap(
-        ([refreshInterval, unchanged, failures, state, rechecks, lastCompletedAt, nowMs]) => {
+        ([
+          refreshInterval,
+          unchanged,
+          failures,
+          state,
+          rechecks,
+          awaitingInternet,
+          lastCompletedAt,
+          nowMs,
+        ]) => {
+          // Whatever the timers say: the status shown is from before the outage.
+          if (awaitingInternet)
+            return Effect.sleep(Duration.millis(INTERNET_RECHECK_MS)).pipe(
+              Effect.andThen(host.internetReachable ?? Effect.succeed(true)),
+              // Someone can have checked it meanwhile.
+              Effect.zip(Ref.get(waitingForInternet)),
+              Effect.flatMap(([back, waiting]) =>
+                back && waiting ? periodicRefresh("recheck") : Effect.void,
+              ),
+            );
           const intervalMs = Duration.toMillis(Duration.fromInputUnsafe(refreshInterval));
           const backoffSteps = Math.max(unchanged, failures);
           const plainWaitMs =
@@ -827,7 +927,12 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
               ? ERROR_RECHECK_WAITS_MS[rechecks]
               : undefined;
           const recheckError = errorWaitMs !== undefined && errorWaitMs <= staggeredPlainWaitMs;
-          const waitMs = recheckError ? errorWaitMs : staggeredPlainWaitMs;
+          const overdue = intervalMs > 0 && overdueSinceCheckAt === lastCompletedAt;
+          const waitMs = recheckError
+            ? errorWaitMs
+            : overdue
+              ? Math.min(staggeredPlainWaitMs, OVERDUE_DEMAND_CHECK_MS)
+              : staggeredPlainWaitMs;
           // Races the wait against a settings change or a sign of use, not a timeout.
           return Effect.raceFirst(
             Effect.sleep(Duration.millis(waitMs)).pipe(Effect.as(true)),
@@ -863,7 +968,10 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
                 appliedPeriodicOffset = true;
                 const shouldRefresh = yield* hasProviderStatusDemand;
                 if (shouldRefresh) {
+                  overdueSinceCheckAt = undefined;
                   yield* periodicRefresh("periodic");
+                } else if (mayCheckOnTimer((yield* Ref.get(snapshotStateRef)).snapshot)) {
+                  overdueSinceCheckAt = latestCompletedAt;
                 }
               });
             }),
@@ -888,6 +996,9 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   return {
     resolveMaintenance: input.resolveMaintenance,
     getSnapshot: Ref.get(snapshotStateRef).pipe(Effect.map((state) => state.snapshot)),
+    republish: Effect.suspend(() =>
+      PubSub.publish(changesPubSub, Ref.getUnsafe(snapshotStateRef).snapshot).pipe(Effect.asVoid),
+    ),
     refresh: refreshSnapshot("explicit").pipe(
       Effect.tap(() => resumePlainInterval),
       Effect.tapError(Effect.logError),

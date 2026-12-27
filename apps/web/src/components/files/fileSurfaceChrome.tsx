@@ -125,6 +125,11 @@ export function FileSurfaceNotice(props: { readonly children: ReactNode }) {
   );
 }
 
+/** What is shown stays after a refresh that failed, and says so. */
+export function RefreshFailedNotice(props: { readonly error: string }) {
+  return <FileSurfaceNotice>{props.error} What you see here may be out of date.</FileSurfaceNotice>;
+}
+
 export function FileSurfaceLoading(props: {
   readonly className?: string;
   readonly label?: string;
@@ -139,13 +144,16 @@ export function FileSurfaceLoading(props: {
 /** A file only another app can show. `children` is the way to get it there. */
 export function FileSurfaceNoPreview(props: {
   readonly name: string;
+  readonly detail?: string | undefined;
   readonly children?: ReactNode;
 }) {
   const { title, detail } = noPreviewText(props.name);
   return (
     <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-1 px-6 text-center">
       <p className="text-sm font-medium">{title}</p>
-      <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">{detail}</p>
+      <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">
+        {props.detail ?? detail}
+      </p>
       {props.children ? <div className="mt-3">{props.children}</div> : null}
     </div>
   );

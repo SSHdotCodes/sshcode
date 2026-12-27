@@ -79,6 +79,10 @@ describe("a damaged settings file", () => {
       const settings: Settings = { theme: "light", name: "new" };
       assert.deepEqual(yield* file.read, Option.some(settings));
       assert.deepEqual(yield* file.onDisk, settings);
+
+      // A second damaged file before the next clean read must not bring back the old name or size.
+      yield* file.write("{broken");
+      assert.deepEqual(yield* file.read, Option.some(settings));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 

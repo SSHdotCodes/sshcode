@@ -1,6 +1,30 @@
-import { ProviderThreadId } from "@t3tools/contracts";
+import { ProviderThreadId, RunAttemptId, RunId } from "@t3tools/contracts";
 import { expect, it } from "vite-plus/test";
 import { resolveThreadUsageContext } from "./thread-usage-context";
+
+it("ignores the undone turn's reading even if the provider thread stays the same", () => {
+  const id = ProviderThreadId.make("session");
+  const contextUsage = { usedTokens: 6400, maxTokens: 128000 };
+  const runId = RunId.make("undone");
+  const runAttemptId = RunAttemptId.make("attempt");
+  expect(
+    resolveThreadUsageContext(
+      {
+        providerTurns: [
+          {
+            providerThreadId: id,
+            runAttemptId,
+            tokenUsage: { usedTokens: 97000, updatedAt: "2026-12-02T19:00:00Z" },
+          },
+        ],
+        attempts: [{ id: runAttemptId, runId }],
+        runs: [{ id: runId, status: "rolled_back" }],
+        providerThreads: [{ id, contextUsage }],
+      },
+      id,
+    ),
+  ).toBe(contextUsage);
+});
 
 it("shows the resumed provider's context after a chat hands off from Tower", () => {
   const mac = ProviderThreadId.make("mac-session");

@@ -61,11 +61,13 @@ export function PullRequestCommentForm({
   const submit = async (action: "comment" | "close" | "reopen") => {
     const trimmed = body.trim();
     if (trimmed.length === 0 || submitting !== null || actionPending) return;
+    // Reopening the pull request can put new words in the same draft before this post returns.
+    const clearPosted = () => setBody((current) => (current === body ? "" : current));
     setSubmitting(action);
     if (action !== "comment") {
       const result = await onCommentAction(trimmed, action);
       if (result.commentPosted) {
-        setBody("");
+        clearPosted();
         onClose();
       }
       setSubmitting(null);
@@ -82,7 +84,7 @@ export function PullRequestCommentForm({
       toastManager.add(refusedPostToast("Could not post the comment", result));
       return;
     }
-    setBody("");
+    clearPosted();
     setSubmitting(null);
     onClose();
     onCommented();

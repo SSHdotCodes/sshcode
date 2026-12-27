@@ -1,5 +1,6 @@
 import type { StoreApi } from "zustand";
 
+import { forgetDiffFolders } from "./diffFolders";
 import { useDiffPanelStore } from "../diffPanelStore";
 import { usePreviewMiniPlayerStore } from "../previewMiniPlayerStore";
 import { useRightPanelStore } from "../rightPanelStore";
@@ -52,11 +53,13 @@ export function forgetChatPanels(isGone: (threadKey: string) => boolean): void {
     [
       "byThreadKey",
       "threadPanelVisibilityByThreadKey",
+      "viewedSurfaceIdsByThreadKey",
       "userActionRevisionByThreadKey",
       "closeRevisionByThreadKey",
     ],
     isGone,
   );
+  forgetDiffFolders((key) => key.startsWith("diff:") && isGone(key.slice("diff:".length)));
   forget(useDiffPanelStore, ["byThreadKey", "branchBaseRefByThreadKey"], isGone);
   forget(
     useTerminalUiStateStore,

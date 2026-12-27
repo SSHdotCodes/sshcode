@@ -1,13 +1,62 @@
 // @effect-diagnostics nodeBuiltinImport:off - tests the standalone SSH maintenance script.
 import { describe, expect, it } from "@effect/vitest";
+import { useTempDirs } from "@t3tools/shared/testing/tempDirs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeUtil from "node:util";
-import { deviceToolMaintenanceScript } from "./deviceToolMaintenance.ts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import { AGENT_DEVICE_VERSION } from "./DeviceToolchain.ts";
+import { deviceToolMaintenanceScript, pruneLocalDeviceTools } from "./deviceToolMaintenance.ts";
 
 const exec = NodeUtil.promisify(NodeChildProcess.execFile);
+const makeTempDir = useTempDirs();
+
+it.effect.each(["local", "ssh", "ssh prerelease"] as const)(
+  "cleans up older prereleases without touching a newer release (%s)",
+  (mode) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "device-prerelease-" });
+      const base = AGENT_DEVICE_VERSION;
+      const current = mode === "ssh prerelease" ? base + "-rc.10" : base;
+      const required = [current, base + "-rc.2", "999.0.0-beta.1"];
+      if (current !== base) required.push(base);
+      const tools = NodePath.join(root, "tools");
+      const parent = NodePath.join(tools, "agent-device");
+      yield* Effect.promise(async () => {
+        for (const version of [base + "-rc.1", ...required]) {
+          const directory = NodePath.join(parent, version);
+          await NodeFSP.mkdir(directory, { recursive: true });
+          const marker = NodePath.join(directory, ".install-complete");
+          await NodeFSP.writeFile(marker, version);
+          const time = version === base + "-rc.1" ? 1 : 2;
+          await NodeFSP.utimes(marker, time, time);
+          await NodeFSP.utimes(directory, time, time);
+        }
+      });
+      if (mode === "local") {
+        yield* pruneLocalDeviceTools(root, "agent", {
+          processes: Effect.succeed({ uses: () => false }),
+        });
+      } else {
+        yield* Effect.promise(() =>
+          exec(process.execPath, [
+            "-e",
+            deviceToolMaintenanceScript +
+              `
+          require("node:child_process").spawnSync = () => ({status:0, stdout:"idle"});
+          pruneTools(${JSON.stringify(tools)}, [["agent-device", ${JSON.stringify(current)}]], false)
+            .catch(() => process.exitCode = 1);`,
+          ]),
+        );
+      }
+      expect((yield* fs.readDirectory(parent)).toSorted()).toEqual(required.sort());
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 describe.each([false, true])("device tool cleanup, flat=%s", (flat) => {
   it("keeps current, previous, active and incomplete installs, pruning unused completed versions", async () => {
@@ -46,6 +95,30 @@ describe.each([false, true])("device tool cleanup, flat=%s", (flat) => {
     } finally {
       await NodeFSP.rm(root, { recursive: true, force: true });
     }
+  });
+
+  it("an older client keeps newer tool installs and its own previous version", async () => {
+    const root = makeTempDir("device-newer-");
+    const name = "agent-device";
+    const parent = flat ? root : NodePath.join(root, name);
+    const folder = (version: string) => (flat ? name + "@" + version : version);
+    const keep = ["0.5.0", "0.6.0", "0.7.0", "0.10.0"];
+    for (const version of ["0.4.0", ...keep]) {
+      const directory = NodePath.join(parent, folder(version));
+      await NodeFSP.mkdir(directory, { recursive: true });
+      const sentinel = NodePath.join(directory, ".install-complete");
+      await NodeFSP.writeFile(sentinel, version);
+      const time = Number(version.split(".")[1]);
+      await NodeFSP.utimes(sentinel, time, time);
+    }
+    await exec(process.execPath, [
+      "-e",
+      deviceToolMaintenanceScript +
+        `
+      require("node:child_process").spawnSync = () => ({status:0, stdout:"idle"});
+      pruneTools(${JSON.stringify(root)}, [["${name}", "0.6.0"]], ${flat}).catch(() => process.exitCode = 1);`,
+    ]);
+    expect((await NodeFSP.readdir(parent)).sort()).toEqual(keep.map(folder).sort());
   });
 
   it("keeps every install when the process scan fails", async () => {
@@ -100,13 +173,17 @@ it("serializes competing maintenance processes after reclaiming a stale lock", a
     await NodeFSP.mkdir(lock);
     await NodeFSP.writeFile(
       NodePath.join(lock, "stale-owner.json"),
-      JSON.stringify({ pid: 2147483647, identity: "dead" }),
+      JSON.stringify({ pid: 4194300, identity: "dead" }),
     );
     const script =
       deviceToolMaintenanceScript +
       `
 (async () => {
   const root = ${JSON.stringify(root)};
+  process.kill = pid => {
+    if (pid === 4194300) throw Object.assign(new Error("owner exited"), { code: "ESRCH" });
+    return true;
+  };
   const marker = maintenancePath.join(root, 'critical-section');
   for (let attempt = 0; attempt < 8; attempt++) await withToolMaintenance(root, () => {
     maintenanceFs.writeFileSync(marker, String(process.pid), { flag: 'wx' });

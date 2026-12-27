@@ -4,6 +4,7 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -15,6 +16,7 @@ import {
   weeklyWindowStart,
 } from "@t3tools/shared/usageLimits";
 import * as UsageService from "./UsageService.ts";
+import { makeDayFormatter } from "./usageAggregation.ts";
 import { aggregateThreadUsage, collectWeeklyAccountSessions } from "./threadUsageAggregation.ts";
 
 export class ThreadUsageService extends Context.Service<
@@ -34,17 +36,22 @@ const make = Effect.gen(function* () {
   const cacheKey = (input: ThreadUsageInput) => JSON.stringify([input.threadId, input.timeZone]);
   const THREAD_USAGE_CACHE_TTL_MS = 60_000;
   const THREAD_USAGE_CACHE_MAX = 128;
-  const cache = new Map<string, { readonly at: number; readonly value: ThreadUsage }>();
-  const remember = (key: string, at: number, value: ThreadUsage) => {
+  const scope = yield* Effect.scope;
+  const version = Object.hasOwn(usage, "threadUsageCacheVersion")
+    ? (usage.threadUsageCacheVersion ?? Effect.succeed(0))
+    : Effect.succeed(0);
+  const inFlight = new Map<string, Fiber.Fiber<ThreadUsage, UsageReadError>>();
+  const cache = new Map<string, { readonly version: number; readonly value: ThreadUsage }>();
+  const remember = (key: string, version: number, value: ThreadUsage) => {
     cache.delete(key);
-    cache.set(key, { at, value });
+    cache.set(key, { version, value });
     while (cache.size > THREAD_USAGE_CACHE_MAX) {
       const oldest = cache.keys().next().value;
       if (oldest === undefined) break;
       cache.delete(oldest);
     }
   };
-  const compute = (input: ThreadUsageInput) =>
+  const compute = (input: ThreadUsageInput, key: string) =>
     Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis;
       const { thread } = yield* projections
@@ -133,6 +140,9 @@ const make = Effect.gen(function* () {
               awaitRefresh: input.awaitRefresh === true,
             })
           : yield* usage.readThreadRecords;
+      // The scan itself may have advanced the version. Tag the result with the
+      // corpus we just read, before doing more asynchronous work.
+      const recordsVersion = records.cacheVersion ?? (records.refreshing ? -1 : yield* version);
       let bindings = familyMapping.bindings;
       let mappingTruncated = familyMapping.truncated;
       if (weeklyStartMs !== null && weeklyEndMs !== null && sameAccount.length > 0) {
@@ -199,7 +209,7 @@ const make = Effect.gen(function* () {
                 },
               }
             : result.compactions;
-      return {
+      const value = {
         ...result,
         compactions,
         notes: [
@@ -219,6 +229,8 @@ const make = Effect.gen(function* () {
         ],
         ...(records.refreshing === true ? { refreshing: true as const } : {}),
       } satisfies ThreadUsage;
+      if (records.refreshing !== true) remember(key, recordsVersion, value);
+      return value;
     }).pipe(
       Effect.mapError((cause) =>
         isUsageReadError(cause)
@@ -230,43 +242,40 @@ const make = Effect.gen(function* () {
             }),
       ),
     );
-  let seenUsageVersion = -1;
   return ThreadUsageService.of({
     read: (input) =>
       Effect.gen(function* () {
-        const version =
-          Object.hasOwn(usage, "threadUsageCacheVersion") &&
-          usage.threadUsageCacheVersion !== undefined
-            ? yield* usage.threadUsageCacheVersion
-            : 0;
-        if (seenUsageVersion !== -1 && version !== seenUsageVersion) {
-          cache.clear();
-        }
-        seenUsageVersion = version;
         const key = cacheKey(input);
+        const currentVersion = yield* version;
         const now = yield* Clock.currentTimeMillis;
-        if (input.awaitRefresh !== true) {
-          const cached = cache.get(key);
-          if (cached !== undefined && now - cached.at < THREAD_USAGE_CACHE_TTL_MS) {
-            return cached.value;
+        const cached = cache.get(key);
+        if (
+          input.awaitRefresh !== true &&
+          cached !== undefined &&
+          cached.version === currentVersion
+        ) {
+          const at = Date.parse(cached.value.readAt);
+          const week = cached.value.weeklyShare;
+          if (
+            at <= now &&
+            now - at < THREAD_USAGE_CACHE_TTL_MS &&
+            (!week || now < Date.parse(week.endsAt))
+          ) {
+            const day = makeDayFormatter(input.timeZone);
+            if (day(at) === day(now)) return cached.value;
           }
         }
-        const value = yield* compute(input);
-        if (value.refreshing !== true) {
-          remember(key, yield* Clock.currentTimeMillis, value);
-        }
-        return value;
-      }).pipe(
-        Effect.mapError((cause) =>
-          isUsageReadError(cause)
-            ? cause
-            : new UsageReadError({
-                reason: "scanFailed",
-                detail: "Could not read chat usage.",
-                cause,
-              }),
-        ),
-      ),
+        // A caller willing to show cached figures must not queue behind an
+        // awaited refresh. Peers with the same requirement share even the SQL
+        // and aggregation, and closing one window cannot cancel another's read.
+        const flightKey = `${currentVersion}:${input.awaitRefresh === true}:${key}`;
+        const pending = inFlight.get(flightKey);
+        if (pending !== undefined) return yield* Fiber.join(pending);
+        const fiber = yield* compute(input, key).pipe(Effect.forkIn(scope));
+        inFlight.set(flightKey, fiber);
+        fiber.addObserver(() => inFlight.delete(flightKey));
+        return yield* Fiber.join(fiber);
+      }),
   });
 });
 export const layer = Layer.effect(ThreadUsageService, make);

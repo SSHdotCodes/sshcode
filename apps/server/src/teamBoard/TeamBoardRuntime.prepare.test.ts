@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   EventId,
+  TurnItemId,
   MessageId,
   NodeId,
   type OrchestrationV2Run,
@@ -15,6 +16,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Statement from "effect/sql/Statement";
@@ -336,13 +338,19 @@ const head = "a".repeat(40);
 const labRepo = "d1e176f2d8845d855051";
 /** The runtime beside a board that only keeps what it is told, over checkouts with one new file. */
 const startRuntime = (options: {
+  readonly projectRoot?: () => string;
+  readonly topLevel?: (cwd: string) => string;
+  readonly headAt?: (cwd: string) => string;
   readonly projections: ProjectionStore.ProjectionStoreV2["Service"];
   readonly openRepos?: ReadonlySet<string>;
   readonly events?: Partial<EventSink.EventSinkV2["Service"]>;
   /** What `git status` lists in a checkout, instead of the one new file. */
   readonly status?: (cwd: string) => string;
+  readonly onNotice?: (threadId: ThreadId) => void;
 }) =>
   Effect.gen(function* () {
+    let mergeCheck: Parameters<TeamBoard.TeamBoard["Service"]["registerMergeCheck"]>[0] = () =>
+      Effect.succeed(undefined);
     const updates: Array<BoardTeam> = [];
     const compared: Array<ReadonlyArray<BoardPair>> = [];
     const told: Array<string> = [];
@@ -352,7 +360,9 @@ const startRuntime = (options: {
         Layer.provide(
           Layer.mergeAll(
             Layer.mock(TeamBoard.TeamBoard)({
-              registerMergeCheck: () => {},
+              registerMergeCheck: (check) => {
+                mergeCheck = check;
+              },
               registerFinalScan: () => {},
               registerSubagent: () => {},
               registerChildPreparation: () => {},
@@ -370,7 +380,10 @@ const startRuntime = (options: {
                 })),
               updateEdits: ({ pairs }) => Effect.sync(() => compared.push(pairs)),
               queueNotice: ({ threadId }, text) =>
-                Effect.sync(() => void told.push(`${threadId}: ${text}`)),
+                Effect.sync(() => {
+                  told.push(`${threadId}: ${text}`);
+                  options.onNotice?.(threadId);
+                }),
               tick: Effect.void,
               editRefreshes: Stream.empty,
               notices: Stream.empty,
@@ -383,12 +396,12 @@ const startRuntime = (options: {
                   stdout: args.includes("--git-common-dir")
                     ? "/lab/.git\n"
                     : args.includes("--show-toplevel")
-                      ? `${cwd}\n`
+                      ? `${options.topLevel?.(cwd) ?? cwd}\n`
                       : args.includes("status")
                         ? `# branch.oid ${head}\0${options.status?.(cwd) ?? "? new.ts\0"}`
                         : args.includes("diff")
                           ? ""
-                          : `${head}\n`,
+                          : `${options.headAt?.(cwd) ?? head}\n`,
                   stderr: "",
                   exitCode: ChildProcessSpawner.ExitCode(0),
                   stdoutTruncated: false,
@@ -401,7 +414,10 @@ const startRuntime = (options: {
               ...options.events,
             }),
             Layer.mock(ProjectStore.ProjectStoreV2)({
-              get: () => Effect.succeed(Option.some({ workspaceRoot: "/lab/root" } as never)),
+              get: () =>
+                Effect.succeed(
+                  Option.some({ workspaceRoot: options.projectRoot?.() ?? "/lab/root" } as never),
+                ),
             }),
             Layer.mock(ThreadManagement.ThreadManagementService)({}),
             Layer.succeed(ProjectionStore.ProjectionStoreV2, options.projections),
@@ -409,8 +425,27 @@ const startRuntime = (options: {
         ),
       ),
     );
-    return { updates, compared, told };
+    return { updates, compared, told, mergeCheck };
   });
+
+it.effect("merge checks follow a project to its new checkout", () =>
+  Effect.gen(function* () {
+    const { projections, createChat } = yield* makeChats;
+    yield* createChat(lead);
+    let folder = "/lab/root";
+    const { mergeCheck } = yield* startRuntime({
+      projections,
+      projectRoot: () => folder,
+      headAt: (cwd) => (cwd === "/lab/moved" ? "b".repeat(40) : head),
+    });
+    assert.equal((yield* mergeCheck(lead, labRepo, []))?.target, "HEAD aaaaaaaa");
+    folder = "/lab/moved";
+    assert.equal((yield* mergeCheck(lead, labRepo, []))?.target, "HEAD bbbbbbbb");
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(TeamBoardTestkit.layerProjections.pipe(Layer.provideMerge(NodeServices.layer))),
+  ),
+);
 
 it.effect("subagents that work in their lead's worktree are not told of each other's edits", () =>
   Effect.gen(function* () {
@@ -574,4 +609,104 @@ it.effect("a helper that works in a subagent's own worktree is not another chat 
     Effect.scoped,
     Effect.provide(TeamBoardTestkit.layerProjections.pipe(Layer.provideMerge(NodeServices.layer))),
   ),
+);
+
+it.effect.each(["plain", "absolute link", "relative link", "beside the project"] as const)(
+  "credits early edits in the current run without blaming it for pre-existing files (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const { projections, createChat, createRun, assign } = yield* makeChats;
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      yield* fs.makeDirectory(dir + "/real");
+      yield* fs.symlink(dir + "/real", dir + "/link");
+      const beside = scenario === "beside the project";
+      if (beside) yield* fs.makeDirectory(dir + "/real/app");
+      const cwd = scenario === "plain" ? "/lab/root" : dir + (beside ? "/link/app" : "/link");
+      const physical =
+        scenario === "plain" ? cwd : yield* fs.realPath(beside ? dir + "/link" : cwd);
+      const edited = beside ? "lib/settings.ts" : "settings.ts";
+      yield* createChat(lead);
+      for (const child of ["child-1", "child-2"].map((id) => ThreadId.make(id))) {
+        yield* createChat(child, { worktreePath: `/lab/${child}`, teamBoard: true });
+        yield* assign(child);
+        yield* createRun(child, { status: "running" });
+      }
+      const threadId = ThreadId.make("outside");
+      const runId = RunId.make("early");
+      yield* createChat(threadId, { teamBoard: true });
+      const now = yield* DateTime.now;
+      const edit = (runId: RunId, fileName: string, ordinal: number) =>
+        projections.apply({
+          id: EventId.make(`edit-${ordinal}`),
+          type: "turn-item.updated",
+          threadId,
+          runId,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make(`write-${ordinal}`),
+            threadId,
+            runId,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "file_change",
+            fileName,
+          },
+        });
+      const old = RunId.make("earlier");
+      yield* createRun(threadId, { id: old, status: "completed", completedAt: now });
+      yield* edit(old, beside ? "../old.ts" : "old.ts", 1);
+      yield* createRun(threadId, { id: runId, status: "running", ordinal: 2 });
+      // Its folder is gone again, and the project is only one folder of the repository.
+      yield* edit(
+        runId,
+        beside
+          ? dir + "/link/lib/settings.ts"
+          : scenario === "relative link"
+            ? "settings.ts"
+            : cwd + "/settings.ts",
+        2,
+      );
+      const notified = yield* Deferred.make<void>();
+      const nextScan = yield* Deferred.make<void>();
+      let looked = false;
+      const { told } = yield* startRuntime({
+        projections,
+        onNotice: (recipient) => {
+          if (recipient === "child-2") Deferred.doneUnsafe(notified, Effect.void);
+        },
+        projectRoot: () => cwd,
+        topLevel: (folder) => (folder === cwd ? physical : folder),
+        status: (folder) => {
+          if (folder === cwd) {
+            looked = true;
+            return `? untouched.ts\0? old.ts\0? ${edited}\0`;
+          }
+          if (looked) Deferred.doneUnsafe(nextScan, Effect.void);
+          return folder === "/lab/child-1" ? "? untouched.ts\0? old.ts\0" : `? ${edited}\0`;
+        },
+      });
+      yield* TestClock.adjust("60 seconds");
+      yield* Deferred.await(notified);
+      yield* TestClock.adjust("60 seconds");
+      yield* Deferred.await(nextScan);
+      assert.deepStrictEqual(told, [
+        `child-2: Another chat in this repo is also changing ${edited}.`,
+      ]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        TeamBoardTestkit.layerProjections.pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
 );

@@ -228,7 +228,7 @@ type ServerConfigSubscriptionError =
   | Rpc.ErrorExit<typeof WsSubscribeServerConfigRpc>
   | RpcClientError.RpcClientError;
 type ServerConfigSubscription = Stream.Stream<
-  ServerConfigStreamEvent,
+  ServerConfigStreamEvent & { readonly configDigest?: string },
   ServerConfigSubscriptionError
 >;
 type ServerConfigSubscriptionInput = Parameters<
@@ -244,6 +244,7 @@ type UsageLimitSourcesUpdatedEvent = Extract<
 >;
 
 interface ServerConfigReplayState {
+  readonly configDigest: string | undefined;
   readonly projection: ServerConfigProjection;
   readonly revision: number;
   readonly themesEvent: EnvironmentThemesUpdatedEvent | undefined;
@@ -263,6 +264,7 @@ function serverConfigReplayEvents(
     version: 1 as const,
     type: "snapshot" as const,
     config: withoutEnvironmentThemes(state.projection.config),
+    ...(state.configDigest === undefined ? {} : { configDigest: state.configDigest }),
   };
   return [
     snapshot,
@@ -721,12 +723,12 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     });
     const bootCursorStore = yield* Persistence.BootSyncCursorStore;
     const ramCached = cachedConfigs.get(connection.environmentId);
-    const knownConfigDigest =
-      ramCached?.digest ??
+    const storedDigest = () =>
       usableDigest(
         digestCache.getSync(connection.environmentId) ??
           bootCursorStore.readSync(connection.environmentId)?.serverConfigDigest,
       );
+    const knownConfigDigest = ramCached?.digest ?? storedDigest();
     // Avoid blocking subscribeServerConfig on disk loadServerConfig when a knownConfigDigest
     // is already available synchronously; if the server answers with snapshotUnchanged: true
     // we hydrate lazily from RAM or cache (falling back to serverGetConfig if cache is missing).
@@ -756,6 +758,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
         .save(connection.environmentId, { serverConfigDigest: saved })
         .pipe(Effect.ignore);
     };
+    let hasDigestBase = true;
     const serverConfigSource = protocolClient[WS_METHODS.subscribeServerConfig]({
       ...withCatalogReuse(serverConfigInput),
       ...(knownConfigDigest === undefined ? {} : { knownConfigDigest }),
@@ -772,6 +775,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
         Effect.gen(function* () {
           let effectiveEvent = withSavedCatalogDigests(wireEvent);
           let cachedBase: ServerConfig | undefined = ramCached?.config;
+          if (wireEvent.type === "snapshot") hasDigestBase = true;
           if (wireEvent.type === "snapshot" && wireEvent.snapshotUnchanged === true) {
             if (cachedBase === undefined && Option.isSome(cache)) {
               cachedBase = Option.getOrUndefined(
@@ -779,20 +783,20 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
                   .loadServerConfig(connection.environmentId)
                   .pipe(Effect.orElseSucceed(() => Option.none<ServerConfig>())),
               );
+              // Another connection may have replaced the disk snapshot during the handshake.
+              if (storedDigest() !== knownConfigDigest) cachedBase = undefined;
             }
             if (cachedBase === undefined) {
-              // Cache was evicted out-of-band after digest matched; fetch one full config snapshot.
               const fullConfig = yield* protocolClient[WS_METHODS.serverGetConfig]({});
-              effectiveEvent = {
-                version: 1,
-                type: "snapshot",
-                config: fullConfig,
-                ...(wireEvent.configDigest === undefined
-                  ? {}
-                  : { configDigest: wireEvent.configDigest }),
-              };
+              // A separate request can already be newer. Its deltas cannot prove a match either.
+              hasDigestBase = false;
+              effectiveEvent = { version: 1, type: "snapshot", config: fullConfig };
             }
           }
+          const eventDigest =
+            hasDigestBase && "configDigest" in effectiveEvent
+              ? effectiveEvent.configDigest
+              : undefined;
           const buffered = yield* Ref.modify(serverConfigState, (current) => {
             const projection = applyServerConfigProjection(
               Option.map(current, (state) => state.projection),
@@ -805,7 +809,16 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
             }
 
             const event = projection.value.latestEvent;
+            // These separate feeds do not participate in the settings digest. A later subscriber
+            // still needs the last settings digest with its replayed snapshot.
+            const configDigest =
+              event.type === "environmentThemesUpdated" ||
+              event.type === "usageLimitSourcesUpdated" ||
+              event.type === "chatTabsUpdated"
+                ? Option.getOrUndefined(current)?.configDigest
+                : eventDigest;
             const next = {
+              configDigest,
               projection: projection.value,
               revision: Option.match(current, {
                 onNone: () => 1,
@@ -827,7 +840,11 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
                     : Option.getOrUndefined(current)?.sourcesEvent,
             } satisfies ServerConfigReplayState;
             return [
-              Option.some({ event, replay: next, revision: next.revision }),
+              Option.some({
+                event: eventDigest === undefined ? event : { ...event, configDigest: eventDigest },
+                replay: next,
+                revision: next.revision,
+              }),
               Option.some(next),
             ] as const;
           });
@@ -840,7 +857,6 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
             ) {
               heldProviders.set(connection.environmentId, config.providers);
             }
-            const eventDigest = "configDigest" in wireEvent ? wireEvent.configDigest : undefined;
             if (eventDigest !== undefined) {
               yield* persistConfigDigest(config, eventDigest);
             }
@@ -967,7 +983,16 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
           () => Option.none<ServerConfigProjection>(),
           (current, event) => {
             const projection = applyServerConfigProjection(current, event);
-            return [projection, Option.isSome(projection) ? [projection.value.latestEvent] : []];
+            if (Option.isNone(projection)) return [projection, []];
+            const expanded = projection.value.latestEvent;
+            return [
+              projection,
+              [
+                "configDigest" in event
+                  ? { ...expanded, configDigest: event.configDigest }
+                  : expanded,
+              ],
+            ];
           },
         ),
       );

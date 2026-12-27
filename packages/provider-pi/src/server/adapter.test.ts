@@ -520,6 +520,7 @@ const makeAdapter = Effect.fnUntraced(function* (
   forkFake?: FakePi,
   continuationRequests?: PiAdapterV2Options["continuationRequests"],
   flavor?: PiAdapterV2Options["flavor"],
+  environment: NodeJS.ProcessEnv = {},
 ) {
   const spawner =
     forkFake === undefined
@@ -551,7 +552,7 @@ const makeAdapter = Effect.fnUntraced(function* (
     instanceId: flavor ? ProviderInstanceId.make(flavor.kind) : PI_INSTANCE_ID,
     settings: { enabled: true, binaryPath: flavor?.command ?? "pi", launchArgs, customModels: [] },
     ...(flavor ? { flavor } : {}),
-    environment: {},
+    environment,
   }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
 });
 
@@ -1747,7 +1748,11 @@ describe("PiAdapterV2", () => {
   it.effect("skips stray output of an extension and ends the turn on a broken record", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
-      const killed = yield* Deferred.make<void>();
+      const exited = yield* Deferred.make<
+        ChildProcessSpawner.ExitCode,
+        PlatformError.PlatformError
+      >();
+      const stopped = yield* Deferred.make<boolean>();
       const { runtime, takeEvent } = yield* openRuntime({
         ...fake,
         spawner: ChildProcessSpawner.make((command) =>
@@ -1755,12 +1760,29 @@ describe("PiAdapterV2", () => {
             Effect.map((child) =>
               ChildProcessSpawner.makeHandle({
                 ...child,
-                kill: () => Deferred.succeed(killed, undefined).pipe(Effect.asVoid),
+                exitCode: Deferred.await(exited),
+                kill: () =>
+                  Deferred.fail(
+                    exited,
+                    PlatformError.systemError({
+                      _tag: "Unknown",
+                      module: "ChildProcess",
+                      method: "exitCode",
+                      cause: new Error("Process interrupted due to receipt of signal: 'SIGKILL'"),
+                    }),
+                  ).pipe(Effect.asVoid),
               }),
             ),
           ),
         ),
-      });
+      }).pipe(
+        Effect.provideService(AgentScope, {
+          ...AgentScope.defaultValue(),
+          wrap: ({ command, args }) =>
+            Effect.succeed({ command, args, unit: "t3code-pi-test.scope" }),
+          stop: (_, killed) => Deferred.succeed(stopped, killed === true).pipe(Effect.asVoid),
+        }),
+      );
       const providerThread = yield* runtime.ensureThread({
         threadId: THREAD_ID,
         modelSelection: modelSelection("default"),
@@ -1790,8 +1812,8 @@ describe("PiAdapterV2", () => {
       const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
       assert(terminal.type === "turn.terminal");
       assert.equal(terminal.failure?.message, UNREADABLE_OUTPUT);
-      // Pi itself knows nothing of this and would go on working.
-      yield* Deferred.await(killed);
+      // The transport escalated its own stop. This SIGKILL cannot be an OOM.
+      assert.isFalse(yield* Deferred.await(stopped));
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -2086,6 +2108,140 @@ describe("PiAdapterV2", () => {
       assert.isFalse(fake.allRequests().some((request) => request.type === "new_session"));
       yield* startTurn(runtime, providerThread, "default");
       yield* fake.takeRequest("prompt");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("a cancelled Pi session switch leaves no wake for the next registration", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(
+        fake,
+        "default",
+        THREAD_ID,
+        SESSION_ID,
+        undefined,
+        {
+          offer: () => Effect.void,
+        },
+      );
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      fake.queueState({ sessionFile: "/fake/other-session.jsonl" });
+      fake.deferNextLifecycle("switch_session");
+      const resumed = yield* runtime
+        .resumeThread({ providerThread })
+        .pipe(Effect.flip, Effect.forkChild);
+      const request = yield* fake.takeRequest("switch_session");
+      yield* fake.emit({ type: "agent_start" });
+      yield* fake.emit({ type: "agent_settled" });
+      yield* fake.emit({
+        type: "response",
+        id: request.id,
+        command: "switch_session",
+        success: true,
+        data: { cancelled: true },
+      });
+      assert.match(String((yield* Fiber.join(resumed)).cause), /cancelled/);
+      // The original file is still open. No new switch clears the cancelled attempt's frames.
+      yield* runtime.resumeThread({ providerThread });
+      assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+      yield* fake.emit({ type: "agent_start" });
+      yield* takeEvent(
+        (event) =>
+          event.type === "provider_session.updated" && event.providerSession.status === "running",
+      );
+      assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("a run Pi begins while its session opens joins the turn it was opened for", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const offers = yield* Queue.unbounded<string>();
+      const { runtime, takeEvent } = yield* openRuntime(
+        fake,
+        "default",
+        THREAD_ID,
+        SESSION_ID,
+        undefined,
+        { offer: ({ threadId }) => Queue.offer(offers, threadId).pipe(Effect.asVoid) },
+      );
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      fake.queueState({ sessionFile: "/fake/other-session.jsonl" });
+      fake.deferNextLifecycle("switch_session");
+      const resumed = yield* runtime.resumeThread({ providerThread }).pipe(Effect.forkChild);
+      const request = yield* fake.takeRequest("switch_session");
+      // Step Code goes on with an open goal before it answers.
+      yield* fake.emit({ type: "agent_start" });
+      yield* fake.emit({
+        type: "response",
+        id: request.id,
+        command: "switch_session",
+        success: true,
+        data: { cancelled: false },
+      });
+      yield* Fiber.join(resumed);
+      yield* startTurn(runtime, providerThread);
+      yield* fake.takeRequest("prompt");
+      yield* fake.emit({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "Went on" }],
+          stopReason: "stop",
+        },
+      });
+      fake.queueState({ isStreaming: false });
+      yield* fake.emit({ type: "agent_settled" });
+      yield* fake.emit({ type: "response", command: "prompt", success: true });
+      const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
+      assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
+      // No empty run of its own follows.
+      yield* TestClock.adjust(Duration.seconds(10));
+      assert.equal(yield* Queue.size(offers), 0);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("Stop aborts a run Pi began by itself after the first one settled", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread);
+      yield* fake.takeRequest("prompt");
+      const running = yield* takeEvent((event) => event.type === "provider_turn.updated");
+      if (running.type !== "provider_turn.updated") return assert.fail("Missing turn");
+      fake.setStreaming(true);
+      yield* fake.emit({ type: "agent_start" });
+      yield* fake.emit({ type: "agent_settled" });
+      yield* fake.emit({ type: "agent_start" });
+      yield* fake.emit({
+        type: "tool_execution_start",
+        toolName: "bash",
+        toolCallId: "round-two",
+        args: { command: "make" },
+      });
+      yield* takeEvent(
+        (event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "command_execution",
+      );
+      yield* runtime.interruptTurn({ providerThread, providerTurnId: running.providerTurn.id });
+      yield* fake.takeRequest("abort");
+      fake.setStreaming(false);
+      yield* fake.emit({ type: "agent_settled" });
+      const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
+      assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "interrupted");
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -3853,6 +4009,51 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect("sends the first words and paragraph before the next stream flush", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread);
+      yield* fake.takeRequest("prompt");
+      yield* fake.emit({ type: "response", command: "prompt", success: true });
+      yield* fake.emit({ type: "agent_start" });
+      yield* fake.emit({ type: "message_start", message: { role: "assistant" } });
+      const update = (contentIndex: number, event: Record<string, unknown>) =>
+        fake.emit({
+          type: "message_update",
+          assistantMessageEvent: { contentIndex, ...event },
+        });
+      for (const delta of ["First", " words.", "\n", "\n", "Next."]) {
+        yield* update(0, { type: "text_delta", delta });
+      }
+      yield* update(0, { type: "text_end", content: "First words.\n\nNext." });
+
+      // On reconnect a new block can restart with just a blank line.
+      yield* update(1, { type: "text_delta", delta: "Draft" });
+      yield* update(1, { type: "text_start" });
+      yield* update(1, { type: "text_delta", delta: "\n\n" });
+      yield* update(1, { type: "text_delta", delta: "Again" });
+      yield* update(1, { type: "text_end", content: "\n\nAgain." });
+      const nextMessage = takeEvent((event) => event.type === "message.updated");
+      for (const [text, streaming] of [
+        ["First", true],
+        ["First words.\n\n", true],
+        ["First words.\n\nNext.", false],
+        ["Draft", true],
+        ["\n\nAgain", true],
+        ["\n\nAgain.", false],
+      ] as const) {
+        const event = yield* nextMessage;
+        assert.deepInclude(event.type === "message.updated" && event.message, { text, streaming });
+      }
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect.each([false, true])(
     "does not publish a whitespace-only text block (completes after a stream flush: %s)",
     (outlivesFlush) =>
@@ -5435,6 +5636,59 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect("keeps a prompt starting with a file path open until Pi answers", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(
+        runtime,
+        providerThread,
+        "default",
+        [],
+        "/workspace/file.ts:12 explain this",
+      );
+      yield* fake.takeRequest("prompt");
+      yield* fake.emit({ type: "response", command: "prompt", success: true });
+      // An extension reports progress before the agent starts. Its acknowledgement
+      // while Pi still looks idle must not finish a normal prompt.
+      for (const message of ["Preparing", "Ready"]) {
+        yield* fake.emit({
+          type: "extension_ui_request",
+          id: message,
+          method: "notify",
+          notifyType: "info",
+          message,
+        });
+        const notice = yield* takeEvent(
+          (event) =>
+            event.type === "turn.terminal" ||
+            (event.type === "turn_item.updated" && event.turnItem.type === "dynamic_tool"),
+        );
+        assert.equal(notice.type, "turn_item.updated");
+      }
+      yield* fake.emit({ type: "agent_start" });
+      yield* fake.emit({ type: "message_start", message: { role: "assistant" } });
+      yield* fake.emit({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_end", contentIndex: 0, content: "Here it is" },
+      });
+      yield* fake.emit({ type: "message_end", message: { role: "assistant" } });
+      yield* fake.emit({ type: "agent_settled" });
+      const reply = yield* takeEvent(
+        (event) => event.type === "turn.terminal" || event.type === "message.updated",
+      );
+      assert.isTrue(reply.type === "message.updated" && reply.message.text === "Here it is");
+      assert.deepInclude(yield* takeEvent((event) => event.type === "turn.terminal"), {
+        status: "completed",
+      });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("settles a command-only prompt from its deferred ack and idle probe", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
@@ -5912,9 +6166,13 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect.each([false, true])(
-    "keeps a text steer's refusal separate from its original prompt, after timeout=%s",
-    (afterTimeout) =>
+  it.effect.each([
+    { afterTimeout: false, text: "Continue with the tests" },
+    { afterTimeout: true, text: "Continue with the tests" },
+    { afterTimeout: false, text: "  /workspace/check.ts review this" },
+  ])(
+    "keeps a text steer's refusal separate from its original prompt, after timeout=$afterTimeout ($text)",
+    ({ afterTimeout, text }) =>
       Effect.gen(function* () {
         const fake = yield* makeFakePi;
         const { runtime, takeEvent } = yield* openRuntime(fake);
@@ -5936,7 +6194,7 @@ describe("PiAdapterV2", () => {
             providerTurnId: running.providerTurn.id,
             message: {
               messageId: "message:thread-pi-test:refused" as never,
-              text: "Continue with the tests",
+              text,
               attachments: [],
               createdBy: "user",
               creationSource: "web",
@@ -8608,6 +8866,50 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect("settles when a second extension command overtakes the first idle check", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread, "default", [], "/first");
+      yield* fake.takeRequest("prompt");
+      const running = yield* takeEvent((event) => event.type === "provider_turn.updated");
+      if (running.type !== "provider_turn.updated") assert.fail("missing running turn");
+      const handled = {
+        type: "response",
+        command: "prompt",
+        success: true,
+        data: { disposition: "handled" },
+      };
+      fake.deferNextState();
+      yield* fake.emit(handled);
+      yield* fake.takeRequest("get_state");
+      yield* runtime.steerTurn({
+        threadId: THREAD_ID,
+        runId: RunId.make("run:thread-pi-test:1"),
+        providerThread,
+        providerTurnId: running.providerTurn.id,
+        message: {
+          messageId: MessageId.make("message:second"),
+          text: "/second",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+      });
+      yield* fake.takeRequest("prompt");
+      yield* fake.resolveDeferredState({ isStreaming: false });
+      yield* fake.emit(handled);
+      // Neither command starts an agent run, so there is no agent_settled to follow.
+      const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
+      assert.deepInclude(terminal, { status: "completed" });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("leaves a slash command Pi refused mid-turn unread for the chat", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
@@ -9262,6 +9564,55 @@ describe("Step Code RPC", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect.each([true, false])(
+    "keeps Step Code's own folder and writes in Full access (existing login %s)",
+    (signedIn) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const home = yield* fs.makeTempDirectoryScoped({ prefix: "step-profile-" });
+        const root = signedIn ? home + "/custom" : home + "/.stepcode";
+        const agent = root + "/agent";
+        yield* fs.makeDirectory(agent, { recursive: true });
+        if (signedIn) yield* fs.writeFileString(root + "/.credentials.json", "original");
+        const config = [
+          "# StepCode configuration",
+          "fullAccessAcknowledged = false",
+          'defaultProvider = "step"',
+          "[approval]",
+          'preset = "ask"',
+          "fullAccessAcknowledged = false",
+        ].join("\n");
+        yield* fs.writeFileString(root + "/config.toml", config);
+        yield* fs.writeFileString(agent + "/models.json", '{"providers":{}}');
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const fake = yield* makeFakePi;
+            const adapter = yield* makeAdapter(fake, "", undefined, undefined, STEP_CODE_FLAVOR, {
+              HOME: home,
+              ...(signedIn ? { STEP_CODING_AGENT_DIR: agent } : {}),
+            });
+            yield* adapter.openSession({
+              threadId: THREAD_ID,
+              providerSessionId: SESSION_ID,
+              modelSelection: { instanceId: adapter.instanceId, model: "default" },
+              runtimePolicy,
+            });
+            const { env } = fake.lastSpawn();
+            const dir = env.STEP_CODING_AGENT_DIR ?? env.HOME + "/.stepcode/agent";
+            const used = dir.slice(0, dir.lastIndexOf("/"));
+            assert.equal(yield* fs.readFileString(dir + "/models.json"), '{"providers":{}}');
+            yield* fs.writeFileString(used + "/.credentials.json", "renewed");
+            yield* fs.writeFileString(used + "/new-setting", "saved");
+            assert.equal(used, root);
+            assert.isUndefined(env.STEPCODE_AUTH_PATH);
+          }),
+        );
+        assert.equal(yield* fs.readFileString(root + "/.credentials.json"), "renewed");
+        assert.equal(yield* fs.readFileString(root + "/new-setting"), "saved");
+        assert.equal(yield* fs.readFileString(root + "/config.toml"), config);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("acknowledges Step Code full access for this session only", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
@@ -9279,6 +9630,301 @@ describe("Step Code RPC", () => {
       const response = yield* fake.takeRequest("extension_ui_response");
       assert.equal(response["id"], "step-full-access");
       assert.equal(response["value"], sessionOnly);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  const openStepTurn = Effect.fnUntraced(function* () {
+    const fake = yield* makeFakePi;
+    const { runtime, takeEvent } = yield* openRuntime(
+      fake,
+      "default",
+      THREAD_ID,
+      SESSION_ID,
+      undefined,
+      undefined,
+      { policy: runtimePolicy },
+    );
+    const selection = { instanceId: runtime.instanceId, model: "default" };
+    const providerThread = yield* runtime.ensureThread({
+      threadId: THREAD_ID,
+      modelSelection: selection,
+      runtimePolicy,
+    });
+    yield* startTurn(runtime, providerThread, "default", [], "Go", selection);
+    yield* fake.takeRequest("prompt");
+    yield* fake.emit({ type: "agent_start" });
+    return { fake, runtime, takeEvent };
+  });
+
+  // Recorded from Step Code 0.3.0.
+  it.effect("a Step Code subagent in the background works until its lane reports the end", () =>
+    Effect.gen(function* () {
+      const { fake, runtime, takeEvent } = yield* openStepTurn();
+      const takeSubagent = Effect.fnUntraced(function* (index: number) {
+        const event = yield* takeEvent(
+          (event) =>
+            event.type === "subagent.updated" &&
+            event.subagent.nativeTaskRef?.nativeId === `call_lane:subagent:${index}`,
+        );
+        if (event.type !== "subagent.updated") return assert.fail("Missing subagent");
+        const { title, status, result } = event.subagent;
+        return { title, status, result };
+      });
+      const queued = { status: "queued", exitCode: -1, messages: [], agent: "general" };
+      yield* fake.emit({
+        type: "tool_execution_end",
+        toolCallId: "call_lane",
+        toolName: "subagent",
+        isError: false,
+        result: {
+          content: [{ type: "text", text: "Started background lane lane_1 (chain, 3 tasks)." }],
+          details: {
+            mode: "chain",
+            agentId: "lane_1",
+            status: "running",
+            results: [
+              { ...queued, step: 1, task: "Look", description: "Look around" },
+              { ...queued, step: 2, task: "Write {previous}", description: "Write it" },
+              { ...queued, step: 3, task: "Check {previous}", description: "Check it" },
+            ],
+          },
+        },
+      });
+      for (const [index, title] of ["Look around", "Write it", "Check it"].entries())
+        assert.deepEqual(yield* takeSubagent(index), { title, status: "running", result: null });
+      assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
+
+      yield* fake.emit({
+        type: "entry_appended",
+        entry: {
+          type: "custom",
+          customType: "step-subagent-response",
+          data: {
+            laneId: "lane_1",
+            taskIndex: 0,
+            agent: "general",
+            task: "Look",
+            output: "Two files",
+          },
+        },
+      });
+      assert.deepEqual(yield* takeSubagent(0), {
+        title: "Look around",
+        status: "completed",
+        result: "Two files",
+      });
+
+      const detail =
+        "Current outcome: failed\n\nFailure reasons:\n- task 2 (general): disk full\n\nMode: chain; elapsed 1s";
+      yield* fake.emit({
+        type: "message_end",
+        message: {
+          role: "custom",
+          customType: "agent-notification",
+          display: true,
+          content: `<agent-notification lane="lane_1" tasks="3">Lane lane_1 finished: 1 completed, 1 failed, 1 skipped.\n${detail}</agent-notification>`,
+          details: {
+            agentId: "lane_1",
+            event: "background_failed",
+            status: "failed",
+            detail,
+            results: [
+              { agent: "general", status: "completed" },
+              { agent: "general", status: "failed" },
+              { agent: "general", status: "skipped" },
+            ],
+          },
+        },
+      });
+      assert.deepEqual(yield* takeSubagent(0), {
+        title: "Look around",
+        status: "completed",
+        result: "Two files",
+      });
+      assert.deepEqual(yield* takeSubagent(1), {
+        title: "Write it",
+        status: "failed",
+        result: "disk full",
+      });
+      assert.deepEqual(yield* takeSubagent(2), {
+        title: "Check it",
+        status: "cancelled",
+        result: null,
+      });
+      assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each(["sparse answers", "no answers"])(
+    "ends every reported Step Code chain task with %s",
+    (scenario) =>
+      Effect.gen(function* () {
+        const { fake, runtime, takeEvent } = yield* openStepTurn();
+        yield* fake.emit({
+          type: "tool_execution_end",
+          toolCallId: "chain",
+          toolName: "subagent",
+          isError: false,
+          result: {
+            details: {
+              mode: "chain",
+              agentId: "lane",
+              status: "running",
+              results: [{ agent: "first", status: "queued" }],
+            },
+          },
+        });
+        yield* takeEvent(
+          (event) => event.type === "subagent.updated" && event.subagent.status === "running",
+        );
+        for (const taskIndex of [-1, 1.5, ...(scenario === "sparse answers" ? [2] : [])]) {
+          yield* fake.emit({
+            type: "entry_appended",
+            entry: {
+              type: "custom",
+              customType: "step-subagent-response",
+              data: { laneId: "lane", taskIndex, agent: "third", output: "Done" },
+            },
+          });
+        }
+        yield* fake.emit({
+          type: "message_end",
+          message: {
+            role: "custom",
+            display: true,
+            customType: "agent-notification",
+            details: {
+              agentId: "lane",
+              status: "failed",
+              detail: "Failure reasons:\n- task 2 (second): disk full",
+              results: [
+                { agent: "first", status: "completed" },
+                { agent: "second", description: "Write it", status: "failed" },
+                { agent: "third", status: "completed" },
+              ],
+            },
+          },
+        });
+        yield* fake.emit({
+          type: "message_end",
+          message: { role: "custom", display: true, content: "After the lane" },
+        });
+        const rows = [];
+        while (true) {
+          const next = yield* takeEvent(
+            (event) =>
+              event.type === "subagent.updated" ||
+              event.type === "turn.terminal" ||
+              (event.type === "turn_item.updated" && event.turnItem.type === "system_notice"),
+          );
+          if (next.type !== "subagent.updated") {
+            assert.equal(next.type, "turn_item.updated");
+            break;
+          }
+          rows.push([next.subagent.title, next.subagent.status, next.subagent.result]);
+        }
+        assert.deepEqual(rows, [
+          ["first", "completed", null],
+          ["Write it", "failed", "disk full"],
+          ["third", "completed", scenario === "sparse answers" ? "Done" : null],
+        ]);
+        assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("the thread carries Step Code's goal until it is cleared", () =>
+    Effect.gen(function* () {
+      const { fake, takeEvent } = yield* openStepTurn();
+      const report = Effect.fnUntraced(function* (data: Record<string, unknown>) {
+        yield* fake.emit({
+          type: "entry_appended",
+          entry: { type: "custom", customType: "step-goal", data: { sessionId: "s", ...data } },
+        });
+        const event = yield* takeEvent(
+          (event) =>
+            event.type === "provider_thread.updated" && event.providerThread.goal !== undefined,
+        );
+        return event.type === "provider_thread.updated" ? event.providerThread.goal : undefined;
+      });
+      const goal = { objective: "Make it fast", status: "active", tokensUsed: 0 } as const;
+      assert.deepEqual(yield* report({ ...goal, iteration: 0 }), goal);
+      const blocked = {
+        ...goal,
+        status: "blocked",
+        tokensUsed: 820,
+        tokenBudget: 5_000,
+        timeUsedSeconds: 61,
+      } as const;
+      assert.deepEqual(yield* report({ ...blocked, iteration: 1 }), blocked);
+      assert.isNull(yield* report({ cleared: true }));
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("Step Code patches show as file changes and its notices as plain words", () =>
+    Effect.gen(function* () {
+      const { fake, takeEvent } = yield* openStepTurn();
+      const patches = [
+        "--- a.txt\n+++ b.txt\n@@ -1 +1 @@\n-one\n+two\n",
+        "--- /dev/null\n+++ c.txt\n",
+      ];
+      yield* fake.emit({
+        type: "tool_execution_start",
+        toolName: "apply_patch",
+        toolCallId: "patch",
+        args: {
+          input:
+            "*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n@@\n-one\n+two\n*** Add File: c.txt\n+*** Delete File: d.txt\n*** End Patch",
+        },
+      });
+      yield* fake.emit({
+        type: "tool_execution_end",
+        toolName: "apply_patch",
+        toolCallId: "patch",
+        result: {
+          content: [{ type: "text", text: "Applied the patch to 2 file(s)" }],
+          details: { changed: true, operations: patches.map((patch) => ({ change: { patch } })) },
+        },
+      });
+      const patched = yield* takeEvent(
+        (event) => event.type === "turn_item.updated" && event.turnItem.status === "completed",
+      );
+      if (patched.type !== "turn_item.updated" || patched.turnItem.type !== "file_change")
+        return assert.fail("Missing file change");
+      assert.equal(patched.turnItem.fileName, "b.txt");
+      assert.equal(patched.turnItem.diffStr, patches.join(""));
+      assert.deepEqual(patched.turnItem.changes, [
+        { operation: "update", path: "b.txt", oldPath: "a.txt" },
+        { operation: "add", path: "c.txt" },
+      ]);
+
+      const orders =
+        "This notice is that command's result: do not poll its log.\n</background-command-notice>";
+      for (const [content, message] of [
+        [
+          `<background-command-notice pid="12">\nBackground command finished: echo &quot;&lt;b&gt;&quot;\nExit status: 0 (completed)\nDirectory: /work\nLog: /tmp/12.log\nLast output:\n&lt;b&gt;\n${orders}`,
+          'Background command finished: echo "<b>"\n\n<b>',
+        ],
+        [
+          `<background-command-notice pid="13">\nBackground command finished: make\nExit status: 2 (failed)\nDirectory: /work\nLog: /tmp/13.log\nLast output: (nothing captured yet — read the log if you need it)\n${orders}`,
+          "Background command failed with exit code 2: make",
+        ],
+        [
+          '<agent-notification lane="lane_9" tasks="1">Lane lane_9 requests input.\nWhich &amp; why?\n\nMode: single; elapsed 1s; turns 1</agent-notification>',
+          "Lane lane_9 requests input.\nWhich & why?",
+        ],
+        ["[cron] check it", "[cron] check it"],
+      ]) {
+        yield* fake.emit({
+          type: "message_end",
+          message: { role: "custom", display: true, content },
+        });
+        const notice = yield* takeEvent(
+          (event) => event.type === "turn_item.updated" && event.turnItem.type === "system_notice",
+        );
+        if (notice.type !== "turn_item.updated" || notice.turnItem.type !== "system_notice")
+          return assert.fail("Missing notice");
+        assert.equal(notice.turnItem.message, message);
+      }
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

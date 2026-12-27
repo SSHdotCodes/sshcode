@@ -21,6 +21,10 @@ import {
   AuthRelayWriteScope,
   AuthTerminalReadScope,
   AuthTerminalOperateScope,
+  AuthStandardClientScopes,
+  AuthOwnerConnectScopes,
+  WrappedReadError,
+  type AuthEnvironmentScope,
   clientRpcRequiredScopes,
   WS_METHODS,
   WsRpcGroup,
@@ -56,6 +60,51 @@ describe("RPC authorization scopes", () => {
     // The app's query for one chat never asks for permission first, so a rule here would refuse it.
     expect(clientRpcRequiredScopes(WS_METHODS.serverGetThreadUsage, {})).toEqual([]);
   });
+
+  it.effect("tells only an owner's device how their year went", () =>
+    Effect.gen(function* () {
+      let handled = 0;
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof WS_METHODS.wrappedRead> =>
+            tag !== WS_METHODS.wrappedRead,
+        ),
+      );
+      const ask = (scopes: ReadonlyArray<AuthEnvironmentScope>) =>
+        RpcTest.makeClient(group).pipe(
+          Effect.flatMap((client) =>
+            client[WS_METHODS.wrappedRead]({ year: 2026, timeZone: "Europe/Paris" }),
+          ),
+          Effect.provide(
+            Layer.merge(
+              group.toLayerHandler(WS_METHODS.wrappedRead, () =>
+                Effect.sync(() => {
+                  handled++;
+                }).pipe(Effect.andThen(new WrappedReadError({ reason: "asked" }))),
+              ),
+              RpcAuthorization.layer(scopes),
+            ),
+          ),
+          Effect.flip,
+        );
+      // A guest, a device that only reads or chats, and one that only sees diagnostics.
+      const without = (...left: ReadonlyArray<AuthEnvironmentScope>) =>
+        AuthStandardClientScopes.filter((scope) => !left.includes(scope));
+      for (const scopes of [
+        [],
+        [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+        [AuthDiagnosticsReadScope, AuthOrchestrationReadScope],
+        without(AuthSettingsWriteScope),
+        without(AuthDiagnosticsReadScope),
+      ])
+        expect((yield* ask(scopes))._tag).toBe("EnvironmentAuthorizationError");
+      expect(handled).toBe(0);
+      expect(clientRpcRequiredScopes(WS_METHODS.wrappedRead, {})).toEqual(
+        RpcAuthorization.requiredScopesForRpcCall(WS_METHODS.wrappedRead, {}),
+      );
+      expect(yield* ask(AuthOwnerConnectScopes)).toMatchObject({ reason: "asked" });
+    }).pipe(Effect.scoped),
+  );
 
   it.effect(
     "rejects server.getThreadUsage for a diagnostics-only token before the handler runs",
@@ -246,7 +295,9 @@ describe("RPC authorization scopes", () => {
           credentialRef: "opaque-ref",
           value: "throwaway",
         }).pipe(Effect.flip),
-      ).toMatchObject({ message: "Use a direct owner connection for this action." });
+      ).toMatchObject({
+        message: "This only works in SSHCode on the computer itself, or on a phone you added.",
+      });
       expect(writes).toBe(0);
       const allowed = yield* RpcTest.makeClient(credentialGroup).pipe(
         Effect.provide(
@@ -764,6 +815,82 @@ describe("settings mutation authorization", () => {
       }
       expect(operator.handled()).toBe(patches.length);
     }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "deleting, renaming, disabling, or clearing project MCP servers needs providers:manage",
+    () =>
+      Effect.gen(function* () {
+        const projectId = ProjectId.make("project-mcp");
+        const update = (scopes: Parameters<typeof RpcAuthorization.layer>[0]) => {
+          let handled = 0;
+          return RpcTest.makeClient(group).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                group.toLayerHandler(WS_METHODS.serverUpdateSettings, () =>
+                  Effect.sync(() => {
+                    handled++;
+                    return DEFAULT_SERVER_SETTINGS;
+                  }),
+                ),
+                RpcAuthorization.layer(scopes),
+              ),
+            ),
+            Effect.map((client) => ({ client, handled: () => handled })),
+          );
+        };
+        const privilegedPatches = [
+          {
+            projectSettingsOverrideKeys: ["mcpServers" as const],
+            projectMcpServerEdit: { name: "own" },
+            projectSettingsOverrides: { [projectId]: { mcpServers: {} } },
+          },
+          {
+            projectSettingsOverrideKeys: ["mcpServers" as const],
+            projectMcpServerEdit: { from: "own", name: "renamed", only: "none" as const },
+            projectSettingsOverrides: {
+              [projectId]: { mcpServers: { renamed: { enabled: true } } },
+            },
+          },
+          {
+            projectSettingsOverrideKeys: ["mcpServers" as const],
+            projectMcpServerEdit: { name: "own", only: "enabled" as const },
+            projectSettingsOverrides: { [projectId]: { mcpServers: { own: { enabled: false } } } },
+          },
+          {
+            projectSettingsOverrideKeys: ["mcpServers" as const],
+            projectSettingsOverrides: { [projectId]: { mcpServers: {} } },
+          },
+        ];
+
+        const settingsOnly = yield* update([AuthSettingsWriteScope]);
+        for (const patch of privilegedPatches) {
+          expect(
+            yield* settingsOnly.client[WS_METHODS.serverUpdateSettings]({ patch }).pipe(
+              Effect.flip,
+            ),
+          ).toMatchObject({ requiredPermission: AuthProvidersManageScope });
+        }
+        expect(settingsOnly.handled()).toBe(0);
+
+        // Switching an inherited server stays with settings:write.
+        yield* settingsOnly.client[WS_METHODS.serverUpdateSettings]({
+          patch: {
+            projectSettingsOverrideKeys: ["mcpServers"],
+            projectMcpServerEdit: { name: "inherited", only: "inherited" },
+            projectSettingsOverrides: {
+              [projectId]: { mcpServers: { inherited: { enabled: false } } },
+            },
+          },
+        });
+        expect(settingsOnly.handled()).toBe(1);
+
+        const manager = yield* update([AuthSettingsWriteScope, AuthProvidersManageScope]);
+        for (const patch of privilegedPatches) {
+          yield* manager.client[WS_METHODS.serverUpdateSettings]({ patch });
+        }
+        expect(manager.handled()).toBe(privilegedPatches.length);
+      }).pipe(Effect.scoped),
   );
 
   it.effect(

@@ -293,6 +293,12 @@ function ownerHome(tool: MacSteeringTool, command: string) {
   return command.slice(0, -suffix.length);
 }
 
+/**
+ * Publishers name their commits with SHA-1, and a repository in another format takes none of them.
+ * Git 3 starts new ones with SHA-256 and reftable. A Git too old for these names ignores them.
+ */
+export const GIT_FORMAT = { GIT_DEFAULT_HASH: "sha1", GIT_DEFAULT_REF_FORMAT: "files" };
+
 function context(
   host: MacSteeringHost,
   home: string,
@@ -310,6 +316,7 @@ function context(
     GIT_TERMINAL_PROMPT: "0",
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_CONFIG_NOSYSTEM: "1",
+    ...GIT_FORMAT,
     SSL_CERT_FILE: "/etc/ssl/cert.pem",
     ...extra,
   };

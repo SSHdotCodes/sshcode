@@ -4,7 +4,11 @@
  *
  * @module accountRoutes
  */
-import { isProviderAvailable, type ServerProvider } from "@t3tools/contracts";
+import {
+  isProviderAvailable,
+  type OrchestrationV2ThreadProjection,
+  type ServerProvider,
+} from "@t3tools/contracts";
 import {
   type AccountSelection,
   type AccountStanding,
@@ -15,6 +19,7 @@ import {
   isConfirmedReadyProvider,
   pickAccountForNewSession,
 } from "@t3tools/shared/accountBalance";
+import * as DateTime from "effect/DateTime";
 
 import {
   isDevinRoute,
@@ -43,8 +48,27 @@ export interface AccountRouteSession {
    * without its cache. A model that account cannot run is chosen as for a new chat.
    */
   readonly instanceId?: string | null | undefined;
+  /**
+   * The accounts the chat already has a conversation on, the latest first (`chatAccounts`). A
+   * chat that tried another provider's model comes back to its own account, not to the one with
+   * the most room: a sibling would read the whole chat again, and cut its background work.
+   */
+  readonly usedInstanceIds?: ReadonlyArray<string> | undefined;
   /** False where the user picks accounts by hand: nothing moves to the account with room. */
   readonly balance?: boolean | undefined;
+}
+
+/** The accounts a chat has a conversation on, the latest first, for `usedInstanceIds`. */
+export function chatAccounts(
+  providerThreads: OrchestrationV2ThreadProjection["providerThreads"],
+): ReadonlyArray<string> {
+  const latestFirst = providerThreads
+    .filter((thread) => thread.ownerNodeId === null && thread.nativeThreadRef !== null)
+    .sort(
+      (left, right) =>
+        DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt),
+    );
+  return [...new Set(latestFirst.map((thread) => thread.providerInstanceId))];
 }
 
 /**
@@ -120,7 +144,8 @@ function withoutHeldBackups<T extends ModelRouteSource>(
  * Picks the single plan route to display and select for a provider-plan group.
  * A running chat or hand-picked pin (`session.instanceId`) always wins when present
  * in the group — even if that plan is temporarily unavailable, disabled, or out — so
- * tapping the row never stages a sibling or clears the pin. Otherwise the balancer picks
+ * tapping the row never stages a sibling or clears the pin. A chat that comes back from another
+ * provider returns to the account it was on, unless that one is out. Otherwise the balancer picks
  * order-independently among runnable plans; when balancing is off, `preferredInstanceId`
  * (e.g. remembered route) or the canonical main account wins.
  */
@@ -137,6 +162,18 @@ export function pickProviderPlanRoute<T extends ModelRouteSource>(
   if (current !== null && current !== undefined) {
     const kept = group.find((candidate) => candidate.source.instanceId === current);
     if (kept !== undefined) return kept;
+  }
+  for (const used of session?.usedInstanceIds ?? []) {
+    const back = group.find((candidate) => candidate.source.instanceId === used);
+    if (back === undefined || !isRunnable(back)) continue;
+    const provider = providers.find((candidate) => candidate.instanceId === used);
+    if (
+      provider === undefined ||
+      session === null ||
+      session === undefined ||
+      accountStandingForModel(provider, back.source.slug, session.now).state !== "out"
+    )
+      return back;
   }
 
   const runnable = group.filter(isRunnable);

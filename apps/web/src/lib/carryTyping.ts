@@ -1,3 +1,4 @@
+import { isMacPlatform } from "@t3tools/shared/keybindings";
 import { isEditableFocused } from "./editableFocus";
 
 /** After this long without a new field the letters go back to where the cursor still is. */
@@ -23,7 +24,15 @@ export function carryTypingToNextField(): () => void {
     if (typed !== "") document.execCommand("insertText", false, typed);
   };
   const onKeyDown = (event: KeyboardEvent) => {
-    if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
+    const isAltGraph = event.getModifierState?.("AltGraph") === true;
+    const isMacOptionChar =
+      isMacPlatform(navigator.platform) && event.altKey && !event.metaKey && !event.ctrlKey;
+    if (
+      event.isComposing ||
+      event.keyCode === 229 ||
+      (!isAltGraph && !isMacOptionChar && (event.ctrlKey || event.metaKey || event.altKey))
+    )
+      return;
     if (event.key.length === 1) typed += event.key;
     else if (typed === "" || (event.key !== "Backspace" && event.key !== "Enter")) return;
     else if (event.key === "Backspace") typed = [...typed].slice(0, -1).join("");

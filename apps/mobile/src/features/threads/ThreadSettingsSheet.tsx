@@ -1,7 +1,6 @@
 import type { ModelPickerChoice } from "@t3tools/contracts";
 import { useLegacyPlanModeState } from "./use-legacy-plan-mode-enabled";
 import { acpWorkModeDescriptor, findAcpApprovalModes } from "@t3tools/shared/acpComposer";
-import { effortPicked } from "@t3tools/shared/harnessDefaults";
 import { useThreadSettingsDraft } from "./use-thread-settings-draft";
 import { createV5StackNavigator as createNativeStackNavigator } from "../../native/createV5StackNavigator";
 import { retainedModelDisplay } from "@t3tools/client-runtime/composer-model-display";
@@ -572,10 +571,11 @@ function ThreadSettingsSessionProvider(
     () => ({
       now: makerUses.now,
       instanceId: keptAccount,
+      usedInstanceIds: props.usedInstanceIds,
       balance: balanceAccounts,
       selection: draft.selection,
     }),
-    [balanceAccounts, keptAccount, makerUses.now, draft.selection],
+    [balanceAccounts, keptAccount, props.usedInstanceIds, makerUses.now, draft.selection],
   );
   const routeSources = useMemo(
     () => allProviderGroups.flatMap((group) => group.models.map(modelOptionRoute)),
@@ -708,14 +708,14 @@ function ThreadSettingsSessionProvider(
   const approvalModes = useMemo(() => findAcpApprovalModes(draft.descriptors), [draft.descriptors]);
   const displayedDescriptors = useMemo(() => {
     if (!approvalModes) return draft.descriptors;
-    return draft.descriptors.flatMap((descriptor) =>
-      descriptor !== approvalModes.descriptor
-        ? [descriptor]
-        : approvalModes.workModes.length > 1
-          ? [acpWorkModeDescriptor(approvalModes, props.interactionMode ?? "default")]
-          : [],
-    );
-  }, [approvalModes, draft.descriptors, props.interactionMode]);
+    return draft.descriptors.flatMap((descriptor) => {
+      if (descriptor !== approvalModes.descriptor) return [descriptor];
+      const workMode = acpWorkModeDescriptor(approvalModes, props.interactionMode ?? "default", {
+        planModeEnabled,
+      });
+      return workMode.options.length > 1 ? [workMode] : [];
+    });
+  }, [approvalModes, draft.descriptors, planModeEnabled, props.interactionMode]);
   const applyOptionChange = useCallback(
     (id: string, value: string | boolean) => {
       if (id === approvalModes?.descriptor.id && !pendingModel) {

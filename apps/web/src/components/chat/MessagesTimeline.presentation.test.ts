@@ -326,6 +326,66 @@ describe("timeline dividers", () => {
       ).toBe(false);
     }
   });
+  it("hides the New divider while earlier unloaded history is still past lastVisitedAt", () => {
+    const tail = [message("t141", stamp(25, 14, 30)), message("t142", stamp(25, 14, 45))];
+    const tailEntries = tail.map((row) => {
+      if (row.kind !== "message") throw new Error("Expected message");
+      return {
+        kind: "message" as const,
+        id: row.id,
+        createdAt: row.createdAt,
+        message: row.message,
+      };
+    });
+    // Still more history above, and all loaded turns are newer than lastVisitedAt (14:00).
+    expect(
+      decorateMessagesTimelineRows(tail, {
+        ...options,
+        lastVisitedAt: stamp(25, 14, 0),
+        hasMoreHistory: true,
+        timelineEntries: tailEntries,
+      })
+        .filter((row) => row.unreadDivider)
+        .map((row) => row.id),
+    ).toEqual([]);
+
+    // Once an earlier page crosses lastVisitedAt, New appears at the true boundary.
+    const seen = message("t10", stamp(25, 13, 50));
+    const firstNew = message("t11", stamp(25, 14, 5));
+    if (seen.kind !== "message" || firstNew.kind !== "message") throw new Error("Expected message");
+    const withBoundary = [seen, firstNew, ...tail];
+    const withBoundaryEntries = withBoundary.map((row) => {
+      if (row.kind !== "message") throw new Error("Expected message");
+      return {
+        kind: "message" as const,
+        id: row.id,
+        createdAt: row.createdAt,
+        message: row.message,
+      };
+    });
+    expect(
+      decorateMessagesTimelineRows(withBoundary, {
+        ...options,
+        lastVisitedAt: stamp(25, 14, 0),
+        hasMoreHistory: true,
+        timelineEntries: withBoundaryEntries,
+      })
+        .filter((row) => row.unreadDivider)
+        .map((row) => row.id),
+    ).toEqual(["t11"]);
+
+    // When all history is loaded (hasMoreHistory: false), New appears on the first unseen turn.
+    expect(
+      decorateMessagesTimelineRows(tail, {
+        ...options,
+        lastVisitedAt: stamp(25, 14, 0),
+        hasMoreHistory: false,
+        timelineEntries: tailEntries,
+      })
+        .filter((row) => row.unreadDivider)
+        .map((row) => row.id),
+    ).toEqual(["t141"]);
+  });
   it("formats dates with a year only outside the current year", () => {
     expect(timelineDayLabel(new Date(2025, 9, 22).toISOString(), now)).toContain("2025");
     expect(timelineDayLabel(stamp(22), now)).not.toContain("2026");

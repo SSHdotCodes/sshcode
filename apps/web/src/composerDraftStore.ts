@@ -90,7 +90,7 @@ import { create } from "zustand";
 import { persist, type PersistStorage, type StorageValue } from "zustand/middleware";
 import { useShallow } from "zustand/react/shallow";
 import { Debouncer } from "@tanstack/react-pacer";
-import { createMemoryStorage } from "./lib/storage";
+import { createMemoryStorage, keepStoredText } from "./lib/storage";
 import { getDefaultServerModel } from "./providerModels";
 import {
   replaceComposerContextReferences,
@@ -226,6 +226,8 @@ const composerDebouncedStorage = new Debouncer(
         console.error("[composer-draft] could not save a draft", error);
         return false;
       }
+      if (key.startsWith(draftEntryPrefix))
+        sentDrafts.draftSaved(key.slice(draftEntryPrefix.length));
       lastLocalComposerEntries.set(key, entry);
       pendingDraftClears.delete(key);
       return true;
@@ -244,11 +246,14 @@ const composerDebouncedStorage = new Debouncer(
     for (const key of new Set([...lastLocalComposerEntries.keys(), ...pendingDraftClears])) {
       if (next.has(key)) continue;
       removeComposerEntry(key);
+      if (key.startsWith(draftEntryPrefix))
+        sentDrafts.draftSaved(key.slice(draftEntryPrefix.length), true);
       lastLocalComposerEntries.delete(key);
       pendingDraftClears.delete(key);
     }
     // The drafts just removed may have made room.
     for (const [key, entry] of refused) saveEntry(key, entry);
+    keepStoredText();
   },
   { wait: COMPOSER_PERSIST_DEBOUNCE_MS },
 );
@@ -921,7 +926,10 @@ interface ComposerDraftStoreState {
   addImages: (
     threadRef: ComposerThreadTarget,
     images: ComposerImageAttachment[],
-    options?: { allowDuplicates?: boolean },
+    options?: {
+      allowDuplicates?: boolean;
+      onCapacityExceeded?: (image: ComposerImageAttachment) => void;
+    },
   ) => string[];
   replaceImage: (
     threadRef: ComposerThreadTarget,
@@ -933,7 +941,11 @@ interface ComposerDraftStoreState {
   addFiles: (
     threadRef: ComposerThreadTarget,
     files: ComposerFileAttachment[],
-    options?: { allowDuplicates?: boolean; appendReference?: boolean },
+    options?: {
+      allowDuplicates?: boolean;
+      appendReference?: boolean;
+      onCapacityExceeded?: (file: ComposerFileAttachment) => void;
+    },
   ) => string[];
   removeFile: (threadRef: ComposerThreadTarget, fileId: string) => void;
   setFileUpload: (
@@ -1570,7 +1582,10 @@ export function deriveEffectiveComposerModelState(input: {
           input.settings,
           input.providers,
           baseModelCandidate,
-          { preserveUnavailableSelection: preserveThreadModel },
+          {
+            preserveUnavailableSelection: preserveThreadModel,
+            currentThreadModel: input.isServerThread === true && preserveThreadModel,
+          },
         )
       : null) ??
     // Antigravity has no static model or cross-account catalog fallback.
@@ -1837,7 +1852,7 @@ function draftIdForThread(
  */
 const startedDraftThreads = new Map<string, ScopedThreadRef>();
 
-function normalizeComposerTarget(
+export function normalizeComposerTarget(
   state: ComposerThreadLookupState,
   target: ComposerThreadTarget,
 ): ComposerThreadTarget | null {
@@ -2040,29 +2055,39 @@ function draftThreadsEqual(left: DraftThreadState | undefined, right: DraftThrea
  * chat's draft again, while the follow-up typed since is saved under the chat itself.
  */
 function draftForStartedThread(
+  sourceKey: string,
   left: ComposerThreadDraftState,
+  destinationKey: string,
   own: ComposerThreadDraftState | undefined,
 ): ComposerThreadDraftState {
-  if (!own || !composerDraftHasUserContent(own)) return left;
-  if (!composerDraftHasUserContent(left) || hasSameContent(left, own)) return own;
-  // It leaves again once the chat shows it.
+  const hasOwn = own && composerDraftHasUserContent(own);
+  const join = hasOwn && composerDraftHasUserContent(left) && !hasSameContent(left, own);
+  // The retry ids follow the draft through the next restart. If two drafts join, either
+  // can contain an unconfirmed message. Only that part leaves when the chat shows it.
   for (const sent of restoredSentDrafts.values()) {
-    if (!sent.draft || !hasSameContent(sent.draft, left)) continue;
-    sent.part = {
-      prompt: left.prompt,
-      ids: [
-        ...left.images,
-        ...left.files,
-        ...left.terminalContexts,
-        ...left.previewAnnotations,
-        ...left.reviewComments,
-      ]
-        .map((entry) => entry.id)
-        .concat(left.threadContexts.map((record) => record.contextId)),
-    };
-    sent.draft = null;
-    sentDrafts.markPart(sent.messageId, sent.part);
+    const moving = sent.composerKey === sourceKey;
+    if (!moving && !(join && sent.composerKey === destinationKey)) continue;
+    const original = moving ? left : own;
+    if (join && sent.draft && original && hasSameContent(sent.draft, original)) {
+      sent.part = {
+        prompt: original.prompt,
+        ids: [
+          ...original.images,
+          ...original.files,
+          ...original.terminalContexts,
+          ...original.previewAnnotations,
+          ...original.reviewComments,
+        ]
+          .map((entry) => entry.id)
+          .concat(original.threadContexts.map((record) => record.contextId)),
+      };
+      sent.draft = null;
+    }
+    restoredSentDrafts.set(sent.messageId, { ...sent, composerKey: destinationKey });
+    sentDrafts.moveRestored(sent.messageId, destinationKey, sent.part);
   }
+  if (!hasOwn) return left;
+  if (!join) return own;
   return {
     ...own,
     prompt: [left.prompt, own.prompt].filter((prompt) => prompt.trim().length > 0).join("\n\n"),
@@ -2103,7 +2128,9 @@ function removeDraftThreadReferences(
   if (composerDestination && removedComposerDraft) {
     const destinationKey = composerTargetKey(composerDestination);
     restDraftsByThreadKey[destinationKey] = draftForStartedThread(
+      threadKey,
       removedComposerDraft,
+      destinationKey,
       restDraftsByThreadKey[destinationKey],
     );
   } else {
@@ -3821,16 +3848,17 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                 nextStickyMap[instanceKey] ??
                 base.modelSelectionByProvider[instanceKey] ??
                 createModelSelection(instanceKey, fallbackModel);
-              // Memory keys follow the model the caller is configuring
-              // (TraitsPicker passes it explicitly); the sticky selection
-              // itself keeps preserving its current model on trait changes.
+              // Another draft may have picked a different model on this account.
+              // Only the edited model gets these options, including a reset.
               const rememberedModel = normalizeCustomModelSlug(options?.model) ?? stickyBase.model;
-              if (providerOpts) {
+              if (rememberedModel === stickyBase.model) {
                 nextStickyMap[instanceKey] = createModelSelection(
                   instanceKey,
                   stickyBase.model,
                   providerOpts,
                 );
+              }
+              if (providerOpts) {
                 // Remember the pick for this model so switching models and
                 // coming back restores it instead of another model's effort.
                 nextOptionsByModel = {
@@ -3840,9 +3868,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                     [rememberedModel]: providerOpts,
                   },
                 };
-              } else if ((stickyBase.options?.length ?? 0) > 0) {
-                const { options: _, ...rest } = stickyBase;
-                nextStickyMap[instanceKey] = rest as ModelSelection;
+              } else if (state.stickyOptionsByModelByProvider[instanceKey]?.[rememberedModel]) {
                 const rememberedByModel = {
                   ...state.stickyOptionsByModelByProvider[instanceKey],
                 };
@@ -3981,6 +4007,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             return [];
           }
           let acceptedIds: string[] = [];
+          const capacityRejections: ComposerImageAttachment[] = [];
           set((state) => {
             const existing = state.draftsByThreadKey[threadKey] ?? createEmptyThreadDraft();
             const existingIds = new Set(existing.images.map((image) => image.id));
@@ -4005,6 +4032,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                 existing.images.length + existing.files.length + dedupedIncoming.length >=
                 PROVIDER_SEND_TURN_MAX_ATTACHMENTS
               ) {
+                capacityRejections.push(image);
                 if (!acceptedPreviewUrls.has(image.previewUrl)) {
                   revokeObjectPreviewUrl(image.previewUrl);
                 }
@@ -4029,6 +4057,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               },
             };
           });
+          capacityRejections.forEach((image) => options?.onCapacityExceeded?.(image));
           return acceptedIds;
         },
         replaceImage: (threadRef, imageId, image) => {
@@ -4102,6 +4131,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             return [];
           }
           let acceptedIds: string[] = [];
+          const capacityRejections: ComposerFileAttachment[] = [];
           set((state) => {
             const existing = state.draftsByThreadKey[threadKey] ?? createEmptyThreadDraft();
             const knownIds = new Set(existing.files.map((file) => file.id));
@@ -4143,7 +4173,8 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                 existing.images.length + existing.files.length + accepted.length >=
                 PROVIDER_SEND_TURN_MAX_ATTACHMENTS
               ) {
-                break;
+                capacityRejections.push(file);
+                continue;
               }
               accepted.push(file);
               knownIds.add(file.id);
@@ -4183,6 +4214,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               },
             };
           });
+          capacityRejections.forEach((file) => options?.onCapacityExceeded?.(file));
           return acceptedIds;
         },
         removeFile: (threadRef, fileId) => {
@@ -5189,9 +5221,13 @@ export function settleSentDraft(
   const composerKey = resolveComposerDraftKey(state, held.target) ?? "";
   const draft = state.draftsByThreadKey[composerKey];
   const saved = readSavedDraft(composerKey);
-  if (outcome === "unconfirmed" && saved && draft) {
+  if (outcome === "unconfirmed" && draft && composerDraftHasUserContent(draft)) {
     const session = state.draftThreadsByThreadKey[composerKey];
-    sentDrafts.markRestored(messageId, saved, composerKey);
+    sentDrafts.markRestored(
+      messageId,
+      saved?.prompt === draft.prompt ? saved : undefined,
+      composerKey,
+    );
     restoredSentDrafts.set(messageId, {
       commandId: held.commandId,
       messageId,

@@ -201,10 +201,17 @@ export function buildComposerSlashCommandItems(input: {
   // Providers expand commands only at the start of a message. T3 commands
   // change local state and do not have this restriction.
   if (!input.atMessageStart) return items;
+  const builtInCommandNames = new Set(
+    items.flatMap((item) => (item.type === "slash-command" ? [item.command] : [])),
+  );
   const sideChatKind = sideChatKindForDriver(input.selectedProviderStatus?.driver);
   const sideChatCommand = sideChatKind === null ? null : SIDE_CHAT_COMMAND_BY_KIND[sideChatKind];
   for (const command of input.selectedProviderStatus?.slashCommands ?? []) {
-    if (command.name === DEBUG_COMMAND.name || !command.name.toLowerCase().includes(query))
+    if (
+      command.name === DEBUG_COMMAND.name ||
+      builtInCommandNames.has(command.name) ||
+      !command.name.toLowerCase().includes(query)
+    )
       continue;
     if (command.name === "compact" && !input.hasCompactableConversation) continue;
     // T3's own limits command is answered by the thread composer; New Task has

@@ -16,7 +16,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 const { Children, mocks } = vi.hoisted(() => ({
   Children: ({ children }: { children?: ReactNode }) => children,
-  mocks: { platform: "ios", upsert: vi.fn(), alert: vi.fn(), tasks: [] as ScheduledTask[] },
+  mocks: {
+    platform: "ios",
+    upsert: vi.fn(),
+    rotate: vi.fn(),
+    alert: vi.fn(),
+    tasks: [] as ScheduledTask[],
+  },
 }));
 vi.mock("react-native", () => ({
   Platform: {
@@ -138,13 +144,16 @@ vi.mock("../../state/session", () => ({
 vi.mock("../../state/server", () => ({
   serverEnvironment: {
     scheduledTasksLive: () => ({}),
+    rotateScheduledTaskWebhookToken: mocks.rotate,
     upsertScheduledTask: { permissionAtom: () => Atom.make(true) },
   },
 }));
 vi.mock("../../state/query", () => ({
   useEnvironmentQuery: () => ({ data: { tasks: mocks.tasks, threads: [] } }),
 }));
-vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => mocks.upsert }));
+vi.mock("../../state/use-atom-command", () => ({
+  useAtomCommand: (command: unknown) => (command === mocks.rotate ? mocks.rotate : mocks.upsert),
+}));
 
 import { appAtomRegistry } from "../../state/atom-registry";
 import { editDraft } from "./scheduledTaskDraft";
@@ -152,6 +161,7 @@ import { ScheduledTaskEditorProvider } from "./scheduled-task-editor";
 import {
   scheduledTaskEditorSessionAtom,
   startScheduledTaskEditor,
+  updateScheduledTaskEditor,
 } from "./scheduled-task-editor-state";
 import { SettingsScheduledTaskEditRouteScreen } from "./SettingsScheduledTasksRouteScreen";
 
@@ -167,6 +177,7 @@ beforeEach(() => {
   const task: ScheduledTask = {
     id: ScheduledTaskId.make("task"),
     title: "Task",
+    editMark: "from-server",
     prompt: "Prompt",
     enabled: true,
     schedule: { type: "fixed_time", timeOfDay: "05:00" },
@@ -236,6 +247,36 @@ it.each(["android", "ios"])("handles time confirmation on %s", async (platform) 
 });
 
 describe("scheduled task batched edits", () => {
+  it("saves a changed prompt after rotating the URL in the same editor", async () => {
+    const task: ScheduledTask = {
+      ...mocks.tasks[0]!,
+      schedule: { type: "webhook", signature: null },
+      webhook: { path: "/old", url: null, hasSecret: false },
+    };
+    mocks.tasks[0] = task;
+    act(() =>
+      startScheduledTaskEditor({
+        environmentId: EnvironmentId.make("environment"),
+        environmentLabel: "Environment",
+        draft: { ...editDraft(task), prompt: "My new prompt" },
+      }),
+    );
+    mocks.rotate.mockImplementationOnce(() => {
+      mocks.tasks[0] = {
+        ...task,
+        webhook: { path: "/new", url: null, hasSecret: false },
+        editMark: "rotated",
+      };
+      return Promise.resolve({ _tag: "Success", value: { task: mocks.tasks[0] } });
+    });
+    act(() => button("Rotate URL").click());
+    await act(async () => mocks.alert.mock.lastCall?.[2][1].onPress());
+    await act(async () => button("Save changes").click());
+    expect(mocks.upsert.mock.lastCall?.[0].input).toMatchObject({
+      prompt: "My new prompt",
+      expectedEditMark: "rotated",
+    });
+  });
   it("submits the selected interval when saved before React commits", async () => {
     await act(async () => {
       button("Interval").click();
@@ -247,7 +288,55 @@ describe("scheduled task batched edits", () => {
       input: expect.objectContaining({
         id: "task",
         requireExisting: true,
+        expectedEditMark: "from-server",
         schedule: { type: "interval", everyMs: 3_600_000 },
+      }),
+    });
+  });
+  it("sends the new title with its own mark and the interval just selected", async () => {
+    mocks.tasks[0] = { ...mocks.tasks[0]!, editMark: "renamed", title: "Elsewhere" };
+    act(() => button("Interval").click());
+    await act(async () => button("Save changes").click());
+    expect(mocks.upsert.mock.lastCall?.[0].input).toMatchObject({
+      title: "Elsewhere",
+      expectedEditMark: "renamed",
+      schedule: { type: "interval", everyMs: 3_600_000 },
+    });
+  });
+  it("warns once for a conflicting name and keeps the edits for review and another save", async () => {
+    mocks.tasks[0] = {
+      ...mocks.tasks[0]!,
+      editMark: "renamed",
+      title: "Elsewhere",
+      prompt: "New prompt",
+    };
+    act(() =>
+      updateScheduledTaskEditor(
+        (editor) =>
+          editor && {
+            ...editor,
+            draft: { ...editor.draft, title: "Mine" },
+          },
+        null,
+      ),
+    );
+    await act(async () => button("Save changes").click());
+    expect(mocks.upsert).not.toHaveBeenCalled();
+    expect(mocks.alert).toHaveBeenCalledWith(
+      "Task changed elsewhere",
+      expect.stringMatching(/name/i),
+    );
+    expect(appAtomRegistry.get(scheduledTaskEditorSessionAtom)?.current?.draft).toMatchObject({
+      title: "Mine",
+      prompt: "New prompt",
+    });
+    await act(async () => button("Save changes").click());
+    expect(mocks.upsert).toHaveBeenCalledExactlyOnceWith({
+      environmentId: "environment",
+      input: expect.objectContaining({
+        title: "Mine",
+        prompt: "New prompt",
+        expectedEditMark: "renamed",
       }),
     });
   });

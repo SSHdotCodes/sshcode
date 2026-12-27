@@ -1,6 +1,7 @@
-import { useAtomSet, useAtomValue } from "@effect/atom-react";
+import { useAtomMount, useAtomSet, useAtomValue } from "@effect/atom-react";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { isUnanswered } from "@t3tools/client-runtime/state/send-once";
 import {
   teamBoardRepoLatestPostId,
   formatTeamBoardMembers,
@@ -37,6 +38,7 @@ import { resolveSubagentMetadata } from "@t3tools/client-runtime/state/subagent-
 import { useNavigate } from "@tanstack/react-router";
 import {
   ThreadId,
+  type EnvironmentId,
   type NodeId,
   type ScopedThreadRef,
   type ServerProvider,
@@ -61,6 +63,7 @@ import {
   createContext,
   type KeyboardEvent,
   type MouseEvent,
+  type ReactNode,
   memo,
   use,
   useCallback,
@@ -71,7 +74,9 @@ import {
 
 import { useKeptText } from "~/hooks/useKeptText";
 import { useKeptWhileClosing } from "~/hooks/useKeptWhileClosing";
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { cn } from "~/lib/utils";
+import { displayLabelsAtom } from "../../state/environmentLabels";
 import { teamBoardEnvironment, teamBoardOpenAtom } from "../../state/teamBoard";
 import { useServerConfig } from "../../state/entities";
 import { useSendOnce } from "../../state/sendOnce";
@@ -121,6 +126,9 @@ function useAuthorLine(author: TeamBoardPost["author"], drivers: Drivers) {
 
 /** The live board, which board notes in the chat open, and the header menu's past pushes. */
 export function TeamBoardDialog(props: { readonly threadRef: ScopedThreadRef }) {
+  // The chat menu reads the summary synchronously. Keep it ready without
+  // rerendering on each post. Only opening the dialog subscribes to details.
+  useAtomMount(teamBoardEnvironment.summaryAtom(props.threadRef));
   const openAtom = teamBoardOpenAtom(threadKey(props.threadRef));
   const open = useAtomValue(openAtom);
   const setOpen = useAtomSet(openAtom);
@@ -946,6 +954,14 @@ function AuthorAvatar(props: {
   );
 }
 
+/** The connection may be back already. What still needs a retry is the post. */
+function UnconfirmedPost({ environmentId }: { readonly environmentId: EnvironmentId }) {
+  const label = useAtomValue(displayLabelsAtom, (labels) => labels.get(environmentId));
+  const privateLabel = usePrivacyLabel();
+  const computer = label ? privateLabel("Computer", environmentId, label) : "The computer";
+  return `${computer} didn’t confirm this post. Try again.`;
+}
+
 function TeamBoardComposer(props: {
   readonly threadRef: ScopedThreadRef;
   /** With two or more live repositories, the one this post goes to. */
@@ -957,7 +973,7 @@ function TeamBoardComposer(props: {
 }) {
   const [draft, setDraft] = useKeptText(`team-board:${scopedThreadKey(props.threadRef)}`);
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<ReactNode>(null);
   const post = useAtomCommand(teamBoardEnvironment.post, {
     label: "message the team",
     reportFailure: false,
@@ -988,13 +1004,20 @@ function TeamBoardComposer(props: {
     if (result._tag === "Success") {
       setDraft("");
       props.onClearReply();
+    } else if (isUnanswered(result)) {
+      setError(<UnconfirmedPost environmentId={props.threadRef.environmentId} />);
     } else {
       const cause = squashAtomCommandFailure(result);
       setError(cause instanceof Error && cause.message ? cause.message : "The post did not send.");
     }
   };
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+    if (
+      event.key === "Enter" &&
+      !event.shiftKey &&
+      !event.nativeEvent.isComposing &&
+      event.keyCode !== 229
+    ) {
       event.preventDefault();
       void send();
     }

@@ -1,10 +1,20 @@
 // @vitest-environment jsdom
 import { act } from "react";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from "@tanstack/react-router";
 import { createRoot, type Root } from "react-dom/client";
 import { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 const mocks = vi.hoisted(() => ({
+  connected: true,
+  openThread: vi.fn(),
   importThreads: vi.fn(),
   createProject: vi.fn(),
   complete: vi.fn(),
@@ -12,6 +22,8 @@ const mocks = vi.hoisted(() => ({
   toast: vi.fn(),
   projects: [] as Array<{ id: string; environmentId: string; workspaceRoot: string }>,
 }));
+vi.mock("../NoProjectsHero", () => ({ NoProjectsHero: () => null }));
+vi.mock("../../hooks/useHandleNewThread", () => ({ useNewThreadHandler: () => mocks.openThread }));
 vi.mock("../../state/session", () => ({
   useOwnerActionsRefused: () => false,
   useEnvironmentScope: () => true,
@@ -38,7 +50,9 @@ vi.mock("../../state/environments", () => {
   const environment = {
     environmentId: "test-env",
     label: "Computer",
-    connection: { phase: "connected" },
+    get connection() {
+      return { phase: mocks.connected ? "connected" : "connecting" };
+    },
     entry: { enabled: true },
   };
   return {
@@ -100,7 +114,9 @@ let root: Root;
 let container: HTMLDivElement;
 
 beforeEach(() => {
+  sessionStorage.clear();
   vi.clearAllMocks();
+  mocks.connected = true;
   vi.stubGlobal(
     "ResizeObserver",
     class {
@@ -137,6 +153,118 @@ async function click(label: string) {
   expect(button, `button ${label}`).toBeDefined();
   await act(async () => button!.click());
 }
+
+it.each([false, true])(
+  "focuses Continue once connected unless the user moved focus (moved: %s)",
+  async (moved) => {
+    mocks.connected = false;
+    const render = () =>
+      act(async () => root.render(<WelcomeWizard localAvailable onDone={vi.fn()} />));
+    await render();
+    // The dialog moves focus on the next frame.
+    await act(() => new Promise<void>((done) => requestAnimationFrame(() => done())));
+    if (moved) {
+      await act(() => {
+        [...document.querySelectorAll("button")]
+          .find((b) => b.textContent === "Add a computer")!
+          .focus();
+      });
+    }
+    mocks.connected = true;
+    await render();
+    expect(document.activeElement?.textContent).toBe(moved ? "Add a computer" : "Continue");
+  },
+);
+
+async function openPage(from: string) {
+  const { MainAppLocationTracker } = await import("../sidebar/mainAppLocation");
+  const { Route } = await import("../../routes/welcome");
+  vi.stubGlobal("scrollTo", vi.fn());
+  const app = createRootRoute({
+    component: () => (
+      <>
+        <MainAppLocationTracker />
+        <Outlet />
+      </>
+    ),
+  });
+  const page = (path: string) => createRoute({ getParentRoute: () => app, path });
+  Route.update({ id: "/welcome", path: "/welcome", getParentRoute: () => app } as never);
+  const router = createRouter({
+    routeTree: app.addChildren([
+      page("/"),
+      page("/draft/$draftId"),
+      page("/$environmentId/$threadId"),
+      Route as never,
+    ]),
+    history: createMemoryHistory({ initialEntries: [from] }),
+    context: { authGateState: { status: "authenticated" } },
+  });
+  await router.load();
+  await act(async () => root.render(<RouterProvider router={router as never} />));
+  return router;
+}
+
+async function openSetup(from: string, resume = true) {
+  const router = await openPage(from);
+  await act(async () => router.navigate({ to: "/welcome", hash: resume ? "agents:test-env" : "" }));
+  return router;
+}
+
+it.each(["/draft/first-message", "/test-env/chat"])(
+  "returns to %s even when the page reloads during agent setup",
+  async (from) => {
+    const setup = await openSetup(from);
+    await act(async () => root.unmount());
+    vi.resetModules();
+    root = createRoot(container);
+    const router = await openPage(setup.state.location.href);
+    await click("Continue");
+    await click("Do not import projects");
+    expect(router.state.location.pathname).toBe(from);
+  },
+);
+
+it.each(["/draft/first-message", "/test-env/chat"])(
+  "returns from agent setup to the chat that asked for it (%s)",
+  async (from) => {
+    const router = await openSetup(from);
+    await click("Continue");
+    await click("Do not import projects");
+    expect(router.state.location.pathname).toBe(from);
+    expect(mocks.openThread).not.toHaveBeenCalled();
+  },
+);
+
+it("still opens the home page after first-run setup", async () => {
+  const router = await openSetup("/", false);
+  await click("Continue");
+  await click("Continue");
+  await click("Do not import projects");
+  expect(router.state.location.pathname).toBe("/");
+});
+
+it("leaves setup if the imported project disappears before its draft opens", async () => {
+  const router = await openSetup("/", false);
+  mocks.openThread.mockResolvedValueOnce(null);
+  await click("Continue");
+  await click("Continue");
+  await click("Import 1 project");
+  expect(mocks.openThread).toHaveBeenCalledOnce();
+  expect(router.state.location.pathname).toBe("/");
+});
+
+it("keeps a newer chat open if the imported project fails to open later", async () => {
+  const router = await openSetup("/draft/first-message");
+  mocks.openThread.mockImplementationOnce(async () => {
+    await router.navigate({ href: "/draft/another-chat" });
+    throw new Error("Computer disconnected");
+  });
+  await click("Continue");
+  await click("Import 1 project");
+  expect(mocks.openThread).toHaveBeenCalledOnce();
+  expect(router.state.location.pathname).toBe("/draft/another-chat");
+});
 
 it("enters the workspace after a partial import and warns after navigation finishes", async () => {
   let finishNavigation = () => {};

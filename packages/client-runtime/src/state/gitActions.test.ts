@@ -1,7 +1,12 @@
 import { SourceControlProviderKind, type VcsStatusResult } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { buildMenuItems, getGitActionDisabledReason, resolveQuickAction } from "./gitActions.ts";
+import {
+  buildMenuItems,
+  getGitActionDisabledReason,
+  gitConfirmationProblem,
+  resolveQuickAction,
+} from "./gitActions.ts";
 
 const status = (overrides: Partial<VcsStatusResult> = {}): VcsStatusResult => ({
   isRepo: true,
@@ -26,6 +31,16 @@ const pushReason = (gitStatus: VcsStatusResult) =>
   });
 
 describe("git actions", () => {
+  it("accepts the original branch with either an upstream or a primary remote", () => {
+    const check = (overrides: Partial<VcsStatusResult>) =>
+      gitConfirmationProblem("main", status({ refName: "main", ...overrides }));
+    expect(check({ hasUpstream: false })).toBeNull();
+    expect(check({ hasPrimaryRemote: false })).toBeNull();
+    expect(check({ hasUpstream: false, hasPrimaryRemote: false })).toContain("no remote");
+    expect(check({ refName: null })).toContain("branch changed");
+    expect(check({ refName: "other" })).toContain("branch changed");
+  });
+
   it("offers a pull request for a pushed branch that has none yet", () => {
     const pushed = status({ aheadOfDefaultCount: 3 });
     expect(resolveQuickAction(pushed, false)).toEqual({

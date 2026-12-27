@@ -22,6 +22,7 @@ import {
   type UsageSource,
   type UsageSummary,
   type UsageSummaryInput,
+  type WrappedYear,
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
@@ -48,6 +49,7 @@ import * as Persistence from "../platform/persistence.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { createServerEnvironmentAtoms } from "./server.ts";
+import { createWrappedAtoms, wrappedKey } from "./wrapped.ts";
 import { refreshUsage } from "./usage.ts";
 import { createPlanActivityAtom, planActivity } from "./usageContributors.ts";
 
@@ -115,6 +117,7 @@ const makeHarness = Effect.fn("ServerUsageTest.makeHarness")(function* (
   ) => Effect.Effect<void, UsageReadError> = () => Effect.void,
   sources: (input: UsageSummaryInput) => readonly UsageSource[] = () => [],
   onThreadUsage?: (input: ThreadUsageInput) => Effect.Effect<ThreadUsage, UsageReadError>,
+  registryOptions?: Parameters<typeof AtomRegistry.make>[0],
 ) {
   const events = yield* Queue.unbounded<ServerConfigStreamEvent>();
   let settings = DEFAULT_SERVER_SETTINGS;
@@ -122,7 +125,9 @@ const makeHarness = Effect.fn("ServerUsageTest.makeHarness")(function* (
   const inputs: UsageSummaryInput[] = [];
   const contributorInputs: UsageContributorsInput[] = [];
   const keyReads = vi.fn(() => Effect.succeed([]));
+  const countYear = vi.fn<() => Effect.Effect<WrappedYear>>();
   const client = {
+    [WS_METHODS.wrappedRead]: countYear,
     [WS_METHODS.apiKeysManage]: keyReads,
     [WS_METHODS.serverGetUsageContributors]: (input: UsageContributorsInput) => {
       contributorInputs.push(input);
@@ -238,8 +243,9 @@ const makeHarness = Effect.fn("ServerUsageTest.makeHarness")(function* (
   const atoms = createServerEnvironmentAtoms(runtime, {
     initialConfigValueAtom: () => initialConfigValueAtom,
   });
-  const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (registry) =>
-    Effect.sync(() => registry.dispose()),
+  const registry = yield* Effect.acquireRelease(
+    Effect.sync(() => AtomRegistry.make(registryOptions)),
+    (registry) => Effect.sync(() => registry.dispose()),
   );
   const updateSettings = Effect.fn("ServerUsageTest.updateSettings")(function* (
     next: ServerSettings,
@@ -268,12 +274,93 @@ const makeHarness = Effect.fn("ServerUsageTest.makeHarness")(function* (
     atoms,
     contributorInputs,
     keyReads,
+    countYear,
     requests: () => requests,
     inputs: () => inputs,
     updateSettings,
     summary: (input = INPUT) => atoms.usageSummary({ environmentId: TARGET.environmentId, input }),
   };
 });
+
+it.effect("shows the saved annual report immediately and recounts on a stale reopening", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      yield* Effect.addFinalizer(() => Effect.sync(() => vi.useRealTimers()));
+      const { registry, atoms, countYear } = yield* makeHarness();
+      const { environmentId } = TARGET;
+      const session = sessionStateAtom(environmentId);
+      registry.mount(session);
+      registry.set(session, grant(AuthDiagnosticsReadScope, AuthSettingsWriteScope));
+      const presentation = {
+        entry: { target: TARGET },
+        connection: { phase: "connected" },
+        serverConfig: {
+          ...CONFIG,
+          environment: { platform: { os: "linux" }, capabilities: { wrapped: true } },
+        },
+      } as EnvironmentPresentation;
+      const current = Atom.make(presentation);
+      const view = createWrappedAtoms(
+        atoms,
+        {
+          presentationAtom: () => current,
+          presentationsAtom: Atom.make(new Map([[environmentId, presentation]])),
+        },
+        { sessionStateAtom },
+      ).viewAtom(wrappedKey(2026, "UTC"));
+      const year = (chats: number): WrappedYear => ({
+        year: 2026,
+        timeZone: "UTC",
+        firstDay: "2026-12-01",
+        days: [{ date: "2026-12-01", prompts: 1, turns: 1, subagents: 0, tokens: 0, peak: 1 }],
+        hours: Array.from({ length: 24 }, () => 0),
+        fromPhone: 0,
+        chats,
+        models: [],
+        outputTokens: 0,
+        agentHours: 1,
+        peak: null,
+        longest: null,
+      });
+      const second = yield* Deferred.make<WrappedYear>();
+      countYear
+        .mockReturnValueOnce(Effect.succeed(year(1)))
+        .mockReturnValueOnce(Deferred.await(second));
+      const settled = AtomRegistry.toStream(registry, view).pipe(
+        Stream.filter((value) => !value.loading),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+      );
+      const leave = registry.mount(view);
+      expect((yield* settled).report?.chats).toBe(1);
+      leave();
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(60_000));
+      const leaveAgain = registry.mount(view);
+      expect(registry.get(view).report?.chats).toBe(1);
+      leaveAgain();
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(600_000));
+      expect(countYear).toHaveBeenCalledTimes(1);
+      registry.set(current, {
+        ...presentation,
+        connection: { phase: "offline", error: null, traceId: null },
+      });
+      const close = registry.mount(view);
+      expect(registry.get(view)).toMatchObject({
+        report: { chats: 1 },
+        computers: [{ state: "away", counted: true }],
+      });
+      expect(countYear).toHaveBeenCalledTimes(1);
+      registry.set(current, presentation);
+      expect(registry.get(view).report?.chats).toBe(1);
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(0));
+      expect(countYear).toHaveBeenCalledTimes(2);
+      yield* Deferred.succeed(second, year(2));
+      expect((yield* settled).report?.chats).toBe(2);
+      close();
+    }),
+  ),
+);
 
 it.effect("uses the destination session for the guarded Settings key list", () =>
   Effect.gen(function* () {
@@ -532,6 +619,25 @@ it.effect("shows the cached usage summary until one awaited refresh replaces it"
   ),
 );
 
+it.effect("refreshes a visible summary without asking for the same cached figures again", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const harness = yield* makeRefreshingHarness(Effect.void);
+      const query = harness.summary();
+      const unmount = harness.registry.mount(query);
+      yield* settledSummary(harness.registry, query);
+      harness.registry.refresh(query);
+      yield* settledSummary(harness.registry, query);
+      expect(harness.inputs()).toEqual([
+        INPUT,
+        { ...INPUT, awaitRefresh: true },
+        { ...INPUT, awaitRefresh: true },
+      ]);
+      unmount();
+    }),
+  ),
+);
+
 it.effect("keeps the cached usage summary when the awaited refresh fails", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -654,6 +760,68 @@ it.effect("shows cached threadUsage immediately and replaces it via awaitRefresh
       expect(settled.allTime.tokens.outputTokens).toBe(250);
       expect(settled.refreshing).toBeUndefined();
       unmount();
+    }),
+  ),
+);
+
+it.effect("asks once per chat usage refresh and stops after the last reader leaves", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      yield* Effect.addFinalizer(() => Effect.sync(() => vi.useRealTimers()));
+      const requests: ThreadUsageInput[] = [];
+      const harness = yield* makeHarness(
+        undefined,
+        undefined,
+        (input) =>
+          Effect.sync(() => {
+            requests.push(input);
+            const totals = baseTotals(input.awaitRefresh ? requests.length : 0);
+            return {
+              readAt: "2026-09-04T12:00:00Z",
+              allTime: totals,
+              today: totals,
+              compactions: { count: 0, summarizedTokens: 0, unknownSizes: 0, last: null },
+              subagentRuns: 0,
+              subagents: [],
+              weeklyShare: null,
+              notes: [],
+              ...(input.awaitRefresh ? {} : { refreshing: true as const }),
+            };
+          }),
+        {
+          scheduleTask: (task) => {
+            let cancelled = false;
+            queueMicrotask(() => {
+              if (!cancelled) task();
+            });
+            return () => {
+              cancelled = true;
+            };
+          },
+        },
+      );
+      const input = { threadId: ThreadId.make("t-1"), timeZone: "UTC" };
+      const query = harness.atoms.threadUsage({ environmentId: TARGET.environmentId, input });
+      const unmount = harness.registry.mount(query);
+      const other = harness.registry.mount(query);
+      const settled = AtomRegistry.toStream(harness.registry, query).pipe(
+        Stream.filter((result) => AsyncResult.isSuccess(result) && !result.waiting),
+        Stream.runHead,
+      );
+      yield* settled;
+      other();
+      for (let count = 0; count < 2; count++) {
+        vi.advanceTimersByTime(180_000);
+        yield* settled;
+      }
+      const fresh = { ...input, awaitRefresh: true };
+      expect(requests).toEqual([input, fresh, fresh, fresh]);
+      unmount();
+      // The idle wrappers are released by the atom registry on its async scheduler.
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(180_000));
+      yield* Effect.yieldNow;
+      expect(requests.length).toBe(4);
     }),
   ),
 );

@@ -320,7 +320,7 @@ it.effect("reports the cause when no provider can answer", () =>
 const NOW = DateTime.makeUnsafe("2026-11-26T19:00:00Z");
 
 it("sends history searches to the archive from X's first post unless since: says otherwise", () => {
-  const all = new URL(XSearch.xApiSearchUrl("from:aitrackerbot nemotron", NOW, true));
+  const all = new URL(XSearch.xApiSearchUrl("from:examplenews nemotron", NOW, true));
   expect(all.origin + all.pathname).toBe("https://api.x.com/2/tweets/search/all");
   expect(all.searchParams.get("start_time")).toBe("2006-03-21T00:00:00Z");
   const bounded = new URL(XSearch.xApiSearchUrl("nemotron since:2026-11-01", NOW, true));
@@ -396,13 +396,13 @@ it("finds each distinct post link in a Grok answer and bounds fan-out", () => {
   expect(
     XSearch.xPostLinks(
       [
-        "https://x.com/aitrackerbot/status/2123181195538128898",
+        "https://x.com/examplenews/status/2123181195538128898",
         "https://twitter.com/i/web/status/2122876371604996462 and again",
-        "https://x.com/aitrackerbot/status/2123181195538128898",
+        "https://x.com/examplenews/status/2123181195538128898",
       ].join("\n"),
     ),
   ).toEqual([
-    { id: "2123181195538128898", url: "https://x.com/aitrackerbot/status/2123181195538128898" },
+    { id: "2123181195538128898", url: "https://x.com/examplenews/status/2123181195538128898" },
     { id: "2122876371604996462", url: "https://twitter.com/i/web/status/2122876371604996462" },
   ]);
   const many = Array.from(
@@ -412,13 +412,36 @@ it("finds each distinct post link in a Grok answer and bounds fan-out", () => {
   expect(XSearch.xPostLinks(many).length).toBeLessThanOrEqual(25);
 });
 
+it.effect("reads ten linked posts in the time of the slowest", () =>
+  Effect.gen(function* () {
+    const reader = Layer.mock(XPostReader.XPostReader)({
+      read: () =>
+        Effect.sleep("3 seconds").pipe(
+          Effect.andThen(Effect.fail(new XPostReader.XPostReadError({ reason: "timeout" }))),
+        ),
+    });
+    const links = Array.from({ length: 10 }, (_, i) => `https://x.com/a/status/${1111111111 + i}`);
+    const running = yield* search(
+      "from:a",
+      key(undefined),
+      grok(Effect.succeed(links.join("\n"))),
+      undefined,
+      false,
+      reader,
+    ).pipe(Effect.forkChild);
+    yield* TestClock.adjust("3 seconds");
+    expect(running.pollUnsafe()).toBeDefined();
+    expect(yield* Fiber.join(running)).toContain(links[9]);
+  }),
+);
+
 it.effect("reads the posts Grok links to, keeping the link of one it can't read", () =>
   Effect.gen(function* () {
     const read = vi.fn((input: { readonly url: string }) =>
       input.url.endsWith("/1111111111")
         ? Effect.fail(new XPostReader.XPostReadError({ reason: "unavailable" }))
         : Effect.succeed({
-            author: { name: "AI Tracker", handle: "aitrackerbot" },
+            author: { name: "Example News", handle: "examplenews" },
             createdAt: "2026-11-18T22:26:58.000Z",
             counts: { likes: 19, views: 1417 },
             text: "Nemotron 3.5 Decision 8B",
@@ -430,11 +453,11 @@ it.effect("reads the posts Grok links to, keeping the link of one it can't read"
     const reader = Layer.mock(XPostReader.XPostReader)({ read } as never);
     const links = grok(
       Effect.succeed(
-        "https://x.com/aitrackerbot/status/2123181195538128898\nhttps://x.com/a/status/1111111111",
+        "https://x.com/examplenews/status/2123181195538128898\nhttps://x.com/a/status/1111111111",
       ),
     );
     const posts = yield* search(
-      "from:aitrackerbot nemotron",
+      "from:examplenews nemotron",
       key(undefined),
       links,
       undefined,
@@ -443,13 +466,13 @@ it.effect("reads the posts Grok links to, keeping the link of one it can't read"
     );
     expect(posts).toBe(
       [
-        "@aitrackerbot (AI Tracker) · 2026-11-18 22:26 UTC · 19 likes, 1417 views\nNemotron 3.5 Decision 8B\nhttps://x.com/aitrackerbot/status/2123181195538128898",
+        "@examplenews (Example News) · 2026-11-18 22:26 UTC · 19 likes, 1417 views\nNemotron 3.5 Decision 8B\nhttps://x.com/examplenews/status/2123181195538128898",
         "https://x.com/a/status/1111111111",
         "Last 7 days only; deep: true searches all dates.",
       ].join("\n\n"),
     );
     expect(read).toHaveBeenCalledWith({
-      url: "https://x.com/aitrackerbot/status/2123181195538128898",
+      url: "https://x.com/examplenews/status/2123181195538128898",
       thread: false,
       includeImages: false,
     });
@@ -492,7 +515,6 @@ const twoGrokAccounts = (balanceAccounts: boolean) =>
         ),
       ),
     });
-    const paid = vi.fn<typeof globalThis.fetch>(async () => new Response(reply));
     const program = Effect.gen(function* () {
       const xSearch = yield* XSearch.XSearch;
       const first = yield* xSearch.search("from:a");

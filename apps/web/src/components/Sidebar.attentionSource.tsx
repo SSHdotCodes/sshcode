@@ -1,7 +1,7 @@
 import { useEffect, useMemo } from "react";
 import * as Schema from "effect/Schema";
 import { useLocalStorage } from "../hooks/useLocalStorage";
-import { useNowMinuteMs } from "../hooks/useNowMinute";
+import { useChatAttentionNow } from "../hooks/useChatAttentionNow";
 import { useUiMode } from "../hooks/useTheme";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { useServerConfigs, useTopLevelThreadShells } from "../state/entities";
@@ -29,8 +29,6 @@ export function SidebarAttentionSource() {
   const visits = useUiStateStore((state) => state.threadLastVisitedAtById);
   const hiddenWorkflowChats = useHiddenWorkflowChatKeys();
   const chatTabCatalog = useSidebarChatTabCatalog(useServerConfigs());
-  // A snooze ends and an old failure stops needing you as time passes, as in the list.
-  const now = useNowMinuteMs();
   const threads = useMemo(
     () =>
       sidebarAttentionThreads({
@@ -50,6 +48,7 @@ export function SidebarAttentionSource() {
       hiddenWorkflowChats,
     ],
   );
+  const now = useChatAttentionNow(threads);
   useEffect(() => {
     appAtomRegistry.set(sidebarAttentionSourceAtom, { threads, visits, discordMode, now });
   }, [threads, visits, discordMode, now]);

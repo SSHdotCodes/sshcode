@@ -28,12 +28,14 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
 import * as Clock from "effect/Clock";
 import * as Option from "effect/Option";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -496,6 +498,62 @@ it.effect(
   },
 );
 
+it.effect("lists project chats without loading message previews for the sidebar", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:list-preview");
+    const thread = idleThreadProjection(liveThreadShell(threadId)).thread;
+    const now = thread.createdAt;
+    yield* store.apply({
+      id: EventId.make("list-thread"),
+      type: "thread.created",
+      threadId,
+      occurredAt: now,
+      payload: thread,
+    });
+    yield* store.apply({
+      id: EventId.make("list-message"),
+      type: "message.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        createdBy: "user",
+        creationSource: "web",
+        id: MessageId.make("long-request"),
+        threadId,
+        runId: null,
+        nodeId: null,
+        role: "user",
+        text: "Check the notes.",
+        attachments: [],
+        streaming: false,
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    const layer = ThreadManagementService.layer.pipe(
+      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+      Layer.provide(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          getShellSnapshot: (options) => store.getShellSnapshot(options).pipe(Effect.orDie),
+        }),
+      ),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(layerReceiptsTest),
+    );
+    const chats = yield* ThreadManagementService.ThreadManagementService.pipe(
+      Effect.flatMap((threads) =>
+        threads.listProjectThreads({ projectId: thread.projectId, includeSubagents: true }),
+      ),
+      Effect.provide(layer),
+    );
+    expect(chats).toMatchObject([{ id: threadId, title: thread.title, latestRequest: null }]);
+    expect((yield* store.getShellSnapshot()).threads[0]?.latestRequest).toBe("Check the notes.");
+  }).pipe(
+    Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+  ),
+);
+
 it.effect("classifies projection infrastructure failures separately from a missing thread", () => {
   const projectId = ProjectId.make("project:thread-management:projection-failure");
   const threadId = ThreadId.make("thread:thread-management:projection-failure");
@@ -744,6 +802,57 @@ it.effect("preserves failed legacy materialization when reading checkpoint conte
     expect(error).toMatchObject({ threadId, cause: importError });
   }).pipe(Effect.provide(layerTest));
 });
+
+it.effect.each(["completed", "running"] as const)(
+  "an interrupt refused because its run just ended says how it ended (%s)",
+  (statusAfter) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:interrupt-late");
+      const projectId = ProjectId.make("project:interrupt-late");
+      const runId = RunId.make("run:just-ended");
+      let status: "running" | "completed" = "running";
+      const refusal = new Orchestrator.OrchestratorDispatchError({
+        commandId: CommandId.make("late-interrupt"),
+        commandType: "run.interrupt",
+        cause: "Run run:just-ended is not interruptible.",
+      });
+      const layer = ThreadManagementService.layer.pipe(
+        Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+        Layer.provide(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadRecords: () =>
+              Effect.sync(
+                () =>
+                  ({
+                    thread: { id: threadId, projectId, deletedAt: null },
+                    runs: [{ id: runId, status, ordinal: 1 }],
+                  }) as unknown as OrchestrationV2ThreadProjection,
+              ),
+            dispatch: () => {
+              status = statusAfter;
+              return Effect.fail(refusal);
+            },
+          }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(layerReceiptsTest),
+      );
+      const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+        Effect.provide(layer),
+      );
+      const result = yield* Effect.exit(
+        service.interruptThread({ projectId, threadId, runId, commandId: refusal.commandId }),
+      );
+      if (statusAfter === "completed") {
+        expect(Exit.isSuccess(result) && result.value).toMatchObject({
+          type: "already_terminal",
+          run: { id: runId, status: "completed" },
+        });
+      } else {
+        expect(Exit.isFailure(result) && Cause.squash(result.cause)).toBe(refusal);
+      }
+    }),
+);
 
 it.effect.each([false, true])(
   "interrupt keeps the original target and identifies a live continuation (superseded=%s)",
@@ -1850,20 +1959,32 @@ it.effect.each(["settle", "archive"] as const)(
           Effect.andThen(body),
           Effect.provide(server),
         );
+      // Observe the actual atomic replacement, independent of directory notifications.
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const file = `${stateDir}/close-after-run.json`;
+      const saved = yield* Deferred.make<void>();
       yield* started(
         Effect.gen(function* () {
           expect(yield* Queue.take(dispatched)).toBe(`thread.${action}`);
-          const { stateDir } = yield* ServerConfig.ServerConfig;
-          const fs = yield* FileSystem.FileSystem;
-          const file = `${stateDir}/close-after-run.json`;
-          // Done is done: the next start asks for nothing.
-          yield* fs.watch(stateDir).pipe(
-            Stream.merge(Stream.make(undefined)),
-            Stream.mapEffect(() => fs.readFileString(file)),
-            Stream.takeUntil((text) => text === "[]"),
-            Stream.runDrain,
-          );
+          yield* Deferred.await(saved);
+          expect(yield* fs.readFileString(file)).toBe("[]");
         }),
+      ).pipe(
+        Effect.provideService(
+          FileSystem.FileSystem,
+          FileSystem.FileSystem.of({
+            ...fs,
+            rename: (from, to) =>
+              fs
+                .rename(from, to)
+                .pipe(
+                  Effect.tap(() =>
+                    to === file ? Deferred.succeed(saved, undefined) : Effect.void,
+                  ),
+                ),
+          }),
+        ),
       );
       yield* started(TestClock.adjust(0));
       expect(yield* Queue.size(dispatched)).toBe(0);

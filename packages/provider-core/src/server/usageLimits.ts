@@ -7,6 +7,8 @@ import * as DateTime from "effect/DateTime";
 
 const MINUTE_MS = 60_000;
 const RESET_WOBBLE_MS = 5_000;
+/** Allow the same small clock difference as for readings from another computer. */
+export const USAGE_CLOCK_SKEW_MS = 5 * MINUTE_MS;
 
 const WINDOW_KIND_ORDER: Record<ServerProviderUsageWindow["kind"], number> = {
   session: 0,
@@ -177,8 +179,18 @@ function sameIds(a: readonly string[] | undefined, b: readonly string[] | undefi
 export function resolveUsageLimitsAfterProbe(input: {
   readonly published: ServerProviderUsageLimits | undefined;
   readonly probed: ServerProviderUsageLimits | undefined;
+  readonly now?: number;
 }): ServerProviderUsageLimits | undefined {
   const { published, probed } = input;
+  // After correcting the computer's clock, the old reading can look newer for hours.
+  if (
+    published &&
+    probed &&
+    input.now !== undefined &&
+    Date.parse(published.checkedAt) > input.now + USAGE_CLOCK_SKEW_MS &&
+    Date.parse(probed.checkedAt) <= input.now + USAGE_CLOCK_SKEW_MS
+  )
+    return probed;
   if (
     published &&
     probed &&

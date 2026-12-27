@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import { useThreadSearch } from "./queries";
 
 const searchResults = vi.hoisted(() => ({
-  matches: [{ threadId: "thread-1", source: "user", snippet: "a link" }],
+  matches: [{ environmentId: "local", threadId: "thread-1", source: "user", snippet: "a link" }],
   isLoading: false,
   failed: false,
 }));
@@ -21,8 +21,12 @@ vi.mock("@effect/atom-react", async (importOriginal) => ({
 const environmentIds = [EnvironmentId.make("local")];
 type ThreadSearch = ReturnType<typeof useThreadSearch>;
 
-function Probe(props: { query: string; onResult: (result: ThreadSearch) => void }) {
-  props.onResult(useThreadSearch(environmentIds, props.query));
+function Probe(props: {
+  computers?: EnvironmentId[];
+  query: string;
+  onResult: (result: ThreadSearch) => void;
+}) {
+  props.onResult(useThreadSearch(props.computers ?? environmentIds, props.query));
   return null;
 }
 
@@ -72,6 +76,37 @@ describe("useThreadSearch", () => {
       expect(render("links").failed).toBe(false);
     } finally {
       searchResults.failed = false;
+    }
+  });
+
+  it("drops hits from a disconnected computer and from a replaced query", () => {
+    const results: ThreadSearch[] = [];
+    const render = (query: string, computers: EnvironmentId[]) => {
+      const element = (
+        <Probe query={query} computers={computers} onResult={(result) => results.push(result)} />
+      );
+      act(() => {
+        if (renderer) renderer.update(element);
+        else renderer = create(element);
+      });
+      return results.at(-1)!;
+    };
+    const found = searchResults.matches;
+    const remote = { ...found[0]!, environmentId: "remote" };
+    try {
+      const both = [...environmentIds, EnvironmentId.make("remote")];
+      searchResults.matches = [...found, remote];
+      expect(render("link", both).matches).toHaveLength(2);
+      searchResults.matches = [];
+      searchResults.isLoading = true;
+      // Retain only answers from computers still included while a new search is pending.
+      expect(render("links", environmentIds).matches).toEqual(found);
+      expect(render("links", both).matches).toEqual(found);
+      // Select all and paste a new search, then press Enter before the server answers.
+      expect(render("orchard", both).matches).toEqual([]);
+    } finally {
+      searchResults.matches = found;
+      searchResults.isLoading = false;
     }
   });
 

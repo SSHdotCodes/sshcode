@@ -274,16 +274,9 @@ export function ImageMarkupEditor(props: {
             )}
             <MediaActionButtons
               source={{ kind: "image", name: result.file.name, src: result.url }}
+              onSuccess={() => setKeptMarks(history.present)}
               renderButton={({ label, disabled, onClick }) => (
-                <Button
-                  key={label}
-                  variant="overlay"
-                  disabled={disabled}
-                  onClick={() => {
-                    setKeptMarks(history.present);
-                    onClick();
-                  }}
-                >
+                <Button key={label} variant="overlay" disabled={disabled} onClick={onClick}>
                   {label}
                 </Button>
               )}

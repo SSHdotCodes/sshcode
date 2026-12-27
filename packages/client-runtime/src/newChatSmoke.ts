@@ -136,8 +136,10 @@ function sampledField(
     const sx = column / SAMPLE_EVERY;
     const x0 = Math.floor(sx);
     const fx = sx - x0;
-    const top = at(y0, x0) + (at(y0, x0 + 1) - at(y0, x0)) * fx;
-    const bottom = at(y0 + 1, x0) + (at(y0 + 1, x0 + 1) - at(y0 + 1, x0)) * fx;
+    const topLeft = at(y0, x0);
+    const bottomLeft = at(y0 + 1, x0);
+    const top = topLeft + (at(y0, x0 + 1) - topLeft) * fx;
+    const bottom = bottomLeft + (at(y0 + 1, x0 + 1) - bottomLeft) * fx;
     return top + (bottom - top) * fy;
   };
 }
@@ -347,20 +349,32 @@ export function emberField(
   const light = sampledField(columns, rows, (u, v, aspect) => {
     const x = u * rows * cell;
     const y = v * rows * cell;
+    const swell = smokeSwell(u, v);
+    const corner = cornerEdge
+      ? near(Math.hypot(width - x, height - y) / (0.75 + 0.5 * swell), cornerEdge)
+      : 0;
+    const rise = smooth((y / height - 0.35) / 0.45);
+    // Grain can stretch an edge by at most 1.3. Most samples in the upper left are
+    // outside even that envelope, so skip the three noise fields there.
+    const spread = 0.4 + 1.2 * swell;
+    const reach = spread * 1.3;
+    if (
+      !corner &&
+      (!edges.top || y >= reach * edges.top.reach) &&
+      (!edges.left || x >= reach * edges.left.reach) &&
+      (!edges.bottom || height - y >= reach * edges.bottom.reach) &&
+      (!rise || !edges.right || width - x >= reach * edges.right.reach)
+    )
+      return -1;
     const grain = smokeTexture(u, v);
     // The reach swells and ebbs along each edge, and the wisps reach in further than the
     // gaps, so the inner rim is never a line.
-    const stretch = (0.4 + 1.2 * smokeSwell(u, v)) * (0.65 + 0.65 * grain);
+    const stretch = spread * (0.65 + 0.65 * grain);
     const top = near(y / stretch, edges.top);
     const bottom = near((height - y) / stretch, edges.bottom);
     const left = near(x / stretch, edges.left);
     // The right edge rises from its lower half, the way the cloud climbed, never a ribbon.
-    const right = near((width - x) / stretch, edges.right) * smooth((y / height - 0.35) / 0.45);
-    // The corner's reach swells less, so it stays one mass; its grain still shows inside.
-    const corner = near(
-      Math.hypot(width - x, height - y) / (0.75 + 0.5 * smokeSwell(u, v)),
-      cornerEdge,
-    );
+    const right = near((width - x) / stretch, edges.right) * rise;
     const glow = 1 - (1 - top) * (1 - bottom) * (1 - left) * (1 - right) * (1 - corner);
     if (glow === 0) return -1;
     const raw =

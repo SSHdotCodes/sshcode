@@ -44,6 +44,17 @@ describe("composerContextReferences", () => {
     expect(appendInlineContextReference("", preview)).toBe(`${previewLink} `);
   });
 
+  it("starts a new line after a divider or a code block, which a chip on theirs would undo", () => {
+    for (const before of ["intro\n---", "* * *", "```ts\ncode\n```", "~~~\ncode\n~~~"])
+      expect(appendInlineContextReference(before, preview)).toBe(`${before}\n${previewLink} `);
+    expect(insertInlineContextReference("---\nmore", 3, preview).prompt).toBe(
+      `---\n${previewLink} \nmore`,
+    );
+    expect(appendInlineContextReference("a --- b ---", preview)).toBe(
+      `a --- b --- ${previewLink} `,
+    );
+  });
+
   it("removes every occurrence of an id and reports the earliest cursor", () => {
     const prompt = `${reviewLink} mid ${reviewLink} end`;
     expect(removeInlineContextReference(prompt, "rc-1")).toEqual({

@@ -303,15 +303,26 @@ export function PreviewView({
   );
 
   const handleSubmitUrl = useCallback(
-    async (next: string) => {
+    (next: string) => {
+      let resolved;
       try {
-        const resolved = resolveAddressBarInput(next);
-        if (await navigateToResolvedUrl(resolved)) {
-          recordVisitForThread(threadRef, resolved);
-        }
-      } catch {
-        // Only empty input or an unsupported scheme lands here; the bar keeps the text.
+        resolved = resolveAddressBarInput(next);
+      } catch (error) {
+        toastManager.add({
+          type: "error",
+          title: "Could not open address",
+          description: error instanceof Error ? error.message : undefined,
+        });
+        return false;
       }
+      void navigateToResolvedUrl(resolved)
+        .then((opened) => {
+          if (opened) recordVisitForThread(threadRef, resolved);
+        })
+        .catch(() => {
+          // A failed navigation shows its error in the browser panel.
+        });
+      return true;
     },
     [navigateToResolvedUrl, threadRef],
   );
@@ -1005,7 +1016,7 @@ export function PreviewView({
         onBack={handleBack}
         onForward={handleForward}
         onRefresh={handleRefresh}
-        onSubmit={(next) => void handleSubmitUrl(next)}
+        onSubmit={handleSubmitUrl}
         onOpenInBrowser={tabId ? handleOpenInBrowser : undefined}
         // Capture, annotation, and the more menu drive the desktop webview, so
         // server tabs leave them out. Floating works for both.

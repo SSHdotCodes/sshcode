@@ -25,7 +25,7 @@ import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } fr
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as NodeCrypto from "node:crypto";
 import * as ServerConfig from "../config.ts";
-import { selectManagedRelease } from "./managedRelease.ts";
+import { downloadManagedRelease, selectManagedRelease } from "./managedRelease.ts";
 import * as ModelManifest from "./ModelManifest.ts";
 import { managedReleaseRetention } from "./ManagedReleaseRetention.ts";
 import { resolveProviderCompatibility } from "./providerCompatibility.ts";
@@ -656,8 +656,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
       const maxArchiveBytes = release.archiveBytes ?? UPSTREAM_MAX_ARCHIVE_BYTES;
       let downloadedBytes = 0;
       let lastProgressAt = yield* Clock.currentTimeMillis;
-      yield* http.execute(HttpClientRequest.get(release.url)).pipe(
-        Effect.flatMap(HttpClientResponse.filterStatusOk),
+      yield* downloadManagedRelease(http, release.url).pipe(
         Effect.flatMap((response) =>
           response.stream.pipe(
             Stream.tap((chunk) =>

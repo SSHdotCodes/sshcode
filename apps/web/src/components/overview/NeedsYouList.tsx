@@ -46,7 +46,7 @@ import * as Option from "effect/Option";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useAssetUrls } from "../../assets/assetUrls";
-import { useNowMinute } from "../../hooks/useNowMinute";
+import { useChatAttentionNow } from "../../hooks/useChatAttentionNow";
 import { ignoreSecondClick } from "../../lib/secondClick";
 import { cn, randomUUID } from "../../lib/utils";
 import { deriveProviderInstanceEntries, type ProviderInstanceEntry } from "../../providerInstances";
@@ -61,6 +61,7 @@ import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { ExpandedImageDialog } from "../chat/ExpandedImageDialog";
 import { expandedImageKey, type ExpandedImagePreview } from "../chat/ExpandedImagePreview";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
+import { heldRowOrder } from "../chat/useHeldRows";
 import {
   buildQuestionImagePreview,
   questionImageResource,
@@ -71,6 +72,7 @@ import { Button } from "../ui/button";
 import { OVERVIEW_LIST_CLASS, OverviewStateMark } from "./OverviewDigestSections";
 import {
   needsYouLeadTitle,
+  OVERVIEW_DENSE_FROM,
   overviewNamesComputers,
   withoutRepeatedRequests,
 } from "./overviewRows.logic";
@@ -152,18 +154,20 @@ function actionFailure(
  * connected machine, with the buttons that resolve each one in place.
  */
 export function NeedsYouList(props: {
+  readonly initiallyShowEarlier?: boolean;
+  readonly workingCount?: number;
+  readonly finishedCount?: number;
   readonly onRowsChange: (rows: ReadonlyArray<NeedsYouRow>, ready: boolean) => void;
   readonly children?: React.ReactNode;
-  readonly checks?: ReadonlyArray<React.ReactNode>;
-  readonly stuckRows: ReadonlyArray<React.ReactNode>;
+  readonly checks?: ReadonlyArray<React.ReactElement>;
+  readonly stuckRows: ReadonlyArray<React.ReactElement>;
   /** Overview decides once for all its sections; alone, the list decides from its own rows. */
   readonly namesComputers?: boolean;
 }) {
   const connectedIds = useConnectedEnvironmentIds();
   const shells = useThreadShells();
   const configs = useServerConfigs();
-  const nowMinute = useNowMinute();
-  const now = Date.parse(`${nowMinute}:00.000Z`);
+  const now = useChatAttentionNow(shells);
   const [sources, setSources] = useState<ReadonlyMap<EnvironmentId, EnvironmentSources>>(
     () => new Map(),
   );
@@ -265,7 +269,7 @@ export function NeedsYouList(props: {
     if (row.openThreadId !== null) {
       void navigate({
         to: "/$environmentId/$threadId",
-        params: { environmentId: row.environmentId, threadId: row.openThreadId },
+        params: row.remoteLead ?? { environmentId: row.environmentId, threadId: row.openThreadId },
       });
     } else if (row.kind === "scheduled-task") {
       void navigate({ to: "/settings/scheduled-tasks" });
@@ -400,10 +404,33 @@ export function NeedsYouList(props: {
     reviewing === null ? NO_SIGN_INS : (sources.get(reviewing)?.outsideAgentSignIns ?? NO_SIGN_INS);
 
   const hidden = usePrivacyMode();
-  const [showEarlier, setShowEarlier] = useState(false);
+  const [showEarlier, setShowEarlier] = useState(props.initiallyShowEarlier ?? false);
   const shown = useMemo(() => withoutRepeatedRequests(rows), [rows]);
   const { current, earlier } = overviewAttention(shown, now);
   const olderCount = earlier.length + props.stuckRows.length;
+  const list = useRef<HTMLElement>(null);
+  const sections = [
+    {
+      key: "needs",
+      label: "Needs you",
+      count: hidden ? 0 : current.length + (props.checks?.length ?? 0),
+    },
+    { key: "working", label: "In progress", count: props.workingCount ?? 0 },
+    { key: "finished", label: "Finished", count: props.finishedCount ?? 0 },
+    { key: "earlier", label: "Earlier", count: hidden ? 0 : olderCount },
+  ].filter((section) => section.count > 0);
+  const showJumps =
+    sections.length > 1 &&
+    sections.reduce((sum, section) => sum + section.count, 0) >= OVERVIEW_DENSE_FROM;
+  const jump = (key: string) => {
+    if (key === "earlier") setShowEarlier(true);
+    // Let the earlier rows open before scrolling to them. Keyboard focus follows the jump.
+    requestAnimationFrame(() => {
+      const target = list.current?.querySelector<HTMLElement>(`[data-overview-jump="${key}"]`);
+      target?.focus({ preventScroll: true });
+      target?.scrollIntoView({ block: "start" });
+    });
+  };
   const namesComputers = props.namesComputers ?? overviewNamesComputers(environmentIds, rows);
   const renderRequest = (row: NeedsYouRow) => (
     <NeedsYouRowView
@@ -425,6 +452,7 @@ export function NeedsYouList(props: {
 
   return (
     <section
+      ref={list}
       aria-label="Chat activity"
       data-overview-section="needs"
       className="scroll-mt-4 @container/needs-you flex flex-col gap-6 empty:hidden"
@@ -437,15 +465,35 @@ export function NeedsYouList(props: {
           onChange={onSourceChange}
         />
       ))}
+      {showJumps ? (
+        <nav
+          aria-label="Jump to section"
+          className="sticky top-0 z-10 -mx-3 -mt-2 -mb-2 flex items-center gap-0.5 overflow-x-auto border-b border-border/60 bg-background px-1 py-1 @sm/needs-you:gap-1"
+        >
+          {sections.map(({ key, label, count }) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => jump(key)}
+              className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md px-1.5 text-xs font-medium whitespace-nowrap outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring @sm/needs-you:gap-1.5 @sm/needs-you:px-2"
+            >
+              {label}
+              <span className="font-normal text-muted-foreground tabular-nums">{count}</span>
+            </button>
+          ))}
+        </nav>
+      ) : null}
       {!hidden && (current.length || props.checks?.length) ? (
         <div className="flex flex-col gap-1">
-          <h2 id="needs-you-heading" className="text-sm font-medium">
+          <h2
+            id="needs-you-heading"
+            tabIndex={-1}
+            data-overview-jump="needs"
+            className="scroll-mt-14 text-sm font-medium"
+          >
             Needs you
           </h2>
-          <ul className={OVERVIEW_LIST_CLASS} onClickCapture={ignoreSecondClick}>
-            {current.map(renderRequest)}
-            {props.checks}
-          </ul>
+          <RequestList rows={[...current.map(renderRequest), ...(props.checks ?? [])]} />
         </div>
       ) : null}
       {props.children}
@@ -453,19 +501,17 @@ export function NeedsYouList(props: {
         <div>
           <button
             type="button"
+            data-overview-jump="earlier"
             aria-expanded={showEarlier}
             onClick={() => setShowEarlier(!showEarlier)}
-            className="flex min-h-10 w-full items-center gap-2 rounded-lg py-2 pr-3 text-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            className="flex min-h-10 w-full scroll-mt-14 items-center gap-2 rounded-lg py-2 pr-3 text-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <ChevronRightIcon aria-hidden className={cn("size-4", showEarlier && "rotate-90")} />
             Earlier requests and stops
             <span className="ml-auto tabular-nums">{olderCount}</span>
           </button>
           {showEarlier ? (
-            <ul className={OVERVIEW_LIST_CLASS} onClickCapture={ignoreSecondClick}>
-              {earlier.map(renderRequest)}
-              {props.stuckRows}
-            </ul>
+            <RequestList rows={[...earlier.map(renderRequest), ...props.stuckRows]} />
           ) : null}
         </div>
       ) : null}
@@ -480,6 +526,27 @@ export function NeedsYouList(props: {
         />
       ) : null}
     </section>
+  );
+}
+
+const requestKey = (row: React.ReactElement) => row.key!;
+
+/** Append arrivals while someone aims at an answer. Keep only keys, so an answer
+ * from another computer still removes its buttons immediately. */
+function RequestList({ rows }: { rows: ReadonlyArray<React.ReactElement> }) {
+  const [held, setHeld] = useState<ReadonlyArray<string> | null>(null);
+  const shown = held === null ? rows : heldRowOrder({ rows, all: rows, held, keyOf: requestKey });
+  if (held && (held.length !== shown.length || shown.some((row, i) => row.key !== held[i])))
+    setHeld(shown.map(requestKey));
+  return (
+    <ul
+      className={OVERVIEW_LIST_CLASS}
+      onClickCapture={ignoreSecondClick}
+      onPointerEnter={() => setHeld(rows.map(requestKey))}
+      onPointerLeave={() => setHeld(null)}
+    >
+      {shown}
+    </ul>
   );
 }
 

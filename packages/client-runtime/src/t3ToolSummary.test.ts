@@ -340,6 +340,20 @@ it("summarizes computer and workflow tools", () => {
   });
 });
 
+it("reports when a pull request watch did not start", () => {
+  expect(
+    summarizeT3ToolCalls("watch-pr", [
+      completed({ number: 12 }, { watching: false, state: "merged" }),
+    ]),
+  ).toEqual({ label: "Did not watch 1 pull request", failedCount: 0 });
+  expect(
+    summarizeT3ToolCalls("watch-pr", [
+      completed({ number: 12 }, { watching: true }),
+      completed({ number: 13 }, { watching: false, state: "closed" }),
+    ]),
+  ).toEqual({ label: "Watching 1 of 2 pull requests", failedCount: 0 });
+});
+
 describe("delegationCallsShownAsCards", () => {
   const longId = "subagent-0123456789-abcdef";
   const card = (runId: string, subagentId: string, childThreadId: string | null = null) =>

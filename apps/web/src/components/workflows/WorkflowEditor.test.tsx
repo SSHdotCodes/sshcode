@@ -12,6 +12,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 const mocks = vi.hoisted(() => ({
   connectedIds: ["mac"] as string[],
   toast: vi.fn(),
+  zoomIn: vi.fn(),
+  fitView: vi.fn(),
   router: { navigate: vi.fn(), state: { location: { href: "/workflows/mac/one" } } },
   listeners: new Set<() => void>(),
   workflows: [] as unknown[],
@@ -56,7 +58,8 @@ vi.mock("@xyflow/react", async () => ({
   ReactFlowProvider: ({ children }: { children: unknown }) => children,
   SelectionMode: {},
   useReactFlow: () => ({
-    fitView: vi.fn(),
+    fitView: mocks.fitView,
+    zoomIn: mocks.zoomIn,
     getZoom: () => 1,
     screenToFlowPosition: () => ({ x: 0, y: 0 }),
   }),
@@ -69,6 +72,9 @@ vi.mock("@tanstack/react-router", () => ({
 vi.mock("../../state/environments", async () => {
   const { useSyncExternalStore } = await import("react");
   return {
+    useEnvironments: () => ({
+      environments: [{ environmentId, connection: { phase: "connected" } }],
+    }),
     useConnectedEnvironmentIds: () =>
       useSyncExternalStore(
         (listener) => {
@@ -118,6 +124,8 @@ vi.mock("./useWorkflows", () => ({
   }),
 }));
 
+vi.mock("./workflowsBeta", () => ({ useWorkflowsBeta: () => true }));
+import { WorkflowRunChatsTracker } from "./WorkflowRunChatsTracker";
 import { exampleWorkflow } from "./workflowExamples";
 import { unsavedDrawings, WorkflowEditorPage } from "./WorkflowEditor";
 
@@ -195,6 +203,21 @@ afterEach(async () => {
   container.remove();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+it("honors motion changes on the next zoom or fit without reopening the canvas", async () => {
+  let reduce = true;
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: reduce && query === "(prefers-reduced-motion: reduce)",
+  }));
+  await press("=");
+  expect(mocks.zoomIn).toHaveBeenLastCalledWith({ duration: 0 });
+  const fit = container.querySelector<HTMLButtonElement>('button[aria-label="Fit to screen"]')!;
+  act(() => fit.click());
+  expect(mocks.fitView).toHaveBeenLastCalledWith(expect.objectContaining({ duration: 0 }));
+  reduce = false;
+  act(() => fit.click());
+  expect(mocks.fitView).toHaveBeenLastCalledWith(expect.objectContaining({ duration: 240 }));
 });
 
 it("saves a drawing edited while the server restarts once it is back", async () => {
@@ -297,6 +320,37 @@ it("says saved again after an edit is undone before it was saved", async () => {
   expect(mocks.mutate).not.toHaveBeenCalled();
 });
 
+it("undoes a change from another window separately from the preceding local change", async () => {
+  await act(async () => mocks.flowProps!.onNodeDragStart?.());
+  moveBox(500);
+  await settle();
+  mocks.workflows = [
+    { ...savedCopies()[0]!, name: "Renamed elsewhere", updatedAt: "2026-12-24T13:00:00.000Z" },
+  ];
+  render();
+  await press("z");
+  await settle();
+  expect(savedCopies().at(-1)?.name).toBe(original.name);
+  expect(shownX()).toBe(500);
+  await press("z");
+  expect(shownX()).toBe(box.x);
+});
+
+it("does not redo an old drawing over a newer one from another window", async () => {
+  await act(async () => mocks.flowProps!.onNodeDragStart?.());
+  moveBox(500);
+  await press("z");
+  await settle();
+  mocks.workflows = [
+    { ...original, name: "Renamed elsewhere", updatedAt: "2026-12-24T13:00:00.000Z" },
+  ];
+  render();
+  await press("y");
+  await settle();
+  expect(shownX()).toBe(box.x);
+  expect(mocks.mutate).not.toHaveBeenCalled();
+});
+
 it("saves the undone drawing when the undo came while the edit was being saved", async () => {
   let answer!: (result: unknown) => void;
   mocks.mutate.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
@@ -356,7 +410,8 @@ it("changes nothing with the keyboard on a drawing it may only read", async () =
 });
 
 it("asks the model once when ⌘Enter is pressed twice, and never on a drawing it may only read", async () => {
-  commands.compile.mockReturnValue(new Promise(() => {}));
+  let answer!: (value: unknown) => void;
+  commands.compile.mockReturnValue(new Promise((resolve) => (answer = resolve)));
   const open = [...container.querySelectorAll("button")].find((button) =>
     button.textContent!.includes("Make with AI"),
   )!;
@@ -387,6 +442,8 @@ it("asks the model once when ⌘Enter is pressed twice, and never on a drawing i
   await submit();
   await submit();
   expect(commands.compile).toHaveBeenCalledTimes(1);
+  // The question outlives this visit, and the next test starts without one.
+  await act(async () => answer({ ok: false, interrupted: true, message: "", issues: [] }));
 });
 
 it("tells the start dialog that a run with things to fix did not start", async () => {
@@ -427,6 +484,54 @@ it("keeps the drawing you described while you look at another page", async () =>
   expect(prompt().value).toBe("Opus leads, two Sonnets test");
   await typeInto(prompt(), "");
 });
+
+it("still offers what the model drew while you looked at another page", async () => {
+  const button = (words: string) =>
+    [...container.querySelectorAll("button")].find((entry) => entry.textContent!.includes(words));
+  const click = (words: string) => act(async () => button(words)!.click());
+  for (const back of ["after", "before"] as const) {
+    let answer!: (value: unknown) => void;
+    commands.compile.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    await click("Make with AI");
+    await click("Resolve drawing");
+    await act(async () => root.render(null));
+    if (back === "before") {
+      render();
+      await click("Make with AI");
+      expect((button("Resolve drawing") as HTMLButtonElement).disabled).toBe(true);
+    }
+    await act(async () =>
+      answer({ ok: true, value: { workflow: original, summary: "Done", issues: [] } }),
+    );
+    if (back === "after") render();
+    expect(button("Apply"), back).toBeDefined();
+    await click("Apply");
+    expect(button("Apply")).toBeUndefined();
+  }
+});
+
+it.each(["before", "after"])(
+  "forgets a proposal when its workflow disappears %s the answer",
+  async (when) => {
+    const button = (words: string) =>
+      [...container.querySelectorAll("button")].find((entry) => entry.textContent!.includes(words));
+    let answer!: (value: unknown) => void;
+    commands.compile.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    const finish = () =>
+      act(async () =>
+        answer({ ok: true, value: { workflow: original, summary: "Done", issues: [] } }),
+      );
+    await act(async () => button("Make with AI")!.click());
+    await act(async () => button("Resolve drawing")!.click());
+    if (when === "after") await finish();
+    mocks.workflows = [];
+    await act(async () => root.render(<WorkflowRunChatsTracker />));
+    if (when === "before") await finish();
+    mocks.workflows = [original];
+    render();
+    expect(button("Apply")).toBeUndefined();
+  },
+);
 
 it("saves the name being typed when a shortcut leads to another page", async () => {
   await typeInto(container.querySelector("input[aria-label='Workflow name']")!, "Release team");

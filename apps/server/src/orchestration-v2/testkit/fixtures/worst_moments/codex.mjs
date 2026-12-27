@@ -3,14 +3,12 @@
 import * as NodeReadline from "node:readline";
 import { playTurn, unique } from "./moments.mjs";
 
-const threadId = unique;
 const write = (text) => new Promise((resolve) => process.stdout.write(text, () => resolve()));
 const send = (body) => write(`${JSON.stringify(body)}\n`);
-const notify = (method, params) => send({ method, params: { threadId, ...params } });
 const cwd = process.cwd();
 const at = 1790295404;
 
-const thread = {
+const thread = (threadId) => ({
   id: threadId,
   extra: null,
   sessionId: threadId,
@@ -32,9 +30,10 @@ const thread = {
   gitInfo: null,
   name: null,
   turns: [],
-};
-const opened = {
-  thread,
+});
+/** One app server holds the threads of all chats. */
+const opened = (threadId) => ({
+  thread: thread(threadId),
   model: "gpt-5.6",
   modelProvider: "openai",
   serviceTier: null,
@@ -44,12 +43,18 @@ const opened = {
   approvalsReviewer: "user",
   sandbox: { type: "dangerFullAccess" },
   reasoningEffort: null,
-};
+});
 const errors = {
   "signed-out": {
     message:
       "unexpected status 401 Unauthorized: Your authentication token has been invalidated. Please try signing in again.",
     codexErrorInfo: "unauthorized",
+    additionalDetails: null,
+  },
+  offline: {
+    message:
+      "stream disconnected before completion: error sending request for url (https://chatgpt.com/backend-api/codex/responses)",
+    codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } },
     additionalDetails: null,
   },
   "disk-full": {
@@ -62,9 +67,11 @@ const errors = {
 const waiting = new Map();
 let asked = 0;
 let turns = 0;
-let stop;
+const stops = new Map();
+let threads = 0;
 
-function run(id, text) {
+function run(id, threadId, text) {
+  const notify = (method, params) => send({ method, params: { threadId, ...params } });
   const turnId = `turn-${unique}-${++turns}`;
   const shape = (status, error = null) => ({
     id: turnId,
@@ -99,6 +106,7 @@ function run(id, text) {
   void send({ id, result: { turn: shape("inProgress") } });
   void notify("turn/started", { turn: shape("inProgress") });
   return playTurn(text, {
+    session: threadId,
     say: async (words) => {
       const message = {
         type: "agentMessage",
@@ -143,10 +151,10 @@ function run(id, text) {
     },
     end: () => notify("turn/completed", { turn: shape("completed") }),
     stopped: new Promise((resolve) => {
-      stop = () => {
+      stops.set(threadId, () => {
         void notify("turn/completed", { turn: shape("interrupted") });
         resolve();
-      };
+      });
     }),
   });
 }
@@ -165,12 +173,12 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
       },
     });
   else if (method === "config/read") void send({ id, result: { config: {}, origins: {} } });
-  else if (method === "thread/start" || method === "thread/resume")
-    void send({ id, result: opened });
+  else if (method === "thread/start") void send({ id, result: opened(`${unique}-${++threads}`) });
+  else if (method === "thread/resume") void send({ id, result: opened(params.threadId) });
   else if (method === "turn/start")
-    void run(id, params.input.map((block) => block.text ?? "").join("\n"));
+    void run(id, params.threadId, params.input.map((block) => block.text ?? "").join("\n"));
   else if (method === "turn/interrupt") {
     void send({ id, result: {} });
-    stop?.();
+    stops.get(params.threadId)?.();
   } else if (id !== undefined) void send({ id, result: {} });
 }

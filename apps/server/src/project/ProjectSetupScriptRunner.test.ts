@@ -158,7 +158,7 @@ it.effect("resolves setup scripts through the standalone project service", () =>
       type: "output",
       threadId: "thread-1",
       terminalId: "setup-setup",
-      data: "Downloading 10%\rDownloading 20%\r\nDone\n",
+      data: "\x1b]7770;90;35\x07Downloading 10%\rDownloading 20%\r\nDone\n",
     });
     assert.deepEqual(lines, ["Downloading 10%", "Downloading 20%", "Done"]);
     yield* listener({ type: "closed", threadId: "thread-1", terminalId: "setup-setup" });
@@ -197,6 +197,12 @@ it.effect("resolves setup scripts through the standalone project service", () =>
       threadId: "thread-1",
       terminalId: observedTerminalId,
       data: `\r\n__T3_SETUP_DONE___${token}:0\r\n`,
+    });
+    yield* settleListener({
+      type: "output",
+      threadId: "thread-1",
+      terminalId: observedTerminalId,
+      data: "\x1b]7770;80;24\x07",
     });
     yield* Effect.yieldNow;
     assert.equal(closeIdle.mock.calls.length, 0);

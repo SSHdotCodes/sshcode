@@ -9,6 +9,7 @@ import type {
   OrchestrationV2CreationSource,
   OrchestrationV2DomainEvent,
   OrchestrationV2DelegatedCompletionTaskDelivery,
+  OrchestrationV2ProviderFailureClass,
   OrchestrationV2ProviderRef,
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
@@ -24,7 +25,8 @@ import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { titleFromText } from "@t3tools/shared/secretText";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import { isOrchestrationV2WorkActive } from "@t3tools/contracts";
+import { isOrchestrationV2WorkActive, isTerminalRunStatus } from "@t3tools/contracts";
+import { providerFailureReport } from "./failure.ts";
 
 /** A child run that completed without writing any text. */
 export const EMPTY_CHILD_RESULT_TEXT = "Child task completed without an assistant result.";
@@ -49,6 +51,29 @@ export function subagentThreadTitle(input: {
   return title.length > 72 ? `${title.slice(0, 69)}...` : title;
 }
 
+/** A chat without what only itself was told, chose or is in the middle of, for one made from it. */
+export function threadWithoutOwnState(thread: OrchestrationV2AppThread) {
+  const {
+    accountTipDismissed: _accountTipDismissed,
+    // Muting belongs to the chat it was chosen for. A subagent's alerts follow its lead's.
+    notificationsMuted: _notificationsMuted,
+    autoModel: _autoModel,
+    createdChat: _createdChat,
+    agentSelectionAfterRunId: _agentSelectionAfterRunId,
+    agentSelectionAt: _agentSelectionAt,
+    pendingAccountMove: _pendingAccountMove,
+    limitRecovery: _limitRecovery,
+    delegatedLimitWaits: _delegatedLimitWaits,
+    titleRegeneration: _titleRegeneration,
+    titleRegenerationFailure: _titleRegenerationFailure,
+    rollbackRequestId: _rollbackRequestId,
+    rollbackFailure: _rollbackFailure,
+    lastSnoozeWakeAt: _lastSnoozeWakeAt,
+    ...rest
+  } = thread;
+  return rest;
+}
+
 export function makeSubagentChildThread(input: {
   readonly teamBoard?: boolean | undefined;
   readonly parentThread: OrchestrationV2AppThread;
@@ -62,16 +87,8 @@ export function makeSubagentChildThread(input: {
   readonly createdBy: OrchestrationV2Actor;
   readonly creationSource: OrchestrationV2CreationSource;
 }): OrchestrationV2AppThread {
-  // How the lead got its model says nothing about the child's.
-  const {
-    accountTipDismissed: _accountTipDismissed,
-    // Read from the lead, whose alerts are the subagent's: a copy would outlive an unmute.
-    notificationsMuted: _notificationsMuted,
-    autoModel: _autoModel,
-    ...parentThread
-  } = input.parentThread;
   return {
-    ...parentThread,
+    ...threadWithoutOwnState(input.parentThread),
     // The lead's picture file is its own: a copied reference would let this chat's cleanup delete it.
     appearance: undefined,
     detectedPicture: undefined,
@@ -189,6 +206,11 @@ export function subagentResultForRun(
   readonly text: string;
   readonly messageId: OrchestrationV2ConversationMessage["id"] | null;
   readonly turnItemId: OrchestrationV2TurnItem["id"] | null;
+  readonly attachedPlan?: {
+    readonly itemId: OrchestrationV2TurnItem["id"];
+    readonly markdown: string;
+  };
+  readonly failureClass?: OrchestrationV2ProviderFailureClass;
   readonly priorReport?: { readonly itemId: OrchestrationV2TurnItem["id"]; readonly text: string };
 } {
   // Messages that ended in the same millisecond, such as all of them when their turn ends,
@@ -258,14 +280,41 @@ export function subagentResultForRun(
             projection.messages.find((candidate) => candidate.id === reportBeforeFailure.messageId)
               ?.text ?? reportBeforeFailure.text,
         };
+  // A child can hand in the plan as a card alone, or just say "see the plan".
+  // Carry the final proposal in the same completion as its reply.
+  const reply = message?.text ?? turnItem?.text;
+  const plan =
+    run.status === "completed"
+      ? projection.turnItems
+          .filter(
+            (item) =>
+              item.runId === run.id &&
+              item.type === "proposed_plan" &&
+              item.parentItemId === null &&
+              item.status === "completed" &&
+              !item.streaming &&
+              item.markdown.trim() !== "",
+          )
+          .sort((left, right) => right.ordinal - left.ordinal)[0]
+      : undefined;
+  if (plan?.type === "proposed_plan") {
+    if (reply === undefined) return { text: plan.markdown, messageId: null, turnItemId: plan.id };
+    if (!reply.includes(plan.markdown)) {
+      return {
+        text: `${reply}\n\n${plan.markdown}`,
+        messageId: message?.id ?? turnItem?.messageId ?? null,
+        turnItemId: turnItem?.id ?? null,
+        attachedPlan: { itemId: plan.id, markdown: plan.markdown },
+      };
+    }
+  }
   const text =
     (failure?.type === "error"
       ? priorReport === undefined
-        ? failure.failure.message
-        : `${failure.failure.message}\n\nLast assistant message before the run failed:\n\n${priorReport.text}`
+        ? providerFailureReport(failure.failure)
+        : `${providerFailureReport(failure.failure)}\n\nLast assistant message before the run failed:\n\n${priorReport.text}`
       : undefined) ??
-    message?.text ??
-    turnItem?.text ??
+    reply ??
     (run.status === "completed"
       ? EMPTY_CHILD_RESULT_TEXT
       : `Child task ended with status ${run.status}.`);
@@ -273,6 +322,7 @@ export function subagentResultForRun(
     text,
     messageId: failure === undefined ? (message?.id ?? turnItem?.messageId ?? null) : null,
     turnItemId: failure?.id ?? turnItem?.id ?? null,
+    ...(failure?.type === "error" ? { failureClass: failure.failure.class } : {}),
     ...(priorReport === undefined ? {} : { priorReport }),
   };
 }
@@ -297,31 +347,25 @@ const REPORT_CHARS = 300;
  * agent writes its report, and it then answers that news before the turn ends.
  */
 function reportBeforeNews(
-  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems">,
+  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems"> & {
+    readonly notices: number;
+  },
   run: OrchestrationV2Run,
-  context: DelegatedTaskResultContext,
 ): ReturnType<typeof subagentResultForRun> | undefined {
-  const readNews = context.messages.some(
-    (message) =>
-      message.runId === run.id &&
-      message.id !== run.userMessageId &&
-      (message.notification !== undefined || message.delegatedCompletion !== undefined),
-  );
-  if (run.status !== "completed" || !readNews) return undefined;
-  const [last, before] = projection.turnItems
+  if (run.status !== "completed" || projection.notices === 0) return undefined;
+  const [last, ...beforeLast] = projection.turnItems
     .flatMap((item) =>
       item.runId === run.id && item.type === "assistant_message" && item.text.trim().length > 0
         ? [item]
         : [],
     )
     .toSorted((left, right) => right.ordinal - left.ordinal);
-  if (
-    last === undefined ||
-    before === undefined ||
-    last.text.length >= REPORT_CHARS ||
-    before.text.length < REPORT_CHARS
-  )
-    return undefined;
+  if (last === undefined || last.text.length >= REPORT_CHARS) return undefined;
+  // Each piece of news can add a short reply. Don't reach back into unrelated progress.
+  const before = beforeLast
+    .slice(0, projection.notices)
+    .find((item) => item.text.length >= REPORT_CHARS);
+  if (before === undefined) return undefined;
   const text = projection.messages.find((message) => message.id === before.messageId)?.text;
   return { text: text ?? before.text, messageId: before.messageId, turnItemId: before.id };
 }
@@ -366,6 +410,7 @@ export function delegatedTaskResult(
   context: DelegatedTaskResultContext,
 ): ReturnType<typeof subagentResultForRun> & {
   readonly earlierReply?: {
+    readonly attachedPlan?: ReturnType<typeof subagentResultForRun>["attachedPlan"];
     readonly itemId: OrchestrationV2TurnItem["id"] | null;
     readonly messageId: OrchestrationV2ConversationMessage["id"] | null;
     readonly text: string;
@@ -375,23 +420,41 @@ export function delegatedTaskResult(
   const records = new Map<
     RunId,
     {
+      prompt: MessageId;
+      notices: number;
       messages: Array<OrchestrationV2ConversationMessage>;
       turnItems: Array<OrchestrationV2TurnItem>;
     }
-  >([run, ...earlierRuns].map((candidate) => [candidate.id, { messages: [], turnItems: [] }]));
+  >(
+    [run, ...earlierRuns].map((candidate) => [
+      candidate.id,
+      { prompt: candidate.userMessageId, notices: 0, messages: [], turnItems: [] },
+    ]),
+  );
+  for (const message of context.messages) {
+    if (
+      message.runId == null ||
+      (message.notification === undefined && message.delegatedCompletion === undefined)
+    )
+      continue;
+    const record = records.get(message.runId);
+    if (record && message.id !== record.prompt) record.notices++;
+  }
   for (const message of projection.messages)
     if (message.runId !== null) records.get(message.runId)?.messages.push(message);
   for (const item of projection.turnItems)
     if (item.runId !== null) records.get(item.runId)?.turnItems.push(item);
   const result = subagentResultForRun(records.get(run.id)!, run);
-  let earlier = reportBeforeNews(records.get(run.id)!, run, context);
+  let earlier = reportBeforeNews(records.get(run.id)!, run);
   for (const candidate of earlierRuns) {
-    const reply = subagentResultForRun(records.get(candidate.id)!, candidate);
+    const record = records.get(candidate.id)!;
+    const reply = reportBeforeNews(record, candidate) ?? subagentResultForRun(record, candidate);
     if (reply.turnItemId === null && reply.messageId === null) continue;
     if (reply.text.length > (earlier?.text.length ?? 0)) earlier = reply;
   }
   if (earlier === undefined) return result;
   const earlierReply = {
+    ...(earlier.attachedPlan === undefined ? {} : { attachedPlan: earlier.attachedPlan }),
     itemId: earlier.turnItemId,
     messageId: earlier.messageId,
     text: earlier.text,
@@ -413,6 +476,45 @@ export function completionWakeOutstanding(
   return delivery?.state === "claimed" || (delivery?.state === "pending" && !delivery.withNextTurn);
 }
 
+/** A scheduled retry goes on by itself. A held queue needs the user to resume it. */
+export function delegatedRunHasWork(run: OrchestrationV2Run): boolean {
+  return (
+    ((run.status === "failed" || run.status === "cancelled") &&
+      run.automaticProviderRetry?.status === "scheduled") ||
+    (!isTerminalRunStatus(run.status) && !(run.status === "queued" && run.queueHeld === true))
+  );
+}
+
+/**
+ * Tasks whose results wait in a queue that only a person resumes, as after a provider failure.
+ * A restart and background work let their queues go by themselves.
+ */
+export function resultsHeldInQueue(projection: {
+  readonly runs: ReadonlyArray<
+    Pick<OrchestrationV2Run, "status" | "queueHeld" | "queueHoldReason" | "userMessageId">
+  >;
+  readonly messages: ReadonlyArray<
+    Pick<OrchestrationV2ConversationMessage, "id" | "delegatedCompletion">
+  >;
+}): ReadonlySet<NodeId> {
+  const held = new Set(
+    projection.runs
+      .filter(
+        ({ queueHeld, queueHoldReason: reason, status }) =>
+          status === "queued" &&
+          queueHeld === true &&
+          reason?.kind !== "restart" &&
+          reason?.kind !== "background_work",
+      )
+      .map((run) => run.userMessageId),
+  );
+  return new Set(
+    projection.messages.flatMap((message) =>
+      held.has(message.id) ? (message.delegatedCompletion?.taskIds ?? []) : [],
+    ),
+  );
+}
+
 /** A finished turn can still own live children or queued completion follow-ups. */
 export function delegatedTaskProgress(projection: {
   readonly hasOpenMonitors?: boolean;
@@ -425,14 +527,15 @@ export function delegatedTaskProgress(projection: {
     >
   >;
   readonly subagents: ReadonlyArray<
-    Pick<OrchestrationV2ThreadProjection["subagents"][number], "status" | "completionDelivery">
+    Pick<
+      OrchestrationV2ThreadProjection["subagents"][number],
+      "id" | "status" | "completionDelivery"
+    >
   >;
   readonly providerThreads: ReadonlyArray<
     Pick<OrchestrationV2ThreadProjection["providerThreads"][number], "pendingBackgroundTasks">
   >;
 }) {
-  const terminal = (status: string) =>
-    ["completed", "failed", "cancelled", "interrupted", "rolled_back"].includes(status);
   const monitorMessages = new Set(
     projection.messages
       .filter(
@@ -458,15 +561,9 @@ export function delegatedTaskProgress(projection: {
         finalMonitorRuns.has(run.id)) &&
       run.status !== "rolled_back",
   );
-  // A held queue waits for the user to resume it (after Stop, a restart, or a
-  // provider failure), so its runs are not work the task still owes.
   // Monitor output wakes still owe a turn, but only the final exit wake supplies a result.
-  const active = projection.runs.some(
-    (run) =>
-      ((run.status === "failed" || run.status === "cancelled") &&
-        run.automaticProviderRetry?.status === "scheduled") ||
-      (!terminal(run.status) && !(run.status === "queued" && run.queueHeld === true)),
-  );
+  const active = projection.runs.some(delegatedRunHasWork);
+  const heldResults = resultsHeldInQueue(projection);
   const children =
     projection.hasOpenMonitors === true ||
     projection.subagents.some(
@@ -474,13 +571,14 @@ export function delegatedTaskProgress(projection: {
         isOrchestrationV2WorkActive(task.status) ||
         // Publishing a child's result precedes scheduling its parent's wake.
         // The parent still owes that follow-up even between those transactions.
-        completionWakeOutstanding(task.completionDelivery),
+        // One that a person has to let go is no work the task still owes, either.
+        (completionWakeOutstanding(task.completionDelivery) && !heldResults.has(task.id)),
     ) ||
     projection.providerThreads.some((thread) => (thread.pendingBackgroundTasks?.length ?? 0) > 0);
   const resultRun = workRuns
     .filter(
       (run) =>
-        terminal(run.status) &&
+        isTerminalRunStatus(run.status) &&
         (run.startedAt !== null ||
           run.ordinal === 1 ||
           run.id === projection.initialRunId ||

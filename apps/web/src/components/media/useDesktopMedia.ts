@@ -23,11 +23,15 @@ export async function readBoundedDesktopMedia(
   signal: AbortSignal,
 ): Promise<Uint8Array> {
   const response = await environmentFetch(url, { signal });
-  if (!response.ok || response.headers.get("content-type")?.toLowerCase().startsWith("text/html"))
+  if (!response.ok || response.headers.get("content-type")?.toLowerCase().startsWith("text/html")) {
+    void response.body?.cancel().catch(() => undefined);
     throw new Error("Media could not be loaded.");
+  }
   const length = Number(response.headers.get("content-length"));
-  if (Number.isFinite(length) && length > DESKTOP_MEDIA_MAX_BYTES)
+  if (Number.isFinite(length) && length > DESKTOP_MEDIA_MAX_BYTES) {
+    void response.body?.cancel().catch(() => undefined);
     throw new Error("Media is too large to drag or preview.");
+  }
   const reader = response.body?.getReader();
   if (!reader) throw new Error("Media could not be loaded.");
   const chunks: Uint8Array[] = [];
@@ -38,7 +42,7 @@ export async function readBoundedDesktopMedia(
       if (next.done) break;
       total += next.value.byteLength;
       if (total > DESKTOP_MEDIA_MAX_BYTES) {
-        await reader.cancel();
+        void reader.cancel().catch(() => undefined);
         throw new Error("Media is too large to drag or preview.");
       }
       chunks.push(next.value);
@@ -59,14 +63,20 @@ export async function readBoundedDesktopMedia(
 let activePreparations = 0;
 const MAX_ACTIVE_PREPARATIONS = 2;
 
-/** Prepare on hover/focus so the native drag can start in the drag gesture. */
-export function useDesktopMedia(source: MediaActionSource, mimeType?: string) {
+export function desktopMediaEnabled() {
   const bridge = typeof window === "undefined" ? undefined : window.desktopBridge;
-  const enabled =
+  return (
     bridge?.getClientPlatform?.() === "darwin" &&
     !!bridge.prepareDesktopMedia &&
     !!bridge.dragDesktopMedia &&
-    !!bridge.previewDesktopMedia;
+    !!bridge.previewDesktopMedia
+  );
+}
+
+/** Prepare on hover/focus so the native drag can start in the drag gesture. */
+export function useDesktopMedia(source: MediaActionSource, mimeType?: string) {
+  const bridge = typeof window === "undefined" ? undefined : window.desktopBridge;
+  const enabled = desktopMediaEnabled();
   const { actionUrl, assertCanReadMedia, canReadMedia } = useMediaActions(source);
   const byteSource = useMemo(() => mediaActionByteSource(source), [source]);
   const byteMimeType = source.original?.mimeType ?? mimeType;

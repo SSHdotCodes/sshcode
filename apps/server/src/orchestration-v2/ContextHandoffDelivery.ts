@@ -8,6 +8,7 @@ import { ContextHandoffBudgetError } from "@t3tools/provider-core/server/failure
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import {
+  HANDOFF_RECOVERY,
   historyCost,
   renderHandoffBrief,
   renderHistory,
@@ -64,16 +65,29 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
       input.providerThread.driver === "antigravity"
         ? (text: string) => quoteSlashCommands(text, input.advertisedCommandNames)
         : (text: string) => text;
-    let coverage = pending
-      .map(
-        (handoff) =>
-          `Context handoff (${handoff.strategy === "fork_delta_summary" ? "merge_back / fork_delta_summary" : handoff.strategy}):\n${
-            handoff.history?.coverage ??
-            `From thread ${handoff.threadId}, runs ${handoff.coveredRunOrdinals.from}-${handoff.coveredRunOrdinals.to}. Recover history with t3_thread_read, view=activity, fromEnd=false; paginate with afterPosition=nextPosition, and use itemId/textOffset for long items.`
-          }`,
-      )
-      .join("\n");
-    coverage = historicalText(coverage);
+    // A retry can overlap a full handoff. Keep every source and range, with one
+    // set of reading directions. Older summaries keep their own directions.
+    const references = new Set<string>();
+    const sections: string[] = [];
+    for (const handoff of pending) {
+      const strategy =
+        handoff.strategy === "fork_delta_summary"
+          ? "merge_back / fork_delta_summary"
+          : handoff.strategy;
+      const source =
+        handoff.history?.coverage ??
+        `From thread ${handoff.threadId}, runs ${handoff.coveredRunOrdinals.from}-${handoff.coveredRunOrdinals.to}. Recover history with t3_thread_read, view=activity, fromEnd=false; paginate with afterPosition=nextPosition, and use itemId/textOffset for long items.`;
+      const section = `Context handoff (${strategy}):\n${source}`;
+      if (!source.endsWith(`\n${HANDOFF_RECOVERY}`)) {
+        sections.push(section);
+        continue;
+      }
+      const reference = section.slice(0, -HANDOFF_RECOVERY.length - 1);
+      if (!references.has(reference)) sections.push(reference);
+      references.add(reference);
+    }
+    if (references.size > 0) sections.push(HANDOFF_RECOVERY);
+    let coverage = historicalText(sections.join("\n"));
     // Repeated failures can accumulate many recovery markers. Keep a single
     // thread-level entry point when detailed coverage would crowd out history;
     // its activity includes the original handoff/fork source references.
@@ -129,10 +143,18 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     const briefHolder = input.brief === undefined ? undefined : pending.at(-1);
     const withBrief = (handoff: OrchestrationV2ContextHandoff) =>
       input.brief === undefined || handoff !== briefHolder ? handoff : { ...handoff, brief };
+    const missing = new Set<string>();
+    let unlisted = 0;
+    for (const { history } of pending) {
+      if (!history?.omittedItems) continue;
+      const ids = history.omittedItemIds ?? [];
+      unlisted += Math.max(0, history.omittedItems - ids.length);
+      for (const id of ids) if (!seen.has(id)) missing.add(id);
+    }
     const selected = selectHistory({
       messages,
       coverage: preface.length === 0 ? fullCoverage : `${preface}\n\n${fullCoverage}`,
-      omittedItems: pending.reduce((sum, handoff) => sum + (handoff.history?.omittedItems ?? 0), 0),
+      omittedItems: unlisted + missing.size,
       budget,
     });
     if (historyCost(selected.messages, selected.context) > budget) {

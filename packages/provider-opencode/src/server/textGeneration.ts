@@ -202,7 +202,7 @@ export const makeOpenCodeTextGeneration = Effect.fn("makeOpenCodeTextGeneration"
             new OpenCodeTextGenerationSessionRequestError({
               operation: input.operation,
               cwd: input.cwd,
-              cause,
+              cause: OpenCodeRuntime.sdkFailureCause(cause),
             }),
         });
         if (!session.data) {
@@ -241,7 +241,7 @@ export const makeOpenCodeTextGeneration = Effect.fn("makeOpenCodeTextGeneration"
           catch: (cause) =>
             new OpenCodeTextGenerationPromptRequestError({
               ...promptContext,
-              cause,
+              cause: OpenCodeRuntime.sdkFailureCause(cause),
             }),
         }).pipe(
           // Disconnecting the HTTP request does not stop work in a shared or external server.

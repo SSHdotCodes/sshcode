@@ -178,7 +178,10 @@ function registryAgentId(provider: ServerProvider, config: ReturnType<typeof ins
  * model's id, name or maker ("inkling 2 small", "thinking machines", "glm5.3"). A pasted
  * model page searches by the id it names. Null when there is nothing to search.
  */
-function modelSearchMatcher(search: string): ((source: ModelRouteSource) => boolean) | null {
+function modelSearchMatcher(
+  search: string,
+  inventory: ReadonlyMap<string, ServerProviderModel>,
+): ((source: ModelRouteSource) => boolean) | null {
   const query = (parseModelRef(search)?.id ?? search).trim().toLowerCase();
   const words = query.split(/[\s/_:,-]+/).filter((word) => word.length > 0);
   if (query.replace(/[^a-z0-9]/g, "").length < 2 || words.length === 0) return null;
@@ -186,7 +189,16 @@ function modelSearchMatcher(search: string): ((source: ModelRouteSource) => bool
     const family = modelVendorFamily(source);
     const maker = modelMakerForFamily(family);
     const id = canonicalModelId(source, family);
-    const text = [source.slug, source.name, id, pickerNameFromId(id), modelMakerSearchNames(maker)]
+    const listed = inventory.get(routeKey(source));
+    const text = [
+      source.slug,
+      source.name,
+      listed?.shortName,
+      ...(listed?.aliases ?? []),
+      id,
+      pickerNameFromId(id),
+      modelMakerSearchNames(maker),
+    ]
       .join(" ")
       .toLowerCase();
     const spaced = text.replace(/[/_:,-]+/g, " ");
@@ -553,7 +565,6 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
       return source ? [releaseOf(source)] : [];
     }),
   );
-  const isDefaultSlug = (source: ModelRouteSource) => source.slug.toLowerCase() === "default";
   const curatedVisible = (source: T) => {
     const family = vendorFamilyOf(source);
     if (
@@ -594,7 +605,7 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
   const starred = new Set(
     input.favorites?.map((ref) => routeKey(aliases.get(routeKey(ref)) ?? ref)),
   );
-  const searchMatches = modelSearchMatcher(input.search ?? "");
+  const searchMatches = modelSearchMatcher(input.search ?? "", inventoryByRef);
   // Both clients pass a presentation option as the source. Join the release
   // metadata from the original catalog without changing the launch option.
   const pickerSources = sources.map((source): T => {

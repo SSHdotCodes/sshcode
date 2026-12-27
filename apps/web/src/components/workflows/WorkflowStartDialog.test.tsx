@@ -82,3 +82,30 @@ it("keeps the task when the run did not start, and clears it once it did", async
   await start();
   expect(field().value).toBe("");
 });
+
+it("holds the submitted task steady until a failed start can be edited and retried", async () => {
+  let reply!: (error: string) => void;
+  const pending = new Promise<string>((resolve) => {
+    reply = resolve;
+  });
+  await act(async () =>
+    root.render(
+      <WorkflowStartDialog
+        open
+        onOpenChange={vi.fn()}
+        onShowIssues={vi.fn()}
+        onStart={() => pending}
+        initialTask="Check the plan"
+        workflowName="Team"
+        issues={[]}
+      />,
+    ),
+  );
+  const task = document.querySelector("textarea")!;
+  await act(async () => task.form!.requestSubmit());
+  expect(task.matches(":read-write")).toBe(false);
+  await act(async () => reply("Connect and try again."));
+  expect(task.matches(":read-write")).toBe(true);
+  expect(task.value).toBe("Check the plan");
+  expect(document.querySelector('[role="alert"]')?.textContent).toBe("Connect and try again.");
+});

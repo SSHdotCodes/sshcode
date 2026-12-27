@@ -21,18 +21,34 @@ export function useWorkspaceControlsRoom(): string {
 
 /** A ref for the buttons' container: keeps the shared width equal to its own. */
 export function useWorkspaceControlsWidthRef() {
-  const stop = useRef<(() => void) | null>(null);
+  const focusedControl = useRef<string | null>(null);
   return useCallback((element: HTMLElement | null) => {
-    stop.current?.();
-    stop.current = null;
     if (!element) return;
+    // The controls move from the chat header to the window root and back.
+    // Reclaim focus only if the move left it on the body.
+    const label = focusedControl.current;
+    if (label && document.activeElement === document.body) {
+      Array.from(element.querySelectorAll("button"))
+        .find((button) => button.getAttribute("aria-label") === label)
+        ?.focus({ preventScroll: true });
+    }
     // observeResize reports the first size too, after layout and before paint, so mounting a
     // chat does not force a layout here.
-    stop.current = observeResize(element, () => {
+    const stop = observeResize(element, () => {
       const width = `${Math.ceil(element.getBoundingClientRect().width)}px`;
       if (useWorkspaceControlsStore.getState().width !== width) {
         useWorkspaceControlsStore.setState({ width });
       }
     });
+    return () => {
+      stop();
+      const focused = document.activeElement;
+      if (!focused || !element.contains(focused)) return;
+      focusedControl.current = focused.getAttribute("aria-label");
+      // A hidden chat can come back much later. Only a remount in this commit counts.
+      queueMicrotask(() => {
+        focusedControl.current = null;
+      });
+    };
   }, []);
 }

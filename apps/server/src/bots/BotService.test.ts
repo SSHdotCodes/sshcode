@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
   type Bot,
+  BotOperation,
   EnvironmentId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ThreadShell,
@@ -54,6 +55,7 @@ import {
 type Command = Parameters<Orchestrator.OrchestratorV2["Service"]["dispatch"]>[0];
 
 const decodeSettings = Schema.decodeUnknownSync(ServerSettingsSchema);
+const decodeBotOperation = Schema.decodeUnknownSync(BotOperation);
 const target = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.1-sol" };
 const scratch = ProjectId.make("scratch");
 
@@ -103,9 +105,11 @@ const withBots = <A, E>(
   options?: {
     /** Runs while a command is on its way, before it lands. */
     readonly duringDispatch?: (command: Command) => Effect.Effect<void>;
+    readonly duringShellRead?: Effect.Effect<void>;
     /** The server's file access, for reads and writes that fail. */
     readonly fileSystem?: (fs: FileSystem.FileSystem) => FileSystem.FileSystem;
     readonly failDispatch?: (command: Command) => unknown;
+    readonly acceptedCommandId?: string;
     readonly failRecords?: () => unknown;
     readonly failModifySettings?: () => unknown;
     /** Runs right before a change is saved. */
@@ -130,6 +134,7 @@ const withBots = <A, E>(
       Layer.provide(
         Layer.mergeAll(
           Layer.mock(ThreadManagement.ThreadManagementService)({
+            hasReceipt: (id) => Effect.succeed(id === options?.acceptedCommandId),
             dispatch: (command) => {
               const failure = options?.failDispatch?.(command);
               if (failure !== undefined)
@@ -143,6 +148,7 @@ const withBots = <A, E>(
             },
             getThreadShell: (threadId) =>
               Queue.offer(shellReads, threadId).pipe(
+                Effect.andThen(options?.duringShellRead ?? Effect.void),
                 Effect.as(
                   (shells.has(threadId)
                     ? { id: threadId, deletedAt: null, ...shells.get(threadId) }
@@ -443,6 +449,37 @@ describe("BotService", () => {
     ),
   );
 
+  it.effect("reports the watched turn's reply even after the next turn starts", () =>
+    withBots({ enabled: true, list: [savedBot()] }, (harness) =>
+      Effect.gen(function* () {
+        const threadId = "chat-build";
+        harness.shells.set(threadId, {
+          title: "Build",
+          latestRunId: RunId.make("next"),
+          replyPreview: "Starting another build.",
+        });
+        harness.replies.set("first", "Tests passed.");
+        yield* harness.bots.watch(savedBot().threadId, { threadIds: [threadId] });
+        yield* Queue.offer(
+          harness.events,
+          event({ type: "run.updated", threadId, payload: { id: "first", status: "completed" } }),
+        );
+        yield* Queue.offer(
+          harness.events,
+          event({
+            type: "runtime-request.updated",
+            threadId,
+            payload: { id: "ask", status: "pending" },
+          }),
+        );
+        expect(parseBotWake(wakeText(yield* Queue.take(harness.commands)))).toEqual([
+          { kind: "event", threadId, title: "Build", event: "finished", detail: "Tests passed." },
+          { kind: "event", threadId, title: "Build", event: "question" },
+        ]);
+      }),
+    ),
+  );
+
   it.effect("a watched chat's failed try is no failure while its automatic retry goes on", () =>
     withBots({ enabled: true, list: [savedBot()] }, (harness) =>
       Effect.gen(function* () {
@@ -580,6 +617,38 @@ describe("BotService", () => {
       expect(again).toEqual(before.note);
     });
   });
+
+  it.effect(
+    "a new update after restart cannot resend an already accepted note under a new id",
+    () =>
+      withBots(
+        { enabled: true, list: [savedBot()] },
+        (harness) =>
+          Effect.gen(function* () {
+            // The next urgent update arrives before the recovered batch's timer.
+            yield* harness.bots.messageBot(ThreadId.make("chat"), { text: "Next", urgent: true });
+            const note = yield* Queue.take(harness.commands);
+            expect(parseBotWake(wakeText(note))).toEqual([
+              { kind: "message", threadId: "chat", title: "A chat", text: "Next" },
+            ]);
+          }),
+        (stateDir) =>
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            const dir = `${stateDir}/bots/bot-fixed`;
+            yield* fs.makeDirectory(dir, { recursive: true });
+            yield* fs.writeFileString(
+              `${dir}/watches.json`,
+              formatWatches({
+                watches: [],
+                noteId: "before",
+                held: [{ kind: "message", threadId: "chat", title: "A chat", text: "First" }],
+              }),
+            );
+          }),
+        { acceptedCommandId: "server:bot:bot-fixed:before" },
+      ),
+  );
 
   it.effect("a watches file that can't be read at the start is read later, not replaced", () => {
     let reads = 0;
@@ -898,6 +967,70 @@ describe("BotService", () => {
       expect(botAllowsSubagents(alpha.threadId)).toBe(true);
       expect(alphaKey()).not.toBe(before);
     }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("reading notes and retrying finished edits leave a hand-edited file untouched", () =>
+    withBots({ enabled: true, list: [savedBot()] }, ({ bots, stateDir }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const bot = savedBot();
+        const file = path.join(stateDir, "bots", bot.id, "memory.md");
+        const text = "Keep tray labels.";
+        const contents = `# Memory\n\n<!-- Packing -->\n- [m1] 2026-12-01: ${text}\n`;
+        yield* fs.makeDirectory(path.dirname(file), { recursive: true });
+        yield* fs.writeFileString(file, contents);
+        for (const input of [{}, { remove: "gone" }, { replace: { id: "m1", text } }]) {
+          expect(yield* bots.memory(bot.threadId, input)).toEqual([
+            { id: "m1", at: "2026-12-01", text },
+          ]);
+          expect(yield* fs.readFileString(file)).toBe(contents);
+        }
+        expect(botInstructionsFor(bot.threadId)).toContain(text);
+      }),
+    ),
+  );
+
+  it.effect("blank note text never removes a bot's saved note", () =>
+    withBots({ enabled: true, list: [savedBot()] }, ({ bots }) =>
+      Effect.gen(function* () {
+        const { threadId } = savedBot();
+        const notes = yield* bots.memory(threadId, { add: "Keep tray labels." });
+        const id = notes[0]!.id;
+        const blank = " \n\t ";
+        for (const change of [{ replace: { id, text: blank } }, { add: blank }]) {
+          const error = yield* bots.memory(threadId, change).pipe(Effect.flip);
+          expect(error.reason).toBe("invalid");
+          expect(yield* bots.memory(threadId, {})).toEqual(notes);
+        }
+      }),
+    ),
+  );
+
+  it.effect("keeps a newer memory note on a late replacement or removal and accepts a retry", () =>
+    withBots({ enabled: true, list: [savedBot()] }, ({ bots }) =>
+      Effect.gen(function* () {
+        const bot = savedBot();
+        const [note] = yield* bots.memory(bot.threadId, { add: "Blue" });
+        const id = note!.id;
+        const edit = (change: object) =>
+          bots.mutate(
+            decodeBotOperation({
+              type: "memory",
+              botId: bot.id,
+              expectedText: "Blue",
+              ...change,
+            }),
+          );
+        yield* edit({ replace: { id, text: "Yellow" } });
+        yield* edit({ replace: { id, text: "Yellow" } });
+        for (const change of [{ replace: { id, text: "Green" } }, { remove: id }]) {
+          const error = yield* edit(change).pipe(Effect.flip);
+          expect(error.message).toContain("changed");
+        }
+        expect((yield* bots.memory(bot.threadId, {}))[0]?.text).toBe("Yellow");
+      }),
+    ),
   );
 
   it.effect("memory: add, edit and remove dated notes; turns see the newest", () =>
@@ -1279,6 +1412,33 @@ describe("BotService", () => {
     );
   });
 
+  it.effect("failed watch changes cannot slip into a later save", () => {
+    let full = false;
+    return withBots(
+      { enabled: true, list: [savedBot()] },
+      ({ bots, shells }) =>
+        Effect.gen(function* () {
+          const { threadId } = savedBot();
+          for (const id of ["first", "second", "third"]) shells.set(id, { title: id });
+          const watch = (id: string) => bots.watch(threadId, { threadIds: [id] });
+          yield* watch("first");
+          full = true;
+          expect((yield* bots.unwatch(threadId, ["first"]).pipe(Effect.flip)).reason).toBe("write");
+          expect((yield* watch("second").pipe(Effect.flip)).reason).toBe("write");
+          full = false;
+          expect((yield* watch("third")).map((w) => w.threadId)).toEqual(["first", "third"]);
+        }),
+      undefined,
+      {
+        fileSystem: (fs) => ({
+          ...fs,
+          writeFileString: (file, text, options) =>
+            full ? Effect.fail(ioError(file)) : fs.writeFileString(file, text, options),
+        }),
+      },
+    );
+  });
+
   it.effect("a full disk keeps a bot's notes, and the note tried again is there once", () => {
     let full = false;
     return withBots(
@@ -1385,6 +1545,32 @@ describe("BotService", () => {
     );
   });
 
+  it.effect("a failed chat deletion keeps the bot and its notes until a successful retry", () => {
+    let locked = true;
+    const bot = savedBot();
+    return withBots(
+      { enabled: true, list: [bot] },
+      ({ bots, shells, stateDir, settings }) =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const folder = `${stateDir}/bots/${bot.id}`;
+          shells.set(bot.threadId, { title: bot.name });
+          yield* bots.memory(bot.threadId, { add: "Keep this" });
+          const remove = bots.mutate({ type: "delete", botId: bot.id });
+          const result = yield* Effect.result(remove);
+          expect((yield* SubscriptionRef.get(settings)).bots.list).toHaveLength(1);
+          expect(yield* fs.readFileString(`${folder}/memory.md`)).toContain("Keep this");
+          expect(result._tag).toBe("Failure");
+          locked = false;
+          yield* remove;
+          expect((yield* SubscriptionRef.get(settings)).bots.list).toHaveLength(0);
+          expect(yield* fs.exists(folder)).toBe(false);
+        }),
+      undefined,
+      { failDispatch: () => (locked ? new Error("database is locked") : undefined) },
+    );
+  });
+
   it.effect("an update that arrives while a bot is deleted does not bring its folder back", () => {
     let arrives: Effect.Effect<void> = Effect.void;
     return withBots(
@@ -1405,6 +1591,38 @@ describe("BotService", () => {
       { duringSave: Effect.suspend(() => arrives) },
     );
   });
+
+  it.effect(
+    "a watch and a message still reading a chat when the bot goes away cannot recreate its folder",
+    () => {
+      const release = Deferred.makeUnsafe<void>();
+      const bot = savedBot();
+      return withBots(
+        { enabled: true, list: [bot] },
+        ({ bots, shells, stateDir, shellReads }) =>
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            shells.set("chat", { title: "Build" });
+            yield* bots.memory(bot.threadId, { add: "Note" });
+            const watch = yield* bots
+              .watch(bot.threadId, { threadIds: ["chat"] })
+              .pipe(Effect.result, Effect.forkChild);
+            const message = yield* bots
+              .messageBot(ThreadId.make("chat"), { text: "Ready" })
+              .pipe(Effect.result, Effect.forkChild);
+            yield* Queue.take(shellReads);
+            yield* Queue.take(shellReads);
+            yield* bots.mutate({ type: "delete", botId: bot.id });
+            yield* Deferred.succeed(release, undefined);
+            const results = [yield* Fiber.join(watch), yield* Fiber.join(message)];
+            expect(yield* fs.exists(`${stateDir}/bots/${bot.id}`)).toBe(false);
+            expect(results.map((r) => r._tag)).toEqual(["Failure", "Failure"]);
+          }),
+        undefined,
+        { duringShellRead: Deferred.await(release) },
+      );
+    },
+  );
 
   it.effect("renaming again after the chat's own name could not be changed changes it", () => {
     let failing = true;
@@ -1427,6 +1645,22 @@ describe("BotService", () => {
       { failDispatch: () => (failing ? new Error("database is locked") : undefined) },
     );
   });
+
+  it.effect("answers a create sent again after a lost answer with the bot it made", () =>
+    withBots({ enabled: true }, (harness) =>
+      Effect.gen(function* () {
+        const create = (name: string, clientRequestId: string) =>
+          harness.bots.mutate({ type: "create", name, color: "blue", target, clientRequestId });
+        const first = yield* create("Milo", "one");
+        expect(first.bot?.name).toBe("Milo");
+        expect(yield* create("Milo", "one")).toEqual(first);
+        expect(yield* Queue.size(harness.commands)).toBe(1);
+        // Pressed anew it is a second bot, which needs a name of its own.
+        expect((yield* create("Milo", "two").pipe(Effect.flip)).reason).toBe("invalid");
+        expect((yield* create("Juno", "two")).bot?.name).toBe("Juno");
+      }),
+    ),
+  );
 
   it.effect("gives a chat sent again after a lost answer the ids of the first try", () =>
     withBots({ enabled: true }, (harness) =>

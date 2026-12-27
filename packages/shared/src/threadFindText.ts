@@ -110,6 +110,24 @@ function markdownThreadFindText(
   skills: readonly InlineSkill[] = [],
   lineBreaks = false,
 ): string[] {
+  // For plain messages, skip the Markdown tree only when
+  // there cannot be markup, a list, an indented code block, a card or a skill chip.
+  if (
+    (userMessage || lineBreaks) &&
+    !/[^\p{L}\p{N} \r\n.,!?:;'"()%-]/u.test(markdown) &&
+    !/^(?: {4}| *-| *\d+[.)]| *::)/m.test(markdown)
+  ) {
+    const lines: string[] = [];
+    let continuing = false;
+    for (const line of markdown.split(/\r\n?|\n/)) {
+      const value = line.trim();
+      // A rendered break contributes one space before the next line.
+      // A new paragraph starts without one.
+      if (value) lines.push(continuing ? ` ${value}` : value);
+      continuing = value.length > 0;
+    }
+    return lines;
+  }
   const processor = userMessage
     ? userProcessor
     : lineBreaks

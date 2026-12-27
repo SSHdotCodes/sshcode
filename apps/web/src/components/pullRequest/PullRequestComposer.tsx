@@ -174,6 +174,7 @@ export function PullRequestComposer({
               environmentId={environmentId}
               reference={reference}
               headSha={detail.headSha}
+              baseBranch={detail.baseBranch}
               verdicts={verdicts}
               requestChangesSummaryRequired={sourceControlClients
                 .get(detail.provider)

@@ -1,4 +1,5 @@
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
+import type { EnvironmentId, ServerSettings } from "@t3tools/contracts";
 
 import type {
   SidebarProjectGroupMember,
@@ -16,6 +17,25 @@ export interface SettingsScopeSearch {
   project?: string | undefined;
   machine?: string | undefined;
   checkout?: string | undefined;
+}
+
+export interface ScopedSettingsEnvironment {
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+  readonly connection: { readonly phase: EnvironmentConnectionPhase };
+  readonly serverConfig: {
+    readonly settings: ServerSettings;
+    readonly environment?: {
+      readonly capabilities: { readonly projectSettingsOverrides?: boolean | undefined };
+    };
+  } | null;
+}
+
+/** Global shortcuts also need this check before the Settings editor loads. */
+export function isConnectedWithConfig(
+  environment: Pick<ScopedSettingsEnvironment, "connection" | "serverConfig">,
+) {
+  return environment.connection.phase === "connected" && environment.serverConfig !== null;
 }
 
 type ScopeTargets = {

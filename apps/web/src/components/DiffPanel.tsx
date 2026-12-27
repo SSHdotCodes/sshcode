@@ -42,6 +42,7 @@ import { useLocalStorage } from "../hooks/useLocalStorage";
 import { useSessionChoice } from "../hooks/useSessionChoice";
 import { useResolvedTheme } from "../hooks/useTheme";
 import {
+  describeFileDiffWithoutHunks,
   describeFileModeChange,
   buildFileDiffContentVersion,
   buildFileDiffIdentityKey,
@@ -64,6 +65,7 @@ import { resolveThreadRouteRef } from "../threadRoutes";
 import { useClientSettings, useUpdateClientSettings } from "../hooks/useSettings";
 import { formatShortTimestamp } from "../timestampFormat";
 import { DiffFilePathCopyButton } from "./DiffFilePathCopyButton";
+import { RefreshFailedNotice } from "./files/fileSurfaceChrome";
 import { DiffPanelLoadingState, DiffPanelShell, type DiffPanelMode } from "./DiffPanelShell";
 import { DiffStatLabel, hasNonZeroStat } from "./chat/DiffStatLabel";
 import { AnnotatableCodeView, type AnnotatableCodeViewHandle } from "./diffs/AnnotatableCodeView";
@@ -587,35 +589,51 @@ export default function DiffPanel({
     rereadAll();
     refreshPreviewQuery();
   };
-  const previewOpenHandledRef = useRef(false);
+  // Each base and whitespace setting has a separate cached preview.
+  const openedPreviewRef = useRef<string | null>(null);
   const refreshDiffForWorkspaceMutation = useStableCallback(() => {
-    previewOpenHandledRef.current = true;
+    openedPreviewRef.current = branchDiffPreviewScopeKey;
     refreshBranchDiffPreview();
   });
 
+  // A terminal or another chat can change the checkout without a turn in this chat.
+  // Follow Git's local changes, including a switch to a branch with identical totals.
+  const checkout = useMemo(
+    () =>
+      gitStatusData
+        ? JSON.stringify([
+            gitStatusData.refName,
+            gitStatusData.branchChanges,
+            gitStatusData.workingTree,
+          ])
+        : null,
+    [gitStatusData],
+  );
   // A mutation refresh also satisfies revalidation for the current opening.
   useWorkspaceMutationRefresh({
     busy: branchDiffPreview.isPending,
     enabled: visible && canRefreshGitDiff,
     firstLoad: branchDiffPreview.data === null && branchDiffPreview.isPending,
-    mutationId: workspaceMutationId,
+    mutationId:
+      checkout === null ? workspaceMutationId : `${checkout}\0${workspaceMutationId ?? ""}`,
     refresh: refreshDiffForWorkspaceMutation,
     resourceKey: `diff:${threadScopeKey ?? ""}`,
   });
 
   useEffect(() => {
     if (!visible || !canReadFiles || !canRefreshGitDiff) {
-      previewOpenHandledRef.current = false;
+      openedPreviewRef.current = null;
       return;
     }
-    if (previewOpenHandledRef.current) return;
-    previewOpenHandledRef.current = true;
+    if (openedPreviewRef.current === branchDiffPreviewScopeKey) return;
+    openedPreviewRef.current = branchDiffPreviewScopeKey;
     if (branchDiffPreview.data !== null && !branchDiffPreview.isPending) {
       refreshBranchDiffPreview();
     }
   }, [
     branchDiffPreview.data,
     branchDiffPreview.isPending,
+    branchDiffPreviewScopeKey,
     canReadFiles,
     canRefreshGitDiff,
     refreshBranchDiffPreview,
@@ -666,23 +684,38 @@ export default function DiffPanel({
     foldsBigDiffs: settings.diffFilesCollapsed,
     commentedFileKey,
   });
+  const remainingFileCount = lazySource ? fileStats.size - readyFilePaths.size : 0;
+  // Jumping straight to a file past the unloaded prefix must keep that file on screen;
+  // letting the footer boundary auto-load would insert earlier files above it and push it away.
+  const treeRevealScope = useMemo(
+    () => ({ collapseScopeKey, diffSelection, activeCwd }),
+    [collapseScopeKey, diffSelection, activeCwd],
+  );
+  const [pausedJump, setPausedJump] = useState<{
+    readonly view: typeof treeRevealScope;
+    readonly scope: string;
+    readonly filePath: string;
+  } | null>(null);
+  const autoLoadPaused = pausedJump !== null;
+  const resumeAutoLoad = useCallback(() => setPausedJump(null), []);
   const renderLoadingBoundary = useCallback(
     () =>
-      settledFileCount < renderableFiles.length ? (
+      remainingFileCount > 0 ? (
         <DiffFileLoadingBoundary
           load={loadNextFiles}
-          count={renderableFiles.length - settledFileCount}
+          count={remainingFileCount}
+          paused={autoLoadPaused}
+          onResume={resumeAutoLoad}
         />
       ) : null,
-    [settledFileCount, renderableFiles.length, loadNextFiles],
+    [remainingFileCount, loadNextFiles, autoLoadPaused, resumeAutoLoad],
   );
   // Returning to a chat puts its diff back where it was left. Lazy files that
   // sat above the saved position load again only when asked for.
-  const remainingFileCount = renderableFiles.length - settledFileCount;
   const codeViewScroll = useCodeViewScrollRestore(
     collapseScopeKey,
     !isRefreshingDiff && remainingFileCount <= 0,
-    remainingFileCount > 0 ? loadNextFiles : null,
+    remainingFileCount > 0 && !autoLoadPaused ? loadNextFiles : null,
   );
   const attachCodeView = useCallback(
     (handle: AnnotatableCodeViewHandle | null) => {
@@ -715,26 +748,60 @@ export default function DiffPanel({
     ? (codeViewFiles.find((candidate) => candidate.filePath === selectedFilePath)?.fileKey ?? null)
     : null;
 
-  const treeRevealScope = useMemo(
-    () => ({ collapseScopeKey, diffSelection }),
-    [collapseScopeKey, diffSelection],
-  );
   const requestTreeReveal = useCodeViewFileReveal(
     codeView,
     treeRevealScope,
     codeViewFiles.map((file) => file.fileKey),
   );
   // Find can ask again before the unfolded file reaches the viewer, so this must never fold.
-  const unfoldDiffFile = useCallback(
-    (fileKey: string) =>
+  const unfoldDiffFiles = useCallback(
+    (fileKeysToUnfold: ReadonlyArray<string>) =>
       setCollapsedDiffFiles((folded) => {
-        if (!folded.has(fileKey)) return folded;
-        const next = new Set(folded);
-        next.delete(fileKey);
-        return next;
+        let next: Set<string> | null = null;
+        for (const fileKey of fileKeysToUnfold) {
+          if (!folded.has(fileKey)) continue;
+          next ??= new Set(folded);
+          next.delete(fileKey);
+        }
+        return next ?? folded;
       }),
     [setCollapsedDiffFiles],
   );
+  const unfoldDiffFile = useCallback(
+    (fileKey: string) => unfoldDiffFiles([fileKey]),
+    [unfoldDiffFiles],
+  );
+  const [pendingReveal, setPendingReveal] = useState<{
+    readonly filePath: string;
+    readonly scope: string;
+  } | null>(null);
+  if (
+    pausedJump &&
+    (pausedJump.view !== treeRevealScope ||
+      (selectedGitSource && !fileStats.has(pausedJump.filePath)))
+  ) {
+    setPausedJump(null);
+    setPendingReveal(null);
+  } else if (pausedJump && lazySource && pausedJump.scope !== filePatchScope) {
+    // Changing whitespace starts fresh patch reads. Restore the jump by path
+    // without loading all the intervening files to restore a pixel position.
+    requestFile(pausedJump.filePath);
+    setPausedJump({ ...pausedJump, scope: filePatchScope });
+    setPendingReveal({ filePath: pausedJump.filePath, scope: filePatchScope });
+  } else if (pendingReveal !== null) {
+    if (pendingReveal.scope !== filePatchScope) {
+      setPendingReveal(null);
+    } else if (!lazySource || readyFilePaths.has(pendingReveal.filePath)) {
+      const loaded = codeViewFiles.filter(
+        (candidate) => candidate.filePath === pendingReveal.filePath,
+      );
+      setPendingReveal(null);
+      if (loaded.length > 0) {
+        unfoldDiffFiles(loaded.map((candidate) => candidate.fileKey));
+        requestTreeReveal(loaded[0]!.fileKey);
+      }
+    }
+  }
   const revealDiffFile = useCallback(
     (filePath: string) => {
       const index = renderableFileEntries.findIndex(
@@ -743,20 +810,43 @@ export default function DiffPanel({
       const file = renderableFileEntries[index];
       if (!file) return;
       codeViewScroll.discard();
-      unfoldDiffFile(file.fileKey);
-      if (lazySource && index >= settledFileCount) {
-        requestFile(filePath);
+      // A type change renders two blocks but takes only one place in the list from Git.
+      const place = new Set(
+        renderableFileEntries
+          .slice(0, index)
+          .map((candidate) => resolveFileDiffPath(candidate.fileDiff)),
+      ).size;
+      if (lazySource && remainingFileCount > 0 && place >= settledFileCount) {
+        setPausedJump({ view: treeRevealScope, scope: filePatchScope, filePath });
+      } else if (autoLoadPaused) {
+        setPausedJump(null);
       }
-      requestTreeReveal(file.fileKey);
+      if (lazySource && !readyFilePaths.has(filePath)) {
+        requestFile(filePath);
+        setPendingReveal({ filePath, scope: filePatchScope });
+        return;
+      }
+      const loaded = codeViewFiles.filter((candidate) => candidate.filePath === filePath);
+      const targetKeys =
+        loaded.length > 0 ? loaded.map((candidate) => candidate.fileKey) : [file.fileKey];
+      unfoldDiffFiles(targetKeys);
+      setPendingReveal(null);
+      requestTreeReveal(targetKeys[0]!);
     },
     [
       renderableFileEntries,
       codeViewScroll,
-      unfoldDiffFile,
-      requestTreeReveal,
       lazySource,
+      remainingFileCount,
       settledFileCount,
+      filePatchScope,
+      treeRevealScope,
+      autoLoadPaused,
+      readyFilePaths,
       requestFile,
+      codeViewFiles,
+      unfoldDiffFiles,
+      requestTreeReveal,
     ],
   );
 
@@ -1218,11 +1308,13 @@ export default function DiffPanel({
                 {selectedGitSource?.files ? " Totals include all changes." : ""}
               </p>
             )}
-            {selectedPatchError && !renderablePatch && (
+            {!selectedTurn && branchDiffPreview.error && branchDiffPreview.data !== null ? (
+              <RefreshFailedNotice error={branchDiffPreview.error} />
+            ) : selectedPatchError && !renderablePatch ? (
               <div className="px-3">
                 <p className="mb-2 text-2xs text-error/80">{selectedPatchError}</p>
               </div>
-            )}
+            ) : null}
             {!renderablePatch && !lazySource && !isWritingComment ? (
               isLoadingSelectedPatch ? (
                 <DiffPanelLoadingState
@@ -1276,7 +1368,9 @@ export default function DiffPanel({
                     const file = codeViewFiles.find(
                       (candidate) => candidate.filePath === headerFilePath,
                     );
-                    if (file) toggleDiffFileCollapsed(file.fileKey);
+                    if (file && file.fileDiff.hunks.length > 0) {
+                      toggleDiffFileCollapsed(file.fileKey);
+                    }
                   }}
                   onContextMenuCapture={(event) => {
                     const composedPath = event.nativeEvent.composedPath?.() ?? [];
@@ -1290,6 +1384,7 @@ export default function DiffPanel({
                     onFileContextMenu(
                       {
                         environmentId: activeThread?.environmentId ?? null,
+                        threadId: activeThread?.id,
                         filePath,
                         workspaceRoot: activeCwd,
                         repositoryRoot: activeRepositoryRoot,
@@ -1324,14 +1419,20 @@ export default function DiffPanel({
                       );
                     }}
                     renderHeaderMetadata={(fileDiff) => {
-                      const stat = lazySource
-                        ? fileStats.get(resolveFileDiffPath(fileDiff))
-                        : undefined;
+                      const total = fileStats.get(resolveFileDiffPath(fileDiff));
+                      const stat = total && {
+                        additions: fileDiff.type === "deleted" ? 0 : total.additions,
+                        deletions: fileDiff.type === "new" ? 0 : total.deletions,
+                      };
                       const modeChange = describeFileModeChange(fileDiff);
+                      const noHunkSummary = describeFileDiffWithoutHunks(fileDiff);
                       return (
                         <>
                           {modeChange ? (
                             <span className="text-2xs text-muted-foreground">{modeChange}</span>
+                          ) : null}
+                          {noHunkSummary ? (
+                            <span className="text-2xs text-muted-foreground">{noHunkSummary}</span>
                           ) : null}
                           {stat && hasNonZeroStat(stat) ? (
                             <DiffStatLabel additions={stat.additions} deletions={stat.deletions} />
@@ -1347,7 +1448,9 @@ export default function DiffPanel({
                       : {})}
                     onRevealSearchMatch={unfoldDiffFile}
                     renderHeaderPrefix={(fileDiff, fileKey) => {
-                      const unavailable = fileDiff.cacheKey?.endsWith(":pending") === true;
+                      const unavailable =
+                        fileDiff.cacheKey?.endsWith(":pending") === true ||
+                        fileDiff.hunks.length === 0;
                       return (
                         <DiffFileCollapseToggle
                           filePath={resolveFileDiffPath(fileDiff)}
@@ -1377,8 +1480,10 @@ export default function DiffPanel({
                     <DiffFileTree
                       ariaLabel={`${reviewSectionTitle} files`}
                       entries={fileTreeEntries}
+                      // The chat's and not the scope's: what is closed stays so in all its diffs.
+                      foldersKey={`diff:${threadScopeKey}`}
                       selectedPath={selectedFilePath}
-                      revealRequestId={selectedFileRevealRequestId}
+                      revealRequest={diffSelection}
                       onSelectFile={revealDiffFile}
                     />
                   </aside>

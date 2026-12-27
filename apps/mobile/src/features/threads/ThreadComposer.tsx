@@ -222,6 +222,7 @@ export interface ThreadComposerProps {
   readonly threadSyncPhase?: "loading" | "syncing" | null;
   readonly selectedThread: EnvironmentThreadShell;
   readonly reportedModelSelection?: ModelSelection | null;
+  readonly usedInstanceIds?: ReadonlyArray<string> | undefined;
   readonly reportedContext?: ReportedContext | null | undefined;
   readonly hasCompactableConversation: boolean;
   readonly serverConfig: T3ServerConfig | null;
@@ -1036,6 +1037,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
       environmentId: props.environmentId,
       projectId: props.selectedThread.projectId,
       providerInstanceId: currentModelSelection.instanceId,
+      usedInstanceIds: props.usedInstanceIds,
       ...(lockedProviderInstanceId ? { lockedProviderInstanceId } : {}),
       providerGroups: threadProviderGroups,
       selectedModel: currentModelSelection,
@@ -1087,6 +1089,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
       currentModelSelection,
       currentModelOption?.providerDriver,
       props.reportedModelSelection,
+      props.usedInstanceIds,
       props.reportedContext,
       props.serverConfig,
       props.activeThreadBusy,

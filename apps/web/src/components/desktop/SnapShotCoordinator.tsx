@@ -7,6 +7,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 
 import {
   type DraftId,
+  normalizeComposerTarget,
   type PersistedComposerImageAttachment,
   useComposerDraftStore,
 } from "../../composerDraftStore";
@@ -41,10 +42,12 @@ import { stackedThreadToast, toastManager } from "../ui/toast";
 type CaptureTarget = DraftId | ScopedThreadRef;
 
 export function resolveExistingSnapShotTarget(
-  target: CaptureTarget,
+  captureTarget: CaptureTarget,
   routeThreadRef: ScopedThreadRef | null,
 ): CaptureTarget | null {
   const store = useComposerDraftStore.getState();
+  const target = normalizeComposerTarget(store, captureTarget);
+  if (!target) return null;
   if (typeof target === "string") {
     const draftSession = store.getDraftSession(target);
     if (draftSession?.promotedTo) return draftSession.promotedTo;

@@ -80,6 +80,28 @@ function layerFor(
 }
 
 describe("BackgroundPolicy", () => {
+  it.effect("checks files on return and during use, never per chat or for an idle window", () =>
+    Effect.gen(function* () {
+      const policy = yield* BackgroundPolicy.BackgroundPolicy;
+      let checks = 0;
+      const report = yield* policy.openRpcClient(AuthSessionId.make("session"), () =>
+        Effect.sync(() => {
+          checks++;
+        }),
+      );
+      const idle = makeReport({ recentlyInteracted: false });
+      yield* report(idle);
+      for (let i = 0; i < 100; i++) yield* report(idle);
+      assert.equal(checks, 1);
+      yield* report(makeReport({ visible: false }));
+      yield* report(makeReport({ focused: false }));
+      assert.equal(checks, 1);
+      yield* report(idle);
+      yield* report(makeReport());
+      assert.equal(checks, 3);
+    }).pipe(Effect.scoped, Effect.provide(layerFor(nominalHostPower))),
+  );
+
   it.effect("records foreground scoped client demand", () =>
     Effect.gen(function* () {
       const policy = yield* BackgroundPolicy.BackgroundPolicy;

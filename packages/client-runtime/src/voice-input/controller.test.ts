@@ -25,7 +25,7 @@ function deferred<T>() {
 class TestRecorder implements VoiceRecorder {
   uri: string | null = "file:///voice.m4a";
   readonly prepareToRecordAsync = vi.fn(async () => undefined);
-  readonly record = vi.fn();
+  readonly record = vi.fn<VoiceRecorder["record"]>();
   readonly stop = vi.fn(async () => undefined);
 }
 
@@ -150,6 +150,25 @@ describe("resolveTranscriptCommit", () => {
     const atStart = draft({ text, selection: { start: 0, end: 0 } });
     expect(resolveTranscriptCommit(atStart, atStart, "First", "en-US")).toMatchObject({
       text: `First ${text}`,
+    });
+  });
+
+  it.each([
+    ["Ship", ".", "Ship today."],
+    ["Ship", ", please", "Ship today, please"],
+    ["(Ship", ")", "(Ship today)"],
+    ["Say “", "please”", "Say “today please”"],
+    ["At the cafe\u0301", "", "At the cafe\u0301 today"],
+    ["Use 𝒙", "", "Use 𝒙 today"],
+    ["", "𝒙", "today 𝒙"],
+    ["log", ".txt", "logtoday.txt"],
+    ["to", "day", "totodayday"],
+    ['"', '"', '"today"'],
+  ])("spaces a dictated word at %s|%s", (left, right, expected) => {
+    const selection = { start: left.length, end: left.length };
+    const captured = draft({ text: left + right, selection });
+    expect(resolveTranscriptCommit(captured, captured, "today", "en-US")).toMatchObject({
+      text: expected,
     });
   });
 
@@ -294,7 +313,38 @@ describe("VoiceInputController", () => {
     );
   });
 
-  it("uses the native five-minute cap and commits one final transcript", async () => {
+  it("keeps both ends of ten minutes of dictation, including a long pause", async () => {
+    const words = [
+      { second: 0, text: "first" },
+      { second: 305, text: "after the pause" },
+      { second: 599, text: "last" },
+      { second: 600, text: "past the limit" },
+    ];
+    let clip = "";
+    const harness = createHarness({
+      getTranscriber: () => ({ prepare: async () => preparedTranscription(async () => clip) }),
+    });
+    harness.recorder.record.mockImplementation(({ forDuration }) => {
+      clip = words
+        .filter(({ second }) => second < forDuration)
+        .map(({ text }) => text)
+        .join(" ");
+    });
+    await harness.controller.start();
+    await harness.controller.handleRecorderStatus({
+      isFinished: true,
+      hasError: false,
+      error: null,
+      url: harness.recorder.uri,
+    });
+    await harness.controller.stop();
+    expect(harness.commits.map((commit) => commit.text)).toEqual([
+      "hello first after the pause last",
+    ]);
+    expect(harness.deleted).toEqual(["file:///voice.m4a"]);
+  });
+
+  it("uses the native recording cap and commits one final transcript", async () => {
     const harness = createHarness();
     await harness.controller.start();
     expect(harness.recorder.record).toHaveBeenCalledWith({
@@ -500,6 +550,29 @@ describe("VoiceInputController", () => {
     await next.controller.interruptRecording();
   });
 
+  it("starts a retry once a failed microphone setup finishes releasing audio", async () => {
+    const releasing = deferred<void>();
+    const released = deferred<void>();
+    const harness = createHarness({
+      releaseRecording: async () => {
+        releasing.resolve(undefined);
+        await released.promise;
+      },
+    });
+    harness.recorder.prepareToRecordAsync.mockRejectedValueOnce(new Error("mic busy"));
+    const first = harness.controller.start();
+    await releasing.promise;
+    expect(harness.controller.currentState.errorAction).toBe("retry");
+
+    const retry = harness.controller.start();
+    expect(harness.recorder.prepareToRecordAsync).toHaveBeenCalledTimes(1);
+    released.resolve(undefined);
+    await Promise.all([first, retry]);
+    expect(harness.controller.currentState.phase).toBe("recording");
+    await harness.controller.stop();
+    expect(harness.commits.map((commit) => commit.text)).toEqual(["hello new text"]);
+  });
+
   it("still rejects a second start while the first recording is active", async () => {
     const first = createHarness();
     await first.controller.start();
@@ -586,6 +659,40 @@ describe("VoiceInputController", () => {
     expect(harness.controller.currentState.phase).toBe("idle");
   });
 
+  it.each([draft({ text: "another sentence", revision: 2 }), draft({ revision: 3 })])(
+    "rejects a draft edited during microphone setup, even after undo",
+    async (edited) => {
+      const harness = createHarness();
+      harness.recorder.prepareToRecordAsync.mockImplementationOnce(async () => {
+        harness.setDraft(edited);
+      });
+
+      await harness.controller.start();
+      await harness.controller.stop();
+
+      expect(harness.commits).toEqual([]);
+      expect(harness.recorder.record).not.toHaveBeenCalled();
+      expect(harness.controller.currentState.error).toContain("draft changed");
+      expect(harness.deleted).toEqual(["file:///voice.m4a"]);
+
+      await harness.controller.start();
+      expect(harness.controller.currentState.phase).toBe("recording");
+      await harness.controller.stop();
+    },
+  );
+
+  it("keeps the selection from the mic tap if focus moves during permission", async () => {
+    const permission = deferred<{ granted: boolean; canAskAgain: boolean }>();
+    const harness = createHarness({ requestPermission: () => permission.promise });
+    const starting = harness.controller.start();
+    harness.setDraft(draft({ selection: { start: 0, end: 0 } }));
+    permission.resolve({ granted: true, canAskAgain: true });
+    await starting;
+    await harness.controller.stop();
+
+    expect(harness.commits.map((commit) => commit.text)).toEqual(["hello new text"]);
+  });
+
   it("does not start the microphone for an owner that changed during preparation", async () => {
     const preparation = deferred<PreparedVoiceTranscription>();
     const preparationEntered = deferred<void>();
@@ -605,6 +712,118 @@ describe("VoiceInputController", () => {
 
     expect(harness.recorder.record).not.toHaveBeenCalled();
     expect(harness.controller.currentState.error).toContain("no longer available");
+  });
+
+  it.each([false, true])(
+    "ignores a late finish from the previous recording (error: %s)",
+    async (hasError) => {
+      const first = "file:///first.m4a";
+      const second = "file:///second.m4a";
+      const harness = createHarness({
+        getTranscriber: () => ({
+          prepare: async () =>
+            preparedTranscription(async (uri) => (uri === first ? "old words" : "new words")),
+        }),
+      });
+      harness.recorder.uri = first;
+      await harness.controller.start();
+      harness.controller.cancel();
+      harness.recorder.prepareToRecordAsync.mockImplementationOnce(async () => {
+        harness.recorder.uri = second;
+      });
+      await harness.controller.start();
+
+      await harness.controller.handleRecorderStatus({
+        isFinished: true,
+        hasError,
+        error: hasError ? "Recording failed" : null,
+        url: first,
+      });
+      expect(harness.controller.currentState.phase).toBe("recording");
+      expect(harness.deleted).toEqual([first]);
+      await harness.controller.stop();
+      expect(harness.commits.map((commit) => commit.text)).toEqual(["hello new words"]);
+      expect(harness.deleted).toEqual([first, second]);
+    },
+  );
+
+  it.each(["stopping", "transcribing"] as const)(
+    "reports a recording failure while %s instead of inserting a partial transcript",
+    async (phase) => {
+      const finish = deferred<void>();
+      const entered = deferred<void>();
+      const transcribe = vi.fn(async () => {
+        entered.resolve(undefined);
+        await finish.promise;
+        return "partial";
+      });
+      const harness = createHarness({
+        getTranscriber: () => ({ prepare: async () => preparedTranscription(transcribe) }),
+      });
+      if (phase === "stopping") {
+        harness.recorder.stop.mockImplementationOnce(async () => {
+          entered.resolve(undefined);
+          await finish.promise;
+        });
+      }
+      await harness.controller.start();
+      const stopping = harness.controller.stop();
+      await entered.promise;
+      await harness.controller.handleRecorderStatus({
+        isFinished: true,
+        hasError: true,
+        error: "Recording failed",
+        url: harness.recorder.uri,
+      });
+      expect(harness.deleted).toEqual([]);
+      finish.resolve(undefined);
+      await stopping;
+
+      expect(harness.commits).toEqual([]);
+      expect(harness.controller.currentState.error).toBe("Recording failed");
+      expect(harness.recorder.stop).toHaveBeenCalledTimes(1);
+      expect(transcribe).toHaveBeenCalledTimes(phase === "stopping" ? 0 : 1);
+      expect(harness.deleted).toEqual(["file:///voice.m4a"]);
+    },
+  );
+
+  it("keeps transcribing a completed file across a later audio route reset", async () => {
+    const entered = deferred<void>();
+    const transcript = deferred<string>();
+    const harness = createHarness({
+      getTranscriber: () => ({
+        prepare: async () =>
+          preparedTranscription(() => {
+            entered.resolve(undefined);
+            return transcript.promise;
+          }),
+      }),
+    });
+    await harness.controller.start();
+    const stopping = harness.controller.stop();
+    await entered.promise;
+    await harness.controller.handleRecorderStatus({
+      isFinished: true,
+      hasError: true,
+      error: null,
+      url: null,
+    });
+    transcript.resolve("intact");
+    await stopping;
+    expect(harness.commits.map((commit) => commit.text)).toEqual(["hello intact"]);
+  });
+
+  it("reports interruptions even when the recorder sends an empty error", async () => {
+    const harness = createHarness();
+    await harness.controller.start();
+    await harness.controller.handleRecorderStatus({
+      isFinished: true,
+      hasError: true,
+      error: "",
+      url: null,
+    });
+    expect(harness.controller.currentState.error).toContain("interrupted");
+    expect(harness.deleted).toEqual(["file:///voice.m4a"]);
   });
 
   it("discards recorder errors and audio interruptions without transcribing", async () => {

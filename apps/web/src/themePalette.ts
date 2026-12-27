@@ -1262,19 +1262,51 @@ export function installCustomTheme(theme: ThemeDefinition): ThemeDefinition {
   return canonicalTheme;
 }
 
-export function updateCustomTheme(theme: ThemeDefinition): ThemeDefinition {
+// Guided edits regenerate a whole palette. Keep each side together, but let a rename
+// or an edit to the opposite side through even if another window saved first.
+function mergeThemeEdit(
+  opened: ThemeDefinition,
+  draft: ThemeDefinition,
+  current: ThemeDefinition,
+): ThemeDefinition {
+  const conflict = "This theme changed in another window. Reopen it to see the latest colors.";
+  if (opened.id !== current.id || opened.appearance !== current.appearance)
+    throw new Error(conflict);
+  const merge = <T>(initial: T, edited: T, saved: T) => {
+    if (Equal.equals(initial, edited)) return saved;
+    if (Equal.equals(initial, saved) || Equal.equals(edited, saved)) return edited;
+    throw new Error(conflict);
+  };
+  const variants = merge(opened.variants, draft.variants, current.variants);
+  const managed = merge(opened.managed, draft.managed, current.managed);
+  return {
+    id: current.id,
+    appearance: current.appearance,
+    label: merge(opened.label, draft.label, current.label),
+    colors: merge(opened.colors, draft.colors, current.colors),
+    ...(variants ? { variants } : {}),
+    ...(managed ? { managed } : {}),
+    ...(current.collection ? { collection: current.collection } : {}),
+  };
+}
+
+export function updateCustomTheme(
+  theme: ThemeDefinition,
+  opened?: ThemeDefinition,
+): ThemeDefinition {
   if (RESERVED_THEME_IDS.has(theme.id)) {
     throw new Error(`The theme id "${theme.id}" is reserved.`);
   }
 
-  const library = getWritableCustomThemeLibrary();
+  const library = readWritableCustomThemeLibrary();
   const themes = library.themes;
   const themeIndex = themes.findIndex((existing) => existing.id === theme.id);
   if (themeIndex === -1) {
     throw new Error(`The theme "${theme.label}" is not installed.`);
   }
 
-  const canonicalTheme = canonicalizeThemeDefinition(theme);
+  const draft = canonicalizeThemeDefinition(theme);
+  const canonicalTheme = opened ? mergeThemeEdit(opened, draft, themes[themeIndex]!) : draft;
   const nextThemes = [...themes];
   nextThemes[themeIndex] = canonicalTheme;
 
@@ -1353,10 +1385,18 @@ export function removeCustomTheme(themeId: string): void {
   removeCustomThemes([themeId]);
 }
 
+/** A storage event from the window that just saved may still be on its way. */
+export function storedThemesMatch(expected: readonly ThemeDefinition[]): boolean {
+  const current = new Map(
+    readWritableCustomThemeLibrary().themes.map((theme) => [theme.id, theme]),
+  );
+  return expected.every((theme) => Equal.equals(current.get(theme.id), theme));
+}
+
 export function removeCustomThemes(themeIds: ReadonlyArray<string>): void {
   const removedIds = new Set(themeIds);
   if (removedIds.size === 0) return;
-  const library = getWritableCustomThemeLibrary();
+  const library = readWritableCustomThemeLibrary();
   const nextThemes = library.themes.filter((theme) => !removedIds.has(theme.id));
   if (nextThemes.length === library.themes.length) return;
   saveCustomThemes(

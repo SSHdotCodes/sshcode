@@ -32,11 +32,19 @@ export function PlanWorkList({
   readonly now: number;
 }) {
   const [all, setAll] = useState(false);
-  if (work.status === "loading")
+  const empty =
+    work.rows.length === 0 &&
+    !used &&
+    work.models.length === 0 &&
+    work.days.length < 2 &&
+    !work.note;
+  if (work.status === "loading" || empty)
     return (
-      <div>
-        <h3 className="mb-1 font-medium text-foreground">{title}</h3>
-        <p className="text-muted-foreground">Loading activity…</p>
+      <div className="flex flex-wrap items-baseline gap-x-4">
+        <h3 className="mb-1 min-w-34 font-medium text-foreground">{title}</h3>
+        <p className="text-muted-foreground">
+          {work.status === "loading" ? "Loading activity…" : work.empty}
+        </p>
       </div>
     );
   const rows = all ? work.rows : work.rows.slice(0, FIRST_ROWS);

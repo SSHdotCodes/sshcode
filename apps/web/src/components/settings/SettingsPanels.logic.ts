@@ -1,6 +1,7 @@
 import type {
   BackgroundActivityProfile,
   BackgroundActivitySettings,
+  ModelSelection,
   ProviderInstanceConfig,
   PreviewViewportSetting,
   ProviderInstanceId,
@@ -15,8 +16,10 @@ import {
   normalizeServerBackgroundActivitySettings,
   resolveServerBackgroundActivitySettings,
 } from "@t3tools/shared/backgroundActivitySettings";
+import { createModelSelection } from "@t3tools/shared/model";
 import * as Duration from "effect/Duration";
 import * as Equal from "effect/Equal";
+import * as Struct from "effect/Struct";
 
 export function isProjectGroupingEnabled(mode: SidebarProjectGroupingMode): boolean {
   return mode !== "separate";
@@ -257,6 +260,24 @@ export function formatDiagnosticsDescription(input: {
   return `${mode}.`;
 }
 
+/** The picker returns all displayed options. Keep the target's choices for untouched fields. */
+export function editModelOptions(
+  current: ModelSelection,
+  shown: ModelSelection["options"],
+  next: ModelSelection["options"],
+) {
+  const options = new Map(current.options?.map((option) => [option.id, option]));
+  for (const old of shown ?? []) {
+    if (!next?.some((option) => option.id === old.id)) options.delete(old.id);
+  }
+  for (const option of next ?? []) {
+    if (!shown?.some((old) => old.id === option.id && old.value === option.value)) {
+      options.set(option.id, option);
+    }
+  }
+  return createModelSelection(current.instanceId, current.model, [...options.values()]);
+}
+
 export function buildProviderInstanceUpdatePatch(input: {
   readonly settings: Pick<ServerSettings, "providerInstances">;
   readonly instanceId: ProviderInstanceId;
@@ -300,22 +321,12 @@ export function normalizeIntervalSeconds(value: number | null, minimum = 0): num
 }
 
 export function backgroundActivityOverrideSettings(
-  current: BackgroundActivitySettings,
-  resolved: ReturnType<typeof resolveServerBackgroundActivitySettings>,
+  settings: ServerSettings,
   overrides: BackgroundActivityOverridePatch,
 ) {
-  const nextOverrides: BackgroundActivityOverridePatch = {
-    automaticGitFetchInterval: resolved.automaticGitFetchInterval,
-    providerHealthRefreshInterval: resolved.providerHealthRefreshInterval,
-    hostPowerMonitorActiveInterval: resolved.hostPowerMonitorActiveInterval,
-    hostPowerMonitorIdleInterval: resolved.hostPowerMonitorIdleInterval,
-    idleClientTtl: resolved.idleClientTtl,
-    pauseWhenHostLocked: resolved.pauseWhenHostLocked,
-    pauseWhenHostLowPower: resolved.pauseWhenHostLowPower,
-    pauseWhenClientLowPower: resolved.pauseWhenClientLowPower,
-    pauseWhenOnBattery: resolved.pauseWhenOnBattery,
-    ...overrides,
-  };
+  const current = normalizeServerBackgroundActivitySettings(settings);
+  const keys = Struct.keys(overrides);
+  const nextOverrides: BackgroundActivityOverridePatch = { ...current.overrides, ...overrides };
   for (const [key, value] of Object.entries(nextOverrides)) {
     if (value === undefined) {
       delete nextOverrides[key as keyof typeof nextOverrides];
@@ -326,6 +337,7 @@ export function backgroundActivityOverrideSettings(
       schemaVersion: 1 as const,
       profile: "custom" as const,
       baseProfile: getBackgroundActivityBaseProfile(current),
+      ...(keys.length === 1 ? { edit: keys[0]! } : {}),
       overrides: nextOverrides as BackgroundActivitySettings["overrides"],
     },
   };
@@ -343,6 +355,10 @@ export function getChangedSettingLabels(settings: UnifiedSettings): readonly str
       : []),
     ...(settings.chatWidth !== DEFAULT_UNIFIED_SETTINGS.chatWidth ? ["Chat width"] : []),
     ...(settings.chatRowLook !== DEFAULT_UNIFIED_SETTINGS.chatRowLook ? ["Chat backgrounds"] : []),
+    ...(settings.redesignEnabled !== DEFAULT_UNIFIED_SETTINGS.redesignEnabled
+      ? ["New design"]
+      : []),
+    ...(settings.casualVoice !== DEFAULT_UNIFIED_SETTINGS.casualVoice ? ["Casual voice"] : []),
     ...(settings.newChatDashboardEnabled !== DEFAULT_UNIFIED_SETTINGS.newChatDashboardEnabled
       ? ["New chat dashboard"]
       : []),
@@ -389,6 +405,12 @@ export function getChangedSettingLabels(settings: UnifiedSettings): readonly str
     ...(settings.sidebarProjectSortOrder !== DEFAULT_UNIFIED_SETTINGS.sidebarProjectSortOrder
       ? ["Project order"]
       : []),
+    ...(settings.sidebarThreadSortOrder !== DEFAULT_UNIFIED_SETTINGS.sidebarThreadSortOrder
+      ? ["Sort chats"]
+      : []),
+    ...(settings.legacySidebarEnabled !== DEFAULT_UNIFIED_SETTINGS.legacySidebarEnabled
+      ? ["Sidebar (legacy)"]
+      : []),
     ...(settings.sidebarWorkingShelfEnabled !== DEFAULT_UNIFIED_SETTINGS.sidebarWorkingShelfEnabled
       ? ["Working section"]
       : []),
@@ -418,6 +440,9 @@ export function getChangedSettingLabels(settings: UnifiedSettings): readonly str
       ? ["Shared panel width"]
       : []),
     ...getChangedTypographySettingLabels(settings),
+    ...(settings.fontSmoothing !== DEFAULT_UNIFIED_SETTINGS.fontSmoothing
+      ? ["Font smoothing"]
+      : []),
     ...(settings.diffFilesCollapsed !== DEFAULT_UNIFIED_SETTINGS.diffFilesCollapsed
       ? ["Diff files"]
       : []),
@@ -443,6 +468,9 @@ export function getChangedSettingLabels(settings: UnifiedSettings): readonly str
     ...(settings.sendShortcut !== DEFAULT_UNIFIED_SETTINGS.sendShortcut ? ["Send shortcut"] : []),
     ...(settings.followUpBehavior !== DEFAULT_UNIFIED_SETTINGS.followUpBehavior
       ? ["Follow-up messages"]
+      : []),
+    ...(settings.planModeEnabled !== DEFAULT_UNIFIED_SETTINGS.planModeEnabled
+      ? ["Plan mode (legacy)"]
       : []),
     ...(settings.contextWindowMeterEnabled !== DEFAULT_UNIFIED_SETTINGS.contextWindowMeterEnabled
       ? ["Context window indicator"]

@@ -157,3 +157,24 @@ it("marks a failed run for the owner and never folds it", async () => {
   expect(text()).toContain("Failed");
   expect(text()).not.toContain("Morning summary");
 });
+
+it("does not offer pause or active run controls on a finished one-time message", async () => {
+  await render();
+  await act(async () => renderer.root.findByProps({ "aria-expanded": false }).props.onClick());
+  // A sent one-time message has nothing left to pause or send again.
+  expect(renderer.root.findAllByProps({ "aria-label": "Pause Renew iPhone profile" })).toHaveLength(
+    0,
+  );
+  expect(
+    renderer.root.findAllByProps({ "aria-label": "Resume Renew iPhone profile" }),
+  ).toHaveLength(0);
+  const runButtons = renderer.root.findAllByProps({ "aria-label": "Run Renew iPhone profile now" });
+  expect(runButtons.length).toBeGreaterThan(0);
+  expect(runButtons.every((button) => button.props.disabled === true)).toBe(true);
+  // A future one-time message still has both controls enabled.
+  expect(
+    renderer.root.findAllByProps({ "aria-label": "Pause Morning summary" }).length,
+  ).toBeGreaterThan(0);
+  const futureRun = renderer.root.findAllByProps({ "aria-label": "Run Morning summary now" })[0]!;
+  expect(futureRun.props.disabled).toBe(false);
+});

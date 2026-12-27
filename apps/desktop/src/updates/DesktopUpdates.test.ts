@@ -765,7 +765,15 @@ describe("DesktopUpdates", () => {
 
   it.effect("has the window save what it still holds before the updater quits the app", () => {
     let quitAtSave: number | null = null;
+    let backendRunning = true;
+    let savedFile = false;
+    let savedDraft = "";
+    let draft = "first";
     const harness = makeHarness({
+      stopBackend: Effect.sync(() => {
+        backendRunning = false;
+        draft = "last edit";
+      }),
       mainWindow: {
         isDestroyed: () => false,
         webContents: {
@@ -773,6 +781,10 @@ describe("DesktopUpdates", () => {
           executeJavaScript: async (script: string) => {
             assert.include(script, "t3code:flush-pending-storage");
             quitAtSave = harness.quitAndInstalls();
+            // A pending project file save goes through the local server.
+            await Promise.resolve();
+            if (backendRunning) savedFile = true;
+            savedDraft = draft;
           },
           session: { flushStorageData: () => undefined },
         },
@@ -786,6 +798,9 @@ describe("DesktopUpdates", () => {
         yield* flushCallbacks;
         yield* updates.install;
         assert.equal(quitAtSave, 0);
+        assert.isFalse(backendRunning);
+        assert.isTrue(savedFile);
+        assert.equal(savedDraft, "last edit");
         assert.equal(harness.quitAndInstalls(), 1);
       }),
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));

@@ -981,6 +981,25 @@ describe("resolveViewedImageAsset", () => {
 
 describe("pull request tool presentation", () => {
   it.each([
+    [{ watching: false, state: "merged" }, "PR #42 already merged"],
+    [{ watching: false, state: "closed" }, "PR #42 already closed"],
+    [{ watching: false }, "Did not watch 1 pull request"],
+  ])("does not claim a watch when watch_pull_request returns %j", (output, displayName) => {
+    expect(
+      resolveWorkEntryToolPresentation({
+        label: "mcp__t3-code__watch_pull_request",
+        toolLifecycleStatus: "completed",
+        toolData: {
+          server: "t3-code",
+          tool: "watch_pull_request",
+          arguments: { number: 42 },
+          result: output,
+        },
+      }),
+    ).toMatchObject({ displayName, icon: "pull-request" });
+  });
+
+  it.each([
     "mcp__t3-code__link_pull_request",
     "mcp__t3_code__link_pull_request",
     "T3-code · link_pull_request",

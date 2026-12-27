@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useState } from "react";
+import { createStore, useStore } from "zustand";
 
 /**
  * Which timeline rows just arrived in an open chat, so only those animate in. Rows also
@@ -25,11 +26,7 @@ const ARRIVAL_ROW_KINDS = new Set([
 interface TimelineArrivalRow {
   readonly id: string;
   readonly kind: string;
-}
-
-interface TimelineArrivalSnapshot {
-  readonly scopeKey: string;
-  readonly expiresAtById: ReadonlyMap<string, number>;
+  readonly message?: { readonly role: string; readonly runId: string | null };
 }
 
 const NO_ARRIVALS: ReadonlyMap<string, number> = new Map();
@@ -65,6 +62,15 @@ function appendTimelineRows(
     }
     known.add(row.id);
     added++;
+    // The first prompt enters with the new chat. Later local sends already have
+    // their final ids, so keep them visible through acknowledgement.
+    if (
+      hasBaseline &&
+      row.kind === "message" &&
+      row.message?.role === "user" &&
+      row.message.runId === null
+    )
+      continue;
     if (added <= MAX_ARRIVALS_AT_ONCE) appended.push(row.id);
   }
   return added > MAX_ARRIVALS_AT_ONCE || (hasBaseline && !foundAnchor) ? [] : appended;
@@ -90,61 +96,54 @@ export function createTimelineArrivalTracker() {
   };
 }
 
-export function useTimelineArrivalIds(
+export function useTimelineArrivals(
   scopeKey: string | null,
   rows: ReadonlyArray<TimelineArrivalRow>,
 ) {
   const [observe] = useState(createTimelineArrivalTracker);
-  const [arrivals, setArrivals] = useState<TimelineArrivalSnapshot | null>(null);
+  // Rows subscribe to their own marker. Publishing a new map through Context
+  // would redraw the whole screen both on arrival and again on expiry.
+  const [store] = useState(() => createStore(() => NO_ARRIVALS));
+  const arrivals = useStore(store);
 
   // Activity disconnects layout effects when a kept chat leaves the screen.
   useLayoutEffect(
     () => () => {
       observe(null, []);
-      setArrivals(null);
+      store.setState(NO_ARRIVALS, true);
     },
-    [observe],
+    [observe, store],
   );
 
   // Observe only committed rows, then flush the markers before the browser paints them.
   useLayoutEffect(() => {
     const appended = observe(scopeKey, rows);
-    if (scopeKey === null || appended === null) {
-      // oxlint-disable-next-line react/set-state-in-effect -- Clear the previous visit's markers before paint.
-      setArrivals(null);
+    if (appended === null) {
+      store.setState(NO_ARRIVALS, true);
       return;
     }
     if (appended.length === 0) return;
 
     const expiresAt = performance.now() + TIMELINE_ARRIVAL_MS;
-    setArrivals((current) => {
-      const expiresAtById = new Map(current?.scopeKey === scopeKey ? current.expiresAtById : []);
-      for (const id of appended) expiresAtById.set(id, expiresAt);
-      return { scopeKey, expiresAtById };
-    });
-  }, [observe, rows, scopeKey]);
+    const next = new Map(store.getState());
+    for (const id of appended) next.set(id, expiresAt);
+    store.setState(next, true);
+  }, [observe, rows, scopeKey, store]);
 
   useEffect(() => {
-    if (arrivals === null) return;
-    const nextExpiry = Math.min(...arrivals.expiresAtById.values());
+    if (arrivals.size === 0) return;
+    const nextExpiry = Math.min(...arrivals.values());
     const timer = window.setTimeout(
       () => {
+        if (store.getState() !== arrivals) return;
         const now = Math.max(nextExpiry, performance.now());
-        const remaining = new Map(
-          [...arrivals.expiresAtById].filter(([, expiresAt]) => expiresAt > now),
-        );
-        setArrivals((current) =>
-          current !== arrivals
-            ? current
-            : remaining.size > 0
-              ? { scopeKey: arrivals.scopeKey, expiresAtById: remaining }
-              : null,
-        );
+        const remaining = new Map([...arrivals].filter(([, expiresAt]) => expiresAt > now));
+        store.setState(remaining.size > 0 ? remaining : NO_ARRIVALS, true);
       },
       Math.max(0, nextExpiry - performance.now()),
     );
     return () => window.clearTimeout(timer);
-  }, [arrivals]);
+  }, [arrivals, store]);
 
-  return arrivals?.scopeKey === scopeKey ? arrivals.expiresAtById : NO_ARRIVALS;
+  return store;
 }

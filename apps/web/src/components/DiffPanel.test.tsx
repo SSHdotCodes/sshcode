@@ -18,8 +18,11 @@ const threadRef = { environmentId, threadId };
 const page = vi.hoisted(() => ({
   turns: [] as unknown[],
   changes: "",
+  status: null as { refName: string; branchChanges: { insertions: number } } | null,
+  outside: "",
   turnDiffs: {} as Record<number, string>,
   scrolledTo: [] as unknown[],
+  failed: null as string | null,
 }));
 
 vi.mock("@tanstack/react-router", async (original) => ({
@@ -61,10 +64,21 @@ vi.mock("../state/review", () => ({
     diffFilePatch: () => {},
   },
 }));
+vi.mock("../state/vcs", async (original) => {
+  const actual = await original<typeof import("../state/vcs")>();
+  return { ...actual, vcsEnvironment: { ...actual.vcsEnvironment, status: () => "status" } };
+});
 vi.mock("../state/query", () => {
   let preview = { diff: "none" as string, data: {} };
   return {
     useEnvironmentQuery: (query: unknown) => {
+      if (query === "status" && page.status)
+        return {
+          data: page.status,
+          error: null,
+          isPending: false,
+          refresh: () => {},
+        };
       const diff = page.changes;
       if (preview.diff !== diff) {
         const sources = ["working-tree", "branch-range"].map((kind) => ({
@@ -78,8 +92,16 @@ vi.mock("../state/query", () => {
         preview = { diff, data: { cwd: "/w", generatedAt: DateTime.makeUnsafe(0), sources } };
       }
       const data = query === "preview" ? preview.data : null;
-      const error = query === "failure" ? "There is no such branch." : null;
-      return { data, error, isPending: false, refresh: () => {} };
+      const error =
+        query === "failure" ? "There is no such branch." : query === "preview" ? page.failed : null;
+      return {
+        data,
+        error,
+        isPending: false,
+        refresh: () => {
+          if (query === "preview" && page.outside) page.changes = page.outside;
+        },
+      };
     },
   };
 });
@@ -92,6 +114,7 @@ interface ViewerProps {
     onGutterUtilityClick: (range: SelectedLineRange, context: { item: unknown }) => void;
   };
   renderAnnotation: (annotation: unknown, item: unknown) => ReactNode;
+  renderHeaderMetadata?: (item: unknown) => ReactNode;
   renderHeaderPrefix: (item: unknown) => ReactNode;
   viewerRef?: Ref<unknown>;
 }
@@ -101,6 +124,7 @@ vi.mock("./diffs/StyledDiffCodeView", () => ({
     items,
     options,
     renderAnnotation,
+    renderHeaderMetadata,
     renderHeaderPrefix,
     viewerRef,
   }: ViewerProps) => {
@@ -112,6 +136,7 @@ vi.mock("./diffs/StyledDiffCodeView", () => ({
       item.type !== "diff" ? null : (
         <section key={item.id} aria-label={item.fileDiff.name} aria-expanded={!item.collapsed}>
           {renderHeaderPrefix(item)}
+          {renderHeaderMetadata?.(item)}
           {options.enableGutterUtility && (
             <button
               type="button"
@@ -182,8 +207,11 @@ beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   page.turns = [];
   page.changes = "";
+  page.status = null;
+  page.outside = "";
   page.turnDiffs = {};
   page.scrolledTo = [];
+  page.failed = null;
   useDiffPanelStore.setState({ byThreadKey: {}, branchBaseRefByThreadKey: {} });
   localStorage.clear();
   useDiffCommentDrafts.setState({ byScope: {} });
@@ -195,6 +223,46 @@ afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
   vi.unstubAllGlobals();
+});
+
+it("follows the Changes count and branch when another program edits the checkout", async () => {
+  page.changes = patch("first.ts", "one");
+  page.status = { refName: "work", branchChanges: { insertions: 1 } };
+  await show();
+  expect(button("Comment on first.ts")).toBeDefined();
+  page.outside = patch("second.ts", "one", "two");
+  page.status = { refName: "work", branchChanges: { insertions: 2 } };
+  await show();
+  await show();
+  expect(button("Comment on second.ts")).toBeDefined();
+
+  page.outside = patch("other.ts", "one", "two");
+  page.status = { refName: "other", branchChanges: { insertions: 2 } };
+  await show();
+  await show();
+  expect(button("Comment on other.ts")).toBeDefined();
+});
+
+it("rechecks a cached comparison after a change in a different whitespace view or base", async () => {
+  const toggle = () =>
+    act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('button[aria-label$="whitespace changes"]')!
+        .click();
+    });
+  page.changes = patch("first.ts", "one");
+  page.status = { refName: "work", branchChanges: { insertions: 1 } };
+  await show();
+  await toggle();
+  page.outside = patch("second.ts", "two");
+  await toggle();
+  await show();
+  expect(button("Comment on second.ts")).toBeDefined();
+
+  page.outside = patch("third.ts", "three");
+  await act(async () => useDiffPanelStore.getState().selectBranchBaseRef(threadRef, "other"));
+  await show();
+  expect(button("Comment on third.ts")).toBeDefined();
 });
 
 it("keeps a comment on its lines when an agent changes the file under it", async () => {
@@ -210,6 +278,21 @@ it("keeps a comment on its lines when an agent changes the file under it", async
   expect(comments()).toEqual([
     { filePath: "a.ts", text: "Rename this", diff: "@@ -0,0 +2,1 @@\n+wrong name" },
   ]);
+});
+
+it("says that a refresh failed while it goes on showing the changes from before", async () => {
+  page.changes = patch("a.ts", "wrong name");
+  await show();
+  expect(container.querySelector("[role=status]")).toBeNull();
+  page.failed = "Git did not answer in time.";
+  await show();
+  expect(button("Comment on a.ts")).toBeDefined();
+  expect(container.querySelector("[role=status]")!.textContent).toBe(
+    "Git did not answer in time. What you see here may be out of date.",
+  );
+  page.failed = null;
+  await show();
+  expect(container.querySelector("[role=status]")).toBeNull();
 });
 
 it("lets a comment be finished after its changes left the diff", async () => {
@@ -426,4 +509,21 @@ it("lets another branch be picked after the chosen one was deleted", async () =>
   )!;
   await act(async () => automatic.click());
   expect(container.querySelector('[aria-label="a.ts"]')).not.toBeNull();
+});
+
+it("labels changed binary files in the header and disables their empty expand toggle", async () => {
+  page.changes = [
+    "diff --git a/media/photo.png b/media/photo.png",
+    "index 54aab6b..b5a4d15 100644",
+    "Binary files a/media/photo.png and b/media/photo.png differ",
+    "",
+  ].join("\n");
+  await show();
+  const row = container.querySelector('section[aria-label="media/photo.png"]');
+  expect(row).not.toBeNull();
+  expect(row!.textContent).toContain("Binary file");
+  const toggle = row!.querySelector<HTMLButtonElement>(
+    'button[aria-label="Expand media/photo.png"], button[aria-label="Collapse media/photo.png"]',
+  );
+  expect(toggle?.disabled).toBe(true);
 });

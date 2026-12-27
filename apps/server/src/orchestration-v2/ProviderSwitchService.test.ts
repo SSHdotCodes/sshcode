@@ -237,6 +237,34 @@ function deadNativeThreadProjection(
   } as OrchestrationV2ThreadProjection;
 }
 
+it.effect("returning to the native account before sending again needs no handoff", () =>
+  Effect.gen(function* () {
+    const service = yield* ProviderSwitch.ProviderSwitchServiceV2;
+    const native = deadNativeThreadProjection("stopped");
+    const picked = {
+      ...native.thread.modelSelection,
+      instanceId: ProviderInstanceId.make("other"),
+    };
+    const plan = yield* service.plan({
+      projection: {
+        ...native,
+        thread: { ...native.thread, providerInstanceId: picked.instanceId, modelSelection: picked },
+      },
+      targetModelSelection: native.thread.modelSelection,
+    });
+    assert.isFalse(plan.instanceChanged);
+    assert.equal(plan.transition.type, "reuse");
+    assert.deepEqual(plan.releaseProviderSessionIds, []);
+  }).pipe(
+    Effect.provide(
+      layerTest({
+        [currentInstanceId]: { continuationKey: "primary" },
+        other: { continuationKey: "other" },
+      }),
+    ),
+  ),
+);
+
 it.effect("falls back to the native provider thread when every recorded session is dead", () =>
   Effect.gen(function* () {
     const service = yield* ProviderSwitch.ProviderSwitchServiceV2;

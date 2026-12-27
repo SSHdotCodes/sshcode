@@ -5,7 +5,7 @@ import * as NodePath from "node:path";
 import { useTempDirs } from "@t3tools/shared/testing/tempDirs";
 import { describe, expect, it } from "vite-plus/test";
 
-import { resolvedPaths, workspaceManifestDigest } from "./vitest-module-cache.ts";
+import { dropUnusedCaches, resolvedPaths, workspaceManifestDigest } from "./vitest-module-cache.ts";
 
 const makeTempDir = useTempDirs();
 
@@ -75,6 +75,7 @@ describe("resolvedPaths", () => {
 describe("workspaceManifestDigest", () => {
   it.each([
     "package.json",
+    "pnpm-lock.yaml",
     "tsconfig.base.json",
     "apps/mobile/babel.config.js",
     "packages/shared/package.json",
@@ -86,5 +87,43 @@ describe("workspaceManifestDigest", () => {
     write(root, file, '{ "changed": true }');
 
     expect(workspaceManifestDigest(root)).not.toBe(before);
+  });
+});
+
+describe("dropUnusedCaches", () => {
+  const HOUR = 60 * 60_000;
+
+  it("keeps the folder in use and one used a moment ago, and removes what is older", () => {
+    const root = makeTempDir("module-caches-");
+    const now = 1_800_000_000_000;
+    const usedLast = (name: string, hoursAgo: number) => {
+      const seconds = (now - hoursAgo * HOUR) / 1000;
+      NodeFS.utimesSync(NodePath.join(root, name), seconds, seconds);
+    };
+    const cache = (name: string, hoursAgo: number) => {
+      write(root, `${name}/node-compile/code`);
+      usedLast(name, hoursAgo);
+    };
+    cache("current", 50);
+    cache("before-the-change", 1);
+    cache("yesterday", 24);
+    // A removal that was cut short, and code from when all of it lay in one folder.
+    cache("removing-1-last-week", 100);
+    write(root, "loose");
+    usedLast("loose", 3);
+
+    dropUnusedCaches(root, "current", now);
+    expect(NodeFS.readdirSync(root).toSorted()).toEqual(["before-the-change", "current"]);
+    expect(NodeFS.existsSync(NodePath.join(root, "current/node-compile/code"))).toBe(true);
+
+    // Used just now, so it outlives the next two hours without a run.
+    dropUnusedCaches(root, "after-the-change", now + 1.5 * HOUR);
+    expect(NodeFS.readdirSync(root).toSorted()).toEqual(["after-the-change", "current"]);
+  });
+
+  it("starts with an empty folder of its own", () => {
+    const root = NodePath.join(makeTempDir("module-caches-"), "node_modules/.vitest-cache");
+    dropUnusedCaches(root, "first");
+    expect(NodeFS.readdirSync(root)).toEqual(["first"]);
   });
 });

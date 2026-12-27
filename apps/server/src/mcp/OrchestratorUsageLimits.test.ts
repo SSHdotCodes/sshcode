@@ -86,10 +86,7 @@ describe("usage limits report", () => {
     expect(result.providers[0]?.windows[0]).not.toHaveProperty("recentPaceComparison");
     expect(result.providers[0]?.windows[0]).not.toHaveProperty("dailyRise");
     expect(result.providers[0]?.windows[0]?.runOutInMinutes).toBeUndefined();
-    expect(result.providers[0]?.pace).toEqual({
-      note: "Weekly Fable: no rise in at least 30 min.",
-      label: "Weekly Fable",
-    });
+    expect(result.providers[0]?.pace).toBeUndefined();
   });
 
   it("does not present a stale estimate as current pace", () => {
@@ -553,7 +550,7 @@ describe("usage limits report", () => {
       collectUsageLimits([{ ...provider, usageLimits: windows }], [], now, {}).providers[0]?.pace;
     expect(
       limits({ checkedAt, windows: [{ ...window, recentPercentPerHour: undefined }] }),
-    ).toEqual({ note: "No measured pace history." });
+    ).toBeUndefined();
     expect(
       limits({
         checkedAt,
@@ -565,7 +562,7 @@ describe("usage limits report", () => {
           },
         ],
       }),
-    ).toEqual({ note: "No measured pace history." });
+    ).toBeUndefined();
     expect(
       limits({
         checkedAt,
@@ -729,7 +726,7 @@ describe("usage limits report", () => {
       now,
       {},
     ).providers[0]?.pace;
-    expect(later).toEqual({ note: "No measured pace history." });
+    expect(later).toBeUndefined();
   });
 
   it("offers no banked reset whose expiry has passed", () => {

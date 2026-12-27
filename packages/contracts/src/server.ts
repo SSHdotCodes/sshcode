@@ -296,6 +296,8 @@ export const ServerProviderRecentFailure = Schema.Struct({
   message: TrimmedNonEmptyString.check(Schema.isMaxLength(500)),
   occurredAt: IsoDateTime,
   resetAt: Schema.optionalKey(IsoDateTime),
+  /** The server supplied the expiry because the provider gave no usable limit reset. */
+  resetIsRecheck: Schema.optionalKey(Schema.Literal(true)),
   /** Usage-limit scope; absent means every model on the account. */
   modelIds: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
   /**
@@ -472,6 +474,11 @@ export const activeProviderFailure = (
   if (!failure) return null;
   if (!isAbout(failure, model)) return null;
   if (failure.resetAt !== undefined && Date.parse(failure.resetAt) <= now) return null;
+  // A client can expire the cached refusal locally. Only show a time the provider gave us.
+  if (failure.kind === "usage_limit" && failure.resetIsRecheck) {
+    const { resetAt: _expiry, resetIsRecheck: _recheck, ...limit } = failure;
+    return limit;
+  }
   return failure;
 };
 
@@ -945,6 +952,8 @@ export const ServerConfig = Schema.Struct({
   modelFamilyRankings: Schema.optionalKey(Schema.Boolean),
   /** One-shot scheduled messages persist and deliver without an open client. */
   scheduledMessages: Schema.optionalKey(Schema.Boolean),
+  scheduledTaskCatchUp: Schema.optionalKey(Schema.Boolean),
+  scheduledTaskIntervalLimits: Schema.optionalKey(Schema.Boolean),
   computerUse: Schema.optionalKey(Schema.Boolean),
   /**
    * Folder behind this environment's Scratch project, for threads that need

@@ -54,13 +54,9 @@ export function PullRequestStackMenu({
   onActed: () => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [confirming, setConfirming] = useState(false);
+  const [confirming, setConfirming] = useState<string | null>(null);
   // Kept after the dialog closes: it still shows its words while it fades out.
   const [confirmation, setConfirmation] = useState<"merge" | "update-branch">("merge");
-  const confirm = (action: "merge" | "update-branch") => {
-    setConfirmation(action);
-    setConfirming(true);
-  };
   const [pending, setPending] = useState(false);
   const runAction = useAtomCommand(pullRequestEnvironment.runAction, { reportFailure: false });
   const top = stack.layers.at(-1);
@@ -82,6 +78,30 @@ export function PullRequestStackMenu({
     mergeLayers.length === 0 ||
     mergeLayers.some((layer) => layer.isDraft);
   const rebaseDisabled = pending || hasUnknownHead || hasClosed || unmerged.length === 0;
+  // A refresh must not substitute new commits under an open confirmation.
+  const scopeOf = (action: "merge" | "update-branch") =>
+    JSON.stringify([
+      environmentId,
+      reference.projectId,
+      reference.host,
+      reference.repository,
+      reference.number,
+      stack.number,
+      stack.base,
+      action === "merge" ? mergeMethod : null,
+      (action === "merge" ? mergeLayers : unmerged).map((layer) => [
+        layer.number,
+        layer.headBranch,
+        layer.headSha,
+        layer.state,
+        layer.isDraft,
+      ]),
+    ]);
+  const confirm = (action: "merge" | "update-branch") => {
+    setConfirmation(action);
+    setConfirming(scopeOf(action));
+  };
+  if (confirming !== null && confirming !== scopeOf(confirmation)) setConfirming(null);
   const run = async () => {
     if (
       pending ||
@@ -96,7 +116,7 @@ export function PullRequestStackMenu({
       layer.headSha ? [{ number: layer.number, headSha: layer.headSha }] : [],
     );
     setPending(true);
-    setConfirming(false);
+    setConfirming(null);
     const toastId = toastManager.add({
       type: "loading",
       title: action === "merge" ? "Merging stack…" : "Rebasing stack…",
@@ -226,9 +246,9 @@ export function PullRequestStackMenu({
         </Tooltip>
       ) : null}
       <Dialog
-        open={confirming}
+        open={confirming !== null}
         onOpenChange={(value) => {
-          if (!value) setConfirming(false);
+          if (!value) setConfirming(null);
         }}
       >
         <DialogPopup className="max-w-md">
@@ -256,7 +276,7 @@ export function PullRequestStackMenu({
             </ul>
           </DialogPanel>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setConfirming(false)}>
+            <Button variant="outline" onClick={() => setConfirming(null)}>
               Cancel
             </Button>
             <Button onClick={() => void run()}>

@@ -48,6 +48,7 @@ export class BackgroundPolicy extends Context.Service<
      */
     readonly openRpcClient: (
       sessionId: AuthSessionId,
+      onForeground?: (scopes: ReadonlyArray<BackgroundScope>) => Effect.Effect<void>,
     ) => Effect.Effect<
       (input: ClientActivityReportInput) => Effect.Effect<void>,
       never,
@@ -319,17 +320,26 @@ export const make = Effect.fn("background.policy.make")(function* () {
     );
 
   const openedRpcClients = yield* Ref.make(0);
-  const openRpcClient: BackgroundPolicy["Service"]["openRpcClient"] = (sessionId) =>
+  const openRpcClient: BackgroundPolicy["Service"]["openRpcClient"] = (sessionId, onForeground) =>
     Effect.acquireRelease(
       Ref.getAndUpdate(openedRpcClients, (opened) => opened + 1).pipe(
         Effect.map((id) => RpcClientId.make(id)),
       ),
       (rpcClientId) => removeRpcClient(sessionId, rpcClientId),
     ).pipe(
-      Effect.map(
-        (rpcClientId) => (input: ClientActivityReportInput) =>
-          reportClientActivity(sessionId, rpcClientId, input),
-      ),
+      Effect.map((rpcClientId) => {
+        // Reuse activity reports on focus, reconnect and during use. Leave an idle window alone.
+        let hadFocus = false;
+        return (input: ClientActivityReportInput) =>
+          reportClientActivity(sessionId, rpcClientId, input).pipe(
+            Effect.andThen(() => {
+              const focused = input.visible && input.focused;
+              const check = focused && (!hadFocus || input.recentlyInteracted);
+              hadFocus = focused;
+              return check && onForeground ? onForeground(input.scopes) : Effect.void;
+            }),
+          );
+      }),
     );
 
   const hasDemand: BackgroundPolicy["Service"]["hasDemand"] = (scope) =>

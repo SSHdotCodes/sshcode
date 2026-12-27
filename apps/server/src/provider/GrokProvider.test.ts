@@ -101,6 +101,30 @@ describe("grokSlashCommandsFromInitialize", () => {
     });
   });
 
+  it("offers the commands Grok 2 names only once a chat is open", () => {
+    // What Grok 2.0.25 answers to `initialize`.
+    const names = (agentVersion: string) =>
+      grokSlashCommandsFromInitialize({
+        protocolVersion: 1,
+        _meta: {
+          agentVersion,
+          availableCommands: [
+            { name: "session-info", description: "Show session details", input: null },
+            { name: "feedback", description: "Send feedback", input: { hint: "feedback text" } },
+          ],
+        },
+      }).map((command) => command.name);
+    expect(names("2.0.25")).toEqual([
+      "compact",
+      "goal",
+      "deep-research",
+      "workflow",
+      "session-info",
+      "feedback",
+    ]);
+    expect(names("1.0.116")).toEqual(["compact", "session-info", "feedback"]);
+  });
+
   it("keeps valid commands when other metadata entries are malformed", () => {
     const commands = grokSlashCommandsFromInitialize({
       protocolVersion: 1,

@@ -7,6 +7,7 @@ import {
   settleProjectScript,
   setupProjectScript,
 } from "@t3tools/shared/projectScripts";
+import { TERMINAL_SIZE_MARK } from "@t3tools/shared/terminalModes";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 
 import * as Clock from "effect/Clock";
@@ -300,6 +301,8 @@ export const make = Effect.gen(function* () {
           return Effect.void;
         }
         if (event.type === "output") {
+          // A resize between the sentinel and the prompt is not the shell returning.
+          if (TERMINAL_SIZE_MARK.exec(event.data)?.[0] === event.data) return Effect.void;
           lineBuffer += event.data;
           // A bare carriage return is how installers redraw a progress line in
           // place; each redraw becomes a short line of its own instead of

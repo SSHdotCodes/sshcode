@@ -49,6 +49,7 @@ import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.t
 import { subscribeOrchestrationV2Thread } from "../ws.ts";
 import * as EventLogCompaction from "./EventLogCompaction.ts";
 import * as OrchestrationHttp from "./http.ts";
+import { OrchestratorProjectionError } from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
@@ -113,7 +114,9 @@ const management = Layer.unwrap(
       getThreadHistoryPage: (id, cursor, throughEntryId, conversationOnly) =>
         projections
           .getThreadHistoryPage(id, cursor, throughEntryId, conversationOnly)
-          .pipe(Effect.orDie),
+          .pipe(
+            Effect.mapError((cause) => new OrchestratorProjectionError({ threadId: id, cause })),
+          ),
       getThreadMediaPage: (id, cursor) =>
         projections.getThreadMediaPage(id, cursor).pipe(Effect.orDie),
       streamStoredEventsFrom: (input) =>
@@ -563,6 +566,9 @@ it.layer(TestLayer)("compact bounded snapshot transport", (it) => {
         const page = decodeHistoryPage(tablePage);
         assert.isAbove(page.items.length, 0);
         assert.deepStrictEqual(page, decodeHistoryPage(plainPage));
+        const missing = await get(`${history}&throughEntryId=gone&view=conversation&compactIds=1`);
+        assert.strictEqual(missing.status, 404);
+        assert.include(parseJson(await missing.text()), { reason: "history_target_not_found" });
         const media = await get(
           `/api/orchestration/threads/${encodeURIComponent(threadId)}/media?cursor=${encodeURIComponent(decoded.historyCursor!)}`,
         );

@@ -10,6 +10,7 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
+import { BOOT_SERVICE_LOG_FILE, trimServiceLog } from "./cloud/serviceLog.ts";
 import type {
   PendingServiceUpdate,
   ServiceLauncherChildMessage,
@@ -44,6 +45,9 @@ const TERMINATE_GRACE_MS = 5_000;
 // Keep SQLite startup and journaling from turning a full filesystem into a restart loop.
 const MIN_SERVICE_START_FREE_BYTES = 64 * 1024 ** 2;
 const DISK_SPACE_RETRY_MS = 30_000;
+// The desktop app leaves the home for a moment when it updates itself, and must find it free again.
+const STATE_DIR_LOOK_MS = 30_000;
+const STATE_DIR_FREE_LOOKS = 4;
 // Matches SERVER_EXIT_CODE_STATE_DIR_OWNED in contracts. The standalone
 // launcher stays independent of the Effect-backed contracts package.
 const STATE_DIR_OWNED_EXIT_CODE = 78;
@@ -79,6 +83,7 @@ const runtimeSpawnArguments = (paths: ReturnType<typeof runtimePaths>) => ({
 /** SQLite persists across the main file plus its WAL and shared-memory sidecars. */
 const DB_FILE_SUFFIXES = ["", "-wal", "-shm"] as const;
 const RESTORE_MARKER = ".restore-pending";
+const RESTORE_CONFLICT = "state-dir-owned-during-rollback";
 
 const databaseBackupDir = (baseDir: string, updateId: string) =>
   NodePath.join(baseDir, "runtime", "db-backup", updateId);
@@ -296,6 +301,32 @@ async function openDatabaseSnapshot(
   }
 }
 
+// A missing sidecar may mean either "there was none" or "the backup lost recent commits".
+// Record sizes with the snapshot so a restore can tell before touching any live file.
+const backupSizesPath = (directory: string) => NodePath.join(directory, "file-sizes.json");
+
+async function checkedBackupFiles(directory: string) {
+  const sizes = new Map<string, number>();
+  for (const suffix of DB_FILE_SUFFIXES) {
+    const file = databaseBackupFile(directory, suffix);
+    if (!(await pathExists(file))) continue;
+    const stat = await NodeFSP.lstat(file);
+    if (stat.isFile()) sizes.set(suffix, stat.size);
+  }
+  const record = backupSizesPath(directory);
+  // Older launchers wrote no record. Even those backups must have the database itself.
+  if (
+    !sizes.has("") ||
+    ((await pathExists(record)) &&
+      (await NodeFSP.readFile(record, "utf8")) !== JSON.stringify([...sizes]))
+  ) {
+    throw new Error(
+      `The database backup in ${directory} is incomplete. Repair it before restarting SSHCode.`,
+    );
+  }
+  return sizes;
+}
+
 /**
  * Snapshots the database once per update before the first trial. A completed
  * backup is never overwritten because a restarted launcher may be looking at
@@ -303,7 +334,10 @@ async function openDatabaseSnapshot(
  */
 async function backupDatabaseOnce(baseDir: string, pending: PendingServiceUpdate): Promise<void> {
   const backupDir = databaseBackupDir(baseDir, pending.id);
-  if (await pathExists(backupDir)) return;
+  if (await pathExists(backupDir)) {
+    await checkedBackupFiles(backupDir);
+    return;
+  }
 
   const stagingDir = `${backupDir}.staging`;
   await NodeFSP.rm(stagingDir, { recursive: true, force: true });
@@ -311,6 +345,7 @@ async function backupDatabaseOnce(baseDir: string, pending: PendingServiceUpdate
   try {
     // SQLite keeps -wal and -shm beside the resolved file, not beside a symlink to it.
     const dbPath = await NodeFSP.realpath(pending.dbPath);
+    const sizes = new Map<string, number>();
     const snapshot = await openDatabaseSnapshot(dbPath);
     try {
       for (const suffix of DB_FILE_SUFFIXES) {
@@ -324,10 +359,16 @@ async function backupDatabaseOnce(baseDir: string, pending: PendingServiceUpdate
           snapshot === undefined ? undefined : copyWithoutOpening,
         );
         await syncFile(destination);
+        sizes.set(suffix, (await NodeFSP.stat(destination)).size);
       }
     } finally {
       snapshot?.close();
     }
+    await NodeFSP.writeFile(backupSizesPath(stagingDir), JSON.stringify([...sizes]), {
+      flag: "wx",
+      mode: 0o600,
+      flush: true,
+    });
     await syncDirectory(stagingDir);
     await NodeFSP.rename(stagingDir, backupDir);
     await syncDirectory(NodePath.dirname(backupDir));
@@ -387,12 +428,10 @@ async function restoreTarget(path: string): Promise<string> {
 
 /** Restore is retryable after any process crash while the backup directory remains. */
 async function restoreDatabaseBackup(
-  baseDir: string,
+  backupDir: string,
   pending: PendingServiceUpdate,
 ): Promise<void> {
-  const backupDir = databaseBackupDir(baseDir, pending.id);
-  if (!(await pathExists(backupDir))) return;
-
+  const files = await checkedBackupFiles(backupDir);
   await markDatabaseRestorePending(backupDir);
   const directories = new Set([NodePath.dirname(pending.dbPath)]);
   // SQLite keeps -wal and -shm beside the resolved database file, not beside a symlink to it.
@@ -403,7 +442,7 @@ async function restoreDatabaseBackup(
       await NodeFSP.rm(`${pending.dbPath}${suffix}`, { force: true });
     }
     const source = databaseBackupFile(backupDir, suffix);
-    if (await pathExists(source)) {
+    if (files.has(suffix)) {
       // A clone replaces its destination, so restore into the file a symlinked
       // database resolves to and keep the link itself.
       const target = await restoreTarget(livePath);
@@ -513,6 +552,42 @@ async function terminateChild(
     await waitForExit(child);
   } finally {
     clearTimeout(force);
+  }
+}
+
+// Use the server's own lock through the last restore write. Looking once would leave
+// time for the desktop app to start between checking ownership and replacing the files.
+async function lockForRestore(baseDir: string) {
+  const { DatabaseSync } = await import("node:sqlite");
+  const lock = new DatabaseSync(NodePath.join(baseDir, "userdata", "server-owner.sqlite"));
+  try {
+    lock.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
+    return lock;
+  } catch (cause) {
+    lock.close();
+    if (cause instanceof Error && "errcode" in cause && cause.errcode === 5) return undefined;
+    throw cause;
+  }
+}
+
+/**
+ * Whether a server holds the lock described in serverOwnership.ts. Looking takes no lasting lock,
+ * so it cannot keep a server out. Only a sure answer counts: a server that starts looks for itself.
+ */
+async function stateDirOwned(baseDir: string): Promise<boolean> {
+  const { DatabaseSync } = await import("node:sqlite");
+  try {
+    const lock = new DatabaseSync(NodePath.join(baseDir, "userdata", "server-owner.sqlite"), {
+      readOnly: true,
+    });
+    try {
+      lock.exec("SELECT 1 FROM sqlite_schema");
+      return false;
+    } finally {
+      lock.close();
+    }
+  } catch (cause) {
+    return cause instanceof Error && "errcode" in cause && cause.errcode === 5;
   }
 }
 
@@ -699,7 +774,10 @@ export class Launcher {
     }
     const update = this.#state.update;
     if (update?.status !== "pending") {
-      if (update !== undefined) {
+      if (
+        update !== undefined &&
+        !(update.status === "failed" && update.reason === RESTORE_CONFLICT)
+      ) {
         await discardDatabaseBackup(this.#baseDir, update.id).catch(() => undefined);
       }
       await this.#startChild(this.#state.activeVersion, "active", update);
@@ -965,27 +1043,43 @@ export class Launcher {
 
   /**
    * Another server owns the SSHCode home. Exiting would make systemd or launchd
-   * start another refused server, so stay idle until stopped or restarted.
+   * start another refused server, so wait until that one has been gone for a while.
    * A pending update fails without restoring its backup: the other owner may
    * have written to the database since.
    */
-  async #idleWhileStateDirOwned(): Promise<void> {
+  async #idleWhileStateDirOwned(reason = "state-dir-owned"): Promise<void> {
     this.#clearTimer();
     const pending = this.#state.update;
     if (pending?.status === "pending") {
       const next: ServiceState = {
         ...this.#state,
         activeVersion: pending.fromVersion,
-        update: terminalUpdate({ pending, status: "failed", reason: "state-dir-owned" }),
+        update: terminalUpdate({ pending, status: "failed", reason }),
       };
       await writeServiceState(this.#statePath, next);
       this.#state = next;
-      await discardDatabaseBackup(this.#baseDir, pending.id).catch(() => undefined);
+      if (reason === RESTORE_CONFLICT) {
+        this.#log(
+          `[service-launcher] Another server took over before rollback. Kept the database backup in ${databaseBackupDir(this.#baseDir, pending.id)}.\n`,
+        );
+      } else {
+        await discardDatabaseBackup(this.#baseDir, pending.id).catch(() => undefined);
+      }
     }
-    // Signal listeners alone do not keep Node alive.
-    this.#timer = setInterval(() => {}, 2_147_483_647);
+    let freeLooks = 0;
+    this.#timer = setInterval(
+      () =>
+        this.#enqueue(async () => {
+          if (this.#child !== null || this.#stopping) return;
+          freeLooks = (await stateDirOwned(this.#baseDir)) ? 0 : freeLooks + 1;
+          if (freeLooks < STATE_DIR_FREE_LOOKS) return;
+          this.#clearTimer();
+          await this.#startChild(this.#state.activeVersion, "active", this.#state.update);
+        }),
+      STATE_DIR_LOOK_MS,
+    );
     this.#log(
-      "[service-launcher] Another SSHCode server owns this SSHCode home. Stop it, then restart this service.\n",
+      "[service-launcher] Another SSHCode server owns this SSHCode home. This service starts by itself two minutes after that one has stopped.\n",
     );
   }
 
@@ -1005,14 +1099,22 @@ export class Launcher {
       activeVersion: pending.fromVersion,
       update: outcome,
     };
+    let lock: Awaited<ReturnType<typeof lockForRestore>>;
     try {
       // Tried on a full disk too: it is often the trial that filled it, and this frees that again.
-      await restoreDatabaseBackup(this.#baseDir, pending);
+      const backupDir = databaseBackupDir(this.#baseDir, pending.id);
+      if (await pathExists(backupDir)) {
+        lock = await lockForRestore(this.#baseDir);
+        if (lock === undefined) return await this.#idleWhileStateDirOwned(RESTORE_CONFLICT);
+        await restoreDatabaseBackup(backupDir, pending);
+      }
       await writeServiceState(this.#statePath, next);
     } catch (cause) {
       if (await this.#deferForDiskSpace(() => this.#returnToPrevious(pending, status, reason)))
         return;
       throw cause;
+    } finally {
+      lock?.close();
     }
     this.#state = next;
     await discardDatabaseBackup(this.#baseDir, pending.id).catch(() => undefined);
@@ -1027,6 +1129,10 @@ export async function main(): Promise<void> {
   }
   // A failed stderr write (ENOSPC on a redirected log) is emitted asynchronously; without a listener it is fatal.
   process.stderr.on("error", () => undefined);
+  // Here too, since a server that keeps ending early never gets to its own daily look at the log.
+  await trimServiceLog(NodePath.join(baseDir, "userdata", "logs", BOOT_SERVICE_LOG_FILE)).catch(
+    () => undefined,
+  );
   const statePath = NodePath.join(baseDir, "runtime", SERVICE_STATE_FILE);
   const state = await readServiceState(statePath);
   await new Launcher(baseDir, state).run();

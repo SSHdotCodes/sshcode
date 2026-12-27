@@ -1,7 +1,11 @@
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { delegatedCompletionWakeDetail, resultsForNextTurn } from "./NotificationMailbox.ts";
+import {
+  delegatedCompletionWakeDetail,
+  readDelegatedFailureHandoff,
+  resultsForNextTurn,
+} from "./NotificationMailbox.ts";
 import { taskReference } from "./taskReference.ts";
 import { vi } from "vite-plus/test";
 import { assert, it } from "@effect/vitest";
@@ -16,6 +20,7 @@ import {
   NodeId,
   NonNegativeInt,
   type OrchestrationV2ProviderThread,
+  type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
   ProjectId,
   ProviderDriverKind,
@@ -31,6 +36,7 @@ import * as MonitorService from "../monitors/MonitorService.ts";
 import * as Queue from "effect/Queue";
 import * as Fiber from "effect/Fiber";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -60,6 +66,7 @@ import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import { closeUndoneTurnRequests } from "./undoneTurns.ts";
 import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
 import * as RuntimeLayer from "./runtimeLayer.ts";
@@ -1154,28 +1161,58 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
     }),
   );
 
-  it.effect("cancels a queued wake with its root and attempt once its last task is read", () =>
+  it.effect.each([
+    "its last task is read",
+    // It would set the agent to work on a subagent it has forgotten.
+    "the turn that started its task is undone",
+  ] as const)("cancels a queued wake with its root and attempt once %s", (cause) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const sink = yield* EventSink.EventSinkV2;
       const now = yield* DateTime.now;
-      const threadId = ThreadId.make("observed-delivery-queued");
-      const runId = RunId.make("observed-parent-queued");
-      const taskId = NodeId.make("observed-task-queued");
-      const wakeRunId = RunId.make("observed-wake-queued");
-      const wakeRootId = NodeId.make("observed-wake-root-queued");
-      const wakeAttemptId = RunAttemptId.make("observed-wake-attempt-queued");
+      const name = cause.replaceAll(" ", "-");
+      const threadId = ThreadId.make(`observed-delivery-${name}`);
+      const runId = RunId.make(`observed-parent-${name}`);
+      const taskId = NodeId.make(`observed-task-${name}`);
+      const wakeRunId = RunId.make(`observed-wake-${name}`);
+      const wakeRootId = NodeId.make(`observed-wake-root-${name}`);
+      const wakeAttemptId = RunAttemptId.make(`observed-wake-attempt-${name}`);
       const messageId = MessageId.make(`message:delegated-delivery:${threadId}`);
+      const undone = cause !== "its last task is read";
+      const keptRunId = RunId.make(`observed-kept-${name}`);
+      const earlierTaskId = NodeId.make(`observed-earlier-task-${name}`);
+      let undoEvents = 0;
       yield* seedParentWithTerminalTask({
         threadId,
         runId,
-        projectId: ProjectId.make("observed-project-queued"),
-        rootNodeId: NodeId.make("observed-root-queued"),
+        projectId: ProjectId.make(`observed-project-${name}`),
+        rootNodeId: NodeId.make(`observed-root-${name}`),
         taskId,
         deliveryState: "claimed",
-        deliveryTaskIds: [taskId],
+        // A result of an earlier turn's subagent waits in the same report.
+        deliveryTaskIds: undone ? [taskId, earlierTaskId] : [taskId],
         now,
       });
+      if (undone) {
+        const seeded = yield* orchestrator.getThreadProjection(threadId);
+        yield* sink.write({
+          commandId: reconcileCommandId(`observed-earlier-${name}`),
+          events: [
+            runEvent({ threadId, runId: keptRunId, ordinal: 3, status: "completed", now }),
+            {
+              id: EventId.make(`observed-earlier-task-${name}`),
+              type: "subagent.updated",
+              threadId,
+              runId: keptRunId,
+              nodeId: earlierTaskId,
+              driver,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: { ...seeded.subagents[0]!, id: earlierTaskId, runId: keptRunId },
+            },
+          ],
+        });
+      }
       const wake = runEvent({
         threadId,
         runId: wakeRunId,
@@ -1185,7 +1222,7 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
         userMessageId: messageId,
       });
       yield* sink.write({
-        commandId: reconcileCommandId("observed-delivery-queued"),
+        commandId: reconcileCommandId(`observed-delivery-${name}`),
         events: [
           {
             ...wake,
@@ -1198,7 +1235,7 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
             },
           },
           {
-            id: EventId.make("observed-wake-root-queued"),
+            id: EventId.make(`observed-wake-root-${name}`),
             type: "node.updated",
             threadId,
             runId: wakeRunId,
@@ -1223,7 +1260,7 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
             },
           },
           {
-            id: EventId.make("observed-wake-attempt-queued"),
+            id: EventId.make(`observed-wake-attempt-${name}`),
             type: "run-attempt.updated",
             threadId,
             runId: wakeRunId,
@@ -1234,7 +1271,7 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
               attemptOrdinal: 1,
               rootNodeId: wakeRootId,
               providerInstanceId: modelSelection.instanceId,
-              providerThreadId: ProviderThreadId.make("provider-thread:observed-delivery-queued"),
+              providerThreadId: ProviderThreadId.make(`provider-thread:observed-delivery-${name}`),
               providerTurnId: null,
               reason: "initial",
               status: "pending",
@@ -1243,7 +1280,7 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
             },
           },
           {
-            id: EventId.make("observed-message-queued"),
+            id: EventId.make(`observed-message-${name}`),
             type: "message.updated",
             threadId,
             runId: wakeRunId,
@@ -1266,15 +1303,47 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
           },
         ],
       });
-      yield* orchestrator.dispatch({
-        type: "delegated_task.completion-delivery.acknowledge",
-        commandId: CommandId.make("observe-delivery-queued"),
-        parentThreadId: threadId,
-        taskId,
-        observedByRunId: runId,
-      });
+      if (cause === "its last task is read")
+        yield* orchestrator.dispatch({
+          type: "delegated_task.completion-delivery.acknowledge",
+          commandId: CommandId.make(`observe-delivery-${name}`),
+          parentThreadId: threadId,
+          taskId,
+          observedByRunId: runId,
+        });
+      else
+        yield* sink.write({
+          commandId: CommandId.make(`undo-delivery-${name}`),
+          events: yield* ProjectionStore.ProjectionStoreV2.pipe(
+            Effect.flatMap((projections) =>
+              closeUndoneTurnRequests(projections, {
+                threadId,
+                runIds: new Set([runId]),
+                now,
+                eventId: () =>
+                  Effect.sync(() => EventId.make(`undo-delivery:${(undoEvents += 1)}`)),
+              }),
+            ),
+            Effect.provide(ProjectionStore.layer),
+          ),
+        });
       const after = yield* orchestrator.getThreadProjection(threadId);
       assert.equal(after.runs.find((run) => run.id === wakeRunId)?.status, "cancelled");
+      // Nor does one that was only about to be queued.
+      if (undone) {
+        assert.equal(
+          after.runs.find((run) => run.id === runId)?.delegatedCompletion?.disposition,
+          "disposed",
+        );
+        // The agent still knows the earlier subagent, so its result goes with the next message.
+        assert.deepEqual(
+          after.subagents.map((task) => [task.id, task.completionDelivery]),
+          [
+            [earlierTaskId, { state: "pending", observedByRunId: null, withNextTurn: true }],
+            [taskId, { state: "disposed", observedByRunId: null }],
+          ],
+        );
+      }
       assert.equal(after.nodes.find((node) => node.id === wakeRootId)?.status, "cancelled");
       assert.equal(
         after.attempts.find((attempt) => attempt.id === wakeAttemptId)?.status,
@@ -1713,7 +1782,8 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         const fail = (
           run: OrchestrationV2Run,
           minutes = 20,
-          failureClass: "usage_limit" = "usage_limit",
+          failureClass: "usage_limit" | "authentication_error" = "usage_limit",
+          more: ReadonlyArray<OrchestrationV2DomainEvent> = [],
         ) =>
           Effect.gen(function* () {
             const now = yield* DateTime.now;
@@ -1746,8 +1816,8 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
                     updatedAt: now,
                     failure: {
                       class: failureClass,
-                      resetAt,
-                      message: "Limited",
+                      ...(failureClass === "usage_limit" ? { resetAt } : {}),
+                      message: failureClass === "usage_limit" ? "Limited" : "Expired login",
                       code: null,
                       retryable: false,
                     },
@@ -1763,6 +1833,7 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
                   }),
                   payload: { ...run, status: "failed", completedAt: now },
                 },
+                ...more,
               ],
             });
             yield* orchestrator.recoverDelegatedTask(child.childThreadId);
@@ -1852,6 +1923,18 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
             ),
           );
         }),
+    );
+
+    it.effect("a signed-out subagent never tells its lead to continue on the same account", () =>
+      Effect.gen(function* () {
+        const task = yield* setup("signed-out");
+        yield* task.fail((yield* task.read()).runs[0]!, 0, "authentication_error");
+        const failed = (yield* task.parent()).subagents.find((row) => row.id === task.taskId)!;
+        assert.equal(failed.status, "failed");
+        assert.include(failed.result!, "switch the subagent's model");
+        assert.notInclude(failed.result!, "Continue this subagent with t3_thread_send.");
+        assert.include(readDelegatedFailureHandoff(failed.result!)?.failure, "Expired login");
+      }),
     );
 
     it.effect("does not arm a reset beyond a day", () =>
@@ -1985,6 +2068,80 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
           // A stopped subagent reports its end; its lead would wait for it for ever.
           if (action === "interrupt") assert.equal(ended?.status, "failed");
         }),
+    );
+
+    it.effect.each(["queued", "cancelled"] as const)(
+      "a message that is only %s does not end the pause",
+      (status) =>
+        Effect.gen(function* () {
+          const task = yield* setup(`unread-${status}`);
+          const run = (yield* task.read()).runs[0]!;
+          const runId = RunId.make(`unread-${status}`);
+          const now = yield* DateTime.now;
+          const event = {
+            threadId: task.childThreadId,
+            runId,
+            now,
+            ordinal: run.ordinal + 1,
+            status,
+          };
+          const resetAt = yield* task.fail(run, 20, "usage_limit", [
+            {
+              ...runEvent(event),
+              payload: {
+                ...run,
+                id: runId,
+                ordinal: event.ordinal,
+                status: event.status,
+                queuePosition: 1,
+                userMessageId: MessageId.make(`unread-${status}`),
+                requestedAt: now,
+                startedAt: null,
+                completedAt: null,
+              },
+            },
+          ]);
+          const paused = (yield* task.parent()).subagents.find(({ id }) => id === task.taskId);
+          assert.equal(paused?.status, "running");
+          assert.equal(paused?.usageLimitPause?.resetAt, resetAt);
+          const resumed = yield* task.resume(resetAt);
+          assert.isAbove(resumed.ordinal, event.ordinal);
+          assert.equal(resumed.delegatedLimitContinuationOfRunId, run.id);
+        }),
+    );
+
+    it.effect.each([
+      { name: "behind the current usage limit", minutes: 0 },
+      { name: "for a resume that is due, after a computer slept over the reset", minutes: 90 },
+    ])("a new subagent notice waits $name", ({ minutes }) =>
+      Effect.gen(function* () {
+        const task = yield* setup(`notice-while-paused-${minutes}`);
+        const run = yield* task.resume(yield* task.fail((yield* task.read()).runs[0]!));
+        const resetAt = yield* task.fail(run);
+        yield* TestClock.adjust(Duration.minutes(minutes));
+        const messageId = MessageId.make("waiting-question");
+        yield* task.orchestrator.dispatch({
+          type: "message.dispatch",
+          threadId: task.childThreadId,
+          commandId: CommandId.make(`notice-while-paused-${minutes}`),
+          messageId,
+          text: "Owner input needed.",
+          notification: {
+            source: { kind: "delegated_task", taskIds: [NodeId.make("below")] },
+            outcome: "updated",
+            summary: "Owner input needed.",
+          },
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+        });
+        const paused = yield* task.read();
+        assert.equal(paused.runs.find((r) => r.userMessageId === messageId)?.status, "queued");
+        assert.equal(paused.thread.limitRecovery?.runId, run.id);
+        const resumed = yield* task.resume(resetAt);
+        assert.equal(resumed.delegatedLimitContinuationOfRunId, run.id);
+      }),
     );
 
     it.effect("a lead that interrupts a child paused at its limit gets the task's end", () =>
@@ -2300,6 +2457,43 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
           assert.equal(task?.completionDelivery?.state, "acknowledged");
           assert.equal(task?.runId, spawnRunsByTask.get(index));
         }
+
+        // Another pair from two lead turns. The reports are saved but the batch write fails.
+        for (const index of [49, 50]) {
+          spawnRunsByTask.set(index, spawnRunsByTask.get(index - 3)!);
+          yield* syncTask(index, "running");
+          yield* syncTask(index, "completed");
+        }
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TEMP TRIGGER fail_batch BEFORE UPDATE ON orchestration_v2_projection_runs
+          WHEN json_array_length(NEW.payload_json, '$.delegatedCompletion.delivery.taskIds') > 1
+          BEGIN SELECT RAISE(ABORT, 'disk full'); END`;
+        const prior = turns.length;
+        yield* advanceTo(elapsed + 15).pipe(
+          Effect.ensuring(sql`DROP TRIGGER fail_batch`.pipe(Effect.orDie)),
+        );
+        assert.lengthOf(turns, prior);
+        yield* advanceTo(elapsed + 1);
+        assert.deepEqual(
+          turns.slice(prior).map(({ ids }) => ids),
+          [[taskAt(49).id, taskAt(50).id]],
+        );
+        yield* advanceTo(elapsed + 60);
+        assert.lengthOf(turns, prior + 1);
+
+        // A permanently removed lead has no saved batch to retry.
+        const { tracer, statements } = traceSqlStatements();
+        yield* syncTask(51, "running");
+        yield* syncTask(51, "completed").pipe(Effect.withTracer(tracer));
+        yield* sql`DELETE FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}`;
+        const leadReads = () =>
+          statements.filter((sql) => sql.includes("FROM orchestration_v2_projection_threads"));
+        statements.length = 0;
+        yield* advanceTo(elapsed + 15);
+        assert.isNotEmpty(leadReads(), "the batch found the missing lead");
+        statements.length = 0;
+        yield* advanceTo(elapsed + 180);
+        assert.isEmpty(leadReads(), "the timer stopped retrying the missing lead");
       }),
     );
 
@@ -3017,7 +3211,7 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         }),
     );
 
-    it.effect("recovers a reserved delivery without loading conversation history", () =>
+    it.effect("recovers a reserved delivery without loading unrelated history", () =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const sink = yield* EventSink.EventSinkV2;
@@ -3063,8 +3257,30 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
             ],
           });
         }
+        // An older build may not understand these records. Neither can own
+        // the reserved delivery or have carried a result for this chat.
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_runs
+            (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+          VALUES ('older-run', ${threadId}, 0, 'codex', 'completed', ${DateTime.formatIso(now)}, '{}')
+        `;
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_subagents
+            (subagent_id, thread_id, parent_node_id, provider, origin, status, updated_at, payload_json)
+          VALUES ('older-task', ${threadId}, 'older-root', 'codex', 'app_owned', 'completed',
+            ${DateTime.formatIso(now)}, '{"completionDelivery":{"state":"delivered"}}')
+        `;
         const { statements, tracer } = traceSqlStatements();
-        yield* orchestrator.recoverDelegatedTasks.pipe(Effect.withTracer(tracer));
+        yield* orchestrator.recoverDelegatedTasks.pipe(
+          Effect.withTracer(tracer),
+          Effect.ensuring(
+            Effect.gen(function* () {
+              yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'older-run'`;
+              yield* sql`DELETE FROM orchestration_v2_projection_subagents WHERE subagent_id = 'older-task'`;
+            }).pipe(Effect.orDie),
+          ),
+        );
         assert.isFalse(statements.some((query) => query.includes("MIN(ordinal)")));
         const messageReads = recoveryMessageReads(statements);
         assert.lengthOf(messageReads, 1);
@@ -6349,6 +6565,51 @@ it.layer(layerWithWakes)("delegated tasks whose wait ends without a run", (it) =
     }),
   );
 
+  // Its lead then heard nothing until the idle sweep, minutes later.
+  it.effect("settles a finished delegated turn when it called off its last remote child", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const now = yield* DateTime.now;
+      const task = yield* seedFinishedChild("late-remote-child", now);
+      const seed = yield* taskRow(task.threadId, task.taskId);
+      const remoteId = NodeId.make("task:remote-child");
+      const sync = (status: "running" | "cancelled") =>
+        orchestrator.dispatch({
+          type: "delegated_task.remote.sync",
+          commandId: CommandId.make(`command:remote-child:${status}`),
+          threadId: task.childThreadId,
+          task: {
+            ...seed!,
+            id: remoteId,
+            threadId: task.childThreadId,
+            runId: task.childRunId,
+            parentNodeId: NodeId.make("node:child-root"),
+            childThreadId: ThreadId.make("thread:remote-child"),
+            remote: { environmentId: EnvironmentId.make("env:other") },
+            completionWake: "always",
+            completionDelivery: undefined,
+            status,
+            completedAt: status === "cancelled" ? now : null,
+          },
+        });
+      yield* sync("running");
+      yield* orchestrator.recoverDelegatedTask(task.childThreadId, task.childRunId);
+      assert.equal((yield* taskRow(task.threadId, task.taskId))?.status, "running");
+      // Calling it off drops its wake first; its end arrives later from the other computer.
+      yield* orchestrator.dispatch({
+        type: "delegated_task.completion-delivery.dispose",
+        commandId: CommandId.make("command:remote-child:dispose"),
+        parentThreadId: task.childThreadId,
+        taskId: remoteId,
+      });
+      assert.equal((yield* taskRow(task.threadId, task.taskId))?.status, "running");
+      const settled = yield* settledEvent(task.taskId);
+      yield* sync("cancelled");
+      yield* Fiber.join(settled);
+      assert.equal((yield* taskRow(task.threadId, task.taskId))?.result, "Review: no blockers.");
+    }),
+  );
+
   it.effect(
     "checkpoint replay settles a missed child result without waiting for the idle sweep",
     () =>
@@ -6912,6 +7173,23 @@ it.layer(layerTest)("subagent adoption", (it) => {
       });
       return { from, to, working, finished, read };
     });
+
+  it.effect("offers all eligible siblings to a child whose own report has been read", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { from, working, read } = yield* seedAdoption("adopt-siblings");
+      const countFor = (child: ThreadId) =>
+        orchestrator
+          .subagentTakeoverSources(child)
+          .pipe(
+            Effect.map((sources) => sources.find((row) => row.threadId === from.threadId)?.count),
+          );
+      // Both the working child and the unread result are available to the finished child.
+      assert.equal(yield* countFor(read.childThreadId), 2);
+      // The working child cannot take itself over.
+      assert.equal(yield* countFor(working.childThreadId), 1);
+    }),
+  );
 
   it.effect("moves working tasks and unread results to another chat's live turn", () =>
     Effect.gen(function* () {
@@ -8528,6 +8806,102 @@ it.layer(layerTest)("subagent adoption", (it) => {
           sources.find((s) => s.threadId === ghost.threadId),
           "a chat whose only owed subagent has no child chat is listed as a takeover source",
         );
+      }),
+  );
+
+  it.effect(
+    "settles a finished nested subagent once its remaining live subagents are taken over",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const parentThreadId = ThreadId.make("thread:adopt-nested-settles-parent");
+        const projectId = ProjectId.make("project:adopt-nested-settles");
+        const parentRunId = RunId.make("run:adopt-nested-settles-parent");
+        const parentRootNodeId = NodeId.make("node:adopt-nested-settles-parent-root");
+        yield* seedParentWithTerminalTask({
+          threadId: parentThreadId,
+          projectId,
+          runId: parentRunId,
+          rootNodeId: parentRootNodeId,
+          taskId: NodeId.make("node:adopt-nested-settles-parent-own"),
+          deliveryState: "acknowledged",
+          now,
+        });
+        const nested = yield* seedRestartCancelledChild({
+          parentThreadId,
+          projectId,
+          parentRunId,
+          rootNodeId: parentRootNodeId,
+          name: "adopt-nested-settles-lead",
+          completionWake: "always",
+          continuationPending: false,
+          runStatus: "completed",
+          now,
+        });
+        const startGrandchild = (suffix: string) =>
+          Effect.gen(function* () {
+            const grandchild = yield* seedRestartCancelledChild({
+              parentThreadId: nested.childThreadId,
+              projectId,
+              parentRunId: nested.childRunId,
+              rootNodeId: NodeId.make("node:adopt-nested-settles-child-root"),
+              name: `adopt-nested-settles-${suffix}`,
+              completionWake: "always",
+              continuationPending: false,
+              runStatus: "completed",
+              now,
+            });
+            yield* eventSink.write({
+              commandId: reconcileCommandId(`adopt-nested-settles-${suffix}-running`),
+              events: [
+                runEvent({
+                  threadId: grandchild.childThreadId,
+                  runId: grandchild.childRunId,
+                  ordinal: 1,
+                  status: "running",
+                  now,
+                }),
+              ],
+            });
+            return grandchild;
+          });
+        const first = yield* startGrandchild("first");
+        const second = yield* startGrandchild("second");
+        const taskRow = (threadId: ThreadId, taskId: NodeId) =>
+          orchestrator
+            .getThreadProjection(threadId)
+            .pipe(Effect.map((p) => p.subagents.find((task) => task.id === taskId)));
+        yield* orchestrator.recoverDelegatedTasks;
+        assert.equal((yield* taskRow(parentThreadId, nested.taskId))?.status, "running");
+
+        // Taking over only one grandchild leaves the nested lead waiting on the other.
+        const partial = yield* orchestrator.adoptSubagents({
+          commandId: CommandId.make("command:adopt-nested-settles:first"),
+          threadId: parentThreadId,
+          fromThreadId: nested.childThreadId,
+          taskIds: [first.taskId],
+        });
+        assert.deepEqual(
+          partial.moved.map((task) => task.id),
+          [first.taskId],
+        );
+        assert.equal((yield* taskRow(parentThreadId, nested.taskId))?.status, "running");
+
+        // Taking over the last grandchild leaves the finished nested lead with nothing left to wait for.
+        const rest = yield* orchestrator.adoptSubagents({
+          commandId: CommandId.make("command:adopt-nested-settles:second"),
+          threadId: parentThreadId,
+          fromThreadId: nested.childThreadId,
+        });
+        assert.deepEqual(
+          rest.moved.map((task) => task.id),
+          [second.taskId],
+        );
+        assert.equal((yield* taskRow(parentThreadId, nested.taskId))?.status, "completed");
+        assert.equal((yield* taskRow(parentThreadId, first.taskId))?.status, "running");
+        assert.equal((yield* taskRow(parentThreadId, second.taskId))?.status, "running");
       }),
   );
 });

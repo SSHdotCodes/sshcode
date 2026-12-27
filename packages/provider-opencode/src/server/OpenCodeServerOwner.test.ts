@@ -2,8 +2,10 @@ import { it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Ref from "effect/Ref";
+import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 import { expect } from "vite-plus/test";
 
@@ -85,6 +87,43 @@ it.effect("shares concurrent borrowers and closes after the idle TTL", () =>
       }),
     ).pipe(Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, testRuntime.runtime));
   }).pipe(Effect.provide(TestClock.layer())),
+);
+
+it.effect("replacing an account keeps each borrowed server until its last chat leaves", () =>
+  Effect.gen(function* () {
+    const testRuntime = yield* makeRuntime;
+    const account = yield* Scope.fork(yield* Effect.scope);
+    const owner = yield* OpenCodeServerOwner.make({
+      binaryPath: "opencode",
+      directory: "/project",
+    }).pipe(
+      Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, testRuntime.runtime),
+      Effect.provideService(Scope.Scope, account),
+    );
+    const borrow = Effect.gen(function* () {
+      const ready = yield* Deferred.make<void>();
+      const chat = yield* owner
+        .withServer(() => Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never)))
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(ready);
+      return chat;
+    });
+    const older = yield* borrow;
+    yield* owner.retire;
+    const first = yield* borrow;
+    const second = yield* borrow;
+    expect(yield* Ref.get(testRuntime.starts)).toBe(2);
+    yield* Scope.close(account, Exit.void);
+    expect(yield* Ref.get(testRuntime.closes)).toBe(0);
+    yield* Fiber.interrupt(first);
+    expect(yield* Ref.get(testRuntime.closes)).toBe(0);
+    yield* Fiber.interrupt(older);
+    expect(yield* Ref.get(testRuntime.closes)).toBe(1);
+    yield* Fiber.interrupt(second);
+    expect(yield* Ref.get(testRuntime.closes)).toBe(2);
+    expect(yield* Effect.isFailure(owner.withServer(() => Effect.void))).toBe(true);
+    expect(yield* Ref.get(testRuntime.starts)).toBe(2);
+  }).pipe(Effect.scoped),
 );
 
 it.effect("retries a failed start and closes on owner scope shutdown", () =>

@@ -24,6 +24,7 @@ beforeEach(() => {
   useRightPanelStore.setState({
     byThreadKey: {},
     threadPanelVisibilityByThreadKey: {},
+    viewedSurfaceIdsByThreadKey: {},
     userActionRevisionByThreadKey: {},
     closeRevisionByThreadKey: {},
   });
@@ -42,6 +43,36 @@ describe("rightPanelStore", () => {
     expect(state.getUserActionRevision(refA)).toBe(revision);
     store.activateSurface(refA, "files");
     expect(useRightPanelStore.getState().getUserActionRevision(refA)).toBe(revision + 1);
+  });
+
+  it("goes back to the tab looked at before when the active one closes", () => {
+    const store = useRightPanelStore.getState();
+    const active = () =>
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA).activeSurfaceId;
+    store.open(refA, "diff");
+    store.openTerminal(refA, "term-1");
+    store.openFile(refA, "a.ts");
+    store.openFile(refA, "b.ts");
+    store.activateSurface(refA, "diff");
+    store.openFile(refA, "a.ts");
+    // Another chat's tabs do not mix in.
+    store.open(refB, "device");
+    store.closeSurface(refA, "file:a.ts");
+    expect(active()).toBe("diff");
+    // One in the background leaves without a trace.
+    store.closeSurface(refA, "file:b.ts");
+    store.closeSurface(refA, "diff");
+    expect(active()).toBe("terminal:term-1");
+
+    // A sign-in window that closes itself leads back to the page that opened it.
+    store.openBrowser(refA, "first");
+    store.openBrowser(refA, "app");
+    store.openBrowser(refA, "sign-in");
+    store.reconcileBrowserSurfaces(refA, ["first", "app"]);
+    expect(active()).toBe("browser:app");
+    store.openTerminal(refA, "term-2");
+    store.closeTerminal(refA, "terminal:term-2", "term-2");
+    expect(active()).toBe("browser:app");
   });
 
   it("records single and bulk tab closes, newest first", () => {

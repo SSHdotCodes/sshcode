@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import type * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import type * as AcpSchema from "effect-acp/compat";
@@ -10,6 +11,10 @@ import type {
   AcpAdapterV2SubagentUpdate,
 } from "@t3tools/provider-acp/server/adapter";
 import type { AcpToolCallState } from "@t3tools/provider-acp/server/runtimeModel";
+import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import { ownToolTitle } from "./ownToolTitles.ts";
+import { QWEN_END_TURN, QWEN_START_TURN, qwenGoalReport } from "./qwenGoal.ts";
 
 /**
  * Qwen Code's "Background shell … completed." lines, sent as agent text: when the work ends, and
@@ -26,6 +31,9 @@ const BackgroundNotice = Schema.Struct({
 const decodeBackgroundNotice = Schema.decodeUnknownOption(BackgroundNotice);
 
 const OwnTurn = Schema.Struct({ sessionId: Schema.String });
+
+/** What Qwen writes in place of its answer when the model gave none, after its own retries. */
+const OWN_TURN_ERROR = /^\[notification error\] (?:(\d{3}) )?(\S[\s\S]*)$/u;
 
 /** Both launches: `is_background`, and a command Qwen moved out of the way of a message. */
 const COMMAND_LAUNCHED = /^Background shell started\b|\bwas moved to the background as \S/u;
@@ -53,15 +61,48 @@ const AnswerLine = Schema.Struct({
 });
 const decodeAnswerLine = Schema.decodeUnknownOption(Schema.fromJsonString(AnswerLine));
 
+export function qwenSessionRoot(
+  environment: NodeJS.ProcessEnv | undefined,
+  path: Path.Path,
+): string | undefined {
+  // Qwen keeps its sessions apart from its settings when asked to.
+  const explicit = environment?.QWEN_RUNTIME_DIR?.trim() || environment?.QWEN_HOME?.trim();
+  if (explicit) return path.isAbsolute(explicit) ? path.join(explicit, "projects") : undefined;
+  const home = environment?.HOME?.trim();
+  return home && path.isAbsolute(home) ? path.join(home, ".qwen", "projects") : undefined;
+}
+
 /**
  * A background subagent's answer: the last message in its own session file, which Qwen names at
  * launch. Its end is reported without it.
  */
-const readAnswer = (fileSystem: FileSystem.FileSystem, file: string) =>
+const readAnswer = (
+  fileSystem: FileSystem.FileSystem,
+  path: Path.Path,
+  sessionRoot: string | undefined,
+  file: string,
+) =>
   Effect.gen(function* () {
-    const { size } = yield* fileSystem.stat(file);
+    if (
+      sessionRoot === undefined ||
+      !path.isAbsolute(sessionRoot) ||
+      !path.isAbsolute(file) ||
+      file.includes("\0")
+    ) {
+      return null;
+    }
+    if (Option.isSome(yield* fileSystem.readLink(file).pipe(Effect.option))) return null;
+    const realRoot = yield* fileSystem.realPath(sessionRoot);
+    const realFile = yield* fileSystem.realPath(file);
+    const prefix = realRoot === "/" ? "/" : `${realRoot}/`;
+    if (!realFile.startsWith(prefix) || realFile === realRoot) return null;
+    const info = yield* fileSystem.stat(realFile);
+    if (info.type !== "File") return null;
     const end = yield* fileSystem
-      .stream(file, { offset: Math.max(0, Number(size) - ANSWER_READ_BYTES) })
+      .stream(realFile, {
+        offset: Math.max(0, Number(info.size) - ANSWER_READ_BYTES),
+        bytesToRead: ANSWER_READ_BYTES,
+      })
       .pipe(Stream.decodeText(), Stream.mkString);
     const answer = Option.firstSomeOf(
       end
@@ -104,6 +145,38 @@ function extractQwenSubagentUpdate(tool: AcpToolCallState): AcpAdapterV2Subagent
           : "running",
     result: text(output?.result) ?? null,
   };
+}
+
+/**
+ * What a Qwen tool returned. Its raw output is the line Qwen's own window shows, such as "Found 1
+ * match" or nothing at all for a file, and the content is what the model got.
+ */
+function qwenToolOutput({ rawOutput, content }: AcpToolCallState["data"], ownTool: boolean) {
+  if (typeof rawOutput === "string")
+    return Array.isArray(content) && content.length > 0 && !(ownTool && rawOutput.trim())
+      ? undefined
+      : rawOutput;
+  const result = record(rawOutput);
+  // The content wraps a command's output in lines for the model, also when it printed nothing.
+  if (result?.type === "shell_result")
+    return { stdout: result.output, stderr: result.error, exitCode: result.exitCode };
+  return result?.type === "ask_user_question_answers" ? result.text : rawOutput;
+}
+
+/**
+ * Qwen puts its display name before every title ("CronCreate: 0 9 * * *: …") and files some of its
+ * own tools under reading files.
+ */
+export function normalizeQwenToolCall(tool: AcpToolCallState): AcpToolCallState {
+  const name = text(record(tool.data.meta)?.toolName);
+  const title = name === undefined ? undefined : ownToolTitle(name, tool.data.rawInput);
+  const data: AcpToolCallState["data"] = {
+    ...tool.data,
+    rawOutput: qwenToolOutput(tool.data, title !== undefined),
+  };
+  return title === undefined
+    ? { ...tool, data }
+    : { ...tool, kind: "other", title, data: { ...data, name } };
 }
 
 const Compression = Schema.Struct({
@@ -155,9 +228,21 @@ const extractQwenPlanReview: NonNullable<AcpAdapterV2Flavor["extractPlanReview"]
  * a notice, and then answers it in a turn of its own, between `_qwencode/start_turn` and
  * `_qwencode/end_turn`.
  */
-export function makeQwenBackgroundWork(fileSystem: FileSystem.FileSystem) {
+export function makeQwenBackgroundWork(input: {
+  readonly fileSystem: FileSystem.FileSystem;
+  readonly path: Path.Path;
+  readonly sessionRoot: (runtime: AcpAdapterV2ExtensionContext["runtime"]) => string | undefined;
+}) {
+  const { fileSystem, path, sessionRoot } = input;
   const commands = new Set<string>();
   const answerFiles = new Map<string, string>();
+  let ownTurnError: string | undefined;
+  type Prompt = {
+    readonly sessionId: string;
+    held: boolean;
+    failure: OrchestrationV2ProviderFailure | undefined;
+  };
+  let prompt: Prompt | undefined;
 
   /** A launched command stays open until its real end, and the notices stay out of replies. */
   const normalizeSessionUpdate = (
@@ -184,6 +269,11 @@ export function makeQwenBackgroundWork(fileSystem: FileSystem.FileSystem) {
       return { ...notification, update: { ...update, status: "in_progress" } };
     }
     if (update.sessionUpdate !== "agent_message_chunk") return notification;
+    if (update.content.type === "text" && OWN_TURN_ERROR.test(update.content.text)) {
+      ownTurnError = update.content.text;
+      const content = { type: "text" as const, text: "Qwen Code could not answer." };
+      return { ...notification, update: { ...update, content } };
+    }
     const notice = Option.getOrUndefined(decodeBackgroundNotice(update._meta));
     if (notice === undefined) return notification;
     const { status, toolUseId } = notice.backgroundTask;
@@ -205,12 +295,41 @@ export function makeQwenBackgroundWork(fileSystem: FileSystem.FileSystem) {
   };
 
   const registerExtensions = (context: AcpAdapterV2ExtensionContext) => {
-    const ownTurn = (state: "running" | "idle") => (turn: typeof OwnTurn.Type) =>
-      context.reportForegroundWork({ sessionId: turn.sessionId, state, ownTurn: true });
+    const ownTurn =
+      (state: "running" | "idle", goal = false) =>
+      (turn: typeof OwnTurn.Type) =>
+        Effect.suspend(() => {
+          const [, code, message] = OWN_TURN_ERROR.exec(ownTurnError ?? "") ?? [];
+          ownTurnError = undefined;
+          const failure =
+            state === "idle" && message !== undefined
+              ? makeProviderFailure({ message, code, class: "provider_error" })
+              : undefined;
+          if (prompt?.sessionId === turn.sessionId) {
+            if (goal) prompt.held = true;
+            prompt.failure = failure;
+          }
+          return context.reportForegroundWork({
+            sessionId: turn.sessionId,
+            state,
+            ownTurn: true,
+            ...(failure === undefined ? {} : { failure }),
+          });
+        });
     return Effect.all(
       [
         context.runtime.handleSessionUpdate(({ sessionId, update }) => {
           if (update.sessionUpdate !== "agent_message_chunk") return Effect.void;
+          const goal = qwenGoalReport(update);
+          if (goal?.goal?.status === "active" && prompt?.sessionId === sessionId)
+            prompt.held = true;
+          if (goal !== undefined)
+            return Effect.andThen(
+              context.reportGoal({ sessionId, goal: goal.goal }),
+              goal.notice === undefined
+                ? Effect.void
+                : context.reportNotice({ sessionId, message: goal.notice }),
+            );
           const notice = Option.getOrUndefined(decodeBackgroundNotice(update._meta));
           const { kind, status, toolUseId } = notice?.backgroundTask ?? {};
           return notice?.source === "background_task_completed" &&
@@ -226,18 +345,20 @@ export function makeQwenBackgroundWork(fileSystem: FileSystem.FileSystem) {
                     status === "completed" || status === "cancelled" ? status : ("failed" as const),
                   result:
                     status === "completed" && file !== undefined
-                      ? yield* readAnswer(fileSystem, file)
+                      ? yield* readAnswer(fileSystem, path, sessionRoot(context.runtime), file)
                       : null,
                 });
               })
             : Effect.void;
         }),
         // Work that ended asks first, a goal only tells.
-        context.runtime.handleExtRequest("_qwencode/start_turn", OwnTurn, (turn) =>
+        context.runtime.handleExtRequest(QWEN_START_TURN, OwnTurn, (turn) =>
           Effect.as(ownTurn("running")(turn), {}),
         ),
-        context.runtime.handleExtNotification("_qwencode/start_turn", OwnTurn, ownTurn("running")),
-        context.runtime.handleExtNotification("_qwencode/end_turn", OwnTurn, ownTurn("idle")),
+        context.runtime.handleExtNotification(QWEN_START_TURN, OwnTurn, ownTurn("running", true)),
+        context.runtime.handleExtNotification(QWEN_END_TURN, OwnTurn, (turn) =>
+          Effect.andThen(context.endReply(turn), ownTurn("idle")(turn)),
+        ),
       ],
       { discard: true },
     );
@@ -249,7 +370,16 @@ export function makeQwenBackgroundWork(fileSystem: FileSystem.FileSystem) {
       enablePostSettleContinuation: true,
       announcesOwnTurns: true,
       wakeOnDetachedRequest: true,
+      // Foreground reports settle continuations. A user's held prompt takes its last round's outcome.
+      makePromptOutcomeWatcher: () => (sessionId) => {
+        const current: Prompt = { sessionId, held: false, failure: undefined };
+        prompt = current;
+        return Effect.succeed(({ stopReason }) =>
+          Effect.succeed(stopReason === "end_turn" && current.held ? current.failure : undefined),
+        );
+      },
       normalizeSessionUpdate,
+      normalizeToolCall: normalizeQwenToolCall,
       extractSubagentUpdate: extractQwenSubagentUpdate,
       extractPlanReview: extractQwenPlanReview,
       compactionReport: qwenCompactionReport,

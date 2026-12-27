@@ -92,10 +92,10 @@ type Receipt = { base: string; cleared: boolean; pending?: readonly string[] };
 const MAX_PENDING_WRITES = 256;
 // The empty fingerprint is a clear, such as that of a message being sent.
 const HASH_RE = /^(?:[a-f0-9]{64})?$/;
-function loadReceipts(port: SyncPort, key: string) {
+function loadReceipts(raw: string | null) {
   const result = new Map<string, Receipt>();
   try {
-    const parsed: unknown = JSON.parse(port.readReceipts(key) ?? "{}");
+    const parsed: unknown = JSON.parse(raw ?? "{}");
     if (parsed && typeof parsed === "object") {
       for (const [id, value] of Object.entries(parsed)) {
         if (id && value && typeof value.base === "string" && HASH_RE.test(value.base)) {
@@ -144,7 +144,14 @@ export const draftReceiptsKey = (environmentId: EnvironmentId) =>
 
 export function startDraftSync(port: SyncPort) {
   const key = draftReceiptsKey(port.environmentId);
-  const receipts = loadReceipts(port, key);
+  let saved: string | null = null;
+  try {
+    saved = port.readReceipts(key);
+  } catch {
+    // Without storage the in-memory comparison still works.
+  }
+  const receipts = loadReceipts(saved);
+  let stored = receipts;
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
   const sending = new Map<string, WriteDraft>();
   const retry = new Map<string, number>();
@@ -169,7 +176,18 @@ export function startDraftSync(port: SyncPort) {
       });
     else receipts.delete(id);
     try {
-      port.writeReceipts(key, JSON.stringify(Object.fromEntries(receipts)));
+      // Another tab may have sent a different chat's draft offline. Preserve its clear
+      // on disk without treating that tab's receipts as acknowledgements of our writes.
+      const latest = port.readReceipts(key);
+      if (latest !== saved) stored = loadReceipts(latest);
+      if (stored !== receipts) {
+        const receipt = receipts.get(id);
+        if (receipt) stored.set(id, receipt);
+        else stored.delete(id);
+      }
+      const next = JSON.stringify(Object.fromEntries(stored));
+      port.writeReceipts(key, next);
+      saved = next;
     } catch {
       /* Local composer persistence and the in-memory comparison still work. */
     }

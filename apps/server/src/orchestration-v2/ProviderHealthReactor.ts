@@ -174,12 +174,9 @@ export function providerHealthUpdate(
     : kind === "usage_limit"
       ? yearlessQuotaReset(item.failure.message, occurredAt)
       : undefined;
+  const hasReset = reportedReset !== undefined && reportedReset > occurredAt;
   const resetAt = DateTime.formatIso(
-    DateTime.makeUnsafe(
-      reportedReset !== undefined && reportedReset > occurredAt
-        ? reportedReset
-        : occurredAt + recheckMs,
-    ),
+    DateTime.makeUnsafe(hasReset ? reportedReset : occurredAt + recheckMs),
   );
   let modelIds: ReadonlyArray<string> | undefined;
   if (kind === "usage_limit" && context) {
@@ -213,6 +210,7 @@ export function providerHealthUpdate(
       message,
       occurredAt: DateTime.formatIso(event.occurredAt),
       resetAt,
+      ...(kind === "usage_limit" && !hasReset ? { resetIsRecheck: true as const } : {}),
       ...(modelIds === undefined
         ? {}
         : kind === "usage_limit"

@@ -4,7 +4,7 @@ import {
   useComposerDraftStore,
 } from "../../composerDraftStore";
 import {
-  type ComposerContextReference,
+  type ComposerInlineReference,
   ensureInlineContextReferences,
 } from "../../lib/composerContextReferences";
 
@@ -30,25 +30,20 @@ function promptOutsideComposer(input: LateInsertion): string | null {
 /** Route references that finish preparing asynchronously to the draft that accepted them. */
 export function insertAttachmentReferencesForDraft(
   input: LateInsertion & {
-    references: ReadonlyArray<ComposerContextReference>;
+    references: ReadonlyArray<ComposerInlineReference>;
+    /** Text pasted along with the files. */
+    text?: string | undefined;
     insertReferences: () => boolean;
   },
 ): boolean {
   const prompt = promptOutsideComposer(input);
   if (prompt === null) return input.insertReferences();
+  const words = [prompt.trimEnd(), input.text?.trimEnd()].filter(Boolean).join("\n\n");
   useComposerDraftStore
     .getState()
-    .setPrompt(input.target, ensureInlineContextReferences(prompt, input.references));
-  return true;
-}
-
-/** Adds `text` at the end of the draft it was made for, like the references above. */
-export function appendTextForDraft(
-  input: LateInsertion & { text: string; insertText: () => boolean },
-): boolean {
-  const prompt = promptOutsideComposer(input);
-  if (prompt === null) return input.insertText();
-  const gap = prompt.length > 0 && !/\s$/.test(prompt) ? " " : "";
-  useComposerDraftStore.getState().setPrompt(input.target, `${prompt}${gap}${input.text}`);
+    .setPrompt(
+      input.target,
+      ensureInlineContextReferences(input.text ? words : prompt, input.references),
+    );
   return true;
 }

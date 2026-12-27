@@ -8,6 +8,7 @@ import type {
   OrchestrationV2RunAttempt,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
+import { isSlashCommand } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { truncateWorkLabel } from "@t3tools/provider-core/server/notification";
 import { latestExecutedRun, runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { isProviderStartedTurn } from "./NotificationMailbox.ts";
@@ -325,13 +326,6 @@ export function isRestartNoteContinuation(
     restartContinuationNote(source, runs, providerTurns, attempts).work.length > 0
   );
 }
-
-/**
- * Whether a message is a slash command, which works only at the start of a prompt: /review or
- * /apps/web:deploy, but no path like /home/me/app.log:12.
- */
-export const isSlashCommand = (text: string) =>
-  /^\s*\/(?:[^\s/]+|\S+:[a-z][\w-]*)(?:\s|$)/i.test(text);
 
 /**
  * The messages nothing told once went along with: a command reaches the agent as typed, and the

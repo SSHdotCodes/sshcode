@@ -3,9 +3,9 @@ import * as NodePath from "node:path";
 import { assert, describe, it } from "@effect/vitest";
 
 import {
+  resolveDisableFeaturesSwitch,
   resolveEarlyLinuxElectronOptions,
   resolveEarlyLinuxPasswordStorePreference,
-  resolveLinuxDisableFeaturesSwitch,
 } from "./DesktopEarlyElectronStartup.ts";
 
 describe("DesktopEarlyElectronStartup", () => {
@@ -122,7 +122,7 @@ describe("DesktopEarlyElectronStartup", () => {
     assert.equal(preference, "gnome-libsecret");
   });
 
-  describe("resolveLinuxDisableFeaturesSwitch", () => {
+  describe("resolveDisableFeaturesSwitch", () => {
     const hyprland = { XDG_CURRENT_DESKTOP: "Hyprland", XDG_SESSION_TYPE: "wayland" };
     const releaseCommits: Record<string, string> = {
       "0.48.0": "5ee35f914f921e5696030698e74fb5566a804768",
@@ -144,6 +144,7 @@ describe("DesktopEarlyElectronStartup", () => {
           ...overrides,
         });
     const brokenHyprland = {
+      platform: "linux" as const,
       env: hyprland,
       ozonePlatform: "wayland",
       enableFeatures: null,
@@ -151,34 +152,53 @@ describe("DesktopEarlyElectronStartup", () => {
       readHyprctlVersionJson: hyprctlVersion("0.48.1"),
     };
 
+    it("disables WebRTC input volume adjustment on macOS without Linux-only flags", () => {
+      const macSession = {
+        ...brokenHyprland,
+        platform: "darwin" as const,
+        readHyprctlVersionJson: () => assert.fail("hyprctl should not run on macOS"),
+      };
+      assert.equal(resolveDisableFeaturesSwitch(macSession), "WebRtcAllowInputVolumeAdjustment");
+      assert.isNull(
+        resolveDisableFeaturesSwitch({
+          ...macSession,
+          enableFeatures: "WebRtcAllowInputVolumeAdjustment",
+        }),
+      );
+    });
+
     it.each(["0.48.0", "0.48.1", "0.49.0", "0.50.0", "0.50.1"])(
       "disables the color manager on Hyprland %s",
       (version) => {
         assert.equal(
-          resolveLinuxDisableFeaturesSwitch({
+          resolveDisableFeaturesSwitch({
             ...brokenHyprland,
             readHyprctlVersionJson: hyprctlVersion(version),
           }),
-          "WebAssemblyTrapHandler,WaylandWpColorManagerV1",
+          "WebRtcAllowInputVolumeAdjustment,WebAssemblyTrapHandler,WaylandWpColorManagerV1",
         );
       },
     );
 
-    it("turns the WebAssembly trap handler off on any Linux desktop", () => {
+    it("turns off input volume adjustment and the WebAssembly trap handler on any Linux desktop", () => {
       const desktop = {
         ...brokenHyprland,
         env: { XDG_CURRENT_DESKTOP: "GNOME" },
         ozonePlatform: "x11",
       };
-      assert.equal(resolveLinuxDisableFeaturesSwitch(desktop), "WebAssemblyTrapHandler");
+      assert.equal(
+        resolveDisableFeaturesSwitch(desktop),
+        "WebRtcAllowInputVolumeAdjustment,WebAssemblyTrapHandler",
+      );
       // Someone who set it themselves keeps their choice.
-      assert.isNull(
-        resolveLinuxDisableFeaturesSwitch({ ...desktop, enableFeatures: "WebAssemblyTrapHandler" }),
+      assert.equal(
+        resolveDisableFeaturesSwitch({ ...desktop, enableFeatures: "WebAssemblyTrapHandler" }),
+        "WebRtcAllowInputVolumeAdjustment",
       );
       assert.isNull(
-        resolveLinuxDisableFeaturesSwitch({
+        resolveDisableFeaturesSwitch({
           ...desktop,
-          disableFeatures: "WebAssemblyTrapHandler",
+          disableFeatures: "WebRtcAllowInputVolumeAdjustment,WebAssemblyTrapHandler",
         }),
       );
     });
@@ -191,18 +211,18 @@ describe("DesktopEarlyElectronStartup", () => {
       },
     ])("detects Hyprland via $label", ({ env }) => {
       assert.equal(
-        resolveLinuxDisableFeaturesSwitch({ ...brokenHyprland, env }),
-        "WebAssemblyTrapHandler,WaylandWpColorManagerV1",
+        resolveDisableFeaturesSwitch({ ...brokenHyprland, env }),
+        "WebRtcAllowInputVolumeAdjustment,WebAssemblyTrapHandler,WaylandWpColorManagerV1",
       );
     });
 
     it("keeps existing disabled features", () => {
       assert.equal(
-        resolveLinuxDisableFeaturesSwitch({
+        resolveDisableFeaturesSwitch({
           ...brokenHyprland,
           disableFeatures: "Vulkan,WaylandWpColorManagerV1Extra",
         }),
-        "Vulkan,WaylandWpColorManagerV1Extra,WebAssemblyTrapHandler,WaylandWpColorManagerV1",
+        "Vulkan,WaylandWpColorManagerV1Extra,WebRtcAllowInputVolumeAdjustment,WebAssemblyTrapHandler,WaylandWpColorManagerV1",
       );
     });
 
@@ -258,8 +278,8 @@ describe("DesktopEarlyElectronStartup", () => {
       },
     ])("preserves color management for $label", (overrides) => {
       assert.equal(
-        resolveLinuxDisableFeaturesSwitch({ ...brokenHyprland, ...overrides }),
-        "WebAssemblyTrapHandler",
+        resolveDisableFeaturesSwitch({ ...brokenHyprland, ...overrides }),
+        "WebRtcAllowInputVolumeAdjustment,WebAssemblyTrapHandler",
       );
     });
 
@@ -282,16 +302,17 @@ describe("DesktopEarlyElectronStartup", () => {
         enableFeatures: "*WaylandWpColorManagerV1<Study.Group:mode/strict",
       },
     ])("skips the Hyprland probe for $label", (overrides) => {
-      const value = resolveLinuxDisableFeaturesSwitch({
+      const value = resolveDisableFeaturesSwitch({
         ...brokenHyprland,
         ...overrides,
         readHyprctlVersionJson: () => assert.fail("hyprctl should not run"),
       });
-      // Only the trap handler is added: the color manager stays as the command line had it.
+      // Only the unconditional features are added: the color manager stays as the command line had it.
       assert.equal(
         value,
         [
           ...("disableFeatures" in overrides ? [overrides.disableFeatures] : []),
+          "WebRtcAllowInputVolumeAdjustment",
           "WebAssemblyTrapHandler",
         ].join(","),
       );

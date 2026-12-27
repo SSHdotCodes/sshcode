@@ -93,8 +93,8 @@ export class EventLogCursor extends Context.Service<
   {
     readonly get: Effect.Effect<EventLogCursorState>;
     /**
-     * Saves to memory, then to the file. `retainedFrom` only rises; raise it
-     * before deleting below it, so no replay starts in a range being trimmed.
+     * Publish the new floor only after saving it. A later sweep can delete
+     * events below the published floor without another save.
      */
     readonly save: (
       patch: Partial<EventLogCursorState>,
@@ -153,18 +153,19 @@ export const layerCursor = Layer.effect(
     const save = (patch: Partial<EventLogCursorState>) =>
       writes.withPermits(1)(
         Effect.gen(function* () {
-          state = {
+          const next = {
             through: patch.through ?? state.through,
             retainedFrom: Math.max(state.retainedFrom, patch.retainedFrom ?? 0),
             agedThrough: patch.agedThrough ?? state.agedThrough,
             shortenedThrough: patch.shortenedThrough ?? state.shortenedThrough,
           };
-          yield* fs.writeFileString(`${cursorPath}.tmp`, encodeCursor(state));
+          yield* fs.writeFileString(`${cursorPath}.tmp`, encodeCursor(next));
           // An empty file after a power cut would let windows resume in a range already trimmed.
           yield* Effect.scoped(
             Effect.flatMap(fs.open(`${cursorPath}.tmp`, { flag: "r+" }), (file) => file.sync),
           );
           yield* fs.rename(`${cursorPath}.tmp`, cursorPath);
+          state = next;
         }),
       );
     return EventLogCursor.of({ get: Effect.sync(() => state), save });

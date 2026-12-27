@@ -124,6 +124,14 @@ describe("shared Mac and iPhone defaults controls", () => {
     expect(controls.warnings).toHaveLength(3);
     expect(controls.warnings[0]).toContain("retired");
   });
+  it("sends Fast off to a reused session without overriding an explicit Fast choice", () => {
+    const fast = { type: "boolean" as const, id: "fast", label: "Fast", currentValue: false };
+    const explicit = [{ id: "fast", value: true }];
+    expect(withDefaultSelectOptions([fast], undefined)).toEqual([{ id: "fast", value: false }]);
+    expect(withDefaultSelectOptions([fast], explicit)).toEqual(explicit);
+    expect(withDefaultSelectOptions([{ ...fast, currentValue: true }], undefined)).toEqual([]);
+  });
+
   it("does not reapply omitted effort, preserving explicit choices and leaving booleans alone", () => {
     const descriptors = provider.models[0]!.capabilities!.optionDescriptors!;
     expect(withDefaultSelectOptions(descriptors, undefined)).toEqual([]);

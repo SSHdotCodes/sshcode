@@ -11,7 +11,7 @@ const add = vi.fn();
 
 function Field() {
   const [value, setValue] = useState("");
-  return <NoteAddField value={value} disabled={false} onChange={setValue} onAdd={add} />;
+  return <NoteAddField value={value} disabled={false} canAdd onChange={setValue} onAdd={add} />;
 }
 
 function input() {

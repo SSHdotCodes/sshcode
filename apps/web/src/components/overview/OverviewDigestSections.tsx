@@ -1,3 +1,4 @@
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { useNavigate } from "@tanstack/react-router";
 import {
   overviewJob,
@@ -15,6 +16,7 @@ import * as DateTime from "effect/DateTime";
 import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
 import { type ReactNode, useMemo, useState } from "react";
 
+import { useUiStateStore } from "../../uiStateStore";
 import { useNowSecond } from "../../hooks/useNowSecond";
 import { usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { toastCommandFailure } from "../../state/commandFailureToast";
@@ -65,6 +67,7 @@ export function OverviewStateMark(props: {
 export const OVERVIEW_LIST_CLASS = "-mx-3 divide-y divide-border/60";
 
 export function OverviewDigestSection(props: {
+  readonly initiallyShowAll?: boolean;
   readonly title: "Recently finished" | "In progress";
   readonly rows: ReadonlyArray<OverviewScopedRow>;
   readonly now: number;
@@ -73,7 +76,7 @@ export function OverviewDigestSection(props: {
   readonly namesComputers: boolean;
 }) {
   const { title, rows, now, since, opened, namesComputers } = props;
-  const [showAll, setShowAll] = useState(false);
+  const [showAll, setShowAll] = useState(props.initiallyShowAll ?? false);
   const hidden = usePrivacyMode();
   const projects = useProjects();
   // Many chats at work read as a table: one line each, under the project they belong to.
@@ -97,7 +100,11 @@ export function OverviewDigestSection(props: {
   if (dense) {
     return (
       <section aria-label={title} className="flex flex-col gap-1">
-        <h2 className="text-sm font-medium text-muted-foreground">
+        <h2
+          tabIndex={-1}
+          data-overview-jump="working"
+          className="scroll-mt-14 text-sm font-medium text-muted-foreground"
+        >
           {title}
           <span className="ml-1.5 font-normal">{rows.length}</span>
         </h2>
@@ -131,8 +138,18 @@ export function OverviewDigestSection(props: {
   }
   const limited = rows.length > OVERVIEW_FINISHED_LIMIT && !showAll;
   return (
-    <section aria-label={title} className="flex flex-col gap-1">
-      <h2 className="text-sm font-medium text-muted-foreground">{title}</h2>
+    <section
+      aria-label={title}
+      data-overview-all-results={title === "Recently finished" && showAll ? "" : undefined}
+      className="flex flex-col gap-1"
+    >
+      <h2
+        tabIndex={-1}
+        data-overview-jump={title === "In progress" ? "working" : "finished"}
+        className="scroll-mt-14 text-sm font-medium text-muted-foreground"
+      >
+        {title}
+      </h2>
       <ul className={OVERVIEW_LIST_CLASS}>
         {(limited ? rows.slice(0, OVERVIEW_FINISHED_LIMIT) : rows).map((row, index) => (
           <OverviewJob
@@ -208,6 +225,11 @@ function OverviewJob({
     : undefined;
   const reportedAt = overviewReportAt(row, history);
   const minute = useNowSecond(working, (ms) => overviewMinute(ms, row.at, reportedAt));
+  const localLastVisitedAt = useUiStateStore((state) =>
+    shell.lastVisitedAt === undefined
+      ? state.threadLastVisitedAtById[scopedThreadKey(scopeThreadRef(environmentId, shell.id))]
+      : undefined,
+  );
   const job = overviewJob(
     row,
     working,
@@ -216,6 +238,7 @@ function OverviewJob({
     hidden,
     machine,
     history,
+    localLastVisitedAt,
   );
   const title = privacyLabel(hidden, "Chat", shell.id, shell.title);
   const footer = job.source !== "" || job.expandable;
@@ -231,6 +254,7 @@ function OverviewJob({
       </ol>
     ) : null;
   if (dense) {
+    const computer = machine && privacyLabel(hidden, "Computer", environmentId, machine);
     return (
       <li className="min-w-0 px-3">
         <div className="flex h-9 min-w-0 items-center gap-1 text-sm">
@@ -242,7 +266,12 @@ function OverviewJob({
             <span aria-hidden className="flex w-3.5 shrink-0 justify-center">
               <span className="size-2 rounded-full bg-info-foreground" />
             </span>
-            <span className="w-[45%] shrink-0 truncate font-medium group-hover/open:underline group-hover/open:underline-offset-4">
+            <span
+              className={cn(
+                "shrink-0 truncate font-medium group-hover/open:underline group-hover/open:underline-offset-4",
+                computer ? "w-[38%]" : "w-[45%]",
+              )}
+            >
               {title}
             </span>
             <span
@@ -254,6 +283,11 @@ function OverviewJob({
               {/* What the list already knows, so forty rows ask the server for nothing. */}
               {job.current || job.excerpt || (hidden ? null : row.detail)}
             </span>
+            {computer ? (
+              <span className="w-[14%] shrink-0 truncate text-right text-xs text-muted-foreground">
+                {computer}
+              </span>
+            ) : null}
             <span className="w-12 shrink-0 text-end text-xs tabular-nums text-muted-foreground">
               {job.time}
             </span>

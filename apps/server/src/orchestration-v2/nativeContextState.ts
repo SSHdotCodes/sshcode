@@ -62,14 +62,23 @@ export function nativeContextState(input: {
       run.promptRecoveryOfRunId === undefined ? [] : [[run.id, run.promptRecoveryOfRunId] as const],
     ),
   );
+  const carriedRequestByRun = new Map(
+    projection.runs.flatMap((run) =>
+      run.carriesRequestOfRunId === undefined ? [] : [[run.id, run.carriesRequestOfRunId] as const],
+    ),
+  );
+  /** Requests this session has in the words of a retry, not as their own message. */
+  const carriedRunIds = new Set<OrchestrationV2Run["id"]>();
   const nativeInputRunIds = new Set<OrchestrationV2Run["id"]>();
   const legacyInputRunIds = new Set<OrchestrationV2Run["id"]>();
   const recoveredPromptRunIds = new Set<OrchestrationV2Run["id"]>();
   for (const attempt of acceptedAttempts) {
     if (attempt.nativeThreadId !== undefined && attempt.nativeThreadId !== nativeThreadId) continue;
-    const recovered =
-      attempt.reason === "steering_restart" ? undefined : recoverySourceByRun.get(attempt.runId);
+    const steering = attempt.reason === "steering_restart";
+    const recovered = steering ? undefined : recoverySourceByRun.get(attempt.runId);
     if (recovered !== undefined) recoveredPromptRunIds.add(recovered);
+    const carried = steering ? undefined : carriedRequestByRun.get(attempt.runId);
+    if (carried !== undefined) carriedRunIds.add(carried);
     const inputRuns = attempt.nativeThreadId === undefined ? legacyInputRunIds : nativeInputRunIds;
     inputRuns.add(recovered ?? attempt.runId);
   }
@@ -78,6 +87,10 @@ export function nativeContextState(input: {
       .filter((attempt) => attempt.reason === "steering_restart")
       .map((attempt) => attempt.id),
   );
+  const steered = (source: OrchestrationV2Run) =>
+    source.activeAttemptId !== null && steeringAttemptIds.has(source.activeAttemptId);
+  const carriedNow = steered(run) ? undefined : run.carriesRequestOfRunId;
+  if (carriedNow !== undefined) carriedRunIds.add(carriedNow);
   const legacyRecoveredRunIds = new Set(
     projection.runs
       .filter(
@@ -96,20 +109,27 @@ export function nativeContextState(input: {
   // A restart cancels a turn it cut off and starts it again in a later run. When
   // that run got nothing through either, or was taken back, the message is only in the first.
   const startedAgainRunIds = new Set<OrchestrationV2Run["id"]>();
+  // What a dropped prompt brought along was not told, even when its request is told another way.
+  const untoldRunIds = new Set<OrchestrationV2Run["id"]>();
   const missedRuns = projection.runs
     .toReversed()
     .filter((source) => {
-      const missed =
+      const dropped =
         source.ordinal < run.ordinal &&
         source.providerThreadId === providerThread.id &&
         source.id !== input.recoveringPromptOfRunId &&
-        (source.promptRecoveryOfRunId === undefined ||
-          (source.activeAttemptId !== null && steeringAttemptIds.has(source.activeAttemptId))) &&
+        (source.promptRecoveryOfRunId === undefined || steered(source)) &&
         (source.status === "failed" ||
           source.status === "interrupted" ||
           (source.status === "cancelled" && startedAgainRunIds.has(source.id))) &&
         !deliveredAttemptIds.has(source.activeAttemptId) &&
         !recoveredPromptRunIds.has(source.id);
+      if (dropped) untoldRunIds.add(source.id);
+      // A retry that carried a request has no words of its own: the request stands in its run.
+      const missed =
+        dropped &&
+        !carriedRunIds.has(source.id) &&
+        (source.carriesRequestOfRunId === undefined || steered(source));
       if (
         (missed || source.status === "rolled_back") &&
         source.restartContinuationOfRunId !== undefined
@@ -126,6 +146,9 @@ export function nativeContextState(input: {
       ? items.reduce((sum, item) => {
           if (
             item.runId === run.id ||
+            (item.runId !== null &&
+              carriedRunIds.has(item.runId) &&
+              !nativeInputRunIds.has(item.runId)) ||
             (item.runId !== null && rolledBackRunIds.has(item.runId)) ||
             (item.runId !== null &&
               !deliveredItemIds.has(item.id) &&
@@ -163,6 +186,7 @@ export function nativeContextState(input: {
     legacyInputRunIds,
     missedRuns,
     missedRunIds,
+    untoldRunIds,
     estimateHistory,
   };
 }

@@ -21,6 +21,7 @@ import {
   isThemeColor,
   parseThemeFile,
   removeCustomTheme,
+  storedThemesMatch,
   updateThemeColorFamily,
   updateCustomTheme,
   type ThemeAppearance,
@@ -392,9 +393,11 @@ export function ThemeEditorPanel({
   // colors for a frame.
   const [isDraftSeeded, setIsDraftSeeded] = useState(false);
   const previousOpenRef = useRef(false);
+  const openedTheme = useRef(editingTheme);
 
   useEffect(() => {
     if (open && !previousOpenRef.current) {
+      openedTheme.current = editingTheme;
       // Editing works on the theme itself; creating starts from the theme
       // that is currently in use, so tuning what you already run is an edit
       // away instead of a rebuild from the defaults.
@@ -833,6 +836,10 @@ export function ThemeEditorPanel({
       let mergedAppearance: ThemeAppearance | null = null;
       let retiredTheme: ThemeDefinition | null = null;
       if (editingTheme && mergeTarget) {
+        if (!openedTheme.current || !storedThemesMatch([openedTheme.current, mergeTarget])) {
+          setError("This theme changed in another window. Reopen it before merging.");
+          return;
+        }
         // Renamed onto another installed theme: this theme's palettes fold
         // into it and the edited entry retires, so both cards become one.
         // Colliding palettes cannot merge — neither side should be silently
@@ -844,21 +851,24 @@ export function ThemeEditorPanel({
           return;
         }
         mergedAppearance = editedModes[0] ?? null;
-        savedTheme = updateCustomTheme({
-          ...parseThemeFile({
-            version: THEME_FILE_VERSION,
-            id: mergeTarget.id,
-            name: mergeTarget.label,
-            appearance: mergeTarget.appearance,
-            colors: mergeTarget.colors,
-            variants: {
-              ...mergeTarget.variants,
-              ...Object.fromEntries(editedModes.map((mode) => [mode, colorsForSave[mode]])),
-            },
-            ...(mergeTarget.managed === true && !isAdvanced ? { managed: true } : {}),
-          }),
-          ...(mergeTarget.collection ? { collection: mergeTarget.collection } : {}),
-        });
+        savedTheme = updateCustomTheme(
+          {
+            ...parseThemeFile({
+              version: THEME_FILE_VERSION,
+              id: mergeTarget.id,
+              name: mergeTarget.label,
+              appearance: mergeTarget.appearance,
+              colors: mergeTarget.colors,
+              variants: {
+                ...mergeTarget.variants,
+                ...Object.fromEntries(editedModes.map((mode) => [mode, colorsForSave[mode]])),
+              },
+              ...(mergeTarget.managed === true && !isAdvanced ? { managed: true } : {}),
+            }),
+            ...(mergeTarget.collection ? { collection: mergeTarget.collection } : {}),
+          },
+          mergeTarget,
+        );
         retiredTheme = editingTheme;
         try {
           removeCustomTheme(editingTheme.id);
@@ -874,22 +884,26 @@ export function ThemeEditorPanel({
           throw cause;
         }
       } else if (editingTheme) {
-        const baseAppearance = editingTheme.appearance;
+        const original = openedTheme.current ?? editingTheme;
+        const baseAppearance = original.appearance;
         const variantAppearance = baseAppearance === "light" ? "dark" : "light";
-        savedTheme = updateCustomTheme({
-          ...parseThemeFile({
-            version: THEME_FILE_VERSION,
-            id: editingTheme.id,
-            name,
-            appearance: baseAppearance,
-            colors: colorsForSave[baseAppearance],
-            ...(getThemeModes(editingTheme).length > 1
-              ? { variants: { [variantAppearance]: colorsForSave[variantAppearance] } }
-              : {}),
-            ...(isAdvanced ? {} : { managed: true }),
-          }),
-          ...(editingTheme.collection ? { collection: editingTheme.collection } : {}),
-        });
+        savedTheme = updateCustomTheme(
+          {
+            ...parseThemeFile({
+              version: THEME_FILE_VERSION,
+              id: editingTheme.id,
+              name,
+              appearance: baseAppearance,
+              colors: colorsForSave[baseAppearance],
+              ...(getThemeModes(original).length > 1
+                ? { variants: { [variantAppearance]: colorsForSave[variantAppearance] } }
+                : {}),
+              ...(isAdvanced ? {} : { managed: true }),
+            }),
+            ...(editingTheme.collection ? { collection: editingTheme.collection } : {}),
+          },
+          original,
+        );
       } else if (mergeTarget) {
         if (takenAppearances.includes(activeAppearance)) {
           setError(
@@ -902,21 +916,24 @@ export function ThemeEditorPanel({
         // survives when every palette in the theme came from the guided
         // editor.
         mergedAppearance = activeAppearance;
-        savedTheme = updateCustomTheme({
-          ...parseThemeFile({
-            version: THEME_FILE_VERSION,
-            id: mergeTarget.id,
-            name: mergeTarget.label,
-            appearance: mergeTarget.appearance,
-            colors: mergeTarget.colors,
-            variants: {
-              ...mergeTarget.variants,
-              [activeAppearance]: colorsForSave[activeAppearance],
-            },
-            ...(mergeTarget.managed === true && !isAdvanced ? { managed: true } : {}),
-          }),
-          ...(mergeTarget.collection ? { collection: mergeTarget.collection } : {}),
-        });
+        savedTheme = updateCustomTheme(
+          {
+            ...parseThemeFile({
+              version: THEME_FILE_VERSION,
+              id: mergeTarget.id,
+              name: mergeTarget.label,
+              appearance: mergeTarget.appearance,
+              colors: mergeTarget.colors,
+              variants: {
+                ...mergeTarget.variants,
+                [activeAppearance]: colorsForSave[activeAppearance],
+              },
+              ...(mergeTarget.managed === true && !isAdvanced ? { managed: true } : {}),
+            }),
+            ...(mergeTarget.collection ? { collection: mergeTarget.collection } : {}),
+          },
+          mergeTarget,
+        );
       } else {
         const otherAppearance = activeAppearance === "light" ? "dark" : "light";
         savedTheme = installCustomTheme(

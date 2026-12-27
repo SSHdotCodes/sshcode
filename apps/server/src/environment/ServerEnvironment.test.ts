@@ -246,6 +246,7 @@ it.layer(NodeServices.layer)("ServerEnvironmentLive", (it) => {
       const config = yield* makeServerConfig(baseDir);
       yield* fileSystem.makeDirectory(config.stateDir, { recursive: true });
       let stalled = false;
+      let enabled = true;
       yield* Effect.gen(function* () {
         const environment = yield* ServerEnvironment.ServerEnvironment;
         // Complete host discovery before advancing the clock for publishing.
@@ -257,6 +258,12 @@ it.layer(NodeServices.layer)("ServerEnvironmentLive", (it) => {
         const value = yield* Fiber.join(pending);
         expect(value.capabilities.repositoryIdentity).toBe(true);
         expect(value.capabilities.agentActivityPublishing).toBeUndefined();
+        // A stalled relay store cannot make a known opt-out indeterminate.
+        enabled = false;
+        const disabled = yield* environment.getDescriptor.pipe(Effect.forkChild);
+        yield* TestClock.adjust("1 second");
+        expect((yield* Fiber.join(disabled)).capabilities.agentActivityPublishing).toBe(false);
+        enabled = true;
         stalled = false;
         const recovered = yield* environment.getDescriptor;
         expect(recovered.capabilities.agentActivityPublishing).toBe(true);
@@ -266,15 +273,14 @@ it.layer(NodeServices.layer)("ServerEnvironmentLive", (it) => {
             Layer.provide(
               Layer.succeed(ServerSecretStore.ServerSecretStore, {
                 get: (name) =>
-                  Effect.suspend(() =>
-                    stalled
+                  Effect.suspend(() => {
+                    if (name === PUBLISH_AGENT_ACTIVITY_SECRET) {
+                      return Effect.succeedSome(new TextEncoder().encode(String(enabled)));
+                    }
+                    return stalled
                       ? Effect.never
-                      : Effect.succeedSome(
-                          new TextEncoder().encode(
-                            name === PUBLISH_AGENT_ACTIVITY_SECRET ? "true" : "configured",
-                          ),
-                        ),
-                  ),
+                      : Effect.succeedSome(new TextEncoder().encode("configured"));
+                  }),
                 set: () => Effect.void,
                 create: () => Effect.void,
                 getOrCreateRandom: () => Effect.succeed(new Uint8Array()),

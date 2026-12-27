@@ -16,8 +16,8 @@ import type {
 } from "@t3tools/provider-core/server/maintenance";
 import { npmTrustScript } from "@t3tools/provider-core/server/HarnessNpmTrust";
 import { verifyMacHarnessIdentity } from "./MacHarnessIdentity.ts";
-import { execFailure, stageMacSteering } from "./MacSteeringTrust.ts";
-import { HarnessTimeoutError, HarnessUpdateDeferredError } from "./HarnessRollout.ts";
+import { execFailure, GIT_FORMAT, stageMacSteering } from "./MacSteeringTrust.ts";
+import { HarnessTimeoutError } from "./HarnessRollout.ts";
 import { verifyStartup } from "./HarnessHandshake.ts";
 import { hermesLauncher, refreshHermesLauncher } from "./hermesLauncher.ts";
 import { macArtifact, macNpmStage } from "./MacHarnessArtifact.ts";
@@ -615,6 +615,7 @@ async function stageMac(
     TMPDIR: tmp,
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_CONFIG_NOSYSTEM: "1",
+    ...GIT_FORMAT,
     UV_NO_CONFIG: "1",
     SSL_CERT_FILE: "/etc/ssl/cert.pem",
     CI: "1",

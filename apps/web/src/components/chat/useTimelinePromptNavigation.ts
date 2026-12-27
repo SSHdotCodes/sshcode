@@ -12,6 +12,7 @@ export function useTimelinePromptNavigation({
   threadKey,
   pageKey,
   onManualNavigation,
+  scrollToRow,
   historyControls,
 }: {
   navigationRef: RefObject<TimelinePromptNavigation | null> | undefined;
@@ -20,6 +21,7 @@ export function useTimelinePromptNavigation({
   threadKey: string;
   pageKey: string;
   onManualNavigation: () => void;
+  scrollToRow?: ((item: TimelineMinimapItem) => void) | undefined;
   historyControls?:
     | {
         hasMoreHistory: boolean;
@@ -43,11 +45,15 @@ export function useTimelinePromptNavigation({
     (item: TimelineMinimapItem) => {
       onManualNavigation();
       // Snap keyboard jumps so another keypress starts from the new prompt.
-      void listRef.current?.scrollToIndex({
-        index: item.rowIndex,
-        animated: false,
-        viewOffset: CHAT_TIMELINE_ANCHOR_OFFSET,
-      });
+      if (scrollToRow) {
+        scrollToRow(item);
+      } else {
+        void listRef.current?.scrollToIndex({
+          index: item.rowIndex,
+          animated: false,
+          viewOffset: CHAT_TIMELINE_ANCHOR_OFFSET,
+        });
+      }
       const index = items.indexOf(item);
       const preview = item.userText?.replace(/\s+/g, " ").trim() || "User message";
       setAnnouncement((previous) => ({
@@ -56,7 +62,7 @@ export function useTimelinePromptNavigation({
         sequence: (previous?.sequence ?? 0) + 1,
       }));
     },
-    [items, listRef, onManualNavigation, threadKey],
+    [items, listRef, onManualNavigation, scrollToRow, threadKey],
   );
   const navigate = useCallback<TimelinePromptNavigation>(
     (direction) => {

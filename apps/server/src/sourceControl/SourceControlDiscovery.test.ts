@@ -1,15 +1,15 @@
 import { SourceControlProviderKind } from "@t3tools/contracts";
-import { assert, it } from "@effect/vitest";
+import { assert, expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import type * as Context from "effect/Context";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { ChildProcessSpawner } from "effect/process";
-import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 import { VcsProcessSpawnError } from "@t3tools/contracts";
 
 import * as ServerSettings from "../serverSettings.ts";
@@ -35,7 +35,6 @@ import * as GitCafeApi from "@t3tools/source-control-gitcafe/server/GitCafeApi";
 import * as GitCafeCredentials from "@t3tools/source-control-gitcafe/server/GitCafeCredentials";
 import * as GitCafeDriver from "@t3tools/source-control-gitcafe/server/driver";
 import * as ForgejoSourceControlProvider from "@t3tools/source-control-forgejo/server/ForgejoSourceControlProvider";
-import * as ForgejoPullRequestProvider from "@t3tools/source-control-forgejo/server/ForgejoPullRequestProvider";
 import * as BuiltInDrivers from "./builtInDrivers.ts";
 import * as SourceControlDiscovery from "./SourceControlDiscovery.ts";
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
@@ -111,7 +110,51 @@ const processOutput = (
 });
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
-const encodeJsonEffect = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+
+it.effect("a slow host does not hold up Git or start checks for unrelated tools", () => {
+  const started = Deferred.makeUnsafe<void>();
+  const release = Deferred.makeUnsafe<void>();
+  const github = SourceControlProviderKind.make("github");
+  const commands: string[] = [];
+  const layer = SourceControlDiscovery.layer.pipe(
+    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-source-control-scan-" })),
+    Layer.provide(
+      Layer.mock(VcsProcess.VcsProcess)({
+        run: ({ command }) =>
+          Effect.sync(() => {
+            commands.push(command);
+            return processOutput("git version 2.51.0");
+          }),
+      }),
+    ),
+    Layer.provide(
+      Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
+        discover: Effect.die("unexpected full scan"),
+        discoverProvider: () =>
+          Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.as(undefined),
+          ),
+      }),
+    ),
+    Layer.provide(NodeServices.layer),
+  );
+  return Effect.gen(function* () {
+    const discovery = yield* SourceControlDiscovery.SourceControlDiscovery;
+    const list = yield* discovery.scan({ probe: "list" });
+    expect(list.probes).toContainEqual({ vcs: "git" });
+    expect(list.probes).toContainEqual({ provider: github });
+    expect(commands).toEqual([]);
+    const host = yield* discovery.scan({ probe: { provider: github } }).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    const git = yield* discovery.scan({ probe: { vcs: "git" } });
+    expect(git.versionControlSystems.map((item) => item.kind)).toEqual(["git"]);
+    expect(commands).toEqual(["git"]);
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.join(host);
+    expect(yield* discovery.cached).toBeNull();
+  }).pipe(Effect.provide(layer));
+});
 
 it.effect("reports implemented tools separately from locally available executables", () => {
   let probes = 0;
@@ -184,8 +227,19 @@ it.effect("reports implemented tools separately from locally available executabl
     const before = probes;
     assert.equal(yield* discovery.cached, null);
     assert.equal(probes, before);
+    // A completed Settings scan also fills the snapshot read by other services.
+    const list = yield* discovery.scan({ probe: "list" });
+    for (const probe of list.probes!.toReversed()) {
+      assert.isNull(yield* discovery.cached);
+      yield* discovery.scan({ probe });
+    }
+    const snapshot = yield* discovery.cached;
+    assert.isNotNull(snapshot);
+    const afterScan = probes;
     const result = yield* discovery.discover;
     const after = probes;
+    assert.isAbove(after, afterScan);
+    assert.deepStrictEqual(snapshot, result);
     assert.isAbove(after, before);
     assert.deepStrictEqual(yield* discovery.cached, result);
     assert.equal(probes, after);

@@ -288,12 +288,13 @@ export function readLiveReport(options: LiveReportOptions = {}): LiveReport {
       return null;
     }
   };
+  // A row that grows keeps spare spaces at its end.
   const payload =
-    "CASE WHEN octet_length(payload_json)<=? THEN payload_json ELSE NULL END AS payload_json";
+    "CASE WHEN octet_length(rtrim(payload_json))<=? THEN payload_json ELSE NULL END AS payload_json";
   // Keep all rows in the bounded partition for cap detection. Only message
   // and tool rows can contribute to either of the item metrics.
   const itemPayload =
-    "CASE WHEN type IN ('assistant_message','dynamic_tool') AND octet_length(payload_json)<=? THEN payload_json ELSE NULL END AS payload_json";
+    "CASE WHEN type IN ('assistant_message','dynamic_tool') AND octet_length(rtrim(payload_json))<=? THEN payload_json ELSE NULL END AS payload_json";
   // The materialized inner LIMIT bounds *examined* rows even when time is not indexed.
   const partition = (spec: {
     name: string;

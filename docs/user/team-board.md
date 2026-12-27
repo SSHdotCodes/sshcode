@@ -18,7 +18,7 @@ SSHCode also watches what each subagent really changes. If two of them edit the 
 
 ## Reading and posting
 
-While a board has posts, a **Team board** pill sits above the composer of the lead chat, with the number of posts and overlaps. On iPhone it is part of the working pill.
+Once the team has posted, open the lead chat’s title menu and choose **Team board**. On iPhone, open it from the working pill.
 
 - **Posts** lists everything, newest first, each with its author, model and provider; clicking an author opens that chat. Filter by **Editing** (what each subagent is working on), **Questions**, **Overlaps** or **Direct**.
 - **Files** lists every file two or more subagents claimed or changed, who touched which lines, and whether their work will conflict when merged.

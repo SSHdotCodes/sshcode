@@ -119,7 +119,8 @@ const SECRET_REQUEST_FAILURE_MESSAGES = {
   not_found: "This secret request no longer exists.",
   already_answered: "This secret request was already answered.",
   thread_unavailable: "This chat is archived or removed. Reopen it before answering.",
-  settings_write_required: "Open this request in a private chat from a direct owner connection.",
+  settings_write_required:
+    "Open this chat in SSHCode on the computer itself, or on a phone you added. It cannot be answered from a shared chat.",
   store_failed: "Could not store the secret.",
   saved_key_unavailable:
     "That saved key was changed, removed or expired. Pick another one, or paste the key.",

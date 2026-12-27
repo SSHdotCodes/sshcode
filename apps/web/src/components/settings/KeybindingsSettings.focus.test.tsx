@@ -74,6 +74,22 @@ const labelled = (label: string) =>
 
 const COMMAND = "Queue: Send First Queued Message as Steer";
 
+it("keeps the command's menu label after choosing it for a new shortcut", async () => {
+  act(() => root.render(<KeybindingsSettingsPanel />));
+  const add = [...document.querySelectorAll("button")].find(
+    (button) => button.textContent === "Add keybinding",
+  )!;
+  act(() => add.click());
+  const trigger = labelled("Command");
+  expect(trigger.textContent).toBe("Command");
+  await act(async () => trigger.click());
+  const choice = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(
+    (item) => item.textContent === "Notes: Open",
+  )!;
+  await act(async () => choice.click());
+  expect(trigger.textContent).toBe("Notes: Open");
+});
+
 /** Starts changing that shortcut and presses Ctrl+Alt+Y in it. */
 function recordShortcut() {
   act(() => labelled(`Edit shortcut for ${COMMAND}:`).click());

@@ -71,10 +71,17 @@ export const LINKED_WEBHOOK_DENIED = "A linked chat cannot create webhook schedu
 /** For a call from a turn that is over, or that another account or model has taken over. */
 export const TURN_ENDED = "Your turn has ended, so this can't run now. Do it in your next turn.";
 
+/** A pasted message in the id field should not come back in the tool error. */
+export const missingChat = (id?: string) =>
+  new OrchestratorMcpFailure({
+    code: "thread_not_found",
+    message: `No ${id !== undefined && id.length <= 80 ? `chat "${id}"` : "such chat"}. Use a threadId from t3_thread_list or your own subagent's taskId.`,
+  });
+
 export const unavailable = () =>
   new OrchestratorMcpFailure({
     code: "orchestration_error",
-    message: "The operation could not be completed.",
+    message: "SSHCode could not do this. Check whether it took effect, then try once more.",
   });
 
 /** Decider string rejections are public; wrapped storage and hydration causes are not. */

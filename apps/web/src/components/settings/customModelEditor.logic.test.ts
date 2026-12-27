@@ -19,6 +19,38 @@ const draft = (overrides: Partial<CustomModelDraft>): CustomModelDraft => ({
 });
 
 describe("customModelEditor.logic", () => {
+  it("only saves the name or options changed since opening the model editor", () => {
+    const original = draftFromDefinition({ slug: "birch", name: "birch", capabilities: null });
+    const latest = {
+      slug: "birch",
+      name: "Amber",
+      capabilities: {
+        contextWindow: 64000,
+        optionDescriptors: [{ id: "fast", type: "boolean" as const, label: "Fast" }],
+      },
+    };
+    const opened = { original, latest };
+    expect(definitionFromDraft(original, opened)).toEqual(latest);
+    expect(definitionFromDraft({ ...original, name: "Maple" }, opened)).toEqual({
+      ...latest,
+      name: "Maple",
+    });
+    const changed = definitionFromDraft(
+      {
+        ...original,
+        descriptors: [{ key: "new", id: "quick", label: "Quick", type: "boolean", choices: [] }],
+      },
+      opened,
+    );
+    expect(changed).toEqual({
+      ...latest,
+      capabilities: {
+        contextWindow: 64000,
+        optionDescriptors: [{ id: "quick", type: "boolean", label: "Quick" }],
+      },
+    });
+  });
+
   it("keeps the context size and input types it has no control for", () => {
     const facts = { contextWindow: 200_000, imageInput: true };
     const optionDescriptors = [{ id: "fastMode", label: "Fast Mode", type: "boolean" as const }];

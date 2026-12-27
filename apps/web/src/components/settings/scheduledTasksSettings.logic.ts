@@ -15,14 +15,21 @@ import {
   type ServerSettings,
 } from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
-import { SCHEDULED_TASK_WEEKDAY_LABELS } from "@t3tools/client-runtime/scheduled-task-form";
+import {
+  intervalFromDraft,
+  intervalTimes,
+  scheduledTaskMerge,
+  SCHEDULED_TASK_WEEKDAY_LABELS,
+} from "@t3tools/client-runtime/scheduled-task-form";
 import { parseMaxDeliveryAge } from "@t3tools/client-runtime/scheduled-task-webhook";
 
 import {
   resolveProjectSettings,
   type LegacyProjectSettingsFields,
 } from "@t3tools/shared/projectSettings";
-import type { ProviderInstanceEntry } from "../../providerInstances";
+import { resolveSelectableModel } from "@t3tools/shared/model";
+import type { getCustomModelOptionsByInstance } from "../../modelSelection";
+import { isProviderInstancePickerReady, type ProviderInstanceEntry } from "../../providerInstances";
 
 import type { ResolvedSettingsScope } from "./settingsScope";
 import { formatClockTime, formatRelativeTime } from "../../timestampFormat";
@@ -53,12 +60,6 @@ export function scheduleLabel(
 ): string {
   if (schedule.type === "webhook") return "On webhook";
   if (schedule.type === "once") return `Once · ${onceLabel(schedule.runAt, timestampFormat)}`;
-  if (schedule.type === "interval") {
-    const minutes = schedule.everyMs / 60_000;
-    return Number.isInteger(minutes)
-      ? `Every ${minutes} min`
-      : `Every ${Math.round(schedule.everyMs / 1000)} sec`;
-  }
   const weekdays = schedule.weekdays ?? [];
   const days =
     weekdays.length === 0
@@ -66,12 +67,22 @@ export function scheduleLabel(
       : weekdays.length === 5 && weekdays.every((day) => day >= 1 && day <= 5)
         ? "Weekdays"
         : weekdays.map((day) => SCHEDULED_TASK_WEEKDAY_LABELS[day]).join(", ");
-  // The stored time is a wall-clock "HH:MM" on the task's own computer; only its look changes here.
-  const [hours, minutes] = schedule.timeOfDay.split(":").map(Number);
-  const time =
-    Number.isInteger(hours) && Number.isInteger(minutes)
+  // These times belong to the computer running the task. Format without converting zones.
+  const clock = (value: string) => {
+    const [hours, minutes] = value.split(":").map(Number);
+    return Number.isInteger(hours) && Number.isInteger(minutes)
       ? formatClockTime(new Date(2026, 0, 1, hours, minutes).getTime(), timestampFormat)
-      : schedule.timeOfDay;
+      : value;
+  };
+  if (schedule.type === "interval") {
+    const minutes = schedule.everyMs / 60_000;
+    const every = Number.isInteger(minutes)
+      ? `Every ${minutes} min`
+      : `Every ${Math.round(schedule.everyMs / 1000)} sec`;
+    const hours = schedule.hours?.split("-").map(clock).join("–");
+    return [every, weekdays.length ? days : null, hours].filter(Boolean).join(" · ");
+  }
+  const time = clock(schedule.timeOfDay);
   const here = nextRunAt === null ? time : formatClockTime(Date.parse(nextRunAt), timestampFormat);
   return here === time ? `${days} at ${time}` : `${days} at ${time} (${here} here)`;
 }
@@ -107,6 +118,13 @@ export function relativeLabel(value: string | null, nowMs = Date.now()): string 
   const hours = Math.round(minutes / 60);
   if (hours < 24) return `in ${hours}h`;
   return `in ${Math.round(hours / 24)}d`;
+}
+
+export function nextRunLabel(value: string | null, nowMs: number): string {
+  if (!value) return "Not scheduled";
+  const due = Date.parse(value);
+  if (due <= nowMs) return nowMs - due < 60_000 ? "Due now" : `Due ${relativeLabel(value, nowMs)}`;
+  return `Next run ${relativeLabel(value, nowMs)}`;
 }
 
 /**
@@ -153,8 +171,14 @@ export interface DraftState {
   readonly enabled: boolean;
   readonly scheduleMode: ScheduleMode;
   readonly intervalMinutes: string;
+  readonly intervalDays?: ReadonlySet<number> | undefined;
+  readonly limitHours?: boolean | undefined;
+  readonly intervalStart: string;
+  readonly intervalEnd: string;
   readonly timeOfDay: string;
+  readonly runMissed?: boolean | undefined;
   readonly onceAt: string;
+  readonly savedRunAt: string | null;
   readonly prepareWorkspace: boolean;
   readonly weekdays: ReadonlySet<number>;
   readonly projectId: string;
@@ -201,8 +225,10 @@ export function createEmptyDraft(projectId: string, now = Date.now()): DraftStat
     enabled: true,
     scheduleMode: "fixed",
     intervalMinutes: "15",
+    ...intervalTimes(),
     timeOfDay: "09:00",
     onceAt: scheduledMessageLocalDateTime(now + 3_600_000),
+    savedRunAt: null,
     prepareWorkspace: false,
     weekdays: new Set([1, 2, 3, 4, 5]),
     projectId,
@@ -240,7 +266,11 @@ export function createNewTaskDraft(projectId: string): DraftState {
 /** Null when the draft's time, date or age limit is invalid; the caller reports it and does not save. */
 export function scheduleFromDraft(draft: DraftState): ScheduledTaskUpsertSchedule | null {
   if (draft.scheduleMode === "once") {
-    const runAt = scheduledMessageInstant(draft.onceAt, 0);
+    // The minute picker loses seconds and cannot distinguish the two hours when clocks go back.
+    const runAt =
+      draft.savedRunAt && scheduledMessageLocalDateTime(draft.savedRunAt) === draft.onceAt
+        ? draft.savedRunAt
+        : scheduledMessageInstant(draft.onceAt, 0);
     return runAt === null
       ? null
       : { type: "once", runAt, ...(draft.prepareWorkspace ? { prepareWorkspace: true } : {}) };
@@ -262,22 +292,21 @@ export function scheduleFromDraft(draft: DraftState): ScheduledTaskUpsertSchedul
       maxDeliveryAgeMinutes,
     };
   }
-  if (draft.scheduleMode === "interval") {
-    const everyMs = Math.round(Number(draft.intervalMinutes) * 60_000);
-    return { type: "interval", everyMs };
-  }
+  if (draft.scheduleMode === "interval") return intervalFromDraft(draft);
   // The time field reads "" while it is empty or half typed.
   if (!draft.timeOfDay) return null;
   const selectedEveryDay = draft.weekdays.size === 0 || draft.weekdays.size === 7;
   return {
     type: "fixed_time",
     timeOfDay: draft.timeOfDay,
+    ...(draft.runMissed === undefined ? {} : { runMissed: draft.runMissed }),
     ...(selectedEveryDay ? {} : { weekdays: [...draft.weekdays].toSorted() }),
   };
 }
 
-export function taskToDraft(task: ScheduledTask): DraftState {
+export function taskToDraft(task: ScheduledTask, defaultOnceAt?: string): DraftState {
   const schedule = task.schedule;
+  const interval = schedule.type === "interval" ? schedule : undefined;
   const weekdays =
     schedule.type === "fixed_time" && schedule.weekdays && schedule.weekdays.length > 0
       ? new Set(schedule.weekdays)
@@ -297,11 +326,17 @@ export function taskToDraft(task: ScheduledTask): DraftState {
             : "fixed",
     intervalMinutes:
       schedule.type === "interval" ? String(Math.max(1, schedule.everyMs / 60_000)) : "15",
+    intervalDays: interval?.weekdays?.length ? new Set(interval.weekdays) : undefined,
+    limitHours: interval?.hours == null ? undefined : true,
+    ...intervalTimes(interval?.hours),
+    runMissed: schedule.type === "fixed_time" ? schedule.runMissed : undefined,
     // An agent can save "5:00"; the time field only shows "05:00".
     timeOfDay: schedule.type === "fixed_time" ? schedule.timeOfDay.padStart(5, "0") : "09:00",
-    onceAt: scheduledMessageLocalDateTime(
-      schedule.type === "once" ? schedule.runAt : Date.now() + 3_600_000,
-    ),
+    onceAt:
+      schedule.type === "once"
+        ? scheduledMessageLocalDateTime(schedule.runAt)
+        : (defaultOnceAt ?? scheduledMessageLocalDateTime(Date.now() + 3_600_000)),
+    savedRunAt: schedule.type === "once" ? schedule.runAt : null,
     prepareWorkspace: schedule.type === "once" && schedule.prepareWorkspace === true,
     weekdays,
     projectId: task.projectId,
@@ -338,11 +373,38 @@ export function taskToDraft(task: ScheduledTask): DraftState {
   };
 }
 
+/** The name and prompt can change independently. Keep the run settings together so two edits
+ * cannot combine into a schedule or destination neither window chose. Enabled has its own switch. */
+export function mergeTaskDraft(
+  base: DraftState,
+  local: DraftState,
+  incoming: DraftState,
+): DraftState | null {
+  // A saved task leaves out hour limits that are off, and all seven days.
+  const settings = ({
+    title: _title,
+    prompt: _prompt,
+    enabled: _enabled,
+    ...rest
+  }: DraftState) => ({
+    ...rest,
+    limitHours: rest.limitHours === true,
+    intervalDays: rest.intervalDays?.size === 7 ? undefined : rest.intervalDays,
+  });
+  const { field, conflicts } = scheduledTaskMerge(base, local, incoming);
+  const title = field("Name", (draft) => draft.title);
+  const prompt = field("Prompt", (draft) => draft.prompt);
+  const run = field("Run settings", settings);
+  if (conflicts.length) return null;
+  return { ...run, title, prompt, enabled: incoming.enabled };
+}
+
 /** A named account survives catalog changes and edits to unrelated schedule fields. */
 export function scheduledTaskModelSelection(
   settings: ServerSettings,
   project: (LegacyProjectSettingsFields & { readonly id: ProjectId }) | null,
   entries: readonly ProviderInstanceEntry[],
+  modelOptionsByInstance: ReturnType<typeof getCustomModelOptionsByInstance>,
   draft?: { readonly selection: ModelSelection; readonly accountPinned: boolean },
 ): ModelSelection | null {
   if (
@@ -352,30 +414,23 @@ export function scheduledTaskModelSelection(
   ) {
     return draft.selection;
   }
-  const available = entries.filter(
-    (entry) =>
-      entry.enabled &&
-      entry.installed &&
-      entry.isAvailable &&
-      entry.snapshot.auth.status !== "unauthenticated",
-  );
+  const available = entries.filter(isProviderInstancePickerReady).map((entry) => ({
+    entry,
+    models: (modelOptionsByInstance.get(entry.instanceId) ?? []).filter(
+      (model) => !model.isLegacy && !model.isUnavailable,
+    ),
+  }));
   const configured = resolveProjectSettings(settings, project?.id ?? null, project).settings
     .defaultModelSelection;
   for (const selection of [configured, settings.defaultModelSelection]) {
-    if (
-      selection &&
-      available.some(
-        (entry) =>
-          entry.instanceId === selection.instanceId &&
-          entry.models.find((model) => model.slug === selection.model)?.isLegacy !== true,
-      )
-    )
-      return selection;
+    if (!selection) continue;
+    const account = available.find(({ entry }) => entry.instanceId === selection.instanceId);
+    if (!account) continue;
+    const model = resolveSelectableModel(account.entry.driverKind, selection.model, account.models);
+    if (model) return model === selection.model ? selection : { ...selection, model };
   }
-  const models = available.flatMap((entry) =>
-    entry.models
-      .filter((model) => !model.isLegacy)
-      .map((model) => ({ instanceId: entry.instanceId, model })),
+  const models = available.flatMap(({ entry, models }) =>
+    models.map((model) => ({ instanceId: entry.instanceId, model })),
   );
   const fallback = models.find(({ model }) => model.isDefault) ?? models[0];
   return fallback ? { instanceId: fallback.instanceId, model: fallback.model.slug } : null;

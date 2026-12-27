@@ -17,7 +17,16 @@ import type {
 } from "@t3tools/contracts";
 
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
-import { scheduledTaskFormProblem } from "@t3tools/client-runtime/scheduled-task-form";
+import {
+  intervalFromDraft,
+  intervalTimes,
+  INTERVAL_LIMITS_UPDATE,
+  INVALID_INTERVAL_HOURS,
+  omitUnsupportedScheduleClears,
+  scheduledTaskFormProblem,
+  scheduledTaskHasWebhookSecret,
+  scheduledTaskMerge,
+} from "@t3tools/client-runtime/scheduled-task-form";
 import { parseMaxDeliveryAge } from "@t3tools/client-runtime/scheduled-task-webhook";
 import {
   resolveProjectSettings,
@@ -56,9 +65,15 @@ export type ScheduleDraft = {
   readonly mode: "fixed_time" | "interval" | "webhook" | "once";
   readonly timeOfDay: string;
   readonly onceAt: string;
+  readonly savedRunAt?: string;
   readonly prepareWorkspace: boolean;
   readonly weekdays: ReadonlyArray<number>;
   readonly intervalMinutes: string;
+  readonly intervalDays?: readonly number[];
+  readonly limitHours?: boolean;
+  readonly intervalStart: string;
+  readonly intervalEnd: string;
+  readonly runMissed?: boolean;
   /** A webhook signature check configured elsewhere; mobile keeps it but does not edit it. */
   readonly signature: ScheduledTaskWebhookSignature | null;
   /** Minutes as typed; empty runs every held request regardless of age. */
@@ -72,6 +87,7 @@ export const DEFAULT_SCHEDULE: ScheduleDraft = {
   prepareWorkspace: false,
   weekdays: [1, 2, 3, 4, 5],
   intervalMinutes: "15",
+  ...intervalTimes(),
   signature: null,
   maxDeliveryAgeMinutes: "",
 };
@@ -91,12 +107,14 @@ export function scheduleDraftForTask(task: Pick<ScheduledTask, "schedule">): Sch
         ...base,
         mode: "once",
         onceAt: scheduledMessageLocalDateTime(task.schedule.runAt),
+        savedRunAt: task.schedule.runAt,
         prepareWorkspace: task.schedule.prepareWorkspace === true,
       };
     case "fixed_time":
       return {
         ...base,
         timeOfDay: task.schedule.timeOfDay,
+        ...(task.schedule.runMissed === undefined ? {} : { runMissed: task.schedule.runMissed }),
         weekdays: task.schedule.weekdays?.length
           ? [...new Set(task.schedule.weekdays)].sort((a, b) => a - b)
           : [0, 1, 2, 3, 4, 5, 6],
@@ -105,6 +123,9 @@ export function scheduleDraftForTask(task: Pick<ScheduledTask, "schedule">): Sch
       return {
         ...base,
         mode: "interval",
+        ...(task.schedule.weekdays?.length ? { intervalDays: task.schedule.weekdays } : {}),
+        ...(task.schedule.hours ? { limitHours: true } : {}),
+        ...intervalTimes(task.schedule.hours),
         intervalMinutes: String(Math.max(1, task.schedule.everyMs / 60_000)),
       };
     case "webhook":
@@ -122,7 +143,10 @@ export function scheduleDraftForTask(task: Pick<ScheduledTask, "schedule">): Sch
 
 export function scheduleFromDraft(draft: ScheduleDraft): ScheduledTaskUpsertSchedule | null {
   if (draft.mode === "once") {
-    const runAt = scheduledMessageInstant(draft.onceAt, 0);
+    const runAt =
+      draft.savedRunAt && scheduledMessageLocalDateTime(draft.savedRunAt) === draft.onceAt
+        ? draft.savedRunAt
+        : scheduledMessageInstant(draft.onceAt, 0);
     return runAt === null
       ? null
       : { type: "once", runAt, ...(draft.prepareWorkspace ? { prepareWorkspace: true } : {}) };
@@ -145,10 +169,10 @@ export function scheduleFromDraft(draft: ScheduleDraft): ScheduledTaskUpsertSche
     };
   }
   if (draft.mode === "interval") {
-    const minutes = Number(draft.intervalMinutes);
-    // Undo floating-point noise from displaying existing millisecond intervals as minutes.
-    const everyMs = Math.round(minutes * 60_000);
-    return minutes >= 1 && Number.isSafeInteger(everyMs) ? { type: "interval", everyMs } : null;
+    const interval = intervalFromDraft(draft);
+    return interval && Number(draft.intervalMinutes) >= 1 && Number.isSafeInteger(interval.everyMs)
+      ? interval
+      : null;
   }
   const weekdays = [...new Set(draft.weekdays)].sort((a, b) => a - b);
   if (
@@ -161,6 +185,7 @@ export function scheduleFromDraft(draft: ScheduleDraft): ScheduledTaskUpsertSche
   return {
     type: "fixed_time",
     timeOfDay: draft.timeOfDay,
+    ...(draft.runMissed === undefined ? {} : { runMissed: draft.runMissed }),
     ...(weekdays.length === 7 ? {} : { weekdays }),
   };
 }
@@ -209,6 +234,13 @@ function draftSignature(draft: ScheduledTaskDraft): string {
     draft.schedule.prepareWorkspace,
     [...draft.schedule.weekdays].sort((a, b) => a - b),
     draft.schedule.intervalMinutes,
+    draft.schedule.runMissed === true,
+    draft.schedule.intervalDays?.length === 7
+      ? undefined
+      : draft.schedule.intervalDays && [...draft.schedule.intervalDays].sort((a, b) => a - b),
+    draft.schedule.limitHours === true,
+    draft.schedule.limitHours ? draft.schedule.intervalStart : null,
+    draft.schedule.limitHours ? draft.schedule.intervalEnd : null,
     draft.schedule.maxDeliveryAgeMinutes,
     draft.workspace,
     draft.baseRef,
@@ -279,19 +311,161 @@ export const scheduledTaskDraftEnabled = (
   live: Pick<ScheduledTask, "enabled"> | undefined,
 ): boolean => (draft.enabledChosen ? draft.enabled : (live?.enabled ?? draft.enabled));
 
+/** Omit unchanged limits on an edit so the computer keeps even a concurrent change. */
+function scheduleChanges(
+  schedule: ScheduledTaskUpsertSchedule,
+  before: ScheduledTask["schedule"] | undefined,
+): ScheduledTaskUpsertSchedule {
+  if (schedule.type === "interval" && before?.type === "interval") {
+    const { hours, weekdays, ...rest } = schedule;
+    const previousDays = [...new Set(before.weekdays)].sort((a, b) => a - b);
+    return {
+      ...rest,
+      ...(hours !== before.hours && hours !== undefined ? { hours } : {}),
+      ...(weekdays && weekdays.join() !== previousDays.join() ? { weekdays } : {}),
+    };
+  }
+  if (
+    schedule.type === "fixed_time" &&
+    before?.type === "fixed_time" &&
+    schedule.runMissed === before.runMissed
+  ) {
+    const { runMissed: _, ...rest } = schedule;
+    return rest;
+  }
+  return schedule;
+}
+
+type EditableDraft = ScheduledTaskDraft & { readonly interactionMode?: ProviderInteractionMode };
+
+/** Only compare controls for the active trigger. A change of trigger replaces its settings. */
+function mergeDraft(local: EditableDraft, original: ScheduledTask, latest: ScheduledTask) {
+  const { field, conflicts } = scheduledTaskMerge<EditableDraft>(
+    editDraft(original),
+    local,
+    editDraft(latest),
+  );
+  const days = (value: readonly number[] | undefined) =>
+    value && value.length !== 7 ? [...value].sort((a, b) => a - b) : undefined;
+  let schedule = local.schedule;
+  if (schedule.mode !== original.schedule.type || schedule.mode !== latest.schedule.type) {
+    schedule = field("Schedule", (d) => d.schedule, scheduleFromDraft);
+  } else if (schedule.mode === "interval") {
+    const hours = field(
+      "Hours",
+      (d) => d.schedule,
+      (s) => (s.limitHours ? [s.intervalStart, s.intervalEnd] : null),
+    );
+    schedule = {
+      ...schedule,
+      intervalMinutes: field("Interval", (d) => d.schedule.intervalMinutes, Number),
+      intervalDays: field("Days", (d) => d.schedule.intervalDays, days),
+      limitHours: hours.limitHours,
+      intervalStart: hours.intervalStart,
+      intervalEnd: hours.intervalEnd,
+    };
+  } else if (schedule.mode === "fixed_time") {
+    schedule = {
+      ...schedule,
+      timeOfDay: field(
+        "Time",
+        (d) => d.schedule.timeOfDay,
+        (v) => v.padStart(5, "0"),
+      ),
+      weekdays: field("Days", (d) => d.schedule.weekdays, days),
+      runMissed: field("Missed runs", (d) => d.schedule.runMissed, Boolean),
+    };
+  } else if (schedule.mode === "webhook") {
+    schedule = {
+      ...schedule,
+      maxDeliveryAgeMinutes: field(
+        "Age limit",
+        (d) => d.schedule.maxDeliveryAgeMinutes,
+        parseMaxDeliveryAge,
+      ),
+      signature: latest.schedule.type === "webhook" ? latest.schedule.signature : null,
+    };
+  } else {
+    schedule = field("Date and time", (d) => d.schedule, scheduleFromDraft);
+  }
+  const trim = (text: string) => text.trim();
+  const workspace =
+    local.workspace === original.workspaceStrategy.type &&
+    local.workspace === latest.workspaceStrategy.type
+      ? {
+          baseRef: field("Base branch", (d) => d.baseRef, trim),
+          checkoutPath: field("Checkout path", (d) => d.checkoutPath, trim),
+          startFromOrigin: field("Start from origin", (d) => d.startFromOrigin),
+        }
+      : field("Workspace", (d) => ({
+          workspace: d.workspace,
+          baseRef: d.baseRef,
+          checkoutPath: d.checkoutPath,
+          startFromOrigin: d.startFromOrigin,
+        }));
+  const draft: EditableDraft = {
+    ...local,
+    ...workspace,
+    task: latest,
+    title: field("Name", (d) => d.title, trim),
+    prompt: field("Prompt", (d) => d.prompt, trim),
+    projectId: field("Project", (d) => d.projectId),
+    threadId: field("Chat", (d) => d.threadId),
+    modelSelection: field("Model", (d) => d.modelSelection),
+    ...(local.accountPinned === undefined
+      ? {}
+      : {
+          accountPinned: field("Account", (d) => d.accountPinned ?? d.task?.accountPinned === true),
+        }),
+    ...(local.autoModel === undefined
+      ? {}
+      : { autoModel: field("Auto", (d) => d.autoModel ?? d.task?.autoModel === true) }),
+    runtimeMode: field("Permissions", (d) => d.runtimeMode),
+    interactionMode: field("Mode", (d) => d.interactionMode ?? d.task?.interactionMode),
+    enabled: scheduledTaskDraftEnabled(local, latest),
+    schedule,
+  };
+  return { draft, conflicts };
+}
+
 /** What saving a draft sends, or why it cannot be saved yet. */
 export function scheduledTaskInput(
-  draft: ScheduledTaskDraft & { readonly interactionMode?: ProviderInteractionMode },
+  local: EditableDraft,
   current: {
-    readonly config: Pick<ServerConfig, "scheduledMessages"> | null;
+    readonly config: Pick<
+      ServerConfig,
+      "scheduledMessages" | "scheduledTaskCatchUp" | "scheduledTaskIntervalLimits"
+    > | null;
     /** The task as the server has it now, not as it was when the form opened. */
     readonly task: ScheduledTask | undefined;
     readonly projects: ReadonlyArray<{ readonly id: ProjectId }>;
   },
 ):
   | { readonly input: ScheduledTaskUpsertInput }
-  | { readonly problem: { readonly title: string; readonly message: string } } {
+  | {
+      readonly problem: { readonly title: string; readonly message: string };
+      readonly review?: EditableDraft;
+    } {
   const stop = (title: string, message: string) => ({ problem: { title, message } });
+  let draft = local;
+  if (
+    local.task &&
+    current.task &&
+    current.task.id === local.task.id &&
+    (local.task.editMark === undefined || local.task.editMark !== current.task.editMark)
+  ) {
+    const merged = mergeDraft(local, local.task, current.task);
+    draft = merged.draft;
+    if (merged.conflicts.length) {
+      return {
+        ...stop(
+          "Task changed elsewhere",
+          `Review ${merged.conflicts.join(", ")}. Your edits are still here. Save again to use them.`,
+        ),
+        review: draft,
+      };
+    }
+  }
   if (draft.schedule.mode === "once") {
     const unavailable = scheduledMessageUnavailableReason(current.config);
     if (unavailable) return stop("Update required", unavailable);
@@ -303,6 +477,24 @@ export function scheduledTaskInput(
       ? { ...draft.schedule, signature: live.signature }
       : draft.schedule,
   );
+  if (draft.schedule.mode === "interval") {
+    if (draft.schedule.intervalDays?.length === 0)
+      return stop("Invalid schedule", "Choose at least one day.");
+    if (schedule === null && draft.schedule.limitHours && !intervalFromDraft(draft.schedule))
+      return stop("Invalid hours", INVALID_INTERVAL_HOURS);
+    if (
+      schedule?.type === "interval" &&
+      (schedule.hours || schedule.weekdays?.length) &&
+      !current.config?.scheduledTaskIntervalLimits
+    )
+      return stop("Update required", INTERVAL_LIMITS_UPDATE);
+  }
+  if (
+    schedule?.type === "fixed_time" &&
+    schedule.runMissed &&
+    !current.config?.scheduledTaskCatchUp
+  )
+    return stop("Update required", "Update SSHCode on this computer to run missed tasks.");
   const problem = scheduledTaskFormProblem({
     name: draft.title,
     prompt: draft.prompt,
@@ -310,7 +502,7 @@ export function scheduledTaskInput(
     model: draft.modelSelection !== null,
     type: draft.schedule.mode,
     schedule,
-    hasSecret: current.task?.webhook?.hasSecret === true,
+    hasSecret: scheduledTaskHasWebhookSecret(current.task),
     workspace: draft.workspace,
     checkoutPath: draft.checkoutPath,
   });
@@ -327,13 +519,22 @@ export function scheduledTaskInput(
       task.modelSelection.instanceId === draft.modelSelection.instanceId);
   return {
     input: {
-      ...(task ? { id: task.id, requireExisting: true } : {}),
+      ...(task
+        ? {
+            id: task.id,
+            requireExisting: true,
+            expectedEditMark: task.editMark,
+          }
+        : {}),
       title: draft.title.trim(),
       prompt: draft.prompt.trim(),
       projectId: draft.projectId,
       modelSelection: draft.modelSelection,
       ...(accountPinned ? { accountPinned } : {}),
-      schedule,
+      schedule: scheduleChanges(
+        omitUnsupportedScheduleClears(schedule, current.config),
+        live?.type === task?.schedule?.type ? task?.schedule : undefined,
+      ),
       enabled: scheduledTaskDraftEnabled(draft, current.task),
       threadId: draft.threadId,
       ...(draft.autoModel === undefined ? {} : { autoModel: draft.autoModel }),

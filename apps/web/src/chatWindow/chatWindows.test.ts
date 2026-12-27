@@ -90,6 +90,15 @@ describe("in a browser", () => {
     expect(isChatWindow()).toBe(false);
   });
 
+  it("opens at the default size when the saved window position cannot be read", async () => {
+    localStorage.getItem = () => {
+      throw new Error("Storage unavailable");
+    };
+    await openChatWindow(chat);
+    expect(open.mock.calls[0]?.[2]).toBe("popup,width=760,height=860");
+    expect(popup.location.replace).toHaveBeenCalledWith("/env%201/chat");
+  });
+
   it("clears the pending pop-out entry if the browser blocks opening the window", async () => {
     const toast = vi.spyOn(toastManager, "add").mockReturnValue("toast");
     open.mockReturnValueOnce(null);

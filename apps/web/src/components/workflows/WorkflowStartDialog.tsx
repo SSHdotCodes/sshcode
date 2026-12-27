@@ -36,7 +36,8 @@ export function WorkflowStartDialog({
 }: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
-  readonly workflowName: string;
+  /** The workflow can be deleted elsewhere while the task is being written. */
+  readonly workflowName: string | undefined;
   readonly issues: ReadonlyArray<WorkflowIssue>;
   readonly onShowIssues: () => void;
   /** Null once the run started; otherwise what went wrong, and the task stays for the next try. */
@@ -56,7 +57,7 @@ export function WorkflowStartDialog({
   };
   const submit = async () => {
     const trimmed = task.trim();
-    if (!trimmed || starting || blocked) return;
+    if (!trimmed || starting || blocked || workflowName === undefined) return;
     setStarting(true);
     setError(null);
     const failure = await onStart(trimmed);
@@ -75,9 +76,13 @@ export function WorkflowStartDialog({
           }}
         >
           <DialogHeader>
-            <DialogTitle>Start {workflowName}</DialogTitle>
+            <DialogTitle>
+              {workflowName === undefined ? "Workflow unavailable" : `Start ${workflowName}`}
+            </DialogTitle>
             <DialogDescription>
-              The lead gets this task and hands work down the boxes you drew.
+              {workflowName === undefined
+                ? "This workflow is gone. You can still copy your task."
+                : "The lead gets this task and hands work down the boxes you drew."}
             </DialogDescription>
           </DialogHeader>
           <DialogPanel>
@@ -104,6 +109,7 @@ export function WorkflowStartDialog({
                 aria-label="Task"
                 placeholder="What should this run do?"
                 value={task}
+                readOnly={starting}
                 maxLength={20_000}
                 onChange={(event) => setTask(event.target.value)}
                 onKeyDown={(event) => {
@@ -132,7 +138,10 @@ export function WorkflowStartDialog({
                 Show on canvas
               </Button>
             ) : (
-              <Button type="submit" disabled={!task.trim() || starting}>
+              <Button
+                type="submit"
+                disabled={!task.trim() || starting || workflowName === undefined}
+              >
                 {starting ? <Spinner /> : <PlayIcon />}
                 Start run
               </Button>

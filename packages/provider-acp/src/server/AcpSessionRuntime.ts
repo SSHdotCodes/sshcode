@@ -1361,6 +1361,12 @@ export class AcpSessionRuntime extends Context.Service<
      * @see https://agentclientprotocol.com/protocol/schema#session/cancel
      */
     readonly cancel: Effect.Effect<void, EffectAcpErrors.AcpError>;
+    /** Extension workers end with this process, including on unexpected transport loss. */
+    readonly forkInRuntime: (work: Effect.Effect<void>) => Effect.Effect<void>;
+    readonly isPromptActive: Effect.Effect<boolean>;
+    /** A short prompt can start and end between two background checks. */
+    readonly promptGeneration?: () => number;
+    readonly scopeUnit?: string | undefined;
     readonly processContainment:
       | "cgroup-v2"
       | "process-ledger-reduced-guarantee"
@@ -1518,6 +1524,7 @@ export const make = (
     const sessionLoadSemaphore = yield* Semaphore.make(1);
     const promptDispatchSemaphore = yield* Semaphore.make(1);
     const activePromptRef = yield* Ref.make<Option.Option<AcpActivePrompt>>(Option.none());
+    let promptGeneration = 0;
     const assistantUpdatesOpenRef = yield* Ref.make(true);
     const sessionLoadGateRef = yield* Ref.make<Option.Option<SessionLoadGate>>(Option.none());
 
@@ -1647,8 +1654,15 @@ export const make = (
             ...(options.spawn.env ? { env: options.spawn.env } : {}),
             extendEnv: options.spawn.extendEnv ?? true,
           });
+    const agentScope = yield* AgentScope;
+    // A private lease lives under the server process, outside its agents'
+    // memory budget. Prefer the managed scope when the server shares memory.
     const linuxCgroupLease =
-      options.ownDescendantProcessGroups === true && options.processGroupPlatform === "linux"
+      options.ownDescendantProcessGroups === true &&
+      options.processGroupPlatform === "linux" &&
+      (spawnCommand.shell ||
+        !agentScope.sharesAgentMemory ||
+        !(yield* agentScope.sharesAgentMemory))
         ? yield* Effect.sync(() => {
             try {
               if (options.linuxCgroupController === null) return undefined;
@@ -1685,7 +1699,6 @@ export const make = (
           });
     // A cgroup lease is already its own leaf cgroup, so it only needs the
     // raised OOM score (in its wrapper). Other agents get their own scope.
-    const agentScope = yield* AgentScope;
     const scopedLaunch =
       linuxCgroupLease !== undefined || spawnCommand.shell
         ? undefined
@@ -1704,6 +1717,7 @@ export const make = (
     // Finalizers run in reverse order: reap detached work after terminating the agent.
     const scopeUnit = scopedLaunch?.unit;
     let agentWasKilled = false;
+    let stoppingAgent = false;
     const stopScope =
       scopeUnit === undefined
         ? Effect.void
@@ -1759,7 +1773,7 @@ export const make = (
     yield* child.exitCode.pipe(
       Effect.catch((error) =>
         Effect.sync(() => {
-          agentWasKilled = agentExitWasSigkill(error);
+          agentWasKilled = !stoppingAgent && agentExitWasSigkill(error);
         }),
       ),
       Effect.andThen(stopScope.pipe(Effect.forkIn(runtimeScope))),
@@ -1871,8 +1885,32 @@ export const make = (
           rootPid: Number(child.pid),
         });
       });
+    const terminateGroup = (grace: Duration.Input) =>
+      Effect.gen(function* () {
+        const groupExisted = yield* signalOwnedProcessGroup("SIGTERM");
+        if (!groupExisted) return;
+        if (grace !== 0) {
+          yield* Effect.sleep(grace);
+        }
+        yield* signalOwnedProcessGroup("SIGKILL");
+      });
+    // The tree is read in steps, so a child that detaches itself quickly can be missed. The
+    // agent's scope holds every one of them, as the private lease does, and has the last word.
+    const terminateDescendants = (grace: Duration.Input, platformOverride?: NodeJS.Platform) =>
+      Effect.gen(function* () {
+        // An idle agent closes, and what it left running goes on.
+        const goesOn = scopeUnit === undefined ? undefined : agentScope.goesOn?.(scopeUnit);
+        if (goesOn && (yield* goesOn)) return yield* terminateGroup(grace);
+        const tree = yield* Effect.exit(terminatePosixProcessTree(grace, platformOverride));
+        if (scopeUnit === undefined || !agentScope.end) return yield* tree;
+        if (yield* agentScope.end(scopeUnit)) return;
+        return yield* new AcpProcessGroupTerminationError({
+          detail: `Processes of ACP scope ${scopeUnit} are still running after SIGKILL`,
+        });
+      });
     const terminateOwnedProcessGroupImpl = Effect.gen(function* () {
       if (options.ownDetachedProcessGroup !== true) return;
+      stoppingAgent = true;
       if (options.processGroupPlatform === undefined) {
         return yield* new AcpProcessGroupTerminationError({
           detail: "Detached ACP process-group ownership requires a host platform",
@@ -1896,15 +1934,9 @@ export const make = (
         return yield* terminateLinuxCgroupLease(linuxCgroupLease);
       }
       if (options.ownDescendantProcessGroups === true) {
-        return yield* terminatePosixProcessTree(options.processGroupTerminationGrace ?? "1 second");
+        return yield* terminateDescendants(options.processGroupTerminationGrace ?? "1 second");
       }
-      const groupExisted = yield* signalOwnedProcessGroup("SIGTERM");
-      if (!groupExisted) return;
-      const grace = options.processGroupTerminationGrace ?? "1 second";
-      if (grace !== 0) {
-        yield* Effect.sleep(grace);
-      }
-      yield* signalOwnedProcessGroup("SIGKILL");
+      yield* terminateGroup(options.processGroupTerminationGrace ?? "1 second");
     }).pipe(withWallClock);
     const terminateProcessGroup = yield* Effect.cached(
       Effect.uninterruptible(terminateOwnedProcessGroupImpl),
@@ -1919,13 +1951,16 @@ export const make = (
           : linuxCgroupLease !== undefined
             ? terminateLinuxCgroupLease(linuxCgroupLease)
             : options.ownDescendantProcessGroups === true
-              ? terminatePosixProcessTree(0, hostPlatform)
+              ? terminateDescendants(0, hostPlatform)
               : signalOwnedProcessGroup("SIGKILL").pipe(Effect.asVoid);
       yield* Scope.addFinalizer(
         runtimeScope,
-        Effect.uninterruptible(forceTerminateOwnedProcessGroup).pipe(
-          Effect.ignoreCause({ log: true }),
-        ),
+        Effect.uninterruptible(
+          Effect.suspend(() => {
+            stoppingAgent = true;
+            return forceTerminateOwnedProcessGroup;
+          }),
+        ).pipe(Effect.ignoreCause({ log: true })),
       );
     }
     yield* child.stderr.pipe(
@@ -1939,6 +1974,7 @@ export const make = (
             Effect.gen(function* () {
               yield* Deferred.fail(stderrFailure, error);
               yield* recordTermination(error);
+              stoppingAgent = true;
               yield* child.kill({ forceKillAfter: "1 second" }).pipe(Effect.ignore);
             }),
           ),
@@ -2184,6 +2220,8 @@ export const make = (
       terminal: options.clientCapabilities?.terminal ?? false,
       // ACP v1 agents send session notices only to clients that advertise them; v2 needs no capability.
       session: { ...(options.clientCapabilities?.session ?? {}), notices: {} },
+      // MiniMax Code sends the plan it wants approved only to clients that say they show plans.
+      plan: {},
       ...(options.clientCapabilities?.auth ? { auth: options.clientCapabilities.auth } : {}),
       ...(options.clientCapabilities?.elicitation
         ? { elicitation: options.clientCapabilities.elicitation }
@@ -2914,6 +2952,7 @@ export const make = (
       error: EffectAcpErrors.AcpError,
     ) {
       yield* recordTermination(error);
+      stoppingAgent = true;
       yield* child.kill({ forceKillAfter: "1 second" }).pipe(Effect.ignore);
     });
 
@@ -2974,6 +3013,10 @@ export const make = (
 
     return {
       ...(commandStdin === undefined ? {} : { commandStdin }),
+      scopeUnit,
+      forkInRuntime: (work) => Effect.forkIn(work, runtimeScope).pipe(Effect.asVoid),
+      isPromptActive: Ref.get(activePromptRef).pipe(Effect.map(Option.isSome)),
+      promptGeneration: () => promptGeneration,
       processContainment:
         linuxCgroupLease !== undefined
           ? "cgroup-v2"
@@ -3232,6 +3275,7 @@ export const make = (
                       ),
                   ).pipe(Effect.forkIn(runtimeScope));
                   const active = { fiber, completed, queued } satisfies AcpActivePrompt;
+                  promptGeneration++;
                   yield* Ref.set(activePromptRef, Option.some(active));
                   if (promptOptions?.dispatched) {
                     yield* Deferred.succeed(promptOptions.dispatched, undefined);

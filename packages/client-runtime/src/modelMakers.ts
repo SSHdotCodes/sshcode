@@ -806,32 +806,26 @@ export function groupModelsByMaker<T extends ModelRouteSource>(
 
   // A gateway's unversioned alias (`meta/muse-ember`) is the line's one release when the
   // catalog lists exactly one (`muse-ember-1.0`). With several releases it stays its own row.
-  const draftsByBucket = new Map<string, Draft[]>();
+  // Look up the alias from each numbered release once. A maker with hundreds of
+  // unversioned names would otherwise scan the whole family for every one.
+  const onlyRelease = new Map<Draft, Draft | null>();
   for (const draft of drafts.values()) {
-    const bucketKey = `${draft.makerId}\u0000${draft.family}`;
-    const bucket = draftsByBucket.get(bucketKey);
-    if (bucket === undefined) draftsByBucket.set(bucketKey, [draft]);
-    else bucket.push(draft);
+    const id = draft.key.slice(draft.makerId.length + 1);
+    const line = /^(\D+?)-\d+(?:-\d+)*$/.exec(id)?.[1];
+    if (!line) continue;
+    const alias = drafts.get(`${draft.makerId}:${line}`);
+    if (!alias || alias.family !== draft.family || alias.key.endsWith(":default")) continue;
+    onlyRelease.set(alias, onlyRelease.has(alias) ? null : draft);
   }
-  for (const [key, draft] of [...drafts]) {
-    if (key.endsWith(":default")) continue;
-    const id = key.slice(draft.makerId.length + 1);
-    if (id === "" || /\d/.test(id)) continue;
-    const bucket = draftsByBucket.get(`${draft.makerId}\u0000${draft.family}`) ?? [];
-    const releases = bucket.filter((other) => {
-      if (other === draft || !drafts.has(other.key)) return false;
-      const otherId = other.key.slice(other.makerId.length + 1);
-      return otherId.startsWith(`${id}-`) && /^\d+(?:-\d+)*$/.test(otherId.slice(id.length + 1));
-    });
-    if (releases.length !== 1) continue;
-    const release = releases[0]!;
+  for (const [draft, release] of onlyRelease) {
+    if (!release) continue;
     release.sources.push(...draft.sources);
     for (const [routeKey, routeSources] of draft.routes) {
       release.routes.set(routeKey, [...(release.routes.get(routeKey) ?? []), ...routeSources]);
     }
     release.order = Math.min(release.order, draft.order);
     release.ownOrder = Math.min(release.ownOrder, draft.ownOrder);
-    drafts.delete(key);
+    drafts.delete(draft.key);
   }
 
   const models = [...drafts.values()].map((draft): MakerModel<T> => {

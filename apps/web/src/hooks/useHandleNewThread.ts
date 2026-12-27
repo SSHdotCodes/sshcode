@@ -41,7 +41,7 @@ import {
   loadProjectThreadShells,
   readThreadShells,
   useProjects,
-  useThreadShell,
+  useSteadyThreadShell,
 } from "../state/entities";
 import {
   hasExplicitComposerModelSelection,
@@ -237,25 +237,31 @@ export function useNewThreadHandler() {
         const projectFile = consultProjectFile
           ? await readT3ProjectFile(project.environmentId, project.workspaceRoot)
           : null;
-        return resolveNewThreadEnvMode({
-          projectSettings: resolveProjectSettings(
-            targetServerSettings,
-            project?.id ?? null,
-            project,
-            projectFile,
-          ),
+        const resolved = resolveProjectSettings(
+          targetServerSettings,
+          project?.id ?? null,
+          project,
+          projectFile,
+        );
+        // Only a first chat under New Projects can change a worktree default.
+        // Avoid asking the other computer for its idle subagents in every other folder.
+        const firstChatMode = resolveNewThreadEnvMode({
+          projectSettings: resolved,
           workspaceRoot: project?.workspaceRoot ?? null,
-          newProjectsRoot: environmentServerConfigs.get(projectRef.environmentId)?.newProjectsRoot,
-          projectHasThreads:
-            readThreadShells().some(
-              (thread) =>
-                thread.environmentId === projectRef.environmentId &&
-                thread.projectId === projectRef.projectId,
-            ) ||
-            (environmentServerConfigs.get(projectRef.environmentId)
-              ?.shellAppOwnedSubagentOmission === true &&
-              (await loadProjectThreadShells(projectRef)).length > 0),
+          newProjectsRoot: targetServerConfig?.newProjectsRoot,
+          projectHasThreads: false,
         });
+        const configured = resolved.settings.defaultThreadEnvMode;
+        if (firstChatMode === configured) return configured;
+        const hasThreads =
+          readThreadShells().some(
+            (thread) =>
+              thread.environmentId === projectRef.environmentId &&
+              thread.projectId === projectRef.projectId,
+          ) ||
+          (targetServerConfig?.shellAppOwnedSubagentOmission === true &&
+            (await loadProjectThreadShells(projectRef)).length > 0);
+        return hasThreads ? configured : firstChatMode;
       };
       const logicalProjectKey = project
         ? deriveLogicalProjectKeyFromSettings(project, projectGroupingSettings)
@@ -574,7 +580,7 @@ export function useHandleNewThread() {
   });
   const routeThreadRef = routeTarget?.kind === "server" ? routeTarget.threadRef : null;
   const routeDraftId = routeTarget?.kind === "draft" ? routeTarget.draftId : null;
-  const activeThread = useThreadShell(routeThreadRef);
+  const activeThread = useSteadyThreadShell(routeThreadRef);
   const getDraftThread = useComposerDraftStore((store) => store.getDraftThread);
   const activeDraftThread = useComposerDraftStore(() =>
     routeTarget

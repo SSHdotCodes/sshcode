@@ -45,6 +45,45 @@ describe("ACP account failures", () => {
     else if (kind !== "provider_error") expect(failure.retryable).toBe(false);
   });
 
+  // Recorded from MiniMax Code 0.9.2 on a server that answers with these errors.
+  it.each([
+    ["401 login fail: auth info not found (1004)", "authentication_error"],
+    [
+      '401 {"base_resp":{"status_code":1004,"status_msg":"login fail: auth info not found"}}',
+      "authentication_error",
+    ],
+    ["402 insufficient balance (1008)", "billing_error"],
+    [
+      "429 usage limit exceeded, 5-hour usage limit reached for Token Plan Max (2056)",
+      "usage_limit",
+    ],
+    ["Connection error.", "transport_error"],
+    ["terminated", "provider_error"],
+  ] as const)("drops MiniMax Code's wrapping around %s", (reason, kind) => {
+    const failure = acpRegistryPromptFailure(
+      "minimax-code",
+      new AcpErrors.AcpRequestError({
+        code: -32603,
+        errorMessage: `Internal error: MiniMax Code Runtime failed: BYOK provider minimax_api upstream error: ${reason}`,
+      }),
+    );
+    expect(failure.message).toBe(reason);
+    expect(failure.class).toBe(kind);
+    expect(failure.summary).toBeDefined();
+  });
+
+  it("reads the reason MiniMax Code hands on as JSON", () => {
+    const reason = "Model declined the request (stop_reason: refusal; category: cyber): Flagged.";
+    const failure = acpRegistryPromptFailure(
+      "minimax-code",
+      new AcpErrors.AcpRequestError({
+        code: -32603,
+        errorMessage: `Internal error: MiniMax Code Runtime failed: BYOK upstream error: ${JSON.stringify({ errorCode: 50113, message: `BYOK provider minimax_api upstream error: ${reason}`, errorSource: "byok_upstream", errorDetail: reason, errorProviderId: "minimax_api" })}`,
+      }),
+    );
+    expect(failure).toMatchObject({ message: reason, retryable: false });
+  });
+
   it.each([
     ["Your limit will reset in 6 seconds (at 22:21 UTC).", "2026-12-01T22:20:44.918Z"],
     ["Your limit will reset in 0 seconds (at 22:21 UTC).", undefined],

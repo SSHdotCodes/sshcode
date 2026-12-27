@@ -11,7 +11,11 @@ import {
   deriveProviderInstanceEntries,
   isProviderInstancePickerReady,
 } from "../../providerInstances";
-import { type ContinueCandidate, continueOnModelCandidates } from "./continueOnModel";
+import {
+  canSuggestModel,
+  type ContinueCandidate,
+  continueOnModelCandidates,
+} from "./continueOnModel";
 
 type SubagentModelRecord = Pick<
   OrchestrationV2Subagent,
@@ -43,13 +47,11 @@ export function newSubagentCandidates(input: {
   const resolve = (used: { readonly instanceId: string; readonly model: string }) => {
     const entry = ready.find((candidate) => candidate.instanceId === used.instanceId);
     if (entry === undefined) return undefined;
-    const hidden = input.settings.providerModelPreferences?.[entry.instanceId]?.hiddenModels ?? [];
     // Not a retired model, not one a newer release replaced, not one hidden from the pickers.
     const model = entry.models.find(
       (candidate) =>
         candidate.slug === used.model &&
-        candidate.isLegacy !== true &&
-        (candidate.isCustom || !hidden.includes(candidate.slug)) &&
+        canSuggestModel(entry.snapshot, candidate, input.now) &&
         !superseded.has(
           modelRankingSelectionKey({ instanceId: entry.instanceId, model: candidate.slug }),
         ),

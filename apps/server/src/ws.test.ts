@@ -1,4 +1,3 @@
-import * as AcpRegistrySessions from "./provider/AcpRegistrySessions.ts";
 import {
   v2Projection,
   v2ThreadShell,

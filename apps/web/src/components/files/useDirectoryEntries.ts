@@ -3,11 +3,16 @@ import { executeAtomQuery } from "@t3tools/client-runtime/state/runtime";
 import * as Cause from "effect/Cause";
 import { useCallback, useEffect, useInsertionEffect, useMemo, useRef, useState } from "react";
 
+import { useForegroundRefresh } from "~/hooks/useForegroundRefresh";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { projectEnvironment } from "~/state/projects";
 
 /** Loads only requested directories; collapsing a folder keeps its children cached. */
-export function useDirectoryEntries(environmentId: EnvironmentId, cwd: string) {
+export function useDirectoryEntries(
+  environmentId: EnvironmentId,
+  cwd: string,
+  onReread?: () => void,
+) {
   const [directories, setDirectories] = useState(new Map<string, readonly ProjectEntry[]>());
   const [errors, setErrors] = useState(new Map<string, string>());
   const [pending, setPending] = useState(0);
@@ -16,14 +21,14 @@ export function useDirectoryEntries(environmentId: EnvironmentId, cwd: string) {
   const requests = useRef(new Map<string, Promise<void>>());
   const followUpRefreshes = useRef(new Map<string, Promise<void>>());
   const loaded = useRef(new Set<string>());
-  const stale = useRef(new Set<string>());
+  const stale = useRef(new Map<string, boolean>());
   const requested = useRef(new Set<string>());
   const active = useRef(true);
   const running = useRef(0);
   const waiting = useRef<Array<() => void>>([]);
 
   const load = useCallback(
-    function loadDirectory(directoryPath: string, refresh = false): Promise<void> {
+    function loadDirectory(directoryPath: string, refresh = false, quiet = false): Promise<void> {
       const existing = requests.current.get(directoryPath);
       if (existing) {
         if (!refresh) return existing;
@@ -42,7 +47,7 @@ export function useDirectoryEntries(environmentId: EnvironmentId, cwd: string) {
       requested.current.add(directoryPath);
       stale.current.delete(directoryPath);
       const atom = projectEnvironment.listEntries({ environmentId, input: { cwd, directoryPath } });
-      setPending((count) => count + 1);
+      if (!quiet) setPending((count) => count + 1);
       if (!refresh) setLoadingDirectories((previous) => new Set(previous).add(directoryPath));
       const request = (async () => {
         if (running.current >= 4)
@@ -104,7 +109,7 @@ export function useDirectoryEntries(environmentId: EnvironmentId, cwd: string) {
         .finally(() => {
           requests.current.delete(directoryPath);
           if (!active.current) return;
-          setPending((count) => count - 1);
+          if (!quiet) setPending((count) => count - 1);
           if (!refresh)
             setLoadingDirectories((previous) => {
               const next = new Set(previous);
@@ -151,11 +156,21 @@ export function useDirectoryEntries(environmentId: EnvironmentId, cwd: string) {
     [entries],
   );
 
-  const refresh = useCallback(() => {
-    if (!active.current) return;
-    for (const path of requested.current) if (path !== "") stale.current.add(path);
-    void load("", true);
-  }, [load]);
+  const refresh = useCallback(
+    (quiet = false) => {
+      if (!active.current) return;
+      for (const path of requested.current) if (path !== "") stale.current.set(path, quiet);
+      void load("", true, quiet);
+    },
+    [load],
+  );
+
+  useForegroundRefresh(15_000, () => {
+    // An automatic check never queues behind another read or flashes the Refresh button.
+    if (requests.current.size > 0) return;
+    refresh(true);
+    onReread?.();
+  });
 
   // The tree reports rendered rows. Re-read each stale ancestor only once per refresh.
   const revalidate = useCallback(
@@ -167,7 +182,8 @@ export function useDirectoryEntries(environmentId: EnvironmentId, cwd: string) {
         end = directoryPath.lastIndexOf("/", end - 1)
       ) {
         const path = directoryPath.slice(0, end);
-        if (stale.current.delete(path)) void load(path, true);
+        const quiet = stale.current.get(path);
+        if (stale.current.delete(path)) void load(path, true, quiet);
       }
     },
     [load],

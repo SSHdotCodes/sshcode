@@ -453,10 +453,10 @@ export function UsageProviderChart({
       : formatPeriod(period);
 
   return (
-    <div className="flex flex-col gap-1">
-      <div className="flex gap-2">
+    <div className="flex max-h-84 flex-auto flex-col gap-1">
+      <div className="flex min-h-56 flex-1 gap-2">
         {/* Axis labels sit outside the plot so they stay aligned to gridlines. */}
-        <div className="relative h-56 w-14 shrink-0">
+        <div className="relative w-14 shrink-0">
           {scale.labeled
             ? axisTickLabels(scale.ticks, format).map((label, index) => (
                 <span
@@ -472,7 +472,7 @@ export function UsageProviderChart({
 
         <div
           ref={plotRef}
-          className="relative h-56 flex-1"
+          className="relative flex-1"
           onMouseMove={handleMove}
           onMouseLeave={() => {
             hoverPositionRef.current = null;
@@ -495,7 +495,7 @@ export function UsageProviderChart({
             revealKey={wipeKey}
           />
           <svg
-            className="relative h-full w-full"
+            className="absolute inset-0 h-full w-full"
             viewBox={`0 0 ${VIEW_WIDTH} ${VIEW_HEIGHT}`}
             preserveAspectRatio="none"
             role="img"

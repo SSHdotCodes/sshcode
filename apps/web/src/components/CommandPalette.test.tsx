@@ -14,12 +14,17 @@ const mocks = vi.hoisted(() => ({
   projects: [] as unknown[],
   activeThread: null as unknown,
   privacy: false,
+  leadingStatus: vi.fn((_props: { thread: { id: string } }) => null),
   commands: {} as Record<string, (request: never) => Promise<unknown>>,
   setOpen: vi.fn(),
+  focusAtEnd: vi.fn(),
   newThread: vi.fn(async (_project: unknown) => null),
   pickFolder: vi.fn(async (_options: unknown) => null as string | null),
 }));
 
+vi.mock("../composerHandleContext", () => ({
+  useComposerHandleContext: () => ({ current: { focusAtEnd: mocks.focusAtEnd } }),
+}));
 vi.mock("@tanstack/react-router", async (original) => ({
   ...(await original<object>()),
   useNavigate: () => mocks.navigate,
@@ -35,7 +40,7 @@ vi.mock("@legendapp/list/react", () => ({
 }));
 vi.mock("./ThreadStatusIndicators", async (original) => ({
   ...(await original<object>()),
-  ThreadRowLeadingStatus: () => null,
+  ThreadRowLeadingStatus: mocks.leadingStatus,
   ThreadRowTrailingStatus: () => null,
   ThreadSearchPullRequestNumber: () => null,
 }));
@@ -84,7 +89,7 @@ vi.mock("../state/entities", async (original) => ({
   ...(await original<object>()),
   useProjects: () => mocks.projects,
   useServerConfigs: () => new Map(),
-  useThreadShells: () => mocks.threads,
+  useCommandPaletteThreadShells: () => mocks.threads,
   waitForProject: async () => null,
 }));
 vi.mock("../state/environments", async (original) => {
@@ -164,13 +169,13 @@ import { CommandDialog } from "./ui/command";
 let root: Root;
 let container: HTMLDivElement;
 
-const show = (opening = 1, open = true) =>
+const show = (opening = 1, open = true, returnFocusTarget: Element | null = null) =>
   act(async () =>
     root.render(
       <CommandDialog open={open}>
         <CommandPaletteDialog
           opening={opening}
-          returnFocusTarget={null}
+          returnFocusTarget={returnFocusTarget}
           mode={"command" satisfies SearchOverlayMode}
           openIntent={null}
           setOpen={mocks.setOpen}
@@ -250,6 +255,59 @@ const openLocalFolder = async () => {
   await click("Add project");
   await click("Local folder");
 };
+
+it.each([
+  ["/work/Café Desk", "/work/Café Desk"],
+  ["~/Documents/Notes", "~/Documents/Notes"],
+  ["my-app", "~/code/my-app"],
+])(
+  "adds the intended folder when pasting %s into the initial directory",
+  async (path, expected) => {
+    const create = vi.fn(async () => AsyncResult.success({}));
+    mocks.commands.create = create;
+    await show();
+    await openLocalFolder();
+    const input = field();
+    input.setSelectionRange(input.value.length, input.value.length);
+    await act(async () => {
+      const paste = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(paste, "clipboardData", { value: { getData: () => path } });
+      // jsdom has no native paste. Insert at the resulting selection unless the app handled it.
+      if (input.dispatchEvent(paste)) {
+        put(
+          input.value.slice(0, input.selectionStart!) +
+            path +
+            input.value.slice(input.selectionEnd!),
+        );
+      }
+    });
+    await enter();
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({ input: expect.objectContaining({ workspaceRoot: expected }) }),
+    );
+  },
+);
+
+it("returns to the open dialog the palette covered, even in a chat with a composer", async () => {
+  const dialog = document.body.appendChild(document.createElement("div"));
+  dialog.setAttribute("role", "dialog");
+  dialog.setAttribute("data-open", "");
+  const date = dialog.appendChild(document.createElement("input"));
+  const composer = document.body.appendChild(document.createElement("textarea"));
+  mocks.focusAtEnd.mockImplementation(() => composer.focus());
+  try {
+    date.focus();
+    await show(1, true, date);
+    act(() => field().focus());
+    expect(document.activeElement).toBe(field());
+    await show(1, false, date);
+    expect(document.activeElement).toBe(date);
+  } finally {
+    mocks.focusAtEnd.mockReset();
+    dialog.remove();
+    composer.remove();
+  }
+});
 
 it("adds no folder while Enter only confirms a Japanese conversion", async () => {
   const create = vi.fn(async () => AsyncResult.success({}));
@@ -413,7 +471,12 @@ it("keeps the highlight on a chat while others move past it", async () => {
   await show();
   await type("alpha");
   await press("ArrowDown");
+  const active = () => document.querySelector("[role=option][data-active]")?.textContent;
+  expect(active()).toContain("alpha one");
+  mocks.leadingStatus.mockClear();
   await press("ArrowDown");
+  expect(active()).toContain("alpha two");
+  expect(mocks.leadingStatus.mock.calls.map(([{ thread }]) => thread.id)).not.toContain("three");
   expect(rows()).toEqual(["one", "two", "three"]);
 
   // An agent finishes in the last chat, which goes to the top.

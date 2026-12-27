@@ -580,7 +580,7 @@ export interface ParsedGitRemote {
   readonly cloneTarget: string;
   readonly displayUrl: string;
   readonly repoName: string | undefined;
-  /** The branch and folder of a pasted GitHub link to one folder. */
+  /** The branch, tag or full commit id, and the folder, of a pasted GitHub link to one folder. */
   readonly ref?: string;
   readonly folder?: string;
 }
@@ -744,6 +744,11 @@ function buildGitSafeConfigArgs(protocol: GitProtocol): string[] {
     `core.hooksPath=${NULL_DEVICE}`,
     "-c",
     "core.fsmonitor=false",
+    // Git's housekeeping must not go on writing into a folder that is moved or deleted next.
+    "-c",
+    "maintenance.autoDetach=false",
+    "-c",
+    "gc.autoDetach=false",
     "-c",
     "core.symlinks=false",
     "-c",
@@ -769,6 +774,10 @@ function buildGitSafeConfigArgs(protocol: GitProtocol): string[] {
   ];
 }
 
+/** What a GitHub link holds after "Copy permalink": such a skill stays at that commit. */
+const isCommitId = (ref: string | undefined): ref is string =>
+  ref !== undefined && /^[0-9a-f]{40}$/.test(ref);
+
 export function buildGitCloneArgs(remote: ParsedGitRemote, destination: string): string[] {
   return [
     ...buildGitSafeConfigArgs(remote.protocol),
@@ -776,7 +785,8 @@ export function buildGitCloneArgs(remote: ParsedGitRemote, destination: string):
     "--depth",
     "1",
     ...(remote.kind === "local" ? ["--no-local"] : []),
-    ...(remote.ref === undefined ? [] : ["--branch", remote.ref]),
+    // A clone takes branches and tags only; a commit is fetched into it afterwards.
+    ...(remote.ref === undefined || isCommitId(remote.ref) ? [] : ["--branch", remote.ref]),
     "--no-recurse-submodules",
     "--upload-pack=git-upload-pack",
     "--config",
@@ -929,6 +939,7 @@ function gitFailure(error: unknown, otherwise: string): string {
     return "Git does not know the SSH key of that address yet. Connect to it once with ssh on this computer, then try again.";
   if (/Remote branch .*not found|couldn't find remote ref/i.test(text))
     return "That repository no longer has that branch.";
+  if (/not our ref/i.test(text)) return "That repository no longer has that commit.";
   if (/repository .*not found|returned error: 404|does not exist/i.test(text))
     return "That repository was not found.";
   if (
@@ -949,6 +960,18 @@ function runGit(
   },
 ): Promise<void> {
   return runGitCapture(args, { ...options, captureStdout: false }).then(() => undefined);
+}
+
+/** Puts a held repository on what `buildGitFetchArgs` brings. */
+async function resetToRemote(repoDir: string, protocol: GitProtocol, ref?: string): Promise<void> {
+  await runGit(buildGitFetchArgs(protocol, repoDir, ref), {
+    cwd: repoDir,
+    isolateConfig: protocol === "file",
+  });
+  await runGit([...buildPinnedRepoArgs(repoDir, protocol), "reset", "--hard", "FETCH_HEAD"], {
+    cwd: repoDir,
+    isolateConfig: true,
+  });
 }
 
 interface GitTreeEntry {
@@ -1434,14 +1457,7 @@ async function applyCommand(input: SharedSkillsChange): Promise<SharedSkillsList
             captureStdout: true,
           })
         ).trim();
-        await runGit(buildGitFetchArgs(remote.protocol, managed.repo, managed.ref), {
-          cwd: managed.repo,
-          isolateConfig: remote.protocol === "file",
-        });
-        await runGit([...pinnedArgs, "reset", "--hard", "FETCH_HEAD"], {
-          cwd: managed.repo,
-          isolateConfig: true,
-        });
+        await resetToRemote(managed.repo, remote.protocol, managed.ref);
       } catch (error) {
         fail(gitFailure(error, "Git could not update that skill."));
       }
@@ -1625,6 +1641,7 @@ async function applyCommand(input: SharedSkillsChange): Promise<SharedSkillsList
         ceilingDir: holdingRoot,
         isolateConfig: remote.protocol === "file",
       });
+      if (isCommitId(remote.ref)) await resetToRemote(stagedRepo, remote.protocol, remote.ref);
     } catch (error) {
       fail(gitFailure(error, "Git could not clone that repository."));
     }

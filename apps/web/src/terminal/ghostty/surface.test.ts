@@ -153,6 +153,7 @@ describe("GhosttyTerminalSurface visibility", () => {
       }),
     };
     vi.stubGlobal("document", {
+      hasFocus: () => true,
       createElement: (tag: string) => (tag === "canvas" ? canvas : new TerminalTestElement()),
       fonts: Object.assign(new EventTarget(), { load: async () => [], add() {} }),
     });
@@ -814,6 +815,189 @@ describe("GhosttyTerminalSurface visibility", () => {
     expect(harness.paint).toHaveBeenCalledWith("fillText", expect.arrayContaining(["\ue0b0 main"]));
   });
 
+  it("waits for a slow drag to settle even between row boundaries", async () => {
+    const harness = createHarness();
+    const onResize = vi.fn<(cols: number, rows: number) => void>();
+    const surface = await harness.create({ onResize });
+    vi.advanceTimersByTime(150);
+    onResize.mockClear();
+
+    // The mouse keeps moving every 60 ms, but crosses a row only every 240 ms.
+    for (let height = 120; height <= 152; height += 4) {
+      harness.mount.clientHeight = height;
+      harness.resize();
+      vi.advanceTimersByTime(60);
+    }
+    expect(surface.rows).toBe(9);
+    expect(onResize).not.toHaveBeenCalled();
+    window.dispatchEvent(new Event("pointerup"));
+    vi.advanceTimersByTime(200);
+    expect(onResize).toHaveBeenCalledExactlyOnceWith(20, 9);
+
+    harness.mount.clientHeight = 153;
+    harness.resize();
+    vi.advanceTimersByTime(200);
+    expect(onResize).toHaveBeenCalledOnce();
+  });
+
+  it("never asks for a size the server cannot mark when a split nearly collapses", async () => {
+    const harness = createHarness();
+    const onResize = vi.fn();
+    const surface = await harness.create({ onResize });
+    surface.resetAndWrite("\x1b]7770;50;12\x07hello");
+    harness.mount.clientWidth = 12;
+    harness.mount.clientHeight = 23;
+    harness.resize();
+    vi.advanceTimersByTime(200);
+    expect(onResize).toHaveBeenCalledExactlyOnceWith(2, 2);
+  });
+
+  it("discards a clipboard read and a pending resize when the shell is replaced", async () => {
+    const harness = createHarness();
+    const onResize = vi.fn();
+    const surface = await harness.create({ onResize });
+    let resolveClipboard!: (text: string) => void;
+    const clipboard = new Promise<string>((resolve) => {
+      resolveClipboard = resolve;
+    });
+    const paste = surface.pasteFromClipboard(() => clipboard);
+    surface.dispose();
+    const replacement = await harness.create();
+    replacement.write("\x1b]7770;20;6\x07new$ ");
+    resolveClipboard("stale command\n");
+    await paste;
+    vi.advanceTimersByTime(200);
+    expect(harness.onData).not.toHaveBeenCalled();
+    expect(onResize).not.toHaveBeenCalled();
+  });
+
+  it("keeps a marked grid through a slow fit until the PTY answers, without requesting it back", async () => {
+    const harness = createHarness();
+    const onResize = vi.fn();
+    const surface = await harness.create({ onResize });
+    vi.advanceTimersByTime(200);
+    onResize.mockClear();
+    surface.resetAndWrite("\x1b]7770;20;6\x07\x1b[?2004h$ 12345678901");
+    harness.flushFrame();
+    harness.mount.clientWidth = 88;
+    harness.resize();
+    expect(harness.renderedSnapshot).toMatchObject({ cols: 20, rows: 6, cursorX: 13 });
+    expect(surface.input.style.left).toBe("76px");
+    window.dispatchEvent(new Event("pointerup"));
+    vi.advanceTimersByTime(100);
+    expect(onResize).toHaveBeenCalledExactlyOnceWith(10, 6);
+    surface.write("\x1b]7770;10;6\x07\r\x1b[K\r$ 12345678901");
+    harness.flushFrame();
+    expect(harness.renderedSnapshot).toMatchObject({ cols: 10, rows: 6, cursorX: 3, cursorY: 1 });
+    expect(surface.input.style.left).toBe("28px");
+    surface.write("\x1b]7770;8;3\x07\r\x1b[K\r\x1b[A\x1b[K\r$ abcdefghi");
+    harness.flushFrame();
+    vi.advanceTimersByTime(500);
+    expect(onResize).toHaveBeenCalledOnce();
+    expect(harness.renderedSnapshot).toMatchObject({ cols: 8, rows: 3 });
+    expect(surface.input.style.left).toBe("28px");
+  });
+
+  it("follows another window while in the background, including a delayed first fit and reconnect", async () => {
+    const harness = createHarness();
+    const focused = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    const onResize = vi.fn();
+    const surface = await harness.create({ onResize });
+    surface.resetAndWrite("\x1b]7770;80;24\x07hello");
+    vi.advanceTimersByTime(200);
+    surface.resendSize();
+    harness.mount.clientWidth = 88;
+    harness.resize();
+    window.dispatchEvent(new Event("pointerup"));
+    vi.advanceTimersByTime(200);
+    expect(onResize).not.toHaveBeenCalled();
+    expect(harness.renderedSnapshot.cols).toBe(80);
+
+    focused.mockReturnValue(true);
+    window.dispatchEvent(new Event("focus"));
+    vi.advanceTimersByTime(200);
+    expect(onResize).toHaveBeenCalledExactlyOnceWith(10, 6);
+    onResize.mockClear();
+    surface.write("\x1b]7770;10;6\x07");
+    harness.mount.clientWidth = 168;
+    harness.resize();
+    focused.mockReturnValue(false);
+    vi.advanceTimersByTime(200);
+    expect(onResize).not.toHaveBeenCalled();
+
+    surface.setVisible(false);
+    focused.mockReturnValue(true);
+    window.dispatchEvent(new Event("focus"));
+    vi.advanceTimersByTime(200);
+    expect(onResize).not.toHaveBeenCalled();
+    surface.setVisible(true);
+    vi.advanceTimersByTime(200);
+    expect(onResize).toHaveBeenCalledExactlyOnceWith(20, 6);
+  });
+
+  it("retries on interaction after a declined, failed or unanswered resize", async () => {
+    const harness = createHarness();
+    const onResize = vi.fn();
+    const surface = await harness.create({ onResize, beforeKey: () => true });
+    vi.advanceTimersByTime(200);
+    onResize.mockClear();
+    surface.write("\x1b]7770;60;20\x07");
+    onResize.mockImplementationOnce(() => undefined);
+    key(surface, "a", "KeyA");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onResize).toHaveBeenCalledOnce();
+    onResize.mockRejectedValueOnce(new Error("offline"));
+    harness.pointer("pointerdown", 5, 1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onResize).toHaveBeenCalledTimes(2);
+    onResize.mockReturnValueOnce(new Promise(() => {}));
+    key(surface, "b", "KeyB");
+    expect(onResize).toHaveBeenCalledTimes(3);
+    vi.advanceTimersByTime(1_000);
+    expect(onResize).toHaveBeenCalledTimes(3);
+    key(surface, "c", "KeyC");
+    expect(onResize).toHaveBeenCalledTimes(4);
+    surface.write("\x1b]7770;20;6\x07");
+    key(surface, "d", "KeyD");
+    expect(onResize).toHaveBeenCalledTimes(4);
+  });
+
+  it("sends the local size once on input or click while the other window has the PTY", async () => {
+    const harness = createHarness();
+    const sent: string[] = [];
+    const surface = await harness.create({
+      onResize: (cols, rows) => {
+        sent.push(`${cols}x${rows}`);
+      },
+      onData: (data) => sent.push(data),
+      beforeKey: () => true,
+    });
+    vi.advanceTimersByTime(200);
+    sent.length = 0;
+    surface.write("\x1b]7770;32;12\x07\x1b[10;24Hxyz");
+    harness.flushFrame();
+    expect(surface.input.style.left).toBe("156px");
+    expect(surface.input.style.top).toBe("84px");
+    harness.pointer("pointerdown", 133, 1, {}, 0, 87);
+    harness.pointer("pointermove", 149, 1, {}, 0, 87);
+    expect(surface.getSelection()).toBe("xyz");
+    harness.pointer("pointerup", 149, 0, {}, 0, 87);
+    key(surface, "a", "KeyA");
+    key(surface, "b", "KeyB");
+    expect(sent).toEqual(["20x6", "a", "b"]);
+    surface.write("\x1b]7770;20;6\x07\x1b]7770;30;6\x07");
+    key(surface, "c", "KeyC");
+    key(surface, "d", "KeyD");
+    expect(sent).toEqual(["20x6", "a", "b", "20x6", "c", "d"]);
+    surface.resetAndWrite("unmarked server");
+    harness.mount.clientWidth = 88;
+    harness.resize();
+    expect(harness.renderedSnapshot.cols).toBe(10);
+    surface.dispose();
+    vi.advanceTimersByTime(500);
+    expect(sent).toHaveLength(6);
+  });
+
   it("sends the settled grid when a resize drag is released", async () => {
     const harness = createHarness();
     const onResize = vi.fn<(cols: number, rows: number) => void>();
@@ -853,6 +1037,17 @@ describe("GhosttyTerminalSurface visibility", () => {
     surface.setVisible(true);
     vi.advanceTimersByTime(150);
     expect(onResize).toHaveBeenCalledExactlyOnceWith(20, 6);
+  });
+
+  it("separates replies from live queries and never answers replayed history", async () => {
+    const harness = createHarness();
+    const onReply = vi.fn();
+    const surface = await harness.create({ onReply });
+    surface.resetAndWrite("\x1b[5n");
+    expect(onReply).not.toHaveBeenCalled();
+    surface.write("\x1b[5n");
+    expect(onReply).toHaveBeenCalledExactlyOnceWith("\x1b[0n");
+    expect(harness.onData).not.toHaveBeenCalled();
   });
 
   it("stops hidden snapshots and paint while preserving live VT replies and the next cursor", async () => {
@@ -975,6 +1170,82 @@ describe("GhosttyTerminalSurface visibility", () => {
     harness.touch("pointerup", 68);
     harness.flushFrame();
     expect(harness.renderedSnapshot.rowData[0]?.text).not.toBe(bottom);
+  });
+
+  it("positions a selection after reflow even if its old columns are outside the grid", async () => {
+    const harness = createHarness();
+    const surface = await harness.create();
+    surface.write("0123456789ABCDEFGHIJ012345");
+    harness.flushFrame();
+
+    // A backwards drag from column 19 to 12 of a 20-column terminal.
+    harness.pointer("pointerdown", 157, 1);
+    harness.pointer("pointermove", 101, 1);
+    harness.pointer("pointerup", 101, 0);
+    expect(surface.getSelection()).toBe("CDEFGHIJ");
+
+    harness.mount.clientWidth = 88;
+    harness.resize();
+    expect(surface.getSelectionEndClientRect()).toEqual({ right: 84, bottom: 36 });
+    expect(surface.getSelectionPosition()).toEqual({ start: { x: 2, y: 1 }, end: { x: 9, y: 1 } });
+    expect(surface.getSelection()).toBe("CDEFGHIJ");
+    harness.mount.clientWidth = 168;
+    harness.resize();
+    expect(surface.getSelectionPosition()).toEqual({
+      start: { x: 12, y: 0 },
+      end: { x: 19, y: 0 },
+    });
+  });
+
+  it("keeps the start of a drag anchored while resizing", async () => {
+    const harness = createHarness();
+    const surface = await harness.create();
+    surface.write("0123456789ABCDEFGHIJ012345");
+    harness.flushFrame();
+    harness.pointer("pointerdown", 101, 1);
+    harness.pointer("pointermove", 117, 1);
+    expect(surface.getSelection()).toBe("CDE");
+    harness.mount.clientWidth = 88;
+    harness.resize();
+    harness.pointer("pointermove", 77, 1, {}, 0, 21);
+    harness.pointer("pointerup", 77, 0, {}, 0, 21);
+    expect(surface.getSelection()).toBe("CDEFGHIJ");
+  });
+
+  it.each([
+    ["word", "local"],
+    ["line", "local"],
+    ["word", "marked"],
+    ["line", "marked"],
+  ])("shrinks a backwards %s drag after %s reflow", async (unit, reflow) => {
+    const harness = createHarness();
+    const surface = await harness.create();
+    if (reflow === "marked") surface.write("\x1b]7770;20;6\x07");
+    const line = unit === "line";
+    surface.write(line ? "one\r\ntwo\r\nthree" : "one two three");
+    harness.flushFrame();
+    const startX = line ? 5 : 77;
+    const startY = line ? 37 : 5;
+    for (let click = 0; click < (line ? 2 : 1); click++) {
+      harness.pointer("pointerdown", startX, 1, {}, 0, startY);
+      harness.pointer("pointerup", startX, 0, {}, 0, startY);
+    }
+    harness.pointer("pointerdown", startX, 1, {}, 0, startY);
+    expect(surface.getSelection()).toBe("three");
+    harness.pointer("pointermove", 5, 1);
+    expect(surface.getSelection()).toBe(line ? "one\ntwo\nthree" : "one two three");
+
+    harness.mount.clientWidth = 88;
+    harness.resize();
+    if (reflow === "marked") {
+      surface.write("\x1b]7770;10;6\x07");
+      harness.flushFrame();
+    }
+    expect(surface.getSelection()).toBe(line ? "one\ntwo\nthree" : "one two three");
+    harness.pointer("pointermove", line ? 5 : 37, 1, {}, 0, line ? 21 : 5);
+    expect(surface.getSelection()).toBe(line ? "two\nthree" : "two three");
+    harness.pointer("pointermove", 5, 1, {}, 0, line ? 37 : 21);
+    expect(surface.getSelection()).toBe("three");
   });
 
   it("keeps the selection on reveal and applies a hidden selection clear", async () => {
@@ -1152,6 +1423,37 @@ describe("GhosttyTerminalSurface visibility", () => {
 
     expect(onLinkActivate).toHaveBeenCalledOnce();
   });
+
+  it.each(["above", "below"])(
+    "selects a wrapped word or line that continues %s the viewport",
+    async (where) => {
+      const harness = createHarness();
+      const surface = await harness.create();
+      const word = "superlong".repeat(5);
+      const line = word + " extra";
+      if (where === "above") {
+        surface.write(line + "\r\n1\r\n2\r\n3\r\n4");
+      } else {
+        surface.write("1\r\n2\r\n3\r\n4\r\n5\r\n" + line);
+        surface.scrollbar.dispatchEvent(
+          Object.assign(new Event("keydown", { cancelable: true }), { key: "Home" }),
+        );
+      }
+      harness.flushFrame();
+      const click = () => {
+        const y = where === "above" ? 5 : 85;
+        harness.pointer("pointerdown", 13, 1, {}, 0, y);
+        harness.pointer("pointerup", 13, 0, {}, 0, y);
+      };
+      click();
+      click();
+      expect(surface.getSelection()).toBe(word);
+      click();
+      expect(surface.getSelection()).toBe(line);
+      expect(surface.getSelectionPosition()?.start.y).toBe(where === "above" ? 0 : 5);
+      expect(surface.getSelectionEndClientRect() === null).toBe(where === "below");
+    },
+  );
 
   it("uses repeated link clicks for word and line selection", async () => {
     const harness = createHarness();
@@ -1406,6 +1708,30 @@ describe("terminalLinkAtPositionWithRange", () => {
         end: { x: 12, y: 1 },
       },
     });
+  });
+
+  it("checks the edges of the link itself when part of a wrapped line is out of view", () => {
+    const row = (text: string, isWrapContinuation: boolean, wrapsToNext: boolean): GhosttyRow => ({
+      cells: Array.from(text, (character) => cell(character)),
+      text: text.trimEnd(),
+      isWrapContinuation,
+      wrapsToNext,
+    });
+    // A final period can be the middle of a hostname. Removing punctuation for
+    // activation must not turn a clipped address into a different link.
+    expect(
+      terminalLinkAtPositionWithRange([row("https://example.", false, true)], 0, 3),
+    ).toBeNull();
+    expect(terminalLinkAtPositionWithRange([row("src/example.ts:", false, true)], 0, 3)).toBeNull();
+
+    const rows = [row("tail https://exa", true, true), row("mple.test/abc xy", true, true)];
+    expect(terminalLinkAtPositionWithRange(rows, 1, 1)).toEqual({
+      text: "https://example.test/abc",
+      range: { start: { x: 5, y: 0 }, end: { x: 12, y: 1 } },
+    });
+    expect(
+      terminalLinkAtPositionWithRange([row("https://x.test/ ", false, true)], 0, 2)?.text,
+    ).toBe("https://x.test/");
   });
 
   it("refuses links truncated at the viewport edges instead of mis-resolving", () => {

@@ -147,6 +147,9 @@ const DefinitionOverrides: Record<string, Schema.Json> = {
   PlanType: { type: "string" },
   // Hooks gain events too (0.179 has `preModelRequest`), and what a hook did must still be shown.
   HookEventName: { type: "string" },
+  // Kinds are added (0.178 has `humanCommand`). A closed enum fails the whole decode, so a newer
+  // Codex could no longer ask; the adapter asks every time about a kind it does not know.
+  CommandExecutionApprovalKind: { type: "string" },
   // Newer custom Codex binaries emit partial answers before additional tools or text.
   MessagePhase: {
     description:
@@ -172,9 +175,9 @@ const DefinitionOverrides: Record<string, Schema.Json> = {
   },
 };
 
-// Codex sends error codes this ref does not list yet (e.g. `modelNotFound`). A closed enum
-// fails the whole notification decode, which drops a failed `turn/completed` and leaves the turn running.
-const OpenStringEnumDefinitions = new Set(["CodexErrorInfo"]);
+// An unknown error code or source label must not drop the turn completion or thread listing.
+// The legacy and v2 source lists already differ (e.g. mcp is only in the legacy list).
+const OpenStringEnumDefinitions = new Set(["CodexErrorInfo", "SessionSource"]);
 
 function openStringEnum(schema: Schema.Json): Schema.Json {
   if (!isJsonSchemaNode(schema) || !Array.isArray(schema.oneOf)) return schema;
@@ -211,6 +214,34 @@ function acceptImageFileIds(schema: Schema.Json): Schema.Json {
         required: variant.required.filter((key: Schema.Json) => key !== "result"),
       };
     }),
+  };
+}
+
+// Codex 0.178 and 0.180 can report `{ type: "gcp" }` in `account/read`.
+function acceptGcpAccount(schema: Schema.Json): Schema.Json {
+  if (!isJsonSchemaNode(schema) || !Array.isArray(schema.oneOf)) return schema;
+  const hasGcp = schema.oneOf.some(
+    (variant: Schema.Json) =>
+      isJsonSchemaNode(variant) &&
+      isJsonSchemaNode(variant.properties) &&
+      isJsonSchemaNode(variant.properties.type) &&
+      Array.isArray(variant.properties.type.enum) &&
+      variant.properties.type.enum.includes("gcp"),
+  );
+  if (hasGcp) return schema;
+  return {
+    ...schema,
+    oneOf: [
+      ...schema.oneOf,
+      {
+        type: "object",
+        title: "GcpAccount",
+        properties: {
+          type: { type: "string", enum: ["gcp"], title: "GcpAccountType" },
+        },
+        required: ["type"],
+      },
+    ],
   };
 }
 
@@ -770,7 +801,9 @@ const generateFiles = Effect.fn("generateFiles")(function* () {
                 ? openStringEnum(definitionSchema)
                 : definitionName === "ThreadItem"
                   ? acceptImageFileIds(definitionSchema)
-                  : definitionSchema),
+                  : definitionName === "Account"
+                    ? acceptGcpAccount(definitionSchema)
+                    : definitionSchema),
             localDefinitionNames,
             file.namespace,
             exportNameByQualifiedName,

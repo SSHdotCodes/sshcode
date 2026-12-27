@@ -200,6 +200,9 @@ class NodePtyProcess implements PtyAdapter.PtyProcess {
   }
 
   kill(signal?: string): void {
+    // The delayed SIGKILL can outlive the shell. On Unix node-pty signals the numeric PID,
+    // which may already belong to a different process.
+    if (this.exitEvent) return;
     // node-pty terminates the Windows process tree without a POSIX signal.
     this.process.kill(this.platform === "win32" ? undefined : signal);
   }

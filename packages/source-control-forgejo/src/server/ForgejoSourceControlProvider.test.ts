@@ -6,6 +6,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
@@ -1625,7 +1626,7 @@ it.effect("falls back to tea when fj is missing or has no account for this serve
 
 it.effect("handles fj mutation statuses without retrying failures or reading absent bodies", () =>
   Effect.gen(function* () {
-    for (const status of [204, 205, 302, 401, 403, 404, 429, 500]) {
+    for (const status of [0, 204, 205, 302, 401, 403, 404, 429, 500]) {
       let writes = 0;
       yield* Effect.gen(function* () {
         const cli = yield* ForgejoCli.make;
@@ -1638,11 +1639,13 @@ it.effect("handles fj mutation statuses without retrying failures or reading abs
             body: { body: "only once" },
           })
           .pipe(Effect.result);
-        assert.strictEqual(result._tag, status < 300 ? "Success" : "Failure");
+        assert.strictEqual(result._tag, status > 0 && status < 300 ? "Success" : "Failure");
         if (result._tag === "Success") assert.strictEqual(result.success.stdout, "");
         if (result._tag === "Failure") {
           assert.strictEqual(result.failure.command, "fj");
-          assert.strictEqual(result.failure.httpStatus, status);
+          assert.strictEqual(result.failure.httpStatus, status || undefined);
+          assert.strictEqual(result.failure.unanswered === true, status === 0);
+          assert.isUndefined(result.failure.cause);
         }
         assert.strictEqual(writes, 1);
       }).pipe(
@@ -1668,6 +1671,15 @@ it.effect("handles fj mutation statuses without retrying failures or reading abs
               request.url,
               "https://forgejo.local/api/v1/repos/maria/project/issues/42/comments",
             );
+            if (status === 0)
+              return Effect.fail(
+                new HttpClientError.HttpClientError({
+                  reason: new HttpClientError.TransportError({
+                    request,
+                    cause: new Error("offline"),
+                  }),
+                }),
+              );
             return Effect.succeed(
               HttpClientResponse.fromWeb(
                 request,

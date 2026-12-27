@@ -15,6 +15,7 @@ import { Button, InlineButton } from "../ui/button";
 import { formatProviderDriverKindLabel } from "../../providerModels";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { ExpandableText } from "../settings/ExpandableText";
+import { isProviderCheckPending } from "../settings/providerStatus";
 
 /** Unsupported and broken versions fail mid-turn, so they warn even when ready. */
 function getIncompatibleVersion(status: ServerProvider) {
@@ -82,7 +83,8 @@ export function getProviderStatusBannerKey(
   }
   const signedOut = getSignedOut(status, options.showRecentFailure ?? false);
   if (signedOut) return [status.instanceId, "signed_out", signedOut.occurredAt].join("\u0000");
-  if (status.status === "ready") return null;
+  // The first snapshot reports installed: false until the program answers.
+  if (status.status === "ready" || isProviderCheckPending(status)) return null;
   // Antigravity checks saved credentials when a session starts. Its local
   // health check leaves auth unknown after a restart, which is not a failure.
   if (

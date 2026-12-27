@@ -29,6 +29,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as Random from "effect/Random";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
@@ -645,6 +646,43 @@ it.live("delivers only matching events to filtered publish-time subscribers", ()
   }).pipe(Effect.provide(makeMemoryPersistenceLayer())),
 );
 
+it.live("a reader can run during a large save and sees both rows only after commit", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const dir = yield* fs.makeTempDirectoryScoped({ prefix: "large-event-" });
+    const dbPath = path.join(dir, "statev2.sqlite");
+    yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("large");
+      yield* sink.write({ events: [threadCreatedEvent(threadId)] });
+      const reader = yield* Effect.acquireRelease(
+        Effect.sync(() => new NodeSqlite.DatabaseSync(dbPath, { readOnly: true })),
+        (connection) => Effect.sync(() => connection.close()),
+      );
+      const saved = reader.prepare(`
+        SELECT (SELECT count(*) FROM orchestration_events WHERE event_id = 'large-event') AS events,
+          (SELECT count(*) FROM orchestration_v2_projection_turn_items WHERE turn_item_id = 'large-item') AS items
+      `);
+      const event = turnItemEvent({
+        eventId: "large-event",
+        itemId: "large-item",
+        threadId,
+        ordinal: 1,
+        text: "x".repeat(2 * 1024 * 1024),
+      });
+      const check = yield* Deferred.make<ReturnType<typeof saved.get>>();
+      setImmediate(() => Deferred.doneUnsafe(check, Exit.succeed(saved.get())));
+      const [committed] = yield* sink.write({ events: [event] });
+      const after = saved.get();
+      const during = yield* Deferred.await(check);
+      assert.deepEqual({ ...during }, { events: 0, items: 0 });
+      assert.deepEqual({ ...after }, { events: 1, items: 1 });
+      assert.equal(committed?.sequence, 2);
+    }).pipe(Effect.provide(makePersistenceLayer(dbPath)));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.live("preserves every acknowledged group-committed event across a SIGKILL (kill -9) crash", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -659,14 +697,14 @@ it.live("preserves every acknowledged group-committed event across a SIGKILL (ki
       yield* sink.write({ events: threadIds.map(threadCreatedEvent) });
     }).pipe(Effect.provide(makePersistenceLayer(dbPath)));
 
-    // Spawn a child process that continuously runs concurrent group-committed EventSink writes,
-    // printing `ACK <eventId> <sequence> <threadId>` ONLY after `sink.write` resolves.
+    // Observe both sides of the commit. A subscriber can see text before the writer gets its ACK.
     const serverSrc = NodePath.resolve(import.meta.dirname, "..");
     const workerCode = `
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
 import { EventId, ThreadId, TurnItemId } from "@t3tools/contracts";
 import * as OrchestrationEventStore from ${JSON.stringify(NodePath.join(serverSrc, "persistence/OrchestrationEventStore.ts"))};
 import * as SqlitePersistence from ${JSON.stringify(NodePath.join(serverSrc, "persistence/Sqlite.ts"))};
@@ -686,19 +724,32 @@ const layer = EventSink.layer.pipe(
 const now = DateTime.makeUnsafe("2026-12-23T19:00:00Z");
 const program = Effect.gen(function* () {
   const sink = yield* EventSink.EventSinkV2;
+  const afterSequence = yield* sink.latestSequence();
+  yield* Effect.forkChild(
+    sink.stream({ afterSequence }).pipe(
+      Stream.runForEach(({ sequence, event }) => Effect.sync(() => {
+        process.stdout.write("SEEN " + JSON.stringify([sequence, event.id, event.threadId, event.payload.text]) + "\\n");
+      })),
+    ),
+    { startImmediately: true },
+  );
   yield* Effect.forEach(
     Array.from({ length: 8 }, (_, i) => i),
     (tIdx) =>
       Effect.gen(function* () {
         const threadId = ThreadId.make(\`crash-thread-\${tIdx}\`);
+        let text = "";
         for (let step = 0; step < 500; step += 1) {
           const eventId = \`crash-ev-\${tIdx}-\${step}\`;
+          const updatedAt = DateTime.add(now, { milliseconds: step + 1 });
+          const messageId = \`crash-msg-\${tIdx}\`;
+          text += \`thread=\${tIdx} step=\${step} "é🙂" \${"word ".repeat(250)}\\n\`;
           const stored = yield* sink.write({
             events: [{
               id: EventId.make(eventId),
               type: "turn-item.updated",
               threadId,
-              occurredAt: now,
+              occurredAt: updatedAt,
               payload: {
                 id: TurnItemId.make(\`crash-item-\${tIdx}\`),
                 threadId,
@@ -713,10 +764,21 @@ const program = Effect.gen(function* () {
                 title: null,
                 startedAt: now,
                 completedAt: null,
-                updatedAt: now,
+                updatedAt,
                 type: "assistant_message",
-                messageId: \`crash-msg-\${tIdx}\`,
-                text: \`thread=\${tIdx} step=\${step}\`,
+                messageId,
+                text,
+                streaming: true,
+              },
+            }, {
+              id: EventId.make("msg-" + eventId),
+              type: "message.updated",
+              threadId,
+              occurredAt: updatedAt,
+              payload: {
+                id: messageId, threadId, runId: null, nodeId: null,
+                role: "assistant", text, attachments: [],
+                createdBy: "agent", creationSource: "provider", createdAt: now, updatedAt,
                 streaming: true,
               },
             }],
@@ -737,6 +799,8 @@ await Effect.runPromise(program);
       readonly threadId: string;
     }> = [];
 
+    const seen: string[] = [];
+    const cut = yield* Random.nextIntBetween(121, 481);
     yield* Effect.promise(
       () =>
         new Promise<void>((resolve, reject) => {
@@ -754,27 +818,29 @@ await Effect.runPromise(program);
           child.stderr.on("data", (chunk: Buffer) => {
             stderr += chunk.toString("utf8");
           });
-          child.stdout.on("data", (chunk: Buffer) => {
-            buf += chunk.toString("utf8");
+          child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+            buf += chunk;
             for (;;) {
               const nl = buf.indexOf("\n");
               if (nl === -1) break;
               const line = buf.slice(0, nl).trim();
               buf = buf.slice(nl + 1);
-              if (!line.startsWith("ACK ")) continue;
-              const [, eventId, seqText, threadId] = line.split(" ");
-              if (eventId && seqText && threadId) {
-                acked.push({ eventId, sequence: Number(seqText), threadId });
+              if (line.startsWith("SEEN ")) seen.push(line.slice(5));
+              if (line.startsWith("ACK ")) {
+                const [, eventId, seqText, threadId] = line.split(" ");
+                if (eventId && seqText && threadId) {
+                  acked.push({ eventId, sequence: Number(seqText), threadId });
+                }
               }
-              if (!killed && acked.length >= 60) {
-                killed = true;
-                child.kill("SIGKILL");
+              if (!killed && ((acked.length >= 60 && seen.length >= cut) || acked.length > 600)) {
+                killed = child.kill("SIGKILL");
               }
             }
           });
           child.on("error", reject);
-          child.on("exit", (code, signal) => {
-            if (!killed && code !== 0) {
+          // Drain complete lines still in the pipe at the time of the kill.
+          child.on("close", (code, signal) => {
+            if (!killed || signal !== "SIGKILL") {
               reject(new Error(`Crash writer exited early (${code}/${signal}): ${stderr}`));
               return;
             }
@@ -784,6 +850,8 @@ await Effect.runPromise(program);
     );
 
     assert.isAtLeast(acked.length, 60);
+    // Past 600 writes it was killed without waiting for the chosen moment.
+    if (acked.length <= 600) assert.isAtLeast(seen.length, cut);
 
     // Reopen SQLite directly after SIGKILL (triggering WAL recovery) and verify every
     // acknowledged event survived with its exact sequence number and no duplicates.
@@ -812,5 +880,42 @@ await Effect.runPromise(program);
     } finally {
       db.close();
     }
+
+    // A transaction can land just before the kill and never be announced. The live stream must
+    // be an exact prefix of replay, and the reopened chat must have both halves of the last write.
+    yield* Effect.gen(function* () {
+      const store = yield* EventStore.EventStoreV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const replay = yield* store.read({ afterSequence: threadIds.length }).pipe(Stream.runCollect);
+      assert.deepEqual(
+        replay
+          .slice(0, seen.length)
+          .map(({ sequence, event }) =>
+            JSON.stringify([
+              sequence,
+              event.id,
+              event.threadId,
+              "text" in event.payload && event.payload.text,
+            ]),
+          ),
+        seen,
+      );
+      for (const id of threadIds) {
+        const rows = replay.filter(({ event }) => event.threadId === id);
+        const snapshot = yield* projections.getThreadSnapshot(id);
+        assert.equal(rows.length % 2, 0);
+        if (!rows.length) continue;
+        const item = rows.at(-2)!.event;
+        const last = rows.at(-1)!;
+        if (item.type !== "turn-item.updated" || last.event.type !== "message.updated") {
+          assert.fail(`Incomplete reply in ${id}`);
+        }
+        assert.equal(last.event.id, `msg-${item.id}`);
+        assert.equal(snapshot.snapshotSequence, last.sequence);
+        assert.deepEqual(snapshot.projection.turnItems, [item.payload]);
+        assert.deepEqual(snapshot.projection.messages, [last.event.payload]);
+        assert.deepEqual(snapshot.projection.thread.updatedAt, last.event.occurredAt);
+      }
+    }).pipe(Effect.provide(makePersistenceLayer(dbPath)));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

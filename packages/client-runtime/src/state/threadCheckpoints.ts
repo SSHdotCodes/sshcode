@@ -37,6 +37,9 @@ export interface MessageRewindPlan {
 export const REWIND_STARTS_NEW_SESSION_NOTICE =
   "This agent cannot rewind a chat: it starts a new session and gets the earlier messages as text.";
 
+export const REWIND_FILE_NOTICE =
+  "“Revert files too” also undoes edits you made after this message.";
+
 /** Whether the active provider session rewinds by starting a new session. */
 function activeRollbackStartsNewSession(
   projection: Pick<
@@ -69,6 +72,18 @@ function isFileActivityItem(item: { readonly type: string; readonly runId: RunId
  */
 function isGoneRun(run: Pick<OrchestrationV2Run, "status" | "startedAt">): boolean {
   return run.status === "rolled_back" || (run.status === "cancelled" && run.startedAt === null);
+}
+
+/** A later baseline can replace the checkpoint of a run that was undone. */
+export function checkpointAtTurn(
+  checkpoints: ReadonlyArray<OrchestrationV2Checkpoint>,
+  turnCount: number,
+) {
+  return checkpoints.findLast((candidate) =>
+    turnCount === 0
+      ? candidate.ordinalWithinScope === 0 && candidate.appRunOrdinal === null
+      : candidate.appRunOrdinal === turnCount,
+  );
 }
 
 /**
@@ -108,18 +123,7 @@ export function deriveMessageRewindPlan(
   while (gone.has(turnCount) && !savedBefore.has(turnCount)) turnCount -= 1;
   // With runs in between, the target's files are older than the ones the message started from.
   const targetIsAdjacent = turnCount === Math.max(0, source.appRunOrdinal - 1);
-  let target: OrchestrationV2Checkpoint | undefined;
-  for (let index = projection.checkpoints.length - 1; index >= 0; index--) {
-    const candidate = projection.checkpoints[index]!;
-    const matches =
-      turnCount === 0
-        ? candidate.ordinalWithinScope === 0 && candidate.appRunOrdinal === null
-        : candidate.appRunOrdinal === turnCount;
-    if (matches) {
-      target = candidate;
-      break;
-    }
-  }
+  const target = checkpointAtTurn(projection.checkpoints, turnCount);
   if (target === undefined || !isRewindableCheckpointStatus(target.status)) return null;
   const isLatestRun = projection.runs.every(
     (candidate) => candidate.ordinal <= run.ordinal || candidate.status === "rolled_back",

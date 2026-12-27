@@ -5,6 +5,9 @@ import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { useThreadFindNavigation } from "./useThreadFindNavigation";
+import { toastManager } from "../ui/toast";
+
+vi.mock("../ui/toast", () => ({ toastManager: { add: vi.fn() } }));
 
 const renders = vi.fn();
 function Probe(props: Parameters<typeof useThreadFindNavigation>[0]) {
@@ -74,6 +77,30 @@ afterEach(async () => {
 });
 
 describe("find result navigation", () => {
+  it("stops a deleted match without blocking the next one", async () => {
+    const onLoadEarlier = vi.fn();
+    const historyControls = { hasMoreHistory: true, loading: false, error: null, onLoadEarlier };
+    const pending = { ...props, rowIndex: -1, entries: [{ id: "recent" }], historyControls };
+    await act(async () => root.render(<Probe {...pending} />));
+    const unavailable = { ...historyControls, unavailableEntryId: "message" };
+    await act(async () => root.render(<Probe {...pending} historyControls={unavailable} />));
+    await act(async () => root.render(<Probe {...pending} entries={[{ id: "older" }]} />));
+    expect(onLoadEarlier).toHaveBeenCalledExactlyOnceWith("message");
+    expect(toastManager.add).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ title: "That message is no longer here" }),
+    );
+    await act(async () =>
+      root.render(
+        <Probe
+          {...pending}
+          historyControls={unavailable}
+          match={{ entryId: "different", runId: null, occurrence: 0 }}
+        />,
+      ),
+    );
+    expect(onLoadEarlier).toHaveBeenLastCalledWith("different");
+  });
+
   it("retargets a pending first jump when progressive history moves the matching row", async () => {
     container.replaceChildren();
     let first!: () => void;
@@ -133,7 +160,7 @@ describe("find result navigation", () => {
     expect(scrollToIndex).not.toHaveBeenCalled();
   });
 
-  it("respects scrolling away from a partial match before activity arrives", async () => {
+  it.each(["viewport", "list"])("respects %s scroll while loading history", async (target) => {
     const historyControls = {
       hasMoreHistory: true,
       loading: true,
@@ -142,7 +169,8 @@ describe("find result navigation", () => {
     };
     await act(async () => root.render(<Probe {...props} historyControls={historyControls} />));
     rect = new DOMRect(0, -600, 40, 20);
-    container.dispatchEvent(new Event("scroll"));
+    const scroller = target === "viewport" ? container : container.firstElementChild!;
+    scroller.dispatchEvent(new Event("scroll"));
     await act(async () =>
       root.render(
         <Probe
@@ -283,6 +311,168 @@ describe("find result navigation", () => {
     expect(
       Array.from(CSS.highlights.get("t3-thread-find-active") ?? [], (range) => range.toString()),
     ).toEqual(["COD4"]);
+  });
+
+  it("moves a name cut to one line along to its match, and back when find goes on", async () => {
+    container.innerHTML = `<div data-timeline-row-id="message">
+      <span class="truncate" data-thread-find-text>A long name with COD4</span></div>
+      <div data-timeline-row-id="next"><p data-thread-find-text>COD4</p></div>`;
+    const line = container.querySelector<HTMLElement>(".truncate")!;
+    line.getBoundingClientRect = () => new DOMRect(0, 200, 300, 20);
+    rect = new DOMRect(500, 200, 40, 20);
+    await act(async () => root.render(<Probe {...props} />));
+    expect(line.scrollLeft).toBe(256);
+    expect(line.style.textOverflow).toBe("clip");
+    await act(async () =>
+      root.render(
+        <Probe
+          {...props}
+          navigationId={1}
+          match={{ entryId: "next", runId: null, occurrence: 0 }}
+        />,
+      ),
+    );
+    expect(line.scrollLeft).toBe(0);
+    expect(line.style.textOverflow).toBe("");
+  });
+
+  it("reveals a match inside a clipped cell and scrolls the table to that column", async () => {
+    container.innerHTML = `<div data-timeline-row-id="message">
+      <div data-thread-find-text class="chat-markdown-table-container" data-expanded="false">
+        <div data-slot="scroll-area-viewport"><table><tbody><tr>
+          <td>COD4</td><td>More details about <strong>COD4</strong></td>
+        </tr></tbody></table></div>
+      </div></div>`;
+    const viewport = container.querySelector<HTMLElement>("[data-slot]")!;
+    const cell = container.querySelector<HTMLElement>("td:last-child")!;
+    viewport.getBoundingClientRect = () => new DOMRect(0, 200, 300, 40);
+    cell.getBoundingClientRect = () => new DOMRect(400 - viewport.scrollLeft, 200, 200, 40);
+    Object.defineProperty(Range.prototype, "getBoundingClientRect", {
+      configurable: true,
+      value(this: Range) {
+        const left = cell.contains(this.startContainer) ? 650 - cell.scrollLeft : 10;
+        return new DOMRect(left - viewport.scrollLeft, 200, 40, 20);
+      },
+    });
+    await act(async () =>
+      root.render(<Probe {...props} match={{ entryId: "message", runId: null, occurrence: 1 }} />),
+    );
+    expect(cell.style.textOverflow).toBe("clip");
+    expect(cell.scrollLeft).toBeGreaterThanOrEqual(90);
+    expect(viewport.scrollLeft).toBeGreaterThan(300);
+    await act(async () => root.render(<Probe {...props} navigationId={1} />));
+    expect(cell.scrollLeft).toBe(0);
+    expect(cell.style.textOverflow).toBe("");
+    expect(viewport.scrollLeft).toBeLessThanOrEqual(10);
+  });
+
+  it("goes to the row of a text that a narrow window leaves out", async () => {
+    rect = new DOMRect();
+    await act(async () => root.render(<Probe {...props} rowIndex={7} />));
+    expect(scrollToIndex).toHaveBeenCalledExactlyOnceWith({
+      index: 7,
+      animated: false,
+      viewOffset: 96,
+    });
+  });
+
+  it("keeps a result visible through reflow unless the reader scrolled away", async () => {
+    let scroll = 300;
+    props.listRef.current = {
+      scrollToIndex,
+      scrollToOffset,
+      getState: () => ({ scroll }),
+    } as unknown as LegendListRef;
+    let notify!: ResizeObserverCallback;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: ResizeObserverCallback) {
+          notify = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const resize = async (width: number) => {
+      const contentRect = new DOMRect(0, 0, width, 600);
+      container.getBoundingClientRect = () => contentRect;
+      notify(
+        [
+          {
+            target: container,
+            contentRect,
+            borderBoxSize: [],
+            contentBoxSize: [],
+            devicePixelContentBoxSize: [],
+          },
+        ],
+        {} as ResizeObserver,
+      );
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    };
+    await act(async () => root.render(<Probe {...props} />));
+    await resize(800);
+    rect = new DOMRect(0, 950, 40, 20);
+    scrollToOffset.mockImplementationOnce(async ({ offset }) => {
+      scroll = offset;
+      rect = new DOMRect(0, 384, 40, 20);
+    });
+    await resize(420);
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    expect(scrollToOffset).toHaveBeenCalledExactlyOnceWith({ offset: 866, animated: false });
+    scroll = 150;
+    rect = new DOMRect(0, 1100, 40, 20);
+    await resize(600);
+    expect(scrollToOffset).toHaveBeenCalledTimes(1);
+  });
+
+  it("goes back to a result whose row a narrower pane pushed out of the list", async () => {
+    props.listRef.current = {
+      scrollToIndex,
+      scrollToOffset,
+      getState: () => ({ scroll: 300 }),
+    } as unknown as LegendListRef;
+    let notify!: ResizeObserverCallback;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: ResizeObserverCallback) {
+          notify = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const contentRect = new DOMRect(0, 0, 420, 600);
+    await act(async () => root.render(<Probe {...props} rowIndex={7} />));
+    scrollToIndex.mockClear();
+    await act(async () => {
+      container.replaceChildren();
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+    expect(scrollToIndex).not.toHaveBeenCalled();
+    container.getBoundingClientRect = () => contentRect;
+    await act(async () => {
+      notify(
+        [
+          {
+            target: container,
+            contentRect,
+            borderBoxSize: [],
+            contentBoxSize: [],
+            devicePixelContentBoxSize: [],
+          },
+        ],
+        {} as ResizeObserver,
+      );
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    });
+    expect(scrollToIndex).toHaveBeenCalledExactlyOnceWith({
+      index: 7,
+      animated: false,
+      viewOffset: 96,
+    });
   });
 
   it("moves only far enough to reveal text below the composer", async () => {

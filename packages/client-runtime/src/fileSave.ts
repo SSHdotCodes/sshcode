@@ -57,7 +57,8 @@ function isAnswer(error: unknown): error is Error {
 const ROOM =
   /no space left|out of space|enough (?:free |disk )?(?:space|room)|ENOSPC|EDQUOT|quota|NSCocoaErrorDomain Code=640\b/i;
 
-function writeFailure(cause: unknown): Error {
+/** What went wrong with the device the copy is written to, in words for the person. */
+export function writeFailure(cause: unknown): Error {
   const text = cause instanceof Error ? `${cause.name} ${cause.message}` : String(cause);
   if (ROOM.test(text)) return new FileSaveError("no_room", { cause });
   return new Error("The file could not be written on this device.", { cause });

@@ -1,6 +1,11 @@
+import { RunId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import * as DateTime from "effect/DateTime";
-import { resumedRestartNoticeIds } from "./restartNotice.ts";
+import {
+  indexTimelineRuns,
+  isRestartNoticeItem,
+  resumedRestartNoticeIds,
+} from "./restartNotice.ts";
 
 const notice = (runId: string) => ({
   item: {
@@ -68,5 +73,22 @@ describe("resumedRestartNoticeIds", () => {
     expect([
       ...resumedRestartNoticeIds([cut(1_000_033, 0), wake("run-2", 2_000_001, 3_600)] as never),
     ]).toEqual([]);
+  });
+});
+
+describe("indexTimelineRuns", () => {
+  it("labels a restart-cancelled run without a successor as interrupted by restart, not You stopped", () => {
+    const cutRunId = RunId.make("run-cut");
+    const manualRunId = RunId.make("run-manual");
+    const noticeItem = notice("run-cut").item as never;
+    expect(isRestartNoticeItem(noticeItem)).toBe(true);
+
+    const indexed = indexTimelineRuns([{ id: cutRunId }, { id: manualRunId }], new Set([cutRunId]));
+    expect(indexed.stoppedLabel(cutRunId, "2h 36m 12s")).toBe(
+      "Worked for 2h 36m 12s before restart",
+    );
+    expect(indexed.stoppedLabel(cutRunId, null)).toBe("Interrupted by restart");
+    expect(indexed.stoppedLabel(manualRunId, "12s")).toBe("You stopped after 12s");
+    expect(indexed.stoppedLabel(manualRunId, null)).toBe("You stopped this response");
   });
 });

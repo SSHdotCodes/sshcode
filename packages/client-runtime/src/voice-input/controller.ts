@@ -2,7 +2,7 @@ import { replaceTextRange } from "@t3tools/shared/composerTrigger";
 
 import type { PreparedVoiceTranscription, VoiceTranscriber } from "./transcription.ts";
 
-export const VOICE_RECORDING_LIMIT_SECONDS = 5 * 60;
+export const VOICE_RECORDING_LIMIT_SECONDS = 10 * 60;
 
 export type VoiceInputPhase = "idle" | "preparing" | "recording" | "transcribing" | "error";
 
@@ -70,18 +70,21 @@ type TranscriptCommitResult =
   | { readonly kind: "stale" }
   | { readonly kind: "empty" };
 
+function sameDraft(captured: VoiceDraftSnapshot, current: VoiceDraftSnapshot | null): boolean {
+  return (
+    current?.ownerKey === captured.ownerKey &&
+    current.text === captured.text &&
+    current.revision === captured.revision
+  );
+}
+
 export function resolveTranscriptCommit(
   captured: VoiceDraftSnapshot,
   current: VoiceDraftSnapshot | null,
   transcript: string,
   locale: string,
 ): TranscriptCommitResult {
-  if (
-    !current ||
-    current.ownerKey !== captured.ownerKey ||
-    current.text !== captured.text ||
-    current.revision !== captured.revision
-  ) {
+  if (!sameDraft(captured, current)) {
     return { kind: "stale" };
   }
 
@@ -95,17 +98,19 @@ export function resolveTranscriptCommit(
   const usesEnglishSpacing = normalizedLocale === "en" || normalizedLocale.startsWith("en-");
   let insertion = replacement;
   if (isEmptySelection && usesEnglishSpacing) {
-    const left = captured.text[captured.selection.start - 1];
-    const right = captured.text[captured.selection.start];
+    // Two UTF-16 units cover a supplementary letter or punctuation at a word boundary.
+    // Keep the existing join inside words and filenames such as log.txt.
+    const at = captured.selection.start;
+    const left = captured.text.slice(Math.max(0, at - 2), at);
+    const right = captured.text.slice(at, at + 2);
     const leftNeedsBoundary =
-      left !== undefined &&
-      /[\p{L}\p{N}.!?…%,:;)\]}'"’”]/u.test(left) &&
-      (right === undefined || /\s/.test(right));
+      /[\p{L}\p{M}\p{N}.!?…%,:;)\]}'"’”]$/u.test(left) && /^[.!?…,:;)\]}'"’”]?(?:\s|$)/.test(right);
     const rightNeedsBoundary =
-      right !== undefined &&
-      /[\p{L}\p{N}([{'"‘“]/u.test(right) &&
-      (left === undefined || /\s/.test(left));
-    insertion = `${leftNeedsBoundary ? " " : ""}${replacement}${rightNeedsBoundary ? " " : ""}`;
+      /^[\p{L}\p{N}([{'"‘“]/u.test(right) && /(?:^|\s)[([{'"‘“]?$/.test(left);
+    // Straight quotes can open or close. Inside an empty pair, leave both sides flush.
+    if (leftNeedsBoundary !== rightNeedsBoundary) {
+      insertion = leftNeedsBoundary ? ` ${replacement}` : `${replacement} `;
+    }
   }
 
   const result = replaceTextRange(
@@ -122,7 +127,7 @@ export function resolveTranscriptCommit(
 }
 
 type VoiceInputSession = {
-  abandoned: boolean;
+  closing: boolean;
   readonly released: Promise<void>;
   readonly release: () => void;
 };
@@ -133,7 +138,7 @@ let activeTranscriptionOperation: Promise<unknown> | null = null;
 function acquireSession(): VoiceInputSession | null {
   if (activeSession) return null;
   const { promise, resolve } = Promise.withResolvers<void>();
-  const token = { abandoned: false, released: promise, release: resolve };
+  const token = { closing: false, released: promise, release: resolve };
   activeSession = token;
   return token;
 }
@@ -218,7 +223,7 @@ export class VoiceInputController {
     try {
       for (
         let previousSession = activeSession;
-        previousSession?.abandoned;
+        previousSession?.closing;
         previousSession = activeSession
       ) {
         await previousSession.released;
@@ -267,12 +272,18 @@ export class VoiceInputController {
       this.recordingUri = this.dependencies.recorder.uri;
       this.rememberRecordingUri(this.recordingUri);
 
-      const capturedDraft = this.dependencies.readDraft();
-      if (!capturedDraft || capturedDraft.ownerKey !== initiatingDraft.ownerKey) {
-        this.setError("This draft is no longer available.", "retry");
+      // The selection belongs to the text at the mic tap, before permission or model setup.
+      const currentDraft = this.dependencies.readDraft();
+      if (!sameDraft(initiatingDraft, currentDraft)) {
+        this.setError(
+          currentDraft?.ownerKey === initiatingDraft.ownerKey
+            ? "The draft changed before recording started."
+            : "This draft is no longer available.",
+          "retry",
+        );
         return;
       }
-      this.capturedDraft = capturedDraft;
+      this.capturedDraft = initiatingDraft;
       this.dependencies.recorder.record({ forDuration: VOICE_RECORDING_LIMIT_SECONDS });
       this.setState({ phase: "recording", error: null, errorAction: null });
     } catch {
@@ -335,14 +346,22 @@ export class VoiceInputController {
   }
 
   handleRecorderStatus(status: VoiceRecorderStatus): Promise<void> | void {
-    if (this.state.phase !== "recording") return;
+    // The native recorder is reused. Its previous file can finish after a new mic tap.
+    if (status.url && this.recordingUri && status.url !== this.recordingUri) return;
     if (status.hasError) {
-      return this.interruptRecording(
-        status.error ?? "Voice recording was interrupted.",
-        status.url,
-      );
+      const message = status.error?.trim() || "Voice recording was interrupted.";
+      if (this.state.phase === "transcribing") {
+        // Stop can resolve before the encoder reports failure. Leave cleanup to finishRecording.
+        // After releasing the mic, a route reset without a file is unrelated to this clip.
+        if (!status.url && !this.recordingConfigured) return;
+        this.rememberRecordingUri(status.url);
+        this.invalidateOperation();
+        this.setError(message, "retry");
+        return;
+      }
+      return this.interruptRecording(message, status.url);
     }
-    if (status.isFinished) {
+    if (this.state.phase === "recording" && status.isFinished) {
       if (!status.url) {
         return this.interruptRecording();
       }
@@ -454,6 +473,8 @@ export class VoiceInputController {
   }
 
   private async releaseResources(): Promise<void> {
+    // Retry is already visible while a failed start is giving the microphone back.
+    if (this.sessionToken) this.sessionToken.closing = true;
     this.rememberRecordingUri(this.recordingUri);
     try {
       this.rememberRecordingUri(this.dependencies.recorder.uri);
@@ -491,7 +512,7 @@ export class VoiceInputController {
 
   private invalidateOperation(): void {
     this.operationToken += 1;
-    if (this.sessionToken) this.sessionToken.abandoned = true;
+    if (this.sessionToken) this.sessionToken.closing = true;
     this.transcriptionAbortController?.abort();
   }
 

@@ -26,6 +26,7 @@ import {
   fileBreadcrumbChildren,
   fileBreadcrumbParent,
   fileBreadcrumbs,
+  visibleBreadcrumbChildren,
 } from "./filePath";
 import { useProjectEntriesQuery } from "./projectFilesQueryState";
 
@@ -90,6 +91,10 @@ function BreadcrumbMenuContent(props: {
   const children = useMemo(
     () => fileBreadcrumbChildren(entries, props.directoryPath),
     [entries, props.directoryPath],
+  );
+  const visibleChildren = useMemo(
+    () => visibleBreadcrumbChildren(children, props.currentFilePath),
+    [children, props.currentFilePath],
   );
   const directoryAvailable = entriesQuery.data !== null;
   const parentPath = fileBreadcrumbParent(props.directoryPath);
@@ -160,7 +165,7 @@ function BreadcrumbMenuContent(props: {
               props.onOpenFile(path);
             }}
           >
-            {children.map((entry) => {
+            {visibleChildren.entries.map((entry) => {
               const isCurrentFile = entry.kind === "file" && entry.path === props.currentFilePath;
               const row = (
                 <>
@@ -202,6 +207,43 @@ function BreadcrumbMenuContent(props: {
                 </MenuRadioItem>
               );
             })}
+            {visibleChildren.currentEntryOutsideLimit ? (
+              <>
+                <MenuSeparator />
+                <MenuRadioItem
+                  key={visibleChildren.currentEntryOutsideLimit.path}
+                  value={visibleChildren.currentEntryOutsideLimit.path}
+                  closeOnClick
+                  aria-current="page"
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <PierreEntryIcon
+                      pathValue={visibleChildren.currentEntryOutsideLimit.path}
+                      kind={visibleChildren.currentEntryOutsideLimit.kind}
+                      theme={resolvedTheme}
+                    />
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <span
+                            className={cn(
+                              "min-w-0 flex-1 truncate",
+                              visibleChildren.currentEntryOutsideLimit.ignored &&
+                                "text-muted-foreground",
+                            )}
+                          />
+                        }
+                      >
+                        {visibleChildren.currentEntryOutsideLimit.label}
+                      </TooltipTrigger>
+                      <TooltipPopup side="right">
+                        {visibleChildren.currentEntryOutsideLimit.path}
+                      </TooltipPopup>
+                    </Tooltip>
+                  </span>
+                </MenuRadioItem>
+              </>
+            ) : null}
           </MenuRadioGroup>
         )}
       </MenuGroup>
@@ -214,10 +256,16 @@ function BreadcrumbMenuContent(props: {
           </MenuItem>
         </>
       ) : null}
-      {entriesTruncated ? (
+      {visibleChildren.omittedCount > 0 || entriesTruncated ? (
         <>
           <MenuSeparator />
-          <MenuItem disabled>Some workspace entries are not shown.</MenuItem>
+          <MenuItem disabled>
+            {visibleChildren.omittedCount > 0
+              ? entriesTruncated
+                ? "More items not shown. Open Files to browse all."
+                : `${visibleChildren.omittedCount.toLocaleString()} more ${visibleChildren.omittedCount === 1 ? "item" : "items"}. Open Files to browse all.`
+              : "Some workspace entries are not shown."}
+          </MenuItem>
         </>
       ) : null}
     </MenuPopup>

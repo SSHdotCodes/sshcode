@@ -84,11 +84,12 @@ const lists = [
 
 /**
  * The same text for equal rows, whatever the order of their fields. The server keeps a run's
- * `delegatedCompletion` when an older copy of the run is saved; no app reads it.
+ * `delegatedCompletion` when an older copy of the run is saved, and notes for later forks how
+ * long the chat was when a run was undone; no app reads either.
  */
 const textOf = (row: unknown) =>
   JSON.stringify(row, (key, value: unknown) =>
-    key === "delegatedCompletion"
+    key === "delegatedCompletion" || key === "rolledBackAfterOrdinal"
       ? undefined
       : typeof value === "object" && value !== null && !Array.isArray(value)
         ? Object.fromEntries(Object.entries(value).toSorted(([a], [b]) => (a < b ? -1 : 1)))

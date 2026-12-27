@@ -69,6 +69,16 @@ export const DEFAULT_CONNECTION_TIMINGS: ConnectionTimingsShape = {
   retryMaxDelayMs: 300_000,
 };
 
+// A Mac can lose both direct routes on a Wi-Fi change. Start each fallback
+// after a short silence so even the third can connect in the first second.
+// Receiving data extends the wait, and a slow first dial can still win.
+export const WEB_CONNECTION_TIMINGS = {
+  ...DEFAULT_CONNECTION_TIMINGS,
+  routeFallbackDelayMs: 300,
+  redialAfterMs: 3_000,
+  lookAgainAfterMs: 5_000,
+} satisfies ConnectionTimingsShape;
+
 /**
  * For a phone on cellular. A 20-second stall no longer drops a socket that is
  * still delivering, and a link that keeps failing is retried at least every

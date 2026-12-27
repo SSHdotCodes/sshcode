@@ -28,7 +28,7 @@ import { mergeWithDefaultKeybindings } from "@t3tools/shared/keybindings";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 
-import { isConnectedWithConfig } from "../components/settings/scopedSettings";
+import { isConnectedWithConfig } from "../components/settings/settingsScope";
 import { environmentCatalog } from "../connection/catalog";
 import {
   WEB_SERVER_CONFIG_SUBSCRIPTION_OPTIONS,

@@ -72,6 +72,8 @@ import * as Stream from "effect/Stream";
 
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import { continuesAnyRun, continuesRun, latestContinuation } from "./runContinuation.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -530,14 +532,10 @@ export interface ThreadManagementServiceShape {
     // gates; the type stays accurate anyway.
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
   >;
-  /**
-   * Archives a thread. When the thread's own agent asks, it is mid-turn, so the
-   * thread archives once that turn completes, unless more work waits by then.
-   */
+  /** An agent's archive waits for the target thread's turn, whoever asked. */
   readonly archiveThread: (input: {
     readonly threadId: ThreadId;
     readonly commandId: CommandId;
-    readonly byOwnAgent: boolean;
   }) => Effect.Effect<
     { readonly sequence: number } | { readonly archivesWhenTurnEnds: true },
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
@@ -624,43 +622,7 @@ export function latestRun(
   return projection.runs.toSorted((left, right) => right.ordinal - left.ordinal)[0];
 }
 
-const continuedRunId = (run: OrchestrationV2Run) =>
-  run.restartContinuationOfRunId ??
-  run.providerRetryContinuationOfRunId ??
-  run.delegatedLimitContinuationOfRunId;
-
-/** Whether `run` goes on by itself with the work of an earlier run. */
-const continuesAnyRun = (run: OrchestrationV2Run): boolean =>
-  continuedRunId(run) !== undefined || /^(?:limit|signin)-resume:/.test(run.userMessageId);
-
-/**
- * Whether `run` goes on by itself with the work of `source`: after a restart, a retry, a usage
- * limit's reset or a new sign-in.
- */
-export function continuesRun(run: OrchestrationV2Run, source: OrchestrationV2Run): boolean {
-  if (!continuesAnyRun(run)) return false;
-  const id = continuedRunId(run);
-  if (id !== undefined) return id === source.id;
-  const stopped = `${source.threadId}:${source.id}`;
-  return (
-    run.userMessageId === `signin-resume:${stopped}` ||
-    run.userMessageId.startsWith(`limit-resume:${stopped}:`)
-  );
-}
-
-/** The newest run that carries `run` on by itself, or `run`. */
-export function latestContinuation(
-  runs: ReadonlyArray<OrchestrationV2Run>,
-  run: OrchestrationV2Run,
-): OrchestrationV2Run {
-  let current = run;
-  for (let hops = 0; hops < runs.length; hops++) {
-    const next = runs.find((candidate) => continuesRun(candidate, current));
-    if (next === undefined) break;
-    current = next;
-  }
-  return current;
-}
+export { continuesRun, latestContinuation };
 
 export function latestActiveRun(
   projection: Pick<OrchestrationV2ThreadProjection, "runs">,
@@ -1080,32 +1042,42 @@ const make = Effect.gen(function* () {
       );
 
   const listProjectThreads: ThreadManagementServiceShape["listProjectThreads"] = (input) =>
-    orchestrator.getShellSnapshot({ projectId: input.projectId, location: "active" }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ThreadManagementProjectThreadsListError({
-            projectId: input.projectId,
-            cause,
-          }),
-      ),
-      Effect.map((snapshot) =>
-        snapshot.threads
-          .filter((thread) => !isHelperThreadId(thread.id))
-          .filter(
-            (thread) =>
-              input.includeSubagents || thread.lineage.relationshipToParent !== "subagent",
-          )
-          .toSorted(
-            (left, right) =>
-              DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt) ||
-              right.id.localeCompare(left.id),
-          ),
-      ),
-    );
+    orchestrator
+      .getShellSnapshot({
+        projectId: input.projectId,
+        location: "active",
+        excludeSubagents: !input.includeSubagents,
+        skipSessionBoxReads: true,
+      })
+      .pipe(
+        Effect.mapError(
+          (cause) =>
+            new ThreadManagementProjectThreadsListError({
+              projectId: input.projectId,
+              cause,
+            }),
+        ),
+        Effect.map((snapshot) =>
+          snapshot.threads
+            .filter((thread) => !isHelperThreadId(thread.id))
+            .filter(
+              (thread) =>
+                input.includeSubagents || thread.lineage.relationshipToParent !== "subagent",
+            )
+            .toSorted(
+              (left, right) =>
+                DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt) ||
+                right.id.localeCompare(left.id),
+            ),
+        ),
+      );
 
   const sendToThread: ThreadManagementServiceShape["sendToThread"] = (input) =>
     Effect.gen(function* () {
-      const target = yield* getProjectThreadRecords(input, ["runs", "providerTurns"]);
+      const target = yield* getProjectThreadRecords(input, ["runs", "providerTurns"], {
+        activeRunsOnly: true,
+        runningProviderTurnsOnly: true,
+      });
       if (target.thread.archivedAt !== null) {
         return yield* new ThreadManagementThreadArchivedError({
           threadId: input.threadId,
@@ -1188,10 +1160,21 @@ const make = Effect.gen(function* () {
         },
         beforeSend,
       );
-      const projection = yield* getProjectThreadRecords(input, ["runs", "messages", "turnItems"], {
-        messageIds: [input.messageId],
-        turnItemTypes: ["user_message"],
-      });
+      const receipt = (activeRunsOnly: boolean) =>
+        getProjectThreadRecords(input, ["runs", "messages", "turnItems"], {
+          activeRunsOnly,
+          messageIds: [input.messageId],
+          unorderedMessages: true,
+          turnItemMessageIds: [input.messageId],
+          turnItemTypes: ["user_message"],
+        });
+      // A replay (or a very fast finish) can name a run that has already left the queue.
+      let projection = yield* receipt(true);
+      const sentRunId = projection.messages.find(
+        (message) => message.id === input.messageId,
+      )?.runId;
+      if (sentRunId != null && !projection.runs.some((run) => run.id === sentRunId))
+        projection = yield* receipt(false);
       const message = projection.messages.find((candidate) => candidate.id === input.messageId);
       const run =
         message?.runId === null || message?.runId === undefined
@@ -1506,7 +1489,7 @@ const make = Effect.gen(function* () {
   const archiveThread: ThreadManagementServiceShape["archiveThread"] = Effect.fn(
     "orchestrationV2.threadManagement.archiveThread",
   )(function* (input) {
-    const shell = input.byOwnAgent ? yield* orchestrator.getThreadShell(input.threadId) : null;
+    const shell = yield* orchestrator.getThreadShell(input.threadId);
     if (shell != null && shell.activeRunId !== null) {
       // The archive after the turn would be refused with nobody left to tell.
       if (deniesLinkedThreadMutation(shell, shell.id, "thread.archive"))
@@ -1527,6 +1510,7 @@ const make = Effect.gen(function* () {
     }
     const result = yield* dispatch({
       type: "thread.archive",
+      creationSource: "mcp",
       commandId: input.commandId,
       threadId: input.threadId,
     });
@@ -1678,8 +1662,9 @@ const make = Effect.gen(function* () {
       const terminalResult = (
         run: OrchestrationV2Run,
         status: ThreadManagementTerminalRunStatus,
+        runs = target.runs,
       ) => {
-        const continuation = latestContinuation(target.runs, run);
+        const continuation = latestContinuation(runs, run);
         return {
           type: "already_terminal" as const,
           run: { ...run, status },
@@ -1699,7 +1684,7 @@ const make = Effect.gen(function* () {
       const activeRun = latestActiveRun(target);
       if (activeRun === undefined) {
         // Nothing runs, but the chat goes on by itself unless this ends its automatic retry, its
-        // restart's continuation or its wait for the usage limit.
+        // restart's continuation or its wait for the usage limit or for a sign-in.
         const { thread } = target;
         const asked = target.runs.filter(
           (run) => input.runId === undefined || input.runId === run.id,
@@ -1728,7 +1713,20 @@ const make = Effect.gen(function* () {
               ),
               orchestrator.restartContinuationPending,
             ),
-          );
+          ) ??
+          // A chat its account's sign-out stopped goes on once the account works again.
+          (last?.status === "failed" &&
+          asked.includes(last) &&
+          !ProjectionStore.isLeadManagedTask(thread) &&
+          ProjectionStore.waitsForSignIn(
+            last,
+            (yield* orchestrator.getThreadRecords(input.threadId, ["turnItems"], {
+              turnItemRunIds: [last.id],
+              turnItemTypes: ProjectionStore.SIGN_IN_WAIT_ITEMS,
+            })).turnItems,
+          )
+            ? last
+            : undefined);
         if (waiting !== undefined) {
           const dispatch = yield* waiting === limited && recovery && !recovery.delegated
             ? orchestrator.dispatch({
@@ -1764,7 +1762,19 @@ const make = Effect.gen(function* () {
           runId: input.runId,
         });
       }
-      const dispatch = yield* interrupt(activeRun);
+      const stopped = yield* interrupt(activeRun).pipe(
+        Effect.catchTags({
+          // The run can end between the read above and the dispatch, which then refuses it.
+          OrchestratorDispatchError: Effect.fnUntraced(function* (error) {
+            const { runs } = yield* getProjectThreadRecords(input, ["runs"]);
+            const ended = runs.find((run) => run.id === activeRun.id);
+            if (ended === undefined || !isTerminalRunStatus(ended.status)) return yield* error;
+            return terminalResult(ended, ended.status, runs);
+          }),
+        }),
+      );
+      if ("type" in stopped) return stopped;
+      const dispatch = stopped;
       const signal = dispatch.storedEvents.find(
         ({ event }) =>
           event.threadId === input.threadId &&

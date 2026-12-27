@@ -119,7 +119,12 @@ export function TellSubagentButton(props: {
             }}
             onKeyDown={(event) => {
               // As in the composer: Return sends, Shift+Return adds a line.
-              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+              if (
+                event.key === "Enter" &&
+                !event.shiftKey &&
+                !event.nativeEvent.isComposing &&
+                event.keyCode !== 229
+              ) {
                 event.preventDefault();
                 void send();
               }

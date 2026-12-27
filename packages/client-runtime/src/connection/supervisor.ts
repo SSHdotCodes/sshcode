@@ -572,16 +572,14 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   const shownIdentityRefusal = (): ConnectionBlockedError | null =>
     identityRefusals.values().next().value ?? null;
   /**
-   * Connects over non-cooling routes first so cooled routes do not receive new
-   * reachability checks on every warm resume. Cooled routes are tried only if
-   * all eligible routes fail, after a path change clears cooldowns, or once
-   * their cooldown expires.
+   * A spare dial beside a live socket leaves cooled routes alone unless all
+   * others fail. With no live socket, let the driver race them in last place:
+   * an address that worked yesterday can hang while a timed-out one is back.
    */
   const connectWithCooldowns = Effect.fnUntraced(function* (
     reportProgress: (progress: ConnectionDriver.ConnectionDriverProgress) => Effect.Effect<void>,
-    consumePreferred: boolean,
+    mode: "connect" | "spare" | "redial",
     deprioritizeRouteId?: string,
-    includeCooled = false,
   ) {
     const latest = yield* Ref.get(currentEntry);
     const routes = connectionRoutes(latest).filter(
@@ -589,9 +587,10 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     );
     const held = shownIdentityRefusal();
     if (routes.length === 0 && held !== null) return yield* Effect.fail(held);
-    const preferred = consumePreferred
-      ? yield* Ref.getAndSet(preferredRouteId, Option.none())
-      : Option.none<string>();
+    const preferred =
+      mode === "connect"
+        ? yield* Ref.getAndSet(preferredRouteId, Option.none())
+        : Option.none<string>();
     const now = yield* Clock.monotonicTimeNanos;
     const cooldowns = yield* Ref.get(routeCooldowns);
     const cooling = (route: ConnectionRoute) =>
@@ -618,11 +617,16 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       }
     }
     const deferred = cooled.filter((route) => !eligible.includes(route));
-    // A redial keeps no address for last: the ones before it may only hang.
-    if (includeCooled) eligible = [...eligible, ...deferred];
-    if (includeCooled || eligible.length === 0 || deferred.length === 0) {
-      const ordered = eligible.length > 0 ? eligible : cooled;
-      return yield* driver.connect(entryWithRoutes(latest, ordered), reportProgress);
+    if (
+      mode === "redial" ||
+      (mode === "connect" && timings.routeFallbackDelayMs !== undefined) ||
+      eligible.length === 0 ||
+      deferred.length === 0
+    ) {
+      return yield* driver.connect(
+        entryWithRoutes(latest, [...eligible, ...deferred]),
+        reportProgress,
+      );
     }
     return yield* driver.connect(entryWithRoutes(latest, eligible), reportProgress).pipe(
       Effect.catch((primaryError) => {
@@ -1002,7 +1006,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           ? Ref.update(synchronizedRoutes, (count) => count + 1)
           : Effect.void
         ).pipe(Effect.andThen(reportProgress(attempt, nextGeneration, lastFailure, progress))),
-      true,
+      "connect",
     );
   });
 
@@ -1110,9 +1114,8 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         }
         return Effect.void;
       },
-      false,
+      redialSessions === undefined ? "spare" : "redial",
       deprioritizeRouteId,
-      redialSessions !== undefined,
     );
     if (usesRelay) {
       return yield* traceRelayEstablishment(dial, 1, nextGeneration, Option.none());
@@ -1147,26 +1150,24 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     asks: (route: ConnectionRoute) => boolean = () => true,
   ) {
     const latest = yield* Ref.get(currentEntry);
-    const back = yield* Effect.forEach(
-      connectionRoutes(latest).filter(
-        (route) => !heldRoutes.has(connectionRouteId(route.target)) && asks(route),
-      ),
-      (route) =>
-        driver.checkRoute(latest, route).pipe(
-          Effect.map((check) => {
-            const routeId = connectionRouteId(route.target);
-            if (check !== "answered") {
-              answeredInVain.delete(routeId);
-              return false;
-            }
-            const news = !answeredInVain.has(routeId);
-            answeredInVain.add(routeId);
-            return news;
-          }),
-        ),
-      { concurrency: "unbounded" },
+    const routes = connectionRoutes(latest).filter(
+      (route) => !heldRoutes.has(connectionRouteId(route.target)) && asks(route),
     );
-    return back.includes(true);
+    if (routes.length === 0) return false;
+    // A new answer ends the wait immediately. A silent or already tried address
+    // must neither win the race nor hold up an answer on another network.
+    const checks = routes.map((route) =>
+      driver.checkRoute(latest, route).pipe(
+        Effect.flatMap((check) => {
+          const routeId = connectionRouteId(route.target);
+          if (check !== "answered") answeredInVain.delete(routeId);
+          if (check !== "answered" || answeredInVain.has(routeId)) return Effect.fail(false);
+          answeredInVain.add(routeId);
+          return Effect.void;
+        }),
+      ),
+    );
+    return yield* Effect.isSuccess(Effect.raceAll(checks));
   });
 
   /**
@@ -2421,12 +2422,15 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         } satisfies AttemptOutcome;
       }
       yield* logUnexpectedFailure("attempt", connectedExit.cause);
-      const outcome = failureFromCause(
-        target,
-        connectedExit.cause,
-        true,
-        connectedForMs >= BACKOFF_RESET_AFTER_MS,
-      );
+      // A computer can restart several times in a minute. Two heartbeat
+      // intervals and an answered round trip distinguish a working direct
+      // link from a socket that keeps closing just after it opens.
+      const stable =
+        connectedForMs >= BACKOFF_RESET_AFTER_MS ||
+        (!liveOverRelay &&
+          connectedForMs >= 2 * HEARTBEAT_GAP_MS &&
+          (yield* measuredRoundTripMs(active.lease)) !== undefined);
+      const outcome = failureFromCause(target, connectedExit.cause, true, stable);
       yield* recordRouteFailure(
         connectionRouteId(active.lease.prepared.target),
         outcome.failure.error,

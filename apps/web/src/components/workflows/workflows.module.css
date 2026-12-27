@@ -32,8 +32,12 @@
   letter-spacing: 0.005em;
 }
 
+/* React Flow always marks its own handles and resizers with the global nodrag class. */
+.noDrag {
+  composes: nodrag from global;
+}
+
 /* Hook classes React Flow checks (see FLOW_CLASS_HOOKS): no styles of their own. */
-.noDrag,
 .noPan,
 .noWheel {
   -webkit-user-drag: auto;
@@ -244,14 +248,17 @@
   opacity: 0;
   transition:
     opacity 140ms var(--wf-ease),
-    transform 140ms var(--wf-ease);
+    width 140ms var(--wf-ease),
+    height 140ms var(--wf-ease);
 }
 .canvas :global(.react-flow__node):hover .handle,
 .canvas :global(.react-flow__node.selected) .handle {
   opacity: 1;
 }
 .canvas .handle:hover {
-  transform: translate(-50%, -50%) scale(1.35);
+  /* React Flow's transform keeps the dot centered on its particular edge. */
+  width: 12px;
+  height: 12px;
 }
 .canvas .handleCover {
   position: absolute;

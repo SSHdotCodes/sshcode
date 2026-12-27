@@ -13,6 +13,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 import * as DesktopBackendPool from "./DesktopBackendPool.ts";
 
@@ -33,6 +34,9 @@ const BOOTSTRAP_TRANSIENT_RETRY_SCHEDULE = Schedule.exponential(
 );
 // Renew a little early, so a token handed out now is still good when it arrives.
 const RENEW_BEFORE_END_MS = 60_000;
+const SESSION_VERIFY_TIMEOUT = Duration.seconds(3);
+const VERIFIED_GOOD_COOLDOWN_MS = 5_000;
+const RE_SIGN_IN_COOLDOWN_MS = 30_000;
 const TRANSIENT_BOOTSTRAP_STATUS_CODES = new Set([502, 503, 504]);
 
 const isTransientBearerBootstrapError = (error: RemoteEnvironmentRequestError): boolean => {
@@ -75,6 +79,8 @@ export class DesktopLocalEnvironmentAuth extends Context.Service<
   DesktopLocalEnvironmentAuth,
   {
     readonly getBearerToken: Effect.Effect<string, DesktopLocalEnvironmentAuthError>;
+    /** Drops a token the server refused, so the next `getBearerToken` signs in again. */
+    readonly forgetBearerToken: (token: string) => Effect.Effect<void>;
   }
 >()("@t3tools/desktop/backend/DesktopLocalEnvironmentAuth") {}
 
@@ -90,9 +96,38 @@ export const make = Effect.gen(function* () {
       readonly pid: number | undefined;
       readonly token: string;
       readonly renewAtMs: number;
+      readonly verifiedAtMs?: number;
     }>(),
   );
+  const lastReSignInRef = yield* Ref.make(
+    Option.none<{ readonly pid: number | undefined; readonly atMs: number }>(),
+  );
+  const lastRejectedBootstrapRef = yield* Ref.make(
+    Option.none<{ readonly pid: number | undefined; readonly atMs: number }>(),
+  );
   const mutex = yield* Semaphore.make(1);
+
+  const verifySessionStatus = (httpBaseUrl: URL, token: string) =>
+    Effect.gen(function* () {
+      const request = HttpClientRequest.get(new URL("/api/auth/session", httpBaseUrl).href).pipe(
+        HttpClientRequest.bearerToken(token),
+      );
+      const response = yield* httpClient.execute(request);
+      if (response.status !== 200) return "unknown" as const;
+      const body: unknown = yield* response.json;
+      if (
+        typeof body === "object" &&
+        body !== null &&
+        "authenticated" in body &&
+        typeof body.authenticated === "boolean"
+      ) {
+        return body.authenticated ? ("authenticated" as const) : ("refused" as const);
+      }
+      return "unknown" as const;
+    }).pipe(
+      Effect.timeout(SESSION_VERIFY_TIMEOUT),
+      Effect.orElseSucceed(() => "unknown" as const),
+    );
 
   const getBearerToken = mutex
     .withPermits(1)(
@@ -118,6 +153,17 @@ export const make = Effect.gen(function* () {
         const nowMs = yield* Clock.currentTimeMillis;
         if (Option.isSome(cached) && cached.value.pid === pid && nowMs < cached.value.renewAtMs) {
           return cached.value.token;
+        }
+
+        const rejected = yield* Ref.get(lastRejectedBootstrapRef);
+        if (
+          Option.isSome(rejected) &&
+          rejected.value.pid === pid &&
+          nowMs - rejected.value.atMs < RE_SIGN_IN_COOLDOWN_MS
+        ) {
+          return yield* new DesktopLocalEnvironmentAuthSessionBootstrapError({
+            cause: new Error("Local backend recently rejected the desktop bootstrap credential."),
+          });
         }
 
         const configOption = yield* primary.currentConfig;
@@ -149,6 +195,11 @@ export const make = Effect.gen(function* () {
             while: isTransientBearerBootstrapError,
             schedule: BOOTSTRAP_TRANSIENT_RETRY_SCHEDULE,
           }),
+          Effect.tapError((cause) =>
+            isTransientBearerBootstrapError(cause)
+              ? Effect.void
+              : Ref.set(lastRejectedBootstrapRef, Option.some({ pid, atMs: nowMs })),
+          ),
           // Bounds the attempts and any request still in flight at the deadline.
           Effect.timeout(BOOTSTRAP_TRANSIENT_RETRY_TIMEOUT),
           Effect.mapError(
@@ -158,6 +209,7 @@ export const make = Effect.gen(function* () {
               }),
           ),
         );
+        yield* Ref.set(lastRejectedBootstrapRef, Option.none());
         yield* Ref.set(
           tokenRef,
           Option.some({
@@ -171,7 +223,59 @@ export const make = Effect.gen(function* () {
     )
     .pipe(Effect.withSpan("desktop.localEnvironmentAuth.getBearerToken"));
 
-  return DesktopLocalEnvironmentAuth.of({ getBearerToken });
+  const forgetBearerToken = (token: string) =>
+    mutex.withPermits(1)(
+      Effect.gen(function* () {
+        const instances = yield* pool.list;
+        const primary = instances.find((instance) => instance.id === PRIMARY_LOCAL_ENVIRONMENT_ID);
+        if (primary === undefined) return;
+        const snapshot = yield* primary.snapshot;
+        if (!snapshot.ready) return;
+        const configOption = yield* primary.currentConfig;
+        if (Option.isNone(configOption)) return;
+
+        const pid = Option.getOrUndefined(snapshot.activePid);
+        const cached = yield* Ref.get(tokenRef);
+        const nowMs = yield* Clock.currentTimeMillis;
+        if (
+          Option.isNone(cached) ||
+          cached.value.token !== token ||
+          cached.value.pid !== pid ||
+          nowMs >= cached.value.renewAtMs
+        ) {
+          return;
+        }
+        if (
+          cached.value.verifiedAtMs !== undefined &&
+          nowMs - cached.value.verifiedAtMs < VERIFIED_GOOD_COOLDOWN_MS
+        ) {
+          return;
+        }
+        const lastReSignIn = yield* Ref.get(lastReSignInRef);
+        if (
+          Option.isSome(lastReSignIn) &&
+          lastReSignIn.value.pid === pid &&
+          nowMs - lastReSignIn.value.atMs < RE_SIGN_IN_COOLDOWN_MS
+        ) {
+          return;
+        }
+
+        const status = yield* verifySessionStatus(
+          configOption.value.httpBaseUrl,
+          cached.value.token,
+        );
+        if (status === "authenticated") {
+          yield* Ref.set(tokenRef, Option.some({ ...cached.value, verifiedAtMs: nowMs }));
+          return;
+        }
+        if (status === "refused") {
+          yield* Ref.set(lastReSignInRef, Option.some({ pid, atMs: nowMs }));
+          yield* Ref.set(tokenRef, Option.none());
+        }
+      }),
+    );
+
+  return DesktopLocalEnvironmentAuth.of({ getBearerToken, forgetBearerToken });
 });
 
 export const layer = Layer.effect(DesktopLocalEnvironmentAuth, make);

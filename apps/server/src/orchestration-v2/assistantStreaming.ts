@@ -104,6 +104,26 @@ function extendsPrefix(text: string, prefix: string): boolean {
   return text.length === prefix.length ? text === prefix : text.slice(0, prefix.length) === prefix;
 }
 
+// Well above any real marker, so a long reply is not trimmed and matched each time it grows.
+const BROWSER_COMPLETE_MAX_LENGTH = 1_000;
+const BROWSER_COMPLETE_START = '::browser-complete{title="';
+const BROWSER_COMPLETE_PATTERN = /^::browser-complete\{title="(?:[^"\\\n]|\\.)*"\}$/;
+const PARTIAL_BROWSER_COMPLETE_PATTERN =
+  /^::browser-complete\{title="(?:[^"\\\n]|\\.)*(?:"\}?|\\)?$/;
+
+/**
+ * Whether a message is, or so far may be, nothing but the marker that OpenAI's Computer Use plugin
+ * has agents send after each stretch of work. It tells a client that the activity ended; it is no
+ * part of the reply.
+ */
+function isBrowserComplete({ text, streaming }: { text: string; streaming: boolean }): boolean {
+  if (text.length > BROWSER_COMPLETE_MAX_LENGTH) return false;
+  const line = text.trim();
+  if (!streaming) return BROWSER_COMPLETE_PATTERN.test(line);
+  if (line === "") return false;
+  return BROWSER_COMPLETE_START.startsWith(line) || PARTIAL_BROWSER_COMPLETE_PATTERN.test(line);
+}
+
 export function makeAssistantStreamingFilter(mode: ResponseStreamingMode) {
   const delivered = new Map<string, { text: string; at: number; released?: boolean }>();
   // The latest event of each message whose full text has not been delivered yet.
@@ -128,6 +148,10 @@ export function makeAssistantStreamingFilter(mode: ResponseStreamingMode) {
           : null;
     if (!message) return event;
     const key = `${event.type}:${message.id}`;
+    if (isBrowserComplete(message)) {
+      held.delete(key);
+      return null;
+    }
     if (!message.streaming) {
       delivered.delete(key);
       held.delete(key);

@@ -1,3 +1,5 @@
+import { isChatOnSettledShelf } from "@t3tools/client-runtime/state/chat-order";
+import { markUnreadMenuItem } from "./threadActionMenu.logic";
 import { chatDeletionQuestion } from "../worktreeCleanup";
 import { LinkedChatGlyph } from "./chat/LinkedChatGlyph";
 import { isSplittableChat, useOpenChatBeside } from "../hooks/useOpenChatBeside";
@@ -5,7 +7,6 @@ import { useSplitChatStore } from "../splitChatStore";
 import { LinkChatDialogFor, useUnlinkChat } from "./chat/LinkChatDialog";
 import { RemoteLinkSettingsDialog } from "./chat/RemoteLinkSettingsDialog";
 import {
-  linkedPeerIds,
   parseThreadLinkActionId,
   supportsRemoteThreadLinks,
   threadLinkActionMenuItems,
@@ -105,8 +106,7 @@ import { useDesktopLocalBootstraps } from "../connection/useDesktopLocalBootstra
 import { isElectron } from "../env";
 import { useTerminalFocus } from "../hooks/useTerminalFocus";
 import { useOpenPrLink } from "../lib/openPullRequestLink";
-import { releaseProjectDraftUploads } from "../lib/composerDraftUploads";
-import { forgetUnsentTextsOfProject } from "../lib/forgetUnsentTexts";
+import { settleRemovedProjectDrafts } from "../lib/settleRemovedProjectDrafts";
 import { renameOrOfferAgain } from "../lib/renameFailedToast";
 import { isTerminalFocused } from "../lib/terminalFocus";
 import { isMacPlatform } from "../lib/utils";
@@ -232,7 +232,6 @@ import {
   isSidebarNestedLinkClick,
   isTrailingDoubleClick,
   resolveProjectStatusIndicator,
-  resolveThreadRowClassName,
   resolveThreadLastVisitedAt,
   resolveThreadStatusPill,
   orderItemsByPreferredIds,
@@ -254,7 +253,11 @@ import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrom
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { useIsMobile } from "~/hooks/useMediaQuery";
 import { CommandDialogTrigger } from "./ui/command";
-import { useClientSettings, useUpdateClientSettings } from "~/hooks/useSettings";
+import {
+  saveProjectGroupingOverride,
+  useClientSettings,
+  useUpdateClientSettings,
+} from "~/hooks/useSettings";
 import { primaryServerKeybindingsAtom } from "../state/server";
 import {
   derivePhysicalProjectKey,
@@ -883,7 +886,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               <TooltipTrigger
                 render={
                   <span
-                    className="min-w-0 flex-1 truncate text-sm"
+                    dir="auto"
+                    className="min-w-0 flex-1 line-clamp-1 break-all text-left text-sm"
                     data-testid={`thread-title-${thread.id}`}
                   >
                     {privateLabel("Chat", thread.id, thread.title)}
@@ -1304,7 +1308,6 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
   const updateThreadMetadata = useOrchestrationCommand(threadEnvironment.updateMetadata, {
     reportFailure: false,
   });
-  const updateSettings = useUpdateClientSettings();
   const sidebarThreadPreviewCount = useClientSettings<SidebarThreadPreviewCount>(
     (settings) => settings.sidebarThreadPreviewCount,
   );
@@ -1631,7 +1634,6 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
 
   const removeProject = useCallback(
     async (member: SidebarProjectGroupMember) => {
-      const memberProjectRef = scopeProjectRef(member.environmentId, member.id);
       const result = await deleteProject({
         environmentId: member.environmentId,
         input: {
@@ -1642,24 +1644,21 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       if (result._tag === "Failure") {
         return result;
       }
-      await waitForProjectRemoval(memberProjectRef);
-      const draftStore = useComposerDraftStore.getState();
-      const memberThreadRefs = sidebarThreads
-        .filter(
-          (thread) =>
-            thread.environmentId === member.environmentId && thread.projectId === member.id,
-        )
-        .map((thread) => scopeThreadRef(thread.environmentId, thread.id));
-      releaseProjectDraftUploads(memberProjectRef, memberThreadRefs);
-      forgetUnsentTextsOfProject(memberProjectRef, memberThreadRefs);
-      const projectDraftThread = draftStore.getDraftThreadByProjectRef(memberProjectRef);
-      if (projectDraftThread) {
-        draftStore.clearDraftThread(projectDraftThread.draftId);
-      }
-      draftStore.clearProjectDraftThreadId(memberProjectRef);
+      await waitForProjectRemoval(scopeProjectRef(member.environmentId, member.id));
+      settleRemovedProjectDrafts({
+        removed: [member],
+        checkouts: project.memberProjects,
+        threadRefsOf: () =>
+          sidebarThreads
+            .filter(
+              (thread) =>
+                thread.environmentId === member.environmentId && thread.projectId === member.id,
+            )
+            .map((thread) => scopeThreadRef(thread.environmentId, thread.id)),
+      });
       return result;
     },
-    [deleteProject, sidebarThreads],
+    [deleteProject, project.memberProjects, sidebarThreads],
   );
 
   const handleRemoveProject = useCallback(
@@ -2035,6 +2034,9 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
         const thread = threadRef ? readThreadShell(threadRef) : null;
         return threadRef && thread ? [{ threadKey, threadRef, thread }] : [];
       });
+      const canMarkUnread = selectedThreadEntries.filter(
+        ({ thread }) => !isChatOnSettledShelf(thread),
+      );
       const hasRunningThread = selectedThreadEntries.some(
         ({ thread }) => !threadRuntimeCanArchive(thread.runtime),
       );
@@ -2043,7 +2045,11 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       );
 
       const clicked = await api.contextMenu.show(
-        buildMultiSelectThreadContextMenuItems({ count, hasRunningThread }).map((item) =>
+        buildMultiSelectThreadContextMenuItems({
+          count,
+          hasRunningThread,
+          markUnreadCount: canMarkUnread.length,
+        }).map((item) =>
           item.id === "archive" || item.id === "delete"
             ? { ...item, disabled: item.disabled || !canOperateSelection }
             : item,
@@ -2052,7 +2058,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       );
 
       if (clicked === "mark-unread") {
-        for (const { threadRef } of selectedThreadEntries) {
+        for (const { threadRef } of canMarkUnread) {
           markThreadUnread(threadRef);
         }
         clearSelection();
@@ -2372,25 +2378,11 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
     }
 
     const overrideKey = deriveProjectGroupingOverrideKey(projectGroupingTarget);
-    const nextOverrides = {
-      ...projectGroupingSettings.sidebarProjectGroupingOverrides,
-    };
-    if (projectGroupingSelection === "inherit") {
-      delete nextOverrides[overrideKey];
-    } else {
-      nextOverrides[overrideKey] = projectGroupingSelection;
-    }
-    updateSettings({
-      sidebarProjectGroupingOverrides: nextOverrides,
+    void saveProjectGroupingOverride(overrideKey, projectGroupingSelection).catch(() => {
+      toastManager.add({ type: "error", title: "Could not save project grouping" });
     });
     closeProjectGroupingDialog();
-  }, [
-    closeProjectGroupingDialog,
-    projectGroupingSelection,
-    projectGroupingSettings.sidebarProjectGroupingOverrides,
-    projectGroupingTarget,
-    updateSettings,
-  ]);
+  }, [closeProjectGroupingDialog, projectGroupingSelection, projectGroupingTarget]);
 
   const handleThreadContextMenu = useCallback(
     async (threadRef: ScopedThreadRef, position: { x: number; y: number }) => {
@@ -2436,7 +2428,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
             ? [{ id: "new-thread-on-branch", label: `New chat on ${thread.branch}` }]
             : []),
           { id: "rename", label: "Rename chat", disabled: !canOperateThread },
-          { id: "mark-unread", label: "Mark unread" },
+          markUnreadMenuItem(isChatOnSettledShelf(thread)),
           { id: "copy-path", label: "Copy Path" },
           { id: "copy-thread-id", label: "Copy Chat ID" },
           { id: "project-settings", label: "Project settings" },

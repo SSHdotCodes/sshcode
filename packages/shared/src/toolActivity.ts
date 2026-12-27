@@ -46,9 +46,80 @@ export function dynamicToolSurface(toolName: string | null | undefined, input: u
     : undefined;
 }
 
+/** A title with a short detail on one line behind it. */
+export const toolTitleWithDetail = (label: string, detail: unknown) => {
+  const text = asTrimmedString(detail)?.replace(/\s+/gu, " ");
+  return text === undefined
+    ? label
+    : `${label}: ${text.length > 120 ? `${text.slice(0, 119).trimEnd()}…` : text}`;
+};
+
+const waitText = (seconds: unknown) =>
+  typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0
+    ? undefined
+    : seconds < 90
+      ? `${Math.round(seconds)} s`
+      : `${Math.round(seconds / 60)} min`;
+
+/** What each of Claude Code's own tools did, for the ones whose bare name says little to a person. */
+const CLAUDE_TOOL_TITLES: Readonly<
+  Record<string, (input: Record<string, unknown> | undefined) => string>
+> = {
+  CronCreate: (input) => toolTitleWithDetail("Scheduled a prompt", input?.prompt),
+  CronDelete: () => "Removed a scheduled prompt",
+  CronList: () => "Listed scheduled prompts",
+  EnterPlanMode: () => "Started planning",
+  // Kimi Code and MiniMax Code name theirs the same. Claude's own shows as the plan itself.
+  ExitPlanMode: () => "Handed in its plan",
+  EnterWorktree: (input) =>
+    asTrimmedString(input?.path) === undefined
+      ? toolTitleWithDetail("Moved to a new worktree", input?.name)
+      : toolTitleWithDetail("Moved to a worktree", input?.path),
+  ExitWorktree: (input) =>
+    input?.action === "remove" ? "Left and removed the worktree" : "Left the worktree",
+  ListAgents: () => "Listed agents",
+  ListMcpResourcesTool: (input) => toolTitleWithDetail("Listed MCP resources", input?.server),
+  Monitor: (input) => toolTitleWithDetail("Started watching", input?.description),
+  PushNotification: (input) => toolTitleWithDetail("Sent a notification", input?.message),
+  ReadMcpResourceTool: (input) => toolTitleWithDetail("Read an MCP resource", input?.uri),
+  RemoteTrigger: () => "Used cloud schedules",
+  ReportFindings: (input) => {
+    const count = Array.isArray(input?.findings) ? input.findings.length : undefined;
+    return count === undefined
+      ? "Reported findings"
+      : count === 0
+        ? "Reported no findings"
+        : `Reported ${count} ${count === 1 ? "finding" : "findings"}`;
+  },
+  ScheduleWakeup: (input) => {
+    if (input?.stop === true) return "Stopped waking up again";
+    const wait = waitText(input?.delaySeconds);
+    return toolTitleWithDetail(
+      wait === undefined ? "Set a wake-up" : `Wakes up in ${wait}`,
+      input?.reason,
+    );
+  },
+  SendMessage: (input) => toolTitleWithDetail("Sent a message", input?.summary ?? input?.to),
+  SubagentHandback: () => "Handed over its report",
+  TaskCreate: (input) => toolTitleWithDetail("Added a task", input?.subject),
+  TaskGet: () => "Read a task",
+  TaskList: () => "Read the task list",
+  TaskOutput: () => "Read background output",
+  TaskStop: () => "Stopped background work",
+  TaskUpdate: () => "Updated a task",
+  ToolSearch: (input) =>
+    toolTitleWithDetail(
+      "Looked up tools",
+      asTrimmedString(input?.query)
+        ?.replace(/^select:/u, "")
+        .replace(/\s*,\s*/gu, ", "),
+    ),
+  WaitForMcpServers: () => "Waited for MCP servers",
+};
+
 /**
  * Activity log heading a dynamic tool derives from its input: a REPL's `title`,
- * or the skill a Claude `Skill` call loads.
+ * the skill a Claude `Skill` call loads, or what another of Claude's own tools did.
  */
 export function dynamicToolTitle(
   toolName: string | null | undefined,
@@ -68,7 +139,13 @@ export function dynamicToolTitle(
     );
   }
   const skill = claudeSkillInvocation(toolName, input);
-  return skill === undefined ? undefined : `Skill: ${skill.name}`;
+  if (skill !== undefined) return `Skill: ${skill.name}`;
+  if (!toolName || !Object.hasOwn(CLAUDE_TOOL_TITLES, toolName)) return undefined;
+  const record = asRecord(input);
+  // A list that leaves out the input keeps the title made from it.
+  const title = record === undefined ? asTrimmedString(retainedTitle) : undefined;
+  if (title && title.toLowerCase() !== toolName.toLowerCase()) return title;
+  return CLAUDE_TOOL_TITLES[toolName]!(record);
 }
 
 function recordHasKeys(
@@ -474,7 +551,7 @@ export function deriveToolActivityPresentation(
       return { summary: searchLabel };
     }
     return {
-      summary: "Searched files",
+      summary: data?.kind === "fetch" ? "Web fetch" : "Searched files",
     };
   }
 

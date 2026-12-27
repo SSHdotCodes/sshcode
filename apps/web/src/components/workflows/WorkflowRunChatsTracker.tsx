@@ -9,6 +9,7 @@ import { workflowHiddenThreadIds } from "@t3tools/shared/workflows";
 import { useEffect, useMemo } from "react";
 import { create } from "zustand";
 
+import { forgetMissingWorkflowProposals } from "./workflowProposals";
 import { useEnvironments } from "../../state/environments";
 import { useWorkflowsState } from "./useWorkflows";
 import { useWorkflowsBeta } from "./workflowsBeta";
@@ -160,6 +161,9 @@ function EnvironmentRunChatsSource({ environmentId }: { readonly environmentId: 
     return { hidden: workflowHiddenThreadIds(state.runs), runs, leads };
   }, [state.runs]);
   const update = useRunChatsStore((store) => store.update);
+  useEffect(() => {
+    if (ready) forgetMissingWorkflowProposals(environmentId, state.workflows);
+  }, [environmentId, ready, state.workflows]);
   useEffect(() => {
     if (ready) update({ environmentId, chats });
   }, [chats, environmentId, ready, update]);

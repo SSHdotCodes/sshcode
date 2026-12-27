@@ -8,7 +8,7 @@ import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import { useSetAutoModelEnabled } from "../../hooks/useSettings";
 import { ScopedSwitch } from "./ScopedSwitch";
-import { SettingsRow } from "./settingsLayout";
+import { SettingsRow, useSettingsSearchTargetId } from "./settingsLayout";
 import { searchableSetting } from "./settingsSearch";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
@@ -16,6 +16,8 @@ import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings"
 /** Suggestions above a new chat's model. A chat on Auto never gets one. */
 export function AutoModelSettingRow() {
   const enabled = useScopedSettings((settings) => settings.autoModelEnabled);
+  const targetId = useSettingsSearchTargetId();
+  const suggestions = searchableSetting("auto-model");
   const setEnabled = useSetAutoModelEnabled();
   const { target } = useSettingsScope();
   const environment = useEnvironment(target?.environmentId ?? null);
@@ -24,7 +26,9 @@ export function AutoModelSettingRow() {
     <>
       <SettingsRow
         serverScoped
-        {...searchableSetting("auto-model")}
+        compactControl
+        title={suggestions.title}
+        id={!enabled && targetId === "auto-model-decision" ? targetId : suggestions.id}
         description={`For a new chat, suggests a model based on the task, your choices over the last 30 days, and remaining usage limits. You decide whether to switch. ${hasAuto ? "Chats on Auto do not use it. " : ""}Syncs everywhere.`}
         control={
           <ScopedSwitch
@@ -75,6 +79,7 @@ function AutoModelDecisionRow() {
   return (
     <SettingsRow
       serverScoped
+      compactControl
       {...searchableSetting("auto-model-decision")}
       description="Checks the first message with Perplexity on OpenRouter using zero data retention. If unavailable, Gemini Decision 2 can use your Google AI Studio key. Google may retain prompts for abuse checks. Turn off to keep decisions on this computer."
       settingKeys={["autoModelDecision"]}

@@ -5,7 +5,6 @@ import type {
   ScopedThreadRef,
   ThreadId,
 } from "@t3tools/contracts";
-import { FileDiff } from "@pierre/diffs/react";
 import {
   toolCallLines,
   turnItemDetailRevision,
@@ -23,18 +22,14 @@ import { useOpenLink } from "../../browser/useOpenLink";
 import { useClientSettings } from "../../hooks/useSettings";
 import { useResolvedTheme } from "../../hooks/useTheme";
 import { cn } from "../../lib/utils";
-import {
-  getRenderablePatch,
-  resolveDiffThemeName,
-  resolveFileDiffPath,
-} from "../../lib/diffRendering";
+import { getRenderablePatch, resolveDiffThemeName } from "../../lib/diffRendering";
 import { getSyntaxHighlighterPromise } from "../../lib/syntaxHighlighting";
 import { useTurnItemDetail } from "../../state/queries";
 import { useV2ItemSupport } from "../../state/v2ItemSupport";
 import { formatWorkspaceRelativePath } from "../../filePathDisplay";
 import { Button } from "../ui/button";
 import ChatMarkdown, { ChatMarkdownAssetImage } from "../ChatMarkdown";
-import { DiffWorkerPoolProvider } from "../DiffWorkerPoolProvider";
+import { InlineDiff } from "./lazyPanels";
 import { RenderErrorBoundary } from "../RenderErrorBoundary";
 import { CommandOutputPanel, useCommandOutputStreaming } from "./CommandOutputPanel";
 import { resolveExternalWebLinkHref } from "./externalLinkContextMenu";
@@ -295,21 +290,7 @@ function ToolPatch({ text }: { readonly text: string }) {
   const resolvedTheme = useResolvedTheme();
   const patch = useMemo(() => getRenderablePatch(text, "tool-edit"), [text]);
   if (patch?.kind !== "files") return <StructuredValue value={text} />;
-  return (
-    <DiffWorkerPoolProvider>
-      {patch.files.map((fileDiff) => (
-        <FileDiff
-          key={resolveFileDiffPath(fileDiff)}
-          fileDiff={fileDiff}
-          options={{
-            collapsed: false,
-            diffStyle: "unified",
-            theme: resolveDiffThemeName(resolvedTheme),
-          }}
-        />
-      ))}
-    </DiffWorkerPoolProvider>
-  );
+  return <InlineDiff files={patch.files} theme={resolvedTheme} />;
 }
 
 export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspectorProps) {
@@ -491,7 +472,8 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
       {item.type === "checkpoint" ? (
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-muted-foreground">
-            {support.checkpoint?.status ?? item.status} · {item.files.length} files
+            {support.checkpoint?.status ?? item.status} · {item.files.length}{" "}
+            {item.files.length === 1 ? "file" : "files"}
           </span>
           {props.onRollbackCheckpoint && support.checkpoint?.status === "ready" ? (
             <Button

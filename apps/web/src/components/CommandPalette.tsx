@@ -5,7 +5,7 @@ import {
   restartAgentSteps,
 } from "@t3tools/client-runtime/state/restart-agent";
 import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
-import { ThreadSearchMoreButton } from "./ThreadSearchMatch";
+import { ThreadSearchMatchDetails, ThreadSearchMoreButton } from "./ThreadSearchMatch";
 import { openUseInAnotherApp } from "./mcp/mcpSetupState";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { useOpenChatBeside } from "../hooks/useOpenChatBeside";
@@ -20,6 +20,7 @@ import { useTerminalHandoff } from "../state/terminalHandoff";
 
 import { threadPullRequestLinkMode } from "@t3tools/client-runtime/thread-pull-request-compatibility";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
+import { isFullPath } from "@t3tools/shared/path";
 
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
@@ -103,6 +104,7 @@ import {
   ListChecksIcon,
   WorkflowIcon,
   KeyboardIcon,
+  MountainIcon,
 } from "lucide-react";
 import { requestThreadFindOpen } from "./chat/threadFindActionBus";
 import {
@@ -120,7 +122,8 @@ import {
   type ReactNode,
 } from "react";
 import type { LegendListRef } from "@legendapp/list/react";
-import { useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomSet, useAtomValue } from "@effect/atom-react";
+import { Atom } from "effect/reactivity";
 
 import { isDesktopLocalConnectionTarget } from "../connection/desktopLocal";
 import { useDesktopLocalBootstraps } from "../connection/useDesktopLocalBootstraps";
@@ -159,8 +162,14 @@ import { useScratchProject } from "../hooks/useScratchProject";
 import { useNewProject } from "../hooks/useNewProject";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import { useEnvironments, usePrimaryEnvironmentId } from "../state/environments";
-import { useProjects, useServerConfigs, useThreadShells, waitForProject } from "../state/entities";
+import {
+  useProjects,
+  useServerConfigs,
+  useCommandPaletteThreadShells,
+  waitForProject,
+} from "../state/entities";
 import { useThreadSearch } from "../state/queries";
+import { useWrappedOffer } from "../state/wrapped";
 import { resolveThreadActionProjectRef, startNewThreadFromContext } from "../lib/chatThreadActions";
 import {
   appendBrowsePathSegment,
@@ -271,6 +280,7 @@ import { Kbd, KbdGroup } from "./ui/kbd";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "./ui/select";
 import { stackedThreadToast, toastManager } from "./ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
+import { isRenderedElement } from "./chat/keptChatViews";
 import { useComposerHandleContext } from "../composerHandleContext";
 import { getProjectOrderKey, selectProjectGroupingSettings } from "../logicalProject";
 import { legacyProjectCwdPreferenceKey, useUiStateStore } from "../uiStateStore";
@@ -411,6 +421,7 @@ export function CommandPaletteDialog(props: {
 
   return (
     <CommandDialogPopup
+      aboveMedia
       aria-label={
         props.mode === "files"
           ? "File picker"
@@ -424,18 +435,21 @@ export function CommandPaletteDialog(props: {
       data-command-palette="true"
       data-palette-mode={props.mode}
       data-testid="command-palette"
-      // In a chat, closing lands in the composer. Elsewhere, focus returns
-      // to where it was, such as a settings search field.
+      // A dialog still covering the chat owns the keyboard until it closes.
       finalFocus={() => {
+        const target = props.returnFocusTarget;
+        const restore =
+          target instanceof HTMLElement &&
+          target.isConnected &&
+          target !== document.body &&
+          isRenderedElement(target);
+        if (restore && target.closest('[role="dialog"][data-open]')) return target;
         const composer = composerHandleRef?.current;
         if (composer) {
           composer.focusAtEnd();
           return false;
         }
-        const target = props.returnFocusTarget;
-        return target instanceof HTMLElement && target.isConnected && target !== document.body
-          ? target
-          : true;
+        return restore ? target : true;
       }}
       onBackdropPointerDown={() => {
         props.setOpen(false);
@@ -478,7 +492,10 @@ function OpenCommandPaletteDialog(props: {
   );
   const deferredQuery = useDeferredValue(query);
   const isActionsOnly = deferredQuery.startsWith(">");
-  const [highlightedItemValue, setHighlightedItemValue] = useState<string | null>(null);
+  // Moving the highlight should only redraw the two rows it touches, even on key repeat.
+  const registry = use(RegistryContext);
+  const [highlight] = useState(() => Atom.make<string | null>(null));
+  const setHighlightedItemValue = useAtomSet(highlight);
   const resultListRef = useRef<LegendListRef | null>(null);
   // Typing or entering a submenu clears the highlight. Base UI keeps its own on the
   // first row, but the palette shows none until the user navigates, and the first
@@ -611,7 +628,7 @@ function OpenCommandPaletteDialog(props: {
     }
   }, [activeThreadReferenceCopyTarget]);
   const projectOrder = useUiStateStore((store) => store.projectOrder);
-  const threads = useThreadShells();
+  const threads = useCommandPaletteThreadShells();
   // Subagent chats (most of the list) are opened from their lead's card, not from here.
   const personThreads = useMemo(
     () => threads.filter((thread) => thread.lineage.relationshipToParent !== "subagent"),
@@ -619,6 +636,7 @@ function OpenCommandPaletteDialog(props: {
   );
   const secondPaneThreads = useMemo(() => threadsForSecondPane(threads), [threads]);
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
+  const wrappedYear = useWrappedOffer();
   const {
     theme,
     themeHalves,
@@ -1356,7 +1374,12 @@ function OpenCommandPaletteDialog(props: {
           value: `search:${key}`,
           threadSearchKey: key,
           title: match.title || "Untitled chat",
-          description: match.archived ? "Archived" : undefined,
+          description: (
+            <ThreadSearchMatchDetails
+              match={match}
+              computer={environmentLabelById.get(match.environmentId)}
+            />
+          ),
           icon: null,
           searchTerms: [match.title ?? "", match.snippet],
           threadContentMatch: match,
@@ -1369,7 +1392,7 @@ function OpenCommandPaletteDialog(props: {
           },
         })),
     ];
-  }, [allThreadItems, threadContentMatchByKey, navigate]);
+  }, [allThreadItems, environmentLabelById, threadContentMatchByKey, navigate]);
 
   const pushPaletteView = useCallback(
     (view: CommandPaletteView): void => {
@@ -1387,7 +1410,7 @@ function OpenCommandPaletteDialog(props: {
       setHighlightedItemValue(null);
       setQuery(view.initialQuery ?? "");
     },
-    [browseNavigation],
+    [browseNavigation, setHighlightedItemValue],
   );
 
   function pushView(item: CommandPaletteSubmenuItem): void {
@@ -2502,6 +2525,19 @@ function OpenCommandPaletteDialog(props: {
     },
   });
 
+  if (wrappedYear !== null) {
+    actionItems.push({
+      kind: "action",
+      value: "action:wrapped",
+      searchTerms: ["wrapped", "year", "review", "recap", "stats", String(wrappedYear)],
+      title: `Your ${wrappedYear} in SSHCode`,
+      icon: <MountainIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        await navigate({ to: "/wrapped" });
+      },
+    });
+  }
+
   actionItems.push({
     kind: "action",
     value: "action:settings",
@@ -3082,6 +3118,7 @@ function OpenCommandPaletteDialog(props: {
       pinnedCloneDirectoryName,
       prefetchBrowsePath,
       query,
+      setHighlightedItemValue,
     ],
   );
 
@@ -3100,7 +3137,13 @@ function OpenCommandPaletteDialog(props: {
         setBrowseGeneration((generation) => generation + 1);
       },
     );
-  }, [browseNavigation, browsePath.parentPath, pinnedCloneDirectoryName, prefetchBrowsePath]);
+  }, [
+    browseNavigation,
+    browsePath.parentPath,
+    pinnedCloneDirectoryName,
+    prefetchBrowsePath,
+    setHighlightedItemValue,
+  ]);
 
   // Resolve the add-project path from browse data when available. When the
   // query has a trailing separator (e.g. "~/projects/foo/"), parentPath is the
@@ -3345,6 +3388,10 @@ function OpenCommandPaletteDialog(props: {
       : (remoteProjectInputPlaceholder(addProjectCloneFlow) ??
         getCommandPaletteInputPlaceholder(paletteMode));
   const isSubmenu = paletteMode === "submenu" || paletteMode === "submenu-browse";
+  // Only the project and folder prompts change their controls with the selected row.
+  const highlightedItemValue = useAtomValue(highlight, (value) =>
+    autoHighlightsFirstRow ? null : value,
+  );
   const hasHighlightedBrowseItem = highlightedItemValue?.startsWith("browse:") ?? false;
   const canWriteSourceControl = useEnvironmentScope(
     addProjectCloneFlow?.environmentId ?? null,
@@ -3572,7 +3619,7 @@ function OpenCommandPaletteDialog(props: {
       }
       const highlightedItem = findHighlightedCommandPaletteItem(
         displayedGroups,
-        highlightedItemValue ?? firstItemValue ?? null,
+        registry.get(highlight) ?? firstItemValue ?? null,
       );
       if (highlightedItem) {
         (event as typeof event & { preventBaseUIHandler?: () => void }).preventBaseUIHandler?.();
@@ -3630,7 +3677,7 @@ function OpenCommandPaletteDialog(props: {
       setQuery(getCloneDestinationPath(parentPath, pinnedCloneDirectoryName));
       setBrowseGeneration((generation) => generation + 1);
     },
-    [pinnedCloneDirectoryName],
+    [pinnedCloneDirectoryName, setHighlightedItemValue],
   );
 
   const handleOpenProjectFromFileManager = useCallback(async () => {
@@ -3915,6 +3962,17 @@ function OpenCommandPaletteDialog(props: {
             ? { startAddon: <FolderPlusIcon /> }
             : {}),
         onKeyDown: handleKeyDown,
+        onPaste: (event) => {
+          // Pasting a full path after the suggested folder would create a new folder under it.
+          if (!isBrowsing || isCloneDestinationStep || query !== currentView?.initialQuery) return;
+          const input = event.currentTarget;
+          if (
+            input.selectionStart === input.value.length &&
+            isFullPath(event.clipboardData.getData("text/plain").trim())
+          ) {
+            input.select();
+          }
+        },
       }}
       mode="none"
       items={resultRows.itemValues}
@@ -3984,7 +4042,7 @@ function OpenCommandPaletteDialog(props: {
         <CommandPaletteVirtualizedResults
           rows={resultRows.rows}
           listRef={resultListRef}
-          highlightedItemValue={highlightedItemValue}
+          highlight={highlight}
           isActionsOnly={isActionsOnly}
           keybindings={keybindings}
           onExecuteItem={executeItem}

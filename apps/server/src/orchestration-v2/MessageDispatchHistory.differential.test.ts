@@ -12,6 +12,7 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
   ProviderTurnId,
@@ -433,6 +434,30 @@ const scenario = (
         threadId,
         occurredAt: t0,
         payload: makeThread(threadId),
+      });
+      // Keep exercising the narrow path. A missing provider thread requires full history.
+      yield* apply({
+        id: event(),
+        type: "provider-thread.updated",
+        threadId,
+        occurredAt: t0,
+        payload: {
+          id: ProviderThreadId.make(`pt:${threadId}`),
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: instance,
+          providerSessionId: null,
+          appThreadId: threadId,
+          ownerNodeId: null,
+          nativeThreadRef: null,
+          nativeConversationHeadRef: null,
+          status: "idle",
+          firstRunOrdinal: 1,
+          lastRunOrdinal: null,
+          handoffIds: [],
+          forkedFrom: null,
+          createdAt: t0,
+          updatedAt: t0,
+        },
       });
       for (let n = 0; n < 34; n++) yield* createRun(threadId);
       for (let n = 0; n < 30; n++) yield* upsertItem(threadId);

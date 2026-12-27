@@ -18,6 +18,7 @@ import {
   decodeUtf8,
   type CollectedUint8StreamText,
 } from "@t3tools/provider-core/server/collectStreamText";
+import { writeProgramInput } from "./process/programInput.ts";
 
 export interface ProcessRunInput {
   readonly command: string;
@@ -325,6 +326,8 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
             }
           : {}),
         shell: spawnCommand.shell,
+        // An unwritten pipe leaves a program asking for input waiting forever.
+        stdin: input.stdin === undefined ? "ignore" : "pipe",
         // Some helpers ignore SIGTERM. Honor a caller's longer cleanup window.
         forceKillAfter: input.forceKillAfter ?? DEFAULT_FORCE_KILL_AFTER,
       }),
@@ -351,7 +354,7 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
   const writeStdin =
     stdin === undefined
       ? Effect.void
-      : Stream.run(Stream.encodeText(Stream.make(stdin)), child.stdin).pipe(
+      : writeProgramInput(child, stdin).pipe(
           Effect.mapError(
             (cause) =>
               new ProcessStdinError({

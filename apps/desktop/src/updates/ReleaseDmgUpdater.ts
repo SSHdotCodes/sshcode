@@ -167,26 +167,37 @@ open_app() {
 wait_gone "\${SSHCODE_QUIT_TENTHS:-600}" ||
   { kill -TERM "$pid"; wait_gone 50; } ||
   { kill -KILL "$pid"; wait_gone 50; }
-swapped=
-if ! running && [ -d "$staged" ]; then
-  rm -rf "$backup"
-  if mv "$app" "$backup"; then
-    if mv "$staged" "$app"; then
-      swapped=1
-    else
-      rm -rf "$app"
-      mv "$backup" "$app"
-    fi
+# Prepare the candidate on the app's volume. Even a partial cross-disk move
+# or a killed installer must leave a whole app at the original path.
+work=
+prepare() {
+  if [ "$(stat -f %d "$app")" != "$(stat -f %d "$staged")" ]; then
+    work=$(mktemp -d "$app.update.XXXXXXXX") || return 1
+    backup="$work/previous.app"
   fi
+  rm -rf "$backup" && mv "$staged" "$backup" &&
+    codesign --verify --deep --strict "$backup"
+}
+# macOS RENAME_SWAP exchanges the two directories in one filesystem operation.
+swap() {
+  [ "$(osascript -l JavaScript -e '
+    ObjC.bindFunction("renamex_np", ["int", ["char *", "char *", "unsigned int"]]);
+    function run(args) { return $.renamex_np(args[0], args[1], 2); }
+  ' "$app" "$backup")" = 0 ]
+}
+swapped=
+if ! running && [ -d "$staged" ] && [ ! -L "$staged" ] && prepare && swap; then
+  swapped=1
 fi
 xattr -dr com.apple.quarantine "$app" 2>/dev/null
 if open_app; then
   [ -n "$swapped" ] && rm -rf "$backup"
+  [ -n "$work" ] && rm -rf "$work"
   exit 0
 fi
-if [ -n "$swapped" ]; then
-  rm -rf "$app"
-  mv "$backup" "$app"
+if [ -n "$swapped" ] && swap; then
+  rm -rf "$backup"
+  [ -n "$work" ] && rmdir "$work"
   open_app && exit 0
 fi
 osascript -e "display alert \\"SSHCode couldn't open again after the update\\" message \\"Open it from your Applications folder.\\""
@@ -246,7 +257,7 @@ export function createReleaseDmgUpdater(deps: ReleaseDmgUpdaterDeps) {
   };
   let available: ReleaseCandidate | null = null;
   let downloaded: { readonly version: string; readonly staged: string } | null = null;
-  let downloading = false;
+  let busy = false;
 
   const feed = async () => {
     const raw = await NodeFSP.readFile(deps.appUpdateYmlPath, "utf8").catch(() => null);
@@ -407,23 +418,23 @@ export function createReleaseDmgUpdater(deps: ReleaseDmgUpdaterDeps) {
       .then((value) => value.trim());
 
   const downloadUpdate = async () => {
-    if (downloading) throw new ReleaseUpdateError("An update download is already in progress.");
+    if (busy) throw new ReleaseUpdateError("An update is already in progress.");
     const release = available;
     if (!release) throw new ReleaseUpdateError("Check for updates before downloading.");
     const target = installTarget(deps.execPath);
     if ("blocked" in target) throw new ReleaseUpdateError(target.blocked);
-    const writable = await NodeFSP.access(NodePath.dirname(target.app), NodeFS.constants.W_OK)
-      .then(() => NodeFSP.access(target.app, NodeFS.constants.W_OK))
-      .then(() => true)
-      .catch(() => false);
-    if (!writable) {
-      throw new ReleaseUpdateError(
-        `SSHCode can't replace itself in ${NodePath.dirname(target.app)}. Quit it, copy it to a folder of your own, such as Applications in your home folder, and update from there.`,
-      );
-    }
-
-    downloading = true;
+    busy = true;
     try {
+      const writable = await NodeFSP.access(NodePath.dirname(target.app), NodeFS.constants.W_OK)
+        .then(() => NodeFSP.access(target.app, NodeFS.constants.W_OK))
+        .then(() => true)
+        .catch(() => false);
+      if (!writable) {
+        throw new ReleaseUpdateError(
+          `SSHCode can't replace itself in ${NodePath.dirname(target.app)}. Quit it, copy it to a folder of your own, such as Applications in your home folder, and update from there.`,
+        );
+      }
+
       const shaResponse = await deps
         .fetch(release.sha256Url, { headers: { "User-Agent": USER_AGENT } })
         .catch((cause) => {
@@ -443,6 +454,8 @@ export function createReleaseDmgUpdater(deps: ReleaseDmgUpdaterDeps) {
       const dir = NodePath.join(updatesRoot, release.version);
       const dmg = NodePath.join(dir, "update.dmg");
       const mount = NodePath.join(dir, "mount");
+      // From here the old copy may only be partially on disk.
+      downloaded = null;
       // An app that ended while it unpacked this version left the disk image mounted in there.
       if (NodeFS.existsSync(mount)) {
         await deps.run("hdiutil", ["detach", mount, "-quiet", "-force"]).catch(() => "");
@@ -501,16 +514,37 @@ export function createReleaseDmgUpdater(deps: ReleaseDmgUpdaterDeps) {
         await deps.run("codesign", ["--verify", "--deep", "--strict", staged]).catch(() => {
           throw new ReleaseUpdateError("The downloaded app failed its code signature check.");
         });
-        const [id, currentId, version] = await Promise.all([
+        const [id, currentId, version, executable] = await Promise.all([
           plistValue(staged, "CFBundleIdentifier"),
           plistValue(target.app, "CFBundleIdentifier"),
           plistValue(staged, "CFBundleShortVersionString"),
+          plistValue(staged, "CFBundleExecutable"),
         ]).catch((cause) => {
           throw toReleaseUpdateError("Couldn't verify the downloaded app's version.", cause);
         });
         if (id !== currentId || version !== release.version) {
           throw new ReleaseUpdateError("The downloaded app isn't the expected SSHCode version.");
         }
+        // The image's name can be right even when it contains the other Mac build.
+        if (
+          !executable ||
+          NodePath.basename(executable) !== executable ||
+          executable === "." ||
+          executable === ".."
+        )
+          throw new ReleaseUpdateError("The downloaded app has no usable executable.");
+        const format = await deps
+          .run("/usr/bin/file", ["-b", NodePath.join(staged, "Contents/MacOS", executable)])
+          .catch((cause) => {
+            throw new ReleaseUpdateError("Couldn't check the downloaded app for this Mac.", {
+              cause,
+            });
+          });
+        const compatible =
+          deps.arch === "x64"
+            ? /Mach-O 64-bit executable x86_64\b/.test(format)
+            : deps.arch === "arm64" && /Mach-O 64-bit executable arm64\b/.test(format);
+        if (!compatible) throw new ReleaseUpdateError("The downloaded app can't run on this Mac.");
         await NodeFSP.rm(dmg, { force: true });
         // Drop any older staged versions once the new one is verified on disk.
         const entries = await NodeFSP.readdir(updatesRoot).catch(() => []);
@@ -524,21 +558,22 @@ export function createReleaseDmgUpdater(deps: ReleaseDmgUpdaterDeps) {
             ),
         );
         downloaded = { version: release.version, staged };
-        emit("update-downloaded", {
-          version: release.version,
-          releaseNotes: release.notes ?? undefined,
-          releaseDate: release.publishedAt ?? undefined,
-        });
       } catch (error) {
         await NodeFSP.rm(dir, { recursive: true, force: true }).catch(() => undefined);
         throw toReleaseUpdateError("Couldn't download and unpack the update.", error);
       }
     } finally {
-      downloading = false;
+      busy = false;
     }
+    emit("update-downloaded", {
+      version: release.version,
+      releaseNotes: release.notes ?? undefined,
+      releaseDate: release.publishedAt ?? undefined,
+    });
   };
 
   const quitAndInstall = () => {
+    if (busy) throw new ReleaseUpdateError("An update is already in progress.");
     const ready = downloaded;
     if (!ready) throw new ReleaseUpdateError("No downloaded update to install.");
     if (!NodeFS.existsSync(ready.staged)) {
@@ -568,6 +603,9 @@ export function createReleaseDmgUpdater(deps: ReleaseDmgUpdaterDeps) {
     }
     const backup = NodePath.join(updatesRoot, "previous.app");
     deps.spawnDetached("/bin/sh", [script, String(deps.pid), target.app, ready.staged, backup]);
+    // The detached installer owns the files from now on. A failed spawn still allows a retry.
+    busy = true;
+    downloaded = null;
     deps.quit();
   };
 

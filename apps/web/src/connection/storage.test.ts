@@ -6,16 +6,20 @@ import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import {
   ConnectionCatalogDocument,
   Persistence,
+  setConnectionEnabledInCatalog,
   StoredOrchestrationShellSnapshot,
 } from "@t3tools/client-runtime/platform";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { afterEach, vi } from "vite-plus/test";
 
+import { projectFaviconCache } from "../assets/projectFaviconCache";
+import { receiveWindowMessage } from "../chatWindow/windowMessages";
 import * as ConnectionStorage from "./storage";
 
 const compiledReads = vi.hoisted(() => ({ results: [] as Array<unknown> }));
@@ -88,7 +92,10 @@ describe("ConnectionStorage.makeCatalogStore", () => {
       const quarantined: string[] = [];
       const store = yield* ConnectionStorage.makeCatalogStore({
         read: Effect.succeed("{not-json"),
-        write: (raw) => Effect.sync(() => writes.push(raw)),
+        write: (raw) =>
+          Effect.sync(() => {
+            writes.push(raw);
+          }),
         quarantine: (raw) => Effect.sync(() => quarantined.push(raw)),
       });
 
@@ -124,7 +131,10 @@ describe("ConnectionStorage.makeCatalogStore", () => {
       const writes: string[] = [];
       const store = yield* ConnectionStorage.makeCatalogStore({
         read: Effect.succeed(raw),
-        write: (next) => Effect.sync(() => writes.push(next)),
+        write: (next) =>
+          Effect.sync(() => {
+            writes.push(next);
+          }),
       });
 
       const catalog = yield* store.read;
@@ -133,6 +143,35 @@ describe("ConnectionStorage.makeCatalogStore", () => {
       expect(catalog.disabledEnvironmentIds).toEqual(["mac"]);
       // No copy of the saved list could be kept, so only a real change replaces it.
       expect(writes).toEqual([]);
+    }),
+  );
+
+  it.effect("checks a removal against the saved list before dropping a cached computer", () =>
+    Effect.gen(function* () {
+      let saved = JSON.stringify({
+        ...emptyCatalog,
+        targets: [savedComputer("one"), savedComputer("two")],
+      });
+      const store = yield* ConnectionStorage.makeCatalogStore({
+        read: Effect.sync(() => saved),
+        write: () => Effect.die("must not write back"),
+      });
+      expect((yield* store.read).targets).toHaveLength(2);
+      const listening = yield* store.removedElsewhere.pipe(
+        Stream.runHead,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      saved = JSON.stringify({ ...emptyCatalog, targets: [savedComputer("two")] });
+      receiveWindowMessage({
+        type: "connection-removed",
+        environmentId: EnvironmentId.make("two"),
+      });
+      receiveWindowMessage({
+        type: "connection-removed",
+        environmentId: EnvironmentId.make("one"),
+      });
+      expect(Option.getOrThrow(yield* Fiber.join(listening))).toBe("one");
+      expect((yield* store.read).targets.map((t) => t.environmentId)).toEqual(["two"]);
     }),
   );
 
@@ -163,6 +202,95 @@ describe("ConnectionStorage.makeCatalogStore", () => {
       expect(decodeCatalog(saved!)).toMatchObject({
         targets: [{ environmentId: "tower" }],
         disabledEnvironmentIds: ["mac"],
+      });
+    }),
+  );
+
+  it.effect("keeps a removal committed between another tab reading and saving its switch", () =>
+    Effect.gen(function* () {
+      vi.stubGlobal("window", {});
+      let saved = JSON.stringify({
+        ...emptyCatalog,
+        targets: [savedComputer("desk"), savedComputer("studio")],
+      });
+      let removeDesk = true;
+      const database = {
+        transaction: (_name: string, mode: IDBTransactionMode) => {
+          if (mode === "readwrite" && removeDesk) {
+            removeDesk = false;
+            saved = JSON.stringify({ ...emptyCatalog, targets: [savedComputer("studio")] });
+          }
+          let reading = false;
+          const transaction = Object.assign(new EventTarget(), {
+            objectStore: () => ({
+              get: () => {
+                reading = true;
+                const request = Object.assign(new EventTarget(), { result: saved });
+                queueMicrotask(() => {
+                  request.dispatchEvent(new Event("success"));
+                  transaction.dispatchEvent(new Event("complete"));
+                });
+                return request;
+              },
+              put: (value: string) => {
+                saved = value;
+                if (!reading)
+                  queueMicrotask(() => transaction.dispatchEvent(new Event("complete")));
+              },
+            }),
+          });
+          return transaction;
+        },
+      } as unknown as IDBDatabase;
+      const store = yield* ConnectionStorage.makeCatalogStore(
+        ConnectionStorage.makeCatalogBackend(fixedHandle(database)),
+      );
+      yield* store.read;
+      yield* store.update((catalog) =>
+        setConnectionEnabledInCatalog(catalog, EnvironmentId.make("studio"), false),
+      );
+      expect(decodeCatalog(saved)).toMatchObject({
+        targets: [{ environmentId: "studio" }],
+        disabledEnvironmentIds: ["studio"],
+      });
+      expect(yield* store.read).toEqual(decodeCatalog(saved));
+    }),
+  );
+
+  it.effect("does not restore a removed computer if refreshing the list fails during a save", () =>
+    Effect.gen(function* () {
+      let saved = JSON.stringify({
+        ...emptyCatalog,
+        targets: [savedComputer("desk"), savedComputer("studio")],
+      });
+      const failure = new ConnectionTransientError({
+        reason: "remote-unavailable",
+        detail: "Temporary read failure",
+      });
+      let failRead = false;
+      const store = yield* ConnectionStorage.makeCatalogStore({
+        read: Effect.suspend(() => (failRead ? Effect.fail(failure) : Effect.succeed(saved))),
+        write: (raw) =>
+          Effect.sync(() => {
+            saved = raw;
+          }),
+      });
+      yield* store.read;
+      saved = JSON.stringify({ ...emptyCatalog, targets: [savedComputer("studio")] });
+      const afterRemoval = saved;
+      failRead = true;
+      const change = store.update((catalog) =>
+        setConnectionEnabledInCatalog(catalog, EnvironmentId.make("studio"), false),
+      );
+      const result = yield* Effect.exit(change);
+      expect(saved).toBe(afterRemoval);
+      expect(result._tag).toBe("Failure");
+
+      failRead = false;
+      yield* change;
+      expect(decodeCatalog(saved)).toMatchObject({
+        targets: [{ environmentId: "studio" }],
+        disabledEnvironmentIds: ["studio"],
       });
     }),
   );
@@ -645,7 +773,7 @@ describe("browser GitHub routing permissions", () => {
 
 describe("cached thread previews", () => {
   /** A Map-backed IndexedDB with just the calls the cache store makes. */
-  const installMemoryIndexedDb = () => {
+  const installMemoryIndexedDb = (onRead?: (key: IDBValidKey, ready: () => void) => void) => {
     const stores = new Map<string, Map<IDBValidKey, unknown>>();
     const store = (name: string) => {
       let values = stores.get(name);
@@ -663,10 +791,15 @@ describe("cached thread previews", () => {
         const transaction = Object.assign(new EventTarget(), { error: null });
         return Object.assign(transaction, {
           objectStore: () => ({
-            get: (key: IDBValidKey) =>
-              succeed(
-                Object.assign(new EventTarget(), { result: store(name).get(key), error: null }),
-              ),
+            get: (key: IDBValidKey) => {
+              const request = Object.assign(new EventTarget(), {
+                result: store(name).get(key),
+                error: null,
+              });
+              if (onRead) onRead(key, () => succeed(request));
+              else succeed(request);
+              return request;
+            },
             put: (value: unknown, key: IDBValidKey) => {
               store(name).set(key, value);
               succeed(transaction, "complete");
@@ -691,6 +824,98 @@ describe("cached thread previews", () => {
     });
     return store;
   };
+
+  const emptyList = {
+    schemaVersion: 1,
+    snapshotSequence: 7,
+    projects: [],
+    threads: [],
+    archivedThreads: [],
+  };
+  const savedList = (environmentId: EnvironmentId) =>
+    JSON.stringify({ schemaVersion: 3, environmentId, snapshot: emptyList });
+
+  it.effect("publishes the saved lists together when the smaller one finishes reading first", () =>
+    Effect.gen(function* () {
+      const small = EnvironmentId.make("small");
+      const large = EnvironmentId.make("large");
+      const events: string[] = [];
+      const store = installMemoryIndexedDb((key, ready) => {
+        if (key === small) return ready();
+        setImmediate(() => {
+          events.push("both read");
+          ready();
+        });
+      });
+      for (const id of [small, large]) store("shell").set(id, savedList(id));
+      const lists = yield* Persistence.EnvironmentCacheStore.pipe(
+        Effect.flatMap((cache) =>
+          Effect.forEach(
+            [small, large],
+            (id) =>
+              cache.loadShell(id).pipe(Effect.tap(() => Effect.sync(() => events.push("show")))),
+            { concurrency: "unbounded" },
+          ),
+        ),
+        Effect.provide(ConnectionStorage.layer),
+      );
+      expect(lists.every(Option.isSome)).toBe(true);
+      expect(events).toEqual(["both read", "show", "show"]);
+    }),
+  );
+
+  it.effect("closing one computer during its read releases the other saved list", () =>
+    Effect.gen(function* () {
+      const remaining = EnvironmentId.make("remaining");
+      const closing = EnvironmentId.make("closing");
+      const started = yield* Deferred.make<void>();
+      const otherStarted = yield* Deferred.make<void>();
+      const store = installMemoryIndexedDb((key, ready) => {
+        if (key === closing) Deferred.doneUnsafe(started, Effect.void);
+        else {
+          ready();
+          Deferred.doneUnsafe(otherStarted, Effect.void);
+        }
+      });
+      store("shell").set(remaining, savedList(remaining));
+      yield* Effect.gen(function* () {
+        const cache = yield* Persistence.EnvironmentCacheStore;
+        const read = yield* Effect.forkChild(cache.loadShell(closing));
+        yield* Deferred.await(started);
+        const other = yield* Effect.forkChild(cache.loadShell(remaining));
+        yield* Deferred.await(otherStarted);
+        yield* Fiber.interrupt(read);
+        expect(Option.getOrThrow(yield* Fiber.join(other))).toEqual(emptyList);
+      }).pipe(Effect.provide(ConnectionStorage.layer));
+    }),
+  );
+
+  it.effect("returns the saved list while the project icons are still being read", () =>
+    Effect.gen(function* () {
+      const store = installMemoryIndexedDb();
+      const environmentId = EnvironmentId.make("env");
+      store("shell").set(environmentId, savedList(environmentId));
+      const finished: string[] = [];
+      // The in-memory database answers in microtasks. Hold the icon read for another task.
+      const icons = vi.spyOn(projectFaviconCache, "hydrate").mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            setImmediate(() => {
+              finished.push("icons");
+              resolve();
+            });
+          }),
+      );
+      const saved = yield* Persistence.EnvironmentCacheStore.pipe(
+        Effect.flatMap((cache) => cache.loadShell(environmentId)),
+        Effect.provide(ConnectionStorage.layer),
+      );
+      finished.push("list");
+      expect(Option.getOrThrow(saved)).toEqual(emptyList);
+      yield* Effect.promise(() => icons.mock.results[0]!.value);
+      expect(finished).toEqual(["list", "icons"]);
+    }),
+  );
 
   it.effect("reads the saved chat list with the compiled decoder, and drops a broken one", () =>
     Effect.gen(function* () {

@@ -1,15 +1,14 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, describe, it } from "@effect/vitest";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as ProviderAuthFlow from "@t3tools/provider-core/server/providerAuthFlow";
 import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
   ProviderSetupError,
-  ProviderThreadId,
   ThreadId,
   type OrchestrationV2ProviderSession,
-  type OrchestrationV2ThreadShell,
   type ProviderAuthState,
   type ServerProvider,
 } from "@t3tools/contracts";
@@ -23,7 +22,6 @@ import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
-import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import { AcpProviderCapabilitiesV2 } from "@t3tools/provider-acp/server/adapter";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
@@ -80,27 +78,6 @@ function makeInstance(input: {
 
 const nowUtc = DateTime.makeUnsafe(now);
 
-/**
- * A thread bound to a provider instance with (or without) a live native
- * thread. The auth service reads only the routing fields, so the rest of the
- * shell row is left out.
- */
-function makeThread(
-  thread: string,
-  input: { readonly providerInstanceId?: ProviderInstanceId; readonly active?: boolean } = {},
-): OrchestrationV2ThreadShell {
-  const shell: Pick<
-    OrchestrationV2ThreadShell,
-    "id" | "providerInstanceId" | "activeProviderThreadId"
-  > = {
-    id: ThreadId.make(thread),
-    providerInstanceId: input.providerInstanceId ?? instanceId,
-    activeProviderThreadId:
-      input.active === false ? null : ProviderThreadId.make(`${thread}:native`),
-  };
-  return shell as unknown as OrchestrationV2ThreadShell;
-}
-
 function makeSession(
   session: string,
   status: OrchestrationV2ProviderSession["status"] = "ready",
@@ -122,7 +99,6 @@ function makeSession(
 
 function sessionThreads(list: ReadonlyArray<OrchestrationV2ProviderSession>) {
   return {
-    threads: list.map((session) => makeThread(session.id)),
     sessions: new Map(list.map((session) => [ThreadId.make(session.id), [session]])),
   };
 }
@@ -130,9 +106,7 @@ function sessionThreads(list: ReadonlyArray<OrchestrationV2ProviderSession>) {
 const makeHarness = Effect.fn("ProviderAuthService.test.makeHarness")(function* (
   input: {
     enabled?: boolean;
-    threads?: ReadonlyArray<OrchestrationV2ThreadShell>;
     sessions?: ReadonlyMap<ThreadId, ReadonlyArray<OrchestrationV2ProviderSession>>;
-    shellError?: boolean;
     stopError?: boolean;
     logoutError?: ProviderSetupError;
     sharedCredentials?: boolean;
@@ -141,18 +115,16 @@ const makeHarness = Effect.fn("ProviderAuthService.test.makeHarness")(function* 
     responds?: boolean;
     beforeLogout?: Effect.Effect<void>;
     beforeStop?: Effect.Effect<void>;
-    beforeListSessions?: Effect.Effect<void>;
     onLookup?: Effect.Effect<void>;
-    onListThreads?: (instances: ProviderInstance[]) => void;
   } = {},
 ) {
   const actions: string[] = [];
   const registryChanges = yield* PubSub.unbounded<void>();
-  const threads = input.threads ?? [];
   const sessions = new Map(
     [...(input.sessions?.entries() ?? [])].map(([threadId, list]) => [threadId, [...list]]),
   );
   const released: string[] = [];
+  const closedInstances: string[] = [];
   const idle = idleAuthState;
   let state = idle;
   let flowOwner: string | undefined;
@@ -259,51 +231,33 @@ const makeHarness = Effect.fn("ProviderAuthService.test.makeHarness")(function* 
           listInstances: Effect.succeed(instances),
           subscribeChanges: PubSub.subscribe(registryChanges),
         }),
-        Layer.mock(ProjectionStore.ProjectionStoreV2)({
-          getRecoveryThreadIds: () =>
-            Effect.gen(function* () {
-              assert.isTrue(gateClosed);
-              actions.push("list-threads");
-              input.onListThreads?.(instances);
-              yield* input.beforeListSessions ?? Effect.void;
-              return yield* input.shellError
-                ? Effect.fail(
-                    new ProjectionStore.ProjectionStoreReadError({
-                      threadId: ThreadId.make("shell"),
-                      cause: new Error("private database diagnostics"),
-                    }),
-                  )
-                : Effect.succeed(threads.map((thread) => thread.id));
-            }),
-          getThreadRecords: (threadId) =>
-            Effect.sync(() => {
-              actions.push(`sessions:${threadId}`);
-              return {
-                providerSessions: sessions.get(threadId) ?? [],
-              } as never;
-            }),
-        }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
-          release: ({ providerSessionId, reason }) =>
+          closeInstance: (id) =>
             Effect.gen(function* () {
               assert.isTrue(gateClosed);
-              actions.push(`stop:${providerSessionId}`);
-              yield* input.beforeStop ?? Effect.void;
-              if (input.stopError) {
-                return yield* Effect.fail(
-                  new ProviderSessionManager.ProviderSessionReleaseError({
-                    providerSessionId,
-                    reason,
+              const live = [...sessions].flatMap(([threadId, list]) =>
+                list
+                  .filter(
+                    ({ providerInstanceId, status }) =>
+                      providerInstanceId === id && status !== "stopped" && status !== "error",
+                  )
+                  .map((session) => ({ threadId, session })),
+              );
+              for (const { threadId, session } of live) {
+                actions.push(`stop:${session.id}`);
+                yield* input.beforeStop ?? Effect.void;
+                if (input.stopError) {
+                  return yield* new ProviderSessionManager.ProviderSessionCloseError({
+                    providerSessionId: session.id,
                     cause: new Error("private process diagnostics"),
-                  }),
-                );
-              }
-              released.push(providerSessionId);
-              for (const [threadId, list] of sessions) {
-                const remaining = list.filter((session) => session.id !== providerSessionId);
+                  });
+                }
+                released.push(session.id);
+                const remaining = sessions.get(threadId)!.filter((other) => other !== session);
                 if (remaining.length === 0) sessions.delete(threadId);
                 else sessions.set(threadId, remaining);
               }
+              closedInstances.push(id);
             }),
         }),
       ),
@@ -313,6 +267,7 @@ const makeHarness = Effect.fn("ProviderAuthService.test.makeHarness")(function* 
     service,
     actions,
     released,
+    closedInstances,
     sessions,
     auth,
     addInstance: (instance: ProviderInstance) => instances.push(instance),
@@ -383,8 +338,9 @@ const makeSubscriptionHarness = Effect.fn("ProviderAuthService.test.makeSubscrip
                 return instance;
               }),
           }),
-          Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
-          Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
+          Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+            closeInstance: () => Effect.void,
+          }),
         ),
       ),
     );
@@ -462,10 +418,9 @@ describe("ProviderAuthService", () => {
                   Effect.succeed(instances.find((instance) => instance.instanceId === id)),
                 listInstances: Effect.succeed(instances),
               }),
-              Layer.mock(ProjectionStore.ProjectionStoreV2)({
-                getRecoveryThreadIds: () => Effect.succeed([]),
+              Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+                closeInstance: () => Effect.void,
               }),
-              Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
               Layer.mock(ProviderRegistry.ProviderRegistry)({
                 getProviders: Effect.sync(() =>
                   [...signedOut].map(
@@ -551,7 +506,6 @@ describe("ProviderAuthService", () => {
     Effect.gen(function* () {
       const { service, actions, released } = yield* makeHarness({
         enabled: false,
-        threads: [makeThread("active")],
         sessions: new Map([[ThreadId.make("active"), [makeSession("active-session")]]]),
       });
       const state = yield* service.start({ instanceId }, owner);
@@ -559,13 +513,7 @@ describe("ProviderAuthService", () => {
       assert.strictEqual(state.instanceId, instanceId);
       assert.strictEqual(state.phase, "waiting");
       assert.deepStrictEqual(released, ["active-session"]);
-      assert.deepStrictEqual(actions, [
-        "close-gate",
-        "list-threads",
-        "sessions:active",
-        "stop:active-session",
-        "start-sign-in",
-      ]);
+      assert.deepStrictEqual(actions, ["close-gate", "stop:active-session", "start-sign-in"]);
     }),
   );
 
@@ -720,12 +668,6 @@ describe("ProviderAuthService", () => {
   it.effect("stops every live session on the instance before native logout", () =>
     Effect.gen(function* () {
       const { service, actions, released } = yield* makeHarness({
-        threads: [
-          makeThread("running"),
-          makeThread("starting"),
-          makeThread("idle", { active: false }),
-          makeThread("other-instance", { providerInstanceId: otherInstanceId }),
-        ],
         sessions: new Map([
           [
             ThreadId.make("running"),
@@ -749,40 +691,43 @@ describe("ProviderAuthService", () => {
       assert.strictEqual(state.phase, "idle");
       assert.deepStrictEqual(actions, [
         "close-gate",
-        "list-threads",
-        "sessions:running",
         "stop:running-session",
-        "sessions:starting",
         "stop:starting-session",
-        "sessions:idle",
         "stop:idle-session",
-        "sessions:other-instance",
         "native-logout",
       ]);
       assert.deepStrictEqual(released, ["running-session", "starting-session", "idle-session"]);
     }),
   );
 
-  it.effect(
-    "releases a shared native session once after a thread's selected provider changes",
-    () =>
-      Effect.gen(function* () {
-        const shared = makeSession("shared-native-session");
-        const { service, released } = yield* makeHarness({
-          threads: [
-            makeThread("changed-selection", { providerInstanceId: otherInstanceId }),
-            makeThread("same-session"),
-          ],
-          sessions: new Map([
-            [ThreadId.make("changed-selection"), [shared]],
-            [ThreadId.make("same-session"), [shared]],
-          ]),
-        });
+  it.effect("signing out, not signing in, ends what the account's idle agents left running", () =>
+    Effect.gen(function* () {
+      const ended: Array<ReadonlyArray<string>> = [];
+      const { service } = yield* makeHarness({ sharedCredentials: true }).pipe(
+        Effect.provideService(AgentScope, {
+          ...AgentScope.defaultValue(),
+          endLeft: (owner) =>
+            Effect.sync(() => void ended.push("instanceIds" in owner ? owner.instanceIds : [])),
+        }),
+      );
+      yield* service.start({ instanceId }, "owner");
+      assert.deepStrictEqual(ended, []);
+      yield* service.logout({ instanceId });
+      assert.deepStrictEqual(ended, [[instanceId, otherInstanceId]]);
+    }),
+  );
 
-        yield* service.logout({ instanceId });
+  // A shared program goes on after its chats were settled, and their records no longer name it.
+  it.effect("asks for the end of every program of the account, whatever chats have on record", () =>
+    Effect.gen(function* () {
+      const alone = yield* makeHarness();
+      yield* alone.service.logout({ instanceId });
+      assert.deepStrictEqual(alone.closedInstances, [instanceId]);
 
-        assert.deepStrictEqual(released, [shared.id]);
-      }),
+      const shared = yield* makeHarness({ sharedCredentials: true });
+      yield* shared.service.logout({ instanceId });
+      assert.deepStrictEqual(shared.closedInstances, [instanceId, otherInstanceId]);
+    }),
   );
 
   it.effect.each([
@@ -798,10 +743,7 @@ describe("ProviderAuthService", () => {
       const result = yield* service.tryHandlePromptCommand({ instanceId, text, hasAttachments });
 
       assert.strictEqual(result, handled);
-      assert.deepStrictEqual(
-        actions,
-        handled ? ["close-gate", "list-threads", "native-logout"] : [],
-      );
+      assert.deepStrictEqual(actions, handled ? ["close-gate", "native-logout"] : []);
     }),
   );
 
@@ -821,23 +763,9 @@ describe("ProviderAuthService", () => {
     }),
   );
 
-  it.effect("does not log out when the thread shell cannot be read", () =>
-    Effect.gen(function* () {
-      const { service, actions } = yield* makeHarness({ shellError: true });
-      const error = yield* Effect.flip(service.logout({ instanceId }));
-
-      assert.instanceOf(error, ProviderSetupError);
-      assert.strictEqual(error.instanceId, instanceId);
-      assert.strictEqual(error.operation, "stopSessions");
-      assert.notInclude(error.detail, "private database diagnostics");
-      assert.deepStrictEqual(actions, ["close-gate", "list-threads"]);
-    }),
-  );
-
   it.effect("does not log out or consume the command when stopping a session fails", () =>
     Effect.gen(function* () {
       const { service, actions, released } = yield* makeHarness({
-        threads: [makeThread("active")],
         sessions: new Map([[ThreadId.make("active"), [makeSession("active-session")]]]),
         stopError: true,
       });
@@ -849,12 +777,7 @@ describe("ProviderAuthService", () => {
       assert.strictEqual(error.operation, "stopSessions");
       assert.notInclude(error.detail, "private process diagnostics");
       assert.deepStrictEqual(released, []);
-      assert.deepStrictEqual(actions, [
-        "close-gate",
-        "list-threads",
-        "sessions:active",
-        "stop:active-session",
-      ]);
+      assert.deepStrictEqual(actions, ["close-gate", "stop:active-session"]);
     }),
   );
 
@@ -1028,43 +951,42 @@ it.effect.each([
     }).pipe(Effect.scoped),
 );
 
-it.effect.each(["selection", "drain"] as const)(
-  "preserves replacement peer sessions when credentials change during session %s",
-  (phase) =>
-    Effect.gen(function* () {
-      const entered = yield* Deferred.make<void>();
-      const proceed = yield* Deferred.make<void>();
-      const block = Deferred.succeed(entered, undefined).pipe(
-        Effect.andThen(Deferred.await(proceed)),
-      );
-      const harness = yield* makeHarness({
-        sharedCredentials: true,
-        ...sessionThreads([
-          makeSession("target-draining"),
-          makeSession("peer-replacement", "ready", otherInstanceId),
-          makeSession("peer-persisted", "running", otherInstanceId),
-        ]),
-        ...(phase === "selection" ? { beforeListSessions: block } : { beforeStop: block }),
-      });
-      const logout = yield* harness.service.logout({ instanceId }).pipe(Effect.forkChild);
-      yield* Deferred.await(entered);
-      harness.replaceInstance(
-        makeInstance({
-          instanceId: otherInstanceId,
-          enabled: true,
-          auth: {
-            ...harness.auth,
-            credentialBinding: { owner: "provider", key: "replacement-credentials" },
-            invalidate: Effect.die("The replacement peer's credentials must not be invalidated."),
-          },
-        }),
-      );
-      yield* Deferred.succeed(proceed, undefined);
-      yield* Fiber.join(logout);
-      assert.isTrue(harness.sessions.has(ThreadId.make("peer-replacement")));
-      assert.notInclude(harness.actions, "stop:peer-replacement");
-      assert.notInclude(harness.actions, "stop:peer-persisted");
-      assert.isFalse(harness.sessions.has(ThreadId.make("target-draining")));
-      assert.include(harness.actions, "native-logout");
-    }).pipe(Effect.scoped),
+it.effect("preserves replacement peer sessions when credentials change during session drain", () =>
+  Effect.gen(function* () {
+    const entered = yield* Deferred.make<void>();
+    const proceed = yield* Deferred.make<void>();
+    const block = Deferred.succeed(entered, undefined).pipe(
+      Effect.andThen(Deferred.await(proceed)),
+    );
+    const harness = yield* makeHarness({
+      sharedCredentials: true,
+      ...sessionThreads([
+        makeSession("target-draining"),
+        makeSession("peer-replacement", "ready", otherInstanceId),
+        makeSession("peer-persisted", "running", otherInstanceId),
+      ]),
+      beforeStop: block,
+    });
+    const logout = yield* harness.service.logout({ instanceId }).pipe(Effect.forkChild);
+    yield* Deferred.await(entered);
+    harness.replaceInstance(
+      makeInstance({
+        instanceId: otherInstanceId,
+        enabled: true,
+        auth: {
+          ...harness.auth,
+          credentialBinding: { owner: "provider", key: "replacement-credentials" },
+          invalidate: Effect.die("The replacement peer's credentials must not be invalidated."),
+        },
+      }),
+    );
+    yield* Deferred.succeed(proceed, undefined);
+    yield* Fiber.join(logout);
+    assert.isTrue(harness.sessions.has(ThreadId.make("peer-replacement")));
+    assert.notInclude(harness.actions, "stop:peer-replacement");
+    assert.notInclude(harness.actions, "stop:peer-persisted");
+    assert.deepStrictEqual(harness.closedInstances, [instanceId]);
+    assert.isFalse(harness.sessions.has(ThreadId.make("target-draining")));
+    assert.include(harness.actions, "native-logout");
+  }).pipe(Effect.scoped),
 );

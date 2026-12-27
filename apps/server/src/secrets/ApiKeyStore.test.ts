@@ -10,6 +10,7 @@ import { ApiKeyError, ApiKeyManageInput, ThreadId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { apiKeyProvider } from "./ApiKeyProvider.ts";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -1417,4 +1418,141 @@ it.effect(
       () => (++writes === 4 ? Effect.fail(new ApiKeyError({ reason: "storage" })) : Effect.void),
     );
   },
+);
+
+it.effect(
+  "finalizing a staged replacement does not inherit permissions or connections from an expired key",
+  () =>
+    withStore(
+      (store) =>
+        Effect.gen(function* () {
+          const links = { isLive: () => true, isLinked: () => false, lineageOf: () => undefined };
+          registerThreadLinkAndLineageCheck(links);
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              unregisterThreadLinkAndLineageCheck(links);
+            }),
+          );
+          const initial = yield* store.save({
+            name: "CUSTOM_SHARED_KEY",
+            provider: "OPENAI_API_KEY",
+            label: "Initial",
+            scope: "all",
+            threadId: null,
+            expiresAt: (yield* Clock.currentTimeMillis) + 5_000,
+            value: Redacted.make("old-fake-value"),
+          });
+          yield* store.manage({
+            action: "assign",
+            id: initial.id,
+            previous: null,
+            replaceId: null,
+            projectKey: { provider: "OPENAI_API_KEY", note: "Default" },
+          });
+          yield* store.manage({
+            action: "connect",
+            id: initial.id,
+            connection: {
+              device: "Mac",
+              kind: "api",
+              tool: "api",
+              variable: "API_KEY",
+              delivery: "env",
+              target: "https://api.openai.com",
+            },
+          });
+          yield* store.allowSaved({
+            id: initial.id,
+            thread: { id: thread, title: "Test chat" },
+            name: "CUSTOM_SHARED_KEY",
+            fits: () => true,
+          });
+          const [before] = yield* store.list();
+          assert.isDefined(before?.projectKey);
+          assert.isDefined(before?.projectPermissions?.length);
+          assert.equal(before?.provider, "OPENAI_API_KEY");
+
+          const staged = yield* store.save({
+            requestId: "req-replace-expired",
+            name: "CUSTOM_SHARED_KEY",
+            label: "Replacement",
+            scope: "all",
+            threadId: null,
+            expiresAt: null,
+            value: Redacted.make("new-fake-value"),
+          });
+
+          // Advance past the old key's expiry without letting the 1-minute periodic sweep fire.
+          yield* TestClock.adjust("6 seconds");
+          assert.isTrue(yield* store.finalize(staged.id));
+
+          const [after] = yield* store.list();
+          assert.equal(after?.id, staged.id);
+          assert.isUndefined(after?.provider);
+          assert.isUndefined(after?.projectKey);
+          assert.isUndefined(after?.projectPermissions);
+          assert.isUndefined(after?.connections);
+        }),
+      undefined,
+      undefined,
+      undefined,
+      "Mac",
+    ),
+);
+
+it.effect(
+  "full-disk sweeps keep deterministic replication timestamps for expired and legacy keys",
+  () =>
+    withStore(
+      (store, directory) =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const expiring = yield* store.save({
+            name: "OPENAI_API_KEY",
+            label: "Expiring",
+            scope: "all",
+            threadId: null,
+            expiresAt: (yield* Clock.currentTimeMillis) + 60_000,
+            value: Redacted.make("expiring-fake-value"),
+          });
+          // Seed a pre-upgrade legacy Mac key (no revision) directly in the metadata file.
+          const file = `${directory}/sshcode-api-keys.json`;
+          const raw = JSON.parse(yield* fs.readFileString(file)) as Array<Record<string, unknown>>;
+          raw.push({
+            id: "legacy-mac-key-id",
+            name: "GEMINI_API_KEY_WORK",
+            label: "Legacy",
+            scope: "all",
+            threadId: null,
+            createdAt: 123_456,
+            expiresAt: null,
+          });
+          yield* fs.writeFileString(file, JSON.stringify(raw), { mode: 0o600 });
+
+          // Simulate a full disk so sweep cannot persist the tombstone or legacy migration.
+          yield* fs.chmod(directory, 0o500);
+          yield* Effect.addFinalizer(() => fs.chmod(directory, 0o700).pipe(Effect.ignore));
+
+          yield* TestClock.adjust("61 seconds");
+          const first = yield* store.peer!.index;
+          yield* TestClock.adjust("10 seconds");
+          const second = yield* store.peer!.index;
+          assert.deepStrictEqual(second, first);
+
+          const expiredRow = first.find((row) => row.id === expiring.id);
+          const legacyRow = first.find((row) => row.id === "legacy-mac-key-id");
+          assert.isTrue(expiredRow?.revision.deleted);
+          assert.isDefined(legacyRow);
+
+          // Once disk space returns, the persisted revisions match what replication already saw.
+          yield* fs.chmod(directory, 0o700);
+          yield* TestClock.adjust("10 seconds");
+          const persisted = yield* store.peer!.index;
+          assert.deepStrictEqual(persisted, first);
+        }),
+      undefined,
+      undefined,
+      undefined,
+      "Mac",
+    ),
 );

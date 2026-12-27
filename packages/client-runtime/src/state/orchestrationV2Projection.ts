@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import { applyThreadPullRequestLinkUpdate } from "@t3tools/shared/threadPullRequests";
 import { preservesThreadActivityTime } from "@t3tools/contracts";
 import type {
@@ -6,6 +7,7 @@ import type {
   OrchestrationV2Subagent,
   OrchestrationV2ThreadProjection,
   OrchestrationV2TurnItem,
+  ThreadId,
 } from "@t3tools/contracts";
 import {
   restoreSubagentBodies,
@@ -117,6 +119,48 @@ export function findProjectedSubagent(
   id: OrchestrationV2Subagent["id"],
 ): OrchestrationV2Subagent | undefined {
   return subagents?.[entityIndex(subagents, id)];
+}
+
+const latestSubagentByChild = new WeakMap<
+  ReadonlyArray<OrchestrationV2Subagent>,
+  ReadonlyMap<ThreadId, OrchestrationV2Subagent>
+>();
+
+function subagentRowTimestampMs(
+  subagent: Pick<OrchestrationV2Subagent, "startedAt" | "updatedAt">,
+) {
+  return DateTime.toEpochMillis(subagent.startedAt ?? subagent.updatedAt);
+}
+
+/**
+ * Latest app-owned subagent record for a child thread, falling back to `id` when
+ * the row has no child thread or is provider-native.
+ */
+export function findLatestProjectedSubagent(
+  subagents: ReadonlyArray<OrchestrationV2Subagent> | undefined,
+  id: OrchestrationV2Subagent["id"],
+  childThreadId: ThreadId | null,
+): OrchestrationV2Subagent | undefined {
+  if (subagents === undefined) return undefined;
+  const direct = findProjectedSubagent(subagents, id);
+  if (childThreadId === null) return direct;
+  let byChild = latestSubagentByChild.get(subagents);
+  if (byChild === undefined) {
+    const map = new Map<ThreadId, OrchestrationV2Subagent>();
+    for (const entry of subagents) {
+      if (entry.origin !== "app_owned" || entry.childThreadId === null) continue;
+      const previous = map.get(entry.childThreadId);
+      if (
+        previous === undefined ||
+        subagentRowTimestampMs(entry) >= subagentRowTimestampMs(previous)
+      ) {
+        map.set(entry.childThreadId, entry);
+      }
+    }
+    latestSubagentByChild.set(subagents, map);
+    byChild = map;
+  }
+  return byChild.get(childThreadId) ?? direct;
 }
 
 /** Resolve only the queued messages, using the index already maintained for text updates. */

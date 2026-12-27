@@ -9,6 +9,7 @@ import {
 } from "@t3tools/contracts";
 import { filterFilesystemBrowseEntries } from "@t3tools/client-runtime/state/filesystem";
 import {
+  makeChatTitleStrength,
   resolveThreadSearchActivityAt,
   threadSearchContextTerms,
   threadSearchMatchKey,
@@ -669,7 +670,21 @@ export function filterCommandPaletteGroups(input: {
       }> = [];
       const matchesContext = makeThreadSearchContextMatcher(searchQuery);
       const isThreadGroup = group.value === "threads-search";
-      const titleStrength = isThreadGroup ? makeThreadSearchTitleStrength(searchQuery) : undefined;
+      // Once a ranked answer includes the exact title, leave any other copies of
+      // that title in activity order. Moved chats are paired after ranking.
+      const rankedTitle =
+        isThreadGroup &&
+        group.items.some(
+          (item) =>
+            item.threadContentMatch?.matchStrength !== undefined &&
+            normalizeSearchText(item.threadContentMatch.query) === normalizedQuery &&
+            itemSearchData(item).title === normalizedQuery,
+        );
+      const titleStrength = !isThreadGroup
+        ? undefined
+        : rankedTitle
+          ? makeThreadSearchTitleStrength(searchQuery)
+          : makeChatTitleStrength(searchQuery);
       for (const [index, item] of group.items.entries()) {
         const data = itemSearchData(item);
         const contentMatch =

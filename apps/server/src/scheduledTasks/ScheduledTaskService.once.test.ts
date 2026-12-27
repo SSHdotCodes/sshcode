@@ -40,6 +40,7 @@ const makeHarness = (
     readonly raceAtClaim?: boolean;
     readonly targetAlreadyUsed?: boolean;
     readonly nonGit?: boolean;
+    readonly checkingProject?: Effect.Effect<void>;
     /** What the project calls its main branch. */
     readonly mainBranch?: string;
     /** Runs in place of a send until it is cleared, like a dispatch the server is still working on. */
@@ -88,20 +89,26 @@ const makeHarness = (
             acceptedReceipts.has(commandId) ||
               (settings?.acceptedOnly !== true && rejectedReceipts.has(commandId)),
           ),
-        getProjectThreadRecords: () =>
-          Effect.sync(
-            () =>
-              ({
-                runs:
-                  options.targetAlreadyUsed || (options.raceAtClaim && targetReads++ > 0)
-                    ? [{}]
-                    : [],
-              }) as never,
-          ),
+        getProjectThreadRecords: (target, fields) =>
+          target.projectId !== input.projectId
+            ? Effect.fail(new ThreadManagement.ThreadManagementThreadNotFoundError(target))
+            : Effect.sync(
+                () =>
+                  ({
+                    runs:
+                      options.targetAlreadyUsed ||
+                      (options.raceAtClaim &&
+                        fields.some((field) => field === "runs") &&
+                        targetReads++ > 0)
+                        ? [{}]
+                        : [],
+                  }) as never,
+              ),
         getMessageCount: () => Effect.succeed(0),
       }),
       Layer.mock(ThreadLaunch.ThreadLaunchService)({
-        isNonGitProject: () => Effect.succeed(options.nonGit === true),
+        isNonGitProject: () =>
+          (options.checkingProject ?? Effect.void).pipe(Effect.as(options.nonGit === true)),
         mainBranch: () => Effect.succeed(options.mainBranch ?? "main"),
         launch: (launch) =>
           Effect.sync(() => {
@@ -180,6 +187,116 @@ it.effect(
         expect(h.sends[1]).not.toHaveProperty("modelSelection");
       }).pipe(Effect.provide(h.layer));
     }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
+);
+
+it.effect("a save already in progress cannot move the next run back", () =>
+  Effect.gen(function* () {
+    const reading = yield* Deferred.make<void>();
+    const resume = yield* Deferred.make<void>();
+    const h = yield* makeHarness({
+      checkingProject: Deferred.succeed(reading, undefined).pipe(
+        Effect.andThen(Deferred.await(resume)),
+      ),
+    });
+    yield* Effect.gen(function* () {
+      const tasks = yield* ScheduledTasks.ScheduledTaskService;
+      const schedule = { type: "interval", everyMs: 60_000 } as const;
+      const { task } = yield* tasks.upsert({ ...input, schedule });
+      const saving = yield* tasks
+        .upsert({
+          ...input,
+          id: task.id,
+          schedule,
+          expectedEditMark: task.editMark,
+          title: "Renamed",
+          workspaceStrategy: { type: "worktree", baseRef: "main" },
+        })
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(reading);
+      yield* TestClock.setTime(Date.parse(task.nextRunAt!));
+      yield* h.tick;
+      const next = (yield* tasks.list()).tasks[0]!.nextRunAt;
+      expect(next).not.toBe(task.nextRunAt);
+      yield* Deferred.succeed(resume, undefined);
+      const saved = yield* Fiber.join(saving);
+      expect(saved.task).toMatchObject({ title: "Renamed", runCount: 1, nextRunAt: next });
+      yield* h.tick;
+      expect(h.sends).toHaveLength(1);
+    }).pipe(Effect.provide(h.layer));
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
+);
+
+it.effect("a run while a form is open leaves its edit and delete valid", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2027-01-15T12:00:00.000Z"));
+    const h = yield* makeHarness();
+    yield* Effect.gen(function* () {
+      const tasks = yield* ScheduledTasks.ScheduledTaskService;
+      const { task } = yield* tasks.upsert(input);
+      yield* TestClock.setTime(Date.parse("2027-01-15T14:30:01.000Z"));
+      yield* h.tick;
+      const saved = yield* tasks.upsert({
+        ...input,
+        id: task.id,
+        title: "Updated follow-up",
+        expectedEditMark: task.editMark,
+      });
+      expect(saved.task).toMatchObject({
+        title: "Updated follow-up",
+        runCount: 1,
+        nextRunAt: null,
+      });
+      yield* h.tick;
+      expect(h.sends).toHaveLength(1);
+
+      const recurring = yield* tasks.upsert({
+        ...input,
+        commandId: undefined,
+        schedule: { type: "interval", everyMs: 60_000 },
+      });
+      yield* TestClock.adjust("1 second");
+      yield* tasks.runNow({ id: recurring.task.id });
+      yield* tasks.delete({ id: recurring.task.id, expectedEditMark: recurring.task.editMark });
+      expect((yield* tasks.list()).tasks.map((row) => row.id)).toEqual([task.id]);
+    }).pipe(Effect.provide(h.layer));
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
+);
+
+it.effect("rejects a new schedule in the wrong project before saving its command", () =>
+  Effect.gen(function* () {
+    const h = yield* makeHarness();
+    yield* Effect.gen(function* () {
+      const tasks = yield* ScheduledTasks.ScheduledTaskService;
+      const wrongProject = decodeInput({ ...input, projectId: "project:elsewhere" });
+      const error = yield* tasks.upsert(wrongProject).pipe(Effect.flip);
+      expect(error.message).toBe("This chat isn't in that project. Keep the chat's project.");
+      expect((yield* tasks.list()).tasks).toEqual([]);
+      const { task } = yield* tasks.upsert(input);
+      expect(task.projectId).toBe(input.projectId);
+      expect((yield* tasks.list()).tasks).toEqual([task]);
+    }).pipe(Effect.provide(h.layer));
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
+);
+
+it.effect("rejects a project change that would strand a schedule in another chat's project", () =>
+  Effect.gen(function* () {
+    const h = yield* makeHarness();
+    yield* Effect.gen(function* () {
+      const tasks = yield* ScheduledTasks.ScheduledTaskService;
+      const recurring = { ...input, schedule: { type: "interval" as const, everyMs: 60_000 } };
+      const { task } = yield* tasks.upsert(recurring);
+      const wrongProject = decodeInput({
+        ...recurring,
+        id: task.id,
+        projectId: "project:elsewhere",
+      });
+      const result = yield* tasks.upsert(wrongProject).pipe(Effect.result);
+      expect(result._tag).toBe("Failure");
+      expect((yield* tasks.list()).tasks).toEqual([task]);
+      yield* tasks.runNow({ id: task.id });
+      expect(h.sends).toMatchObject([{ threadId: task.threadId, projectId: task.projectId }]);
+    }).pipe(Effect.provide(h.layer));
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
 );
 
 it.effect("a replayed create preserves a later edit and pause", () =>
@@ -434,6 +551,7 @@ it.effect(
                 Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
                 Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
                 Layer.mock(ThreadManagement.ThreadManagementService)({
+                  getProjectThreadRecords: () => Effect.succeed({} as never),
                   sendToThread: () => Effect.die("fixture dispatch failure"),
                 }),
               ),
@@ -653,6 +771,162 @@ it.effect("a message scheduled from a new chat on Auto picks its model when it i
 const daily = { type: "fixed_time", timeOfDay: "09:00" } as const;
 const everyHour = { type: "interval", everyMs: 3_600_000 } as const;
 
+it.effect.each(["pause", "postpone"] as const)(
+  "lets %s win while the scheduler saves the due message to history",
+  (action) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2027-01-15T12:00:00.000Z"));
+      const h = yield* makeHarness();
+      const saving = yield* Deferred.make<void>();
+      const finish = yield* Deferred.make<void>();
+      let delayHistory = false;
+      yield* Effect.gen(function* () {
+        const tasks = yield* ScheduledTasks.ScheduledTaskService;
+        const { task } = yield* tasks.upsert(input);
+        yield* TestClock.setTime(Date.parse(task.nextRunAt!));
+        delayHistory = true;
+        const tick = yield* h.tick.pipe(Effect.forkScoped);
+        yield* Deferred.await(saving);
+        const { task: edited } =
+          action === "pause"
+            ? yield* tasks.setEnabled({ id: task.id, enabled: false })
+            : yield* tasks.upsert({
+                ...input,
+                id: task.id,
+                schedule: { type: "once", runAt: "2027-01-16T14:30:00.000Z" },
+              });
+        yield* Deferred.succeed(finish, undefined);
+        yield* Fiber.join(tick);
+        expect(h.sends).toHaveLength(0);
+        expect((yield* tasks.list()).tasks[0]).toMatchObject({
+          nextRunAt: edited.nextRunAt,
+          lastRunStatus: "never",
+          runCount: 0,
+        });
+        expect((yield* tasks.listRuns({ id: task.id })).runs).toMatchObject([
+          { scheduledAt: task.nextRunAt, dispatchStatus: "skipped" },
+        ]);
+        if (action === "pause") yield* tasks.setEnabled({ id: task.id, enabled: true });
+        else yield* TestClock.setTime(Date.parse(edited.nextRunAt!));
+        yield* h.tick;
+        yield* h.tick;
+        expect(h.sends).toHaveLength(1);
+      }).pipe(
+        Effect.provide(h.layer),
+        Effect.updateService(ScheduledTaskState.ScheduledTaskState, (state) => ({
+          ...state,
+          update: (change) =>
+            !delayHistory
+              ? state.update(change)
+              : Deferred.succeed(saving, undefined).pipe(
+                  Effect.andThen(Deferred.await(finish)),
+                  Effect.andThen(state.update(change)),
+                ),
+        })),
+      );
+    }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
+);
+
+it.effect.each(["sleep", "crash"] as const)(
+  "keeps today's fixed time after a long %s missed an earlier one",
+  (reason) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2027-01-15T12:00:00.000Z"));
+      const h = yield* makeHarness();
+      const { task } = yield* Effect.gen(function* () {
+        const tasks = yield* ScheduledTasks.ScheduledTaskService;
+        return yield* tasks.upsert({ ...input, schedule: daily });
+      }).pipe(Effect.provide(h.layer));
+      if (reason === "crash") {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE scheduled_tasks SET last_run_status = 'running', last_run_at = next_run_at`;
+      }
+      const first = DateTime.setZone(
+        DateTime.makeUnsafe(task.nextRunAt!),
+        DateTime.zoneMakeLocal(),
+      );
+      const today = DateTime.add(first, { days: 3 });
+      const due = DateTime.formatIso(DateTime.toUtc(today));
+      yield* TestClock.setTime(DateTime.toEpochMillis(today) + 10 * 60_000);
+      yield* Effect.gen(function* () {
+        const tasks = yield* ScheduledTasks.ScheduledTaskService;
+        yield* h.tick;
+        expect(h.sends.map((send) => send.commandId)).toEqual([
+          `scheduled-task:${task.id}:${due}:scheduled`,
+        ]);
+        yield* h.tick;
+        expect(h.sends).toHaveLength(1);
+        expect((yield* tasks.list()).tasks[0]?.nextRunAt).toBe(
+          DateTime.formatIso(DateTime.toUtc(DateTime.add(today, { days: 1 }))),
+        );
+        expect((yield* tasks.listRuns({ id: task.id })).runs[0]).toMatchObject({
+          scheduledAt: due,
+          dispatchStatus: "dispatched",
+        });
+      }).pipe(Effect.provide(h.layer));
+    }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
+);
+
+it.effect("a fixed time catches up once after days offline, even across another restart", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2027-01-15T12:00:00.000Z"));
+    const h = yield* makeHarness();
+    const { task } = yield* Effect.gen(function* () {
+      const tasks = yield* ScheduledTasks.ScheduledTaskService;
+      return yield* tasks.upsert(
+        decodeInput({ ...input, schedule: { ...daily, runMissed: true } }),
+      );
+    }).pipe(Effect.provide(h.layer));
+    const due = DateTime.setZone(DateTime.makeUnsafe(task.nextRunAt!), DateTime.zoneMakeLocal());
+    const wake = DateTime.add(due, { days: 3, hours: 2 });
+    yield* TestClock.setTime(DateTime.toEpochMillis(wake));
+    for (let boot = 0; boot < 2; boot++) {
+      yield* Effect.gen(function* () {
+        const tasks = yield* ScheduledTasks.ScheduledTaskService;
+        yield* h.tick;
+        yield* h.tick;
+        if (boot === 0) {
+          const saved = yield* tasks.upsert({
+            ...input,
+            id: task.id,
+            expectedEditMark: task.editMark,
+            schedule: task.schedule,
+            title: "Renamed after catch-up",
+          });
+          expect(saved.task.title).toBe("Renamed after catch-up");
+        }
+        expect(h.sends).toHaveLength(1);
+        expect((yield* tasks.list()).tasks[0]).toMatchObject({
+          runCount: 1,
+          nextRunAt: DateTime.formatIso(DateTime.toUtc(DateTime.add(due, { days: 4 }))),
+        });
+        expect((yield* tasks.listRuns({ id: task.id })).runs).toMatchObject([
+          { scheduledAt: task.nextRunAt, dispatchStatus: "dispatched" },
+        ]);
+      }).pipe(Effect.provide(h.layer));
+    }
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
+);
+
+it.effect("an older editor keeps catch-up and a new editor can switch it off", () =>
+  Effect.gen(function* () {
+    const h = yield* makeHarness();
+    yield* Effect.gen(function* () {
+      const tasks = yield* ScheduledTasks.ScheduledTaskService;
+      const { task } = yield* tasks.upsert(
+        decodeInput({ ...input, schedule: { ...daily, runMissed: true } }),
+      );
+      const edit = { ...input, id: task.id, commandId: undefined, schedule: daily };
+      expect((yield* tasks.upsert(edit)).task.schedule).toEqual({ ...daily, runMissed: true });
+      const off = yield* tasks.upsert(
+        decodeInput({ ...edit, schedule: { ...daily, runMissed: false } }),
+      );
+      expect(off.task.schedule).not.toMatchObject({ runMissed: true });
+      expect(off.task.nextRunAt).toBe(task.nextRunAt);
+    }).pipe(Effect.provide(h.layer));
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
+);
+
 it.effect.each([
   ["stop", daily],
   ["kill", daily],
@@ -750,4 +1024,50 @@ it.effect(
         expect(h.sends).toHaveLength(2);
       }).pipe(Effect.provide(h.layer));
     }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
+);
+
+it.effect("a delayed interval cannot start outside its days or hours, but Run now can", () =>
+  Effect.gen(function* () {
+    const at = (day: number, hour: number, minute = 0) =>
+      DateTime.makeZonedUnsafe(
+        { year: 2027, month: 1, day, hour, minute, second: 0, millisecond: 0 },
+        { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+      );
+    yield* TestClock.setTime(DateTime.toEpochMillis(at(15, 16, 30)));
+    const h = yield* makeHarness();
+    const schedule = { type: "interval", everyMs: 900_000, hours: "09:00-17:00", weekdays: [1, 5] };
+    const { task } = yield* Effect.gen(function* () {
+      const tasks = yield* ScheduledTasks.ScheduledTaskService;
+      return yield* tasks.upsert(decodeInput({ ...input, schedule }));
+    }).pipe(Effect.provide(h.layer));
+    yield* TestClock.setTime(DateTime.toEpochMillis(at(16, 10)));
+    yield* Effect.gen(function* () {
+      const tasks = yield* ScheduledTasks.ScheduledTaskService;
+      yield* h.tick;
+      expect(h.sends).toHaveLength(0);
+      const monday = DateTime.formatIso(DateTime.toUtc(at(18, 9)));
+      expect((yield* tasks.list()).tasks[0]).toMatchObject({ nextRunAt: monday, schedule });
+      expect((yield* tasks.listRuns({ id: task.id })).runs[0]?.dispatchStatus).toBe("skipped");
+      const edit = {
+        ...input,
+        id: task.id,
+        commandId: undefined,
+        schedule: { type: "interval", everyMs: schedule.everyMs },
+      };
+      expect((yield* tasks.upsert(decodeInput(edit))).task.schedule).toEqual(schedule);
+      yield* tasks.runNow({ id: task.id });
+      expect(h.sends).toHaveLength(1);
+      yield* TestClock.setTime(DateTime.toEpochMillis(at(18, 9)));
+      yield* h.tick;
+      yield* h.tick;
+      expect(h.sends).toHaveLength(2);
+      yield* TestClock.setTime(DateTime.toEpochMillis(at(18, 17)));
+      yield* h.tick;
+      expect(h.sends).toHaveLength(2);
+      const cleared = yield* tasks.upsert(
+        decodeInput({ ...edit, schedule: { ...edit.schedule, hours: null, weekdays: [] } }),
+      );
+      expect(cleared.task.nextRunAt).toBe(DateTime.formatIso(DateTime.toUtc(at(18, 17, 15))));
+    }).pipe(Effect.provide(h.layer));
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
 );

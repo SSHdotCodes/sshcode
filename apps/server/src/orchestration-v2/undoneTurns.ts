@@ -1,5 +1,6 @@
 import {
   type EventId,
+  type MessageId,
   type NodeId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Subagent,
@@ -16,8 +17,9 @@ import type * as ProjectionStore from "./ProjectionStore.ts";
  * Closes the plans, questions and secret cards that undone turns left open, as if the user had
  * dismissed them. They leave the chat with their turns, but the chat list would still say the chat
  * waits for the user, and a question nobody answers sets the agent to work again after a while.
- * The agent forgot their subagents too, so results of those no longer reach it. A result of an
- * earlier turn's subagent that only an undone turn read goes along with the next message.
+ * The agent forgot their subagents too, so results of those no longer reach it, not even one that
+ * already waits in the queue. A result of an earlier turn's subagent that only an undone turn read,
+ * or that waited in an undone turn's report, goes along with the next message.
  */
 export const closeUndoneTurnRequests = Effect.fn("closeUndoneTurnRequests")(function* <E, R>(
   projections: Pick<
@@ -56,6 +58,13 @@ export const closeUndoneTurnRequests = Effect.fn("closeUndoneTurnRequests")(func
       turnItemStatuses: ["waiting"],
     },
   );
+  const { runs } = yield* projections.getThreadRecords(threadId, ["runs"], { runIds: [...runIds] });
+  // A waiting report of an undone turn may have taken in results of earlier ones.
+  const reportedTaskIds = new Set(
+    runs.flatMap(({ delegatedCompletion: cohort }) =>
+      cohort?.disposition === "open" ? (cohort.delivery?.taskIds ?? []) : [],
+    ),
+  );
   for (const task of subagents) {
     if (task.origin !== "app_owned") continue;
     const { state, observedByRunId } = task.completionDelivery ?? {};
@@ -65,7 +74,9 @@ export const closeUndoneTurnRequests = Effect.fn("closeUndoneTurnRequests")(func
       if (read || state === "disposed") continue;
       completionDelivery = { state: "disposed", observedByRunId: null };
     } else {
-      if (!read || observedByRunId == null || !runIds.has(observedByRunId)) continue;
+      const forgotten = read && observedByRunId != null && runIds.has(observedByRunId);
+      const unreported = state === "claimed" && reportedTaskIds.has(task.id);
+      if (!forgotten && !unreported) continue;
       completionDelivery = { state: "pending", observedByRunId: null, withNextTurn: true };
     }
     events.push({
@@ -79,6 +90,69 @@ export const closeUndoneTurnRequests = Effect.fn("closeUndoneTurnRequests")(func
       occurredAt: now,
       payload: { ...task, completionDelivery, updatedAt: now },
     });
+  }
+  const wakeMessageIds: Array<MessageId> = [];
+  for (const run of runs) {
+    const cohort = run.delegatedCompletion;
+    if (cohort?.disposition !== "open") continue;
+    if (cohort.delivery !== null) wakeMessageIds.push(cohort.delivery.messageId);
+    // One about to be sent is refused from here on.
+    events.push({
+      id: yield* eventId(),
+      type: "run.updated",
+      threadId,
+      runId: run.id,
+      ...(run.rootNodeId === null ? {} : { nodeId: run.rootNodeId }),
+      providerInstanceId: run.providerInstanceId,
+      occurredAt: now,
+      payload: {
+        ...run,
+        status: "rolled_back",
+        completedAt: now,
+        delegatedCompletion: { ...cohort, disposition: "disposed", delivery: null },
+      },
+    });
+  }
+  if (wakeMessageIds.length > 0) {
+    const { messages } = yield* projections.getThreadRecords(threadId, ["messages"], {
+      messageIds: wakeMessageIds,
+    });
+    const wakeIds = messages.flatMap(({ runId }) => (runId === null ? [] : [runId]));
+    const wakes = yield* projections.getThreadRecords(threadId, ["runs", "attempts", "nodes"], {
+      runIds: wakeIds,
+      attemptRunIds: wakeIds,
+      nodeRunIds: wakeIds,
+    });
+    const cancelled = { status: "cancelled" as const, completedAt: now };
+    for (const run of wakes.runs) {
+      if (run.status !== "queued") continue;
+      const about = { threadId, runId: run.id, occurredAt: now };
+      events.push({
+        ...about,
+        id: yield* eventId(),
+        type: "run.updated",
+        providerInstanceId: run.providerInstanceId,
+        payload: { ...run, ...cancelled, queuePosition: null },
+      });
+      for (const attempt of wakes.attempts)
+        if (attempt.id === run.activeAttemptId)
+          events.push({
+            ...about,
+            id: yield* eventId(),
+            type: "run-attempt.updated",
+            nodeId: attempt.rootNodeId,
+            payload: { ...attempt, ...cancelled },
+          });
+      for (const node of wakes.nodes)
+        if (node.id === run.rootNodeId)
+          events.push({
+            ...about,
+            id: yield* eventId(),
+            type: "node.updated",
+            nodeId: node.id,
+            payload: { ...node, ...cancelled },
+          });
+    }
   }
   const closeItem = Effect.fnUntraced(function* (item: OrchestrationV2TurnItem) {
     events.push({

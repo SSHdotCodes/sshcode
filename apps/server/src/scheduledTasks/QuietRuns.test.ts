@@ -60,10 +60,12 @@ const server = <E, R>(database: Layer.Layer<SqlClient.SqlClient, E, R>) => {
     Layer.provide(
       Layer.mergeAll(
         NodeCrypto.layer,
-        Scheduler.layer,
+        Scheduler.layerEvery("1 minute"),
         ScheduledTaskStateTest.layer,
         Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
-        Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getProjectThreadRecords: () => Effect.succeed({} as never),
+        }),
         Layer.mock(SecretRequests.SecretRequests)({}),
         Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
       ),

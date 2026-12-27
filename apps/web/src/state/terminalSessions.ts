@@ -7,6 +7,7 @@ import {
   EMPTY_TERMINAL_BUFFER_STATE,
   EMPTY_TERMINAL_SESSION_STATE,
   selectRunningSubprocessTerminalIds,
+  terminalListServerStart,
   type KnownTerminalSession,
   type TerminalSessionState,
 } from "@t3tools/client-runtime/state/terminal";
@@ -212,6 +213,20 @@ function useKnownTerminalSessionsAtom(input: {
   return input.environmentId === null || !canRead
     ? NO_KNOWN_TERMINAL_SESSIONS_ATOM
     : knownTerminalSessionsAtom(input.environmentId, input.threadId);
+}
+
+const NO_SERVER_START_ATOM = Atom.make<string | null>(null);
+const terminalServerStartFamily = Atom.family((environmentId: EnvironmentId) =>
+  Atom.make((get) => {
+    const metadata = get(terminalEnvironment.metadata({ environmentId, input: null }));
+    return metadata._tag === "Success" ? terminalListServerStart(metadata.value) : null;
+  }).pipe(Atom.withLabel(`web-terminal-server-start:${environmentId}`)),
+);
+
+/** Which start of the server the known terminals are from; null when it does not say. */
+export function useTerminalServerStart(environmentId: EnvironmentId): string | null {
+  const canRead = useEnvironmentScope(environmentId, AuthTerminalReadScope);
+  return useAtomValue(canRead ? terminalServerStartFamily(environmentId) : NO_SERVER_START_ATOM);
 }
 
 const NO_RUNNING_TERMINALS: ReadonlyArray<string> = [];

@@ -408,6 +408,7 @@
           "adapter": {
             "claudeCode": {
               "effortMap": {
+                "ultracode": "xhigh",
                 "ultrathink": null
               },
               "fixedContextWindowTokens": 1000000
@@ -899,6 +900,7 @@
           "adapter": {
             "claudeCode": {
               "effortMap": {
+                "ultracode": "xhigh",
                 "ultrathink": null
               },
               "fixedContextWindowTokens": 1000000
@@ -1019,6 +1021,7 @@
           "adapter": {
             "claudeCode": {
               "effortMap": {
+                "ultracode": "xhigh",
                 "ultrathink": null
               },
               "fixedContextWindowTokens": 1000000

@@ -13,7 +13,7 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
 
-import { makeClaudeVersionReader } from "./ClaudeProvider.ts";
+import { claudeTakesOverChats, makeClaudeVersionReader } from "./ClaudeProvider.ts";
 
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 const encoder = new TextEncoder();
@@ -105,6 +105,23 @@ it.effect("reuses claude --version until its native executable changes", () =>
     assert.equal(versionOutput(yield* readVersion), "2.1.332 (Claude Code)");
     assert.equal(runs.count, 3);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([
+  { stdout: "2.1.358 (Claude Code)\n", code: 0, takesOver: true },
+  { stdout: "2.2.0 (Claude Code)\n", code: 0, takesOver: true },
+  { stdout: "2.1.340 (Claude Code)\n", code: 0, takesOver: false },
+  { stdout: "", code: 1, takesOver: false },
+  { stdout: "/opt/node-22.14.0/bin/node: no such file\n", code: 1, takesOver: false },
+])("a Claude that answers $stdout takes over another account's chat: $takesOver", (answer) =>
+  Effect.gen(function* () {
+    const { layer } = versionSpawner([answer]);
+    const read = yield* makeClaudeVersionReader();
+    const probe = yield* read(decodeClaudeSettings({ binaryPath: "claude" }), {}).pipe(
+      Effect.provide(layer),
+    );
+    assert.equal(claudeTakesOverChats(probe), answer.takesOver);
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect.skipIf(isWindows)(

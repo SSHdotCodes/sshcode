@@ -490,6 +490,8 @@ export function selectHappeningNow(
     readonly visits?: Readonly<Record<string, string | undefined>>;
     /** Chats the caller's lists leave out; asked only about the few that are active. */
     readonly isHidden?: (thread: EnvironmentThreadShell) => boolean;
+    /** Text-only lists can skip matching paintings against every chat on every update. */
+    readonly assignFaces?: boolean;
   },
 ) {
   const entries: HappeningNowEntry[] = [];
@@ -507,22 +509,25 @@ export function selectHappeningNow(
       options.snoozes?.(thread.environmentId) !== false
     )
       continue;
+    // Snoozes were handled above. Only failures can depend on when this device visited.
     const needsYou = chatNeedsYou(
-      { ...thread, snoozedUntil: null },
-      options.visits?.[`${thread.environmentId}:${thread.id}`],
+      thread.snoozedUntil == null ? thread : { ...thread, snoozedUntil: null },
+      thread.runtime?.status === "failed"
+        ? options.visits?.[`${thread.environmentId}:${thread.id}`]
+        : undefined,
       options.now,
     );
     // A failed turn that is tried again by itself is still at work.
     const works = threadRuntimeIsActive(thread.runtime) || thread.runtime?.retryAt !== undefined;
     if (!needsYou && !works) continue;
     if (options.isHidden?.(thread) === true) continue;
-    faces ??= sessionBoxFacesFor(sessionBoxFaceThreads(threads));
+    if (options.assignFaces !== false) faces ??= sessionBoxFacesFor(sessionBoxFaceThreads(threads));
     const box = sessionBoxConnectionPresentation(
       presentSessionBoxCached(thread, {
         now: options.now,
         // A failure says "Failed" until the chat is opened.
         unseen: needsYou,
-        face: faces.get(thread.id),
+        face: faces?.get(thread.id),
       }),
       options.connectionPhase(thread.environmentId),
     );

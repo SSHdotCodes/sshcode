@@ -99,6 +99,22 @@ function quantity(count: number, noun: string, plural = `${noun}s`): string {
   return `${count} ${count === 1 ? noun : plural}`;
 }
 
+/** Label override when a completed tool's output contradicts its default completed wording. */
+export function t3ToolOutcomeLabel(
+  action: T3McpToolSummaryAction,
+  call: T3ToolSummaryCall,
+  pullRequestNumber?: number,
+): string | undefined {
+  if (action !== "watch-pr") return undefined;
+  const output = readResult(call.output).data;
+  if (output?.watching !== false) return undefined;
+  if (pullRequestNumber !== undefined) {
+    if (output.state === "merged") return `PR #${pullRequestNumber} already merged`;
+    if (output.state === "closed") return `PR #${pullRequestNumber} already closed`;
+  }
+  return summarizeT3ToolCalls(action, [call]).label;
+}
+
 /** Counts successful effects separately from failed or unfinished tool calls. */
 export function summarizeT3ToolCalls(
   action: T3McpToolSummaryAction,
@@ -413,9 +429,21 @@ export function summarizeT3ToolCalls(
     case "unlink-pr":
       label = phrase("Unlinked", "unlink", quantity(selected.length, "pull request"));
       break;
-    case "watch-pr":
-      label = phrase("Watching", "watch", quantity(selected.length, "pull request"));
+    case "watch-pr": {
+      // No watch starts on a pull request that already merged or closed.
+      const unwatched = selected.filter((call) => call.output?.watching === false).length;
+      const watching = selected.length - unwatched;
+      if (completed.length === 0) {
+        label = `Tried to watch ${quantity(selected.length, "pull request")}`;
+      } else if (watching === 0) {
+        label = `Did not watch ${quantity(unwatched, "pull request")}`;
+      } else if (unwatched === 0) {
+        label = `Watching ${quantity(watching, "pull request")}`;
+      } else {
+        label = `Watching ${watching} of ${selected.length} pull requests`;
+      }
       break;
+    }
     case "unwatch-pr":
       label = phrase(
         "Stopped watching",

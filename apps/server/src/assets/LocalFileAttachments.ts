@@ -50,6 +50,8 @@ import {
   openMediaFile,
   readMediaFileBytes,
   readMediaFileHeader,
+  sameMediaContents,
+  statMediaFile,
   streamMediaFile,
 } from "./MediaFile.ts";
 
@@ -461,7 +463,18 @@ const make = Effect.gen(function* () {
           copies.push(destination);
           const changed = () =>
             new AttachmentClaimError({ message: "Attachment changed while it was being copied." });
-          yield* Stream.runForEach(bytes, (chunk) => output.writeAll(chunk)).pipe(
+          // Check the source while the stream still owns its open descriptor.
+          let remaining = sizeBytes;
+          yield* Stream.runForEach(bytes, (chunk) => {
+            remaining -= chunk.byteLength;
+            const write = output.writeAll(chunk);
+            if (remaining !== 0) return write;
+            return Effect.gen(function* () {
+              const after = yield* statMediaFile(source, file);
+              if (!sameMediaContents(file.info, after)) return yield* changed();
+              yield* write;
+            });
+          }).pipe(
             Effect.catchTags({ MediaFileCutShortError: () => Effect.fail(changed()) }),
             Effect.mapError((error) =>
               error._tag === "AttachmentClaimError" ? error : copyError(),
@@ -529,7 +542,7 @@ const make = Effect.gen(function* () {
             const inWorkspace = workspace === null ? -1 : above.indexOf(workspace);
             if (input.shared && inWorkspace < 0)
               return yield* invalid(
-                "a shared or linked chat shows pictures only from its workspace or its own attachments.",
+                "a linked chat shows pictures only from its workspace or its own attachments.",
               );
             const inPrivate = above.findIndex((folder) => privateFolders.has(folder));
             // preview_snapshot saves the screenshots it hands to agents in the state folder.

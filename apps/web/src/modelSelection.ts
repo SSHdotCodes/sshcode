@@ -230,7 +230,7 @@ export function getAppModelOptionsForInstance(
   settings: UnifiedSettings,
   entry: ProviderInstanceEntry,
   selectedModel?: string | null,
-  // A saved schedule keeps a model the user hid later; hiding only affects new choices.
+  // Saved chats and schedules keep a model the user hid later.
   listOptions?: { readonly keepHiddenSelection?: boolean },
 ): AppModelOption[] {
   const options: AppModelOption[] = entry.models
@@ -243,6 +243,11 @@ export function getAppModelOptionsForInstance(
     ),
   );
 
+  const saved = readInstanceModelPreferences(settings, entry.instanceId);
+  const preferences =
+    listOptions?.keepHiddenSelection && selectedModel
+      ? { ...saved, hiddenModels: saved.hiddenModels.filter((slug) => slug !== selectedModel) }
+      : saved;
   const customModels = readInstanceCustomModels(settings, entry.instanceId, entry.driverKind);
   for (const custom of normalizeCustomModelEntries(customModels, builtInModelSlugs)) {
     if (seen.has(custom.slug)) {
@@ -253,10 +258,6 @@ export function getAppModelOptionsForInstance(
     options.push({ slug: custom.slug, name: custom.name, isCustom: true });
   }
 
-  const saved = readInstanceModelPreferences(settings, entry.instanceId);
-  const preferences = listOptions?.keepHiddenSelection
-    ? { ...saved, hiddenModels: saved.hiddenModels.filter((slug) => slug !== selectedModel) }
-    : saved;
   return appendUnavailableDynamicModelSelection(
     applyInstanceModelPreferences(options, preferences),
     entry.models,
@@ -285,12 +286,23 @@ export function resolveAppModelSelectionForInstance(
   settings: UnifiedSettings,
   providers: ReadonlyArray<ServerProvider>,
   selectedModel: string | null | undefined,
-  resolutionOptions?: { readonly preserveUnavailableSelection?: boolean },
+  resolutionOptions?: {
+    readonly preserveUnavailableSelection?: boolean;
+    /** Existing chats send with the server's selection even when this menu omits it. */
+    readonly currentThreadModel?: boolean;
+  },
 ): string | null {
   const entry = deriveProviderInstanceEntries(providers).find(
     (candidate) => candidate.instanceId === instanceId,
   );
   if (!entry) return null;
+  if (
+    resolutionOptions?.currentThreadModel &&
+    selectedModel &&
+    !isRuntimeModelDefaultAlias(entry.driverKind, selectedModel)
+  ) {
+    return resolveSelectableModel(entry.driverKind, selectedModel, entry.models) ?? selectedModel;
+  }
   const options = getAppModelOptionsForInstance(
     settings,
     entry,

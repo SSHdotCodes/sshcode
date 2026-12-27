@@ -57,6 +57,29 @@ it.live("keeps the selected release and the actual rollback, and previews withou
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.live("rolls back to a release rather than its prerelease when both are as old", () =>
+  Effect.gen(function* () {
+    const { fs, path, input } = yield* fixture;
+    const versionsDirectory = path.join(input.toolsDirectory, "other");
+    for (const [name, time] of [
+      ["1.0.0", 1],
+      ["1.0.0-rc.1", 1],
+      ["1.1.0", 2],
+    ] as const) {
+      yield* fs.makeDirectory(path.join(versionsDirectory, name), { recursive: true });
+      yield* fs.utimes(path.join(versionsDirectory, name), time, time);
+    }
+    const { candidates } = yield* pruneManagedToolVersions({
+      ...input,
+      versionsDirectory,
+      current: "1.1.0",
+      processes: Effect.succeed({ uses: () => false }),
+      dryRun: true,
+    });
+    expect(candidates).toEqual([path.join(versionsDirectory, "1.0.0-rc.1")]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.live.skipIf(!["darwin", "linux"].includes(HostProcess.Platform.defaultValue()))(
   "keeps an old release used as a live process cwd, then reclaims it after exit",
   () =>

@@ -1,3 +1,5 @@
+import * as NodeV8 from "node:v8";
+import * as NodeVM from "node:vm";
 import { it as effectIt } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { DESKTOP_PREVIEW_RECORDING_CAPTURE_TRIGGER } from "@t3tools/contracts";
@@ -421,6 +423,8 @@ const makeTestPreviewWebContents = (
     setZoomFactor: vi.fn(),
     setAudioMuted: vi.fn(),
     setBackgroundThrottling,
+    beginFrameSubscription: vi.fn(),
+    endFrameSubscription: vi.fn(),
     isCurrentlyAudible: () => false,
     on: vi.fn(),
     off: vi.fn(),
@@ -2520,6 +2524,30 @@ describe("PreviewManager", () => {
     ),
   );
 
+  effectIt.effect("releases closed tab IDs while the preview manager stays open", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        NodeV8.setFlagsFromString("--expose-gc");
+        const collect = NodeVM.runInNewContext("gc") as () => void;
+        const heap = () => {
+          collect();
+          return NodeV8.getHeapStatistics().used_heap_size;
+        };
+        // Slice each short ID from a larger string so a retained key is visible above GC noise.
+        const cycle = Effect.fnUntraced(function* (index: number) {
+          const id = String.fromCharCode(65 + index)
+            .repeat(1024 * 1024)
+            .slice(-48);
+          yield* manager.createTab(id);
+          yield* manager.closeTab(id);
+        });
+        const before = heap();
+        for (let index = 0; index < 24; index++) yield* cycle(index);
+        expect(heap() - before).toBeLessThan(12 * 1024 * 1024);
+      }),
+    ),
+  );
+
   effectIt.effect("blocks late webview and capture starts during tab close", () =>
     withManager((manager) =>
       Effect.gen(function* () {
@@ -3283,8 +3311,12 @@ describe("PreviewManager", () => {
         }),
       );
       expect(yield* Queue.take(capturing)).toBe(true);
+      expect(guest.setBackgroundThrottling.mock.calls).toEqual([[false]]);
+      expect(guest.beginFrameSubscription).toHaveBeenCalledOnce();
+      expect(guest.endFrameSubscription).toHaveBeenCalledOnce();
       screenshot.resolve({ data: "png" });
       expect(yield* Queue.take(capturing)).toBe(false);
+      expect(guest.setBackgroundThrottling.mock.calls).toEqual([[false], [true]]);
     }).pipe(Effect.provide(managerLayer()), Effect.scoped),
   );
 

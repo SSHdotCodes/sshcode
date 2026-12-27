@@ -102,6 +102,7 @@ it.effect.each([
         RuntimePolicy.layer,
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
           get: () => Effect.succeed(Option.none()),
+          holdThread: () => Effect.void,
         }),
         Layer.mock(ThreadManagement.ThreadManagementService)({
           getThreadRecords: () =>

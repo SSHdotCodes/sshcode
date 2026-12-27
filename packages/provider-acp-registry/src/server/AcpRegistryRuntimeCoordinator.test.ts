@@ -165,8 +165,18 @@ describe("AcpRegistryRuntimeCoordinator", () => {
       expect(yield* coordinator.getAvailableCommands(kilo)).toEqual(
         Option.some({ slashCommands: [{ name: "review" }], skills: [] }),
       );
+      // What one session says holds for itself. What a probe saw holds for all of them.
+      const own = { slashCommands: [{ name: "own" }], skills: [] };
+      yield* coordinator.publishAvailableCommands(kilo, own, "one");
+      expect(yield* coordinator.getAvailableCommands(kilo, "one")).toEqual(Option.some(own));
+      expect(yield* coordinator.getAvailableCommands(kilo)).toEqual(Option.some(own));
+      expect(yield* coordinator.getAvailableCommands(kilo, "two")).toEqual(
+        Option.some({ slashCommands: [{ name: "review" }], skills: [] }),
+      );
       yield* coordinator.clearAvailableCommands(codex);
       expect(Option.isNone(yield* coordinator.getAvailableCommands(codex))).toBe(true);
+      yield* coordinator.publishAvailableCommands(codex, own, "one");
+      expect(Option.isNone(yield* coordinator.getAvailableCommands(codex, "two"))).toBe(true);
     }).pipe(Effect.provide(AcpRegistryRuntimeCoordinator.layer), Effect.scoped),
   );
 

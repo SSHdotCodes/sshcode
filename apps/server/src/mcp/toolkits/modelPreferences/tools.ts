@@ -4,6 +4,7 @@ import {
   OrchestratorMcpFailure,
 } from "@t3tools/contracts";
 import { Tool, Toolkit } from "effect/ai";
+import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ModelPreferences from "../../../provider/ModelPreferences.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
@@ -14,7 +15,11 @@ const ModelPreferencesTool = Tool.make("model_preferences", {
   success: ModelPreferencesResult,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
-  dependencies: [McpInvocationContext.McpInvocationContext, ModelPreferences.ModelPreferences],
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ModelPreferences.ModelPreferences,
+    ThreadManagementService.ThreadManagementService,
+  ],
 })
   .annotate(Tool.Title, "Model preferences")
   .annotate(Tool.Readonly, true)

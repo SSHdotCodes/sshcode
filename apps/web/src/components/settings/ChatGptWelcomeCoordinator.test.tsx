@@ -7,8 +7,9 @@ vi.mock("../../state/presentation", async () => {
   const { Atom } = await import("effect/reactivity");
   const presentation = {
     connection: { phase: "connected" },
-    entry: { target: { label: "Studio Mac" } },
+    entry: { target: { _tag: "PrimaryConnectionTarget", label: "Old Studio" } },
     serverConfig: {
+      environment: { label: "Studio Mac" },
       providers: [
         {
           instanceId: "codex",

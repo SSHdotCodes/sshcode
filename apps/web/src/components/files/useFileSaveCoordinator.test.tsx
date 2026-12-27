@@ -22,7 +22,7 @@ vi.mock("~/state/use-atom-command", () => ({ useAtomCommand: () => writeFile }))
 vi.mock("./projectFilesQueryState", () => ({
   clearProjectFileQueryData: vi.fn(),
   confirmProjectFileQueryData: confirmFile,
-  getProjectFileBaseRevision: () => undefined,
+  getProjectFileWriteCondition: () => ({}),
   getUnsavedProjectFileQueryData: getUnsavedFile,
   keepProjectFileQueryData: vi.fn(),
   rebaseProjectFileQueryData: vi.fn(),
@@ -48,7 +48,15 @@ function ChangeSource(_props: { onChange: (contents: string) => void }) {
 
 function FileSurface(props: Parameters<typeof useFileSaveCoordinator>[0]) {
   const coordinator = useFileSaveCoordinator(props);
-  return <ChangeSource onChange={(contents) => coordinator.change(contents)} />;
+  return (
+    <ChangeSource
+      onChange={(contents) => {
+        // The editor puts its draft in the file query before it schedules the save.
+        getUnsavedFile.mockReturnValue({ contents });
+        coordinator.change(contents);
+      }}
+    />
+  );
 }
 
 function mount(props = defaultProps) {

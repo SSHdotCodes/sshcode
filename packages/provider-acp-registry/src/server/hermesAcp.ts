@@ -1,11 +1,17 @@
-import { type ProviderApprovalOption } from "@t3tools/contracts";
+import {
+  type OrchestrationV2ProviderFailure,
+  type ProviderApprovalOption,
+} from "@t3tools/contracts";
 import type {
   AcpAdapterV2ExtensionContext,
   AcpAdapterV2Flavor,
 } from "@t3tools/provider-acp/server/adapter";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import { acpRequestErrorMessage } from "@t3tools/provider-acp/server/failure";
-import type { AcpToolCallState } from "@t3tools/provider-acp/server/runtimeModel";
+import {
+  sessionUpdateIsReplay,
+  type AcpToolCallState,
+} from "@t3tools/provider-acp/server/runtimeModel";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { collectToolFilePaths } from "@t3tools/shared/toolActivity";
 import type * as Acp from "effect-acp/compat";
@@ -18,6 +24,7 @@ import type * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { isHermesAcpInstance } from "../settings.ts";
 import { followLogLines } from "./followLog.ts";
+import { ownToolTitle } from "./ownToolTitles.ts";
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -40,15 +47,6 @@ function wireToolName(tool: AcpToolCallState): string | undefined {
   return typeof title === "string" ? /^([a-z_][a-z_0-9]*)(?::|$)/u.exec(title)?.[1] : undefined;
 }
 
-const NON_SHELL_TOOLS = new Set([
-  "process",
-  "execute_code",
-  "delegate_task",
-  "image_generate",
-  "text_to_speech",
-]);
-const NON_FILE_READ_TOOLS = new Set(["skill_view", "skills_list", "vision_analyze"]);
-
 /**
  * Hermes fails a turn with a bare `admitted_turn_failed` and explains it in the reply, where the
  * provider's own words follow "Provider said:" or "Details:", or stand behind the HTTP status.
@@ -67,6 +65,33 @@ export function hermesTurnFailureMessage(message: string, replyText: string | un
 }
 
 const HERMES_WAIT_REPORT_MILLIS = 5 * 60_000;
+const MAX_HERMES_LOG_MESSAGE_CHARS = 512;
+const HERMES_ERROR_LOG_LINE =
+  /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:[.,]\d+)? (WARNING|ERROR) \[([^\]\r\n]+)\] [\w.-]+: (.*)$/u;
+
+function capHermesLogMessage(text: string): string {
+  const trimmed = text.trim();
+  return trimmed.length <= MAX_HERMES_LOG_MESSAGE_CHARS
+    ? trimmed
+    : `${trimmed.slice(0, MAX_HERMES_LOG_MESSAGE_CHARS - 1)}…`;
+}
+
+function parseHermesErrorLogLine(
+  line: string,
+  sessionId: string,
+): { readonly level: "WARNING" | "ERROR"; readonly body: string } | undefined {
+  const match = HERMES_ERROR_LOG_LINE.exec(line);
+  if (match === null || match[2] !== sessionId) return undefined;
+  return { level: match[1] as "WARNING" | "ERROR", body: match[3]! };
+}
+
+function hermesErrorLogPath(environment: NodeJS.ProcessEnv, path: Path.Path): string | undefined {
+  const explicit = environment.HERMES_HOME?.trim();
+  const home = explicit || (environment.HOME ? path.join(environment.HOME, ".hermes") : undefined);
+  return home !== undefined && path.isAbsolute(home)
+    ? path.join(home, "logs", "errors.log")
+    : undefined;
+}
 
 /**
  * Hermes (1.1) tells an ACP client nothing about a failed model request: not that it tries again
@@ -79,11 +104,8 @@ export function makeHermesRetryWatcher(input: {
   readonly path: Path.Path;
 }): NonNullable<AcpAdapterV2Flavor["watchProviderRetries"]> {
   const { environment, fileSystem: fs, path } = input;
-  const home =
-    environment.HERMES_HOME?.trim() ||
-    (environment.HOME ? path.join(environment.HOME, ".hermes") : undefined);
-  if (home === undefined) return () => Effect.succeed(Effect.undefined);
-  const file = path.join(home, "logs", "errors.log");
+  const file = hermesErrorLogPath(environment, path);
+  if (file === undefined) return () => Effect.succeed(Effect.undefined);
 
   return Effect.fnUntraced(function* (sessionId: string) {
     const newLines = yield* followLogLines(fs, Effect.succeed(file));
@@ -95,12 +117,15 @@ export function makeHermesRetryWatcher(input: {
       let retryDelayMs: number | undefined;
       let retried = false;
       for (const line of yield* newLines) {
-        if (!line.includes(` WARNING [${sessionId}] `)) continue;
-        const failed = /: API call failed \(attempt .*? summary=(.+)$/u.exec(line)?.[1];
+        const entry = parseHermesErrorLogLine(line, sessionId);
+        if (entry === undefined || entry.level !== "WARNING") continue;
+        const failed = /^API call failed \(attempt .*? summary=(.+)$/u.exec(entry.body)?.[1];
         const delay =
-          /: (?:Retrying API call in|Provider unavailable .*? retrying in) ([\d.]+)s\b/u.exec(line);
-        const waits = /: Network unreachable .*? waiting for connectivity\b/u.test(line);
-        if (failed !== undefined) reason = failed;
+          /^(?:Retrying API call in|Provider unavailable .*? retrying in) ([\d.]+)s\b/u.exec(
+            entry.body,
+          );
+        const waits = /^Network unreachable .*? waiting for connectivity\b/u.test(entry.body);
+        if (failed !== undefined) reason = capHermesLogMessage(failed);
         if (failed !== undefined || delay !== null) waitReportedAt = undefined;
         if (delay === null && !waits) continue;
         retried = true;
@@ -291,17 +316,24 @@ function normalizeRead(tool: AcpToolCallState, text: string | undefined): AcpToo
 function normalizeHermesToolCall(tool: AcpToolCallState): AcpToolCallState {
   const text = contentText(tool.data.content);
   const name = wireToolName(tool);
+  const wireTitle = typeof tool.data.title === "string" ? tool.data.title : name;
+  // Hermes files its own tools under reading, editing and commands too. The input comes along for
+  // some of them only, a preview of it stands behind the name in every title.
+  const ownTitle =
+    name &&
+    ownToolTitle(name, tool.data.rawInput, wireTitle?.slice(name.length).replace(/^: /u, ""));
   if (name?.startsWith("browser_")) {
     return {
       ...tool,
       kind: "other",
       toolSurface: "browser",
-      title: typeof tool.data.title === "string" ? tool.data.title : name,
+      title: ownTitle ?? wireTitle ?? name,
       data: { ...tool.data, name },
     };
   }
-  if (name && (NON_SHELL_TOOLS.has(name) || NON_FILE_READ_TOOLS.has(name))) {
-    return { ...tool, kind: "other", data: { ...tool.data, name } };
+  if (name === "delegate_task") return { ...tool, kind: "other", data: { ...tool.data, name } };
+  if (name && ownTitle) {
+    return { ...tool, kind: "other", title: ownTitle, data: { ...tool.data, name } };
   }
   if (tool.kind === "execute") {
     return normalizeCommand(tool, text);
@@ -309,7 +341,7 @@ function normalizeHermesToolCall(tool: AcpToolCallState): AcpToolCallState {
   if (tool.kind === "read") {
     return normalizeRead(tool, text);
   }
-  if (tool.kind === "edit" && name !== "skill_manage") return normalizeEdit(tool, text);
+  if (tool.kind === "edit") return normalizeEdit(tool, text);
   if (name === "search_files") {
     const input = record(tool.data.rawInput);
     const pattern =
@@ -425,38 +457,250 @@ const extractHermesSubagentUpdate: NonNullable<AcpAdapterV2Flavor["extractSubage
   };
 };
 
+/** Recognizes Hermes's own error reply text on a failed background answer turn. */
+export function hermesBackgroundFailureMessage(replyText: string | undefined): string | undefined {
+  const text = replyText?.trim();
+  if (!text) return undefined;
+  const isErrorReply =
+    text.includes("Your request was not processed.") ||
+    (/\bhermes doctor\b/u.test(text) && /^(?:Provider said|Details):/mu.test(text));
+  if (!isErrorReply) return undefined;
+  return hermesTurnFailureMessage("admitted_turn_failed", text);
+}
+
+/**
+ * Parses a batch of lines from Hermes's `logs/errors.log` for one session, reporting both
+ * in-flight retries (including auto-recovery cycles) and non-retryable/exhausted failures.
+ */
+export function parseHermesErrorLogBatch(
+  lines: ReadonlyArray<string>,
+  sessionId: string,
+  state: { attempt: number; reason: string; waitReportedAt: number | undefined },
+): {
+  readonly retry?: {
+    readonly attempt: number;
+    readonly retryDelayMs?: number;
+    readonly failure: OrchestrationV2ProviderFailure;
+  };
+  readonly terminalFailure?: OrchestrationV2ProviderFailure;
+} {
+  let retryDelayMs: number | undefined;
+  let retried = false;
+  let terminalFailure: OrchestrationV2ProviderFailure | undefined;
+
+  for (const line of lines) {
+    const entry = parseHermesErrorLogLine(line, sessionId);
+    if (entry === undefined) continue;
+    const failed = /^API call failed \(attempt .*? summary=(.+)$/u.exec(entry.body)?.[1];
+    const delay =
+      /^(?:Retrying API call in|Provider unavailable .*? retrying in) ([\d.]+)s\b/u.exec(
+        entry.body,
+      );
+    const waits = /^Network unreachable .*? waiting for connectivity\b/u.test(entry.body);
+    const nonRetryable = /^Non-retryable client error: (.+)$/u.exec(entry.body)?.[1];
+    if (failed !== undefined) state.reason = capHermesLogMessage(failed);
+    if (failed !== undefined || delay !== null) state.waitReportedAt = undefined;
+    if (nonRetryable !== undefined) {
+      terminalFailure = makeProviderFailure({
+        message: capHermesLogMessage(state.reason || nonRetryable),
+        class: "provider_error",
+      });
+      continue;
+    }
+    if (delay === null && !waits) continue;
+    retried = true;
+    state.attempt += 1;
+    retryDelayMs = delay === null ? undefined : Math.round(Number(delay[1]) * 1000);
+    if (waits) state.waitReportedAt = 0;
+  }
+
+  return {
+    ...(retried
+      ? {
+          retry: {
+            attempt: state.attempt,
+            ...(retryDelayMs === undefined ? {} : { retryDelayMs }),
+            failure:
+              state.waitReportedAt === undefined
+                ? makeProviderFailure({
+                    message: state.reason || "Connection error.",
+                    class: "provider_error",
+                    retryable: true,
+                  })
+                : makeProviderFailure({
+                    message:
+                      "No connection to the provider. Hermes continues by itself when it is back.",
+                    class: "transport_error",
+                    retryable: true,
+                  }),
+          },
+        }
+      : {}),
+    ...(terminalFailure === undefined ? {} : { terminalFailure }),
+  };
+}
+
+type HermesContext = Pick<
+  AcpAdapterV2ExtensionContext,
+  "runtime" | "reportForegroundWork" | "reportProviderRetry"
+>;
+
 /**
  * Hermes answers the end of its background work in a turn of its own and never says when that turn
- * is over. Its last word is text, so a short silence after text ends the turn.
+ * is over. Its last word is text, so a short silence after text ends the turn. When a background
+ * answer retries or fails silently on ACP, Hermes still logs every attempt to `logs/errors.log`.
  */
-const registerHermesTurns = (context: AcpAdapterV2ExtensionContext) => {
-  let running = false;
-  let spoke = false;
-  let quietSeconds = 0;
-  return context.runtime.handleSessionUpdate(({ sessionId, update }) => {
-    const text = update.sessionUpdate === "agent_message_chunk";
-    if (text || update.sessionUpdate === "agent_thought_chunk") {
-      // Hermes' notices about the session have no message id.
-      if (update.messageId == null) return Effect.void;
-    } else if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update")
-      return Effect.void;
-    if (update.sessionUpdate !== "tool_call_update") spoke = text;
-    quietSeconds = 0;
-    if (running) return Effect.void;
-    running = true;
-    const waitForEnd = Effect.gen(function* () {
-      while (quietSeconds < (spoke ? 3 : 120)) {
-        yield* Effect.sleep("1 second");
-        quietSeconds += 1;
+const registerHermesTurns = (
+  context: HermesContext,
+  host: Parameters<typeof makeHermesRetryWatcher>[0],
+) => {
+  const { forkInRuntime, isPromptActive, promptGeneration } = context.runtime;
+  let turn:
+    | {
+        sessionId: string;
+        generation: number | undefined;
+        quietSeconds: number;
+        spoke: boolean;
+        text: string;
+        failure?: OrchestrationV2ProviderFailure | undefined;
       }
-      running = false;
-      yield* context.reportForegroundWork({ sessionId, state: "idle", ownTurn: true });
-    });
-    return Effect.andThen(
-      context.reportForegroundWork({ sessionId, state: "running", ownTurn: true }),
-      Effect.forkDetach(waitForEnd),
-    );
+    | undefined;
+  const newLogState = () => ({
+    attempt: 0,
+    reason: "",
+    waitReportedAt: undefined as number | undefined,
   });
+  let watching:
+    | { sessionId: string; pending: Set<string>; logState: ReturnType<typeof newLogState> }
+    | undefined;
+  const { environment, fileSystem: fs, path } = host;
+  const errorLogFile = hermesErrorLogPath(environment, path);
+
+  // Hermes gives no task id with its answer. One answer consumes one launch.
+  const resetTurn = () => {
+    turn = undefined;
+    if (watching) {
+      watching.pending.delete(watching.pending.values().next().value!);
+      if (!watching.pending.size) watching = undefined;
+      else watching.logState = newLogState();
+    }
+  };
+
+  const superseded = () => turn && turn.generation !== promptGeneration?.();
+  const startOwnTurn = Effect.fnUntraced(function* (sessionId: string) {
+    if (turn) return turn;
+    turn = { sessionId, generation: promptGeneration?.(), quietSeconds: 0, spoke: false, text: "" };
+    const own = turn;
+    yield* context.reportForegroundWork({ sessionId, state: "running", ownTurn: true });
+    const waitForEnd = Effect.gen(function* () {
+      while (own.quietSeconds < (own.spoke ? 3 : 120)) {
+        yield* Effect.sleep("1 second");
+        if (turn !== own) return;
+        if ((yield* isPromptActive) || superseded()) return resetTurn();
+        own.quietSeconds++;
+      }
+      const message = hermesBackgroundFailureMessage(own.text);
+      const failure =
+        own.failure ??
+        (message === undefined
+          ? undefined
+          : makeProviderFailure({ message, class: "provider_error" }));
+      resetTurn();
+      yield* context.reportForegroundWork({
+        sessionId,
+        state: "idle",
+        ownTurn: true,
+        ...(failure === undefined ? {} : { failure }),
+      });
+    });
+    yield* forkInRuntime(waitForEnd);
+    return own;
+  });
+
+  const ensureErrorLogWatcher = (sessionId: string, id: string) =>
+    Effect.gen(function* () {
+      if (errorLogFile === undefined) return;
+      if (watching) {
+        watching.pending.add(id);
+        return;
+      }
+      watching = { sessionId, pending: new Set([id]), logState: newLogState() };
+      const watch = watching;
+      const newLines = yield* followLogLines(fs, Effect.succeed(errorLogFile));
+      const poll = Effect.gen(function* () {
+        while (watch.pending.size > 0) {
+          yield* Effect.sleep("2 seconds");
+          if (watching !== watch) return;
+          const lines = yield* newLines.pipe(Effect.orElseSucceed(() => []));
+          if (watching !== watch) return;
+          const active = yield* isPromptActive;
+          if (turn && (active || superseded())) resetTurn();
+          if (watching !== watch || lines.length === 0 || active) continue;
+          const parsed = parseHermesErrorLogBatch(lines, sessionId, watch.logState);
+          if (parsed.retry !== undefined) {
+            const own = yield* startOwnTurn(sessionId);
+            own.quietSeconds = 0;
+            own.failure = parsed.retry.failure;
+            yield* context.reportProviderRetry({ sessionId, ...parsed.retry });
+          }
+          if (parsed.terminalFailure && watching === watch) {
+            resetTurn();
+            yield* context.reportForegroundWork({
+              sessionId,
+              state: "idle",
+              ownTurn: true,
+              failure: parsed.terminalFailure,
+            });
+          }
+        }
+      });
+      yield* forkInRuntime(poll);
+    });
+
+  return context.runtime.handleSessionUpdate((notification) =>
+    Effect.gen(function* () {
+      const { sessionId, update } = notification;
+      if (watching && watching.sessionId !== sessionId) watching = undefined;
+      if (turn && turn.sessionId !== sessionId) turn = undefined;
+      if (sessionUpdateIsReplay(notification)) return;
+      const active = yield* isPromptActive;
+      if (turn && (active || superseded())) resetTurn();
+      if (
+        (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") &&
+        update.status === "completed"
+      ) {
+        const text = contentText(update.content);
+        if (
+          text?.includes("notify_on_complete:** True") ||
+          (text?.includes("Background process started") &&
+            !text.includes("notify_on_complete:** False")) ||
+          (text?.startsWith("{") && Option.isSome(decodeDispatch(text))) ||
+          (typeof update.title === "string" &&
+            update.title.startsWith("delegate_task") &&
+            !text?.startsWith("Delegation failed:"))
+        ) {
+          yield* ensureErrorLogWatcher(sessionId, update.toolCallId);
+        }
+      }
+      const isText = update.sessionUpdate === "agent_message_chunk";
+      if (isText || update.sessionUpdate === "agent_thought_chunk") {
+        // Hermes' notices about the session have no message id.
+        if (update.messageId == null) return;
+      } else if (
+        update.sessionUpdate !== "tool_call" &&
+        update.sessionUpdate !== "tool_call_update"
+      )
+        return;
+      if (active) return;
+      const own = yield* startOwnTurn(sessionId);
+      if (update.sessionUpdate !== "tool_call_update") own.spoke = isText;
+      own.quietSeconds = 0;
+      if (isText && update.content.type === "text") {
+        own.text += update.content.text;
+        own.failure = undefined;
+      }
+    }),
+  );
 };
 
 /**
@@ -512,13 +756,14 @@ export function hermesAcpPresentation(
       toolCall.kind === "edit" ? toolCall.title?.trim() || undefined : undefined,
     omitToolCall: (tool) =>
       /^(?:edit-approval|perm-check)-\d+$/u.test(tool.toolCallId) ||
-      (wireToolName(tool) === "todo" && tool.status !== "failed"),
+      (/^todo(?:_list)?$/u.test(wireToolName(tool) ?? "") && tool.status !== "failed"),
     trimAssistantLeadingBlankLines: true,
     enablePostSettleContinuation: true,
     wakeOnDetachedRequest: true,
+    wakeOnProviderRetry: true,
     extractSubagentUpdate: extractHermesSubagentUpdate,
     subagentsIdleOnTurnCompletion: true,
-    registerExtensions: registerHermesTurns,
+    registerExtensions: (context: HermesContext) => registerHermesTurns(context, host),
     toolAbandonedOnCancel: (tool) =>
       tool.status === "failed" &&
       contentText(tool.data.content) ===

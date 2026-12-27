@@ -149,3 +149,16 @@ describe("composer autocorrect", () => {
     expect(editor.getText()).toBe("i swiycjed ");
   });
 });
+
+describe("words in underscores", () => {
+  it.each(["call __init__ first", "the _old_ one", "__a__ and **b** and *c*"])(
+    "sends %s as it was typed",
+    async (text) => {
+      const editor = await mount(false);
+      await type(editor, text);
+      // Styled in the box, as before.
+      expect(editor.getText()).toBe(text.replaceAll(/[_*]/g, ""));
+      expect(onChange.mock.lastCall?.[0]).toBe(text);
+    },
+  );
+});

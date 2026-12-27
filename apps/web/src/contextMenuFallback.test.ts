@@ -202,9 +202,27 @@ function findButton(label: string): FakeElement | undefined {
 beforeEach(() => {
   vi.stubGlobal("document", new FakeDocument());
   vi.stubGlobal("HTMLElement", FakeElement);
+  const windowListeners = new Map<string, FakeListener[]>();
   vi.stubGlobal("window", {
     innerWidth: 1280,
     innerHeight: 800,
+    addEventListener(type: string, listener: FakeListener) {
+      const list = windowListeners.get(type) ?? [];
+      list.push(listener);
+      windowListeners.set(type, list);
+    },
+    removeEventListener(type: string, listener: FakeListener) {
+      const list = windowListeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(listener);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchEvent(event: FakeDomEvent) {
+      for (const listener of windowListeners.get(event.type) ?? []) {
+        listener(event);
+      }
+      return true;
+    },
   });
   vi.stubGlobal("requestAnimationFrame", (callback: (time: number) => void) => {
     callback(0);
@@ -370,6 +388,80 @@ describe("showContextMenuFallback", () => {
 
     await expect(selectionPromise).resolves.toBe("copy:branch");
     expect(invoker.focused).toBe(true);
+  });
+
+  it("keeps a flipped submenu to the left of its parent after the next animation frame", async () => {
+    const rafQueue: Array<(time: number) => void> = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: (time: number) => void) => {
+      rafQueue.push(callback);
+      return rafQueue.length;
+    });
+    const fakeWindow = window as unknown as { innerWidth: number; innerHeight: number };
+    fakeWindow.innerWidth = 700;
+    fakeWindow.innerHeight = 560;
+
+    const selectionPromise = showContextMenuFallback(
+      [
+        {
+          id: "copy:submenu",
+          label: "Copy",
+          children: [{ id: "copy:path", label: "Path" }],
+        },
+      ],
+      { x: 560, y: 40 },
+    );
+    while (rafQueue.length > 0) rafQueue.shift()?.(0);
+
+    const parentButton = findButton("Copy")!;
+    // Simulate parent button sitting near the right edge of the 700px window.
+    parentButton.style.left = "520px";
+    parentButton.style.top = "44px";
+    parentButton.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+    while (rafQueue.length > 0) rafQueue.shift()?.(0);
+
+    const menus = (document as unknown as FakeDocument)
+      .querySelectorAll("div")
+      .filter((el) => el.attributes.get("role") === "menu");
+    const submenu = menus[1];
+    expect(submenu).toBeDefined();
+    // Submenu (180px wide) must sit to the left of the parent button (left=520 -> 520-180-4 = 336),
+    // not jump back over the parent at 700-180-4 = 516.
+    expect(Number.parseInt(submenu!.style.left ?? "0", 10)).toBeLessThanOrEqual(520 - 180);
+
+    dismissContextMenu();
+    await expect(selectionPromise).resolves.toBeNull();
+  });
+
+  it("re-clamps open menus inside the viewport when the window shrinks", async () => {
+    const fakeWindow = window as unknown as {
+      innerWidth: number;
+      innerHeight: number;
+      dispatchEvent: (event: FakeDomEvent) => boolean;
+    };
+    const selectionPromise = showContextMenuFallback(
+      [
+        { id: "rename", label: "Rename" },
+        { id: "delete", label: "Delete" },
+      ],
+      { x: 420, y: 420 },
+    );
+
+    const menu = (document as unknown as FakeDocument)
+      .querySelectorAll("div")
+      .find((el) => el.attributes.get("role") === "menu");
+    expect(menu).toBeDefined();
+    expect(Number.parseInt(menu!.style.top ?? "0", 10)).toBe(420);
+
+    fakeWindow.innerWidth = 500;
+    fakeWindow.innerHeight = 460;
+    fakeWindow.dispatchEvent(new FakeDomEvent("resize"));
+
+    const rect = menu!.getBoundingClientRect();
+    expect(rect.right).toBeLessThanOrEqual(500 - 4);
+    expect(rect.bottom).toBeLessThanOrEqual(460 - 4);
+
+    dismissContextMenu();
+    await expect(selectionPromise).resolves.toBeNull();
   });
 });
 

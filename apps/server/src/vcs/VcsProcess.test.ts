@@ -7,6 +7,8 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Cause from "effect/Cause";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as PlatformError from "effect/PlatformError";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -44,17 +46,67 @@ const baseInput = {
 
 const captureProcessResult = (
   result: Effect.Effect<ProcessRunner.ProcessRunOutput, ProcessRunner.ProcessRunError>,
+  command = baseInput.command,
 ) =>
   VcsProcess.make.pipe(
     Effect.provideService(
       ProcessRunner.ProcessRunner,
       ProcessRunner.ProcessRunner.of({ run: () => result }),
     ),
-    Effect.flatMap((service) => service.run(baseInput)),
+    Effect.flatMap((service) => service.run({ ...baseInput, command })),
     Effect.flip,
   );
 
 describe("VcsProcess.run", () => {
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "reuses only a missing discovery executable and retries after installation",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const cwd = yield* fs.makeTempDirectoryScoped();
+        const input = {
+          operation: "source-control.discovery.probe",
+          command: "tool",
+          cwd,
+          args: ["--version"],
+          env: { PATH: cwd },
+        };
+        let attempts = 0;
+        const service = yield* VcsProcess.make.pipe(
+          Effect.provideService(ProcessRunner.ProcessRunner, {
+            run: () =>
+              Effect.suspend(() => {
+                attempts++;
+                return Effect.fail(
+                  new ProcessRunner.ProcessSpawnError({
+                    command: input.command,
+                    argumentCount: 1,
+                    cwd,
+                    cause: PlatformError.systemError({
+                      _tag: "NotFound",
+                      module: attempts === 1 ? "FileSystem" : "ChildProcess",
+                      method: "spawn",
+                    }),
+                  }),
+                );
+              }),
+          }),
+        );
+        yield* service.run(input).pipe(Effect.flip);
+        yield* service.run(input).pipe(Effect.flip);
+        yield* service.run(input).pipe(Effect.flip);
+        expect(attempts).toBe(2);
+        yield* service.run({ ...input, operation: "manual" }).pipe(Effect.flip);
+        expect(attempts).toBe(3);
+        yield* fs.writeFileString(`${cwd}/tool`, "installed");
+        yield* service.run(input).pipe(Effect.flip);
+        expect(attempts).toBe(4);
+      }).pipe(
+        Effect.provide(NodeServices.layer),
+        Effect.provideService(HostProcess.Platform, "linux"),
+      ),
+  );
+
   it.effect.each([
     { stderr: "fatal: Unable to create '/private/repo/index.lock': File exists", retryable: true },
     {
@@ -97,6 +149,40 @@ describe("VcsProcess.run", () => {
         expect(error.retryable === true).toBe(retryable);
         const encoded = yield* encodeExitError(error);
         expect(encoded).not.toContain("/private/repo");
+      }),
+  );
+
+  it.effect.each([
+    ["glab", "dial tcp: lookup code.invalid: no such host", true],
+    [
+      "az",
+      "Failed to establish a new connection: [Errno -3] Temporary failure in name resolution",
+      true,
+    ],
+    ["fj", "error sending request: dns error: failed to lookup address information", true],
+    ["tea", "dial tcp: connect: network is unreachable", true],
+    ["glab", "merge request not found (HTTP 404)", false],
+    ["az", "unauthorized", false],
+  ] as const)(
+    "distinguishes an unanswered %s read from a refusal: %s",
+    ([command, stderr, unanswered]) =>
+      Effect.gen(function* () {
+        const error = yield* captureProcessResult(
+          Effect.succeed({
+            stdout: "",
+            stderr,
+            code: ChildProcessSpawner.ExitCode(1),
+            timedOut: false,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            stdoutInvalidUtf8: false,
+            stderrInvalidUtf8: false,
+          }),
+          command,
+        );
+        assert.instanceOf(error, VcsProcessExitError);
+        expect(error.unanswered === true).toBe(unanswered);
+        expect(yield* encodeExitError(error)).not.toContain(stderr);
       }),
   );
 
@@ -270,13 +356,22 @@ describe("VcsProcess.run", () => {
       ).pipe(Effect.forkChild);
 
       yield* Effect.all(Array.from({ length: 4 }, () => Queue.take(starts)));
+      const probe = yield* service
+        .run({
+          operation: "source-control.discovery.probe",
+          command: "gh",
+          args: ["--version"],
+          cwd: "/workspace",
+        })
+        .pipe(Effect.forkChild);
       yield* Effect.yieldNow;
       expect(yield* Queue.size(starts)).toBe(0);
       expect(yield* Ref.get(peak)).toBe(4);
 
       yield* Deferred.succeed(gate, undefined);
       yield* Fiber.join(burst);
-      expect(yield* Ref.get(total)).toBe(32);
+      yield* Fiber.join(probe);
+      expect(yield* Ref.get(total)).toBe(33);
       expect(yield* Ref.get(peak)).toBe(4);
     }),
   );
@@ -295,6 +390,24 @@ describe("VcsProcess.run", () => {
       expect(result.stdoutTruncated).toBe(false);
       expect(result.stderrTruncated).toBe(false);
     }).pipe(provideLive),
+  );
+
+  it.effect("Git sees end of input when nothing was sent", () =>
+    Effect.gen(function* () {
+      const cwd = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      yield* run({ ...baseInput, cwd, args: ["init", "-q"] });
+      const result = yield* run({
+        ...baseInput,
+        cwd,
+        args: [
+          "-c",
+          "alias.question=!if read -r answer; then exit 1; else echo cancelled; fi",
+          "question",
+        ],
+        timeoutMs: 5000,
+      });
+      expect(result.stdout.trim()).toBe("cancelled");
+    }).pipe(provideLive, Effect.provide(NodeServices.layer), TestClock.withLive),
   );
 
   it.effect("writes stdin before waiting for exit", () =>

@@ -705,15 +705,17 @@ export const makeLinkRuntime = (
         const current = linksCache.get(linkId);
         if (!handle || !handle.isOpen() || !current || current.state !== "active") return;
         const nowMs = yield* Clock.currentTimeMillis;
-        const pruned = pruneExpiredOutbox(current.outbox, nowMs);
-        if (pruned.expiredDropped > 0) {
-          yield* mutateLink(linkId, (existing) => ({
-            ...existing,
-            outbox: pruned.outbox,
-          })).pipe(Effect.catchCause(() => Effect.void));
-          if (options.messageSeam.onOutboxDropped) {
+        if (pruneExpiredOutbox(current.outbox, nowMs).expiredDropped > 0) {
+          // A send holding the store lock may already have pruned these and added its own.
+          let dropped = 0;
+          yield* mutateLink(linkId, (existing) => {
+            const pruned = pruneExpiredOutbox(existing.outbox, nowMs);
+            dropped = pruned.expiredDropped;
+            return { ...existing, outbox: pruned.outbox };
+          }).pipe(Effect.catchCause(() => Effect.void));
+          if (dropped > 0 && options.messageSeam.onOutboxDropped) {
             yield* options.messageSeam
-              .onOutboxDropped(linkId, pruned.expiredDropped, "expired")
+              .onOutboxDropped(linkId, dropped, "expired")
               .pipe(Effect.catchCause(() => Effect.void));
           }
         }
@@ -1490,23 +1492,7 @@ export const makeLinkRuntime = (
                 }),
             ),
           )).replaceAll("-", "")}`;
-        // A retried send of a message still waiting is not queued twice; it goes out again under
-        // the same id, which the peer dedupes.
-        const waiting = current.outbox.find((queued) => queued.id === id);
-        if (waiting !== undefined) {
-          const open = registry.get(linkId);
-          if (open !== undefined && goesStraightOut(linkId, open)) {
-            const resent = yield* open
-              .sendFrame({ t: "msg", id, text: waiting.text, sentAt: waiting.sentAt })
-              .pipe(
-                Effect.as(true),
-                Effect.catchCause(() => Effect.succeed(false)),
-              );
-            if (resent) return { id, delivery: "sent" as const };
-          }
-          return { id, delivery: "queued" as const };
-        }
-        const entry: OutboxEntry = { id, text, sentAt, queuedAt: nowMs, bytes };
+        let entry: OutboxEntry = { id, text, sentAt, queuedAt: nowMs, bytes };
         let expiredDropped = 0;
         let full = false;
         let ended = false;
@@ -1515,6 +1501,13 @@ export const makeLinkRuntime = (
         yield* mutateLink(linkId, (existing) => {
           ended = existing.state === "ended" || existing.state === "unlinking";
           if (ended) return existing;
+          // An interrupted send can have reached disk before the cache. Check
+          // for the same id under the store lock and resend its original frame.
+          const waiting = existing.outbox.find((queued) => queued.id === id);
+          if (waiting !== undefined) {
+            entry = waiting;
+            return existing;
+          }
           const result = enqueueOutboxEntry(existing.outbox, entry, nowMs);
           full = result.overflowDropped > 0;
           if (full) return existing;
@@ -1545,10 +1538,12 @@ export const makeLinkRuntime = (
 
         const handle = registry.get(linkId);
         if (handle !== undefined && goesStraightOut(linkId, handle)) {
-          const sent = yield* handle.sendFrame({ t: "msg", id, text, sentAt }).pipe(
-            Effect.as(true),
-            Effect.catchCause(() => Effect.succeed(false)),
-          );
+          const sent = yield* handle
+            .sendFrame({ t: "msg", id, text: entry.text, sentAt: entry.sentAt })
+            .pipe(
+              Effect.as(true),
+              Effect.catchCause(() => Effect.succeed(false)),
+            );
           if (sent) return { id, delivery: "sent" as const };
         }
         yield* dialSoon(linkId);

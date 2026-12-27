@@ -196,4 +196,75 @@ describe("parseElicitationForm", () => {
       [true, undefined],
     );
   });
+
+  const pick = (properties: Record<string, unknown>) => ({
+    q0: {
+      type: "string",
+      title: "Color",
+      description: "Which color?",
+      oneOf: [
+        { const: "Red", title: "Red" },
+        { const: "Blue", title: "Blue" },
+      ],
+      ...properties,
+    },
+  });
+  const ask = (
+    properties: Record<string, unknown>,
+    options?: Parameters<typeof parseElicitationForm>[2],
+  ) => {
+    const question = parseElicitationForm(
+      { type: "object", properties: pick(properties) },
+      "Please answer",
+      options,
+    )!.questions[0]!;
+    return [question.header, question.question, ...question.options.map((o) => o.description)];
+  };
+
+  it("moves the option lines Qwen Code writes under a question to the options", () => {
+    assert.deepStrictEqual(
+      ask({ description: "Which color?\nIt stays.\nRed: like a rose\nor two\nBlue" }),
+      ["Color", "Which color?\nIt stays.", "like a rose\nor two", "Blue"],
+    );
+    for (const description of [
+      "Which color?\nRed: like a rose",
+      "Which color?\nBlue: sea\nRed: rose",
+      "Which color?\nRed roses\nBlue: sea",
+      "Red: rose\nBlue: sea",
+    ])
+      assert.deepStrictEqual(ask({ description }), ["Color", description, "Red", "Blue"]);
+  });
+
+  it("describes the options from the call that asks, as Mistral Vibe leaves that out", () => {
+    const options = [{ label: "Red", description: "like a rose" }, { label: "Blue" }];
+    const toolInput = {
+      questions: [
+        { question: "Another?", options: [] },
+        { question: "Which color?", options },
+      ],
+    };
+    assert.deepStrictEqual(ask({}, { toolInput }), [
+      "Color",
+      "Which color?",
+      "like a rose",
+      "Blue",
+    ]);
+    assert.deepStrictEqual(
+      ask({}, { toolInput: { questions: [{ question: "Another?", options }] } }),
+      ["Color", "Which color?", "Red", "Blue"],
+    );
+  });
+
+  it("asks a title that is the question, with its description under it", () => {
+    const title = "Which color for the door?";
+    const asTitle = { fieldTitleIsQuestion: true };
+    assert.deepStrictEqual(
+      ask({ title, description: "The house is white." }, asTitle).slice(0, 2),
+      ["Question 1", `${title}\nThe house is white.`],
+    );
+    assert.deepStrictEqual(ask({ title, description: undefined }, asTitle).slice(0, 2), [
+      "Question 1",
+      title,
+    ]);
+  });
 });

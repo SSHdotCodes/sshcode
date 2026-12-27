@@ -204,7 +204,7 @@ function useThreadGitControlModel(props: ThreadGitMenuProps) {
         return;
       }
 
-      await onRunAction(input);
+      await onRunAction({ ...input, expectedBranch: branchName ?? null });
     },
     [
       canWriteSourceControl,

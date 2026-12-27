@@ -239,7 +239,9 @@ ordering, not the guide's layout or which files it covers.
 
 Tick a file off in the **Code** tab once you have read it and it collapses; the toolbar keeps a
 running count. A tick belongs to the pull request rather than to a commit, so scoping the tab to a
-single commit keeps them. A file pushed to after you cleared it comes back marked **Changed**.
+single commit keeps them. Choose **Hide viewed files** beside the file tree control to
+remove checked files from both the diff and the list. A file pushed to after you
+cleared it comes back marked **Changed**.
 
 On GitHub these are GitHub's own viewed marks, so a review carries between SSHCode and github.com
 in either direction. Forgejo, GitLab, Bitbucket, and Azure DevOps expose no record SSHCode can read, so the
@@ -279,7 +281,7 @@ The **Linked pull requests** panel lists every review and groups stacks. Unlink 
 row menu. An unlinked stack layer stays out of later syncs. Open linked reviews refresh on the server;
 closed reviews refresh periodically so reopening one on the host is detected. Merged reviews refresh
 when requested. A settled thread's reviews stop refreshing until you unsettle it. With **Auto-settle merged threads** enabled, a thread can settle after every linked
-review is terminal. An open or unsynced link keeps it active.
+review is terminal. An open link keeps it active, and so does a new one that could not be read yet.
 
 Ask the agent to watch, monitor, or babysit a pull request and it calls `watch_pull_request`. While
 the thread is active, the server checks the pull request every two minutes and wakes the agent when a

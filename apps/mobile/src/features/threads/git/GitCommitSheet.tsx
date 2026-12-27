@@ -2,6 +2,7 @@ import { useNavigation, type StaticScreenProps } from "@react-navigation/native"
 import { useState } from "react";
 import { Platform, Pressable, ScrollView, useWindowDimensions, View } from "react-native";
 import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
+import { commitMessageError } from "@t3tools/client-runtime/state/vcs";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AndroidSheetHeader } from "../../../components/AndroidScreenHeader";
@@ -64,15 +65,24 @@ export function GitCommitSheet({ route }: GitCommitSheetProps) {
   const selectedDeletions = selectedFiles.reduce((sum, file) => sum + file.deletions, 0);
   const selectedFilePreview = selectedFiles.slice(0, 3);
 
+  const messageError = commitMessageError(dialogCommitMessage);
   const runCommitAction = async (featureBranch: boolean) => {
-    if (!canWriteSourceControl || (featureBranch && !canChangeThreadBranch)) return;
+    if (
+      noneSelected ||
+      !canWriteSourceControl ||
+      messageError ||
+      (featureBranch && !canChangeThreadBranch)
+    )
+      return;
     const commitMessage = dialogCommitMessage.trim();
     navigation.goBack();
     const result = await gitActions.onRunSelectedThreadGitAction({
       action: "commit",
+      expectedBranch: gitStatus.data?.refName ?? null,
       featureBranch,
       ...(commitMessage ? { commitMessage } : {}),
-      ...(!allSelected ? { filePaths: selectedFiles.map((file) => file.path) } : {}),
+      // An excluded file can disappear from status and come back before Git stages the files.
+      ...(chosenFiles !== null ? { filePaths: selectedFiles.map((file) => file.path) } : {}),
     });
     if (result !== null && commitMessageDrafts.get(draftKey) === dialogCommitMessage)
       commitMessageDrafts.delete(draftKey);
@@ -276,6 +286,11 @@ export function GitCommitSheet({ route }: GitCommitSheetProps) {
               textAlignVertical="top"
               className="min-h-[128px] px-4 py-3.5 android:rounded-xl android:bg-sheet-solid ios:rounded-[20px]"
             />
+            {messageError && (
+              <Text accessibilityRole="alert" className="text-sm text-adaptive-rose-700-300">
+                {messageError}
+              </Text>
+            )}
           </View>
 
           <View className="android:gap-2 ios:flex-row ios:gap-3">
@@ -283,7 +298,7 @@ export function GitCommitSheet({ route }: GitCommitSheetProps) {
               <SheetActionButton
                 icon="arrow.branch"
                 label="Commit on new branch"
-                disabled={!canChangeThreadBranch || noneSelected || busy}
+                disabled={!canChangeThreadBranch || noneSelected || busy || messageError !== null}
                 onPress={() => void runCommitAction(true)}
               />
             </View>
@@ -292,7 +307,7 @@ export function GitCommitSheet({ route }: GitCommitSheetProps) {
                 icon="checkmark.circle"
                 label="Commit"
                 tone="primary"
-                disabled={!canWriteSourceControl || noneSelected || busy}
+                disabled={!canWriteSourceControl || noneSelected || busy || messageError !== null}
                 onPress={() => void runCommitAction(false)}
               />
             </View>

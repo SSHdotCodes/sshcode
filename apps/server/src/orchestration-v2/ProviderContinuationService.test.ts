@@ -26,6 +26,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import { expandedCitationInputError } from "./CommandPolicy.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderContinuationService from "./ProviderContinuationService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
@@ -223,6 +224,33 @@ describe("ProviderContinuationService", () => {
           outcome: "updated",
           summary: "Background activity updated",
         });
+      }).pipe(
+        Effect.provide(
+          layerTest({ dispatched, getThreadRecords: () => Effect.succeed(projection) }),
+        ),
+        Effect.scoped,
+      );
+    });
+  });
+
+  it.effect("shortens results too long for a message, so the turn that answers them runs", () => {
+    return Effect.gen(function* () {
+      const dispatched = yield* Queue.unbounded<unknown>();
+      yield* Effect.gen(function* () {
+        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+        const textFor = Effect.fnUntraced(function* (detail: string) {
+          yield* requests.offer(request(undefined, detail));
+          return ((yield* Queue.take(dispatched)) as { readonly text: string }).text;
+        });
+        const fits = "x".repeat(120_000);
+        assert.strictEqual(yield* textFor(fits), fits);
+        // The first cut lands inside an emoji, the second in front of one.
+        for (const before of ["", "x"]) {
+          const text = yield* textFor(`${before}${"🙂".repeat(80_000)}`);
+          assert.isUndefined(expandedCitationInputError(text));
+          assert.isTrue(text.isWellFormed());
+          assert.match(text, /\n\n\[Shortened here from 160,00[01] characters\]$/);
+        }
       }).pipe(
         Effect.provide(
           layerTest({ dispatched, getThreadRecords: () => Effect.succeed(projection) }),
@@ -1188,7 +1216,7 @@ describe("ProviderContinuationService", () => {
   );
 });
 
-it.effect.each(["retry", "archive", "abandon"] as const)(
+it.effect.each(["retry", "archive", "abandon", "committed"] as const)(
   "handles a native child's final message after a transient error (%s)",
   (afterFailure) =>
     Effect.gen(function* () {
@@ -1196,6 +1224,7 @@ it.effect.each(["retry", "archive", "abandon"] as const)(
       const firstAttempt = yield* Deferred.make<void>();
       const attempted: Array<{ commandId: CommandId; messageId: MessageId }> = [];
       let archived = false;
+      let acknowledgements = 0;
       const warnings: unknown[] = [];
       const abandoned: unknown[] = [];
       const logger = Logger.make(({ message }) => {
@@ -1208,15 +1237,20 @@ it.effect.each(["retry", "archive", "abandon"] as const)(
       const threads = Layer.mock(ThreadManagementService.ThreadManagementService)({
         getThreadRecords: () =>
           Effect.succeed(
-            archived
-              ? {
+            afterFailure === "committed" && attempted.length > 0
+              ? ({
                   ...projection,
-                  thread: {
-                    ...projection.thread,
-                    archivedAt: DateTime.makeUnsafe("2026-08-03T00:00:00.000Z"),
-                  },
-                }
-              : projection,
+                  messages: [{ id: attempted[0]!.messageId }],
+                } as unknown as OrchestrationV2ThreadProjection)
+              : archived
+                ? {
+                    ...projection,
+                    thread: {
+                      ...projection.thread,
+                      archivedAt: DateTime.makeUnsafe("2026-08-03T00:00:00.000Z"),
+                    },
+                  }
+                : projection,
           ),
         dispatch: (command) =>
           Effect.gen(function* () {
@@ -1243,12 +1277,27 @@ it.effect.each(["retry", "archive", "abandon"] as const)(
       );
       yield* Effect.gen(function* () {
         const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
-        yield* requests.offer({
+        const wake = {
           ...request(),
           driver: ProviderDriverKind.make("codex"),
           delivery: "message_text",
           detail: "Native result",
-        });
+        } as const;
+        if (afterFailure === "committed") {
+          yield* requests.offer({
+            ...wake,
+            clearIfCurrent: () =>
+              Effect.sync(() => {
+                acknowledgements++;
+              }),
+          });
+          yield* Deferred.await(firstAttempt);
+          yield* TestClock.adjust("1 second");
+          assert.equal(attempted.length, 1);
+          assert.equal(acknowledgements, 1);
+          return;
+        }
+        yield* requests.offer(wake);
         yield* Deferred.await(firstAttempt);
         yield* TestClock.adjust("150 millis");
         assert.lengthOf(attempted, 2, "the offer must still be retrying before archive");

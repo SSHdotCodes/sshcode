@@ -412,6 +412,7 @@ describe("applyGitStatusStreamEvent", () => {
       pr: null,
     };
 
+    expect(applyGitStatusStreamEvent(current, { _tag: "filesSaved" })).toBe(current);
     expect(applyGitStatusStreamEvent(current, { _tag: "remoteUpdated", remote })).toEqual({
       ...current,
       hasUpstream: true,

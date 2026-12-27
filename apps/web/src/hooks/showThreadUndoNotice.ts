@@ -88,7 +88,9 @@ function refreshNotice() {
 ThreadUndo.subscribe(refreshNotice);
 
 /** Runs the group displayed in the sidebar; false when nothing is left to undo. */
-export function undoLatestThreadAction(): boolean {
+export function undoLatestThreadAction(click?: Pick<MouseEvent, "detail">): boolean {
+  // The next group can appear under the pointer before the second click lands.
+  if (click && click.detail > 1) return false;
   const notice = useThreadUndoNotice.getState().notice;
   if (!notice) return false;
   void notice.undo();
@@ -98,7 +100,10 @@ export function undoLatestThreadAction(): boolean {
 /** Shows one compact confirmation for the currently undoable thread actions. */
 export function showThreadUndoNotice(options: UndoOptions) {
   if (!options.claim.isCurrent()) return;
-  liveUndos.push(options);
+  // A slower computer can confirm an earlier click after the latest one.
+  const next = liveUndos.findIndex((entry) => entry.claim.order > options.claim.order);
+  if (next === -1) liveUndos.push(options);
+  else liveUndos.splice(next, 0, options);
   refreshNotice();
   clearTimeout(expiry);
   expiry = setTimeout(() => {

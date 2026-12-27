@@ -50,6 +50,8 @@ export const MuseItem = Schema.Struct({
   turnId: Schema.optional(Schema.NullOr(Schema.String)),
   text: Schema.optional(Schema.String),
   summary: Schema.optional(Schema.Array(Schema.String)),
+  /** `userMessage`: the id of the command that sent it. */
+  commandId: Schema.optional(Schema.String),
   tool: Schema.optional(Schema.String),
   args: Schema.optional(Schema.String),
   visibleOutput: Schema.optional(Schema.String),
@@ -85,6 +87,7 @@ export const MuseSessionResult = Schema.Struct({
   session: Schema.Struct({
     sessionId: NonEmptyString,
     modelId: Schema.optional(Schema.NullOr(Schema.String)),
+    workspaceRoot: Schema.optional(Schema.NullOr(Schema.String)),
     activeTurnId: Schema.optional(Schema.NullOr(Schema.String)),
   }),
   history: Schema.optional(
@@ -167,6 +170,16 @@ export const MuseContextUsage = Schema.Struct({
 });
 export const MuseTodoList = Schema.Struct({
   items: Schema.Array(Schema.Struct({ text: Schema.String, status: Schema.String })),
+});
+/** The session's goal, or null once it is cleared. */
+export const MuseGoalChanged = Schema.Struct({
+  goal: Schema.NullOr(
+    Schema.Struct({
+      objective: Schema.String,
+      status: Schema.String,
+      percentComplete: Schema.optional(Schema.Finite),
+    }),
+  ),
 });
 export const MuseTurnCompleted = Schema.Struct({
   turnId: NonEmptyString,

@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { SettingsGroup } from "./SettingsGroup";
 import { AuthSettingsWriteScope } from "@t3tools/contracts";
 import { usePrimaryEnvironmentId, usePrimaryEnvironment } from "../../state/environments";
@@ -252,7 +253,7 @@ export function SettingsSection({
       {...sectionProps}
       ref={targetRef}
       tabIndex={sectionProps.id ? -1 : sectionProps.tabIndex}
-      className={cn(!hideTitle && "space-y-2", className)}
+      className={cn(!hideTitle && "space-y-1", className)}
     >
       {hideTitle ? (
         <h2 className="sr-only">{title}</h2>
@@ -262,7 +263,7 @@ export function SettingsSection({
           className="flex min-h-7 flex-wrap items-start justify-between gap-x-4 px-3 sm:px-4"
         >
           <div className="flex min-w-0 items-center gap-1">
-            <h2 className="flex min-h-7 items-center gap-2 text-xs font-medium text-muted-foreground">
+            <h2 className="flex min-h-7 items-center gap-2 text-xs font-semibold wrap-anywhere text-muted-foreground">
               {icon}
               {title}
             </h2>
@@ -348,6 +349,7 @@ export function SettingsRow({
   children?: ReactNode;
 }) {
   const targetRef = useSettingsSearchTarget<HTMLDivElement>(rowProps.id);
+  const privateLabel = usePrivacyLabel();
   const primarySettingsAvailable = usePrimarySettingsAvailable();
   const context = useOptionalSettingsScope();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
@@ -377,12 +379,15 @@ export function SettingsRow({
     serverScoped &&
     (!canWriteSettings ||
       !(context ? context.connectedEnvironments.length > 0 : primarySettingsAvailable));
-  const inheritedFrom =
+  const inheritedComputer =
     source === "environment" && context?.scope.environmentIds.length === 1
-      ? (context.environments.find(
+      ? context.environments.find(
           (environment) => environment.environmentId === context.scope.environmentIds[0],
-        )?.label ?? "environment")
-      : "environment";
+        )
+      : undefined;
+  const inheritedFrom = inheritedComputer
+    ? privateLabel("Computer", inheritedComputer.environmentId, inheritedComputer.label)
+    : "the computer";
   const environmentSettingsById = useMemo(
     () =>
       new Map(
@@ -408,7 +413,7 @@ export function SettingsRow({
       return [
         {
           ...entry,
-          label: group.displayName,
+          label: privateLabel("Project", group.projectKey, group.displayName),
           open: () =>
             context.selectScope({
               project: group.projectKey,
@@ -417,18 +422,30 @@ export function SettingsRow({
         },
       ];
     });
-  }, [context, isProjectScope, scopedKeys]);
-  const renderedReset = unavailable ? null : isProjectScope && scopedKeys.length > 0 ? (
-    source === "project" || source === "mixed" ? (
-      <SettingResetButton
-        label={typeof title === "string" ? title : "override"}
-        tooltip="Reset to inherited value"
-        onClick={() => (onResetOverride ? onResetOverride() : clearOverrides(scopedKeys))}
-      />
-    ) : null
-  ) : (
-    resetAction
-  );
+  }, [context, isProjectScope, privateLabel, scopedKeys]);
+  const resetsWritingStyle = scopedKeys.includes("sourceControlWritingStyle");
+  const renderedReset =
+    unavailable || environmentWide ? null : isProjectScope && scopedKeys.length > 0 ? (
+      source === "project" || source === "mixed" ? (
+        <SettingResetButton
+          label={
+            resetsWritingStyle
+              ? "writing style and templates"
+              : typeof title === "string"
+                ? title
+                : "override"
+          }
+          tooltip={
+            resetsWritingStyle
+              ? "Reset writing style and templates together"
+              : "Reset to inherited value"
+          }
+          onClick={() => (onResetOverride ? onResetOverride() : clearOverrides(scopedKeys))}
+        />
+      ) : null
+    ) : (
+      resetAction
+    );
   const inertControl = (message: string) => (
     <Tooltip>
       <TooltipTrigger
@@ -461,9 +478,15 @@ export function SettingsRow({
                 context
                   ? context.connectedEnvironments
                       .filter((target) => !writableIds.has(target.environmentId))
-                      .map((target) => target.label)
+                      .map((target) => privateLabel("Computer", target.environmentId, target.label))
                       .join(", ") || "the selected computer"
-                  : (primaryEnvironment?.label ?? "the main computer")
+                  : primaryEnvironment
+                    ? privateLabel(
+                        "Computer",
+                        primaryEnvironment.environmentId,
+                        primaryEnvironment.label,
+                      )
+                    : "the main computer"
               }.`
             : context
               ? "Reconnect the selected computer to change this setting."
@@ -501,9 +524,13 @@ export function SettingsRow({
       <SettingInheritance
         state={inheritance.state}
         summary={inheritance.summary}
-        targets={context.targets}
+        targets={context.targets.map((target) => ({
+          ...target,
+          label: privateLabel("Computer", target.environmentId, target.label),
+        }))}
         environments={context.connectedEnvironments}
         keys={settingKeys}
+        rowId={rowProps.id}
         overridingProjects={overridingProjects}
         {...(canWriteSettings
           ? {
@@ -523,13 +550,13 @@ export function SettingsRow({
       data-slot="settings-row"
       className={cn(
         "group/settings-row @container/settings-row rounded-xl px-3 sm:px-4 aria-disabled:opacity-64 aria-disabled:[&_*]:text-muted-foreground",
-        children ? "pt-3 pb-1" : "py-3",
+        children ? "pt-2 pb-1" : "py-2",
         className,
       )}
     >
       <div
         className={cn(
-          "flex flex-col gap-3",
+          "flex flex-col gap-2",
           compactControl
             ? "@min-[20rem]/settings-row:grid @min-[20rem]/settings-row:grid-cols-[minmax(0,1fr)_auto] @min-[20rem]/settings-row:items-center @min-[20rem]/settings-row:gap-6"
             : wideControl
@@ -537,7 +564,7 @@ export function SettingsRow({
               : "@min-[32rem]/settings-row:grid @min-[32rem]/settings-row:grid-cols-[minmax(0,1fr)_minmax(10rem,auto)] @min-[32rem]/settings-row:items-center @min-[32rem]/settings-row:gap-8",
         )}
       >
-        <div className="min-w-0 flex-1 space-y-1">
+        <div className="min-w-0 flex-1 space-y-0.5 wrap-anywhere">
           <div className="flex min-h-5 items-center gap-1.5">
             <h3 className="text-sm font-medium text-foreground">{title}</h3>
             {renderedInheritance ? (
@@ -662,7 +689,7 @@ export function SettingsPageContainer({
         className="topbar-scroll-fade scrollbar-gutter-both flex-1 overflow-y-auto"
         data-settings-page-scroll
       >
-        <WorkspacePageContainer width={width} className={cn("gap-8", className)}>
+        <WorkspacePageContainer width={width} className={cn("gap-5 pt-4", className)}>
           <SettingsScopeSentence />
           {children}
         </WorkspacePageContainer>

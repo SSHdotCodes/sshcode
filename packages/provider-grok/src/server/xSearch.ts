@@ -9,7 +9,12 @@
  * @module provider-grok/server/xSearch
  */
 import type { ServerProviderUsageLimits } from "@t3tools/contracts";
-import { acpRequestErrorMessage, makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import {
+  acpRequestErrorMessage,
+  isRejectedLaunch,
+  makeProviderFailure,
+  programTooOld,
+} from "@t3tools/provider-core/server/failure";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Crypto from "effect/Crypto";
@@ -51,7 +56,10 @@ const GROK_X_POST_LINK =
 /** Searching needs little thinking, and the user's default is often the highest effort. */
 const GROK_X_SEARCH_REASONING_EFFORT = "low";
 const GROK_X_SEARCH_LAUNCH_FLAGS = ["--disable-web-search"] as const;
-const GROK_X_SEARCH_CONCURRENCY = 2;
+/** Agents send several searches in one turn. Each is a program of about 85 MB that mostly waits. */
+const GROK_X_SEARCH_CONCURRENCY = 8;
+/** At once until the account has answered, so one that is signed out is not asked eight times. */
+const GROK_X_SEARCH_UNPROVEN_CONCURRENCY = 2;
 /** How long an account that cannot search is left alone, unless its sign-in changes first. */
 const GROK_X_SEARCH_BLOCK_MS = 2 * 60_000;
 
@@ -175,12 +183,16 @@ export function grokXSearchFailure(
       return new GrokXSearchError({
         detail: /sandbox could not be applied|hook write-deny/i.test(cause.stderr ?? "")
           ? "Grok could not start its strict sandbox. Check for linked configuration files in the account folder."
-          : `The Grok search process exited${cause.code === undefined ? "" : ` with code ${cause.code}`}.`,
+          : /^bwrap: .*namespace/imu.test(cause.stderr ?? "")
+            ? "Grok's strict sandbox does not work on this computer: bubblewrap may not create a namespace."
+            : isRejectedLaunch(cause.code, cause.stderr)
+              ? programTooOld("Grok")
+              : `The Grok search process exited${cause.code === undefined ? "" : ` with code ${cause.code}`}. Try once more.`,
         cause,
       });
     case "AcpSpawnError":
       return new GrokXSearchError({
-        detail: "The configured Grok executable could not start.",
+        detail: "Grok could not start. Check its path in Settings › Providers.",
         cause,
       });
     case "PlatformError":
@@ -192,7 +204,7 @@ export function grokXSearchFailure(
       // Grok lists its saved sign-in as a way to authenticate only while it has one.
       return cause.detail?.includes("did not advertise configured authentication method")
         ? new GrokXSearchError({ detail: X_SEARCH_SIGNED_OUT, blocked: true, cause })
-        : new GrokXSearchError({ detail: "The connection to Grok failed.", cause });
+        : new GrokXSearchError({ detail: "The connection to Grok failed. Try once more.", cause });
     case "AcpRequestError": {
       const failure = makeProviderFailure({
         cause,
@@ -229,7 +241,10 @@ export function grokXSearchFailure(
       }
     }
     default:
-      return new GrokXSearchError({ detail: "The connection to Grok failed.", cause });
+      return new GrokXSearchError({
+        detail: "The connection to Grok failed. Try once more.",
+        cause,
+      });
   }
 }
 
@@ -292,6 +307,7 @@ export const makeGrokXSearch = Effect.fn("makeGrokXSearch")(function* (input: {
   const path = yield* Path.Path;
   const readLimits = yield* Effect.cachedWithTTL(input.usageLimits, "30 seconds");
   const permits = yield* Semaphore.make(GROK_X_SEARCH_CONCURRENCY);
+  const unprovenPermits = yield* Semaphore.make(GROK_X_SEARCH_UNPROVEN_CONCURRENCY);
   const environment = grokXSearchEnvironment(input.environment);
   const sessionsDirectory = grokSessionsDirectory(
     environment,
@@ -423,6 +439,8 @@ export const makeGrokXSearch = Effect.fn("makeGrokXSearch")(function* (input: {
   let blocked:
     | { readonly at: number; readonly signIn: number | undefined; readonly error: GrokXSearchError }
     | undefined;
+  /** Whether the account's last answer was one, not a refusal. */
+  let answered = false;
   /** Checked again once a permit is free, so searches queued behind a refusal don't each repeat it. */
   const searchUnlessBlocked = (query: string) =>
     Effect.gen(function* () {
@@ -434,16 +452,33 @@ export const makeGrokXSearch = Effect.fn("makeGrokXSearch")(function* (input: {
       )
         return yield* blocked.error;
       blocked = undefined;
+      // Without the wait for a permit: what is left of `x.search` beside this and the posts is that.
       return yield* search(query).pipe(
+        Effect.withSpan("x.search.grok"),
+        Effect.tap(() => Effect.sync(() => (answered = true))),
         Effect.tapError((error) =>
           error.blocked === true
             ? Effect.gen(function* () {
+                answered = false;
                 blocked = { at: yield* Clock.currentTimeMillis, signIn: yield* signInTime, error };
               })
             : Effect.void,
         ),
       );
-    }).pipe(permits.withPermits(1));
+    });
+  const searchInTurn = (query: string) =>
+    Effect.suspend(() =>
+      answered
+        ? Effect.undefined
+        : searchUnlessBlocked(query).pipe(Effect.map((text) => ({ text }))),
+    ).pipe(
+      unprovenPermits.withPermits(1),
+      Effect.flatMap((first) =>
+        first === undefined
+          ? searchUnlessBlocked(query).pipe(permits.withPermits(1))
+          : Effect.succeed(first.text),
+      ),
+    );
 
   return (query: string) =>
     Effect.gen(function* () {
@@ -466,6 +501,6 @@ export const makeGrokXSearch = Effect.fn("makeGrokXSearch")(function* (input: {
           detail: `Account is at its ${window.label.toLowerCase()} limit${until}.`,
         });
       }
-      return yield* searchUnlessBlocked(query);
+      return yield* searchInTurn(query);
     });
 });

@@ -320,8 +320,8 @@ const make = Effect.gen(function* () {
               Effect.ignoreCause({ log: true }),
             );
 
-        // The folder can be there although its creation fails, as when the project's
-        // post-checkout hook does, or a cancel comes while its submodules are fetched.
+        // The folder can be there although its creation fails, as when a cancel comes
+        // while the project's post-checkout hook runs or its submodules are fetched.
         let claimedPath: string | undefined;
         let branchAlreadyExisted = false;
         const worktree = yield* restore(

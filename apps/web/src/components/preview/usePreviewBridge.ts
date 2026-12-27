@@ -182,6 +182,10 @@ export function createPreviewStatusReporter(
         titleTimer = null;
         forward();
       }, TITLE_REPORT_INTERVAL_MS);
+    } else if (titleTimer !== null) {
+      // A pending title belongs to the previous page. Its timer would repeat a new failure.
+      clearTimeout(titleTimer);
+      titleTimer = null;
     }
     last = navStatus;
     void report({

@@ -72,7 +72,13 @@ export function SettingsScopeNotice({
                 ),
                 search: { machine: entry.environmentId },
               }))
-          : [{ label: "Open all computers", search: {} }];
+          : [
+              {
+                label: "Open all computers",
+                // An empty search keeps the current selection through retainSettingsScope.
+                search: { project: undefined, machine: undefined, checkout: undefined },
+              },
+            ];
   return (
     <SettingsPageContainer>
       <Alert role="status">

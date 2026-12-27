@@ -1622,13 +1622,17 @@ it.live("does not make writes wait for a reader that still needs the WAL", () =>
       yield* checkpointWorkerReply(worker);
       assert.equal(restarts, 0);
 
+      // No write before the restart: on a slow computer the worker can be through with the WAL by
+      // then, and SQLite starts it over by itself.
       reader.exec("COMMIT");
-      yield* addPages(sql, 1);
       yield* checkpointWorkerReply(worker);
       yield* checkpointWorkerReply(worker);
       assert.isAbove(restarts, 0);
       // Until the next write there is nothing left to start over.
       assert.equal(yield* checkpointWorkerReply(worker), 0);
+      yield* addPages(sql, 1);
+      const { log } = reader.prepare("PRAGMA wal_checkpoint(NOOP)").get() as { log: number };
+      assert.isBelow(log, 100);
     }).pipe(Effect.scoped),
   ),
 );

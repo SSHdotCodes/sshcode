@@ -21,6 +21,7 @@ import {
   type ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
+import { providerInstanceEdit } from "@t3tools/shared/serverSettings";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
@@ -166,15 +167,13 @@ export const layer = Layer.effect(
           existing?.config !== null && typeof existing?.config === "object"
             ? (existing.config as Record<string, unknown>)
             : {};
-        yield* settings.updateProviderInstance({
-          operation: "upsert",
-          instanceId,
-          instance: {
+        yield* settings.updateProviderInstance(
+          providerInstanceEdit(instanceId, existing, {
             ...(existing ?? { driver: ProviderDriverKind.make(driver) }),
             enabled: true,
             config: { ...existingConfig, enabled: true },
-          },
-        });
+          }),
+        );
       }).pipe(Effect.mapError(() => fail("Couldn't turn that harness on in Settings.")));
 
     const reusableThread = (threadId: ThreadId) =>

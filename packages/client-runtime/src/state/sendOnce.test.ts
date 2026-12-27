@@ -105,3 +105,27 @@ it("takes the same words for something new once they are no longer remembered", 
   vi.advanceTimersByTime(61_000);
   expect(await press(sent)).toBe("id-2");
 });
+
+it("a late answer to an earlier run cannot extend the next run's retry window", async () => {
+  vi.useFakeTimers();
+  let made = 0;
+  const send = makeSendOnce(() => String(++made), undefined, 60_000);
+  const words = ["run now"];
+  const first = Promise.withResolvers<typeof sent>();
+  const late = send(words, () => first.promise);
+  // A repeat press already got the first run's answer.
+  await send(words, async () => sent);
+  const ids: string[] = [];
+  const unanswered = () =>
+    send(words, async (id) => {
+      ids.push(id);
+      return lost;
+    });
+  await unanswered();
+  await unanswered();
+  first.resolve(sent);
+  await late;
+  vi.advanceTimersByTime(61_000);
+  await unanswered();
+  expect(ids).toEqual(["2", "2", "3"]);
+});

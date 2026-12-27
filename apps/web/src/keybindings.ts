@@ -13,6 +13,7 @@ import {
   isMacPlatform,
   matchesKeybindingShortcutModifiers,
   normalizeEventKey,
+  physicalLetterFallback,
   resolveEventKeys,
   type ShortcutEventLike,
   type ShortcutModifierStateLike,
@@ -210,10 +211,11 @@ export function resolveShortcutCommand(
   keybindings: ResolvedKeybindingsConfig,
   options?: ShortcutResolveOptions,
 ): KeybindingCommand | null {
-  const { keys, matches: matchesEvent } = createKeybindingShortcutMatcher(
-    event,
-    resolvePlatform(options),
-  );
+  const {
+    keys,
+    fallbackKey,
+    matches: matchesEvent,
+  } = createKeybindingShortcutMatcher(event, resolvePlatform(options));
   const indexesByKey = bindingIndexesByKey(keybindings);
   const candidates: number[] = [];
   for (const key of keys) {
@@ -221,7 +223,11 @@ export function resolveShortcutCommand(
     if (indexes) candidates.push(...indexes);
   }
   if (candidates.length === 0) return null;
-  candidates.sort((left, right) => right - left);
+  const isFallback = (index: number) =>
+    fallbackKey !== null && keybindings[index]?.shortcut.key === fallbackKey;
+  candidates.sort(
+    (left, right) => Number(isFallback(left)) - Number(isFallback(right)) || right - left,
+  );
   const matchCommand = options?.matchCommand;
   if (
     matchCommand &&
@@ -493,7 +499,7 @@ export function isRichTextBoldShortcut(
   return (
     selection !== null &&
     !selection.isCollapsed &&
-    resolveEventKeys(event).has("b") &&
+    (resolveEventKeys(event).has("b") || physicalLetterFallback(event) === "b") &&
     (event.metaKey || event.ctrlKey) &&
     !event.altKey &&
     !event.shiftKey

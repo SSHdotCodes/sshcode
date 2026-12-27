@@ -15,6 +15,7 @@ import {
 } from "react";
 import {
   compareFilePaths,
+  getDiffLineStat,
   getRenderablePatch,
   resolveFileDiffPath,
   type RenderablePatch,
@@ -33,6 +34,26 @@ const firstBatch = (scope: string): RequestedFiles => ({
   count: BATCH_SIZE,
   paths: new Set(),
 });
+
+/** A shortened patch is complete up to its last file header. Git counts a deletion
+ * and an addition for a type change as one path, even when the old file was empty. */
+function completePreviewFiles(diff: string | undefined, theme: string) {
+  const files = new Map<string, FileDiffMetadata[]>();
+  const last = diff?.lastIndexOf("\ndiff --git ") ?? -1;
+  if (!diff || last < 0) return files;
+  const patch = getRenderablePatch(diff.slice(0, last), `diff-panel:${theme}`, {
+    compactPartialHunkOffsets: true,
+  });
+  if (patch?.kind === "files") {
+    for (const file of patch.files) {
+      const path = resolveFileDiffPath(file);
+      const blocks = files.get(path);
+      if (blocks) blocks.push(file);
+      else files.set(path, [file]);
+    }
+  }
+  return files;
+}
 
 export function useReviewFilePatches({
   enabled = true,
@@ -75,12 +96,33 @@ export function useReviewFilePatches({
     () => source?.files?.toSorted((a, b) => compareFilePaths(a.path, b.path)) ?? [],
     [source?.files],
   );
+  const complete = useMemo(() => completePreviewFiles(source?.diff, theme), [source?.diff, theme]);
+  const included = useMemo(() => {
+    const matches = new Map<number, FileDiffMetadata[]>();
+    if (complete.size === 0) return matches;
+    for (const [index, file] of files.entries()) {
+      if (index >= requested.count && !requested.paths.has(file.path)) continue;
+      const blocks = complete.get(file.path);
+      // A deletion alone could be followed by a new block just beyond the cut.
+      if (
+        !blocks ||
+        file.previousPath !== null ||
+        !blocks.some((block) => block.type === "change" || block.type === "new")
+      )
+        continue;
+      const stat = getDiffLineStat(blocks);
+      if (stat.additions === file.additions && stat.deletions === file.deletions)
+        matches.set(index, blocks);
+    }
+    return matches;
+  }, [complete, files, requested]);
   const queries = useMemo(
     () =>
       !enabled || !environmentId || !cwd || !source
         ? []
         : files.flatMap((file, index) => {
             if (index >= requested.count && !requested.paths.has(file.path)) return [];
+            if (included.has(index)) return [];
             return {
               index,
               version: file.version,
@@ -102,7 +144,18 @@ export function useReviewFilePatches({
               }),
             };
           }),
-    [enabled, environmentId, cwd, source, files, requested, scope, baseRef, ignoreWhitespace],
+    [
+      enabled,
+      environmentId,
+      cwd,
+      source,
+      files,
+      requested,
+      included,
+      scope,
+      baseRef,
+      ignoreWhitespace,
+    ],
   );
   const previousPreview = useRef({ scope, revision, queries: [] as typeof queries });
   useEffect(() => {
@@ -165,6 +218,7 @@ export function useReviewFilePatches({
       ? retainedPatches.patches
       : livePatches;
   const pendingIndex = files.findIndex((_, index) => {
+    if (included.has(index)) return false;
     const patch = patches.get(index);
     return !patch || patch._tag === "Initial";
   });
@@ -215,18 +269,28 @@ export function useReviewFilePatches({
   const renderableFiles = useMemo(
     () =>
       source
-        ? files.map((file, index): FileDiffMetadata => {
+        ? files.flatMap((file, index): FileDiffMetadata | FileDiffMetadata[] => {
+            const fromPreview = included.get(index);
+            if (fromPreview) return fromPreview;
             const result = patches.get(index);
             if (result?._tag === "Success" && result.value.patch?.kind === "files") {
-              const loaded = result.value.patch.files.find(
+              const loaded = result.value.patch.files.filter(
                 (candidate) => resolveFileDiffPath(candidate) === file.path,
               );
-              if (loaded) return loaded;
+              if (loaded.length) return loaded;
             }
+            const placeholderType =
+              file.status === "added"
+                ? "new"
+                : file.status === "deleted"
+                  ? "deleted"
+                  : file.status === "renamed" || file.previousPath
+                    ? "rename-changed"
+                    : "change";
             return {
               name: file.path,
               ...(file.previousPath ? { prevName: file.previousPath } : {}),
-              type: file.previousPath ? "rename-changed" : "change",
+              type: placeholderType,
               hunks: [],
               additionLines: [],
               deletionLines: [],
@@ -241,7 +305,7 @@ export function useReviewFilePatches({
         : (preview?.kind === "files" ? preview.files : []).toSorted((a, b) =>
             compareFilePaths(resolveFileDiffPath(a), resolveFileDiffPath(b)),
           ),
-    [source, files, patches, scope, preview],
+    [source, files, patches, scope, preview, included],
   );
   const fileStates = useMemo(
     () =>
@@ -270,12 +334,13 @@ export function useReviewFilePatches({
       new Set(
         files
           .filter((_, index) => {
+            if (included.has(index)) return true;
             const patch = patches.get(index);
             return patch && patch._tag !== "Initial";
           })
           .map((file) => file.path),
       ),
-    [files, patches],
+    [files, patches, included],
   );
   return {
     scope,

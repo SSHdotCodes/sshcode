@@ -13,6 +13,8 @@ export interface ManagedServerProvider {
     readonly fresh?: boolean;
   }) => Effect.Effect<ProviderMaintenanceCapabilities>;
   readonly getSnapshot: Effect.Effect<ServerProvider>;
+  /** Notify existing listeners after an account label or badge changes without a new probe. */
+  readonly republish?: Effect.Effect<void>;
   readonly refresh: Effect.Effect<ServerProvider>;
   /**
    * Background refresh that preserves periodic unchanged-check backoff.

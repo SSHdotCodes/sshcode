@@ -36,6 +36,7 @@ import { Skeleton } from "../ui/skeleton";
 import { LiveProgressCompact } from "./LiveProgress";
 import { MarkdownToggledSectionsContext } from "./markdownFindContext";
 import { usePersistentDisclosure } from "./usePersistentDisclosure";
+import { threadFindEntryProps } from "./threadFindHighlights";
 
 const STATUS_VISUALS: Record<
   OrchestrationV2TurnItem["status"],
@@ -306,6 +307,9 @@ export function SubagentCard(
     /** The status label says what it needs from the owner. */
     readonly needsYou?: boolean | undefined;
     readonly detail: string | null;
+    /** What find in chat counts the title for, and the detail once that is the result. */
+    readonly titleEntryId?: string | undefined;
+    readonly detailEntryId?: string | undefined;
     readonly preview?: string | null;
     readonly modelLabel: string;
     /** Auto picked the model it runs on; the hover card says why. */
@@ -354,7 +358,10 @@ export function SubagentCard(
         {/* The time shares the title's line and the status sits with the model:
             beside a cut-off title the status read as part of the time. */}
         <span className="flex items-baseline gap-2">
-          <span className="min-w-0 flex-1 truncate text-xs font-medium leading-snug text-foreground">
+          <span
+            className="min-w-0 flex-1 truncate text-xs font-medium leading-snug text-foreground"
+            {...threadFindEntryProps(props.titleEntryId)}
+          >
             {props.title}
           </span>
           <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
@@ -391,6 +398,7 @@ export function SubagentCard(
               "block truncate text-xs leading-snug transition-colors duration-160 ease-motion motion-reduce:transition-none",
               failed ? "text-destructive" : "text-muted-foreground",
             )}
+            {...threadFindEntryProps(props.detailEntryId)}
           >
             {props.detail.includes("/") && !props.detail.includes(" ") ? (
               <MiddleTruncate value={props.detail} showTitle={false} className="flex" />
@@ -503,6 +511,7 @@ export function ImageGenerationCard(
   props: SubagentIdentity & {
     readonly title: string;
     readonly status: OrchestrationV2TurnItem["status"];
+    readonly titleEntryId?: string | undefined;
     readonly imageCount: number;
     readonly elapsed: ReactNode;
     readonly threadId: ThreadId | null;
@@ -539,7 +548,10 @@ export function ImageGenerationCard(
       />
       <span className="min-w-0 flex-1 space-y-0.5">
         <span className="flex items-baseline gap-2">
-          <span className="min-w-0 flex-1 truncate text-xs font-medium leading-snug text-foreground">
+          <span
+            className="min-w-0 flex-1 truncate text-xs font-medium leading-snug text-foreground"
+            {...threadFindEntryProps(props.titleEntryId)}
+          >
             {props.title}
           </span>
           <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
@@ -626,6 +638,7 @@ export function ResearchCard(
   props: SubagentIdentity & {
     readonly title: string;
     readonly status: OrchestrationV2TurnItem["status"];
+    readonly titleEntryId?: string | undefined;
     /** "Researching…", a wait label, or the settled status. */
     readonly statusLabel: string;
     readonly modelLabel: string;
@@ -663,7 +676,10 @@ export function ResearchCard(
       />
       <span className="min-w-0 flex-1 space-y-0.5">
         <span className="flex items-baseline gap-2">
-          <span className="min-w-0 flex-1 truncate text-xs font-medium leading-snug text-foreground">
+          <span
+            className="min-w-0 flex-1 truncate text-xs font-medium leading-snug text-foreground"
+            {...threadFindEntryProps(props.titleEntryId)}
+          >
             {props.title}
           </span>
           <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">

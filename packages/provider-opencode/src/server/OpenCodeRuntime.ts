@@ -42,6 +42,7 @@ import { collectStreamAsString } from "@t3tools/provider-core/server/snapshotPro
 import * as NetService from "@t3tools/shared/Net";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { sanitizeDiagnosticText } from "@t3tools/shared/secretText";
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 const encodeUnknownJsonStringExit = Schema.encodeUnknownExit(Schema.fromJsonString(Schema.Unknown));
@@ -385,14 +386,14 @@ function readableOutput(text: string): string {
     !stripped.includes(JSONC_ERRORS_MARKER) &&
     !stripped.includes(JSONC_END_MARKER)
   ) {
-    return stripped;
+    return sanitizeDiagnosticText(stripped);
   }
   const filter = createJsoncOutputFilter();
   const lines: Array<string> = [];
   for (const line of stripped.split("\n")) {
     applyJsoncAction(lines, filter.step(line));
   }
-  return withoutInlineDump(lines.join("\n"));
+  return sanitizeDiagnosticText(withoutInlineDump(lines.join("\n")));
 }
 
 const HIDDEN_SETTINGS = "[settings file left out]";
@@ -568,7 +569,10 @@ const shortErrorWord = (value: unknown) =>
  * name. The original can hold the request with its headers, or the text of a settings file OpenCode
  * could not read. Both can contain keys, and an attached cause ends up in logs.
  */
-function sdkFailureCause(cause: unknown, detail: string): Error {
+export function sdkFailureCause(
+  cause: unknown,
+  detail: string = openCodeRuntimeErrorDetail(cause),
+): Error {
   if (isOpenCodeRuntimeError(cause)) return cause;
   let status: number | undefined;
   let code: string | undefined;

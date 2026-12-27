@@ -1,4 +1,4 @@
-import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
+import { usePrivacyLabel, usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { CLAUDE_RC_TAB, type EnvironmentMachineKind } from "@t3tools/contracts";
 import {
   PanelLeftCloseIcon,
@@ -130,7 +130,11 @@ export function DiscordServerRail({
                 }
               >
                 <span className="dc-server-pill" />
-                {server.tab ? <DiscordServerArt tab={server.tab} /> : <HomeIcon size={25} />}
+                {server.tab ? (
+                  <DiscordServerArt tab={{ ...server.tab, name: label }} />
+                ) : (
+                  <HomeIcon size={25} />
+                )}
                 {server.needsYou > 0 ? (
                   <span className="dc-rail-badge">
                     {server.needsYou > 99 ? "99+" : server.needsYou}
@@ -214,11 +218,15 @@ export function DiscordMachineHeader({
   onSettings: () => void;
 }) {
   const navigate = useNavigate();
+  const privateLabel = usePrivacyLabel();
+  const privacy = usePrivacyMode();
   return (
     <Menu>
       <MenuTrigger render={<button type="button" className="dc-machine-header" />}>
         <span>
-          <strong>{terminal ? "Terminal" : (server?.name ?? "Home")}</strong>
+          <strong>
+            {terminal ? "Terminal" : server ? privateLabel("Tab", server.key, server.name) : "Home"}
+          </strong>
           <small>
             {terminal
               ? "Terminal session"
@@ -230,7 +238,7 @@ export function DiscordMachineHeader({
         <ChevronDownIcon size={18} />
       </MenuTrigger>
       <MenuPopup align="start">
-        {server ? <MenuItem onClick={onSettings}>Server settings</MenuItem> : null}
+        {server && !privacy ? <MenuItem onClick={onSettings}>Server settings</MenuItem> : null}
         <MenuItem onClick={() => void navigate({ to: "/settings/connections" })}>
           Manage computers
         </MenuItem>

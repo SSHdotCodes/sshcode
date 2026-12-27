@@ -828,7 +828,8 @@ export const make = Effect.gen(function* () {
    * The conversation, a page at a time. GitLab pages by offset and reports no total, so a short
    * page is the only thing that says it is done — and the raw count decides, not the kept one:
    * the notes GitLab wrote itself are dropped, and a whole page of them still means there is
-   * more to read.
+   * more to read. Read from the newest page back, so a cut walk misses the oldest notes, and
+   * answered oldest first.
    */
   const notesPage = (input: {
     readonly cwd: string;
@@ -847,7 +848,7 @@ export const make = Effect.gen(function* () {
           ["per_page", String(MAX_PAGE_SIZE)],
           ["page", String(input.page)],
           ["order_by", "created_at"],
-          ["sort", "asc"],
+          ["sort", "desc"],
         ],
       )}`,
     }).pipe(
@@ -863,7 +864,12 @@ export const make = Effect.gen(function* () {
             }),
           );
         }
-        const collected = [...input.collected, ...decoded.success.comments];
+        // A note written meanwhile pushes the last one of a page onto the next page as well.
+        const known = new Set(input.collected.map((comment) => comment.id));
+        const collected = [
+          ...decoded.success.comments.filter((comment) => !known.has(comment.id)).toReversed(),
+          ...input.collected,
+        ];
         if (decoded.success.rawCount < MAX_PAGE_SIZE) {
           return Effect.succeed({ comments: collected, truncated: false });
         }

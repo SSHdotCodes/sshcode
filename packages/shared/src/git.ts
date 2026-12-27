@@ -462,6 +462,7 @@ export function applyGitStatusStreamEvent(
       return mergeGitStatusParts(event.local, event.remote);
     case "localUpdated":
       return mergeGitStatusParts(event.local, current ? toRemoteStatusPart(current) : null);
+    case "filesSaved":
     case "remoteUpdated":
       if (current === null) {
         return mergeGitStatusParts(
@@ -473,9 +474,11 @@ export function applyGitStatusStreamEvent(
             hasWorkingTreeChanges: false,
             workingTree: { files: [], insertions: 0, deletions: 0 },
           },
-          event.remote,
+          event._tag === "remoteUpdated" ? event.remote : null,
         );
       }
-      return mergeGitStatusParts(toLocalStatusPart(current), event.remote);
+      return event._tag === "filesSaved"
+        ? current
+        : mergeGitStatusParts(toLocalStatusPart(current), event.remote);
   }
 }

@@ -1,4 +1,5 @@
 import type {
+  OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
   OrchestratorMcpDelegateTaskResult,
 } from "@t3tools/contracts";
@@ -23,16 +24,28 @@ export function pendingTaskNeeds(projection: {
 /** Include question details only for a direct child on the other computer. */
 export function pendingTaskRequests(
   projection: Pick<OrchestrationV2ThreadProjection, "runtimeRequests" | "turnItems">,
-  options?: { includeQuestions: boolean },
+  options?: {
+    includeQuestions?: boolean;
+    finishedRuns?: ReadonlyArray<Pick<OrchestrationV2Run, "id">>;
+  },
 ): NonNullable<OrchestratorMcpDelegateTaskResult["pendingRequests"]> {
   return projection.runtimeRequests
     .filter((request) => request.status === "pending")
-    .map((request) => {
+    .flatMap((request) => {
       const item = projection.turnItems.find(
         (item) =>
           (item.type === "user_input_request" || item.type === "approval_request") &&
           item.requestId === request.id,
       );
+      // The parent gets the report just before finalizeAppOwnedSubagent dismisses
+      // this task's async cards. A question from a later turn stays answerable.
+      if (
+        request.kind === "user_input" &&
+        request.responseCapability?.type === "message" &&
+        item?.type === "user_input_request" &&
+        options?.finishedRuns?.some((run) => run.id === item.runId)
+      )
+        return [];
       const label =
         item?.type === "user_input_request"
           ? (item.questions[0]?.header ?? item.title ?? request.kind)

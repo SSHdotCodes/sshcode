@@ -35,6 +35,7 @@ const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
   input: {
     options?: Partial<CodexInstallation.CodexInstallationOptions>;
     manifestCurrent?: Effect.Effect<ModelManifest.ModelManifestData>;
+    beforeResponse?: Effect.Effect<void>;
     body?: Stream.Stream<Uint8Array>;
     baseDir?: string;
     // A `busy` file beside the program stands for a computer too loaded to start it.
@@ -114,6 +115,7 @@ const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
       HttpClient.make((request) =>
         Effect.gen(function* () {
           downloads++;
+          if (input.beforeResponse) yield* input.beforeResponse;
           if (input.offline)
             return yield* new HttpClientError.HttpClientError({
               reason: new HttpClientError.TransportError({ request }),
@@ -381,6 +383,57 @@ it.effect("blames the network, not the disk, when Codex cannot be downloaded", (
       expect(state.message).toContain("Check the network connection");
       expect(state.message).not.toContain("disk");
     }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["headers", "body"])("lets setup retry after a stalled download (%s)", (stage) =>
+  Effect.gen(function* () {
+    const stalled = yield* Deferred.make<void>();
+    const resume = yield* Deferred.make<void>();
+    const pause = Deferred.succeed(stalled, undefined).pipe(Effect.andThen(Deferred.await(resume)));
+    const { installation, fs } = yield* makeHarness(
+      stage === "headers"
+        ? { beforeResponse: pause }
+        : {
+            body: Stream.concat(
+              Stream.succeed(archive.subarray(0, 1)),
+              Stream.fromEffect(pause.pipe(Effect.as(archive.subarray(1)))),
+            ),
+          },
+    );
+    yield* installation.start;
+    yield* Deferred.await(stalled);
+    yield* TestClock.adjust("2 minutes");
+    yield* Deferred.succeed(resume, undefined);
+    const failed = yield* terminalState(installation);
+    expect(failed.phase).toBe("failed");
+    expect(failed.message).toContain("Check the network connection");
+    expect(yield* fs.exists(`${installation.managedDirectory}/active.json`)).toBe(false);
+    expect(
+      (yield* fs.readDirectory(installation.managedDirectory)).some((name) =>
+        name.startsWith(".install-"),
+      ),
+    ).toBe(false);
+    yield* installation.start;
+    expect((yield* terminalState(installation)).phase).toBe("succeeded");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("allows a slow download to finish while data keeps arriving", () =>
+  Effect.gen(function* () {
+    const reading = yield* Queue.unbounded<void>();
+    const chunks = yield* Queue.unbounded<Uint8Array>();
+    const body = Stream.fromEffectRepeat(
+      Queue.offer(reading, undefined).pipe(Effect.andThen(Queue.take(chunks))),
+    ).pipe(Stream.take(3));
+    const { installation } = yield* makeHarness({ body });
+    yield* installation.start;
+    for (const chunk of [archive.subarray(0, 1), archive.subarray(1, 2), archive.subarray(2)]) {
+      yield* Queue.take(reading);
+      yield* TestClock.adjust("40 seconds");
+      yield* Queue.offer(chunks, chunk);
+    }
+    expect((yield* terminalState(installation)).phase).toBe("succeeded");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

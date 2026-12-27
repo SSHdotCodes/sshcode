@@ -299,7 +299,7 @@ export const layer: Layer.Layer<
     };
     const initialConfigMap =
       initialSettings === undefined
-        ? ({} as ProviderInstanceConfigMap)
+        ? undefined
         : deriveProviderInstanceConfigMap(initialSettings, builtInInstances);
 
     const layerMutable = ProviderInstanceRegistry.layer({

@@ -104,7 +104,53 @@ describe("subagentChatState", () => {
     expect(
       subagentChatState(shell("completed", { runtime: { waitingOnBackgroundWork: true } })),
     ).toMatchObject({ label: "Waiting", at: null });
+    expect(
+      subagentChatState(
+        shell("completed", {
+          runtime: { status: "idle", activeRunId: null, activityStartedAt: null },
+          source: {
+            id: "nested-lead",
+            status: "completed",
+            lineage: { parentThreadId: "lead", relationshipToParent: "subagent" },
+            forkedFrom: { type: "node", nodeId: "node:task" },
+            pendingRuntimeRequest: null,
+            backgroundWaitStartedAt: "2026-01-01T00:05:00.000Z",
+          },
+        }),
+      ),
+    ).toMatchObject({
+      label: "Waiting",
+      tone: "plain",
+      since: "2026-01-01T00:05:00.000Z",
+      at: null,
+    });
     expect(subagentChatState(shell("interrupted"))).toMatchObject({ label: "Stopped" });
+  });
+
+  it("keeps a question for the lead open across computers after the turn ends", () => {
+    const remote = (pendingRuntimeRequest: { id: string; kind: string } | null) =>
+      shell("completed", {
+        source: {
+          status: "completed",
+          activityRunStatus: null,
+          creationSource: "mcp",
+          lineage: {
+            parentThreadId: "lead",
+            parentEnvironmentId: "home",
+            relationshipToParent: "subagent",
+          },
+          pendingRuntimeRequest,
+        },
+      });
+    expect(subagentChatState(remote({ id: "q", kind: "user_input" }))).toMatchObject({
+      label: "Waiting for the lead’s answer",
+      tone: "plain",
+      at: null,
+    });
+    expect(subagentChatState(remote(null))).toMatchObject({
+      label: "Finished",
+      at: run.completedAt,
+    });
   });
 
   it("calls a failed turn that is about to be tried again by itself running, not failed", () => {

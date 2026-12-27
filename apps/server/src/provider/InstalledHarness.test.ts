@@ -10,7 +10,6 @@ import {
   identifyInstalledHarness,
   maintenanceForInstalled,
 } from "./InstalledHarness.ts";
-import { HarnessUpdateDeferredError } from "./HarnessRollout.ts";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import { useTempDirs } from "@t3tools/shared/testing/tempDirs";

@@ -7,15 +7,17 @@ import {
 } from "@t3tools/contracts";
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import type { ProjectionLimitRecoveryCandidate } from "./ProjectionStore.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
-import { limitRecoveryCommand, makeSweep } from "./UsageLimitRecoveryWorker.ts";
+import { layer, limitRecoveryCommand, makeSweep } from "./UsageLimitRecoveryWorker.ts";
 
 const HOUR = 3_600_000;
 const now = Date.parse("2026-10-30T16:40:00.000Z");
@@ -42,6 +44,85 @@ const stopped = (resetAt: string): ProjectionLimitRecoveryCandidate => ({
 });
 
 describe("usage-limit recovery", () => {
+  it.effect("a busy chat holds up neither the other resets nor the next tick", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      const locked = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const finished = yield* Deferred.make<void>();
+      const starts: string[] = [];
+      const resumed: string[] = [];
+      const armed: string[] = [];
+      const waiting = (name: string, offset: number) => {
+        const resetAt = DateTime.formatIso(DateTime.makeUnsafe(now + offset));
+        const runId = RunId.make(`run:${name}`);
+        return {
+          ...stopped(resetAt),
+          id: ThreadId.make(name),
+          latestRunId: runId,
+          limitRecovery: { runId, resetAt, autoResume: true },
+        };
+      };
+      const chats = [waiting("busy", 0), waiting("ready", 0), waiting("later", 5_000)];
+      // This chat stopped and reached its reset between the first two checks.
+      const missed = {
+        ...waiting("missed", 4_000),
+        latestRunCompletedAt: DateTime.makeUnsafe(now + 1_000),
+        limitRecovery: null,
+      };
+      const worker = layer.pipe(
+        Layer.provide(Scheduler.layer),
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getLimitRecoveryCandidates: (at) =>
+                Effect.sync(() => [
+                  ...chats.filter((chat) => !resumed.includes(chat.id)),
+                  ...(DateTime.toEpochMillis(at.now) > now && !armed.length ? [missed] : []),
+                ]),
+            }),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "thread.metadata.update") {
+                    armed.push(command.threadId);
+                    return { sequence: 1, storedEvents: [] };
+                  }
+                  if (command.type !== "message.dispatch")
+                    return yield* Effect.die("unexpected command");
+                  starts.push(command.threadId);
+                  if (command.threadId === "busy") {
+                    yield* Deferred.succeed(locked, undefined);
+                    yield* Deferred.await(release);
+                  }
+                  resumed.push(command.threadId);
+                  if (command.threadId === "busy") yield* Deferred.succeed(finished, undefined);
+                  return { sequence: 1, storedEvents: [] };
+                }),
+            }),
+            Layer.mock(ServerSettings.ServerSettingsService)({
+              getSettings: Effect.succeed({
+                ...DEFAULT_SERVER_SETTINGS,
+                autoResumeLimitedThreads: true,
+              }),
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        yield* Deferred.await(locked);
+        yield* TestClock.adjust("10 seconds");
+        assert.deepEqual(resumed, ["ready", "later"]);
+        assert.deepEqual(starts, ["busy", "ready", "later"]);
+        assert.deepEqual(armed, ["missed"]);
+        yield* Deferred.succeed(release, undefined);
+        yield* Deferred.await(finished);
+        yield* TestClock.adjust("5 seconds");
+        assert.deepEqual(resumed, ["ready", "later", "busy"]);
+      }).pipe(Effect.provide(worker));
+    }),
+  );
+
   it("leaves a stop alone when its reset passed before auto-resume was turned on", () => {
     // Stopped Oct 27, reset Oct 28 8:00; the setting came on Oct 30.
     expect(limitRecoveryCommand(stopped("2026-10-28T12:00:00.000Z"), true, now)).toBeNull();

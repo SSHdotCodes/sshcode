@@ -4,6 +4,9 @@ import * as Schema from "effect/Schema";
 import * as CodexSchema from "./schema.ts";
 
 const isGetAccountResponse = Schema.is(CodexSchema.V2GetAccountResponse);
+const isCommandExecutionRequestApprovalParams = Schema.is(
+  CodexSchema.CommandExecutionRequestApprovalParams,
+);
 const isThreadReadResponse = Schema.is(CodexSchema.V2ThreadReadResponse);
 const isThreadResumeResponse = Schema.is(CodexSchema.V2ThreadResumeResponse);
 const isThreadForkResponse = Schema.is(CodexSchema.V2ThreadForkResponse);
@@ -308,4 +311,62 @@ it("builds a definition that many protocol files repeat only once", () => {
   // More than half of all exports are such repeats.
   const schemas = Object.values(CodexSchema);
   assert.isBelow(new Set(schemas).size, schemas.length / 2);
+});
+
+it("accepts human commands and gcp accounts and tolerates a legacy session source", () => {
+  assert.equal(
+    isCommandExecutionRequestApprovalParams({
+      kind: "humanCommand",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      itemId: "item-1",
+      startedAtMs: 0,
+      command: "ls",
+    }),
+    true,
+  );
+  assert.equal(
+    isThreadReadResponse({
+      thread: {
+        cliVersion: "0.180.0",
+        createdAt: 0,
+        cwd: "/tmp/project",
+        ephemeral: false,
+        id: "thread-1",
+        modelProvider: "openai",
+        preview: "",
+        projectId: null,
+        sessionId: "session-1",
+        source: "mcp",
+        status: { type: "idle" },
+        turns: [],
+        updatedAt: 0,
+      },
+    }),
+    true,
+  );
+  assert.equal(
+    isGetAccountResponse({
+      account: { type: "gcp" },
+      requiresOpenaiAuth: false,
+    }),
+    true,
+  );
+});
+
+it("decodes command approvals of kinds it does not know yet, and of servers that omit the kind", () => {
+  const approval = { threadId: "thread", turnId: "turn", itemId: "item", startedAtMs: 0 };
+  assert.isTrue(isCommandExecutionRequestApprovalParams(approval));
+  for (const kind of ["command", "writeStdin", "humanCommand", "somethingNewer"]) {
+    assert.isTrue(isCommandExecutionRequestApprovalParams({ ...approval, kind }));
+  }
+  assert.isFalse(isCommandExecutionRequestApprovalParams({ ...approval, kind: 7 }));
+});
+
+it("keeps v2 thread sources compatible with older Codex clients", () => {
+  const source = Schema.is(CodexSchema.V2ThreadReadResponse__SessionSource);
+  for (const value of ["cli", "vscode", "exec", "appServer", "unknown", { custom: "editor" }]) {
+    assert.isTrue(source(value));
+  }
+  assert.isFalse(source({ custom: 123 }));
 });

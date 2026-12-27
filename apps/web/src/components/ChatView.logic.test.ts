@@ -24,7 +24,6 @@ import type { RightPanelSurface } from "../rightPanelStore";
 import {
   CommandId,
   EnvironmentId,
-  EventId,
   MessageId,
   ProjectId,
   ProviderInstanceId,
@@ -42,6 +41,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import { Atom, AsyncResult } from "effect/reactivity";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentThreadDetails } from "../state/threads";
+import { backUpRewind, takeRewind } from "./chat/rewindBackup";
 
 import type { ChatMessage, Thread, TurnDiffSummary } from "../types";
 import {
@@ -1861,6 +1861,34 @@ describe("resolveComposerProviderSelection", () => {
     });
   }
 
+  it("lets a saved chat replace a deleted account without showing the old session as its pick", () => {
+    const removed = ProviderInstanceId.make("acpRegistry_removed");
+    const previous = entry("acpRegistry", "acpRegistry_other", { models: catalogModels });
+    const selection = resolveComposerProviderSelection({
+      entries: [previous],
+      candidateInstanceIds: [removed, previous.instanceId],
+      savedInstanceId: removed,
+      lockedProvider: null,
+      lockedInstanceId: previous.instanceId,
+    });
+    expect(selection.selectedProviderEntry).toBeUndefined();
+    expect(selection.unavailableProviderInstanceId).toBe(removed);
+    expect(selection.canReplaceMissingRoute).toBe(true);
+  });
+
+  it("does not show another account for a saved chat whose own cannot be used now", () => {
+    const own = entry("claudeAgent", "claudeAgent_own", { availability: "unavailable" });
+    const other = entry("codex", "codex");
+    const selection = resolveComposerProviderSelection({
+      entries: [own, other],
+      candidateInstanceIds: [own.instanceId, other.instanceId],
+      savedInstanceId: own.instanceId,
+      lockedProvider: null,
+      lockedInstanceId: null,
+    });
+    expect(selection.selectedProviderEntry?.instanceId).not.toBe(other.instanceId);
+  });
+
   it("shows the model a chat switched to, not the provider session still idling", () => {
     // Real case: the chat ran Opus on Max 2, then Gemini 4 Neon on Google Ultra was picked.
     // The Claude session stays open (idle pin, keep-warm) until the next send hands off.
@@ -2837,6 +2865,12 @@ describe("waitForRevertedMessage", () => {
   const threadRef = { environmentId: EnvironmentId.make("env-1"), threadId: ThreadId.make("t") };
   const messageId = MessageId.make("message-2");
   const requestId = CommandId.make("rollback-1");
+  const rewind = {
+    requestId,
+    message: { id: messageId, runId: RunId.make("run-2"), text: "second" },
+    afterOrdinal: 1,
+    throughOrdinal: 2,
+  };
   const accepted = async () => AsyncResult.success({ sequence: 1 });
   const late = vi.fn();
 
@@ -2882,9 +2916,7 @@ describe("waitForRevertedMessage", () => {
     const chat = projectionAtom();
     const waiting = waitForRevertedMessage(
       threadRef,
-      messageId,
-      1,
-      requestId,
+      rewind,
       async () => {
         takeBack(chat);
         return AsyncResult.failure(Cause.interrupt());
@@ -2895,33 +2927,99 @@ describe("waitForRevertedMessage", () => {
     expect(late).not.toHaveBeenCalled();
   });
 
-  it("tells when the message goes after the answer was lost, once, also after a second try", async () => {
-    const chat = projectionAtom();
-    const lost = async () => AsyncResult.failure(Cause.interrupt());
-    const first = vi.fn();
-    await expect(
-      waitForRevertedMessage(threadRef, messageId, 1, requestId, lost, first),
-    ).rejects.toThrow("The connection dropped. Try again.");
+  it("returns the prompt once when reconnecting skips the rollback events", async () => {
+    const { state, projection } = projectionAtom();
     await expect(
       waitForRevertedMessage(
         threadRef,
-        messageId,
-        1,
-        CommandId.make("rollback-2"),
-        async () => AsyncResult.failure(Cause.fail(new Error("The chat is going back already."))),
+        rewind,
+        async () => AsyncResult.failure(Cause.interrupt()),
         late,
       ),
-    ).rejects.toThrow("The chat is going back already.");
-    takeBack(chat);
-    takeBack(chat);
-    expect(first).not.toHaveBeenCalled();
+    ).rejects.toThrow("The connection dropped. Try again.");
+    const reconnect = (id: CommandId, runs: typeof projection.runs) =>
+      appAtomRegistry.set(state, {
+        data: Option.some({
+          ...projection,
+          thread: { ...projection.thread, rollbackRequestId: id },
+          messages: [],
+          runs,
+        }),
+      });
+    reconnect(CommandId.make("other"), []);
+    reconnect(requestId, [{ id: RunId.make("run-2"), ordinal: 2, status: "completed" }] as never);
+    expect(late).not.toHaveBeenCalled();
+    reconnect(requestId, []);
+    reconnect(requestId, []);
     expect(late).toHaveBeenCalledTimes(1);
   });
+
+  it("does not restore the prompt twice when the snapshot beats the retried receipt", async () => {
+    const { state, projection } = projectionAtom();
+    const waiting = waitForRevertedMessage(
+      threadRef,
+      rewind,
+      async () => {
+        appAtomRegistry.set(state, {
+          data: Option.some({
+            ...projection,
+            thread: { ...projection.thread, rollbackRequestId: requestId },
+            runs: [],
+            messages: [],
+          }),
+        });
+        return AsyncResult.success({ sequence: 1 });
+      },
+      late,
+    );
+    await expect(waiting).resolves.toBeUndefined();
+    expect(late).not.toHaveBeenCalled();
+  });
+
+  it.each(["live", "snapshot"])(
+    "tells when the message goes after the answer was lost, once, also after a second try (%s)",
+    async (arrival) => {
+      const chat = projectionAtom();
+      const lost = async () => AsyncResult.failure(Cause.interrupt());
+      const first = vi.fn();
+      const secondId = CommandId.make("rollback-2");
+      const key = "test:retry";
+      const original = backUpRewind(key, rewind);
+      await expect(
+        waitForRevertedMessage(threadRef, original.pending, lost, first),
+      ).rejects.toThrow("The connection dropped. Try again.");
+      const retry = backUpRewind(key, { ...rewind, requestId: secondId });
+      await expect(
+        waitForRevertedMessage(
+          threadRef,
+          retry.pending,
+          async () => AsyncResult.failure(Cause.fail(new Error("The chat is going back already."))),
+          late,
+        ),
+      ).rejects.toThrow("The chat is going back already.");
+      const receive = () =>
+        arrival === "live"
+          ? takeBack(chat)
+          : appAtomRegistry.set(chat.state, {
+              data: Option.some({
+                ...chat.projection,
+                thread: { ...chat.projection.thread, rollbackRequestId: requestId },
+                runs: [],
+                messages: [],
+              }),
+            });
+      receive();
+      receive();
+      takeRewind(key, secondId);
+      expect(first).not.toHaveBeenCalled();
+      expect(late).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("tells when the message goes after the wait ran out", async () => {
     vi.useFakeTimers();
     const chat = projectionAtom();
-    const waiting = waitForRevertedMessage(threadRef, messageId, 1, requestId, accepted, late, 50);
+    const waiting = waitForRevertedMessage(threadRef, rewind, accepted, late, 50);
     const settled = expect(waiting).rejects.toThrow("Timed out waiting for the chat to rewind.");
     await vi.advanceTimersByTimeAsync(50);
     await settled;
@@ -2935,9 +3033,7 @@ describe("waitForRevertedMessage", () => {
     await expect(
       waitForRevertedMessage(
         threadRef,
-        messageId,
-        1,
-        requestId,
+        rewind,
         async () => AsyncResult.failure(Cause.fail(new Error("No checkpoint"))),
         late,
       ),
@@ -2948,7 +3044,7 @@ describe("waitForRevertedMessage", () => {
 
   it("rejects with the projected reason when the rollback fails for good", async () => {
     const { state, projection } = projectionAtom();
-    const waiting = waitForRevertedMessage(threadRef, messageId, 1, requestId, accepted, late);
+    const waiting = waitForRevertedMessage(threadRef, rewind, accepted, late);
     await Promise.resolve();
     appAtomRegistry.set(state, {
       data: Option.some({
@@ -2966,7 +3062,7 @@ describe("waitForRevertedMessage", () => {
   it("ignores a failure recorded for an earlier rollback", async () => {
     vi.useFakeTimers();
     const { state, projection } = projectionAtom();
-    const waiting = waitForRevertedMessage(threadRef, messageId, 1, requestId, accepted, late, 50);
+    const waiting = waitForRevertedMessage(threadRef, rewind, accepted, late, 50);
     const settled = expect(waiting).rejects.toThrow("Timed out waiting for the chat to rewind.");
     appAtomRegistry.set(state, {
       data: Option.some({
@@ -3105,7 +3201,24 @@ describe("completeQueuedEditSave", () => {
 });
 
 describe("threadStatusLineKind", () => {
-  const thread = { archivedAt: null, snoozed: false, settled: false, wokeVisible: false };
+  const thread = {
+    archivedAt: null,
+    movedAway: false,
+    snoozed: false,
+    settled: false,
+    wokeVisible: false,
+  };
+
+  it("leaves a moved original with its destination link instead of an unarchive action", () => {
+    expect(
+      threadStatusLineKind({
+        ...thread,
+        archivedAt: "2026-12-24T21:00:00.000Z",
+        movedAway: true,
+        settled: true,
+      }),
+    ).toBeNull();
+  });
 
   it("says a chat is archived before anything else, so it can be brought back from the chat", () => {
     const archivedAt = "2026-12-24T21:00:00.000Z";

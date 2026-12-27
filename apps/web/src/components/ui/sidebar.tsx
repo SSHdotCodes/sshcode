@@ -291,6 +291,9 @@ function Sidebar({
     );
   }
 
+  const isPeeking = (props as { "data-peek"?: string })["data-peek"] === "true";
+  const offcanvasHidden = collapsible === "offcanvas" && state === "collapsed" && !isPeeking;
+
   return (
     <SidebarInstanceContext value={instanceContextValue}>
       <div
@@ -316,6 +319,7 @@ function Sidebar({
           data-slot="sidebar-gap"
         />
         <div
+          aria-hidden={offcanvasHidden || undefined}
           className={cn(
             "fixed inset-y-0 z-10 hidden h-svh w-(--sidebar-width) md:flex",
             "data-[peek=true]:z-40 data-[peek=true]:translate-x-0! data-[peek=true]:shadow-sidebar-peek",
@@ -331,6 +335,7 @@ function Sidebar({
             className,
           )}
           data-slot="sidebar-container"
+          inert={offcanvasHidden || undefined}
           {...props}
         >
           <div

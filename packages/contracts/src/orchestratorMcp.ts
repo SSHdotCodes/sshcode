@@ -33,6 +33,7 @@ import { ThreadTitleRegeneration } from "./threadTitle.ts";
 import {
   OrchestrationV2Actor,
   OrchestrationV2ProviderFailure,
+  OrchestrationV2ProviderFailureClass,
   OrchestrationV2UsageLimitPause,
   OrchestrationV2RunStatus,
   OrchestrationV2SubagentSeen,
@@ -79,8 +80,7 @@ const OrchestratorMcpSchedule = Schema.Union([
   ScheduledTaskMcpUpsertSchedule,
   OrchestratorMcpScheduleFromJsonString,
 ]).annotate({
-  description:
-    "Use the schedule object shown in the tool description. Stringify only if the provider requires it.",
+  description: "Use the schedule object. Stringify only if required.",
 });
 
 /**
@@ -152,6 +152,17 @@ export const OrchestratorMcpTarget = Schema.Struct({
   ),
 });
 export type OrchestratorMcpTarget = typeof OrchestratorMcpTarget.Type;
+
+/** A subagent's target. `models` is advertised only where a router picks (withAutoTarget). */
+export const OrchestratorMcpSubagentTarget = Schema.Struct({
+  ...OrchestratorMcpTarget.fields,
+  models: Schema.optional(
+    Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(200)))
+      .check(Schema.isMaxLength(40))
+      .annotate({ description: "Instead of model: Auto picks the best of these for the task." }),
+  ),
+});
+export type OrchestratorMcpSubagentTarget = typeof OrchestratorMcpSubagentTarget.Type;
 
 export const OrchestratorMcpRuntimeMode = Schema.Union([Schema.Literal("inherit"), RuntimeMode]);
 export type OrchestratorMcpRuntimeMode = typeof OrchestratorMcpRuntimeMode.Type;
@@ -229,7 +240,10 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   attachmentPaths,
   // Some providers send the whole target object as JSON text.
   target: Schema.optional(
-    Schema.Union([OrchestratorMcpTarget, Schema.fromJsonString(OrchestratorMcpTarget)]),
+    Schema.Union([
+      OrchestratorMcpSubagentTarget,
+      Schema.fromJsonString(OrchestratorMcpSubagentTarget),
+    ]),
   ),
   /** Advertised only where a router picks (withAutoTarget). */
   modelReason: Schema.optional(
@@ -341,7 +355,13 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   nextSummaryOffset: Schema.optionalKey(NonNegativeInt),
   seen: Schema.optional(OrchestrationV2SubagentSeen),
   failure: Schema.optional(
-    OrchestrationV2ProviderFailure.annotate({
+    // An agent reads the message and the code only where summary does not already say them.
+    Schema.Struct({
+      ...OrchestrationV2ProviderFailure.fields,
+      message: Schema.optionalKey(OrchestrationV2ProviderFailure.fields.message),
+      code: Schema.optionalKey(OrchestrationV2ProviderFailure.fields.code),
+      retryable: Schema.optionalKey(OrchestrationV2ProviderFailure.fields.retryable),
+    }).annotate({
       description:
         "Structured provider failure for a failed task, when available. retryable indicates a transient provider failure; the task is still incomplete.",
     }),
@@ -679,6 +699,8 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
   status: OrchestratorMcpThreadStatus,
   /** Omitted until the thread has a run. */
   latestRunId: Schema.optionalKey(RunId),
+  lastErrorClass: Schema.optionalKey(OrchestrationV2ProviderFailureClass),
+  usageLimitResetAt: Schema.optionalKey(IsoDateTime),
   /** Omitted while no run is active. */
   activeRunId: Schema.optionalKey(RunId),
   providerInstanceId: Schema.optionalKey(ProviderInstanceId),
@@ -984,9 +1006,7 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
   }),
   schedule: OrchestratorMcpSchedule,
   title: Schema.optional(OrchestratorMcpTitle),
-  enabled: Schema.optional(
-    Schema.Boolean.annotate({ description: "Whether the schedule starts enabled; defaults true." }),
-  ),
+  enabled: Schema.optional(Schema.Boolean.annotate({ description: "Default true." })),
   /**
    * When true (the default), the scheduled task fires into the calling thread
    * on each run instead of launching a fresh thread. This is the recurring
@@ -994,8 +1014,7 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
    */
   bindToCurrentThread: Schema.optional(
     Schema.Boolean.annotate({
-      description:
-        "True (default) posts each run into this thread for orchestration/deduplication; false creates a fresh top-level thread per run.",
+      description: "True (default) posts here. False opens a new chat per run.",
     }),
   ),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
@@ -1047,12 +1066,15 @@ export const OrchestratorMcpListScheduledTasksInput = Schema.Struct({
     }),
   ),
   scheduledTaskId: Schema.optional(ScheduledTaskId),
+  finished: Schema.optional(Schema.Boolean),
 });
 export type OrchestratorMcpListScheduledTasksInput =
   typeof OrchestratorMcpListScheduledTasksInput.Type;
 
 export const OrchestratorMcpListScheduledTasksResult = Schema.Struct({
   tasks: Schema.Array(OrchestratorMcpScheduledTask),
+  /** Says how many finished tasks were left out and how to get them. */
+  note: Schema.optionalKey(Schema.String),
 });
 export type OrchestratorMcpListScheduledTasksResult =
   typeof OrchestratorMcpListScheduledTasksResult.Type;

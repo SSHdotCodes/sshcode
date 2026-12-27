@@ -240,7 +240,7 @@ function thread(id: string, ...commentIds: ReadonlyArray<string>) {
 
 function reviewThreadsPage(
   nodes: ReadonlyArray<Record<string, unknown>>,
-  endCursor: string | null,
+  startCursor: string | null,
 ): string {
   return encodeJson({
     data: {
@@ -248,7 +248,7 @@ function reviewThreadsPage(
         pullRequest: {
           reviewThreads: {
             totalCount: nodes.length,
-            pageInfo: { hasNextPage: endCursor !== null, endCursor },
+            pageInfo: { hasPreviousPage: startCursor !== null, startCursor },
             nodes,
           },
         },
@@ -4530,13 +4530,13 @@ layer("GitHubPullRequestApi.layer", (it) => {
     }),
   );
 
-  it.effect("follows the cursor to the review threads the first page left behind", () =>
+  it.effect("follows the cursor back to the review threads before the newest page", () =>
     Effect.gen(function* () {
       mockedExecute.mockReturnValueOnce(
-        Effect.succeed(output(reviewThreadsPage([thread("PRRT_1", "c1")], "Y3Vyc29yOjE"))),
+        Effect.succeed(output(reviewThreadsPage([thread("PRRT_2", "c2")], "Y3Vyc29yOjE"))),
       );
       mockedExecute.mockReturnValueOnce(
-        Effect.succeed(output(reviewThreadsPage([thread("PRRT_2", "c2")], null))),
+        Effect.succeed(output(reviewThreadsPage([thread("PRRT_1", "c1")], null))),
       );
       const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
 
@@ -4547,7 +4547,8 @@ layer("GitHubPullRequestApi.layer", (it) => {
         number: 7,
       });
 
-      // The first page asks from the beginning; the next carries on from where it stopped.
+      // The first page asks for the newest ones, which a bounded walk may not miss.
+      expect(queryAt(0)).toMatch(/reviewThreads\(last: 100, before: \$cursor\)/u);
       expect(varsAt(0)["cursor"]).toBeNull();
       expect(varsAt(1)["cursor"]).toBe("Y3Vyc29yOjE");
       expect(conversation.comments.map((comment) => comment.id)).toEqual(["c1", "c2"]);

@@ -13,6 +13,7 @@ import { VcsDriverKind } from "./vcs.ts";
 const TrimmedNonEmptyStringSchema = TrimmedNonEmptyString;
 const GitFilePath = Schema.String.check(Schema.isNonEmpty());
 const GIT_LIST_BRANCHES_MAX_LIMIT = 200;
+export const GIT_COMMIT_MESSAGE_MAX_LENGTH = 10_000;
 
 // Domain Types
 
@@ -106,6 +107,8 @@ export const VcsStatusSubscriptionInput = Schema.Struct({
   ...VcsStatusInput.fields,
   /** Passive observers receive cached remote status without retaining its refresh loop. */
   includeRemote: Schema.optional(Schema.Boolean),
+  /** Only clients that understand filesSaved should receive it. */
+  includeFileSaves: Schema.optionalKey(Schema.Boolean),
 });
 export type VcsStatusSubscriptionInput = typeof VcsStatusSubscriptionInput.Type;
 
@@ -118,7 +121,11 @@ export const GitRunStackedActionInput = Schema.Struct({
   actionId: TrimmedNonEmptyStringSchema,
   cwd: TrimmedNonEmptyStringSchema,
   action: GitStackedAction,
-  commitMessage: Schema.optional(TrimmedNonEmptyStringSchema.check(Schema.isMaxLength(10_000))),
+  /** The checkout the person acted on. Null means detached HEAD. */
+  expectedBranch: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  commitMessage: Schema.optional(
+    TrimmedNonEmptyStringSchema.check(Schema.isMaxLength(GIT_COMMIT_MESSAGE_MAX_LENGTH)),
+  ),
   featureBranch: Schema.optional(Schema.Boolean),
   filePaths: Schema.optional(Schema.Array(GitFilePath).check(Schema.isMinLength(1))),
   /** The thread the action runs beside; a pull request it creates is linked to it. */
@@ -179,6 +186,8 @@ export type VcsRemoveWorktreeInput = typeof VcsRemoveWorktreeInput.Type;
 export const VcsCreateRefInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
   refName: TrimmedNonEmptyStringSchema,
+  /** When moving a pending push to a new branch, start it only from the branch shown. */
+  expectedBranch: Schema.optionalKey(TrimmedNonEmptyStringSchema),
   switchRef: Schema.optional(Schema.Boolean),
 });
 export type VcsCreateRefInput = typeof VcsCreateRefInput.Type;
@@ -287,6 +296,8 @@ export const VcsStatusStreamEvent = Schema.Union([
   Schema.TaggedStruct("remoteUpdated", {
     remote: Schema.NullOr(VcsStatusRemoteResult),
   }),
+  /** An editor saved files without changing Git's file list or counts. */
+  Schema.TaggedStruct("filesSaved", {}),
 ]);
 export type VcsStatusStreamEvent = typeof VcsStatusStreamEvent.Type;
 

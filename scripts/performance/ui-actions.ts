@@ -10,15 +10,17 @@
 //   node scripts/performance/ui-bench-server.ts /tmp/ui-home 38211
 //   node scripts/performance/ui-actions.ts /tmp/ui-home 38211 --build before=/tmp/a --build after=apps/web/dist
 //     [--runs 7] [--only "new chat|send"] [--streams 5] [--out result.json] [--profile folder]
+//     [--window] times the full window actions in window-actions.ts on its dedicated seed
 //     [--delay 100]   as on a server that far away (ms there and back): an action that slows by
 //                     more than one delay waits for answers in a row
 //     (--list names the actions; "memory" runs only when --only asks for it)
 import * as NodeFS from "node:fs";
-import * as NodeHttp from "node:http";
+import { launchBrowser, serveBuild } from "./ui-build.ts";
 import * as NodePath from "node:path";
-import type * as NodeStream from "node:stream";
 import * as NodeUtil from "node:util";
-import { type Browser, type CDPSession, chromium, type Page } from "playwright-core";
+import type { Browser, CDPSession, Page } from "playwright-core";
+import { windowActions } from "./window-actions.ts";
+import { servePullRequests } from "./window-pull-requests.ts";
 
 const { positionals, values: options } = NodeUtil.parseArgs({
   allowPositionals: true,
@@ -31,93 +33,13 @@ const { positionals, values: options } = NodeUtil.parseArgs({
     profile: { type: "string" },
     shots: { type: "string" },
     delay: { type: "string", default: "0" },
+    window: { type: "boolean", default: false },
     list: { type: "boolean", default: false },
   },
 });
 const [home, serverPort] = positionals;
 if (!home || !serverPort) throw new Error("Usage: ui-actions.ts <seeded-folder> <port> --build …");
 const runs = Number(options.runs);
-
-const CHROME = [
-  "/usr/bin/google-chrome",
-  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-].find((path) => NodeFS.existsSync(path));
-const TYPES: Record<string, string> = {
-  ".html": "text/html",
-  ".js": "text/javascript",
-  ".css": "text/css",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".webp": "image/webp",
-  ".woff2": "font/woff2",
-  ".wasm": "application/wasm",
-  ".json": "application/json",
-};
-
-/** Half the trip to a server further away; equal waits keep everything in order. */
-const oneWay = Number(options.delay) / 2;
-const travel = (arrive: () => void) => {
-  if (oneWay > 0) setTimeout(arrive, oneWay);
-  else arrive();
-};
-function carry(from: NodeStream.Duplex, to: NodeStream.Duplex) {
-  if (oneWay === 0) {
-    from.pipe(to);
-    return;
-  }
-  from.on("data", (chunk) => travel(() => to.write(chunk)));
-  from.on("end", () => travel(() => to.end()));
-}
-
-/** Serves one build's files and passes everything else to the shared server. */
-async function serveBuild(directory: string): Promise<string> {
-  const upstream = { host: "127.0.0.1", port: Number(serverPort) };
-  const server = NodeHttp.createServer((request, response) => {
-    const path = new URL(request.url ?? "/", "http://x").pathname;
-    if (/^\/(api|oauth|ws|mcp|\.well-known)(\/|$)/.test(path)) {
-      const proxied = NodeHttp.request(
-        { ...upstream, method: request.method, path: request.url, headers: request.headers },
-        (reply) => {
-          travel(() => {
-            response.writeHead(reply.statusCode ?? 502, reply.headers);
-            reply.pipe(response);
-          });
-        },
-      );
-      proxied.on("error", () => response.destroy());
-      travel(() => request.pipe(proxied));
-      return;
-    }
-    const file = NodePath.join(directory, path);
-    const found =
-      file.startsWith(directory) && NodeFS.existsSync(file) && NodeFS.statSync(file).isFile();
-    const served = found ? file : NodePath.join(directory, "index.html");
-    response.writeHead(200, {
-      "content-type": TYPES[NodePath.extname(served)] ?? "application/octet-stream",
-      "cache-control": found && path.startsWith("/assets/") ? "max-age=31536000" : "no-cache",
-    });
-    NodeFS.createReadStream(served).pipe(response);
-  });
-  server.on("upgrade", (request, socket, head) => {
-    const proxied = NodeHttp.request({ ...upstream, path: request.url, headers: request.headers });
-    proxied.on("upgrade", (reply, upstreamSocket, upstreamHead) => {
-      const lines = Object.entries(reply.headers).map(([name, value]) => `${name}: ${value}`);
-      socket.write(`HTTP/1.1 101 Switching Protocols\r\n${lines.join("\r\n")}\r\n\r\n`);
-      upstreamSocket.write(head);
-      socket.write(upstreamHead);
-      carry(upstreamSocket, socket);
-      carry(socket, upstreamSocket);
-      upstreamSocket.on("error", () => socket.destroy());
-      socket.on("error", () => upstreamSocket.destroy());
-    });
-    proxied.on("error", () => socket.destroy());
-    proxied.end();
-  });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const address = server.address();
-  if (address === null || typeof address === "string") throw new Error("No port");
-  return `http://127.0.0.1:${address.port}`;
-}
 
 interface Measured {
   /** From the input event to the frame that shows the first sign of a result, and all of it. */
@@ -151,17 +73,36 @@ function installWatcher() {
   Object.assign(window, {
     __bench: {
       seen,
-      arm(firstSource: string, doneSource: string, release: boolean) {
+      arm(
+        firstSource: string,
+        doneSource: string,
+        release: boolean,
+        move: boolean,
+        finish: boolean,
+        motion: string,
+      ) {
         const test = (source: string) =>
           new Function("seen", `return () => (${source})`)(seen) as () => boolean;
         const isFirst = test(firstSource);
         const isDone = test(doneSource);
         armed = new Promise((resolve, reject) => {
-          const events = ["keydown", release ? "click" : "pointerdown", "wheel", "resize"] as const;
+          const events = [
+            "keydown",
+            move ? "pointermove" : release ? "click" : "pointerdown",
+            "wheel",
+            "resize",
+          ] as const;
           const started = (event: Event) => {
+            // Start a shortcut on the key that asks for the action, as the app does.
+            if (
+              event instanceof KeyboardEvent &&
+              ["Control", "Shift", "Alt", "Meta"].includes(event.key)
+            )
+              return;
             for (const name of events) window.removeEventListener(name, started, true);
             const startedAt = event.timeStamp;
             let first = 0;
+            let ready: Promise<number> | undefined;
             const look = () => {
               if (performance.now() - startedAt > 20_000) {
                 reject(new Error(`No result: ${first ? doneSource : firstSource}`));
@@ -171,8 +112,29 @@ function installWatcher() {
                 first = -1;
                 void painted().then((now) => (first = now));
               }
-              if (first && isDone()) {
-                void painted().then((done) =>
+              // A panel can already contain rows while still sliding into place. Require its
+              // contents on consecutive frames, with the entrance animation finished.
+              const complete =
+                first &&
+                isDone() &&
+                (!motion ||
+                  !document.getAnimations().some((animation) => {
+                    const target = (animation.effect as KeyframeEffect | null)?.target;
+                    if (!target?.matches(motion) || !target.checkVisibility()) return false;
+                    if (
+                      animation instanceof CSSTransition &&
+                      !/^(width|height|grid-template-columns|grid-template-rows|transform|translate|scale|opacity)$/.test(
+                        animation.transitionProperty,
+                      )
+                    )
+                      return false;
+                    return (
+                      animation.playState === "running" &&
+                      Number.isFinite(Number(animation.effect?.getComputedTiming().endTime))
+                    );
+                  }));
+              if (complete && (!finish || ready)) {
+                void (ready ?? painted()).then((done) =>
                   // Work that was put off still counts, so watch a little longer.
                   setTimeout(
                     () =>
@@ -183,11 +145,12 @@ function installWatcher() {
                           .filter((task) => task.start + task.duration > startedAt)
                           .map((task) => task.duration),
                       }),
-                    400,
+                    finish ? 140 : 400,
                   ),
                 );
                 return;
               }
+              ready = complete ? painted() : undefined;
               requestAnimationFrame(look);
             };
             requestAnimationFrame(look);
@@ -223,18 +186,12 @@ function installWatcher() {
   });
 }
 
-async function openBuild(name: string, directory: string) {
-  const origin = await serveBuild(NodePath.resolve(directory));
-  const browser: Browser = await chromium.launch({
-    ...(CHROME === undefined ? {} : { executablePath: CHROME }),
-    headless: true,
-    // Only this benchmark's own server may be reached.
-    args: [
-      "--disable-extensions",
-      "--disable-background-networking",
-      "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-    ],
-  });
+async function openBuild(browser: Browser, name: string, directory: string) {
+  const { origin } = await serveBuild(
+    NodePath.resolve(directory),
+    Number(serverPort),
+    Number(options.delay),
+  );
   const statePath = NodePath.join(home!, "browser-state.json");
   const signedIn = NodeFS.existsSync(statePath);
   const context = await browser.newContext({
@@ -251,6 +208,11 @@ async function openBuild(name: string, directory: string) {
   await context.addInitScript(installWatcher);
   context.setDefaultTimeout(8_000);
   const page = await context.newPage();
+  if (
+    options.window &&
+    actions.some((action) => action.name.includes("pull request") && wanted(action))
+  )
+    await servePullRequests(page);
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   const pairing: { credential: string } = JSON.parse(
@@ -267,11 +229,13 @@ async function openBuild(name: string, directory: string) {
   // Thread time leaves out moments when a busy machine paused the page.
   await cdp.send("Performance.setTimeDomain", { timeDomain: "threadTicks" }).catch(() => {});
   await cdp.send("Performance.enable", { timeDomain: "threadTicks" });
-  return { name, origin, browser, context, page, cdp, errors };
+  return { name, origin, context, page, cdp, errors };
 }
 type Build = Awaited<ReturnType<typeof openBuild>>;
 
-interface Action {
+export interface Action {
+  readonly motion?: string;
+  readonly move?: boolean;
   readonly name: string;
   /** Puts the window where the action starts. Not timed. */
   readonly before?: (page: Page, run: number) => Promise<void>;
@@ -292,7 +256,7 @@ const EDITOR = '.composer-tiptap[contenteditable="true"]';
 const BIG = "The big chat";
 const has = (selector: string, text: string) =>
   `[...document.querySelectorAll(${JSON.stringify(selector)})].some((element) => element.textContent.includes(${JSON.stringify(text)}) && element.checkVisibility())`;
-const titleShown = (title: string) => has('nav[aria-label="Chat breadcrumb"] h2', title);
+const titleShown = (title: string) => has('nav[aria-label="Chat breadcrumb"] h1', title);
 const chatShown = (title: string) =>
   `${titleShown(title)} && seen("[data-timeline-row-kind]") && seen(${JSON.stringify(EDITOR)})`;
 const heading = (text: string) => has("h1, h2", text);
@@ -359,7 +323,7 @@ const settingsPages = [
 /** How long a person holds the button: the window already loads a chat meanwhile. */
 const PRESS = { delay: 70 };
 
-const actions: ReadonlyArray<Action> = [
+const everydayActions: ReadonlyArray<Action> = [
   {
     name: "new chat",
     before: (page, run) => openChat(page, run % 2 ? BIG : chat(1)),
@@ -627,16 +591,23 @@ const actions: ReadonlyArray<Action> = [
     first: `seen('[data-slot="dialog-popup"] img')`,
     after: escape,
   },
-  {
-    name: "switch to a kept chat",
+  ...[false, true].map((keyboard): Action => ({
+    name: keyboard ? "switch to a kept chat by key" : "switch to a kept chat",
     before: async (page, run) => {
       await openChat(page, chat(run % 2 ? 1 : 2));
       await openChat(page, chat(run % 2 ? 2 : 1));
     },
-    input: (page, run) => row(page, chat(run % 2 ? 1 : 2)).click(PRESS),
-    release: true,
+    input: (page, run) =>
+      keyboard
+        ? page.keyboard.press(`${MOD}+Shift+${run % 2 ? "[" : "]"}`)
+        : row(page, chat(run % 2 ? 1 : 2)).click(PRESS),
+    release: !keyboard,
     first: (run) => chatShown(chat(run % 2 ? 1 : 2)),
-  },
+    // A kept card replaying its entrance is missing from the first frames of an otherwise ready chat.
+    done: `[...document.querySelectorAll('[data-thread-details-panel="inline"]')].every(
+      card => !card.checkVisibility() || getComputedStyle(card).opacity === "1"
+    )`,
+  })),
   {
     name: "switch to the big chat",
     before: (page) => openChat(page, chat(1)),
@@ -675,7 +646,7 @@ async function wheel(page: Page) {
     await wait(page, 16);
   }
 }
-const stretches: ReadonlyArray<Stretch> = [
+const everydayStretches: ReadonlyArray<Stretch> = [
   {
     name: "type fast, new chat",
     before: async (page) => {
@@ -746,22 +717,29 @@ async function metrics(cdp: CDPSession) {
   };
 }
 
+const actions = options.window ? windowActions(openChat, clearEditor) : everydayActions;
+const stretches = options.window ? [] : everydayStretches;
 const wanted = ({ name }: { readonly name: string }) =>
   options.only === undefined || new RegExp(options.only).test(name);
 if (options.list) {
   console.log(
-    [...actions, ...stretches, { name: "start-up" }, { name: "memory" }]
+    [
+      ...actions,
+      ...stretches,
+      ...(options.window ? [] : [{ name: "start-up" }, { name: "memory" }]),
+    ]
       .map((action) => action.name)
       .join("\n"),
   );
   process.exit(0);
 }
+if (!options.build?.length) throw new Error("Give at least one --build name=folder");
+const browser = await launchBrowser();
 const builds: Build[] = [];
-for (const entry of options.build ?? []) {
+for (const entry of options.build) {
   const split = entry.indexOf("=");
-  builds.push(await openBuild(entry.slice(0, split), entry.slice(split + 1)));
+  builds.push(await openBuild(browser, entry.slice(0, split), entry.slice(split + 1)));
 }
-if (builds.length === 0) throw new Error("Give at least one --build name=folder");
 titles.push(
   ...(await builds[0]!.page.evaluate((selector) => {
     const names = [...document.querySelectorAll(selector)].map((element) =>
@@ -794,18 +772,22 @@ for (const action of actions.filter(wanted)) {
   // The first round only warms code and caches.
   for (let run = 0; run <= runs; run += 1) {
     await keepStreaming(builds[0]!.page);
-    for (const build of run % 2 ? builds : builds.toReversed()) {
+    for (const build of options.window || run % 2 ? builds : builds.toReversed()) {
       const { page, cdp } = build;
       try {
         await action.before?.(page, run);
-        await wait(page, 150);
+        await wait(page, options.window ? 100 : 150);
         const first = source(action.first, run);
         await page.evaluate(
-          ([start, end, release]) => (window as any).__bench.arm(start, end, release),
+          ([start, end, release, move, finish, motion]) =>
+            (window as any).__bench.arm(start, end, release, move, finish, motion),
           [
             first,
             action.done === undefined ? first : source(action.done, run),
             action.release === true,
+            action.move === true,
+            options.window,
+            action.motion ?? "",
           ] as const,
         );
         const profiling = options.profile !== undefined && run > 0;
@@ -848,6 +830,11 @@ for (const action of actions.filter(wanted)) {
         console.log(
           `${action.name} (${build.name}, run ${run}) failed: ${String(error).split("\n")[0]}`,
         );
+        if (options.window) {
+          console.log(String(error).slice(0, 520));
+          await browser.close();
+          process.exit(1);
+        }
         await page.keyboard.press("Escape").catch(() => {});
       }
     }
@@ -930,7 +917,7 @@ for (const stretch of stretches.filter(wanted)) {
     };
   });
 }
-if (wanted({ name: "start-up" })) {
+if (!options.window && wanted({ name: "start-up" })) {
   await takeTurns("start-up", runs, async ({ page, cdp }) => {
     await openChat(page, chat(1));
     const startedAt = Date.now();
@@ -969,8 +956,8 @@ if (options.only !== undefined && wanted({ name: "memory" })) {
 
 for (const build of builds) {
   if (build.errors.length > 0) console.log(`${build.name} page errors:`, build.errors.slice(0, 5));
-  await build.browser.close();
 }
+await browser.close();
 if (options.out !== undefined) {
   NodeFS.writeFileSync(options.out, JSON.stringify(Object.fromEntries(results), null, 2));
 }

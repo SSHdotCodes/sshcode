@@ -3410,6 +3410,13 @@ it.layer(
             resetAt: "2999-01-01T00:00:00.000Z",
           } as const;
 
+          const temporary = { ...failure, resetIsRecheck: true as const };
+          yield* registry.setProviderRecentFailure({
+            instanceId: codexInstanceId,
+            failure: temporary,
+          });
+          assert.deepStrictEqual((yield* registry.getProviders)[0]?.recentFailure, temporary);
+
           yield* registry.setProviderRecentFailure({ instanceId: codexInstanceId, failure });
           assert.deepStrictEqual((yield* registry.getProviders)[0]?.recentFailure, failure);
           // A probe refresh keeps it: probes know nothing about runs.

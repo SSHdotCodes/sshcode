@@ -267,18 +267,23 @@ export function buildExpandedImagePreview(
         src: image.src,
         name: image.name,
         ...(image.source?.kind === "snap-shot" ? { source: image.source } : {}),
-        ...(image.original && originalResource && environmentId
+        ...(environmentId
           ? {
               actionsSource: {
                 kind: "image" as const,
                 name: image.name,
                 src: image.src,
-                original: {
-                  ...image.original,
-                  src: null,
-                  asset: { environmentId, resource: originalResource },
-                  ...(image.sentSize ? { sentSize: image.sentSize } : {}),
-                },
+                environmentId,
+                ...(image.original && originalResource
+                  ? {
+                      original: {
+                        ...image.original,
+                        src: null,
+                        asset: { environmentId, resource: originalResource },
+                        ...(image.sentSize ? { sentSize: image.sentSize } : {}),
+                      },
+                    }
+                  : {}),
               },
             }
           : {}),

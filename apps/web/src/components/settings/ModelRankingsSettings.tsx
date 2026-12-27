@@ -53,7 +53,12 @@ import { Input } from "../ui/input";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { Textarea } from "../ui/textarea";
 import { ScopedSwitch } from "./ScopedSwitch";
-import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
+import {
+  SettingsPageContainer,
+  SettingsRow,
+  SettingsSearchTarget,
+  SettingsSection,
+} from "./settingsLayout";
 import { searchableSetting } from "./settingsSearch";
 import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
 import { useSettingsScope } from "./SettingsScopeContext";
@@ -88,8 +93,9 @@ function SubagentGradingRow() {
   return (
     <SettingsRow
       serverScoped
+      compactControl
       {...searchableSetting("subagent-grading")}
-      description="The lead agent gives subagent work that fell short a grade from 1 to 6 and a reason. Work without a grade counts as fine. Grades show on the subagent's card and shape these rankings. Turned off, it costs no tokens."
+      description="Leads grade weak work from 1 to 6 and say why. Grades appear on subagent cards and guide rankings. Ungraded work counts as fine. Off uses no tokens."
       settingKeys={["subagentGrading"]}
       control={
         <ScopedSwitch
@@ -190,11 +196,11 @@ function ModelRankingsEditor({
   }
 
   return (
-    <SettingsPageContainer className="gap-4">
-      <div id="model-rankings" className="space-y-2 px-3 sm:px-4">
+    <SettingsPageContainer className="gap-3">
+      <SettingsSearchTarget id="model-rankings" className="space-y-2 px-3 sm:px-4">
         <p className="max-w-xl text-xs leading-relaxed text-muted-foreground">
-          Agents in every project pick subagents from the highest tier. A model you name in chat
-          always wins.{" "}
+          Agents use the highest tier for subagents in every project unless you name a model in
+          chat.{" "}
           <span role="status" aria-live="polite">
             {saving ? "Saving…" : "Changes save automatically."}
           </span>
@@ -227,16 +233,21 @@ function ModelRankingsEditor({
             </Button>
           </div>
         ) : null}
-      </div>
-      <SettingsSection title="Subagent grading" hideTitle>
+      </SettingsSearchTarget>
+      <SettingsSection
+        title="Subagent grading"
+        variant="plain"
+        hideTitle
+        className="border-y border-border/60"
+      >
         <SubagentGradingRow />
       </SettingsSection>
       <SettingsSection title="Task category" hideTitle variant="plain">
-        <div className="flex flex-wrap gap-1.5 px-3 sm:px-4">
+        <div className="flex flex-wrap gap-1 px-3 sm:px-4">
           {categories.map((item) => (
             <Button
               key={item.id}
-              size="sm"
+              size="xs"
               variant={item.id === category.id ? "outline" : "ghost-muted"}
               aria-pressed={item.id === category.id}
               onClick={() => {
@@ -248,7 +259,7 @@ function ModelRankingsEditor({
             </Button>
           ))}
           <Button
-            size="sm"
+            size="xs"
             variant="ghost-muted"
             aria-expanded={addingCategory}
             disabled={disabled || categories.length >= 30}
@@ -344,7 +355,7 @@ function ModelRankingsEditor({
           }}
         >
           <div
-            className="rounded-xl border border-border/60 bg-card/45 shadow-xs/5"
+            className="divide-y divide-border/60 border-y border-border/60"
             role="group"
             aria-label={`${category.name} tier list`}
           >
@@ -354,7 +365,7 @@ function ModelRankingsEditor({
               </RankingTier>
             ))}
           </div>
-          <div className="mt-3 rounded-xl border border-dashed border-border/80">
+          <div className="mt-2">
             <RankingTier tier={null} rows={rows}>
               {renderChips(null)}
             </RankingTier>
@@ -415,14 +426,6 @@ function ModelRankingsEditor({
   );
 }
 
-const TIER_COLORS: Record<ModelRankingTier, string> = {
-  S: "bg-red-100 text-red-900 dark:bg-red-400/15 dark:text-red-200",
-  A: "bg-orange-100 text-orange-900 dark:bg-orange-400/15 dark:text-orange-200",
-  B: "bg-amber-100 text-amber-900 dark:bg-amber-400/15 dark:text-amber-200",
-  C: "bg-green-100 text-green-900 dark:bg-green-400/15 dark:text-green-200",
-  D: "bg-blue-100 text-blue-900 dark:bg-blue-400/15 dark:text-blue-200",
-  F: "bg-slate-100 text-slate-900 dark:bg-slate-400/15 dark:text-slate-200",
-};
 const tierId = (tier: ModelRankingTier | null) => `tier:${tier ?? "unranked"}`;
 const chipId = (id: string) => `family:${id}`;
 
@@ -441,18 +444,16 @@ function RankingTier({
       ref={setNodeRef}
       aria-label={tier ? `Tier ${tier}` : "Unranked"}
       className={cn(
-        "flex min-h-12 first:rounded-t-xl last:rounded-b-xl",
-        tier && "border-b border-border/50 last:border-b-0",
-        "transition-colors duration-120 motion-reduce:transition-none",
-        isOver && "bg-accent/50",
+        "@container/tier flex min-h-11 items-stretch transition-colors duration-120 motion-reduce:transition-none",
+        isOver && "bg-accent ring-1 ring-inset ring-ring",
       )}
     >
       <h3
         className={cn(
-          "flex w-12 shrink-0 items-center justify-center self-stretch text-sm font-semibold sm:w-14",
-          tier ? TIER_COLORS[tier] : "w-20 px-2 text-xs font-medium text-muted-foreground sm:w-20",
-          tier === "S" && "rounded-tl-xl",
-          tier === "F" && "rounded-bl-xl",
+          "flex shrink-0 items-center justify-center",
+          tier
+            ? "w-10 text-sm font-semibold sm:w-12"
+            : "px-3 text-xs font-medium text-muted-foreground sm:px-4",
         )}
       >
         {tier ?? "Unranked"}
@@ -461,8 +462,7 @@ function RankingTier({
         items={rows.filter((row) => row.tier === tier).map((row) => chipId(row.entry.id))}
         strategy={rectSortingStrategy}
       >
-        {/* Equal columns: chips with run evidence are tall, so a free wrap left ragged gaps. */}
-        <ul className="grid min-w-0 flex-1 grid-cols-[repeat(auto-fill,minmax(min(100%,18rem),1fr))] content-center items-start gap-2 p-2">
+        <ul className="grid min-w-0 flex-1 grid-cols-1 content-center items-start gap-x-3 gap-y-1 py-1 pr-2 @lg/tier:grid-cols-2 @3xl/tier:grid-cols-3">
           {children}
         </ul>
       </SortableContext>
@@ -495,10 +495,8 @@ function RankingChip({
       ref={setNodeRef}
       style={{ transform: CSS.Translate.toString(transform) }}
       className={cn(
-        "flex max-w-full items-center rounded-md border border-border bg-background p-1 shadow-xs",
-        // Quieter than a ranked family, but its runs stay readable.
-        tier === null && "bg-transparent shadow-none",
-        isDragging && "relative z-40 opacity-90 shadow-md",
+        "flex min-w-0 items-center rounded-md px-1 hover:bg-accent/50 focus-within:bg-accent/50",
+        isDragging && "relative z-40 bg-background shadow-md",
       )}
       aria-description={row.unavailableReason ?? undefined}
     >
@@ -510,7 +508,7 @@ function RankingChip({
           {...listeners}
           disabled={disabled}
           aria-label={`Drag ${entry.label}`}
-          className="flex min-w-0 touch-none items-center gap-2 rounded px-1.5 py-1.5 text-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring enabled:cursor-grab disabled:opacity-50"
+          className="flex w-full min-w-0 touch-none items-center gap-2 rounded px-1.5 py-2 text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring enabled:cursor-grab disabled:opacity-50"
         >
           <GripVerticalIcon className="size-3 shrink-0 text-muted-foreground" />
           {provider ? (
@@ -527,18 +525,20 @@ function RankingChip({
               iconClassName="size-4"
             />
           ) : null}
-          <span className="max-w-64 truncate">
+          <span className="min-w-0 wrap-anywhere">
             <span className={cn("font-medium", tier === null && "text-muted-foreground")}>
               {entry.label}
             </span>
-            <span className="text-xs text-muted-foreground">
-              {" "}
-              · {row.modelLabel ?? "Unavailable"}
-            </span>
+            {row.modelLabel !== entry.label ? (
+              <span className="text-xs text-muted-foreground">
+                {" · "}
+                {row.modelLabel ?? "Unavailable"}
+              </span>
+            ) : null}
           </span>
         </button>
         {evidence.length ? (
-          <div className="max-w-96 px-1.5 pb-1 text-2xs text-muted-foreground">
+          <div className="max-w-96 px-1.5 pb-1 text-2xs wrap-anywhere text-muted-foreground">
             {evidence.length > 1 ? <span className="block">From your runs</span> : null}
             {evidence.map((model) => {
               const name = modelRankingRunName(model, providers);

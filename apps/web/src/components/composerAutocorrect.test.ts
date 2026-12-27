@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import {
   ComposerAutocorrectExtension,
   composerAutocorrectKey,
+  findWordBefore,
   isLettersOnlyFix,
   type ComposerAutocorrectRequest,
   type ComposerAutocorrector,
@@ -143,6 +144,22 @@ describe("isLettersOnlyFix", () => {
 });
 
 describe("ComposerAutocorrectExtension", () => {
+  it("finds only the last word after a long token, keeping apostrophes inside it", () => {
+    mount(null);
+    const token = "a".repeat(20_000);
+    const check = (text: string) => {
+      editor.commands.setContent(`<p>${text}</p>`);
+      return findWordBefore(editor.state, text.length + 1);
+    };
+    expect(check(`${token}.`)).toBeNull();
+    expect(check(`${token}. ''a''`)).toBeNull();
+    expect(check(`${token}. ''it's''`)).toEqual({
+      from: token.length + 5,
+      to: token.length + 9,
+      word: "it's",
+    });
+  });
+
   it("fixes the word a space finishes and underlines it", async () => {
     mount(fakeCorrector({ swiycjed: "switched" }));
     type("i swiycjed ");
@@ -362,6 +379,19 @@ describe("ComposerAutocorrectExtension", () => {
     await vi.waitFor(() => expect(editor.getText()).toBe("this "));
   });
 
+  it("keeps checking words when the editor ends composition without a browser event", async () => {
+    mount(fakeCorrector({ thsi: "this", agyy: "any" }));
+    type("thsi ");
+    editor.view.dom.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    await settle();
+    expect(editor.getText()).toBe("thsi ");
+    // ProseMirror ends composition itself when formatting changes.
+    editor.commands.toggleBold();
+    expect(editor.view.composing).toBe(false);
+    type("agyy ");
+    await vi.waitFor(() => expect(editor.getText()).toBe("this any "));
+  });
+
   it("Backspace right after a fix changes it back and remembers the word", async () => {
     const corrector = fakeCorrector({ agyy: "any" });
     mount(corrector);
@@ -547,5 +577,39 @@ describe("ComposerAutocorrectExtension", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("does not split accented German, French, or Spanish words into ASCII fragments", async () => {
+    const seen: string[] = [];
+    const spyCorrector: ComposerAutocorrector = {
+      learnWord: () => {},
+      correct: async (request) => {
+        const word = request.text.slice(request.wordStart, request.wordEnd);
+        seen.push(word);
+        const fixes: Record<string, string> = {
+          glich: "glitch",
+          ber: "her",
+          ais: "is",
+          ata: "at",
+          tude: "tune",
+          swiycjed: "switched",
+        };
+        const replacement = fixes[word];
+        return replacement
+          ? {
+              start: request.wordStart,
+              end: request.wordEnd,
+              original: word,
+              replacement,
+              confidence: 0.99,
+            }
+          : null;
+      },
+    };
+    mount(spyCorrector);
+    type("möglich über français piñata e\u0301tude (swiycjed) ");
+    await settle();
+    expect(editor.getText()).toBe("möglich über français piñata e\u0301tude (switched) ");
+    expect(seen).toEqual(["swiycjed"]);
   });
 });

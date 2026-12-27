@@ -807,21 +807,33 @@ it("read and list expose pending work, omit empty state, and keep provider metad
     }
     const waiting = yield* service.listThreads(makeScope(), { statuses: ["waiting"] });
     expect(waiting.threads.map((thread) => thread.threadId)).toEqual([parentThreadId]);
-    shell = { ...shell, status: "failed" };
+    shell = {
+      ...shell,
+      status: "failed",
+      lastErrorClass: "usage_limit",
+      usageLimitResetAt: "2099-01-01T00:00:00.000Z",
+    };
     expect(
-      (yield* service.readThread(makeScope(), { threadId: parentThreadId })).thread.status,
-    ).toBe("failed");
+      (yield* service.readThread(makeScope(), { threadId: parentThreadId })).thread,
+    ).toMatchObject({
+      status: "failed",
+      lastErrorClass: "usage_limit",
+      usageLimitResetAt: "2099-01-01T00:00:00.000Z",
+    });
     expect((yield* service.listThreads(makeScope(), { statuses: ["waiting"] })).threads).toEqual(
       [],
     );
     shell = {
       ...shell,
       status: "completed",
+      lastErrorClass: null,
+      usageLimitResetAt: null,
       pendingBackgroundTasks: [{ kind: "command", taskId: "dev-server" }],
     };
-    expect(
-      (yield* service.readThread(makeScope(), { threadId: parentThreadId })).thread.status,
-    ).toBe("completed");
+    const completed = (yield* service.readThread(makeScope(), { threadId: parentThreadId })).thread;
+    expect(completed.status).toBe("completed");
+    expect(completed).not.toHaveProperty("lastErrorClass");
+    expect(completed).not.toHaveProperty("usageLimitResetAt");
     expect((yield* service.listThreads(makeScope(), {})).threads[0]?.status).toBe("completed");
     // Clear both fields using an older shell shape, as older peers still send it.
     const {

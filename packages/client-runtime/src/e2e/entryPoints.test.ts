@@ -427,7 +427,8 @@ describe("environmentFetch (§8.3, §6.6)", () => {
           duplex: "half",
         } as RequestInit),
       ).rejects.toBeInstanceOf(EnvironmentFetchError);
-      expect(f.seen).toHaveLength(1);
+      // The other side reads the request in its own time.
+      await vi.waitFor(() => expect(f.seen).toHaveLength(1));
     } finally {
       f.close();
     }

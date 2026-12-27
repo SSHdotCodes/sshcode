@@ -9,6 +9,7 @@ import * as ServerSecretStore from "../../../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../../../config.ts";
 import * as DebugLog from "../../../debug/DebugLog.ts";
 import * as DirectEndpoints from "../../../environment/DirectEndpoints.ts";
+import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as Testkit from "../../McpToolAccess.testkit.ts";
@@ -98,6 +99,37 @@ it.effect("registers debug_log for agents and binds every action to the caller t
         Layer.provideMerge(McpServer.McpServer.layer),
         Layer.provide(service),
         Layer.provide(Testkit.liveThreadsLayer),
+      ),
+    ),
+  ),
+);
+
+it.effect("refuses debug_log in a linked chat", () =>
+  Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const started = yield* server
+      .callTool({ name: "debug_log", arguments: { action: "start" } })
+      .pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+        Effect.provideService(McpSchema.McpServerClient, client),
+      );
+    expect(started.isError).toBe(true);
+    expect(JSON.stringify(started)).toContain("linked chat");
+  }).pipe(
+    Effect.provide(
+      McpHttpServer.toolkitRegistration(DebugToolkit, DebugHandlers.layer).pipe(
+        Layer.provideMerge(McpServer.McpServer.layer),
+        Layer.provide(service),
+        Layer.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: (id) =>
+              Effect.succeed({
+                ...Testkit.liveThreadShell(id),
+                threadLink: Testkit.testThreadLink(id),
+              }),
+            mayHaveThreadLink: () => Effect.succeed(true),
+          }),
+        ),
       ),
     ),
   ),

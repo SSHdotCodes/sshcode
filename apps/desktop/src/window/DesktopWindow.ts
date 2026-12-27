@@ -34,6 +34,7 @@ import {
   QUIT_SHORTCUT_CHANNEL,
   SNAP_SHOT_EVENT_CHANNEL,
   TRACKPAD_SCROLL_END_CHANNEL,
+  WINDOW_FOCUS_CHANNEL,
   WINDOW_FULLSCREEN_STATE_CHANNEL,
 } from "../ipc/channels.ts";
 import { PASSKEY_BRIDGE_ARGUMENT } from "../preview/GuestProtocol.ts";
@@ -693,7 +694,10 @@ export const make = Effect.gen(function* () {
       }
       clearDevelopmentLoadRetry();
       developmentLoadRetryIndex = 0;
-      if (input.role === "main") window.setTitle(environment.displayName);
+      if (input.role === "main") {
+        window.setTitle(environment.displayName);
+        window.webContents.send(WINDOW_FOCUS_CHANNEL, window.isFocused());
+      }
       if (environment.platform === "darwin") syncMacosWindowButtons(window);
     });
     window.webContents.on(
@@ -978,7 +982,14 @@ export const make = Effect.gen(function* () {
       event.preventDefault();
       window.setTitle(environment.displayName);
     });
-    window.on("focus", () => chatWindows.mainFocused());
+    // While a webview owns focus the page gets no DOM events on a window switch.
+    window.on("focus", () => {
+      window.webContents.send(WINDOW_FOCUS_CHANNEL, true);
+      chatWindows.mainFocused();
+    });
+    window.on("blur", () => {
+      if (!window.webContents.isDestroyed()) window.webContents.send(WINDOW_FOCUS_CHANNEL, false);
+    });
     window.on("resize", scheduleBoundsPersist);
     window.on("move", scheduleBoundsPersist);
     window.on("maximize", scheduleBoundsPersist);
@@ -1000,6 +1011,20 @@ export const make = Effect.gen(function* () {
       window.setFullScreen(false);
     });
     window.on("show", () => chatWindows.mainPutAway(false));
+    if (environment.platform === "darwin") {
+      window.on("hide", () => {
+        // Electron 44 can keep a hidden guest drawing at display speed. Refresh
+        // the host after the native hide finishes. A recording, picture-in-picture
+        // or an agent capture owns the window while throttling is off.
+        setImmediate(() => {
+          if (window.isDestroyed() || window.isVisible()) return;
+          const contents = window.webContents;
+          if (contents.isDestroyed() || !contents.getBackgroundThrottling()) return;
+          contents.setBackgroundThrottling(false);
+          contents.setBackgroundThrottling(true);
+        });
+      });
+    }
 
     window.on("closed", () => {
       clearBoundsPersist();

@@ -80,7 +80,13 @@ Applications and choose Replace. Your chats and settings are kept.
 
 Where SSHCode keeps things
 --------------------------
-Chats and settings: ~/.sshcode
-App data:           ~/Library/Application Support/sshcode-shared
+Chats and settings:    ~/.sshcode
+Projects made by name: ~/.sshcode/projects
+Files of other chats:  ~/.sshcode/scratch
+App data:              ~/Library/Application Support/sshcode-shared
 
-To remove SSHCode, quit it and delete the app and both folders.
+To remove SSHCode, quit it and move the app to the Trash. Your chats,
+projects and settings stay in the folders above.
+
+Careful: ~/.sshcode can hold whole projects and files your agents made.
+Copy what you want to keep before you delete it.

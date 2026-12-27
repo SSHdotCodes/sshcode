@@ -73,13 +73,14 @@ const makeFileRevisions = (dependencies: FileRevisionsDependencies) => {
    * remote's own spelling.
    */
   const fileRevisionsKey = (project: SupportedProject, ref: PullRequestRef) =>
-    [
+    JSON.stringify([
       refEpoch({ ...ref, host: project.host, repository: project.repository }),
       fileRevisionsEpoch(),
       ref.projectId,
+      project.host,
       project.repository.trim().toLowerCase(),
       ref.number,
-    ].join(" ");
+    ]);
 
   /**
    * `paths` are what was asked about, and are held as answered for whether the host had a version

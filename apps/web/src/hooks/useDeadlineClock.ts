@@ -1,11 +1,12 @@
 import { useLayoutEffect, useState } from "react";
+import { atWallTime } from "../lib/atWallTime";
 
-/** Sample wall time when a deadline changes or expires, including after a throttled timer. */
+/** Sample wall time when a deadline changes or expires, including after sleep or a throttled timer. */
 export function useDeadlineClock(deadlines: ReadonlyArray<number>): number {
   const [now, setNow] = useState(Date.now);
   useLayoutEffect(() => {
     if (deadlines.length === 0) return;
-    let timer: number | undefined;
+    let cancel: (() => void) | undefined;
     const sample = () => {
       const current = Date.now();
       setNow(current);
@@ -13,12 +14,10 @@ export function useDeadlineClock(deadlines: ReadonlyArray<number>): number {
       for (const deadline of deadlines) {
         if (deadline > current && deadline < next) next = deadline;
       }
-      if (Number.isFinite(next)) {
-        timer = window.setTimeout(sample, Math.min(next - current, 2_147_483_647));
-      }
+      cancel = Number.isFinite(next) ? atWallTime(next, sample) : undefined;
     };
     sample();
-    return () => window.clearTimeout(timer);
+    return () => cancel?.();
   }, [deadlines]);
   return now;
 }

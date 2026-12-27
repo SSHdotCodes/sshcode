@@ -1,9 +1,13 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Server ownership and CLI startup use a synchronous PID check.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import packageJson from "../package.json" with { type: "json" };
 import type * as ServerConfig from "./config.ts";
@@ -133,14 +137,37 @@ export const clearPersistedServerRuntimeState = (path: string) =>
  * EPERM means it exists but belongs to another user, which still counts as
  * alive.
  */
-export const isProcessAlive = (pid: number): boolean => {
+export const isProcessAlive = (
+  pid: number,
+  platform = HostProcess.Platform.defaultValue(),
+): boolean => {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
     return error instanceof Error && "code" in error && error.code === "EPERM";
   }
+  // A zombie keeps its PID until its parent collects it. Only reject a known
+  // dead process: an unavailable state probe must not let a second owner in.
+  try {
+    if (platform === "linux") {
+      const stat = NodeFS.readFileSync(`/proc/${pid}/stat`, "utf8");
+      // Field two is parenthesized and can itself contain spaces and ')'.
+      const state = stat[stat.lastIndexOf(")") + 2];
+      return state !== "Z" && state !== "X";
+    }
+    if (platform === "darwin") {
+      const state = NodeChildProcess.execFileSync("/bin/ps", ["-p", String(pid), "-o", "stat="], {
+        encoding: "utf8",
+        timeout: 2000,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      return !state.trimStart().startsWith("Z");
+    }
+  } catch {
+    return true;
+  }
+  return true;
 };
 
 export const readPersistedServerRuntimeState = (path: string) =>

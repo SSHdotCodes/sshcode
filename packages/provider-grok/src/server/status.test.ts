@@ -54,6 +54,7 @@ it.layer(NodeServices.layer)("Grok status", (it) => {
         { ...process.env, XAI_API_KEY: "" },
       );
       expect(snapshot.status).toBe("ready");
+      expect(snapshot.showInteractionModeToggle).toBe(true);
       expect(snapshot.auth).toMatchObject({ status: "authenticated", type: "cached_token" });
       expect(snapshot.models.map((model) => model.slug)).toEqual(["grok-4.7"]);
     }),

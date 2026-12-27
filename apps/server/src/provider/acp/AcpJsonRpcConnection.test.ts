@@ -37,14 +37,6 @@ const mockRuntimeOptions = {
 } satisfies AcpSessionRuntime.AcpSessionRuntimeOptions;
 
 // The spawner extends the real process environment, so the test must set it there.
-const setProcessEnv = (name: string, value: string) => {
-  const previous = process.env[name];
-  process.env[name] = value;
-  return () => {
-    if (previous === undefined) delete process.env[name];
-    else process.env[name] = previous;
-  };
-};
 
 const isPromptStarted = (event: AcpSessionRuntime.AcpSessionRequestLogEvent) =>
   event.method === "session/prompt" && event.status === "started";

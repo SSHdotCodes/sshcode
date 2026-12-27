@@ -3,10 +3,14 @@ import { MspError, type ProcessExit, type SendUserTurnOptions } from "@muse-code
 import {
   MUSE_DEFAULT_MODEL,
   ProviderDriverKind,
+  OrchestrationV2ProviderGoal,
+  OrchestrationV2ProviderGoalStatus,
+  type MessageId,
   type ModelSelection,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ExecutionNode,
+  type OrchestrationV2Notification,
   type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
@@ -67,6 +71,7 @@ import {
   MuseCompactResult,
   MuseContextUsage,
   MuseDelta,
+  MuseGoalChanged,
   MuseItemEvent,
   MuseSessionResult,
   MuseStoredOutputPage,
@@ -88,6 +93,7 @@ import {
   museApprovalMode,
   musePermissionProfile,
   museReadableParams,
+  museVerbatimPath,
   museWorkspaceRoot,
   type createMuseSdkHost,
   type MuseSdkHost,
@@ -99,6 +105,12 @@ import {
 } from "@t3tools/provider-core/server/attachmentPrompt";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import {
+  carriesOnAfterFailure,
+  describeGoal,
+  goalStoppedByFailure,
+  parseGoalCommand,
+} from "@t3tools/provider-core/server/goalCommand";
 import {
   backgroundWorkNotification,
   type BackgroundWorkReport,
@@ -272,9 +284,22 @@ export interface MuseAdapterV2Options {
 interface ActiveTurn {
   readonly input: ProviderAdapter.ProviderAdapterV2TurnInput;
   providerTurn: OrchestrationV2ProviderTurn;
-  readonly nativeId: string;
+  /** The native turn this run opened with. Its items keep their ids across a goal's rounds. */
+  readonly firstNativeId: string;
+  nativeId: string;
   /** Turns Muse started on its own while this run was active, which this run shows. */
   readonly joined: Set<string>;
+  /**
+   * Words sent into this run that Muse has not read yet, by the id they were sent with. Muse
+   * reads them at its next model call, or makes a turn under that id if there is none.
+   */
+  readonly steers: Map<string, { readonly messageId?: MessageId; readonly rules: boolean }>;
+  /** The native turns of a goal that ended in this run before `nativeId`. */
+  readonly rounds: Set<string>;
+  /** What the goal's ended rounds used. */
+  roundsUsage?: OrchestrationV2ProviderTurn["turnTokenUsage"];
+  /** Set while the run waits for Muse's next turn, until that starts or the run ends. */
+  hold?: Deferred.Deferred<void>;
   readonly items: Map<string, MuseItem>;
   readonly dispatchedOutputs: Map<string, unknown>;
   readonly ordinals: Map<string, number>;
@@ -331,11 +356,40 @@ const nativeRef = (nativeId: string) => ({
   strength: "strong" as const,
 });
 const recordSchema = Schema.Record(Schema.String, Schema.Unknown);
+/**
+ * Muse starts a goal's next round, or a turn for words it had not read, within milliseconds.
+ * A round that comes later, as the model asked for a break, gets a run of its own.
+ */
+const NEXT_TURN_GRACE = "2 seconds";
+interface GoalCall {
+  readonly method: "goal/set" | "goal/resume";
+  readonly params: Record<string, unknown>;
+  /** Words that go with it. */
+  readonly text?: string;
+}
+const GOAL_CONTINUES: OrchestrationV2Notification = {
+  source: { kind: "system" },
+  outcome: "updated",
+  summary: "Goal continues",
+};
+const isGoalStatus = Schema.is(OrchestrationV2ProviderGoalStatus);
+const sameGoal = Schema.toEquivalence(Schema.NullOr(OrchestrationV2ProviderGoal));
+const museGoal = (
+  reported: typeof MuseGoalChanged.Type.goal,
+): OrchestrationV2ProviderGoal | null => {
+  const objective = reported?.objective.trim();
+  if (!reported || !objective) return null;
+  return { objective, status: isGoalStatus(reported.status) ? reported.status : "paused" };
+};
+/** Muse pauses the goal of a session it closes, and of one that broke off. */
+const goalAfterClose = (thread: OrchestrationV2ProviderThread | undefined) =>
+  thread?.goal?.status === "active" ? { goal: { ...thread.goal, status: "paused" as const } } : {};
 // Notifications that only add detail. A malformed one is skipped instead of ending the session.
 const INFORMATIONAL_NOTIFICATIONS = new Set([
   "session/contextUsage",
   "session/tokenUsage",
   "session/todoListChanged",
+  "session/goalChanged",
   "turn/retryScheduled",
   "turn/modelRetryScheduled",
 ]);
@@ -464,6 +518,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       const commands = yield* Semaphore.make(1);
       const eventPermit = yield* Semaphore.make(1);
       let host: MuseSdkHost;
+      let hostUnit: string | undefined;
       let hostEpoch = 0;
       let closed = false;
       let broken = false;
@@ -490,6 +545,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       const agentTitles = new Map<string, string>();
       // Background work that finished since the last turn, reported to the turn Muse starts for it.
       const finishedBackground: Array<BackgroundWorkReport> = [];
+      // Words of a stopped run that Muse would not give back. They must not start it again.
+      const stoppedSteers = new Set<string>();
       // Muse has no developer prompt channel, so T3's instructions ride a user turn.
       // Whether the session holds them: undefined until a turn reads the thread's record.
       let instructionsHeld: boolean | undefined;
@@ -504,15 +561,18 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       let lastUsedTokens: number | undefined;
       // Readings count once this runtime started a turn; resume and setup report nothing new.
       let trustedReadings = false;
-      const withInstructionRecord = (
+      // The folder Muse works in on its own: that of the last prompt, or the one it began in.
+      let promptFolder: string | undefined;
+      const withNativeMetadata = (
         candidate: OrchestrationV2ProviderThread,
-      ): OrchestrationV2ProviderThread =>
-        instructionRecord === undefined
-          ? candidate
-          : {
-              ...candidate,
-              nativeMetadata: { ...candidate.nativeMetadata, museInstructions: instructionRecord },
-            };
+      ): OrchestrationV2ProviderThread => ({
+        ...candidate,
+        nativeMetadata: {
+          ...candidate.nativeMetadata,
+          ...(instructionRecord === undefined ? {} : { museInstructions: instructionRecord }),
+          ...(promptFolder === undefined ? {} : { museFolder: promptFolder }),
+        },
+      });
       /** The next prompt resends everything; the caller publishes the thread. */
       const markInstructionsCompacted = () => {
         compactions++;
@@ -596,7 +656,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         sessionScoped = false,
       ) {
         if (!thread) return;
-        thread = withInstructionRecord({ ...thread, ...patch, updatedAt: yield* DateTime.now });
+        thread = withNativeMetadata({ ...thread, ...patch, updatedAt: yield* DateTime.now });
         yield* emit({
           type: "provider_thread.updated",
           driver: MUSE_PROVIDER,
@@ -617,7 +677,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         });
       });
       const itemIdentity = (turn: ActiveTurn, nativeId: string) =>
-        `${options.instanceId}:${turn.input.providerThread.id}:${turn.nativeId}:${nativeId}`;
+        `${options.instanceId}:${turn.input.providerThread.id}:${turn.firstNativeId}:${nativeId}`;
       const baseItem = (turn: ActiveTurn, nativeId: string, time: DateTime.Utc) => {
         if (!turn.ordinals.has(nativeId)) turn.ordinals.set(nativeId, turn.nextOrdinal++);
         if (!turn.started.has(nativeId)) turn.started.set(nativeId, time);
@@ -1264,6 +1324,28 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           while (turn.lastEventAt === quietSince) yield* Effect.sleep(4_000);
         }
       });
+      const reportSteer = (
+        turn: ActiveTurn,
+        messageId: MessageId | undefined,
+        status: "pending" | "completed" | "cancelled",
+        unconfirmed = false,
+      ) =>
+        messageId === undefined
+          ? Effect.void
+          : emit({
+              type: "steer.updated",
+              driver: MUSE_PROVIDER,
+              threadId: turn.input.threadId,
+              runId: turn.input.runId,
+              messageId,
+              status,
+              ...(unconfirmed ? { unconfirmed: true as const } : {}),
+            });
+      const endHold = (turn: ActiveTurn) => {
+        const hold = turn.hold;
+        delete turn.hold;
+        return hold === undefined ? Effect.void : Deferred.succeed(hold, undefined);
+      };
       const finish = Effect.fnUntraced(function* (
         turn: ActiveTurn,
         status: "completed" | "cancelled" | "interrupted" | "failed",
@@ -1298,6 +1380,12 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             yield* publishItem(turn, item, item.status === "inProgress" ? status : undefined);
         }
         turn.dirty.clear();
+        // Muse still reads these, in a turn of its own. One that died never does, and the chat
+        // sends them again.
+        if (disposition === "reusable")
+          for (const { messageId } of turn.steers.values())
+            yield* reportSteer(turn, messageId, "completed", true);
+        turn.steers.clear();
         if (status !== "failed") yield* emitRetry(turn, status);
         // A workflow child's request is runless and keeps waiting after the turn ends.
         for (const entry of pending.values())
@@ -1312,7 +1400,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         });
         yield* updateThread({
           status: disposition === "broken" ? "error" : "idle",
-          ...(!turn.compact && status === "completed"
+          ...(disposition === "broken" ? goalAfterClose(thread) : {}),
+          ...(!turn.compact && turn.providerTurn.nativeTurnRef !== null && status === "completed"
             ? { nativeConversationHeadRef: nativeRef(turn.nativeId) }
             : {}),
         });
@@ -1359,7 +1448,26 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             threadDisposition: disposition,
           });
         }
+        yield* endHold(turn);
         yield* Deferred.succeed(turn.done, undefined);
+      });
+      /** Ends a run that waited for Muse's next turn. */
+      const finishHeld = (turn: ActiveTurn) =>
+        finish(turn, turn.interruptRequested ? "interrupted" : "completed");
+      const finishIfStillHeld = (turn: ActiveTurn, hold: Deferred.Deferred<void>) =>
+        eventPermit.withPermits(1)(
+          Effect.suspend(() => (turn.hold === hold ? finishHeld(turn) : Effect.void)),
+        );
+      /** The rounds of a goal are one run, and so are a turn and the words Muse read after it. */
+      const holdForNextTurn = Effect.fnUntraced(function* (turn: ActiveTurn) {
+        const hold = yield* Deferred.make<void>();
+        turn.hold = hold;
+        turn.roundsUsage = turn.providerTurn.turnTokenUsage;
+        yield* Effect.sleep(NEXT_TURN_GRACE).pipe(
+          Effect.raceFirst(Deferred.await(hold)),
+          Effect.andThen(finishIfStillHeld(turn, hold)),
+          Effect.forkIn(scope),
+        );
       });
       const failHost = Effect.fnUntraced(function* (cause: unknown) {
         if (closed || broken) return;
@@ -1375,7 +1483,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               : "Muse transport failed.";
         if (active) yield* finish(active, "failed", detail, "broken");
         else {
-          yield* updateThread({ status: "error" });
+          yield* updateThread({ status: "error", ...goalAfterClose(thread) }, true);
           yield* updateSession("error", detail);
         }
         yield* settleObservedChildren("failed");
@@ -1385,7 +1493,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         yield* Effect.tryPromise(() => failed.close()).pipe(Effect.ignore, Effect.forkIn(scope));
       });
       const owns = (turn: ActiveTurn, turnId: string) =>
-        turnId === turn.nativeId || turn.joined.has(turnId);
+        turnId === turn.nativeId || turn.joined.has(turnId) || turn.rounds.has(turnId);
       /** Sends T3's decision for a pending approval to Muse. */
       const decideApproval = Effect.fnUntraced(function* (
         entry: PendingRequest,
@@ -1639,6 +1747,13 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           }
           return;
         }
+        if (method === "session/goalChanged") {
+          const goal = museGoal((yield* decode(MuseGoalChanged, params)).goal);
+          if (!sameGoal(goal, thread?.goal ?? null)) yield* updateThread({ goal }, !active);
+          if (active?.hold && !active.steers.size && goal?.status !== "active")
+            yield* finishHeld(active);
+          return;
+        }
         const itemEvent = ["item/started", "item/updated", "item/completed"].includes(method)
           ? (yield* decode(MuseItemEvent, params)).item
           : undefined;
@@ -1658,7 +1773,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         }
         if (itemEvent) {
           const owner = observedChildren.get(itemEvent.itemId);
-          if (owner && owner !== active && itemEvent.turnId === owner.nativeId) {
+          // A report joined to a user turn can start work that outlives both.
+          if (owner && owner !== active && itemEvent.turnId && owns(owner, itemEvent.turnId)) {
             const previous = owner.items.get(itemEvent.itemId);
             if (!previous || itemEvent.revision > previous.revision) {
               owner.items.set(itemEvent.itemId, itemEvent);
@@ -1671,6 +1787,24 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         // or after it, so it skips turn routing.
         if (params.subagentOrigin !== undefined && method.startsWith("approval/"))
           return yield* handleRequestEvent(method, params, undefined);
+        // Muse may consume a steer inline, or confirm its removal without ever starting it.
+        if (itemEvent?.kind === "userMessage" && itemEvent.commandId !== undefined)
+          stoppedSteers.delete(itemEvent.commandId);
+        if (
+          (method === "turn/unqueued" || method === "turn/completed") &&
+          typeof params.turnId === "string"
+        )
+          stoppedSteers.delete(params.turnId);
+        if (
+          method === "turn/started" &&
+          typeof params.turnId === "string" &&
+          stoppedSteers.delete(params.turnId)
+        )
+          // The message stays in the conversation for the next turn to read.
+          return void (yield* request("turn/interrupt", { turnId: params.turnId }).pipe(
+            Effect.ignore,
+            Effect.forkIn(scope),
+          ));
         // Muse starts a turn on its own when a workflow finishes, to report its result.
         // During a run, that run shows it. Otherwise hold it and ask the orchestrator for
         // a run; that run takes the held events, unless a user turn takes them first.
@@ -1680,7 +1814,12 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           params.turnId !== active?.nativeId &&
           params.turnId !== wake?.nativeId
         ) {
-          if (active && !active.compact) {
+          if (active?.hold) {
+            active.rounds.add(active.nativeId);
+            active.nativeId = params.turnId;
+            finishedBackground.length = 0;
+            yield* endHold(active);
+          } else if (active && !active.compact) {
             active.joined.add(params.turnId);
             // This run shows the report, so no later one names that work again.
             finishedBackground.length = 0;
@@ -1693,7 +1832,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               events: [],
             };
             wake = held;
-            const notification = backgroundWorkNotification(finishedBackground.splice(0));
+            const notification =
+              backgroundWorkNotification(finishedBackground.splice(0)) ??
+              (thread?.goal?.status === "active" ? GOAL_CONTINUES : null);
             if (thread?.appThreadId && options.continuationRequests)
               yield* options.continuationRequests.offer({
                 threadId: thread.appThreadId,
@@ -1724,6 +1865,12 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         // Muse reporting on the turn proves it took the prompt, even before `turn/start` answers.
         if (params.turnId === turn.nativeId || itemEvent?.turnId === turn.nativeId)
           yield* markPromptAccepted(turn);
+        const steerId = itemEvent?.kind === "userMessage" ? itemEvent.commandId : undefined;
+        const read = steerId === undefined ? undefined : turn.steers.get(steerId);
+        if (steerId !== undefined && read) {
+          turn.steers.delete(steerId);
+          yield* reportSteer(turn, read.messageId, "completed");
+        }
         turn.lastEventAt = yield* Clock.currentTimeMillis;
         if (
           turn.retry !== undefined &&
@@ -1782,6 +1929,21 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             }
             if (item === previous) return;
             turn.items.set(item.itemId, item);
+            if (
+              field === "text" &&
+              delta.delta &&
+              (item.kind === "agentMessage" || item.kind === "reasoning")
+            ) {
+              const before = previous.text ?? "";
+              const paragraph =
+                delta.delta.includes("\n\n") ||
+                (delta.delta.startsWith("\n") && before.endsWith("\n"));
+              if (!before || (paragraph && !before.includes("\n\n"))) {
+                turn.dirty.delete(item.itemId);
+                yield* publishItem(turn, item);
+                break;
+              }
+            }
             turn.dirty.add(item.itemId);
             if (!turn.flushScheduled) {
               turn.flushScheduled = true;
@@ -1799,6 +1961,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             if (result.turnId !== turn.nativeId) break;
             if (result.usage) {
               const usage = result.usage;
+              const earlier = turn.roundsUsage;
               turn.providerTurn = {
                 ...turn.providerTurn,
                 turnTokenUsage: {
@@ -1806,12 +1969,18 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                   usageStatus: "complete",
                   hasSubagents: [...turn.items.values()].some((item) => item.kind === "subagent"),
                   inputTokens: turn.providerTurn.turnTokenUsage?.inputTokens ?? usage.inputTokens,
-                  outputTokens: usage.outputTokens,
-                  cachedInputTokens: usage.cacheReadTokens ?? usage.cachedTokens,
-                  reasoningTokens: usage.reasoningTokens,
-                  ...(usage.cacheWriteTokens === undefined
+                  outputTokens: (earlier?.outputTokens ?? 0) + usage.outputTokens,
+                  cachedInputTokens:
+                    (earlier?.cachedInputTokens ?? 0) +
+                    (usage.cacheReadTokens ?? usage.cachedTokens),
+                  reasoningTokens: (earlier?.reasoningTokens ?? 0) + usage.reasoningTokens,
+                  ...(usage.cacheWriteTokens === undefined &&
+                  earlier?.cacheCreationTokens === undefined
                     ? {}
-                    : { cacheCreationTokens: usage.cacheWriteTokens }),
+                    : {
+                        cacheCreationTokens:
+                          (earlier?.cacheCreationTokens ?? 0) + (usage.cacheWriteTokens ?? 0),
+                      }),
                 },
               };
             }
@@ -1823,6 +1992,12 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                     ? "interrupted"
                     : "cancelled"
                   : "failed";
+            if (
+              status === "completed" &&
+              !turn.interruptRequested &&
+              (turn.steers.size > 0 || thread?.goal?.status === "active")
+            )
+              return yield* holdForNextTurn(turn);
             yield* finish(
               turn,
               status,
@@ -1889,7 +2064,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             const steps: ReadonlyArray<OrchestrationV2PlanStep> = todo.items
               .filter((item) => item.text.trim() && item.status !== "cancelled")
               .map((item, index) => ({
-                id: `${turn.nativeId}:todo:${index}`,
+                id: `${turn.firstNativeId}:todo:${index}`,
                 text: item.text.trim(),
                 status:
                   item.status === "completed"
@@ -2053,7 +2228,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         // Observe raw exit before acquisition: inherited stdout can also block startup cleanup.
         yield* Deferred.await(processExited).pipe(
           Effect.flatMap((exit) => {
-            agentWasKilled = exit.signal === "SIGKILL";
+            agentWasKilled = exit.signal === "SIGKILL" && !closed && !broken && epoch === hostEpoch;
             return stopScope;
           }),
           Effect.forkIn(scope),
@@ -2100,6 +2275,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           { interruptible: true },
         ).pipe(Effect.provideService(Scope.Scope, scope));
         host = created;
+        hostUnit = scopeUnit;
         created.connection.onNotification((notification) => {
           Queue.offerUnsafe(inbox, {
             type: "notification",
@@ -2199,7 +2375,10 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         let missingNativeSession = false;
         return yield* Effect.gen(function* () {
           nativeSessionId = requestedId ?? host.connection.mintCommandId();
-          const mcpSession = yield* mcpSessions.read(args.threadId);
+          const mcpSession = yield* McpProviderSession.withCommandsOnFirstUse(
+            yield* mcpSessions.read(args.threadId),
+            { cwd: args.runtimePolicy.cwd ?? process.cwd(), environment: chatEnvironment },
+          );
           if (mcpSession && !host.initializeResult.grantedCapabilities.includes("sessionMcp"))
             return yield* protocolError(
               "Update Muse Code to a version that supports session MCP servers",
@@ -2273,16 +2452,21 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           // A resumed session keeps the model it last ran with; the next turn
           // switches it when the selection differs.
           const createdAt = yield* DateTime.now;
+          if (requestedId)
+            promptFolder =
+              existing?.nativeMetadata?.museFolder ?? result.session.workspaceRoot ?? undefined;
           if (!requestedId) {
             // A new conversation holds nothing; the record keeps a later turn from adopting it.
             instructionRecord = { sessionId: nativeSessionId };
             instructionsHeld = false;
+            promptFolder = workspaceRoot;
           } else if (existing?.nativeMetadata?.museInstructions?.compacted === true)
             // The stored size predates that compaction; the next reading starts a new baseline.
             lastUsedTokens = 0;
           thread = existing
             ? {
                 ...existing,
+                ...goalAfterClose(existing),
                 providerSessionId: input.providerSessionId,
                 nativeThreadRef: nativeRef(result.session.sessionId),
                 status: "idle",
@@ -2309,7 +2493,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 createdAt,
                 updatedAt: createdAt,
               };
-          thread = withInstructionRecord(thread);
+          thread = withNativeMetadata(thread);
           session = {
             ...session,
             model: result.session.modelId ?? (requestedId ? null : (startModel ?? null)),
@@ -2483,6 +2667,122 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             yield* updateThread({}, active !== turn);
           }),
         );
+      const steer = Effect.fnUntraced(function* (
+        turn: ActiveTurn,
+        parts: ReadonlyArray<unknown>,
+        options: {
+          readonly messageId?: MessageId;
+          readonly instructions?: InstructionsToSend;
+        } = {},
+      ) {
+        const { messageId, instructions } = options;
+        const commandId = host.connection.mintCommandId();
+        turn.steers.set(commandId, {
+          ...(messageId === undefined ? {} : { messageId }),
+          rules: instructions !== undefined,
+        });
+        const input = [
+          ...(instructions ? [{ type: "text", text: instructions.text }] : []),
+          ...parts,
+        ];
+        const result = yield* request(
+          "turn/steer",
+          { expectedTurnId: turn.nativeId, input },
+          true,
+          commandId,
+        ).pipe(
+          Effect.flatMap((value) => decode(MuseTurnStartResult, value)),
+          Effect.onError(() => Effect.sync(() => turn.steers.delete(commandId))),
+        );
+        if (!owns(turn, result.turnId))
+          return yield* protocolError("Muse steering targeted a different turn");
+        if (instructions) yield* recordInstructionDelivery(instructions, turn);
+        yield* eventPermit.withPermits(1)(
+          // Muse can have read it before it answered.
+          Effect.suspend(() =>
+            turn.steers.has(commandId) ? reportSteer(turn, messageId, "pending") : Effect.void,
+          ),
+        );
+      });
+      /** Takes back what a stopped run has not read, so that Muse does not go on with it. */
+      const dropSteers = Effect.fnUntraced(function* (turn: ActiveTurn) {
+        // A queued turn can start before the first unqueue answers. Arm all of them now
+        // so a later refusal never puts an already settled command back in the set.
+        for (const id of turn.steers.keys()) stoppedSteers.add(id);
+        for (const [id, { messageId, rules }] of turn.steers) {
+          const dropped = yield* request("turn/unqueue", { turnId: id }).pipe(
+            Effect.as(true),
+            Effect.orElseSucceed(() => false),
+          );
+          if (dropped) stoppedSteers.delete(id);
+          // Between turns there is no inline read left to wait for. A refused steer
+          // stays in stoppedSteers to catch a late start, just as after finish().
+          else if (!turn.hold) continue;
+          if (turn.steers.delete(id)) {
+            if (dropped && rules) markInstructionsCompacted();
+            yield* reportSteer(turn, messageId, dropped ? "cancelled" : "completed", !dropped);
+          }
+        }
+      });
+      /** What a `/goal` message asks for: an answer that starts no work, or a goal call that does. */
+      const goalCommand = Effect.fnUntraced(function* (
+        message: ProviderAdapter.ProviderAdapterV2TurnMessage,
+      ): Effect.fn.Return<
+        { readonly answer: string } | GoalCall | undefined,
+        ProviderAdapter.ProviderAdapterV2Error
+      > {
+        const goal = thread?.goal ?? null;
+        const command = message.attachments.length ? null : parseGoalCommand(message.text);
+        if (command?.type === "show") return { answer: describeGoal(goal) };
+        // A goal call during a turn can end up in Muse's log in an order that Muse itself
+        // cannot read, and then the chat never opens again. So they go to an idle Muse only.
+        if (wake !== undefined)
+          return command === null
+            ? undefined
+            : { answer: "Muse Code is still working. Send this again when it is done." };
+        // A goal call names no folder: Muse works where the last prompt sent it.
+        const blocked =
+          museVerbatimPath(promptFolder ?? workspaceRoot) !== museVerbatimPath(workspaceRoot)
+            ? "This chat works in another folder now. Send Muse Code any message first, then the goal."
+            : undefined;
+        const startWork = (call: GoalCall) => (blocked === undefined ? call : { answer: blocked });
+        if (command === null)
+          return blocked === undefined &&
+            carriesOnAfterFailure(message.messageId) &&
+            goalStoppedByFailure(goal)
+            ? { method: "goal/resume", params: {}, text: message.text }
+            : undefined;
+        if (command.type === "set")
+          return startWork({ method: "goal/set", params: { objective: command.objective } });
+        if (goal === null) return { answer: describeGoal(goal) };
+        if (command.type === "clear" || (command.type === "pause" && goal.status === "active")) {
+          const clear = command.type === "clear";
+          const result = yield* Effect.result(request(clear ? "goal/clear" : "goal/pause", {}));
+          if (result._tag === "Failure") {
+            const { payload } = result.failure;
+            const reason =
+              payload instanceof MspError && payload.kind === "commandRejected"
+                ? (payload.data.reason ?? payload.message)
+                : undefined;
+            // Muse sends no goalChanged for a missing goal or a pause on an inactive goal.
+            if (reason !== "missing_goal" && (clear || reason !== "invalid_goal_state"))
+              return yield* result.failure;
+            const next = reason === "missing_goal" ? null : { ...goal, status: "paused" as const };
+            yield* eventPermit.withPermits(1)(
+              Effect.suspend(() =>
+                thread?.goal === goal ? updateThread({ goal: next }, true) : Effect.void,
+              ),
+            );
+            if (!clear && next === null) return { answer: describeGoal(null) };
+          }
+          return {
+            answer: clear ? "Goal cleared." : "Goal paused. Send /goal resume to continue.",
+          };
+        }
+        return command.type === "pause" || goal.status === "active" || goal.status === "complete"
+          ? { answer: describeGoal(goal) }
+          : startWork({ method: "goal/resume", params: {} });
+      });
       const start = Effect.fnUntraced(function* (
         turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
         compact = false,
@@ -2508,14 +2808,16 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           turnInput.message.createdBy === "agent" &&
           turnInput.message.creationSource === "provider";
         const adopted = continuation ? wake : undefined;
-        const selection = continuation
-          ? undefined
-          : yield* selectionEffort(turnInput.modelSelection);
+        const goal = compact || continuation ? undefined : yield* goalCommand(turnInput.message);
+        const answer = goal && "answer" in goal ? goal.answer : undefined;
+        const goalCall = goal && "method" in goal ? goal : undefined;
+        const promptless = continuation || answer !== undefined;
+        const selection = promptless ? undefined : yield* selectionEffort(turnInput.modelSelection);
         let effort: string | undefined;
-        const parts = compact || continuation ? [] : yield* prompt(turnInput.message);
-        const targetModel = continuation
-          ? undefined
-          : yield* resolveModel(turnInput.modelSelection);
+        const text = goalCall ? goalCall.text : turnInput.message.text;
+        const parts =
+          compact || promptless || text === undefined ? [] : yield* prompt(turnInput.message);
+        const targetModel = promptless ? undefined : yield* resolveModel(turnInput.modelSelection);
         if (targetModel && session.model !== targetModel) {
           yield* request("session/setModel", {
             model: { modelId: targetModel, providerId: "meta" },
@@ -2567,22 +2869,28 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           providerThreadId: turnInput.providerThread.id,
           nodeId: turnInput.rootNodeId,
           runAttemptId: turnInput.attemptId,
-          nativeTurnRef: compact
-            ? { ...nativeRef(nativeId), strength: "weak" }
-            : nativeRef(nativeId),
+          nativeTurnRef:
+            answer !== undefined
+              ? null
+              : compact
+                ? { ...nativeRef(nativeId), strength: "weak" }
+                : nativeRef(nativeId),
           ordinal: turnInput.providerTurnOrdinal,
           status: "running",
           // Until Muse takes the prompt it is not in the conversation; a refused start
           // stays this way even if its later updates never reach the store.
-          ...(compact || continuation ? {} : { promptDropped: true as const }),
+          ...(compact || promptless ? {} : { promptDropped: true as const }),
           startedAt,
           completedAt: null,
         };
         const turn: ActiveTurn = {
           input: turnInput,
           providerTurn,
+          firstNativeId: nativeId,
           nativeId,
           joined: new Set(),
+          steers: new Map(),
+          rounds: new Set(),
           items: new Map(),
           dispatchedOutputs: new Map(),
           ordinals: new Map(),
@@ -2596,7 +2904,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           compact,
           lastEventAt: DateTime.toEpochMillis(startedAt),
         };
-        const built = compact || continuation ? undefined : yield* instructionText(turnInput);
+        const built = compact || promptless ? undefined : yield* instructionText(turnInput);
         const recordBefore = instructionRecord;
         let instructions: InstructionsToSend | undefined;
         yield* Effect.gen(function* () {
@@ -2605,7 +2913,11 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           // Marked before asking: whatever `session/compact` does, the next prompt resends.
           if (compact) markInstructionsCompacted();
           trustedReadings = true;
-          thread = withInstructionRecord(turnInput.providerThread);
+          thread = withNativeMetadata({
+            ...turnInput.providerThread,
+            // The last goal Muse reported may not be stored yet.
+            ...(thread?.goal === undefined ? {} : { goal: thread.goal }),
+          });
           active = turn;
           yield* emit({
             type: "provider_turn.updated",
@@ -2634,6 +2946,16 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             });
             reportedEfforts.add(notice);
           }
+          if (answer !== undefined) {
+            yield* publishItem(turn, {
+              itemId: "goal",
+              kind: "agentMessage",
+              revision: 1,
+              status: "completed",
+              text: answer,
+            });
+            return yield* finish(turn, "completed");
+          }
           // A user turn takes a held Muse turn: Muse runs it first, so this run shows it
           // (and its approvals), and the continuation asked for it is no longer needed.
           const held = wake;
@@ -2648,7 +2970,12 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             Effect.raceFirst(Deferred.await(turn.done)),
             Effect.forkIn(scope),
           );
-        if (continuation) return;
+        if (promptless) return;
+        const requireOwnTurn = Effect.fnUntraced(function* (turnId: string) {
+          if (turnId === nativeId) return;
+          yield* eventPermit.withPermits(1)(failHost(new Error("Muse admitted an unowned turn")));
+          return yield* protocolError("Muse admitted the turn under an unexpected identity");
+        });
         yield* Effect.gen(function* () {
           if (compact) {
             const result = yield* request("session/compact", {}, true, nativeId).pipe(
@@ -2661,6 +2988,25 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             else if (result.status !== "accepted")
               return yield* protocolError(
                 `Muse returned an unsupported compaction status: ${result.status}`,
+              );
+          } else if (goalCall) {
+            const result = yield* request(goalCall.method, goalCall.params, true, nativeId).pipe(
+              Effect.mapError((error) =>
+                error.payload instanceof MspError && error.payload.kind === "methodNotFound"
+                  ? protocolError(
+                      "This version of Muse Code has no goals. Update Muse Code.",
+                      error,
+                    )
+                  : error,
+              ),
+              Effect.flatMap((value) => decode(MuseTurnStartResult, value)),
+            );
+            yield* requireOwnTurn(result.turnId);
+            yield* eventPermit.withPermits(1)(markPromptAccepted(turn));
+            // A round that ended already leaves T3's rules to the next prompt.
+            if (instructions || parts.length)
+              yield* steer(turn, parts, instructions ? { instructions } : {}).pipe(
+                Effect.ignore({ log: true }),
               );
           } else {
             const result = yield* request(
@@ -2680,12 +3026,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               true,
               nativeId,
             ).pipe(Effect.flatMap((value) => decode(MuseTurnStartResult, value)));
-            if (result.turnId !== nativeId) {
-              yield* eventPermit.withPermits(1)(
-                failHost(new Error("Muse admitted an unowned turn")),
-              );
-              return yield* protocolError("Muse admitted the turn under an unexpected identity");
-            }
+            yield* requireOwnTurn(result.turnId);
+            promptFolder = workspaceRoot;
             yield* eventPermit.withPermits(1)(markPromptAccepted(turn));
             // Admitted: the text is in the conversation. `commands` keeps turn starts in
             // order, so no older prompt can settle after this one.
@@ -2762,6 +3104,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         events: Stream.fromQueue(events),
         // Workflows, subagents and commands run in this session's own `muse` host.
         backgroundTasksEndWithProcess: true,
+        scopeUnit: Effect.sync(() => hostUnit),
         backgroundJobs: Effect.sync(() => {
           const jobs = Array.from(observedChildren, ([id, owner]) => {
             const start = owner.started.get(id);
@@ -2772,7 +3115,11 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         }),
         // A running workflow or a held Muse turn keeps the host: idle release must wait.
         hasPendingBackgroundWork: Effect.sync(
-          () => observedChildren.size > 0 || wake !== undefined,
+          () =>
+            observedChildren.size > 0 ||
+            wake !== undefined ||
+            // Muse goes on by itself after a break.
+            thread?.goal?.status === "active",
         ),
         ensureThread: (args) =>
           register(args).pipe(
@@ -2822,8 +3169,11 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         steerTurn: (args) =>
           Effect.gen(function* () {
             const turn = active;
+            // Between two turns of a run there is nothing to steer yet.
+            if (turn?.hold) yield* Deferred.await(turn.hold);
             if (
               !turn ||
+              turn !== active ||
               turn.providerTurn.id !== args.providerTurnId ||
               !validateThread(args.providerThread) ||
               turn.compact
@@ -2838,16 +3188,10 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             const instructions = yield* eventPermit.withPermits(1)(
               decideInstructions(turn.input, built),
             );
-            const result = yield* request("turn/steer", {
-              expectedTurnId: turn.nativeId,
-              input: [
-                ...(instructions ? [{ type: "text", text: instructions.text }] : []),
-                ...parts,
-              ],
-            }).pipe(Effect.flatMap((value) => decode(MuseTurnStartResult, value)));
-            if (result.turnId !== turn.nativeId)
-              return yield* protocolError("Muse steering targeted a different turn");
-            if (instructions) yield* recordInstructionDelivery(instructions, turn);
+            yield* steer(turn, parts, {
+              messageId: args.message.messageId,
+              ...(instructions ? { instructions } : {}),
+            });
           }).pipe(
             commands.withPermits(1),
             Effect.mapError((cause) =>
@@ -2877,8 +3221,20 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             if (!turn && !directStop)
               return yield* protocolError("This Muse turn is no longer active");
             const stopHost = turn?.compact || (directStop && hasBackground);
-            if (turn) turn.interruptRequested = true;
-            if (turn && !turn.compact) {
+            if (turn) {
+              turn.interruptRequested = true;
+              yield* dropSteers(turn);
+            }
+            if (turn?.hold) {
+              // Nothing runs at this moment: without its goal and words Muse starts no turn,
+              // unless one began just now, which is then stopped like any other.
+              const { hold } = turn;
+              if (thread?.goal?.status === "active")
+                yield* request("goal/pause", {}).pipe(Effect.ignore);
+              else yield* finishIfStillHeld(turn, hold);
+              yield* Deferred.await(hold);
+            }
+            if (turn && turn === active && !turn.compact) {
               // Muse runs joined turns first. Notify each owner before closing the host.
               for (const joined of turn.joined)
                 yield* request("turn/interrupt", { turnId: joined }).pipe(Effect.ignore);
@@ -2961,13 +3317,13 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               const long = parsed.filter(({ text }) => text.length > MUSE_FREE_TEXT_LIMIT);
               // The whole text goes first, so it is there when the answer lets the turn go on.
               if (long.length && entry.longAnswersSent === undefined && active)
-                entry.longAnswersSent = yield* request("turn/steer", {
-                  expectedTurnId: active.nativeId,
-                  input: long.map(({ question, text }) => ({
+                entry.longAnswersSent = yield* steer(
+                  active,
+                  long.map(({ question, text }) => ({
                     type: "text",
                     text: `My full answer to "${question.question}":\n${text}`,
                   })),
-                }).pipe(
+                ).pipe(
                   Effect.as(true),
                   Effect.orElseSucceed(() => false),
                 );

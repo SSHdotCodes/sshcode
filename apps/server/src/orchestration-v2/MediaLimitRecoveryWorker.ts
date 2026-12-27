@@ -14,6 +14,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
+import { isSlashCommand } from "@t3tools/provider-core/server/orchestrationInstructions";
 import {
   ANTIGRAVITY_MEDIA_LIMIT_CODE,
   antigravityMediaLimitReply,
@@ -78,7 +79,7 @@ export function isExplicitUserRequest(message: OrchestrationV2ConversationMessag
     message.senderThreadId === undefined &&
     message.senderLabel === undefined &&
     message.linkedPeer === undefined &&
-    !message.text.trimStart().startsWith("/")
+    !isSlashCommand(message.text)
   );
 }
 
@@ -293,7 +294,7 @@ export const makeSweep = Effect.gen(function* () {
 
   return Effect.fn("MediaLimitRecoveryWorker.sweep")(function* () {
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    if (nowMs - lastSweepMs < SWEEP_INTERVAL_MS) return;
+    if (!Scheduler.intervalPassed(lastSweepMs, nowMs, SWEEP_INTERVAL_MS)) return;
     lastSweepMs = nowMs;
     for (const [threadId, atMs] of recovered) {
       if (nowMs - atMs >= RECOVERY_WINDOW_MS) recovered.delete(threadId);

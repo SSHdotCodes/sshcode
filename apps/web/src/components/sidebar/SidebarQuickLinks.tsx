@@ -6,6 +6,7 @@ import { useOverviewEnabled } from "../../hooks/useOverview";
 import { cn } from "../../lib/utils";
 import { HarnessMascot } from "../HarnessMascot";
 import { useSidebar } from "../ui/sidebar";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { useWorkflowsBeta } from "../workflows/workflowsBeta";
 
 /**
@@ -70,7 +71,7 @@ function QuickLink({
   labelClassName: string;
 }) {
   const { isMobile, setOpenMobile } = useSidebar();
-  return (
+  const link = (
     <Link
       to={to}
       data-active={isActive}
@@ -88,5 +89,11 @@ function QuickLink({
       {icon}
       <span className={cn("truncate", labelClassName)}>{label}</span>
     </Link>
+  );
+  return (
+    <Tooltip>
+      <TooltipTrigger render={link} />
+      <TooltipPopup>{label}</TooltipPopup>
+    </Tooltip>
   );
 }

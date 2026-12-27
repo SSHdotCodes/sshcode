@@ -166,6 +166,7 @@ export const BotOperation = Schema.Union([
     target: ModelSelection,
     personality: Schema.optionalKey(Schema.String),
     permissions: Schema.optionalKey(BotPermissionsPatch),
+    clientRequestId: ClientRequestId,
   }),
   Schema.Struct({
     type: Schema.Literal("update"),
@@ -183,6 +184,7 @@ export const BotOperation = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("memory"),
     botId: Schema.String,
+    expectedText: Schema.optionalKey(Schema.String),
     add: Schema.optionalKey(Schema.String),
     replace: Schema.optionalKey(Schema.Struct({ id: Schema.String, text: Schema.String })),
     remove: Schema.optionalKey(Schema.String),

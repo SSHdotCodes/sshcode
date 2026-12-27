@@ -120,6 +120,18 @@ afterEach(() => {
 });
 
 describe("useProjectScriptSettings in a browser client", () => {
+  it("keeps the shortcut when only the command changes", async () => {
+    const { submit } = renderSettings(lintBinding);
+    const { keybinding: _unchanged, ...rest } = input(null);
+    await act(async () => {
+      const result = await submit(lint.id, { ...rest, command: "vp lint src" });
+      expect(result._tag).toBe("Success");
+    });
+    expect(commands.updateSettings).toHaveBeenCalledOnce();
+    expect(commands.removeKeybinding).not.toHaveBeenCalled();
+    expect(commands.upsertKeybinding).not.toHaveBeenCalled();
+  });
+
   it("saves a recorded action shortcut", async () => {
     const { submit } = renderSettings([]);
 

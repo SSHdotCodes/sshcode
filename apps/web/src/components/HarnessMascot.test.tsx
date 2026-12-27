@@ -57,6 +57,8 @@ class PlayedSheet {
     if (this.since !== null) this.since = performance.now();
   }
   pause() {
+    // Pausing even a cancelled Web Animation puts it back on the document timeline.
+    played.set(this.sheet, this);
     this.at = this.currentTime;
     this.since = null;
     PlayedSheet.running.delete(this);
@@ -129,6 +131,14 @@ afterEach(() => {
 const sprite = () => host.querySelector<HTMLSpanElement>("[data-harness-mascot-sheet]")!;
 const sheet = () => sprite().style.backgroundImage;
 const place = () => played.get(sprite())?.place() ?? sprite().style.transform;
+
+it("releases the animated sheet when a chat leaves the window", async () => {
+  await act(async () => root.render(<HarnessMascot driver="codex" state="working" />));
+  const element = sprite();
+  expect(played.has(element)).toBe(true);
+  act(() => root.render(null));
+  expect(played.has(element)).toBe(false);
+});
 
 it("uses only visible time for idle drift and stops scheduling offscreen", async () => {
   await act(async () => root.render(<HarnessMascot driver="claudeAgent" />));

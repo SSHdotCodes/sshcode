@@ -214,6 +214,34 @@ describe("threadSelectionStore", () => {
       expect(state.selectedThreadKeys.has(THREAD_E)).toBe(true);
     });
 
+    it("gets shorter or turns around, and keeps threads picked one by one", () => {
+      const store = useThreadSelectionStore.getState();
+      const rangeTo = (threadKey: ThreadId, ordered: readonly ThreadId[] = ORDERED) => {
+        store.rangeSelectTo(threadKey, ordered);
+        return [...useThreadSelectionStore.getState().selectedThreadKeys].toSorted();
+      };
+      store.setAnchor(THREAD_B);
+      expect(rangeTo(THREAD_E)).toEqual([THREAD_B, THREAD_C, THREAD_D, THREAD_E]);
+      expect(rangeTo(THREAD_C)).toEqual([THREAD_B, THREAD_C]);
+      expect(rangeTo(THREAD_A)).toEqual([THREAD_A, THREAD_B]);
+
+      store.clearSelection();
+      store.toggleThread(THREAD_D);
+      store.toggleThread(THREAD_B);
+      expect(rangeTo(THREAD_E)).toEqual([THREAD_B, THREAD_C, THREAD_D, THREAD_E]);
+      // E left the list while it was selected.
+      expect(rangeTo(THREAD_C, [THREAD_A, THREAD_B, THREAD_C, THREAD_D])).toEqual([
+        THREAD_B,
+        THREAD_C,
+        THREAD_D,
+      ]);
+
+      // A range somewhere else starts anew and leaves this one alone.
+      store.toggleThread(THREAD_E);
+      expect(rangeTo(THREAD_D)).toEqual([THREAD_B, THREAD_C, THREAD_D, THREAD_E]);
+      expect(rangeTo(THREAD_E)).toEqual([THREAD_B, THREAD_C, THREAD_D, THREAD_E]);
+    });
+
     it("falls back to toggle when anchor is not in the ordered list", () => {
       const store = useThreadSelectionStore.getState();
       store.toggleThread(THREAD_A); // anchor = A

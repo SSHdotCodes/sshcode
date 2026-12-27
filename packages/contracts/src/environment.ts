@@ -191,6 +191,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
       version-skew contract as environmentThemes. */
   usageLimitSources: Schema.optionalKey(Schema.Boolean),
   usageContributors: Schema.optionalKey(Schema.Boolean),
+  /** The server can sum up a year for Wrapped. */
+  wrapped: Schema.optionalKey(Schema.Boolean),
   threadCatchUp: Schema.optionalKey(Schema.Boolean),
   terminalHandoff: Schema.optionalKey(Schema.Boolean),
   claudeRemoteControl: Schema.optionalKey(Schema.Boolean),

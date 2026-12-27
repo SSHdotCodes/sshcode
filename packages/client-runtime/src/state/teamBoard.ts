@@ -22,6 +22,7 @@ import {
   createEnvironmentRpcCommand,
   createEnvironmentRpcSubscriptionAtomFamily,
 } from "./runtime.ts";
+import { sameData } from "./sameData.ts";
 import { makeSendOnce } from "./sendOnce.ts";
 
 export function createTeamBoardAtoms<R, E>(runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>) {
@@ -76,6 +77,18 @@ export type TeamBoardMember = TeamBoardSubagent &
     OrchestrationV2Subagent,
     "driver" | "providerInstanceId" | "model" | "modelSelection" | "childThreadId" | "status"
   >;
+const boardMember = (agent: TeamBoardMember): TeamBoardMember => ({
+  id: agent.id,
+  origin: agent.origin,
+  title: agent.title,
+  driver: agent.driver,
+  providerInstanceId: agent.providerInstanceId,
+  model: agent.model,
+  childThreadId: agent.childThreadId,
+  status: agent.status,
+  ...(agent.remote === undefined ? {} : { remote: agent.remote }),
+  ...(agent.modelSelection === undefined ? {} : { modelSelection: agent.modelSelection }),
+});
 export type TeamBoardPostTarget = {
   readonly environmentId: EnvironmentId;
   readonly input: TeamBoardPostInput;
@@ -318,8 +331,9 @@ export function createTeamBoardViewAtoms(options: {
   const membersFamily = Atom.family((scoped: string) =>
     Atom.make((get): ReadonlyArray<TeamBoardMember> => {
       const own = get(options.subagentsAtom(parseThreadKey(scoped))) ?? EMPTY_SUBAGENTS;
-      return fixture ? fixture.members(own) : own;
-    }),
+      // Without the rest of the records, a progress line of one subagent changes nothing here.
+      return fixture ? fixture.members(own) : own.map(boardMember);
+    }).pipe(Atom.withEquality(sameData)),
   );
   const detailsFamily = Atom.family((scoped: string) =>
     Atom.make((get) => {
@@ -358,6 +372,18 @@ export function createTeamBoardViewAtoms(options: {
      * for. Writing an `olderCursor` fetches the next page; closing the list forgets them.
      */
     historyListAtom: (ref: ScopedThreadRef) => historyListFamily(threadKey(ref)),
+    /** A phone can open before its stored read marks are accessible. */
+    restoreSeenAtom: Atom.writable(
+      () => null,
+      (ctx, raw: string) => {
+        const local = ctx.get(seenState);
+        let restored = decodeSeen(raw);
+        for (const [key, value] of Object.entries(local))
+          restored = rememberSeen(restored, key, value);
+        ctx.set(seenState, restored);
+        if (Object.keys(local).length) options.seenStorage?.write(JSON.stringify(restored));
+      },
+    ),
     /** The newest post id this client has opened, per environment and lead chat. */
     seenAtom: (ref: ScopedThreadRef) => seenFamily(threadKey(ref)),
     /** How many files each member holds now, for the roster; live frames carry no presence. */

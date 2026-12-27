@@ -18,10 +18,12 @@ import {
   type TerminalRestartInput,
   ProviderDriverKind,
   ProviderInstanceId,
+  retainedTerminalHistory,
   ServerSettingsError,
   TerminalProviderInstanceNotFoundError,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { TERMINAL_SIZE_MARK, terminalModesAfter } from "@t3tools/shared/terminalModes";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Data from "effect/Data";
 import * as Clock from "effect/Clock";
@@ -77,6 +79,8 @@ const encodeUnknownJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.
 class WaitForConditionError extends Data.TaggedError("WaitForConditionError")<{
   readonly message: string;
 }> {}
+
+const initialSize = "\x1b]7770;100;24\x07";
 
 class FakePtyProcess implements PtyAdapter.PtyProcess {
   readonly writes: string[] = [];
@@ -473,6 +477,43 @@ it("preserves retained lines as older storage is compacted", () => {
   }
 });
 
+it("keeps the complete size at every byte cut in saved history", () => {
+  const narrow = "\x1b]7770;34;18\x07";
+  for (let cap = 4; cap <= 4 + narrow.length; cap++) {
+    const history = new TerminalManager.BoundedTerminalHistory(
+      5,
+      initialSize + "past" + narrow + "last",
+      cap,
+    );
+    const saved = history.takeUnsaved().text;
+    expect(saved.endsWith(narrow + "last")).toBe(true);
+    const restored = new TerminalManager.BoundedTerminalHistory(5, saved, cap);
+    expect(restored.transcript()).toBe(saved);
+  }
+});
+
+it("replayTail matches full replay trimming across chunks, modes, and pending sequences", () => {
+  const fullTrim = (full: string, maxBytes: number) => {
+    const kept = retainedTerminalHistory(full, maxBytes);
+    if (kept.length === full.length) return full;
+    const dropped = full.slice(0, full.length - kept.length);
+    return terminalModesAfter(dropped) + kept;
+  };
+
+  // Multi-chunk buffer with earlier terminal modes, dropped prefix modes, multibyte chars, and trailing ESC.
+  const history = new TerminalManager.BoundedTerminalHistory(5_000, "", 200_000);
+  history.append(initialSize + "\u001b[?1049h\u001b[?2004h");
+  for (let index = 0; index < 12; index += 1) {
+    history.append(`chunk-${index}-` + "a".repeat(20_000) + "😀名\n");
+  }
+  const full = history.replay();
+  for (const trailing of ["", "\u001b[?1000"]) {
+    for (const budget of [0, 16, 128, 4_096, 65_536, 500_000]) {
+      expect(history.replayTail(budget, trailing)).toBe(fullTrim(full + trailing, budget));
+    }
+  }
+});
+
 it.layer(
   Layer.merge(NodeServices.layer, ProcessRunner.layer.pipe(Layer.provide(NodeServices.layer))),
   { excludeTestServices: true },
@@ -663,7 +704,7 @@ it.layer(
       expect(yield* read).toBeNull();
       yield* manager.open(openInput());
       ptyAdapter.processes[0]!.emitData("older new");
-      expect(yield* read).toBe(" new");
+      expect(yield* read).toBe(initialSize + " new");
       yield* manager.close({ threadId: "thread-1" });
       expect(yield* read).toBeNull();
     }),
@@ -1013,6 +1054,373 @@ it.layer(
     }),
   );
 
+  it.effect(
+    "orders each successful size change before even synchronous redraws in live output and history",
+    () =>
+      Effect.gen(function* () {
+        const { manager, ptyAdapter } = yield* createManager();
+        const target = openInput();
+        const output = yield* Queue.unbounded<string>();
+        const stop = yield* manager.attachStream(target, (event) =>
+          event.type === "snapshot" || event.type === "output"
+            ? Queue.offer(
+                output,
+                event.type === "output" ? event.data : event.snapshot.history,
+              ).pipe(Effect.asVoid)
+            : Effect.void,
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(stop));
+        expect(yield* Queue.take(output)).toBe(initialSize);
+        const pty = ptyAdapter.processes[0]!;
+        const resize = pty.resize.bind(pty);
+        pty.resize = (cols, rows) => {
+          resize(cols, rows);
+          pty.emitData("redraw");
+        };
+        pty.emitData("before");
+        pty.resizeFailure = new Error("resize failed");
+        yield* Effect.flip(manager.resize({ ...target, cols: 99, rows: 24 }));
+        pty.resizeFailure = undefined;
+        yield* manager.resize({ ...target, cols: 25, rows: 24 });
+        yield* manager.resize({ ...target, cols: 25, rows: 24 });
+        const mark = "\x1b]7770;25;24\x07";
+        const wide = "\x1b]7770;100;30\x07";
+        const tall = "\x1b]7770;100;32\x07";
+        const opened = yield* manager.open({ ...target, rows: 30 });
+        const history = initialSize + "before" + mark + "redraw" + wide + "redraw";
+        expect(opened.history).toBe(history);
+        const attached = yield* Deferred.make<string>();
+        const unsubscribe = yield* manager.attachStream({ ...target, rows: 32 }, (event) =>
+          event.type === "snapshot"
+            ? Deferred.succeed(attached, event.snapshot.history).pipe(Effect.asVoid)
+            : Effect.void,
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
+        expect(yield* Deferred.await(attached)).toBe(history + tall + "redraw");
+        for (const expected of ["before", mark, "redraw", wide, "redraw", tall, "redraw"])
+          expect(yield* Queue.take(output)).toBe(expected);
+        expect(pty.resizeCalls).toEqual([
+          { cols: 25, rows: 24 },
+          { cols: 100, rows: 30 },
+          { cols: 100, rows: 32 },
+        ]);
+        yield* manager.clear(target);
+        expect(yield* manager.current(target, (s) => s?.history)).toBe(tall);
+        expect((yield* manager.restart(restartInput())).history).toBe(initialSize);
+      }),
+  );
+
+  it.effect("only the server puts size marks in output, snapshots and saved history", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter, getEvents, logsDir } = yield* createManager(500);
+      const target = openInput();
+      yield* manager.open(target);
+      const process = ptyAdapter.processes[0]!;
+      const spoof = "\x1b]7770;1000;500\x07";
+      const other = "\x1b]777;notify;ok\x07\x1b[32m界🙂\x1b[0m";
+      const harmless = (text: string) => text.replaceAll("\x1b]7770;", "\x1b]7771;");
+      let expected = "";
+      const live = Effect.map(getEvents, (events) =>
+        events.map((e) => (e.type === "output" ? e.data : "")).join(""),
+      );
+      for (let cut = 0; cut <= spoof.length; cut++) {
+        process.emitData(other + spoof.slice(0, cut));
+        const waits = cut < "\x1b]7770;".length;
+        const shown = expected + other + (waits ? "" : harmless(spoof.slice(0, cut)));
+        expect(yield* live).toBe(shown);
+        expect(yield* manager.current(target, (s) => s?.history)).toBe(initialSize + shown);
+        process.emitData(spoof.slice(cut) + "after");
+        expected += other + harmless(spoof) + "after";
+        expect(yield* live).toBe(expected);
+      }
+      // Taking out the inner mark would leave the outer one.
+      for (const nested of [
+        "\x1b]7770;40;\x1b]7770;2;2\x0710\x07",
+        "\x1b\x1b]7770;]7770;3;3\x07",
+        "\x1b]7770\x1b]7770;;4;4\x07",
+      ]) {
+        for (let cut = 0; cut <= nested.length; cut++) {
+          process.emitData(nested.slice(0, cut));
+          process.emitData(nested.slice(cut));
+          expected += harmless(nested);
+        }
+        for (const ch of nested) process.emitData(ch);
+        expected += harmless(nested);
+      }
+      expect(yield* live).toBe(expected);
+      expect(TERMINAL_SIZE_MARK.test(expected)).toBe(false);
+      yield* manager.close(target);
+      expect(yield* readFileString(yield* historyLogPath(logsDir))).toBe(initialSize + expected);
+    }),
+  );
+
+  it.effect(
+    "never lets stripped queries join program output into a forged size mark in history or secondary live streams",
+    () =>
+      Effect.gen(function* () {
+        const { manager, ptyAdapter, logsDir } = yield* createManager(500);
+        const target = openInput();
+        yield* manager.open(target);
+        const process = ptyAdapter.processes[0]!;
+        const secondary: string[] = [];
+        const closePrimary = yield* manager.attachStream(target, () => Effect.void);
+        const closeSecondary = yield* manager.attachStream(target, (event) =>
+          Effect.sync(() => {
+            if (event.type === "output") secondary.push(event.data);
+          }),
+        );
+
+        const attacks = [
+          "\x1b]7770\x1b[6n;1000;500\x07",
+          "\x1b]77\x1b[5n70\x1b[c;1000;500\x07",
+          "\x1b]\x1b]10;?\x077770;1000;500\x07",
+          "\x1b]7770\x1bP$qm\x1b\\;1000;500\x07",
+        ];
+        for (const attack of attacks) {
+          process.emitData(attack);
+          for (let cut = 1; cut < attack.length; cut++) {
+            process.emitData(attack.slice(0, cut));
+            process.emitData(attack.slice(cut));
+          }
+          for (const ch of attack) process.emitData(ch);
+        }
+
+        // Real server resize interleaved with a split forged prefix must survive intact.
+        process.emitData("\x1b]7770\x1b[6n");
+        yield* manager.resize({ ...target, cols: 40, rows: 12 });
+        process.emitData(";1000;500\x07plain");
+
+        const history = yield* manager.current(target, (s) => s?.history ?? "");
+        const secondaryOut = secondary.join("");
+        const allSizeMarks = (text: string) =>
+          [...text.matchAll(new RegExp(TERMINAL_SIZE_MARK.source, "g"))].map((m) => m[0]);
+
+        expect(allSizeMarks(history)).toEqual([initialSize, "\x1b]7770;40;12\x07"]);
+        expect(allSizeMarks(secondaryOut)).toEqual(["\x1b]7770;40;12\x07"]);
+        expect(history.endsWith("plain")).toBe(true);
+
+        // Ordinary output stays byte-for-byte identical.
+        const ordinary = "plain line\r\n\x1b[32mgreen\x1b[0m 界🙂 \x1b]777;notify;ok\x07";
+        const beforeOrdinary = yield* manager.current(target, (s) => s?.history ?? "");
+        process.emitData(ordinary);
+        expect(yield* manager.current(target, (s) => s?.history ?? "")).toBe(
+          beforeOrdinary + ordinary,
+        );
+
+        closeSecondary();
+        closePrimary();
+        yield* manager.close(target);
+        const saved = yield* readFileString(yield* historyLogPath(logsDir));
+        expect(allSizeMarks(saved)).toEqual([initialSize, "\x1b]7770;40;12\x07"]);
+      }),
+  );
+
+  it.effect("puts a size mark before the control that cuts an unfinished one short", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter, getEvents } = yield* createManager();
+      const target = openInput();
+      yield* manager.open(target);
+      const process = ptyAdapter.processes[0]!;
+      let expected = "";
+      let cols = 40;
+      for (const next of ["\x1b[32mgreen\x1b[0m", "\x9b32mgreen", "\x18plain", "\x1aplain"]) {
+        process.emitData("text\x1b[31");
+        yield* manager.resize({ ...target, cols, rows: 24 });
+        process.emitData(next);
+        expected += `text\x1b[31\x1b]7770;${cols++};24\x07${next}`;
+        expect((yield* getEvents).map((e) => (e.type === "output" ? e.data : "")).join("")).toBe(
+          expected,
+        );
+        expect(yield* manager.current(target, (s) => s?.history)).toBe(initialSize + expected);
+      }
+    }),
+  );
+
+  it.effect("finishes a split control before a size mark in live output and replay", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter, getEvents } = yield* createManager();
+      const target = openInput();
+      yield* manager.open(target);
+      const process = ptyAdapter.processes[0]!;
+      let cols = 40;
+      let live = "";
+      let replay = initialSize;
+      for (const control of [
+        "\x1b[31m",
+        "\x1b]8;;link\x1b\\",
+        "\x1b[6n",
+        "\x1bP$q m\x1b\\",
+        "\x1b(B",
+      ]) {
+        // ESC ] alone can still be a private mark. The next byte rules it out.
+        const cut = control.startsWith("\x1b]") ? 3 : 2;
+        process.emitData("before" + control.slice(0, cut));
+        expect((yield* getEvents).at(-1)).toMatchObject({
+          type: "output",
+          data: "before" + control.slice(0, cut),
+        });
+        yield* manager.resize({ ...target, cols, rows: 24 });
+        for (const byte of control.slice(cut, -1)) process.emitData(byte);
+        process.emitData(control.at(-1) + "text");
+        const mark = `\x1b]7770;${cols++};24\x07`;
+        live += "before" + control + mark + "text";
+        const query = control === "\x1b[6n" || control.startsWith("\x1bP");
+        replay += "before" + (query ? "" : control) + mark + "text";
+        expect((yield* getEvents).map((e) => (e.type === "output" ? e.data : "")).join("")).toBe(
+          live,
+        );
+        expect(yield* manager.current(target, (s) => s?.history)).toBe(replay);
+      }
+    }),
+  );
+
+  it.effect(
+    "only one writable viewer answers a live query, even after the last resize came from a closed window",
+    () =>
+      Effect.gen(function* () {
+        const { manager, ptyAdapter } = yield* createManager();
+        const target = openInput();
+        const { threadId, terminalId } = target;
+        const phone: string[] = [];
+        const window: string[] = [];
+        const record = (chunks: string[]) => (event: TerminalAttachStreamEvent) =>
+          Effect.sync(() => {
+            if (event.type === "output") chunks.push(event.data);
+          });
+        const stop = yield* manager.attachStream(
+          { ...target, fallbackReplies: true },
+          record(phone),
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(stop));
+        const observe = yield* manager.observeStream({ threadId, terminalId }, () => Effect.void);
+        yield* Effect.addFinalizer(() => Effect.sync(observe));
+        const process = ptyAdapter.processes[0]!;
+        const ask = "\x1b[6n\x1b[c\x1b[>c\x1b[?25$p\x1b[?u\x1b[>q";
+        const colors = "\x1b]11;?\x07";
+        const draw = "left\x1b[24Gright";
+        process.emitData(ask + colors);
+        expect(phone.join("")).toBe(ask + colors);
+        const closeWindow = yield* manager.attachStream({ threadId, terminalId }, record(window));
+        phone.length = 0;
+        process.emitData(draw + ask + colors + draw);
+        expect(window.join("")).toBe(draw + ask + colors + draw);
+        // Web Ghostty doesn't answer color requests. The native terminal does.
+        expect(phone.join("")).toBe(draw + colors + draw);
+        phone.length = 0;
+        process.emitData("\x1b[6");
+        yield* manager.resize({ threadId, terminalId, cols: 120, rows: 30 });
+        process.emitData("n" + draw + ask + colors);
+        expect(phone.join("")).toBe("\x1b[6\x18\x1b]7770;120;30\x07" + draw + colors);
+        closeWindow();
+        phone.length = 0;
+        process.emitData(ask + colors);
+        expect(phone.join("")).toBe(ask + colors);
+      }),
+  );
+
+  it.effect("of two windows on one terminal, the one opened last answers a program", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter } = yield* createManager();
+      const target = openInput();
+      const shown = [[], []] as [string[], string[]];
+      const open = (chunks: string[]) =>
+        manager.attachStream(target, (event) =>
+          Effect.sync(() => {
+            if (event.type === "output") chunks.push(event.data);
+          }),
+        );
+      const closeFirst = yield* open(shown[0]);
+      yield* Effect.addFinalizer(() => Effect.sync(closeFirst));
+      const closeSecond = yield* open(shown[1]);
+      const process = ptyAdapter.processes[0]!;
+      process.emitData("one\x1b[6ntwo");
+      expect(shown.map((chunks) => chunks.join(""))).toEqual(["onetwo", "one\x1b[6ntwo"]);
+      closeSecond();
+      process.emitData("\x1b[6n");
+      expect(shown[0].join("")).toBe("onetwo\x1b[6n");
+    }),
+  );
+
+  it.effect.each([false, true])(
+    "keeps the phone answering through a query absorbed by the other viewer's snapshot (fallback %s)",
+    (fallbackReplies) =>
+      Effect.gen(function* () {
+        const { manager, ptyAdapter } = yield* createManager();
+        const target = openInput();
+        const phone: string[] = [];
+        const stop = yield* manager.attachStream({ ...target, fallbackReplies: true }, (event) =>
+          Effect.sync(() => {
+            if (event.type === "output") phone.push(event.data);
+          }),
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(stop));
+        const process = ptyAdapter.processes[0]!;
+        process.resize = () => process.emitData("\x1b[6n");
+        const other: string[] = [];
+        const close = yield* manager.attachStream(
+          { ...target, cols: 110, fallbackReplies },
+          (event) =>
+            Effect.sync(() => {
+              if (event.type === "output") other.push(event.data);
+            }),
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(close));
+        expect(phone.join("").split("\x1b[6n")).toHaveLength(2);
+        expect(other.join("")).not.toContain("\x1b[6n");
+        process.emitData("\x1b[6n");
+        expect(phone.join("").split("\x1b[6n")).toHaveLength(2);
+        expect(other.join("").split("\x1b[6n")).toHaveLength(2);
+      }),
+  );
+
+  it.effect("a phone reconnecting alone receives the resize query as live output once", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter } = yield* createManager();
+      const target = openInput();
+      yield* manager.open(target);
+      const process = ptyAdapter.processes[0]!;
+      process.emitData("old\x1b[6n");
+      process.resize = () => process.emitData("new\x1b[6n");
+      const chunks: string[] = [];
+      const close = yield* manager.attachStream(
+        { ...target, cols: 110, fallbackReplies: true },
+        (event) =>
+          Effect.sync(() => {
+            if (event.type === "snapshot") chunks.push(event.snapshot.history);
+            if (event.type === "output") chunks.push(event.data);
+          }),
+      );
+      yield* Effect.addFinalizer(() => Effect.sync(close));
+      expect(chunks.join("")).toBe(initialSize + "old\x1b]7770;110;24\x07new\x1b[6n");
+      expect(chunks[0]).not.toContain("\x1b[6n");
+    }),
+  );
+
+  it.effect("rejects a delayed program reply from a replaced shell without dropping input", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter } = yield* createManager();
+      const target = openInput();
+      const first = yield* manager.open(target);
+      const current = yield* manager.restart(restartInput());
+      const data = "\x1b[2;3R";
+      yield* manager.write({ ...target, data, replyToShellId: first.shellId });
+      yield* manager.write({ ...target, data: "x" });
+      yield* manager.write({ ...target, data, replyToShellId: current.shellId });
+      expect(ptyAdapter.processes[1]!.writes).toEqual(["x", data]);
+    }),
+  );
+
+  it.effect("keeps the shell id through reattachment and replaces it on restart", () =>
+    Effect.gen(function* () {
+      const { manager } = yield* createManager();
+      const target = openInput();
+      const first = yield* manager.open(target);
+      expect(first.shellId).toBeTruthy();
+      expect((yield* manager.open(target)).shellId).toBe(first.shellId);
+      expect((yield* manager.restart(restartInput())).shellId).not.toBe(first.shellId);
+    }),
+  );
+
   it.effect("forwards write and resize to active pty process", () =>
     Effect.gen(function* () {
       const { manager, ptyAdapter } = yield* createManager();
@@ -1207,7 +1615,7 @@ it.layer(
       );
       process.emitData("12mcolour");
       stop();
-      expect(seen.join("")).toBe("plain \u001b[38;5;12mcolour");
+      expect(seen.join("")).toBe(initialSize + "plain \u001b[38;5;12mcolour");
     }),
   );
 
@@ -1221,12 +1629,36 @@ it.layer(
         const history = Effect.map(manager.open(openInput()), (terminal) => terminal.history);
         // A terminal ends the title at the next escape, so the history does too.
         process.emitData("\u001b]0;half a title\u001b[31mred\u001b[0m\n");
-        expect(yield* history).toBe("\u001b]0;half a title\u001b[31mred\u001b[0m\n");
+        expect(yield* history).toBe(initialSize + "\u001b]0;half a title\u001b[31mred\u001b[0m\n");
         process.emitData("\u001bPq");
         const lines = Array.from({ length: 2_000 }, (_, line) => `line ${line}\n`);
         for (const line of lines) process.emitData(line);
         yield* manager.close({ threadId: "thread-1" });
         expect(yield* history).toContain(lines.join(""));
+      }),
+  );
+
+  it.effect.each(["\u001b[", "\u009b", "\u001b("])(
+    "bounds a never-ending escape sequence in history (%j)",
+    (prefix) =>
+      Effect.gen(function* () {
+        const { manager, ptyAdapter } = yield* createManager(5, { historyByteLimit: 64 });
+        const output = yield* Queue.unbounded<string>();
+        const stop = yield* manager.subscribe((event) =>
+          event.type === "output" ? Effect.asVoid(Queue.offer(output, event.data)) : Effect.void,
+        );
+        yield* manager.open(openInput());
+        const chunk = (prefix.endsWith("(") ? " " : "1").repeat(5_000);
+        for (const data of [prefix + chunk, chunk]) {
+          ptyAdapter.processes[0]!.emitData(data);
+          expect(yield* Queue.take(output)).toBe(data);
+        }
+        stop();
+        expect(yield* manager.current(openInput(), (snapshot) => snapshot?.history.length)).toBe(
+          initialSize.length + 64,
+        );
+        yield* manager.close({ threadId: "thread-1" });
+        expect((yield* manager.open(openInput())).history).toBe(initialSize + chunk.slice(-64));
       }),
   );
 
@@ -1257,8 +1689,10 @@ it.layer(
       yield* Deferred.succeed(saving.release, undefined);
       yield* Fiber.join(clearing);
       stop();
-      expect(yield* manager.current(terminal, (snapshot) => snapshot?.history)).toBe("after\n");
-      expect(terminalOutputText(client.output)).toBe("after\n");
+      expect(yield* manager.current(terminal, (snapshot) => snapshot?.history)).toBe(
+        initialSize + "after\n",
+      );
+      expect(terminalOutputText(client.output)).toBe(initialSize + "after\n");
     }),
   );
 
@@ -1292,7 +1726,7 @@ it.layer(
       expect(terminal).toMatchObject({
         status: "exited",
         exitCode: 3,
-        history: "\u001b[38;5;12mnew",
+        history: initialSize + "\u001b[38;5;12mnew",
       });
       expect((yield* getEvents).filter((event) => event.type === "output")).toHaveLength(2);
     }),
@@ -1318,7 +1752,7 @@ it.layer(
       );
       yield* fs.writeFileString(yield* historyLogPath(logsDir), "1\n2\n3\n4\n5\n");
       const opened = yield* manager.open(openInput());
-      expect(opened).toMatchObject({ status: "running", history: "3\n4\n5\n" });
+      expect(opened).toMatchObject({ status: "running", history: initialSize + "3\n4\n5\n" });
     }),
   );
 
@@ -1368,7 +1802,7 @@ it.layer(
       );
 
       const snapshot = yield* manager.restart(restartInput());
-      assert.equal(snapshot.history, "");
+      assert.equal(snapshot.history, initialSize);
       assert.equal(snapshot.status, "running");
       expect(ptyAdapter.spawnInputs).toHaveLength(2);
       yield* waitFor(
@@ -1404,7 +1838,7 @@ it.layer(
       expect(ptyAdapter.spawnInputs).toHaveLength(2);
       assert.equal(firstProcess.killed, true);
       assert.equal(reopened.cwd, differentCwd);
-      assert.equal(reopened.history, "");
+      assert.equal(reopened.history, initialSize);
       yield* waitFor(Effect.map(readFileString(logPath), (text) => text === ""));
     }),
   );
@@ -1512,7 +1946,7 @@ it.layer(
       );
       const reopened = yield* manager.open(openInput());
 
-      assert.equal(reopened.history, "");
+      assert.equal(reopened.history, initialSize);
       expect(ptyAdapter.spawnInputs).toHaveLength(2);
       expect(
         yield* historyLogPath(logsDir).pipe(
@@ -2054,7 +2488,7 @@ it.layer(
       process.emitData(" second");
       yield* Queue.take(output);
       yield* TestClock.adjust("50 millis");
-      expect(yield* Queue.take(writes)).toBe("first second");
+      expect(yield* Queue.take(writes)).toBe(initialSize + "first second");
 
       process.emitData(" third");
       yield* Queue.take(output);
@@ -2062,8 +2496,40 @@ it.layer(
       yield* Effect.yieldNow;
       yield* TestClock.adjust("250 millis");
       yield* Fiber.join(close);
-      expect((yield* manager.open(openInput())).history).toBe("first second third");
+      expect((yield* manager.open(openInput())).history).toBe(initialSize + "first second third");
     }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("keeps the last complete history when the disk fills during a rewrite", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { manager, ptyAdapter, logsDir } = yield* createManager().pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          writeFileString: (path, text, options) =>
+            fs.writeFileString(path, text.slice(0, 4), options).pipe(
+              Effect.andThen(
+                Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "Unknown",
+                    module: "FileSystem",
+                    method: "writeFileString",
+                    pathOrDescriptor: path,
+                    description: "ENOSPC",
+                  }),
+                ),
+              ),
+            ),
+        }),
+      );
+      const saved = "build complete\n";
+      yield* fs.writeFileString(yield* historyLogPath(logsDir), saved);
+      yield* manager.open(openInput());
+      ptyAdapter.processes[0]!.emitData("next build\n");
+      yield* manager.close({ threadId: "thread-1" });
+      expect((yield* manager.open(openInput())).history).toBe(initialSize + saved);
+      expect(yield* fs.readDirectory(logsDir)).toHaveLength(1);
+    }),
   );
 
   it.effect("adds only new output to a large history file, and heals after a failed write", () =>
@@ -2072,10 +2538,24 @@ it.layer(
       const writes = yield* Queue.unbounded<string>();
       const output = yield* Queue.unbounded<string>();
       let failNext = false;
+      let replacement = "";
       const trackedFileSystem = FileSystem.FileSystem.of({
         ...fs,
+        // Finish the atomic replacement, including its temporary directory cleanup, before
+        // advancing the clock for the next save.
+        remove: (path, options) =>
+          fs
+            .remove(path, options)
+            .pipe(
+              Effect.tap(() =>
+                options?.recursive ? Queue.offer(writes, replacement) : Effect.void,
+              ),
+            ),
         writeFileString: (path, contents, writeOptions) => {
-          if (!path.endsWith(".log")) return fs.writeFileString(path, contents, writeOptions);
+          if (!path.endsWith(".log")) {
+            replacement = contents;
+            return fs.writeFileString(path, contents, writeOptions);
+          }
           // A full disk can leave part of the text behind.
           const failing = failNext;
           failNext = false;
@@ -2113,12 +2593,12 @@ it.layer(
       let written = 0;
       for (let round = 0; round < 40; round += 1) written += yield* save(1);
       expect(written).toBe(40 * 100);
-      expect(yield* fs.readFileString(logPath)).toBe(all.join(""));
+      expect(yield* fs.readFileString(logPath)).toBe(initialSize + all.join(""));
 
       failNext = true;
       yield* save(1);
       yield* save(1);
-      expect(yield* fs.readFileString(logPath)).toBe(all.slice(-2_000).join(""));
+      expect(yield* fs.readFileString(logPath)).toBe(initialSize + all.slice(-2_000).join(""));
 
       // The file stays within twice the history however long the terminal runs.
       let largest = 0;
@@ -2133,8 +2613,10 @@ it.layer(
       yield* Effect.yieldNow;
       yield* TestClock.adjust("250 millis");
       yield* Fiber.join(close);
-      expect(yield* fs.readFileString(logPath)).toBe(all.slice(-2_000).join(""));
-      expect((yield* manager.open(openInput())).history).toBe(all.slice(-2_000).join(""));
+      expect(yield* fs.readFileString(logPath)).toBe(initialSize + all.slice(-2_000).join(""));
+      expect((yield* manager.open(openInput())).history).toBe(
+        initialSize + all.slice(-2_000).join(""),
+      );
     }).pipe(Effect.provide(TestClock.layer())),
   );
 
@@ -2151,7 +2633,7 @@ it.layer(
 
       const reopened = yield* manager.open(openInput());
       const nonEmptyLines = reopened.history.split("\n").filter((line) => line.length > 0);
-      expect(nonEmptyLines).toEqual(["line2", "line3", "line4"]);
+      expect(nonEmptyLines).toEqual([initialSize + "line2", "line3", "line4"]);
     }),
   );
 
@@ -2170,7 +2652,7 @@ it.layer(
       yield* manager.close({ threadId: "thread-1" });
 
       const reopened = yield* manager.open(openInput());
-      expect(reopened.history).toBe("\nline3-continued\nline4");
+      expect(reopened.history).toBe(initialSize + "\nline3-continued\nline4");
     }),
   );
 
@@ -2192,7 +2674,7 @@ it.layer(
       yield* manager.open(openInput());
       const process = ptyAdapter.processes[0]!;
       process.emitData("\u001b[?1049h\u001b[?2004hone\ntwo\nthree\nfour\n");
-      const modes = "\u001b[?1049h\u001b[?2004h";
+      const modes = initialSize + "\u001b[?1049h\u001b[?2004h";
 
       expect(yield* seenBy()).toBe(`${modes}two\nthree\nfour\n`);
       expect(yield* seenBy(5)).toBe(`${modes}four\n`);
@@ -2202,7 +2684,7 @@ it.layer(
 
       // A new program starts with none.
       yield* manager.restart(restartInput());
-      expect(yield* seenBy()).toBe("");
+      expect(yield* seenBy()).toBe(initialSize);
     }),
   );
 
@@ -2218,7 +2700,7 @@ it.layer(
       const process = ptyAdapter.processes[0]!;
       for (const text of writes) process.emitData(text);
       yield* manager.close({ threadId: "thread-1" });
-      expect(yield* readFileString(yield* historyLogPath(logsDir))).toBe("aa😀\rEND");
+      expect(yield* readFileString(yield* historyLogPath(logsDir))).toBe(initialSize + "aa😀\rEND");
 
       const reopened = yield* manager.open(openInput());
       const events = yield* Ref.get(attachEvents);
@@ -2226,7 +2708,7 @@ it.layer(
         writes,
       );
       const snapshot = events.filter((event) => event.type === "snapshot").at(-1)?.snapshot;
-      expect(snapshot?.history).toBe("aa😀\rEND");
+      expect(snapshot?.history).toBe(initialSize + "aa😀\rEND");
       expect(snapshot?.sequence).toBe(reopened.sequence);
     }),
   );
@@ -2276,13 +2758,13 @@ it.layer(
         yield* fs.writeFileString(sourcePath, "old".repeat(32_768) + "😀\uFEFFnewest\ré");
 
         const snapshot = yield* manager.open(openInput());
-        expect(snapshot.history).toBe("\uFEFFnewest\ré");
+        expect(snapshot.history).toBe(initialSize + "\uFEFFnewest\ré");
         expect(readRequests).toEqual([15, 10, 5]);
         expect(closedReads).toBe(1);
         expect(Buffer.from(yield* fs.readFile(nextPath)).toString()).toBe("\uFEFFnewest\ré");
         if (source === "legacy") expect(yield* fs.exists(sourcePath)).toBe(false);
         yield* manager.close({ threadId: "thread-1" });
-        expect((yield* manager.open(openInput())).history).toBe("\uFEFFnewest\ré");
+        expect((yield* manager.open(openInput())).history).toBe(initialSize + "\uFEFFnewest\ré");
       }),
   );
 
@@ -2299,7 +2781,7 @@ it.layer(
       process.emitData(`n${after}`);
       yield* manager.close({ threadId: "thread-1" });
 
-      expect((yield* manager.open(openInput())).history).toBe(before + after);
+      expect((yield* manager.open(openInput())).history).toBe(initialSize + before + after);
     }),
   );
 
@@ -2326,7 +2808,9 @@ it.layer(
 
       const reopened = yield* manager.open(openInput());
       expect(
-        reopened.history.startsWith("prompt \u001b[32mok\u001b[0m \u001b]4;1;red;2;?\u0007done\n"),
+        reopened.history.startsWith(
+          initialSize + "prompt \u001b[32mok\u001b[0m \u001b]4;1;red;2;?\u0007done\n",
+        ),
       ).toBe(true);
     }),
   );
@@ -2536,9 +3020,11 @@ it.layer(
       yield* manager.close({ threadId: "thread-1" });
 
       const reopened = yield* manager.open(openInput());
-      expect(reopened.history.startsWith('prompt \u001b[!p\u001b["p\u001b[4 q\u001b[udone\n')).toBe(
-        true,
-      );
+      expect(
+        reopened.history.startsWith(
+          initialSize + 'prompt \u001b[!p\u001b["p\u001b[4 q\u001b[udone\n',
+        ),
+      ).toBe(true);
     }),
   );
 
@@ -2564,7 +3050,7 @@ it.layer(
       yield* manager.close({ threadId: "thread-1" });
 
       const reopened = yield* manager.open(openInput());
-      assert.equal(reopened.history, "before after after after after\n");
+      assert.equal(reopened.history, initialSize + "before after after after after\n");
     }),
   );
 
@@ -2590,7 +3076,7 @@ it.layer(
         const reopened = yield* manager.open(openInput());
         expect(
           reopened.history.startsWith(
-            "before clear\n\u001b[H\u001b[2Jprompt \u001b[36mdone\u001b[0m\n",
+            initialSize + "before clear\n\u001b[H\u001b[2Jprompt \u001b[36mdone\u001b[0m\n",
           ),
         ).toBe(true);
       }),
@@ -2611,7 +3097,7 @@ it.layer(
       yield* manager.close({ threadId: "thread-1" });
 
       const reopened = yield* manager.open(openInput());
-      expect(reopened.history.startsWith("before \u001b(Bafter\n")).toBe(true);
+      expect(reopened.history.startsWith(initialSize + "before \u001b(Bafter\n")).toBe(true);
     }),
   );
 
@@ -2632,7 +3118,7 @@ it.layer(
         yield* manager.close({ threadId: "thread-1" });
 
         const reopened = yield* manager.open(openInput());
-        expect(reopened.history.startsWith("before \u001b(Bafter\n")).toBe(true);
+        expect(reopened.history.startsWith(initialSize + "before \u001b(Bafter\n")).toBe(true);
       }),
   );
 
@@ -2741,6 +3227,45 @@ it.layer(
     }),
   );
 
+  it.effect.each(["start", "restart", "close"] as const)(
+    "another shell exiting during %s does not make a terminal disappear",
+    (operation) =>
+      Effect.gen(function* () {
+        const saving = yield* heldHistorySaves;
+        const { manager, ptyAdapter, getEvents } = yield* createManager(5, {
+          maxRetainedInactiveSessions: 1,
+        }).pipe(Effect.provideService(FileSystem.FileSystem, saving.fileSystem));
+        yield* manager.open(openInput({ threadId: "thread-2" }));
+        if (operation !== "start") yield* manager.open(openInput());
+        const change =
+          operation === "close"
+            ? manager.close({ threadId: "thread-1" })
+            : manager.restart(restartInput()).pipe(Effect.asVoid);
+        const changing = yield* change.pipe(Effect.forkChild);
+        yield* Deferred.await(saving.reached);
+        // With the history write still pending, the other shell fills the inactive slot.
+        const exited = yield* Deferred.make<void>();
+        const unsubscribe = yield* manager.subscribe((event) =>
+          event.type === "exited"
+            ? Effect.asVoid(Deferred.succeed(exited, undefined))
+            : Effect.void,
+        );
+        ptyAdapter.processes[0]!.emitExit({ exitCode: 0, signal: null });
+        yield* Deferred.await(exited);
+        unsubscribe();
+        yield* Deferred.succeed(saving.release, undefined);
+        yield* Fiber.join(changing);
+        if (operation === "close") {
+          expect((yield* getEvents).at(-1)).toMatchObject({ type: "closed", threadId: "thread-1" });
+        } else {
+          const active = ptyAdapter.processes.at(-1)!;
+          expect(yield* manager.current(openInput(), (snapshot) => snapshot?.pid)).toBe(active.pid);
+          yield* manager.write({ ...openInput(), data: "pwd\r" });
+          expect(active.writes).toEqual(["pwd\r"]);
+        }
+      }),
+  );
+
   it.effect("evicts oldest inactive terminal sessions when retention limit is exceeded", () =>
     Effect.gen(function* () {
       const { manager, ptyAdapter, logsDir, getEvents } = yield* createManager(5, {
@@ -2779,8 +3304,8 @@ it.layer(
       const reopenedSecond = yield* manager.open(openInput({ threadId: "thread-2" }));
       const reopenedFirst = yield* manager.open(openInput({ threadId: "thread-1" }));
 
-      assert.equal(reopenedFirst.history, "first-history\n");
-      assert.equal(reopenedSecond.history, "");
+      assert.equal(reopenedFirst.history, initialSize + "first-history\n");
+      assert.equal(reopenedSecond.history, initialSize);
     }),
   );
 
@@ -2794,7 +3319,7 @@ it.layer(
 
       const snapshot = yield* manager.open(openInput());
 
-      assert.equal(snapshot.history, "legacy-line\n");
+      assert.equal(snapshot.history, initialSize + "legacy-line\n");
       expect(yield* pathExists(nextPath)).toBe(true);
       expect(yield* readFileString(nextPath)).toBe("legacy-line\n");
       expect(yield* pathExists(legacyPath)).toBe(false);
@@ -2823,7 +3348,7 @@ it.layer(
       expect(yield* fs.exists(legacy)).toBe(false);
       expect(yield* fs.readFileString(recent)).toBe("history\n");
       expect(yield* fs.readFileString(rotated)).toBe("history\n");
-      expect((yield* manager.open(openInput())).history).toBe("");
+      expect((yield* manager.open(openInput())).history).toBe(initialSize);
     }),
   );
 
@@ -2867,6 +3392,33 @@ it.layer(
       expect(yield* fs.readFileString(active)).toBe("live history\n");
       expect(yield* fs.exists(marker)).toBe(false);
     }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("shows a shell startup failure once on first attach and again on reconnect", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter } = yield* createManager();
+      ptyAdapter.spawnFailures.push(new Error("private spawn details"));
+      const connect = Effect.fnUntraced(function* (mode: "attachStream" | "observeStream") {
+        let state = nextTerminalAttachSeedState();
+        const errors: string[] = [];
+        const stop = yield* manager[mode](openInput(), (event) =>
+          Effect.sync(() => {
+            state = applyTerminalAttachStreamEvent(state, event);
+            if (event.type === "error") errors.push(event.message);
+          }),
+        );
+        stop();
+        expect(errors).toHaveLength(state.status === "error" ? 1 : 0);
+        return state;
+      });
+      for (const mode of ["attachStream", "observeStream"] as const) {
+        const failed = yield* connect(mode);
+        expect(failed.error).toContain("could not start a shell");
+        expect(failed.error).not.toContain("private spawn details");
+      }
+      yield* manager.restart(restartInput());
+      expect(yield* connect("attachStream")).toMatchObject({ status: "running", error: null });
+    }),
   );
 
   it.effect("retries with fallback shells when preferred shell spawn fails", () =>
@@ -3174,6 +3726,39 @@ it.layer(
       const home = yield* HostProcess.HomeDirectory;
       expect(environment?.GROK_HOME).toBe(path.join(home, ".grok-work"));
       expect(environment?.CUSTOM_ACCOUNT).toBe("~/leave-this-value-alone");
+    }),
+  );
+
+  it.effect.each([
+    {
+      name: "drops the npm prefix of the nvm Node that started the server",
+      platform: "linux" as const,
+      execPath: "/home/user/.nvm/versions/node/v22/bin/node",
+      prefix: "/home/user/.nvm/versions/node/v22",
+      kept: false,
+    },
+    {
+      name: "drops the npm prefix of the Homebrew Node that started the server",
+      platform: "darwin" as const,
+      execPath: "/opt/homebrew/Cellar/node/26.15.1_2/bin/node",
+      prefix: "/opt/homebrew",
+      kept: false,
+    },
+    {
+      name: "keeps an npm prefix the user set",
+      platform: "linux" as const,
+      execPath: "/home/user/.nvm/versions/node/v22/bin/node",
+      prefix: "/home/user/custom-prefix",
+      kept: true,
+    },
+  ])("$name", ({ platform, execPath, prefix, kept }) =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter } = yield* createManager(5, {
+        env: { npm_node_execpath: execPath, npm_config_prefix: prefix },
+      }).pipe(Effect.provide(layerWithHostPlatform(platform)));
+      yield* manager.open(openInput());
+      const env = ptyAdapter.spawnInputs[0]?.env;
+      expect(env?.npm_config_prefix).toBe(kept ? prefix : undefined);
     }),
   );
 
@@ -3661,7 +4246,7 @@ it.layer(
       expect(ptyAdapter.spawnInputs[0]?.env.PROVIDER_SECRET).toBe("first-secret");
       firstProcess.emitData("discarded\nold-one\nold-two\n");
       yield* Deferred.await(outputProcessed);
-      expect((yield* manager.open(openInput(input))).history).toBe("old-two\n");
+      expect((yield* manager.open(openInput(input))).history).toBe(initialSize + "old-two\n");
 
       yield* updateSecret("second-secret");
       const restarted = yield* manager.restart(restartInput(input));
@@ -3673,7 +4258,7 @@ it.layer(
         CODEX_HOME: homePath,
         CLIENT_FLAG: "1",
       });
-      expect(restarted.history).toBe("");
+      expect(restarted.history).toBe(initialSize);
       expect(restarted.status).toBe("running");
       expect(restarted).not.toHaveProperty("env");
       expect(restarted).not.toHaveProperty("providerInstanceId");
@@ -3682,7 +4267,7 @@ it.layer(
 
       ptyAdapter.processes[1]!.emitData("discarded again\nnew-one\nnew-two\n");
       yield* manager.close({ threadId: "thread-1" });
-      expect(yield* readFileString(logPath)).toBe("new-two\n");
+      expect(yield* readFileString(logPath)).toBe(initialSize + "new-two\n");
     }).pipe(
       Effect.provide(
         ServerSettings.layer.pipe(
@@ -3847,6 +4432,7 @@ it.layer(
             terminalId: DEFAULT_TERMINAL_ID,
           },
         ],
+        serverStart: expect.any(String),
       });
 
       yield* manager.open(openInput({ threadId: "new-thread" }));
@@ -3977,9 +4563,12 @@ it.layer(
           });
         const legacy = yield* snapshotHistory();
         const limited = yield* snapshotHistory(DEFAULT_MAX_TERMINAL_BUFFER_BYTES);
-        assert.equal(Buffer.byteLength(legacy), Buffer.byteLength(history));
-        assert.equal(Buffer.byteLength(limited), DEFAULT_MAX_TERMINAL_BUFFER_BYTES - 3);
-        assert.isTrue(limited === tail.slice(2));
+        assert.equal(Buffer.byteLength(legacy), initialSize.length + Buffer.byteLength(history));
+        assert.equal(
+          Buffer.byteLength(limited),
+          initialSize.length + DEFAULT_MAX_TERMINAL_BUFFER_BYTES - 3,
+        );
+        assert.isTrue(limited === initialSize + tail.slice(2));
       }),
   );
 
@@ -4022,7 +4611,7 @@ it.layer(
             cwd: opened.cwd,
             worktreePath: opened.worktreePath,
             pid: opened.pid,
-            history: "existing history\n",
+            history: initialSize + "existing history\n",
           },
         },
         { type: "output", data: "live output\n" },
@@ -4118,6 +4707,43 @@ it.layer(
     }),
   );
 
+  it.effect(
+    "a delayed output callback from the old shell cannot discard the new shell's queue",
+    () =>
+      Effect.gen(function* () {
+        const { manager, ptyAdapter } = yield* createManager();
+        const delivered = yield* Queue.unbounded<Fiber.Fiber<unknown, unknown>>();
+        const releaseOld = yield* Deferred.make<void>();
+        const releaseNew = yield* Deferred.make<void>();
+        const unsubscribe = yield* manager.subscribe((event) => {
+          if (event.type !== "output") return Effect.void;
+          return Effect.gen(function* () {
+            yield* Queue.offer(delivered, yield* Effect.fiber);
+            yield* Deferred.await(event.data === "old" ? releaseOld : releaseNew);
+          });
+        });
+        yield* manager.open(openInput());
+        ptyAdapter.processes[0]!.emitData("old");
+        const oldDrain = yield* Queue.take(delivered);
+        yield* manager.restart(restartInput());
+        const current = ptyAdapter.processes[1]!;
+        current.emitData("first");
+        const newDrain = yield* Queue.take(delivered);
+        current.emitData(" second");
+        current.emitExit({ exitCode: 7, signal: null });
+        yield* Deferred.succeed(releaseOld, undefined);
+        yield* Fiber.await(oldDrain);
+        yield* Deferred.succeed(releaseNew, undefined);
+        yield* Fiber.await(newDrain);
+        unsubscribe();
+        expect(yield* manager.current(openInput(), (snapshot) => snapshot)).toMatchObject({
+          history: initialSize + "first second",
+          status: "exited",
+          exitCode: 7,
+        });
+      }),
+  );
+
   it.effect("preserves queued PTY output ordering through exit callbacks", () =>
     Effect.gen(function* () {
       const { manager, ptyAdapter, getEvents } = yield* createManager(5, {
@@ -4169,6 +4795,50 @@ it.layer(
     }),
   );
 
+  it.effect(
+    "saves the last output of exited shells on shutdown before the next scheduled write",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const logsDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-terminal-" });
+        const threads = ["thread-1", "thread-2"];
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const ptyAdapter = new FakePtyAdapter();
+            const manager = yield* TerminalManager.makeWithOptions({
+              logsDir,
+              ptyAdapter,
+              maxRetainedInactiveSessions: 1,
+              processTable: Effect.succeed([]),
+            });
+            const exited = yield* Queue.unbounded<string>();
+            const unsubscribe = yield* manager.subscribe((event) =>
+              event.type === "exited"
+                ? Effect.asVoid(Queue.offer(exited, event.threadId))
+                : Effect.void,
+            );
+            for (const threadId of threads) {
+              yield* fs.writeFileString(yield* historyLogPath(logsDir, threadId), "started\n");
+              yield* manager.open(openInput({ threadId }));
+            }
+            for (const [i, threadId] of threads.entries()) {
+              ptyAdapter.processes[i]!.emitData("complete\n");
+              ptyAdapter.processes[i]!.emitExit({ exitCode: 0, signal: null });
+              expect(yield* Queue.take(exited)).toBe(threadId);
+            }
+            unsubscribe();
+          }),
+        );
+        const saved = yield* Effect.forEach(threads, (id) =>
+          Effect.flatMap(historyLogPath(logsDir, id), (path) => fs.readFileString(path)),
+        );
+        expect(saved).toEqual([
+          initialSize + "started\ncomplete\n",
+          initialSize + "started\ncomplete\n",
+        ]);
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
+
   it.effect("scoped runtime shutdown stops active terminals cleanly", () =>
     Effect.gen(function* () {
       const scope = yield* Scope.make("sequential");
@@ -4188,5 +4858,38 @@ it.layer(
       assert.equal(process.killSignals[0], "SIGHUP");
       expect(process.killSignals).toContain("SIGKILL");
     }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("routes live terminal stream events only to subscribers of that session", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter } = yield* createManager();
+      const receivedA = yield* Queue.unbounded<TerminalAttachStreamEvent>();
+      const receivedB = yield* Queue.unbounded<TerminalAttachStreamEvent>();
+
+      const stopA = yield* manager.attachStream(openInput({ threadId: "thread-a" }), (event) =>
+        Effect.asVoid(Queue.offer(receivedA, event)),
+      );
+      const stopB = yield* manager.attachStream(openInput({ threadId: "thread-b" }), (event) =>
+        Effect.asVoid(Queue.offer(receivedB, event)),
+      );
+
+      expect((yield* Queue.take(receivedA)).type).toBe("snapshot");
+      expect((yield* Queue.take(receivedB)).type).toBe("snapshot");
+
+      ptyAdapter.processes[0]!.emitData("hello-a\n");
+      const outA = yield* Queue.take(receivedA);
+      expect(outA).toMatchObject({ type: "output", data: "hello-a\n" });
+      expect(yield* Queue.size(receivedB)).toBe(0);
+
+      // Unsubscribing cleans up session listeners without disturbing other sessions.
+      stopA();
+      ptyAdapter.processes[0]!.emitData("after-stop-a\n");
+      ptyAdapter.processes[1]!.emitData("hello-b\n");
+      const outB = yield* Queue.take(receivedB);
+      expect(outB).toMatchObject({ type: "output", data: "hello-b\n" });
+      expect(yield* Queue.size(receivedA)).toBe(0);
+
+      stopB();
+    }),
   );
 });

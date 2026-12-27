@@ -92,6 +92,8 @@ export const TerminalAttachInput = Schema.Struct({
   env: Schema.optional(TerminalEnvSchema),
   providerInstanceId: Schema.optional(ProviderInstanceId),
   restartIfNotRunning: Schema.optional(Schema.Boolean),
+  /** Answer shared device queries only when no ordinary writable window is attached. */
+  fallbackReplies: Schema.optional(Schema.Boolean),
 });
 export type TerminalAttachInput = typeof TerminalAttachInput.Type;
 
@@ -105,6 +107,8 @@ export type TerminalObserveInput = Schema.Codec.Encoded<typeof TerminalObserveIn
 export const TERMINAL_WRITE_MAX_LENGTH = 65_536;
 export const TerminalWriteInput = Schema.Struct({
   ...TerminalSessionInput.fields,
+  /** A generated reply belongs to the shell that asked, even if the tab has been reused. */
+  replyToShellId: Schema.optional(TrimmedNonEmptyStringSchema),
   data: Schema.String.check(Schema.isNonEmpty()).check(
     Schema.isMaxLength(TERMINAL_WRITE_MAX_LENGTH),
   ),
@@ -149,6 +153,8 @@ export const TerminalSessionSnapshot = Schema.Struct({
   worktreePath: Schema.NullOr(TrimmedNonEmptyStringSchema),
   status: TerminalSessionStatus,
   pid: Schema.NullOr(Schema.Int.check(Schema.isGreaterThan(0))),
+  /** Stable through a catch-up or reconnect, even when a later shell reuses the PID. */
+  shellId: Schema.optional(Schema.String),
   history: Schema.String,
   exitCode: Schema.NullOr(Schema.Int),
   exitSignal: Schema.NullOr(Schema.Int),
@@ -178,6 +184,8 @@ export type TerminalSummary = typeof TerminalSummary.Type;
 const TerminalMetadataSnapshotEvent = Schema.Struct({
   type: Schema.Literal("snapshot"),
   terminals: Schema.Array(TerminalSummary),
+  /** When this server started. Its terminals end with it, so a later one lists none of them. */
+  serverStart: Schema.optional(Schema.String),
 });
 
 const TerminalMetadataUpsertEvent = Schema.Struct({

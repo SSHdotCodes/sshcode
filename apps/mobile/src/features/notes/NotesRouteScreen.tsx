@@ -27,10 +27,10 @@ import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text, AppTextInput } from "../../components/AppText";
 import { ControlPill, ControlPillMenu } from "../../components/ControlPill";
 import { cn } from "../../lib/cn";
-import { uuidv4 } from "../../lib/uuid";
 import { NativeScrollViewMarker } from "../../native/NativeScrollViewMarker";
 import { useEnvironmentQuery } from "../../state/query";
 import { projectEnvironment } from "../../state/projects";
+import { sendOnceWithinMinutes } from "../../state/sendOnce";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import {
@@ -67,7 +67,7 @@ function IdeaRow({
     try {
       if (
         trimmed === item.text ||
-        (await mutate({ type: "updateText", id: item.id, text: trimmed }))
+        (await mutate({ type: "updateText", id: item.id, text: trimmed, expectedText: item.text }))
       ) {
         setText((current) => (current === submitted ? null : current));
       }
@@ -83,7 +83,9 @@ function IdeaRow({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`Delete ${item.text}`}
-          onPress={() => void mutate({ type: "delete", id: item.id })}
+          onPress={() =>
+            void mutate({ type: "delete", id: item.id, expectedUpdatedAt: item.updatedAt })
+          }
           className="w-20 items-center justify-center bg-danger"
         >
           <SymbolView name="trash" size={20} tintColorClassName="accent-danger-foreground" />
@@ -177,8 +179,8 @@ function EnvironmentNotes({
   const offlineWithoutIdeas = !connected && query.data === null;
   const active = items.filter((item) => !item.done);
   const done = items.filter((item) => item.done);
-  const mutate = async (operation: NoteOperation) => {
-    const result = await runMutation({ environmentId, input: operation });
+  const send = (input: NoteOperation) => runMutation({ environmentId, input });
+  const heard = (result: Awaited<ReturnType<typeof send>>) => {
     if (result._tag === "Success") {
       setError(null);
       return true;
@@ -189,12 +191,19 @@ function EnvironmentNotes({
     }
     return false;
   };
+  const mutate = async (operation: NoteOperation) => heard(await send(operation));
+  const add = async (idea: string) =>
+    heard(
+      await sendOnceWithinMinutes(["idea", environmentId, idea], (id) =>
+        send({ type: "add", id: NoteId.make(id), text: idea }),
+      ),
+    );
   const capture = async () => {
     const idea = text.trim();
     if (!idea || !canEdit) return;
     setText("");
     inputRef.current?.focus();
-    if (!(await mutate({ type: "add", id: NoteId.make(uuidv4()), text: idea }))) {
+    if (!(await add(idea))) {
       setText((current) => (current ? `${idea}\n${current}` : idea));
     }
   };
@@ -324,7 +333,12 @@ function EnvironmentNotes({
               <Pressable
                 accessibilityRole="button"
                 disabled={!canEdit}
-                onPress={() => void mutate({ type: "clearDone" })}
+                onPress={() =>
+                  void mutate({
+                    type: "clearDone",
+                    expectedDone: done.map(({ id, updatedAt }) => ({ id, updatedAt })),
+                  })
+                }
                 className="min-h-[44px] justify-center px-2 disabled:opacity-50"
               >
                 <Text className="text-primary">Clear done</Text>

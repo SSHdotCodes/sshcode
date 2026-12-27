@@ -29,6 +29,7 @@ import { answeredRequestsAtom } from "./chat/answeredRequests";
 import ChatView from "./ChatView";
 import type { ChatComposerProps } from "./chat/ChatComposer";
 import type { EditQueuedRunRequest } from "./chat/QueuedRunsControl";
+import { useRecoveredQueuedEdits } from "./chat/recoveredQueuedEdits";
 import { toastManager } from "./ui/toast";
 import { questionAttachmentDraftId } from "../questionAttachments";
 
@@ -397,6 +398,34 @@ async function editQueuedMessage(open: ReturnType<typeof view>["open"]) {
     state.editQueued!({ runId, messageId, text: "queued words", attachments: [] }),
   );
 }
+
+it("sends the chat draft when another window cancels the open queued edit", async () => {
+  const { open, press, unmount } = view();
+  const store = useComposerDraftStore.getState();
+  store.setPrompt(first!, "a separate follow-up");
+  await editQueuedMessage(open);
+  const edit = state.composer!.composerDraftTarget;
+  if (typeof edit !== "string") throw new Error("Expected a queued edit");
+  const entry = useRecoveredQueuedEdits.getState().entries[edit]!;
+  await act(async () => {
+    store.clearComposerContent(edit);
+    useRecoveredQueuedEdits.getState().remove(edit);
+  });
+  // Reopening the same edit over there must not take this box back.
+  await act(async () => {
+    useRecoveredQueuedEdits.getState().put(entry);
+    store.setPrompt(edit, "reopened elsewhere");
+  });
+  await press();
+  await unmount();
+  const reopened = store.getComposerDraft(edit)?.prompt;
+  store.clearComposerContent(edit);
+  useRecoveredQueuedEdits.getState().remove(edit);
+  expect(state.sent).toMatchObject([
+    { threadId: "first", message: { text: "a separate follow-up" } },
+  ]);
+  expect(reopened).toBe("reopened elsewhere");
+});
 
 it("does not answer another chat's question with the edit of a queued message", async () => {
   const { open, unmount } = view();

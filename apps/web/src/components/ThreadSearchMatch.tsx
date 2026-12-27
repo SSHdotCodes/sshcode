@@ -3,8 +3,36 @@ import type { ThreadSearchResultsState } from "@t3tools/client-runtime/state/thr
 import { focusThreadSearchSnippet, splitThreadSearchExcerpt } from "@t3tools/shared/threadSearch";
 import { ChevronDownIcon, RotateCwIcon } from "lucide-react";
 
+import { useNowMinuteValue } from "../hooks/useNowMinute";
+import { formatRelativeTimeLabel } from "../timestampFormat";
 import { Spinner } from "~/components/ui/spinner";
 import { cn } from "~/lib/utils";
+
+type SearchDetails = Pick<
+  OrchestrationThreadSearchMatch,
+  "archived" | "activityAt" | "messageCreatedAt"
+>;
+
+/** A result outside the loaded list has no chat row to give its time and computer. */
+export function threadSearchDetails(
+  match: SearchDetails,
+  computer: string | undefined,
+  now: number,
+) {
+  const time = match.messageCreatedAt ?? match.activityAt;
+  return [match.archived ? "Archived" : null, computer, time && formatRelativeTimeLabel(time, now)]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+export function ThreadSearchMatchDetails(props: {
+  readonly match: SearchDetails;
+  readonly computer: string | undefined;
+  readonly inline?: boolean;
+}) {
+  const details = useNowMinuteValue((now) => threadSearchDetails(props.match, props.computer, now));
+  return props.inline && details ? ` · ${details}` : details;
+}
 
 export function HighlightedSearchText(props: {
   readonly text: string;

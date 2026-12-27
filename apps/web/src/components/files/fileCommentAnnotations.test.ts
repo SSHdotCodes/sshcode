@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { LineAnnotation, SelectedLineRange } from "@pierre/diffs";
+import type { SelectedLineRange } from "@pierre/diffs";
 import {
   fileCommentsAfterReload,
   formatFileCommentRange,

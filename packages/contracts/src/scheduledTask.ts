@@ -27,7 +27,7 @@ import { ProviderInteractionMode, RuntimeMode } from "./providerPolicy.ts";
 /** 24-hour "HH:MM" wall-clock time. Mirrors `parseTimeOfDay` on the server. */
 const TimeOfDay = TrimmedNonEmptyString.check(
   Schema.isPattern(/^([01]?\d|2[0-3]):([0-5]\d)$/, { expected: "a 24-hour time such as 09:30" }),
-).annotate({ description: "Local wall-clock time in 24-hour HH:MM form, such as 09:30." });
+).annotate({ description: "Local HH:MM, e.g. 09:30." });
 
 export const MIN_SCHEDULED_TASK_INTERVAL_MS = 60_000;
 
@@ -35,10 +35,46 @@ const ScheduledTaskIntervalMs = Schema.Int.check(Schema.isGreaterThan(0)).annota
   description: "Positive interval in milliseconds.",
 });
 
+const Weekdays = Schema.optional(
+  Schema.Array(
+    Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 6 })).annotate({
+      description: "0=Sunday through 6=Saturday.",
+    }),
+  ).annotate({
+    description: "Omit for daily.",
+  }),
+);
+
+const isTimeOfDay = Schema.is(TimeOfDay);
+const IntervalLimits = {
+  weekdays: Weekdays,
+  hours: Schema.optional(
+    Schema.NullOr(
+      Schema.String.check(
+        Schema.makeFilter(
+          (value) => {
+            const start = value.slice(0, 5);
+            const end = value.slice(6);
+            return (
+              value.length === 11 &&
+              value[5] === "-" &&
+              start !== end &&
+              isTimeOfDay(start) &&
+              isTimeOfDay(end)
+            );
+          },
+          { expected: "two different times such as 09:00-17:00" },
+        ),
+      ),
+    ),
+  ).annotate({ description: "Local HH:MM-HH:MM, overnight allowed. Null clears." }),
+};
+
 const ScheduledTaskIntervalSchedule = Schema.Struct({
   type: Schema.Literal("interval").annotate({
     description: "Select interval scheduling.",
   }),
+  ...IntervalLimits,
   everyMs: ScheduledTaskIntervalMs,
 }).annotate({
   description: "Run repeatedly after a fixed number of milliseconds.",
@@ -65,8 +101,7 @@ const ScheduledTaskOnceSchedule = Schema.Struct({
       { expected: "a date that exists" },
     ),
   ).annotate({
-    description:
-      "Deliver once at this UTC ISO timestamp. Overdue messages deliver when the environment reconnects.",
+    description: "UTC ISO time. If missed, deliver on reconnect.",
   }),
 });
 
@@ -75,28 +110,23 @@ const ScheduledTaskFixedTimeSchedule = Schema.Struct({
     description: "Select a fixed local wall-clock time.",
   }),
   timeOfDay: TimeOfDay,
-  weekdays: Schema.optional(
-    Schema.Array(
-      Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 6 })).annotate({
-        description: "Weekday number where 0 is Sunday and 6 is Saturday.",
-      }),
-    ).annotate({
-      description: "Optional weekdays; omit to run every day.",
-    }),
-  ),
+  runMissed: Schema.optional(Schema.Boolean).annotate({
+    description: "Run once after a missed time. Default off.",
+  }),
+  weekdays: Weekdays,
 }).annotate({
   description: "Run at a fixed local wall-clock time on selected weekdays.",
 });
 
 const ScheduledTaskWebhookSignatureFields = {
   header: TrimmedNonEmptyString.annotate({
-    description: "Request header carrying the signature, such as x-hub-signature-256.",
+    description: "Signature header, e.g. x-hub-signature-256.",
   }),
   encoding: Schema.Literals(["hex", "base64"]).annotate({
-    description: "How the HMAC-SHA256 digest is encoded in the header.",
+    description: "HMAC-SHA256 encoding.",
   }),
   prefix: Schema.String.annotate({
-    description: "Text before the digest in the header value, such as 'sha256='. Empty for none.",
+    description: "Digest prefix, e.g. 'sha256=' or empty.",
   }),
 };
 
@@ -185,10 +215,11 @@ const ScheduledTaskUpsertIntervalSchedule = Schema.Struct({
   type: Schema.Literal("interval").annotate({
     description: "Select interval scheduling.",
   }),
+  ...IntervalLimits,
   everyMs: ScheduledTaskIntervalMs.check(
     Schema.isGreaterThanOrEqualTo(MIN_SCHEDULED_TASK_INTERVAL_MS),
   ).annotate({
-    description: "Interval in milliseconds, with a minimum of 60000 (one minute).",
+    description: "Interval in ms, minimum 60000.",
   }),
 }).annotate({
   description: "Run repeatedly after a fixed number of milliseconds.",
@@ -249,6 +280,8 @@ export const SCHEDULE_PAUSED_CHAT_DELETED = "Paused: its chat was deleted.";
 
 export const ScheduledTask = Schema.Struct({
   id: ScheduledTaskId,
+  /** Opaque server mark for the settings shown to the editor. Runs leave it alone. */
+  editMark: Schema.optional(TrimmedNonEmptyString),
   title: TrimmedNonEmptyString,
   prompt: TrimmedNonEmptyString,
   enabled: Schema.Boolean,
@@ -294,6 +327,8 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
   requireExisting: Schema.optional(Schema.Boolean).annotate({
     description: "Reject the save if the task no longer exists, for edits from a client form.",
   }),
+  /** Reject an edit if the task changed after the form built its save. */
+  expectedEditMark: Schema.optional(TrimmedNonEmptyString),
   commandId: Schema.optional(CommandId),
   title: TrimmedNonEmptyString,
   prompt: TrimmedNonEmptyString,
@@ -328,6 +363,7 @@ export type ScheduledTaskSetEnabledInput = typeof ScheduledTaskSetEnabledInput.T
 
 export const ScheduledTaskDeleteInput = Schema.Struct({
   id: ScheduledTaskId,
+  expectedEditMark: Schema.optional(TrimmedNonEmptyString),
 });
 export type ScheduledTaskDeleteInput = typeof ScheduledTaskDeleteInput.Type;
 

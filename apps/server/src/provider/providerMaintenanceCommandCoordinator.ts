@@ -16,7 +16,7 @@ export interface ProviderMaintenanceCommandCoordinatorShape<E> {
     readonly lockKey: string;
     readonly onQueued?: Effect.Effect<void, E, R>;
     readonly run: Effect.Effect<A, E, R>;
-  }) => Effect.Effect<A, E, R>;
+  }) => Effect.Effect<A, E | MachineLockError, R>;
 }
 
 class MachineLockError extends Schema.TaggedError<MachineLockError>()("MachineLockError", {
@@ -34,11 +34,11 @@ export const machineLockFile = (lockKey: string) =>
   );
 
 // Other T3 servers on this machine can run the same installation's updater; one replacing its own
-// files makes the other's spawn or capability check fail. Without a usable lock directory, run anyway.
+// files makes the other's spawn or capability check fail. Never start an installer without its lease.
 const withMachineLock = <A, E, R>(
   lockKey: string,
   run: Effect.Effect<A, E, R>,
-): Effect.Effect<A, E, R> => {
+): Effect.Effect<A, E | MachineLockError, R> => {
   const directory = lockDirectory();
   const file = machineLockFile(lockKey);
   const acquire = Effect.acquireRelease(
@@ -62,11 +62,8 @@ const withMachineLock = <A, E, R>(
     (release) => Effect.promise(() => release().catch(() => undefined)),
   ).pipe(
     Effect.retry({ while: (error) => error.held, schedule: Schedule.spaced("1 second") }),
-    Effect.catch((error) =>
-      Effect.logWarning("Could not lock provider update across servers", {
-        lockKey,
-        cause: String(error.cause),
-      }),
+    Effect.tapError(() =>
+      Effect.logWarning("Could not lock provider update across servers", { lockKey }),
     ),
   );
   return Effect.scoped(acquire.pipe(Effect.andThen(run)));

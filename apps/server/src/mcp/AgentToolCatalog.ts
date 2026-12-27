@@ -130,9 +130,6 @@ export const agentToolCatalog: ReadonlyArray<AgentToolDescriptorShape> = AGENT_T
 export const toolPurposes: Readonly<Record<string, string>> = {
   ask_user: "Ask on a card",
   bot_memory: "Edit your saved notes",
-  cloud_session_move: "Move chat to cloud",
-  cloud_session_return: "Return chat to Mac",
-  cloud_session_status: "Cloud progress and cost",
   computer_action: "Click or type in an app",
   computer_open: "Lease desktop control",
   computer_release: "Release desktop lease",
@@ -156,7 +153,6 @@ export const toolPurposes: Readonly<Record<string, string>> = {
   monitor_list: "List monitors and logs",
   monitor_start: "Run a background waiter",
   monitor_stop: "Stop process group",
-  move_chat: "Move chat",
   orchestrator_capabilities: "Find models and accounts",
   overview_offer_action: "Offer a chat action",
   prepare_api_key: "Use a saved key privately",
@@ -447,13 +443,22 @@ export const withAutoTarget =
     if (tool.name !== "delegate_task") return tool;
     const schema = tool.inputSchema;
     if (!isRecord(schema) || !isRecord(schema.properties)) return tool;
+    const { target } = schema.properties;
+    const fields = isRecord(target) && isRecord(target.properties) ? target.properties : undefined;
     if (!routerOn) {
       const { modelReason: _modelReason, ...properties } = schema.properties;
-      return { ...tool, inputSchema: { ...schema, properties } };
+      if (!isRecord(target) || fields === undefined)
+        return { ...tool, inputSchema: { ...schema, properties } };
+      const { models: _models, ...named } = fields;
+      return {
+        ...tool,
+        inputSchema: {
+          ...schema,
+          properties: { ...properties, target: { ...target, properties: named } },
+        },
+      };
     }
-    const { target } = schema.properties;
     if (!isRecord(target)) return tool;
-    const fields = isRecord(target.properties) ? target.properties : undefined;
     const model = fields?.model;
     return {
       ...tool,
@@ -464,7 +469,7 @@ export const withAutoTarget =
           target: {
             ...target,
             description:
-              "Omit: Auto knows the user's preferences, each model's results and live plan limits, and reads the brief, images and audio.",
+              "Omit: Auto knows the user's preferences, each model's results and live plan limits, and reads the brief, images and audio. When the user lists the models to use, pass them as `models`.",
             ...(isRecord(model) && typeof model.description === "string"
               ? {
                   properties: {

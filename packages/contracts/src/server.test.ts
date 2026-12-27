@@ -54,6 +54,27 @@ describe("ServerProvider", () => {
     );
     expect(activeProviderFailure(parsed, Date.parse(recentFailure.resetAt))).toBeNull();
   });
+  it("keeps a recheck deadline on the wire without presenting it as a provider reset", () => {
+    const limited = {
+      kind: "usage_limit",
+      message: "Limit reached",
+      occurredAt: "2026-11-08T12:00:00.000Z",
+      resetAt: "2026-11-08T12:05:00.000Z",
+    };
+    const deadline = Date.parse(limited.resetAt);
+    const retry = decodeServerProvider({
+      ...baseProviderSnapshot,
+      recentFailure: { ...limited, resetIsRecheck: true },
+    });
+    expect(retry.recentFailure?.resetAt).toBe(limited.resetAt);
+    expect(activeProviderFailure(retry, deadline - 1)?.kind).toBe("usage_limit");
+    expect(activeProviderFailure(retry, deadline - 1)?.resetAt).toBeUndefined();
+    expect(activeProviderFailure(retry, deadline)).toBeNull();
+
+    const known = decodeServerProvider({ ...baseProviderSnapshot, recentFailure: limited });
+    expect(activeProviderFailure(known, deadline - 1)?.resetAt).toBe(limited.resetAt);
+  });
+
   it.each([undefined, true, false])("decodes workspace command discovery pending=%s", (pending) => {
     const workspace = {
       cwd: "/workspace/project",

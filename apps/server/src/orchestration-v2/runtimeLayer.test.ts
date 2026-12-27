@@ -18,6 +18,8 @@ import {
   NodeId,
   RuntimeRequestId,
   TurnItemId,
+  VcsProcessExitError,
+  VcsProcessTimeoutError,
   type ModelSelection,
   type OrchestrationV2Run,
   ProjectId,
@@ -3277,6 +3279,28 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       );
       assert.deepEqual(activeShell?.unsettledAt, activeProjection.thread.unsettledAt);
 
+      // Undo of a settle names the time from before it, so the chat is not back "now".
+      for (const [index, unsettledAt] of [
+        activeProjection.thread.unsettledAt ?? null,
+        null,
+      ].entries()) {
+        yield* orchestrator.dispatch({
+          type: "thread.settle",
+          commandId: CommandId.make(`runtime-layer-lifecycle-settle-undone-${index}`),
+          threadId,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.unsettle",
+          commandId: CommandId.make(`runtime-layer-lifecycle-undo-settle-${index}`),
+          threadId,
+          reason: "user",
+          unsettledAt,
+        });
+        const undone = (yield* orchestrator.getThreadProjection(threadId)).thread;
+        assert.equal(undone.settledOverride, "active");
+        assert.deepEqual(undone.unsettledAt, unsettledAt);
+      }
+
       const archive = yield* orchestrator.dispatch({
         type: "thread.archive",
         commandId: CommandId.make("runtime-layer-lifecycle-archive"),
@@ -3904,6 +3928,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           Layer.mergeAll(
             NodeServices.layer,
             Layer.mock(PullRequestService.PullRequestService)({
+              invalidate: () => Effect.void,
               detail: () => Effect.die("host unreachable"),
               activity: () => Effect.die("host unreachable"),
             }),
@@ -3979,14 +4004,34 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           }),
         }),
       });
+      const cli = { operation: "execute", command: "glab", cwd: "/repo" };
+      const failures = [
+        new VcsProcessTimeoutError({ ...cli, timeoutMs: 30_000 }),
+        new VcsProcessExitError({ ...cli, exitCode: 1, detail: "Failed", unanswered: true }),
+      ].map(
+        (cause) =>
+          new PullRequestOperationError({
+            operation: "detail",
+            detail: "Read failed",
+            cause: new PullRequestProviderError({
+              provider: SourceControlProviderKind.make("gitlab"),
+              operation: "detail",
+              reason: "failed",
+              detail: "Read failed",
+              cause,
+            }),
+          }),
+      );
+      let failure = offline;
       const reactor = yield* PullRequestWatchReactor.make.pipe(
         Effect.provide(
           Layer.mergeAll(
             NodeServices.layer,
             Layer.mock(PullRequestService.PullRequestService)({
-              watchFingerprint: () => Effect.fail(offline),
-              detail: () => Effect.fail(offline),
-              activity: () => Effect.fail(offline),
+              watchFingerprint: () => Effect.fail(failure),
+              invalidate: () => Effect.void,
+              detail: () => Effect.fail(failure),
+              activity: () => Effect.fail(failure),
             }),
           ),
         ),
@@ -3995,6 +4040,12 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         .getThreadShell(threadId)
         .pipe(Effect.map((thread) => thread?.pullRequests?.[0]?.watch !== undefined));
 
+      for (const error of failures) {
+        failure = error;
+        for (let pass = 0; pass < 8; pass += 1) yield* reactor.sweep;
+        assert.isTrue(yield* watched);
+      }
+      failure = offline;
       // Two hours.
       for (let pass = 0; pass < 60; pass += 1) yield* reactor.sweep;
       assert.isTrue(yield* watched);
@@ -4002,7 +4053,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       assert.lengthOf(messages, 0);
 
       // A host that is gone for good still ends the watch, after a day.
-      for (let pass = 60; pass < 725; pass += 1) yield* reactor.sweep;
+      for (let pass = 60 + 8 * failures.length; pass < 725; pass += 1) yield* reactor.sweep;
       assert.isFalse(yield* watched);
     }),
   );
@@ -4068,6 +4119,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             Layer.mergeAll(
               NodeServices.layer,
               Layer.mock(PullRequestService.PullRequestService)({
+                invalidate: () => Effect.void,
                 detail: () =>
                   Effect.suspend(() => {
                     reads += 1;
@@ -4204,6 +4256,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           Layer.mergeAll(
             NodeServices.layer,
             Layer.mock(PullRequestService.PullRequestService)({
+              invalidate: () => Effect.void,
               detail: () =>
                 Effect.sync(() => ({
                   ...watchedPullRequestDetail({ projectId, number: key.number, at: "2026-10-02" }),
@@ -4425,10 +4478,136 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
+  it.effect("invalidates cached pull request reads even on hosts without a watch fingerprint", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("runtime-pull-request-watch-no-fingerprint-cache");
+      const projectId = ProjectId.make("pr-watch-no-fingerprint-cache-project");
+      yield* seedProject({
+        projectId,
+        title: "Watch no fingerprint cache",
+        workspaceRoot: "/workspace/watch-no-fingerprint-cache",
+        defaultModelSelection: null,
+        createdAt: "2026-10-01T00:00:00.000Z",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("pr-watch-no-fp-create"),
+        threadId,
+        projectId,
+        title: "Watch no fingerprint cache",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      const key = { host: "gitlab.example", repository: "org/repo", number: 12 };
+      const linkSnapshot = (updatedAt: string) => ({
+        state: "open" as const,
+        title: "MR 12",
+        headBranch: "feature",
+        baseBranch: "main",
+        isDraft: false,
+        updatedAt,
+        syncedAt: updatedAt,
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.pull-request.watch",
+        commandId: CommandId.make("pr-watch-no-fp-start"),
+        threadId,
+        ...key,
+        watching: true,
+        link: {
+          url: "https://gitlab.example/org/repo/-/merge_requests/12",
+          source: "agent",
+        },
+      });
+
+      let comments: Array<PullRequestComment> = [];
+      let cachedComments: Array<PullRequestComment> | null = null;
+      const reactor = yield* PullRequestWatchReactor.make.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            Layer.mock(PullRequestService.PullRequestService)({
+              watchFingerprint: () => Effect.succeed(null),
+              invalidate: () =>
+                Effect.sync(() => {
+                  cachedComments = null;
+                }),
+              detail: () =>
+                Effect.succeed({
+                  ...watchedPullRequestDetail({
+                    projectId,
+                    number: key.number,
+                    at: "2026-10-02T12:00:00.000Z",
+                  }),
+                  checks: [{ name: "lint", status: "success", description: null, url: null }],
+                }),
+              activity: () =>
+                Effect.sync(() => {
+                  const current = cachedComments ?? comments;
+                  return {
+                    comments: current,
+                    commentCount: current.length,
+                    commentsTruncated: false,
+                    reviewThreads: [],
+                    commits: [],
+                  };
+                }),
+            }),
+          ),
+        ),
+      );
+
+      // Initial pass records the baseline with no comments.
+      yield* reactor.sweep;
+      const summaries = Effect.map(
+        orchestrator.getThreadRecords(threadId, ["messages"]),
+        ({ messages }) => messages.flatMap((message) => message.notification?.summary ?? []),
+      );
+      assert.deepEqual(yield* summaries, ["#12: checks passed"]);
+
+      // A user viewed the PR so activity is cached; then a reviewer comments and sync advances
+      // the link snapshot. The watch must invalidate the cache instead of recording the stale
+      // cached activity against the new snapshot.
+      yield* TestClock.adjust("1 millis");
+      cachedComments = comments;
+      comments = [
+        {
+          id: "comment-new",
+          kind: "issue-comment",
+          author: { login: "reviewer", name: null, avatarUrl: null },
+          body: "Please fix this edge case.",
+          createdAt: "2999-01-01T00:00:00.000Z",
+          url: null,
+          path: null,
+          reviewState: null,
+        },
+      ];
+      yield* orchestrator.dispatch({
+        type: "thread.pull-request-link.sync",
+        commandId: CommandId.make("pr-watch-no-fp-sync"),
+        threadId,
+        ...key,
+        snapshot: linkSnapshot("2026-10-02T12:01:00.000Z"),
+        stack: null,
+      });
+
+      yield* reactor.sweep;
+      assert.deepEqual(yield* summaries, ["#12: checks passed", "#12: new comments"]);
+    }),
+  );
+
   it.effect.each([
     "single page",
     "paginated",
     "page failure",
+    "rate limit",
+    "rate limit then new remark",
     "repeated cursor",
     "missing comments",
     "thread list truncated",
@@ -4501,7 +4680,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         body: "Eleventh reply.",
         createdAt: "2999-01-01T00:00:01.000Z",
       };
-      const twelfth = {
+      let twelfth: PullRequestComment = {
         ...remark,
         id: "reply-12",
         body: "Twelfth reply.",
@@ -4509,15 +4688,31 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       };
       const incomplete = mode !== "single page" && mode !== "paginated";
       let recovering = false;
+      const rateLimited = mode.startsWith("rate limit");
       let pagesRead = 0;
+      let activityReads = 0;
       const reactor = yield* PullRequestWatchReactor.make.pipe(
         Effect.provide(
           Layer.mergeAll(
             NodeServices.layer,
             Layer.mock(PullRequestService.PullRequestService)({
+              watchFingerprint: () =>
+                Effect.succeed(
+                  rateLimited
+                    ? {
+                        status: "open",
+                        remarks:
+                          recovering && mode === "rate limit then new remark"
+                            ? "changed"
+                            : "original",
+                      }
+                    : null,
+                ),
+              invalidate: () => Effect.void,
               detail: () => Effect.succeed(detail),
-              activity: () =>
-                Effect.succeed({
+              activity: (input) => {
+                if (input.projectId === projectId) activityReads++;
+                return Effect.succeed({
                   comments:
                     mode === "single page"
                       ? [remark]
@@ -4542,14 +4737,28 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
                           },
                         ],
                   commits: [],
-                }),
+                });
+              },
               threadComments: (input) => {
-                pagesRead += 1;
+                if (input.projectId === projectId) pagesRead += 1;
                 assert.equal(input.threadId, "review-thread");
                 if (input.cursor === "after-10") {
                   return Effect.succeed({ comments: [eleventh], nextCursor: "after-11" });
                 }
                 assert.equal(input.cursor, "after-11");
+                if (!recovering && rateLimited)
+                  return Effect.fail(
+                    new PullRequestOperationError({
+                      operation: "threadComments",
+                      detail: "Paused",
+                      cause: new PullRequestProviderError({
+                        provider: SourceControlProviderKind.make("github"),
+                        operation: "getReviewThreadComments",
+                        reason: "rate-limited",
+                        detail: "Paused",
+                      }),
+                    }),
+                  );
                 if (!recovering && mode === "page failure") {
                   return Effect.fail(
                     new PullRequestOperationError({
@@ -4582,12 +4791,19 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           messages.map((message) => message.notification?.summary),
           ["#7: checks failed"],
         );
-        // Keep the two notifications ordered independently of their random message IDs.
-        yield* TestClock.adjust("1 millis");
+        // The earlier page has a new reply. Leave the watermark alone until every page arrives.
+        const firstRead = pagesRead;
+        yield* TestClock.adjust("2 minutes");
+        yield* reactor.sweep;
+        assert.equal(activityReads, 1);
+        assert.equal(pagesRead, firstRead);
         recovering = true;
+        if (mode !== "rate limit then new remark") {
+          yield* TestClock.adjust(rateLimited ? "28 minutes" : "8 minutes");
+        }
       }
       yield* reactor.sweep;
-      // A thread whose count has not moved is not paged again.
+      // A quiet watch does not read the activity or page through replies on every sweep.
       const pagesBefore = pagesRead;
       yield* reactor.sweep;
       assert.equal(pagesRead, pagesBefore);
@@ -4614,6 +4830,21 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         { headSha: watch?.headSha, failedChecks: watch?.failedChecks, wakes: watch?.wakes },
         { headSha: "abc1234def", failedChecks: ["lint"], wakes: incomplete ? 1 : 0 },
       );
+      if (mode === "paginated") {
+        // Same thread, cursor and count. Only the text and edit time of a late reply change.
+        twelfth = { ...twelfth, body: "Revised reply.", editedAt: "2999-01-01T00:00:04.000Z" };
+        yield* TestClock.adjust("30 minutes");
+        yield* reactor.sweep;
+        yield* TestClock.adjust("30 minutes");
+        yield* reactor.sweep;
+        const updated = yield* orchestrator.getThreadRecords(threadId, ["messages"]);
+        const edits = updated.messages.filter((message) => message.text.includes("Revised reply."));
+        assert.lengthOf(edits, 1);
+        assert.notInclude(edits[0]!.text, "Eleventh reply.");
+        const latest = (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch;
+        assert.equal(latest?.remarksThrough, twelfth.editedAt);
+        assert.deepEqual(latest?.remarkIds, [twelfth.id]);
+      }
     }),
   );
 
@@ -4901,7 +5132,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     },
     { name: "an unmarked background command", work: "command" as const, settles: true },
     { name: "a task delegated to another thread", work: "delegated" as const, settles: true },
-  ])("checks for $name before settling a completed turn", ({ work, settles }) =>
+  ])("checks for $name before closing a completed turn", ({ work, settles }) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const eventSink = yield* EventSink.EventSinkV2;
@@ -5022,6 +5253,23 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const error = yield* settle.pipe(Effect.flip);
       assert.equal(error._tag, "OrchestratorDispatchError");
       assert.equal(error.cause, `Thread ${threadId} has background work. Wait or press Stop.`);
+      if (work === "awaited-command") {
+        // The agent can ask before the turn finishes or once the chat looks idle.
+        for (const request of [{ afterRunId: run.id }, { creationSource: "mcp" as const }]) {
+          const archive = yield* orchestrator
+            .dispatch({
+              ...request,
+              type: "thread.archive",
+              threadId,
+              commandId: CommandId.make(
+                `${threadId}:archive:${"afterRunId" in request ? "after" : "now"}`,
+              ),
+            })
+            .pipe(Effect.flip);
+          assert.include(String(archive.cause), "has more work");
+        }
+        assert.isNull((yield* orchestrator.getThreadProjection(threadId)).thread.archivedAt);
+      }
       const projection = yield* orchestrator.getThreadProjection(threadId);
       assert.isNull(projection.thread.settledOverride);
     }),
@@ -5336,7 +5584,6 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const result = yield* threadManagement.archiveThread({
           threadId,
           commandId: CommandId.make(`${prefix}-archive`),
-          byOwnAgent: true,
         });
         assert.deepEqual(result, { archivesWhenTurnEnds: true });
         assert.isNull((yield* orchestrator.getThreadProjection(threadId)).thread.archivedAt);
@@ -5987,6 +6234,17 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       assert.isDefined(activeRun);
       assert.isDefined(queuedRun);
 
+      // A chat that looked idle to another agent can start before its archive is dispatched.
+      const racingArchive = {
+        type: "thread.archive",
+        creationSource: "mcp",
+        commandId: CommandId.make("runtime-layer-archive-racing-agent"),
+        threadId,
+      } as const;
+      const refused = yield* orchestrator.dispatch(racingArchive).pipe(Effect.flip);
+      assert.include(String(refused.cause), "has more work");
+      assert.isNull((yield* orchestrator.getThreadProjection(threadId)).thread.archivedAt);
+
       yield* orchestrator.dispatch({
         type: "thread.archive",
         commandId: CommandId.make("runtime-layer-archive-queued-archive"),
@@ -6095,8 +6353,11 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         });
         assert.deepEqual((yield* queue).texts, ["Second.", "First.", "From another chat."]);
 
-        for (const round of [1, 2]) {
-          yield* TestClock.adjust("1 second");
+        // First in the same millisecond as Remove, twice later, then after a clock correction.
+        for (const round of [0, 1, 2, 3]) {
+          if (round === 1 || round === 2) yield* TestClock.adjust("1 second");
+          if (round === 3)
+            yield* TestClock.setTime(DateTime.toEpochMillis(yield* DateTime.now) - 60_000);
           yield* orchestrator.dispatch({
             type: "thread.archive",
             commandId: CommandId.make(`unarchive-queued-archive-${round}`),

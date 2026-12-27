@@ -69,7 +69,7 @@ function SendToBotDialog({ request }: { readonly request: SendToBotRequest }) {
     );
     setSending(false);
     if (!result.ok) return;
-    closeSendToBot();
+    if (useSendToBotRequest.getState().request === request) closeSendToBot();
     toastManager.add({ type: "success", title: `Sent to ${bot.name}` });
   };
 
@@ -93,6 +93,7 @@ function SendToBotDialog({ request }: { readonly request: SendToBotRequest }) {
             aria-label="Note"
             autoFocus
             value={note}
+            disabled={sending}
             maxLength={BOT_SEND_NOTE_MAX}
             placeholder="Add a note (optional)"
             rows={3}

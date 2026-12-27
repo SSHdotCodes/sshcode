@@ -6,10 +6,15 @@ import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
-const state = vi.hoisted(() => ({ presentations: new Map(), hideNames: false }));
+const state = vi.hoisted(() => ({
+  presentations: new Map(),
+  labels: new Map<string, string>(),
+  hideNames: false,
+}));
 vi.mock("@effect/atom-react", async (original) => ({
   ...(await original<typeof import("@effect/atom-react")>()),
-  useAtomValue: () => state.presentations,
+  useAtomValue: (atom: unknown) =>
+    atom === displayLabelsAtom ? state.labels : state.presentations,
 }));
 vi.mock("@tanstack/react-router", () => ({
   Link: ({ children }: { children?: ReactNode }) => <a href="/">{children}</a>,
@@ -32,6 +37,7 @@ vi.mock("../../hooks/useSettings", () => ({
 vi.mock("../chat/ProviderInstanceIcon", () => ({ ProviderInstanceIcon: () => null }));
 vi.mock("./PlanActivity", () => ({ PlanActivity: () => null }));
 
+import { displayLabelsAtom } from "../../state/environmentLabels";
 import { UsageLimitsSection } from "./UsageLimits";
 import { clearUsageLimitsFocus, focusUsageLimitsPlan } from "./usageLimitsFocus";
 
@@ -76,6 +82,7 @@ beforeEach(() => {
     scrolledTo.push(this.querySelector("h2")!.textContent!);
   };
   scrolledTo.length = 0;
+  state.labels.clear();
   state.hideNames = false;
   root = createRoot(document.body.appendChild(document.createElement("div")));
 });
@@ -137,10 +144,15 @@ it("names no computer in its notices while names are hidden", async () => {
   await show(presentations);
   expect(text()).toContain("Proxy hub on Bobs MacBook: Could not sign in.");
 
+  state.labels.set("mac", "Garden");
+  await show(presentations);
+  expect(text()).toContain("Proxy hub on Garden: Could not sign in.");
+
   state.hideNames = true;
   await show(presentations);
   expect(text()).toMatch(/Proxy hub on Computer \w+: Could not sign in\./);
   expect(text()).not.toContain("Bobs MacBook");
+  expect(text()).not.toContain("Garden");
 });
 
 it("leaves out only the hidden agent of those that were added from the registry", async () => {
@@ -188,5 +200,21 @@ it("does not say that agents report no limits before their computer was heard", 
 
   await show({ mac: computer("Mac", []) });
   expect(text()).toContain("None of the agents on these computers report a plan limit.");
+  expect(text()).toContain("Sign in to an agent");
+});
+
+it("does not send someone to sign in when a disconnected computer has a cached catalog", async () => {
+  const laptop = computer("Laptop", []);
+  await show({ laptop });
+  expect(text()).toContain("Sign in to an agent");
+
+  const away = { ...laptop, connection: { phase: "available" } };
+  await show({ laptop: away });
+  expect(text()).toContain("This computer is not connected");
+  expect(text()).not.toContain("Sign in to an agent");
+
+  await show({ laptop: away, desktop: computer("Desktop", []) });
+  expect(text()).toContain("None of the agents on the connected computers report a plan limit.");
+  await show({ laptop });
   expect(text()).toContain("Sign in to an agent");
 });

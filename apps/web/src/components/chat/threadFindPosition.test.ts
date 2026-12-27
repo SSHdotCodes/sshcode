@@ -46,6 +46,27 @@ describe("reading position for find", () => {
     });
   });
 
+  it("starts at the first subagent's card in view, else at the message after the cards", () => {
+    const container = viewport();
+    container.children[1]!.innerHTML = `
+      <span data-thread-find-text data-thread-find-entry="first">COD4</span>
+      <span data-thread-find-text data-thread-find-entry="second">COD4 COD4</span>`;
+    const seen = vi.spyOn(Range.prototype, "getBoundingClientRect");
+    seen.mockImplementation(function (this: Range) {
+      const card = this.startContainer.parentElement!.dataset.threadFindEntry;
+      return new DOMRect(0, card === "first" || this.startOffset === 0 ? 60 : 160, 40, 20);
+    });
+    expect(readThreadFindPosition(container, "COD4", () => "next-message", 100)).toEqual({
+      entryId: "second",
+      occurrence: 1,
+    });
+    seen.mockReturnValue(new DOMRect(0, 60, 40, 20));
+    expect(readThreadFindPosition(container, "COD4", () => "next-message", 100)).toEqual({
+      entryId: "next-message",
+      occurrence: 0,
+    });
+  });
+
   it("anchors unmatched or folded content and excludes rows hidden behind the composer", () => {
     const container = viewport("nothing");
     expect(readThreadFindPosition(container, "COD4", () => "folded-message", 100)).toEqual({

@@ -4,6 +4,7 @@ import {
   type ChatAttachment,
   type ChatImageAttachment,
   OrchestrationV2ContextHandoff,
+  type OrchestrationV2HistoricalMessage,
   type OrchestrationV2TurnItem,
   type OrchestrationV2Run,
   ProviderInstanceId,
@@ -33,6 +34,7 @@ import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/s
 
 import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
+import { forkRunOrdinals, type ProjectionStoreV2 } from "./ProjectionStore.ts";
 import { cancelledTurnItemWork } from "./RestartBackgroundNote.ts";
 
 /** Whether a restart cut the turn. What the user withdrew before it began is cancelled as well. */
@@ -45,20 +47,102 @@ export function cutByRestart(runs: ReadonlyArray<OrchestrationV2Run>) {
 /**
  * The runs whose conversation another provider needs. Failed and interrupted turns count, and so
  * does one a restart cut: the run that goes on with it holds neither its message nor its work.
- * Queued, withdrawn, and rolled-back runs must not be replayed as conversation.
+ * A fork or merge keeps what was in the conversation at its source turn, even after a rewind.
  */
 export function conversationRuns(
   runs: ReadonlyArray<OrchestrationV2Run>,
+  through?: OrchestrationV2Run,
 ): ReadonlyArray<OrchestrationV2Run> {
   const wasCut = cutByRestart(runs);
+  const inherited = through && forkRunOrdinals(runs, through);
   return runs.filter(
     (run) =>
-      run.status === "completed" ||
-      run.status === "failed" ||
-      run.status === "interrupted" ||
-      wasCut(run),
+      (through === undefined || run.ordinal <= through.ordinal) &&
+      (run.id === through?.id ||
+        run.status === "completed" ||
+        run.status === "failed" ||
+        run.status === "interrupted" ||
+        wasCut(run) ||
+        (run.status === "rolled_back" && inherited?.has(run.id))),
   );
 }
+
+type HandoffItem =
+  | OrchestrationV2TurnItem
+  | {
+      readonly type: "merged_history";
+      readonly messages: ReadonlyArray<OrchestrationV2HistoricalMessage>;
+    };
+
+/** A fresh session needs the conversation above each fork marker, oldest first.
+ * A delta (including a merge back) carries only the chat's own work. */
+export const readHandoffHistory = Effect.fnUntraced(function* (
+  read: ProjectionStoreV2["Service"]["getThreadRecords"],
+  threadId: ThreadId,
+  runIds: ReadonlyArray<RunId | null>,
+  includeInherited: boolean,
+) {
+  // A single row can stand for several merged forks. Use each saved transfer, at the
+  // turn that took it, never the fork's current contents or a later provider summary.
+  const segment = Effect.fnUntraced(function* (id: ThreadId, ids: ReadonlyArray<RunId | null>) {
+    const { thread, turnItems, contextHandoffs } = yield* read(
+      id,
+      ["turnItems", "contextHandoffs"],
+      {
+        turnItemRunIds: ids,
+        mergedIntoRunIds: ids,
+      },
+    );
+    if (contextHandoffs.length === 0) return { thread, turnItems };
+    // Keep each merge independent of the turn's first item. That item may have gone
+    // missing, or a restart may omit it because the live prompt carries it again.
+    const byRun = Map.groupBy(contextHandoffs, (handoff) => handoff.targetRunId);
+    const positions = new Map(ids.map((runId, index) => [runId, index]));
+    const items: HandoffItem[] = [];
+    let next = 0;
+    const addMergesThrough = (end: number) => {
+      while (next <= end) {
+        const runId = ids[next++];
+        if (runId == null) continue;
+        for (const merge of byRun.get(runId) ?? []) {
+          if (merge.history)
+            items.push({ type: "merged_history", messages: merge.history.messages });
+        }
+      }
+    };
+    for (const item of turnItems) {
+      if (item.runId !== null) addMergesThrough(positions.get(item.runId)!);
+      items.push(item);
+    }
+    addMergesThrough(ids.length - 1);
+    return { thread, turnItems: items };
+  });
+  const local = yield* segment(threadId, runIds);
+  let fork = local.thread.forkedFrom;
+  if (!includeInherited || fork?.type !== "run") return local.turnItems;
+  const seen = new Set([threadId]);
+  const segments = [local.turnItems];
+  while (fork?.type === "run" && !seen.has(fork.threadId)) {
+    const parent: ThreadId = fork.threadId;
+    const { runId } = fork;
+    seen.add(parent);
+    // The original may be gone from this computer. The fork still goes on with its own talk.
+    const original = yield* read(parent, ["runs"]).pipe(
+      Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.succeed(undefined) }),
+    );
+    const boundary = original?.runs.find((run) => run.id === runId);
+    if (!original || !boundary) break;
+    const { thread, runs } = original;
+    const inherited = conversationRuns(runs, boundary);
+    const { turnItems } = yield* segment(parent, [
+      ...(thread.historyOrigin === "v1_import" ? [null] : []),
+      ...inherited.map((run) => run.id),
+    ]);
+    segments.push(turnItems);
+    fork = thread.forkedFrom;
+  }
+  return segments.toReversed().flat();
+});
 
 export class ContextHandoffPrepareError extends Schema.TaggedError<ContextHandoffPrepareError>()(
   "ContextHandoffPrepareError",
@@ -103,7 +187,7 @@ export interface ContextHandoffServiceV2Shape {
     readonly fromProviderInstanceId: ProviderInstanceId;
     readonly toProviderInstanceId: ProviderInstanceId;
     readonly coveredRunOrdinals: OrchestrationV2ContextHandoff["coveredRunOrdinals"];
-    readonly deltaItems: ReadonlyArray<OrchestrationV2TurnItem>;
+    readonly deltaItems: ReadonlyArray<HandoffItem>;
     readonly createdAt: DateTime.Utc;
   }) => Effect.Effect<OrchestrationV2ContextHandoff, ContextHandoffServiceV2Error>;
   readonly prepareProviderHandoff: (input: {
@@ -120,7 +204,7 @@ export interface ContextHandoffServiceV2Shape {
       OrchestrationV2ContextHandoff["strategy"],
       "delta_since_target_last_seen" | "full_thread_summary"
     >;
-    readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
+    readonly items: ReadonlyArray<HandoffItem>;
     readonly createdAt: DateTime.Utc;
   }) => Effect.Effect<OrchestrationV2ContextHandoff, ContextHandoffServiceV2Error>;
 }
@@ -152,6 +236,38 @@ export function withAttachmentPaths(
   };
 }
 
+function handoffMessages(
+  items: ReadonlyArray<HandoffItem>,
+  attachmentsDir: string,
+  runs?: ReadonlyArray<OrchestrationV2Run>,
+) {
+  // Rewinding the source after a fork did not undo those turns in the fork.
+  const runStatuses = new Map(
+    runs?.filter((run) => run.status !== "rolled_back").map((run) => [run.id, run.status]),
+  );
+  const messages: OrchestrationV2HistoricalMessage[] = [];
+  const merged = new Set<string>();
+  for (const item of items) {
+    if (item.type === "merged_history") {
+      // A later merge from the same fork can contain all its earlier work.
+      for (const message of item.messages) {
+        if (merged.has(message.itemId)) continue;
+        merged.add(message.itemId);
+        messages.push(message);
+      }
+      continue;
+    }
+    const message = handoffMessage(withAttachmentPaths(item, attachmentsDir));
+    if (message !== null)
+      messages.push(
+        item.runId === null || !runs
+          ? message
+          : { ...message, runStatus: runStatuses.get(item.runId) },
+      );
+  }
+  return messages;
+}
+
 function compactText(text: string, maxLength = 240): string {
   const compacted = text.replace(/\s+/g, " ").trim();
   if (compacted.length <= maxLength) {
@@ -160,7 +276,7 @@ function compactText(text: string, maxLength = 240): string {
   return `${compacted.slice(0, maxLength - 3)}...`;
 }
 
-function summarizeDeltaItem(item: OrchestrationV2TurnItem): string | null {
+function summarizeDeltaItem(item: HandoffItem): string | null {
   switch (item.type) {
     case "user_message":
       return item.linkedPeer === undefined && item.senderLabel === undefined
@@ -175,7 +291,7 @@ function summarizeDeltaItem(item: OrchestrationV2TurnItem): string | null {
     case "file_change":
       return item.linkedEdit === undefined ? `- File change: ${item.fileName}` : null;
     case "checkpoint":
-      return `- Checkpoint: ${item.files.length} files`;
+      return `- Checkpoint: ${item.files.length} ${item.files.length === 1 ? "file" : "files"}`;
     case "handoff":
       return `- Handoff: ${compactText(item.summary ?? item.strategy)}`;
     default:
@@ -187,7 +303,7 @@ function makeForkDeltaSummary(input: {
   readonly sourceThreadId: ThreadId;
   readonly targetThreadId: ThreadId;
   readonly coveredRunOrdinals: OrchestrationV2ContextHandoff["coveredRunOrdinals"];
-  readonly deltaItems: ReadonlyArray<OrchestrationV2TurnItem>;
+  readonly deltaItems: ReadonlyArray<HandoffItem>;
 }): string {
   const itemLines = input.deltaItems.flatMap((item) => {
     const line = summarizeDeltaItem(item);
@@ -469,7 +585,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         readonly fromProviderInstanceId: ProviderInstanceId;
         readonly toProviderInstanceId: ProviderInstanceId;
         readonly coveredRunOrdinals: OrchestrationV2ContextHandoff["coveredRunOrdinals"];
-        readonly deltaItems: ReadonlyArray<OrchestrationV2TurnItem>;
+        readonly deltaItems: ReadonlyArray<HandoffItem>;
         readonly createdAt: DateTime.Utc;
       }) {
         const handoffId = yield* idAllocator.allocate
@@ -495,10 +611,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           coveredRunOrdinals: input.coveredRunOrdinals,
         });
         const selected = selectHistory({
-          messages: input.deltaItems.flatMap((item) => {
-            const message = handoffMessage(withAttachmentPaths(item, attachmentsDir));
-            return message === null ? [] : [message];
-          }),
+          messages: handoffMessages(input.deltaItems, attachmentsDir),
           coverage,
           budget: tokenCap,
         });
@@ -543,7 +656,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         OrchestrationV2ContextHandoff["strategy"],
         "delta_since_target_last_seen" | "full_thread_summary"
       >;
-      readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
+      readonly items: ReadonlyArray<HandoffItem>;
       readonly createdAt: DateTime.Utc;
     }) {
       const handoffId = yield* idAllocator.allocate
@@ -564,19 +677,8 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
               }),
           ),
         );
-      const runStatuses = new Map(input.runs?.map((run) => [run.id, run.status]));
       const coverage = handoffCoverage(input);
-      const messages = input.items.flatMap((item) => {
-        const message = handoffMessage(withAttachmentPaths(item, attachmentsDir));
-        return message === null
-          ? []
-          : [
-              {
-                ...message,
-                ...(item.runId === null ? {} : { runStatus: runStatuses.get(item.runId) }),
-              },
-            ];
-      });
+      const messages = handoffMessages(input.items, attachmentsDir, input.runs);
       const selected = selectHistory({ messages, coverage, budget: tokenCap });
       // The record agents read back keeps the smallest handoff's size; delivery uses `history`.
       const summary =
@@ -600,7 +702,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           coverage,
           omittedItems: selected.omittedItems,
           omittedItemIds: selected.omittedItemIds,
-          ...workspaceOf(input.items),
+          ...workspaceOf(input.items.filter((item) => item.type !== "merged_history")),
         },
         createdByProviderInstanceId: null,
         createdAt: input.createdAt,

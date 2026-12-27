@@ -1988,6 +1988,14 @@ it("releases table column widths on collapse so a narrower chat can reflow", asy
     expect(headers.map((header) => header.style.minWidth)).toEqual(["420px", "460px"]);
     await act(async () => toggle().click());
     expect(headers.map((header) => header.style.minWidth)).toEqual(["", ""]);
+
+    // On the next expansion the single-line cells no longer fit side by side.
+    const table = container.querySelector("table")!;
+    Object.defineProperty(table, "clientWidth", { value: 880 });
+    Object.defineProperty(table.parentElement!, "clientWidth", { value: 440 });
+    await act(async () => toggle().click());
+    expect(toggle().getAttribute("aria-pressed")).toBe("true");
+    expect(headers.map((header) => header.style.minWidth)).toEqual(["", ""]);
   } finally {
     await act(async () => root.unmount());
     container.remove();

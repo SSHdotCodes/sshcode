@@ -52,6 +52,8 @@ export interface MonitorEvent {
   readonly sequence: number;
   /** A combined dispatch clears exactly these sequences in one journal write. */
   readonly sequences?: ReadonlyArray<number>;
+  /** The exit that may already have carried this output before a crash. */
+  readonly replayedWithExit?: number;
   readonly durable?: boolean;
   /** A job that looks stuck: delivered at once, like its end. */
   readonly urgent?: boolean;
@@ -264,6 +266,9 @@ const lineHash = (line: string) => {
   return `${line.length}:${hash.toString(16)}`;
 };
 
+/** Time since `then`, also when the computer's clock was set back past it: held output goes out. */
+const sinceMs = (then: number, now: number) => (now < then ? Infinity : now - then);
+
 const formatQuiet = (ms: number) =>
   ms >= 3_600_000
     ? `${Math.round(ms / 360_000) / 10} h`
@@ -314,6 +319,7 @@ const make = Effect.gen(function* () {
     outcome: OrchestrationV2Notification["outcome"],
     urgent = false,
     sequences?: ReadonlyArray<number>,
+    replayedWithExit?: number,
   ) =>
     Effect.gen(function* () {
       const { monitorId, threadId, description, generation = 0, sequence } = entry;
@@ -323,6 +329,7 @@ const make = Effect.gen(function* () {
         generation,
         sequence,
         ...(sequences ? { sequences } : {}),
+        ...(replayedWithExit === undefined ? {} : { replayedWithExit }),
         ...(urgent ? { urgent } : {}),
         ...(typeof entry.wakeOn === "string" ? { picked: true } : {}),
         text: `Monitor "${description}" (${monitorId}): ${summary}${detail ? `\n${detail}` : ""}`,
@@ -351,6 +358,7 @@ const make = Effect.gen(function* () {
       "updated",
       true,
       matches.length > 1 ? matches.map((m) => m.sequence) : undefined,
+      entry.completion === undefined ? undefined : entry.sequence,
     );
   };
   // A monitor that outlived a restart counts until `recover` relaunches it or
@@ -803,7 +811,7 @@ const make = Effect.gen(function* () {
               read.end && (read.exitCode !== undefined || !(yield* retryJobIo(jobs.alive(cursor))));
             if (
               lines.length > 0 &&
-              (ended || (now - lastFlush >= 5_000 && (yield* Queue.size(events)) < 128))
+              (ended || (sinceMs(lastFlush, now) >= 5_000 && (yield* Queue.size(events)) < 128))
             ) {
               yield* flushMatches;
             }
@@ -1299,7 +1307,7 @@ const make = Effect.gen(function* () {
                 const startedAt = yield* Clock.currentTimeNanos;
                 yield* read;
                 const now = yield* Clock.currentTimeMillis;
-                if (now - windowStart >= 60_000) {
+                if (sinceMs(windowStart, now) >= 60_000) {
                   windowStart = now;
                   windowBytes = 0;
                 }
@@ -1375,7 +1383,7 @@ const make = Effect.gen(function* () {
               }
               if (
                 holdsOutput() &&
-                (now - lastWake < wakeGap || (yield* Queue.size(events)) >= 128)
+                (sinceMs(lastWake, now) < wakeGap || (yield* Queue.size(events)) >= 128)
               ) {
                 if (input.wakeOn !== undefined) takeBatch();
                 return;
@@ -1387,7 +1395,7 @@ const make = Effect.gen(function* () {
               const hashes = info.restartable ? [...delivered] : undefined;
               savingOutput = true;
               wakeGap =
-                now - lastWake < 4 * wakeGap
+                sinceMs(lastWake, now) < 4 * wakeGap
                   ? Math.min(
                       input.wakeOn === undefined ? MAX_WAKE_GAP_MS : MAX_PICKED_WAKE_GAP_MS,
                       wakeGap * 2,
@@ -1512,10 +1520,16 @@ const make = Effect.gen(function* () {
                         while (true) {
                           const now = yield* Clock.currentTimeMillis;
                           const wait = Math.max(
-                            1_000 - (now - lastFlush),
-                            Math.min(1_000 - (now - lastOutput), 5_000 - (now - batchStartedAt)),
+                            1_000 - sinceMs(lastFlush, now),
+                            Math.min(
+                              1_000 - sinceMs(lastOutput, now),
+                              5_000 - sinceMs(batchStartedAt, now),
+                            ),
                           );
-                          if (wait <= 0 || (lineCount >= MAX_LINES && now - lastFlush >= 1_000))
+                          if (
+                            wait <= 0 ||
+                            (lineCount >= MAX_LINES && sinceMs(lastFlush, now) >= 1_000)
+                          )
                             break;
                           yield* Effect.sleep(wait);
                         }
@@ -1535,6 +1549,8 @@ const make = Effect.gen(function* () {
                     Effect.forever(
                       Effect.gen(function* () {
                         const lookedAt = yield* Clock.currentTimeMillis;
+                        // The clock was set back: the quiet stretch is counted from here.
+                        lastActivity = Math.min(lastActivity, lookedAt);
                         const quiet = lookedAt - lastActivity;
                         if (!silenceReported && quiet >= silenceMs) {
                           silenceReported = true;

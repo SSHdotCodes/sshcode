@@ -59,19 +59,24 @@ export function planRollback(
 ): RollbackPlan | undefined {
   const { runs } = records;
   if (targetOrdinal > 0 && !runs.some((run) => run.ordinal <= targetOrdinal)) return undefined;
-  const keptRuns = runs.filter(
-    (run) => run.ordinal <= targetOrdinal && run.status !== "rolled_back",
-  );
+  const keptRuns = runs
+    .filter((run) => run.ordinal <= targetOrdinal && run.status !== "rolled_back")
+    .toReversed();
+  const attemptsById = new Map(records.attempts.map((attempt) => [attempt.id, attempt]));
+  const turnsByAttempt = Map.groupBy(records.providerTurns, (turn) => turn.runAttemptId);
+  const turnsById = new Map(records.providerTurns.map((turn) => [turn.id, turn]));
   const turnOf = (run: OrchestrationV2Run) => {
-    const attempt = records.attempts.find((candidate) => candidate.id === run.activeAttemptId);
+    if (run.activeAttemptId === null) return undefined;
+    const attempt = attemptsById.get(run.activeAttemptId);
+    if (attempt === undefined) return undefined;
     // A goal run can span several native turns; go back to its last.
     return (
-      latestProviderTurnForAttempt(records.providerTurns, attempt?.id) ??
-      records.providerTurns.find((candidate) => candidate.id === attempt?.providerTurnId)
+      latestProviderTurnForAttempt(turnsByAttempt.get(attempt.id) ?? [], attempt.id) ??
+      (attempt.providerTurnId === null ? undefined : turnsById.get(attempt.providerTurnId))
     );
   };
   const lastKept = (providerThreadId?: ProviderThreadId): KeptTurn | "unknown" | undefined => {
-    for (const run of keptRuns.toReversed()) {
+    for (const run of keptRuns) {
       const turn = turnOf(run);
       const answeredBy = turn?.providerThreadId ?? run.providerThreadId ?? providerThreadId;
       if (providerThreadId !== undefined && answeredBy !== providerThreadId) continue;
@@ -83,9 +88,10 @@ export function planRollback(
   };
 
   // Stopped and failed runs after the target leave the sessions too, so they must not stay visible.
+  const queued = new Set(asked?.queuedRunIds);
   const sentSince = (run: OrchestrationV2Run) =>
     asked !== undefined &&
-    (run.ordinal > asked.lastRunOrdinal || asked.queuedRunIds.includes(run.id)) &&
+    (run.ordinal > asked.lastRunOrdinal || queued.has(run.id)) &&
     turnOf(run) === undefined;
   const discardedRuns = runs.filter(
     (run) =>

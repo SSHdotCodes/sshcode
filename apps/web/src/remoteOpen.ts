@@ -137,6 +137,7 @@ export function useRemoteOpenState(environmentId: EnvironmentId | null): RemoteO
 const REMOTE_FALLBACK_EDITORS: ReadonlyArray<EditorId> = ["vscode"];
 
 let cachedProbedEditors: ReadonlyArray<EditorId> | null = null;
+let editorProbe: Promise<ReadonlyArray<EditorId>> | undefined;
 
 export function useRemoteCapableEditors(): ReadonlyArray<EditorId> {
   const [editors, setEditors] = useState<ReadonlyArray<EditorId>>(
@@ -144,27 +145,21 @@ export function useRemoteCapableEditors(): ReadonlyArray<EditorId> {
   );
 
   useEffect(() => {
-    if (cachedProbedEditors !== null) {
-      return;
-    }
     const probe = window.desktopBridge?.probeRemoteEditors;
-    if (probe === undefined) {
-      cachedProbedEditors = REMOTE_FALLBACK_EDITORS;
-      return;
-    }
-    let cancelled = false;
-    probe().then(
+    if (probe === undefined) return;
+    // The menu, picker and keyboard shortcut all mount with the first chat.
+    editorProbe ??= probe().then(
       (ids) => {
         const remoteCapable = ids.filter((id) => REMOTE_CAPABLE_EDITOR_IDS.includes(id));
-        cachedProbedEditors = remoteCapable.length > 0 ? remoteCapable : REMOTE_FALLBACK_EDITORS;
-        if (!cancelled) {
-          setEditors(cachedProbedEditors);
-        }
+        return remoteCapable.length > 0 ? remoteCapable : REMOTE_FALLBACK_EDITORS;
       },
-      () => {
-        cachedProbedEditors = REMOTE_FALLBACK_EDITORS;
-      },
+      () => REMOTE_FALLBACK_EDITORS,
     );
+    let cancelled = false;
+    void editorProbe.then((editors) => {
+      cachedProbedEditors = editors;
+      if (!cancelled) setEditors(editors);
+    });
     return () => {
       cancelled = true;
     };

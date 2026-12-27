@@ -86,8 +86,8 @@ const makeBranchFarFromBase = Effect.fn("makeBranchFarFromBase")(function* () {
       },
     }).pipe(Effect.map(({ files }) => files)),
     /** What Git counts when it counts everything. */
-    expected: run(["--numstat"], []).pipe(
-      Effect.map((result) => ReviewFileStats.parseReviewNumstat(result.stdout)),
+    expected: run(["--raw", "--no-abbrev", "--numstat"], []).pipe(
+      Effect.map((result) => ReviewFileStats.parseReviewStats(result.stdout)),
     ),
   };
 });
@@ -113,8 +113,17 @@ describe("reviewFileStats", () => {
       assert.deepStrictEqual(edited, yield* repo.expected);
       assert.deepStrictEqual(
         edited.find((file) => file.path === "untracked file.txt"),
-        { path: "untracked file.txt", previousPath: null, additions: 4, deletions: 0 },
+        {
+          path: "untracked file.txt",
+          previousPath: null,
+          additions: 4,
+          deletions: 0,
+          status: "added",
+        },
       );
+      assert.strictEqual(edited.find((file) => file.path === "base/1.txt")?.status, "deleted");
+      assert.strictEqual(edited.find((file) => file.path === "moved.txt")?.status, "renamed");
+      assert.strictEqual(edited.find((file) => file.path === "base/0.txt")?.status, "modified");
       assert.deepStrictEqual(repo.commands.splice(0), ["--no-renames --raw", "--numstat some"]);
 
       // Edited files are remembered too, and so are they once committed.
@@ -125,6 +134,32 @@ describe("reviewFileStats", () => {
       assert.deepStrictEqual(yield* repo.read, edited);
       assert.deepStrictEqual(repo.commands.splice(0), ["--no-renames --raw", "--numstat some"]);
     }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect("says what happened to each file of a diff too big to remember, on every read", () =>
+    Effect.gen(function* () {
+      const paths = Array.from({ length: 60_001 }, (_, index) => `added/${index}.txt`);
+      const raw = paths
+        .map((path) => `:000000 100644 ${"0".repeat(40)} ${"1".repeat(40)} A\0${path}\0`)
+        .join("");
+      const numstat = paths.map((path) => `1\t0\t${path}\0`).join("");
+      const read = yield* ReviewFileStats.make;
+      const files = read({
+        repository: "/repo",
+        ref: "a".repeat(40),
+        root: "/repo",
+        runDiff: (options) =>
+          Effect.succeed({
+            exitCode: 0,
+            stdout: `${options.includes("--raw") ? raw : ""}${options.includes("--numstat") ? numstat : ""}`,
+            stderr: "",
+          }),
+      }).pipe(Effect.map((result) => result.files));
+      const first = yield* files;
+      assert.strictEqual(first.length, paths.length);
+      assert.isTrue(first.every((file) => file.status === "added"));
+      assert.isTrue((yield* files).every((file) => file.status === "added"));
+    }),
   );
 
   // More seeds: REVIEW_FILE_STATS_SEEDS=2,3,4

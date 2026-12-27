@@ -64,6 +64,8 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.shellOpenMacApp]: AuthSettingsWriteScope,
   // The owner's own vocabulary, read from their messages: owner devices only.
   [WS_METHODS.composerPersonalWords]: AuthSettingsWriteScope,
+  // How much the owner worked, when and with what: owner devices only, and usage too.
+  [WS_METHODS.wrappedRead]: AuthSettingsWriteScope,
   [WS_METHODS.projectsEnsureScratch]: AuthOrchestrationOperateScope,
   [WS_METHODS.notesMutate]: AuthOrchestrationOperateScope,
   [WS_METHODS.subagentRankingsToggleThumb]: AuthOrchestrationOperateScope,
@@ -143,6 +145,7 @@ export function clientRpcRequiredScopes(
   // Usage breakdowns include chat titles and links alongside quota data.
   if (method === WS_METHODS.serverGetUsageContributors)
     return [AuthDiagnosticsReadScope, AuthOrchestrationReadScope];
+  if (method === WS_METHODS.wrappedRead) return [AuthSettingsWriteScope, AuthDiagnosticsReadScope];
   if (
     method === ORCHESTRATION_V2_WS_METHODS.dispatchCommand &&
     Predicate.isObject(input) &&

@@ -8,6 +8,7 @@ import {
 } from "@t3tools/contracts";
 import {
   type HtmlRenderShortcut,
+  htmlRenderHeightFollower,
   htmlRenderShortcutsMessage,
   htmlRenderThemeFragment,
   htmlRenderThemeMessage,
@@ -68,8 +69,7 @@ const HTML_RENDER_SHORTCUT_COMMANDS: ReadonlySet<KeybindingCommand> = new Set([
   ...MODEL_PICKER_JUMP_KEYBINDING_COMMANDS,
 ]);
 
-export const isPdfPreviewFile = (path: string): boolean =>
-  /\.pdf$/i.test(path.split(/[?#]/, 1)[0] ?? "");
+export const isPdfPreviewFile = (path: string): boolean => /\.pdf$/i.test(path);
 
 /**
  * Renders an HTML or PDF document from its URL. HTML runs in a sandboxed frame
@@ -336,14 +336,22 @@ export function HtmlRenderDocument(props: {
   // inserts the frame; a passive effect could run after a fast page's first post.
   useLayoutEffect(() => {
     if (onContentHeight === undefined) return;
+    const follower = htmlRenderHeightFollower();
     const resize = (event: MessageEvent) => {
       const height = readHtmlRenderContentHeight(event.data);
-      if (height !== undefined && event.source === frameRef.current?.contentWindow) {
-        onContentHeight(height);
+      const frame = frameRef.current;
+      if (height !== undefined && frame && event.source === frame.contentWindow) {
+        follower.follow(height, frame.clientWidth, (displayHeight) => {
+          // A paused height can land after the frame is gone, and must not be saved for its next mount.
+          if (frame.isConnected) onContentHeight(displayHeight);
+        });
       }
     };
     window.addEventListener("message", resize);
-    return () => window.removeEventListener("message", resize);
+    return () => {
+      window.removeEventListener("message", resize);
+      follower.dispose();
+    };
   }, [onContentHeight]);
   if (display.error) return <FileSurfaceFailure message={display.error.message} />;
   if (display.url === null) return <FileSurfaceLoading />;

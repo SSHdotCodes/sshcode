@@ -60,6 +60,32 @@ it("picks a folder of this computer in the desktop app", async () => {
   });
 });
 
+it.each([
+  ["Skill folder path", "Add folder", "/skills/"],
+  ["Git URL", "Add Git URL", "https://example.invalid/"],
+])("keeps the next %s typed while an add is saving", async (label, action, prefix) => {
+  let reply!: (result: unknown) => void;
+  h.run.mockReturnValueOnce(
+    new Promise((resolve) => {
+      reply = resolve;
+    }),
+  );
+  await show("other", "Computer");
+  const field = host.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)!;
+  const enter = (value: string) =>
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, value);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  enter(prefix + "first");
+  await press(action);
+  enter(prefix + "next");
+  await act(async () => reply(AsyncResult.success(undefined)));
+  expect(field.value).toBe(prefix + "next");
+  await press(action);
+  expect(field.value).toBe("");
+});
+
 it("takes a typed path for another computer, whose folders the picker can't show", async () => {
   await show("tower", "Tower");
   expect(host.textContent).not.toContain("Add from a folder");

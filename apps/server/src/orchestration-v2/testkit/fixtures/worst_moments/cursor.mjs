@@ -9,11 +9,18 @@ const model = { id: "composer-2.5" };
 const errors = {
   "signed-out": () =>
     Object.assign(new Error("Invalid API key. Sign in again."), { name: "AuthenticationError" }),
+  offline: () =>
+    new TypeError("fetch failed", {
+      cause: Object.assign(new Error("getaddrinfo ENOTFOUND api2.cursor.sh"), {
+        code: "ENOTFOUND",
+      }),
+    }),
   "disk-full": () =>
     Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" }),
 };
 
-const makeAgent = (agentId) => ({
+/** The made-up key is the home of its account, since all of them share this process. */
+const makeAgent = (agentId, home) => ({
   agentId,
   close: () => {},
   send: async (message, { onDelta }) => {
@@ -28,7 +35,8 @@ const makeAgent = (agentId) => ({
       await tell({ type: "tool-call-started", callId, modelCallId: callId, toolCall });
       return { callId, toolCall };
     };
-    void playTurn(typeof message === "string" ? message : message.text, {
+    const agent = {
+      session: agentId,
       say: (text) => tell({ type: "text-delta", text }),
       command: tool,
       output: async (stdout) => {
@@ -47,7 +55,8 @@ const makeAgent = (agentId) => ({
         result.resolve(ended("finished"));
       },
       stopped: new Promise((resolve) => (stop = resolve)),
-    });
+    };
+    void playTurn(typeof message === "string" ? message : message.text, agent, home);
     return {
       id,
       agentId,
@@ -65,8 +74,8 @@ class CursorSdkError extends Error {}
 /** What `cursorSdk()` and `cursorSdkSqlite()` give, as far as SSHCode asks for it. */
 export const cursorSdk = () => ({
   Agent: {
-    create: async () => makeAgent(`agent-${NodeCrypto.randomUUID()}`),
-    resume: async (agentId) => makeAgent(agentId),
+    create: async ({ apiKey }) => makeAgent(`agent-${NodeCrypto.randomUUID()}`, apiKey),
+    resume: async (agentId, { apiKey }) => makeAgent(agentId, apiKey),
     listRuns: async () => ({ items: [] }),
     messages: { list: async () => [] },
   },

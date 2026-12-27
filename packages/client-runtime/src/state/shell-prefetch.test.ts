@@ -78,6 +78,7 @@ const settle = Effect.gen(function* () {
 const makeHarness = Effect.fn(function* (options: {
   readonly resumeCachedSnapshot: boolean;
   readonly prepared: PreparedConnection;
+  readonly http?: Effect.Effect<Option.Option<OrchestrationV2ShellSnapshot>>;
 }) {
   const httpLoads: string[] = [];
   const saved: OrchestrationV2ShellSnapshot[] = [];
@@ -112,8 +113,9 @@ const makeHarness = Effect.fn(function* (options: {
   const loader = ShellSnapshotLoader.ShellSnapshotLoader.of({
     resumeCachedSnapshot: options.resumeCachedSnapshot,
     load: (p) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
         httpLoads.push(p.httpBaseUrl);
+        if (options.http !== undefined) return yield* options.http;
         return Option.some(HTTP_SNAPSHOT);
       }),
   });
@@ -150,6 +152,85 @@ const makeHarness = Effect.fn(function* (options: {
 });
 
 describe("cold HTTP shell prefetch safety and prewarm liveness", () => {
+  it.effect.each(["success", "failed"])(
+    "uses the %s prefetch when the socket is already live at subscription",
+    (result) =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({
+          resumeCachedSnapshot: true,
+          prepared: preparedAt(TLS_URL),
+          http: result === "success" ? Effect.succeedSome(HTTP_SNAPSHOT) : Effect.succeedNone,
+        });
+        yield* settle;
+        const session = h.session(Effect.succeed(GOOD_CONFIG), TLS_URL);
+        yield* SubscriptionRef.set(h.opening, Option.some(session));
+        yield* SubscriptionRef.set(h.live, Option.some(session));
+        yield* SubscriptionRef.set(h.opening, Option.none());
+        yield* SubscriptionRef.update(h.state, (state) => ({
+          ...state,
+          phase: "connected" as const,
+          stage: null,
+        }));
+        yield* settle;
+        const after = yield* SubscriptionRef.get(h.shell);
+        yield* Scope.close(h.stateScope, Exit.void);
+        expect(h.httpLoads).toEqual([TLS_URL]);
+        if (result === "success") {
+          expect(Option.getOrThrow(after.snapshot).snapshotSequence).toBe(77);
+          expect(h.subscribeInputs[0]).toMatchObject({ afterSequence: 77 });
+        } else {
+          expect(Option.isNone(after.snapshot)).toBe(true);
+          expect(h.subscribeInputs).toHaveLength(1);
+          expect(h.subscribeInputs[0]).not.toHaveProperty("afterSequence");
+        }
+      }),
+  );
+
+  it.effect("does not request the same list again while the socket verifies its identity", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({ resumeCachedSnapshot: true, prepared: preparedAt(TLS_URL) });
+      const config = yield* Deferred.make<ServerConfig>();
+      const opening = h.session(Deferred.await(config), TLS_URL);
+      yield* SubscriptionRef.set(h.opening, Option.some(opening));
+      yield* settle;
+      // The driver publishes the opening session before reporting this stage.
+      yield* SubscriptionRef.update(h.state, (state) => ({
+        ...state,
+        stage: "synchronizing" as const,
+      }));
+      yield* settle;
+      yield* Deferred.succeed(config, GOOD_CONFIG);
+      yield* settle;
+      const after = yield* SubscriptionRef.get(h.shell);
+      yield* Scope.close(h.stateScope, Exit.void);
+      expect(h.httpLoads).toEqual([TLS_URL]);
+      expect(Option.getOrThrow(after.snapshot).snapshotSequence).toBe(77);
+    }),
+  );
+
+  it.effect("withdrawal cancels a list download already claimed by the opening socket", () =>
+    Effect.gen(function* () {
+      let interrupted = 0;
+      const h = yield* makeHarness({
+        resumeCachedSnapshot: true,
+        prepared: preparedAt(TLS_URL),
+        http: Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => void interrupted++))),
+      });
+      yield* settle;
+      yield* SubscriptionRef.set(h.opening, Option.some(h.session(Effect.never, TLS_URL)));
+      yield* settle;
+      yield* SubscriptionRef.set(h.opening, Option.none());
+      yield* settle;
+      const atWithdrawal = interrupted;
+      yield* Scope.close(h.stateScope, Exit.void);
+      expect({ loads: h.httpLoads.length, atWithdrawal, interrupted }).toEqual({
+        loads: 1,
+        atWithdrawal: 1,
+        interrupted: 1,
+      });
+    }),
+  );
+
   it.effect(
     "withdrawing an opening session whose initialConfig never settles leaves no waiter fiber",
     () =>

@@ -37,6 +37,13 @@ const errors = {
     name: "ProviderAuthError",
     data: { providerID: "fake", message: "401 Unauthorized: Invalid API key provided" },
   },
+  offline: {
+    name: "APIError",
+    data: {
+      message: "Unable to connect. Is the computer able to access the url?",
+      isRetryable: true,
+    },
+  },
   "disk-full": {
     name: "UnknownError",
     data: { message: "ENOSPC: no space left on device, write" },
@@ -103,6 +110,7 @@ async function run(sessionID, userID, text) {
   await emit("message.updated", { sessionID, info });
   await part({ id: id("prt"), type: "step-start" });
   return playTurn(text, {
+    session: sessionID,
     say: async (words) => {
       const spoken = { id: id("prt"), type: "text" };
       await part({ ...spoken, text: "", time: { start: at } });

@@ -8,6 +8,46 @@ const environmentId = EnvironmentId.make("laptop");
 const projectId = ProjectId.make("project");
 
 describe("settingInheritanceLayers", () => {
+  it("shows the template choice separately from the project's writing style", () => {
+    const style = {
+      ...DEFAULT_SERVER_SETTINGS.sourceControlWritingStyle,
+      mode: "custom" as const,
+      followChangeRequestTemplates: true,
+    };
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      sourceControlWritingStyle: style,
+      projectSettingsOverrides: {
+        [projectId]: {
+          sourceControlWritingStyle: { ...style, followChangeRequestTemplates: false },
+        },
+      },
+    };
+    const target = {
+      environmentId,
+      label: "Laptop",
+      projectId,
+      ...resolveProjectSettings(settings, projectId),
+    };
+    const templates = settingInheritanceLayers(
+      target,
+      settings,
+      "sourceControlWritingStyle",
+      "follow-change-request-templates",
+    );
+    expect(templates.slice(0, 2).map((layer) => [layer.value, layer.effective])).toEqual([
+      ["Off", true],
+      ["On", false],
+    ]);
+    const writing = settingInheritanceLayers(
+      target,
+      settings,
+      "sourceControlWritingStyle",
+      "source-control-writing-style",
+    );
+    expect(writing[0]?.value).toBe("Custom instructions");
+  });
+
   it("marks the built-in default effective when nothing is set", () => {
     const resolved = resolveProjectSettings(DEFAULT_SERVER_SETTINGS, null);
     const layers = settingInheritanceLayers(

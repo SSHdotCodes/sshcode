@@ -5,6 +5,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Stream from "effect/Stream";
 import { ProviderInstanceId } from "@t3tools/contracts";
 
 import {
@@ -181,9 +182,12 @@ it.layer(NodeServices.layer)("Grok home", (it) => {
       yield* fs.makeDirectory(main);
       yield* fs.writeFileString(source, "enabled = false\n");
       const updated = yield* Deferred.make<void>();
+      const report = yield* Deferred.make<FileSystem.WatchEvent.Update>();
       const edit = "enabled = true\n";
       const observedFs = FileSystem.make({
         ...fs,
+        watch: (directory) =>
+          directory === main ? Stream.fromEffect(Deferred.await(report)) : Stream.never,
         rename: (from, to) =>
           fs
             .rename(from, to)
@@ -209,8 +213,10 @@ it.layer(NodeServices.layer)("Grok home", (it) => {
         true,
       ).pipe(Effect.provideService(FileSystem.FileSystem, observedFs));
       expect(yield* fs.readFileString(target)).toContain("enabled = false");
+      // Make one real replacement, then deliver its report without relying on the host.
       yield* fs.writeFileString(source + ".new", edit);
       yield* fs.rename(source + ".new", source);
+      yield* Deferred.succeed(report, { _tag: "Update" as const, path: "config.toml" });
       yield* Deferred.await(updated);
       expect(yield* fs.readFileString(target)).toContain(edit);
     }).pipe(Effect.scoped),

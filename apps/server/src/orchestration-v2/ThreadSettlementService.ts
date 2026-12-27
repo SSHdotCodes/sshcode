@@ -20,6 +20,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -44,6 +45,8 @@ export interface SettlementPullRequest {
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
 const MINUTE_MS = 60 * 1_000;
+/** A linked pull request the host has not answered for since then no longer holds its chat. */
+const UNREAD_LINK_HOLD_MS = DAY_MS;
 const PERIODIC_SETTLEMENT_BACKOFF_MINUTES = [1, 2, 5, 10, 15] as const;
 export const QUEUED_TURN_START_GRACE_MS = 2 * 60 * 1_000;
 
@@ -182,7 +185,12 @@ export function resolveAutoSettlementAt(input: {
 }): DateTime.Utc | null {
   const { thread } = input;
   let pullRequest = input.pullRequest;
-  const links = visibleThreadPullRequests(thread.pullRequests ?? []);
+  const linked = visibleThreadPullRequests(thread.pullRequests ?? []);
+  // One that stayed unread for long, such as a deleted pull request, cannot hold the chat for good.
+  const links = linked.filter(
+    (link) =>
+      link.snapshot !== null || !(input.nowMs - Date.parse(link.linkedAt) > UNREAD_LINK_HOLD_MS),
+  );
   if (links.some((link) => link.snapshot === null || link.snapshot.state === "open")) return null;
   if (links.length > 0) {
     const terminalAt = (link: (typeof links)[number]) => {
@@ -214,7 +222,10 @@ export function resolveAutoSettlementAt(input: {
     return activityAtMs === null ? thread.createdAt : DateTime.makeUnsafe(activityAtMs);
   }
   const hasPullRequest =
-    pullRequest !== null || thread.linkedPullRequest != null || thread.branchPullRequest != null;
+    pullRequest !== null ||
+    linked.length > 0 ||
+    thread.linkedPullRequest != null ||
+    thread.branchPullRequest != null;
   if (input.autoSettleKeepPullRequests === true && hasPullRequest) return null;
   if (input.autoSettleAfterDays === null || activityAtMs === null) return null;
   // A passed wake timer restarts inactivity. An earlier wake can only delay settlement.
@@ -288,6 +299,7 @@ export const make = Effect.gen(function* () {
   const pullRequests = yield* PullRequestService.PullRequestService;
   const crypto = yield* Crypto.Crypto;
   const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const terminals = yield* TerminalManager.TerminalManager;
   const projectScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
   // Settling a settled thread re-emits thread.settled with the same settledAt,
@@ -315,6 +327,9 @@ export const make = Effect.gen(function* () {
 
     const settleThread = Effect.fn("ThreadSettlementServiceV2.settleThread")(
       function* (thread: (typeof candidates)[number], pullRequest: SettlementPullRequest | null) {
+        // A dispatch can finish synchronously and start the next one before sockets get a turn.
+        // Yield before reading the settings so a change during a long sweep still takes effect.
+        if (candidates.length > 1) yield* Effect.yieldNow;
         const currentSettings = resolveProjectSettings(
           yield* settingsService.getSettings,
           thread.projectId,
@@ -376,9 +391,16 @@ export const make = Effect.gen(function* () {
       .filter((thread) => visibleThreadPullRequests(thread.pullRequests ?? []).length === 0)
       .filter(
         (thread) =>
-          thread.branch !== null ||
           thread.linkedPullRequest != null ||
-          thread.branchPullRequest != null,
+          thread.branchPullRequest != null ||
+          // Match PR discovery's periodic sweep. Unvisited children still check
+          // their own events and in-app merges, and settle on inactivity above.
+          (thread.branch !== null &&
+            (threadId !== undefined ||
+              mergedPullRequest !== null ||
+              thread.lineage.relationshipToParent !== "subagent" ||
+              thread.createdBy === "user" ||
+              thread.lastVisitedAt != null)),
       );
     const [first] = lookupCandidates;
     if (first === undefined) return;
@@ -601,15 +623,39 @@ export const make = Effect.gen(function* () {
       if (thread.settledOverride !== "settled") return;
       const settledAtMs = toMillis(thread.settledAt);
       if (settledAtMs === null || settleActionRunAt.get(threadId) === settledAtMs) return;
+      const worktreeFolder = path.resolve(worktreePath);
+      const isChat = ({ lineage }: typeof thread) => lineage.relationshipToParent !== "subagent";
+      const sharing = (yield* projections.getThreadWorktreePaths()).filter(
+        (other) =>
+          other.threadId !== threadId && path.resolve(other.worktreePath) === worktreeFolder,
+      );
+      // A chat deleted in the meantime holds nobody up.
+      const findThread = (id: ThreadId) =>
+        projections
+          .getThread(id)
+          .pipe(
+            Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.succeed(null) }),
+          );
+      const createdAtMs = toMillis(thread.createdAt) ?? 0;
+      let othersWaited = false;
+      const settledHere: Array<readonly [ThreadId, number]> = [[threadId, settledAtMs]];
+      for (const { threadId: otherId } of sharing) {
+        const other = yield* findThread(otherId);
+        if (other === null || !isChat(other)) continue;
+        if (other.settledOverride !== "settled") return;
+        // A chat that settled while this one was open left the script to the last of them. Read
+        // from the stored times, so that a restart in between does not lose it.
+        const otherSettledAt = toMillis(other.settledAt);
+        if (otherSettledAt === null) continue;
+        settledHere.push([otherId, otherSettledAt]);
+        othersWaited ||=
+          otherSettledAt >= createdAtMs && settleActionRunAt.get(otherId) !== otherSettledAt;
+      }
       // The parent's worktree belongs to the parent; shared-worktree children
       // (subagents, forks, side chats) skip duplicate cleanup there.
-      if (thread.lineage.parentThreadId !== null) {
-        const parent = yield* projections.getThread(thread.lineage.parentThreadId).pipe(
-          Effect.catchTags({
-            ProjectionStoreThreadNotFoundError: () => Effect.succeed(null),
-          }),
-        );
-        if (parent?.worktreePath === worktreePath) return;
+      if (thread.lineage.parentThreadId !== null && !(othersWaited && isChat(thread))) {
+        const parent = yield* findThread(thread.lineage.parentThreadId);
+        if (parent?.worktreePath && path.resolve(parent.worktreePath) === worktreeFolder) return;
       }
       const run = yield* projectScripts.runForThread({
         threadId,
@@ -620,7 +666,9 @@ export const make = Effect.gen(function* () {
         observeCompletion: {},
       });
       // Recorded after a successful start, so a failed start retries on the next event.
-      settleActionRunAt.set(threadId, settledAtMs);
+      // One run cleans the folder for every chat settled in it, also when one sweep settled
+      // them together and the others' events are still to come.
+      for (const [id, at] of settledHere) settleActionRunAt.set(id, at);
       if (run.status === "started" && run.completion) {
         yield* run.completion.pipe(Effect.forkDetach);
       }

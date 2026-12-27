@@ -3,6 +3,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { usesChatGptSharing } from "@t3tools/shared/usageLimits";
 import { useState } from "react";
 import { useKeptWhileClosing } from "../../hooks/useKeptWhileClosing";
+import { displayLabelsAtom } from "../../state/environmentLabels";
 import { environmentPresentations } from "../../state/presentation";
 import { OpenAI } from "../Icons";
 import { Button } from "../ui/button";
@@ -32,6 +33,7 @@ function readAcknowledgedProfiles(): string[] {
 export function ChatGptWelcomeCoordinator() {
   const privateLabel = usePrivacyLabel();
   const presentations = useAtomValue(environmentPresentations.presentationsAtom);
+  const labels = useAtomValue(displayLabelsAtom);
   const [acknowledged, setAcknowledged] = useState(readAcknowledgedProfiles);
   const profiles = [...presentations].flatMap(([environmentId, presentation]) =>
     presentation.connection.phase !== "connected"
@@ -45,7 +47,7 @@ export function ChatGptWelcomeCoordinator() {
           environmentLabel: privateLabel(
             "Computer",
             environmentId,
-            presentation.entry.target.label,
+            labels.get(environmentId) ?? presentation.entry.target.label,
           ),
           providerName: provider.displayName ?? "Codex",
         })),

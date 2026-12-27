@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode } from "react";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
@@ -10,6 +10,7 @@ import {
   type ProviderSettingsFormOption,
   type ProviderSettingsFormSchemaAnnotation,
 } from "@t3tools/contracts";
+import { isFullPath } from "@t3tools/shared/path";
 import { PlusIcon, XIcon } from "lucide-react";
 
 import { cn } from "../../lib/utils";
@@ -26,6 +27,7 @@ import type { ProviderClientDefinition } from "@t3tools/provider-core/client";
 export type SettingsFormDefinition = Pick<ProviderClientDefinition, "settingsSchema"> & {
   readonly driverKind?: ProviderClientDefinition["driverKind"];
 };
+import { useRefusedText } from "./refusedSettings";
 import { SettingsRow } from "./settingsLayout";
 
 export interface ProviderSettingsFieldModel {
@@ -40,6 +42,8 @@ export interface ProviderSettingsFieldModel {
   readonly defaultBooleanValue?: boolean | undefined;
   /** Choices for a `select` control. The first entry is the default. */
   readonly options?: ReadonlyArray<ProviderSettingsFormOption> | undefined;
+  /** The text names a folder, so only a full path is taken. */
+  readonly folder?: boolean | undefined;
 }
 
 function titleizeFieldKey(key: string): string {
@@ -176,6 +180,7 @@ export function deriveProviderSettingsFields(
           ...(formAnnotation.control === "select" && formAnnotation.options
             ? { options: formAnnotation.options }
             : {}),
+          ...(formAnnotation.folder ? { folder: true } : {}),
         } satisfies ProviderSettingsFieldModel,
       ];
     });
@@ -183,15 +188,18 @@ export function deriveProviderSettingsFields(
 
 /**
  * What to save for a typed text: 300,000 becomes 300000 where the setting takes a plain number.
- * Null when the server would refuse it, since one refused setting turns the whole account off.
+ * Null when the server would refuse it, since one refused setting turns the whole account off,
+ * and for a folder that is no full path, which would lie wherever the server was started.
  */
 export function savedFieldText(
   definition: SettingsFormDefinition,
-  key: string,
+  field: Pick<ProviderSettingsFieldModel, "key" | "folder">,
   text: string,
 ): string | null {
+  const folder = text.trim();
+  if (field.folder && folder !== "" && !isFullPath(folder)) return null;
   const decode = Schema.decodeUnknownOption(
-    definition.settingsSchema.fields[key]! as Schema.Decoder<unknown>,
+    definition.settingsSchema.fields[field.key]! as Schema.Decoder<unknown>,
   );
   const plain = text.replace(/[\s,]/g, "");
   return [text, plain].find((candidate) => Option.isSome(decode(candidate))) ?? null;
@@ -352,6 +360,8 @@ interface ProviderSettingsFormProps {
    */
   readonly variant: "card" | "dialog" | "settings";
   readonly onChange: (nextConfig: Record<string, unknown> | undefined) => void;
+  /** `1` when a field starts to show a text that `onChange` was not told about, `-1` when it stops. */
+  readonly onRefusedCountChange?: ((change: 1 | -1) => void) | undefined;
 }
 
 /** Stores the default choice as an omitted key so unchanged configs stay small. */
@@ -413,6 +423,7 @@ interface ProviderSettingsFieldRowProps {
   readonly idPrefix: string;
   readonly variant: ProviderSettingsFormProps["variant"];
   readonly onChange: ProviderSettingsFormProps["onChange"];
+  readonly onRefusedCountChange: ProviderSettingsFormProps["onRefusedCountChange"];
 }
 
 function ProviderSettingsFieldRow({
@@ -422,9 +433,18 @@ function ProviderSettingsFieldRow({
   idPrefix,
   variant,
   onChange,
+  onRefusedCountChange,
 }: ProviderSettingsFieldRowProps) {
   const inputId = `${idPrefix}-${field.key}`;
-  const [refusedText, setRefusedText] = useState<string | null>(null);
+  // An add dialog owns its drafts. Closing it discards them.
+  const [refusedText, setRefusedText] = useRefusedText(inputId, onRefusedCountChange !== undefined);
+  const refused = refusedText !== null;
+  const reportRefused = useEffectEvent((change: 1 | -1) => onRefusedCountChange?.(change));
+  useEffect(() => {
+    if (!refused) return;
+    reportRefused(1);
+    return () => reportRefused(-1);
+  }, [refused]);
   const descriptionClassName =
     variant === "dialog"
       ? "text-2xs text-muted-foreground"
@@ -479,18 +499,19 @@ function ProviderSettingsFieldRow({
         />
       ) : (
         <DraftInput
+          key={inputId}
           id={inputId}
           aria-describedby={descriptionId}
           size="sm"
           className="w-full max-w-full @min-[32rem]/settings-row:w-56"
           type={field.control === "password" ? "password" : undefined}
           autoComplete={field.control === "password" ? "off" : undefined}
-          value={readProviderConfigString(value, field.key)}
+          // A refused text stays to be corrected, not typed again.
+          value={refusedText ?? readProviderConfigString(value, field.key)}
           placeholder={field.placeholder}
-          aria-invalid={refusedText !== null || undefined}
-          onFocus={() => setRefusedText(null)}
+          aria-invalid={refused || undefined}
           onCommit={(next) => {
-            const saved = savedFieldText(definition, field.key, next);
+            const saved = savedFieldText(definition, field, next);
             setRefusedText(saved === null ? next : null);
             if (saved !== null) onChange(nextProviderConfigWithFieldValue(value, field, saved));
           }}
@@ -507,10 +528,11 @@ function ProviderSettingsFieldRow({
           field.description ? <span id={descriptionId}>{field.description}</span> : undefined
         }
         status={
-          refusedText !== null ? (
+          refused ? (
             <span role="alert" className="text-destructive">
-              {field.control === "password" ? "This" : `“${refusedText}”`} does not fit here and was
-              not saved.
+              {field.folder
+                ? `Not saved. Enter a full path${field.placeholder ? `, such as ${field.placeholder}` : ""}.`
+                : "Not saved. This does not fit here."}
             </span>
           ) : undefined
         }
@@ -623,6 +645,7 @@ export function ProviderSettingsForm({
   idPrefix,
   variant,
   onChange,
+  onRefusedCountChange,
 }: ProviderSettingsFormProps) {
   const fields = useMemo(
     () => deriveProviderSettingsFields(definition, value ?? {}),
@@ -647,6 +670,7 @@ export function ProviderSettingsForm({
           idPrefix={idPrefix}
           variant={variant}
           onChange={onChange}
+          onRefusedCountChange={onRefusedCountChange}
         />
       ))}
       {isLocalAcp ? <ProviderCommandArguments value={value} onChange={onChange} /> : null}

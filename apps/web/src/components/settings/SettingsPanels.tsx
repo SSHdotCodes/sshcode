@@ -1,5 +1,4 @@
 import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
-import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
 import {
   chatRowDetailsFor,
   chatRowDetailVisibility,
@@ -7,6 +6,10 @@ import {
 } from "@t3tools/client-runtime/chat-row-details";
 import { useAtomValue } from "@effect/atom-react";
 import {
+  getClientSettings,
+  mergeEnvironmentSettings,
+  persistClientSettingsUpdate,
+  useClientSettings,
   useSharedSettingsSyncTargetIds,
   useUpdateEnvironmentSettings,
 } from "../../hooks/useSettings";
@@ -23,10 +26,21 @@ import { NotificationSettings } from "./NotificationSettings";
 import { CheckIcon, ChevronRightIcon, SearchIcon, SettingsIcon, XIcon } from "lucide-react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import type { CSSProperties, ReactNode } from "react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  startTransition,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useOptimistic,
+  useRef,
+  useState,
+} from "react";
 import {
   type BackgroundActivityProfile,
   type DesktopUpdateChannel,
+  type EnvironmentId,
+  ProjectId,
   ProviderDriverKind,
   type ProviderInstanceId,
   type ScopedThreadRef,
@@ -73,6 +87,7 @@ import { createModelSelection, pickModelSelection } from "@t3tools/shared/model"
 import * as Duration from "effect/Duration";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 import { APP_VERSION, HOSTED_APP_CHANNEL, HOSTED_APP_CHANNEL_LABEL } from "../../branding";
 import { CliCommandSettingsRow } from "./CliCommandSettingsRow";
 import {
@@ -182,8 +197,10 @@ import { ThemeLibrary } from "./ThemeSettings";
 import {
   backgroundActivityOverrideSettings,
   backgroundActivitySharedPolicySettings,
+  editModelOptions,
   durationToSeconds,
   getChangedSettingLabels,
+  hasChangedBackgroundActivitySettings,
   PROVIDER_HEALTH_INTERVAL_STEP_SECONDS,
   isProjectGroupingEnabled,
   projectGroupingModeFromToggle,
@@ -198,6 +215,7 @@ import {
   SettingsPageContainer,
   SettingsRow,
   SettingsSection,
+  SettingsSearchTarget,
   useSettingsSearchTarget,
   useSettingsSearchTargetId,
 } from "./settingsLayout";
@@ -606,6 +624,7 @@ function AboutVersionSection() {
 export function useSettingsRestore(onRestored?: () => void) {
   const {
     theme,
+    appearanceMode,
     setTheme,
     followSystem,
     setFollowSystem,
@@ -653,14 +672,14 @@ export function useSettingsRestore(onRestored?: () => void) {
     } catch {
       // Storage is unreadable; the render-time value is the best rollback.
     }
-    // The mix may have changed while the confirmation dialog was open; both
-    // the dirty check and the rollback must see the live value.
+    // Picking a theme also clears the mix. Leave the pair alone if either
+    // changed in another window while the question was open.
     const liveHalves = readThemeHalves();
-    const needsThemeReset = previousTheme !== "system";
-    const needsMixReset = liveHalves !== null;
-    // Same for the appearance mode: trusting the render-time value would skip
-    // the reset and report success while a non-system mode stayed in storage.
-    const needsFollowSystemReset = readAppearanceModePreference(previousTheme) !== "system";
+    const sameTheme = previousTheme === theme && Equal.equals(liveHalves, themeHalves);
+    const needsThemeReset = sameTheme && previousTheme !== "system";
+    const needsMixReset = sameTheme && liveHalves !== null;
+    const needsFollowSystemReset =
+      !followSystem && readAppearanceModePreference(previousTheme) === appearanceMode;
     const notifyThemeRestoreFailure = () => {
       toastManager.add(
         stackedThreadToast({
@@ -693,11 +712,13 @@ export function useSettingsRestore(onRestored?: () => void) {
       notifyThemeRestoreFailure();
       return;
     }
-    updateSettings({
+    const defaults = {
       appearanceContrast: DEFAULT_UNIFIED_SETTINGS.appearanceContrast,
       diffColorScheme: DEFAULT_UNIFIED_SETTINGS.diffColorScheme,
       chatWidth: DEFAULT_UNIFIED_SETTINGS.chatWidth,
       chatRowLook: DEFAULT_UNIFIED_SETTINGS.chatRowLook,
+      redesignEnabled: DEFAULT_UNIFIED_SETTINGS.redesignEnabled,
+      casualVoice: DEFAULT_UNIFIED_SETTINGS.casualVoice,
       newChatDashboardEnabled: DEFAULT_UNIFIED_SETTINGS.newChatDashboardEnabled,
       chatBackdropEnabled: DEFAULT_UNIFIED_SETTINGS.chatBackdropEnabled,
       sidebarPeekEnabled: DEFAULT_UNIFIED_SETTINGS.sidebarPeekEnabled,
@@ -721,6 +742,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       composerRichTextEnabled: DEFAULT_UNIFIED_SETTINGS.composerRichTextEnabled,
       sendShortcut: DEFAULT_UNIFIED_SETTINGS.sendShortcut,
       followUpBehavior: DEFAULT_UNIFIED_SETTINGS.followUpBehavior,
+      planModeEnabled: DEFAULT_UNIFIED_SETTINGS.planModeEnabled,
       contextWindowMeterEnabled: DEFAULT_UNIFIED_SETTINGS.contextWindowMeterEnabled,
       environmentIdentificationMode: DEFAULT_UNIFIED_SETTINGS.environmentIdentificationMode,
       glassOpacity: DEFAULT_UNIFIED_SETTINGS.glassOpacity,
@@ -728,8 +750,10 @@ export function useSettingsRestore(onRestored?: () => void) {
       sidebarThreadPreviewCount: DEFAULT_UNIFIED_SETTINGS.sidebarThreadPreviewCount,
       sidebarProjectGroupingMode: DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode,
       sidebarProjectSortOrder: DEFAULT_UNIFIED_SETTINGS.sidebarProjectSortOrder,
+      sidebarThreadSortOrder: DEFAULT_UNIFIED_SETTINGS.sidebarThreadSortOrder,
+      legacySidebarEnabled: DEFAULT_UNIFIED_SETTINGS.legacySidebarEnabled,
       sidebarWorkingShelfEnabled: DEFAULT_UNIFIED_SETTINGS.sidebarWorkingShelfEnabled,
-      hiddenChatRowDetails: [],
+      hiddenChatRowDetails: DEFAULT_UNIFIED_SETTINGS.hiddenChatRowDetails,
       sidebarAutoSettleAfterDays: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays,
       sidebarAutoSettleKeepPullRequests: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleKeepPullRequests,
       sidebarAutoSettleOnMerge: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge,
@@ -763,6 +787,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       fontSizePrompt: DEFAULT_UNIFIED_SETTINGS.fontSizePrompt,
       fontSizeCode: DEFAULT_UNIFIED_SETTINGS.fontSizeCode,
       fontSizeTerminal: DEFAULT_UNIFIED_SETTINGS.fontSizeTerminal,
+      fontSmoothing: DEFAULT_UNIFIED_SETTINGS.fontSmoothing,
       browserDefaultViewport: DEFAULT_UNIFIED_SETTINGS.browserDefaultViewport,
       browserDefaultZoomFactor: DEFAULT_UNIFIED_SETTINGS.browserDefaultZoomFactor,
       browserDefaultAppearance: DEFAULT_UNIFIED_SETTINGS.browserDefaultAppearance,
@@ -776,20 +801,33 @@ export function useSettingsRestore(onRestored?: () => void) {
       // name, so a user restoring defaults is told the agent regains access
       // rather than discovering it later.
       enableAgentBrowserAccess: DEFAULT_UNIFIED_SETTINGS.enableAgentBrowserAccess,
-    });
+    };
+    // Only send the choices that were changed when the question opened. Sending
+    // every default also undoes unrelated edits and contacts computers for local changes.
+    const changed = Struct.keys(defaults).filter((key) =>
+      targetSettings.some((settings) =>
+        key === "backgroundActivity"
+          ? hasChangedBackgroundActivitySettings(settings)
+          : !Equal.equals(settings[key], defaults[key]),
+      ),
+    );
+    updateSettings(Struct.pick(defaults, changed));
     if (chatListTabsEnabled === false) updateSharedSettings({ chatListTabsEnabled: true });
     onRestored?.();
   }, [
+    appearanceMode,
     changedSettingLabels,
     chatListTabsEnabled,
     updateSharedSettings,
     clearThemeHalves,
+    followSystem,
     onRestored,
     setFollowSystem,
     setTheme,
     setThemeHalf,
     theme,
     themeHalves,
+    targetSettings,
     updateSettings,
   ]);
 
@@ -854,7 +892,10 @@ function BackgroundActivityAdvancedDialog({
                     value === "battery-saver"
                   ) {
                     updateSettings({
-                      backgroundActivity: backgroundActivitySharedPolicySettings(settings, value),
+                      backgroundActivity: {
+                        ...backgroundActivitySharedPolicySettings(settings, value),
+                        edit: "baseProfile",
+                      },
                     });
                   }
                 }}
@@ -895,11 +936,9 @@ function BackgroundActivityAdvancedDialog({
                 step={5}
                 onCommit={(seconds) =>
                   updateSettings(
-                    backgroundActivityOverrideSettings(
-                      settings.backgroundActivity,
-                      resolvedBackgroundActivity,
-                      { automaticGitFetchInterval: Duration.seconds(seconds) },
-                    ),
+                    backgroundActivityOverrideSettings(settings, {
+                      automaticGitFetchInterval: Duration.seconds(seconds),
+                    }),
                   )
                 }
               />
@@ -919,11 +958,9 @@ function BackgroundActivityAdvancedDialog({
                 step={PROVIDER_HEALTH_INTERVAL_STEP_SECONDS}
                 onCommit={(seconds) =>
                   updateSettings(
-                    backgroundActivityOverrideSettings(
-                      settings.backgroundActivity,
-                      resolvedBackgroundActivity,
-                      { providerHealthRefreshInterval: Duration.seconds(seconds) },
-                    ),
+                    backgroundActivityOverrideSettings(settings, {
+                      providerHealthRefreshInterval: Duration.seconds(seconds),
+                    }),
                   )
                 }
               />
@@ -943,11 +980,9 @@ function BackgroundActivityAdvancedDialog({
                 step={5}
                 onCommit={(seconds) =>
                   updateSettings(
-                    backgroundActivityOverrideSettings(
-                      settings.backgroundActivity,
-                      resolvedBackgroundActivity,
-                      { hostPowerMonitorActiveInterval: Duration.seconds(seconds) },
-                    ),
+                    backgroundActivityOverrideSettings(settings, {
+                      hostPowerMonitorActiveInterval: Duration.seconds(seconds),
+                    }),
                   )
                 }
               />
@@ -967,11 +1002,9 @@ function BackgroundActivityAdvancedDialog({
                 step={30}
                 onCommit={(seconds) =>
                   updateSettings(
-                    backgroundActivityOverrideSettings(
-                      settings.backgroundActivity,
-                      resolvedBackgroundActivity,
-                      { hostPowerMonitorIdleInterval: Duration.seconds(seconds) },
-                    ),
+                    backgroundActivityOverrideSettings(settings, {
+                      hostPowerMonitorIdleInterval: Duration.seconds(seconds),
+                    }),
                   )
                 }
               />
@@ -988,13 +1021,9 @@ function BackgroundActivityAdvancedDialog({
                     checked={resolvedBackgroundActivity[key]}
                     onCheckedChange={(checked) =>
                       updateSettings(
-                        backgroundActivityOverrideSettings(
-                          settings.backgroundActivity,
-                          resolvedBackgroundActivity,
-                          {
-                            [key]: Boolean(checked),
-                          },
-                        ),
+                        backgroundActivityOverrideSettings(settings, {
+                          [key]: Boolean(checked),
+                        }),
                       )
                     }
                     aria-label={label}
@@ -2142,7 +2171,6 @@ export function GeneralSettingsPanel() {
     DEFAULT_UNIFIED_SETTINGS.textGenerationModelSelection ?? null,
   );
   const textGenerationModelDisabledReason = useScopedModelDisabledReason(
-    settings,
     textGenerationModelInstanceEntries,
   );
   const resolvedBackgroundActivity = resolveServerBackgroundActivitySettings(settings);
@@ -2151,6 +2179,12 @@ export function GeneralSettingsPanel() {
   const mixedBackgroundActivity = useScopedSettingsMixed(["backgroundActivity"]);
   const mixedAddProjectBaseDirectory = useScopedSettingsMixed(["addProjectBaseDirectory"]);
   const mixedTextGenerationModel = useScopedSettingsMixed(["textGenerationModelSelection"]);
+  const sameTextModel =
+    targets.length < 2 ||
+    targets.every(({ settings }) => {
+      const choice = settings.textGenerationModelSelection;
+      return choice.instanceId === textGenInstanceId && choice.model === textGenModel;
+    });
   // Never chosen (null) counts as off.
   const mixedWorkflowsBeta = targets.some(
     (item) => (item.settings.workflowsBeta === true) !== settings.workflowsBeta,
@@ -2296,22 +2330,27 @@ export function GeneralSettingsPanel() {
                       });
                       return;
                     }
-                    updateSettings({
-                      textGenerationModelSelection: resolveAppModelSelectionState(
-                        {
-                          ...settings,
-                          textGenerationModelSelection: pickModelSelection(
-                            textGenerationModelSelection,
-                            instanceId,
-                            model,
-                          ),
-                        },
-                        textGenerationProviders,
-                      ),
+                    updateSettings((current, target) => {
+                      const before = current.textGenerationModelSelection;
+                      const choice = pickModelSelection(before, instanceId, model);
+                      if (choice === before) return { textGenerationModelSelection: choice };
+                      const providers =
+                        connectedEnvironments.find(
+                          (item) => item.environmentId === target.environmentId,
+                        )?.serverConfig?.providers ?? [];
+                      return {
+                        textGenerationModelSelection: resolveAppModelSelectionState(
+                          {
+                            ...mergeEnvironmentSettings(current, getClientSettings()),
+                            textGenerationModelSelection: choice,
+                          },
+                          providers,
+                        ),
+                      };
                     });
                   }}
                 />
-                {textGenInstanceEntry ? (
+                {textGenInstanceEntry && sameTextModel ? (
                   <TraitsPicker
                     provider={textGenProvider}
                     models={
@@ -2331,6 +2370,16 @@ export function GeneralSettingsPanel() {
                     }
                     triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
                     onModelOptionsChange={(nextOptions) => {
+                      if (targets.length > 1) {
+                        updateSettings((current) => ({
+                          textGenerationModelSelection: editModelOptions(
+                            current.textGenerationModelSelection,
+                            textGenModelOptions,
+                            nextOptions,
+                          ),
+                        }));
+                        return;
+                      }
                       updateSettings({
                         textGenerationModelSelection: resolveAppModelSelectionState(
                           {
@@ -3595,7 +3644,7 @@ export function ChatsSettingsPanel() {
         {isElectron ? (
           <SettingsRow
             {...searchableSetting("quit-confirmation")}
-            description="Hold mode also quits on two quick presses."
+            description="Hold requires keyboard repeat. If it’s off, choose Double press or Direct."
             resetAction={
               settings.confirmQuit !== DEFAULT_UNIFIED_SETTINGS.confirmQuit ? (
                 <SettingResetButton
@@ -3707,8 +3756,22 @@ export function ArchivedThreadsPanel() {
     );
 
     const archivedProjects = Array.from(projectsByEnvironmentAndId.values());
+    const sortArchivedThreads = (list: Array<(typeof threads)[number]>) =>
+      list.toSorted((left, right) => {
+        const leftKey = left.archivedAt ?? left.createdAt;
+        const rightKey = right.archivedAt ?? right.createdAt;
+        return rightKey.localeCompare(leftKey) || right.id.localeCompare(left.id);
+      });
     const groups: Array<{
-      readonly project: (typeof archivedProjects)[number];
+      readonly project: {
+        readonly id: ProjectId;
+        readonly environmentId: EnvironmentId;
+        readonly title: string;
+        readonly workspaceRoot: string;
+        readonly faviconPath?: string | null | undefined;
+        readonly projectIcon?: (typeof archivedProjects)[number]["projectIcon"];
+        readonly isFallback?: boolean | undefined;
+      };
       readonly threads: Array<(typeof threads)[number]>;
     }> = [];
     for (const project of archivedProjects) {
@@ -3721,11 +3784,31 @@ export function ArchivedThreadsPanel() {
       if (projectThreads.length > 0) {
         groups.push({
           project,
-          threads: projectThreads.toSorted((left, right) => {
-            const leftKey = left.archivedAt ?? left.createdAt;
-            const rightKey = right.archivedAt ?? right.createdAt;
-            return rightKey.localeCompare(leftKey) || right.id.localeCompare(left.id);
-          }),
+          threads: sortArchivedThreads(projectThreads),
+        });
+      }
+    }
+    // Keep archived chats whose project row is gone visible so users can still open, unarchive, or delete them.
+    if (selectedProjectKeys === null) {
+      const orphanedByEnvironment = new Map<EnvironmentId, Array<(typeof threads)[number]>>();
+      for (const thread of threads) {
+        if (projectsByEnvironmentAndId.has(`${thread.environmentId}:${thread.projectId}`)) {
+          continue;
+        }
+        const bucket = orphanedByEnvironment.get(thread.environmentId) ?? [];
+        bucket.push(thread);
+        orphanedByEnvironment.set(thread.environmentId, bucket);
+      }
+      for (const [environmentId, orphanedThreads] of orphanedByEnvironment) {
+        groups.push({
+          project: {
+            id: ProjectId.make(`__removed_project__:${environmentId}`),
+            environmentId,
+            title: "Removed project",
+            workspaceRoot: "",
+            isFallback: true,
+          },
+          threads: sortArchivedThreads(orphanedThreads),
         });
       }
     }
@@ -3746,6 +3829,11 @@ export function ArchivedThreadsPanel() {
     () => archivedGroups.reduce((count, group) => count + group.threads.length, 0),
     [archivedGroups],
   );
+
+  const unavailable =
+    !isLoadingArchive &&
+    archivedGroups.length === 0 &&
+    (archiveError !== null || archiveNotice.offline !== null);
 
   const handleArchivedThreadContextMenu = useCallback(
     async (
@@ -3801,9 +3889,9 @@ export function ArchivedThreadsPanel() {
   );
 
   return (
-    <SettingsPageContainer>
+    <SettingsPageContainer className="gap-4">
       {totalArchivedCount > 0 || hasSearchQuery ? (
-        <div className="mb-3">
+        <div className="px-3 sm:px-4">
           <InputGroup>
             <InputGroupAddon align="inline-start">
               <SearchIcon aria-hidden className="size-4 text-muted-foreground" />
@@ -3841,10 +3929,32 @@ export function ArchivedThreadsPanel() {
           </InputGroup>
         </div>
       ) : null}
-      {filteredArchivedGroups.length === 0 ? (
+      {archiveError || archiveNotice.offline ? (
+        <SettingsSearchTarget
+          id={unavailable ? searchableSetting("archive").id : undefined}
+          className="space-y-2 px-3 text-xs sm:px-4"
+        >
+          {archiveError ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <p role="alert" className="text-destructive">
+                {archiveError}
+              </p>
+              <Button type="button" variant="outline" size="xs" onClick={refreshArchivedThreads}>
+                Try again
+              </Button>
+            </div>
+          ) : null}
+          {archiveNotice.offline ? (
+            <p className="text-muted-foreground">{archiveNotice.offline}</p>
+          ) : null}
+        </SettingsSearchTarget>
+      ) : null}
+      {filteredArchivedGroups.length === 0 && !unavailable ? (
         <SettingsSection
           id={isLoadingArchive ? undefined : searchableSetting("archive").id}
           title={searchableSetting("archive").title}
+          hideTitle
+          variant="plain"
         >
           <ListState
             loading={isLoadingArchive}
@@ -3853,18 +3963,14 @@ export function ArchivedThreadsPanel() {
                 ? "Loading archived chats…"
                 : hasSearchQuery
                   ? "No matching archived chats"
-                  : archiveError
-                    ? "Could not load archived chats"
-                    : "No archived chats"
+                  : "No archived chats"
             }
             description={
               isLoadingArchive
                 ? "Checking connected computers."
                 : hasSearchQuery
                   ? "Try a different title, project, path, or computer name."
-                  : (archiveError ??
-                    archiveNotice.offline ??
-                    "Chats you archive will appear here. You can restore them anytime.")
+                  : "You can restore chats here after you archive them."
             }
           >
             {hasSearchQuery ? (
@@ -3879,54 +3985,70 @@ export function ArchivedThreadsPanel() {
           <SettingsSection
             key={`${project.environmentId}:${project.id}`}
             id={index === 0 ? searchableSetting("archive").id : undefined}
-            title={privateLabel("Project", project.id, project.title)}
-            icon={<ProjectFavicon project={project} />}
+            title={
+              project.isFallback
+                ? project.title
+                : privateLabel("Project", project.id, project.title)
+            }
+            icon={project.isFallback ? undefined : <ProjectFavicon project={project} />}
+            variant="plain"
+            headerAction={
+              <span className="text-xs text-muted-foreground tabular-nums">
+                {projectThreads.length}
+              </span>
+            }
           >
-            {projectThreads.map((thread) => (
-              <SettingsRow
-                key={thread.id}
-                onContextMenu={(event) => {
-                  event.preventDefault();
-                  void (async () => {
-                    const result = await settlePromise(() =>
-                      handleArchivedThreadContextMenu(
-                        scopeThreadRef(thread.environmentId, thread.id),
-                        {
-                          x: event.clientX,
-                          y: event.clientY,
-                        },
-                        thread.source.movedTo === undefined,
-                        thread,
-                      ),
-                    );
-                    if (result._tag === "Failure") {
-                      const error = squashAtomCommandFailure(result);
-                      toastManager.add(
-                        stackedThreadToast({
-                          type: "error",
-                          title: "Could not change this archived chat",
-                          description:
-                            error instanceof Error ? error.message : "An error occurred.",
-                        }),
+            <ul className="@container/archive divide-y divide-border/60 border-t border-border/60">
+              {projectThreads.map((thread) => (
+                <li
+                  key={thread.id}
+                  className="grid grid-cols-[auto_1fr_auto] items-center gap-x-2.5 gap-y-0.5 px-3 py-2 hover:bg-accent/40 focus-within:bg-accent/40 sm:px-4 @lg/archive:grid-cols-[auto_1fr_auto_auto]"
+                  onContextMenu={(event) => {
+                    event.preventDefault();
+                    void (async () => {
+                      const result = await settlePromise(() =>
+                        handleArchivedThreadContextMenu(
+                          scopeThreadRef(thread.environmentId, thread.id),
+                          {
+                            x: event.clientX,
+                            y: event.clientY,
+                          },
+                          thread.source.movedTo === undefined,
+                          thread,
+                        ),
                       );
-                    }
-                  })();
-                }}
-                title={
-                  <span className="flex min-w-0 items-center gap-2.5">
+                      if (result._tag === "Failure") {
+                        const error = squashAtomCommandFailure(result);
+                        toastManager.add(
+                          stackedThreadToast({
+                            type: "error",
+                            title: "Could not change this archived chat",
+                            description:
+                              error instanceof Error ? error.message : "An error occurred.",
+                          }),
+                        );
+                      }
+                    })();
+                  }}
+                >
+                  <span className="row-span-2 self-start @lg/archive:self-center">
                     <ChatRowPictureOf thread={thread} now={nowMs} size={22} />
-                    <span className="min-w-0">{privateLabel("Chat", thread.id, thread.title)}</span>
                   </span>
-                }
-                description={
-                  <>
+                  <h3 className="min-w-0 text-sm font-medium wrap-anywhere">
+                    <Link
+                      to="/$environmentId/$threadId"
+                      params={{ environmentId: thread.environmentId, threadId: thread.id }}
+                      className="outline-none hover:underline focus-visible:underline"
+                    >
+                      {privateLabel("Chat", thread.id, thread.title)}
+                    </Link>
+                  </h3>
+                  <p className="col-start-2 row-start-2 min-w-0 text-xs text-muted-foreground tabular-nums">
                     Archived {formatRelativeTimeLabel(thread.archivedAt ?? thread.createdAt, nowMs)}
-                    {" \u00b7 Created "}
+                    {" · Created "}
                     {formatRelativeTimeLabel(thread.createdAt, nowMs)}
-                  </>
-                }
-                control={
-                  <span className="flex items-center justify-end gap-3">
+                  </p>
+                  <span className="justify-self-end @lg/archive:row-span-2">
                     {providerEntriesByEnvironment.has(thread.environmentId) ? (
                       <ChatAgentLogo
                         thread={thread}
@@ -3936,9 +4058,11 @@ export function ArchivedThreadsPanel() {
                         column
                       />
                     ) : null}
+                  </span>
+                  <span className="justify-self-end @lg/archive:row-span-2">
                     {thread.source.movedTo !== undefined ? (
                       <Button
-                        variant="outline"
+                        variant="ghost"
                         size="xs"
                         render={
                           <Link
@@ -3975,21 +4099,12 @@ export function ArchivedThreadsPanel() {
                       />
                     )}
                   </span>
-                }
-              />
-            ))}
+                </li>
+              ))}
+            </ul>
           </SettingsSection>
         ))
       )}
-      {/* Without any group the list's own state says it. */}
-      {archivedGroups.length > 0 && archiveError ? (
-        <p role="alert" className="px-1 text-xs text-destructive">
-          {archiveError}
-        </p>
-      ) : null}
-      {archivedGroups.length > 0 && archiveNotice.offline ? (
-        <p className="px-1 text-xs text-muted-foreground">{archiveNotice.offline}</p>
-      ) : null}
     </SettingsPageContainer>
   );
 }
@@ -4031,21 +4146,31 @@ function SessionBoxesSettingRow() {
 }
 
 /** Which extras chat rows show; the sidebar beside Settings follows each box as it changes. */
-function ChatRowDetailsSettingRow() {
-  const settings = useScopedSettings();
-  const updateSettings = useUpdateScopedSettings();
-  const hidden = settings.hiddenChatRowDetails;
+export function ChatRowDetailsSettingRow() {
+  const saved = useClientSettings((settings) => settings.hiddenChatRowDetails);
+  const [hidden, setHidden] = useOptimistic(saved);
   const shown = chatRowDetailVisibility(hidden);
+  function changeDetails(change: (current: readonly string[]) => readonly string[]) {
+    startTransition(async () => {
+      setHidden(change);
+      try {
+        // Apply the click to the latest list under the same lock as other device settings.
+        await persistClientSettingsUpdate((current) => ({
+          ...current,
+          hiddenChatRowDetails: change(current.hiddenChatRowDetails),
+        }));
+      } catch {
+        toastManager.add({ type: "error", title: "Could not save row details" });
+      }
+    });
+  }
   return (
     <SettingsRow
       {...searchableSetting("chat-row-details")}
       description="What chat rows show besides their title, status and time. Saved on this device."
       resetAction={
         hidden.length > 0 ? (
-          <SettingResetButton
-            label="row details"
-            onClick={() => updateSettings({ hiddenChatRowDetails: [] })}
-          />
+          <SettingResetButton label="row details" onClick={() => changeDetails(() => [])} />
         ) : null
       }
     >
@@ -4058,11 +4183,7 @@ function ChatRowDetailsSettingRow() {
             <Checkbox
               checked={shown[detail.id]}
               onCheckedChange={(checked) =>
-                updateSettings({
-                  hiddenChatRowDetails: [
-                    ...toggleChatRowDetail(hidden, detail.id, Boolean(checked)),
-                  ],
-                })
+                changeDetails((current) => toggleChatRowDetail(current, detail.id, checked))
               }
             />
             {detail.label}

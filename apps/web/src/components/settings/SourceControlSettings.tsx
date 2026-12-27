@@ -3,9 +3,9 @@ import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { ChevronDownIcon } from "lucide-react";
 import * as Duration from "effect/Duration";
 import * as Option from "effect/Option";
-import { useEffect, useState, type ReactNode } from "react";
+import { RegistryContext } from "@effect/atom-react";
+import { useContext, useEffect, useState, type ReactNode } from "react";
 import type {
-  BackgroundActivitySettings,
   SourceControlDiscoveryResult,
   SourceControlProviderAuth,
   SourceControlProviderDiscoveryItem,
@@ -36,6 +36,7 @@ import {
   EmptyTitle,
 } from "../ui/empty";
 import { Skeleton } from "../ui/skeleton";
+import { backgroundActivityOverrideSettings, durationToSeconds } from "./SettingsPanels.logic";
 import { IntervalSecondsField } from "./IntervalSecondsField";
 import { Switch } from "../ui/switch";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -71,39 +72,6 @@ const VCS_ICONS: Partial<Record<VcsDriverKind, Icon>> = {
 
 const SOURCE_CONTROL_SKELETON_ROWS = ["primary", "secondary"] as const;
 const GIT_FETCH_INTERVAL_STEP_SECONDS = 5;
-type BackgroundActivityOverridePatch = Partial<{
-  [K in keyof BackgroundActivitySettings["overrides"]]:
-    | BackgroundActivitySettings["overrides"][K]
-    | undefined;
-}>;
-
-function durationToSeconds(duration: Duration.Duration): number {
-  return Math.round(Duration.toMillis(duration) / 1_000);
-}
-
-function backgroundActivityOverrideSettings(
-  current: BackgroundActivitySettings,
-  overrides: BackgroundActivityOverridePatch,
-) {
-  const nextOverrides: BackgroundActivityOverridePatch = {
-    ...current.overrides,
-    ...overrides,
-  };
-  for (const [key, value] of Object.entries(nextOverrides)) {
-    if (value === undefined) {
-      delete nextOverrides[key as keyof typeof nextOverrides];
-    }
-  }
-  return {
-    backgroundActivity: {
-      schemaVersion: 1 as const,
-      profile: "custom" as const,
-      baseProfile: getBackgroundActivityBaseProfile(current),
-      overrides: nextOverrides as BackgroundActivitySettings["overrides"],
-    },
-  };
-}
-
 function optionLabel(value: Option.Option<string>): string | null {
   return Option.getOrNull(value);
 }
@@ -414,7 +382,7 @@ function GitFetchIntervalSettings() {
                   label="fetch interval"
                   onClick={() =>
                     updateSettings((current) =>
-                      backgroundActivityOverrideSettings(current.backgroundActivity, {
+                      backgroundActivityOverrideSettings(current, {
                         automaticGitFetchInterval: undefined,
                       }),
                     )
@@ -433,7 +401,7 @@ function GitFetchIntervalSettings() {
           step={GIT_FETCH_INTERVAL_STEP_SECONDS}
           onCommit={(seconds) =>
             updateSettings((current) =>
-              backgroundActivityOverrideSettings(current.backgroundActivity, {
+              backgroundActivityOverrideSettings(current, {
                 automaticGitFetchInterval: Duration.seconds(seconds),
               }),
             )
@@ -533,12 +501,13 @@ export function SourceControlSettingsPanel() {
     aggregate && environment
       ? ` · ${privateLabel("Computer", environment.environmentId, environment.label)}`
       : "";
+  const registry = useContext(RegistryContext);
   const discovery = useEnvironmentQuery(
     environmentId === null
       ? null
       : sourceControlEnvironment.discovery({
           environmentId,
-          input: {},
+          input: { probe: "list" },
         }),
   );
   const result = discovery.data ?? EMPTY_DISCOVERY_RESULT;
@@ -547,6 +516,9 @@ export function SourceControlSettingsPanel() {
   const isInitialScanPending = discovery.isPending && discovery.data === null;
   const handleScan = () => {
     discovery.refresh();
+    // Publishing and cloning share the complete scan, separate from these rows.
+    if (environmentId !== null)
+      registry.refresh(sourceControlEnvironment.discovery({ environmentId, input: {} }));
   };
   /** The host's own settings form, for a host whose definition declares settings. */
   const hostSettingsPanel = (kind: string) => {

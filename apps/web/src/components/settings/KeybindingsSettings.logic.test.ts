@@ -14,6 +14,7 @@ import {
   commandLabel,
   groupKeybindingRows,
   keybindingConflictLabels,
+  keybindingForOtherComputer,
   keybindingFromKeyboardEvent,
   newWhenCondition,
   parseWhenExpressionDraft,
@@ -25,6 +26,21 @@ import {
 } from "./KeybindingsSettings.logic";
 
 describe("KeybindingsSettings.logic", () => {
+  it("adds on a second computer only when it did not show the replaced shortcut", () => {
+    const original = { key: "mod+shift+j", command: "terminal.toggle" } as const;
+    const next = { key: "mod+alt+j", command: original.command };
+    const edit = { ...next, replace: original };
+    expect(keybindingForOtherComputer(edit, compileResolvedKeybindingsConfig([original]))).toEqual(
+      edit,
+    );
+    expect(
+      keybindingForOtherComputer(
+        edit,
+        compileResolvedKeybindingsConfig([{ ...original, key: "mod+m" }]),
+      ),
+    ).toEqual(next);
+  });
+
   it("lists composer, provider, and pull request commands with editable defaults", () => {
     const rows = buildKeybindingRows(DEFAULT_RESOLVED_KEYBINDINGS, "");
     for (const command of [

@@ -50,6 +50,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { projectThreadAwarenessV2 } from "@t3tools/shared/agentAwareness";
 import * as ReplyAttention from "@t3tools/shared/replyAttention";
 
+import { v2Projection } from "../../../../packages/client-runtime/src/state/orchestrationV2TestFixtures.ts";
+import * as ChatTabs from "../sessionBoxes/chatTabs.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import { readThreadCatchUp } from "./threadCatchUp.ts";
@@ -290,6 +292,60 @@ it.effect(
     }).pipe(Effect.provide(layerTest)),
 );
 
+it.live("answers other requests while building a long chat list in the original order", () => {
+  const tabs = ChatTabs.make().store;
+  const order: string[] = [];
+  let answeredAfter = 0;
+  return Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const thread = v2Projection.thread;
+    yield* store.apply({
+      id: EventId.make("create"),
+      type: "thread.created",
+      threadId: thread.id,
+      occurredAt: thread.createdAt,
+      payload: thread,
+    });
+    yield* sql`
+      WITH RECURSIVE chats(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM chats WHERE id < 1100)
+      INSERT INTO orchestration_v2_projection_threads
+        (thread_id, project_id, title, default_provider, provider_instance_id, runtime_mode,
+          interaction_mode, created_at, updated_at, payload_json)
+      SELECT 'copy-' || chats.id, project_id, title, default_provider, provider_instance_id,
+        runtime_mode, interaction_mode, created_at, updated_at,
+        json_set(payload_json, '$.id', 'copy-' || chats.id, '$.lineage.rootThreadId', 'copy-' || chats.id)
+      FROM orchestration_v2_projection_threads CROSS JOIN chats WHERE thread_id = ${thread.id}
+    `;
+    const snapshot = yield* store.getShellSnapshot({ skipSessionBoxReads: true });
+    assert.lengthOf(snapshot.threads, 1101);
+    assert.deepEqual(
+      snapshot.threads.map((row) => row.id),
+      order,
+    );
+    assert.isAbove(answeredAfter, 0);
+    assert.isBelow(answeredAfter, order.length);
+  }).pipe(
+    Effect.provide(
+      layerTest.pipe(
+        Layer.provide(
+          Layer.succeed(ChatTabs.ChatTabs, {
+            ...tabs,
+            get(id) {
+              if (order.length === 0)
+                setImmediate(() => {
+                  answeredAfter = order.length;
+                });
+              order.push(id);
+              return tabs.get(id);
+            },
+          }),
+        ),
+      ),
+    ),
+  );
+});
+
 it.effect("reads a full thread projection on the SQLite reader", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -343,12 +399,12 @@ it.effect("reads only live background routes from earlier interrupted attempts",
     const input = { threadId, currentProviderThreadId: providerThreadId, currentRunOrdinal: 2 };
     yield* sql`
       INSERT INTO orchestration_v2_projection_turn_items
-        (turn_item_id, thread_id, run_id, provider_thread_id, type, status, ordinal, updated_at, payload_json)
+        (turn_item_id, thread_id, run_id, node_id, provider_thread_id, type, status, ordinal, updated_at, payload_json)
       VALUES
-        ('route:live', ${threadId}, ${prior.id}, ${providerThreadId}, 'command_execution', 'running', 2, '2026-01-01', '{}'),
-        ('route:done', ${threadId}, ${prior.id}, ${providerThreadId}, 'command_execution', 'completed', 3, '2026-01-01', '{}'),
-        ('route: other-native-session', ${threadId}, ${prior.id}, 'other-provider', 'subagent', 'running', 4, '2026-01-01', '{}'),
-        ('route:current-run', ${threadId}, ${currentRunId}, ${providerThreadId}, 'dynamic_tool', 'waiting', 5, '2026-01-01', '{}')
+        ('route:live', ${threadId}, ${prior.id}, 'node:route:live', ${providerThreadId}, 'command_execution', 'running', 2, '2026-01-01', '{}'),
+        ('route:done', ${threadId}, ${prior.id}, 'node:route:done', ${providerThreadId}, 'command_execution', 'completed', 3, '2026-01-01', '{}'),
+        ('route: other-native-session', ${threadId}, ${prior.id}, NULL, 'other-provider', 'subagent', 'running', 4, '2026-01-01', '{}'),
+        ('route:current-run', ${threadId}, ${currentRunId}, NULL, ${providerThreadId}, 'dynamic_tool', 'waiting', 5, '2026-01-01', '{}')
     `;
     assert.deepEqual(yield* store.getInheritedBackgroundTurnItems(input), []);
     yield* store.apply({
@@ -364,9 +420,15 @@ it.effect("reads only live background routes from earlier interrupted attempts",
     const routes = yield* store
       .getInheritedBackgroundTurnItems(input)
       .pipe(Effect.withTracer(tracer));
-    assert.deepEqual(routes, [{ id: TurnItemId.make("route:live"), runId: prior.id }]);
+    assert.deepEqual(routes, [
+      {
+        id: TurnItemId.make("route:live"),
+        runId: prior.id,
+        nodeId: NodeId.make("node:route:live"),
+      },
+    ]);
     assert.lengthOf(statements, 2);
-    assert.match(statements[1]!, /SELECT item.turn_item_id, item.run_id/);
+    assert.match(statements[1]!, /SELECT item.turn_item_id, item.run_id, item.node_id/);
   }).pipe(Effect.provide(layerTest)),
 );
 
@@ -488,8 +550,8 @@ it.effect("runtime recovery finds retained runs without scanning completed tool 
       ),
       plan.join("\n"),
     );
-    // The only sort is the lost provider owner's run identities, never bodies.
-    assert.isTrue(plan[0]?.includes("runs_thread_ordinal_idx"));
+    // The runs are looked up by id. The only sort is their identities, never bodies.
+    assert.include(plan[0], "SEARCH run USING INDEX sqlite_autoindex", plan.join("\n"));
     const pendingItems = statements.find(
       (query) =>
         query.includes("SELECT item.payload_json") &&
@@ -3200,7 +3262,16 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       for (let pages = 0; cursor !== null; pages += 1) {
         assert.isBelow(pages, allIds.length);
         const page = yield* projectionStore.getThreadHistoryPage(threadId, cursor);
-        const indexPage = yield* projectionStore.getThreadHistoryPage(threadId, cursor, "missing");
+        // A removed anchor forces the full index to locate this page by position.
+        const indexPage = yield* projectionStore.getThreadHistoryPage(
+          threadId,
+          encodeThreadHistoryCursor({
+            snapshotSequence: 0,
+            sourceThreadId: threadId,
+            sourceItemId: "missing",
+            position: allIds.length - loaded.length,
+          }),
+        );
         assert.deepEqual(page, indexPage);
         assert.isAbove(page.items.length, 0);
         assert.isAtMost(page.items.length, THREAD_HISTORY_PAGE_POLICY.maxTurnItems);
@@ -3824,7 +3895,16 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           snapshotSequence: 0,
         });
         const localPage = yield* projectionStore.getThreadHistoryPage(threadId, cursor);
-        const indexPage = yield* projectionStore.getThreadHistoryPage(threadId, cursor, "missing");
+        // A removed anchor forces the full index to locate this page by position.
+        const indexPage = yield* projectionStore.getThreadHistoryPage(
+          threadId,
+          encodeThreadHistoryCursor({
+            snapshotSequence: 0,
+            sourceThreadId: threadId,
+            sourceItemId: "missing",
+            position: allIds.length - loaded.length,
+          }),
+        );
         assert.deepEqual(localPage, indexPage);
         loaded.unshift(...page.items.map((row) => String(row.sourceItemId)));
         cursor = page.nextCursor;
@@ -7391,6 +7471,77 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 
+  it.effect("getLimitRecoveryCandidates skips an unreadable thread and returns the rest", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const badThreadId = yield* addRolledBackRecoveryCandidate("limit-bad");
+      const goodThreadId = yield* addRolledBackRecoveryCandidate("limit-good");
+      const now = yield* DateTime.now;
+      const resetAt = DateTime.formatIso(DateTime.add(now, { hours: 1 }));
+      for (const [label, threadId] of [
+        ["bad", badThreadId],
+        ["good", goodThreadId],
+      ] as const) {
+        const run = (yield* store.getThreadProjection(threadId)).runs[0]!;
+        yield* store.apply({
+          id: EventId.make(`event:limit-unreadable:${label}:error`),
+          type: "turn-item.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make(`limit-unreadable:${label}:error`),
+            threadId,
+            runId: run.id,
+            nodeId: run.rootNodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            type: "error",
+            status: "failed",
+            title: "Usage limit reached",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            failure: {
+              class: "usage_limit",
+              message: "Plan limit reached.",
+              resetAt,
+              code: "usageLimitExceeded",
+              retryable: null,
+            },
+          },
+        });
+        yield* store.apply({
+          id: EventId.make(`event:limit-unreadable:${label}:run`),
+          type: "run.updated",
+          threadId,
+          runId: run.id,
+          occurredAt: now,
+          payload: { ...run, status: "failed", completedAt: now },
+        });
+      }
+      // Valid JSON so SQL filters match, but undecodable by the schema.
+      yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_set(payload_json, '$.createdAt', 'not-a-date')
+        WHERE thread_id = ${badThreadId}
+      `;
+      const candidates = yield* store.getLimitRecoveryCandidates({
+        now,
+        autoResume: true,
+        snooze: false,
+      });
+      assert.deepEqual(
+        candidates.map((row) => row.id),
+        [goodThreadId],
+      );
+      // A database of its own: the unreadable thread would fail every later test's thread list.
+    }).pipe(Effect.provide(layerTest, { local: true })),
+  );
+
   it.effect.each([
     ["memory", ProjectionStore.layerMemory],
     ["SQL", layerTest],
@@ -7456,6 +7607,38 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           payload: { ...error, id: TurnItemId.make("signed-out:repeat"), ordinal: 3 },
         });
         assert.deepEqual(yield* store.getSignedOutStops(options), expected);
+        // An account move also ends a turn, but only a Stop keeps the chat from going on.
+        const applyInterrupt = (key: string, forAccountMove?: true) =>
+          store.apply({
+            id: EventId.make(`event:signed-out:${key}`),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make("signed-out:interrupt"),
+              threadId,
+              runId: original.id,
+              nodeId: original.rootNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 4,
+              status: "completed",
+              title: "Interrupt requested",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "run_interrupt_request",
+              message: "Interrupt requested",
+              ...(forAccountMove ? { forAccountMove } : {}),
+            },
+          });
+        yield* applyInterrupt("moved", true);
+        assert.deepEqual(yield* store.getSignedOutStops(options), expected);
+        yield* applyInterrupt("stopped");
+        assert.deepEqual(yield* store.getSignedOutStops(options), []);
+        yield* applyInterrupt("moved-again", true);
         // A literal prefix: LIKE wildcards in it match only themselves.
         assert.deepEqual(
           yield* store.getSignedOutStops({ ...options, messagePrefix: "Claude_could%" }),
@@ -8853,6 +9036,169 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 
+  const forkAfterRewind = Effect.fnUntraced(function* (seconds: number, legacy = false) {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = yield* addRolledBackRecoveryCandidate(`before-fork:${seconds}`);
+    if (legacy) {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE orchestration_v2_projection_runs
+          SET payload_json = json_remove(payload_json, '$.rolledBackAfterOrdinal')
+          WHERE thread_id = ${threadId}`;
+    }
+    const source = yield* store.getThreadProjection(threadId);
+    const later = DateTime.add(yield* DateTime.now, { seconds });
+    const runId = RunId.make(`run:replacement:${seconds}`);
+    const nodeId = NodeId.make(`node:replacement:${seconds}`);
+    const event = { threadId, runId, nodeId, driver, providerInstanceId, occurredAt: later };
+    const replacement = {
+      ...source.runs[0]!,
+      id: runId,
+      rootNodeId: nodeId,
+      userMessageId: MessageId.make(`message:replacement:${seconds}`),
+      ordinal: 2,
+      requestedAt: later,
+      startedAt: later,
+      completedAt: later,
+      status: "completed" as const,
+    };
+    yield* store.apply({
+      ...event,
+      id: EventId.make(`event:replacement:${seconds}`),
+      type: "run.created",
+      payload: replacement,
+    });
+    const fork = ThreadId.make(`thread:after-rewind:${seconds}`);
+    yield* store.apply({
+      id: EventId.make(`event:after-rewind:${seconds}`),
+      type: "thread.created",
+      threadId: fork,
+      occurredAt: later,
+      payload: {
+        ...source.thread,
+        id: fork,
+        lineage: {
+          parentThreadId: threadId,
+          relationshipToParent: "fork",
+          rootThreadId: threadId,
+        },
+        forkedFrom: { type: "run", threadId, runId },
+        createdAt: later,
+        updatedAt: later,
+      },
+    });
+    const check = Effect.fnUntraced(function* (expected: string[]) {
+      const full = yield* store.getThreadProjection(fork);
+      const window = yield* store.getThreadSnapshotWindow(fork, { rowLimit: 10 });
+      const page = yield* store.getTimelinePage(fork, { view: "activity", limit: 10 });
+      assert.deepEqual(
+        {
+          full: full.visibleTurnItems.map((row) => row.item.title),
+          window: window.projection.visibleTurnItems.map((row) => row.item.title),
+          page: page.items.map((row) => row.item.title),
+          count: (yield* store.getThreadShell(fork))?.visibleItemCount,
+          list: (yield* store.getShellSnapshot()).threads.find((thread) => thread.id === fork)
+            ?.visibleItemCount,
+        },
+        {
+          full: expected,
+          window: expected,
+          page: expected,
+          count: expected.length,
+          list: expected.length,
+        },
+      );
+    });
+    // A fork at an empty replacement also excludes the earlier rewind.
+    yield* check(["Forked from conversation"]);
+    yield* store.apply({
+      ...event,
+      id: EventId.make(`event:replacement-item:${seconds}`),
+      type: "turn-item.updated",
+      payload: {
+        ...source.turnItems[0]!,
+        id: TurnItemId.make(`item:replacement:${seconds}`),
+        runId,
+        nodeId,
+        ordinal: 2,
+        status: "completed",
+        title: "Replacement",
+      },
+    });
+    const expected = ["Replacement", "Forked from conversation"];
+    yield* check(expected);
+    // Archiving a chat updates its old undone runs once more.
+    yield* store.apply({
+      ...event,
+      runId: source.runs[0]!.id,
+      nodeId: source.runs[0]!.rootNodeId!,
+      id: EventId.make(`event:touch-undone:${seconds}`),
+      type: "run.updated",
+      payload: source.runs[0]!,
+    });
+    yield* check(expected);
+    // A second undo, even with the clock behind the replacement, leaves this fork intact.
+    const rewind = DateTime.subtract(later, { seconds: 1 });
+    yield* store.apply({
+      ...event,
+      id: EventId.make(`event:rewind-replacement:${seconds}`),
+      occurredAt: rewind,
+      type: "run.updated",
+      payload: { ...replacement, status: "rolled_back", completedAt: rewind },
+    });
+    yield* check(expected);
+  });
+
+  it.effect("leaves a turn rewound before the fork out of every view of the fork", () =>
+    forkAfterRewind(1),
+  );
+  it.effect("keeps undo and replacement in run order in the same millisecond", () =>
+    forkAfterRewind(0),
+  );
+  it.effect("keeps undo and replacement in run order when the clock goes back", () =>
+    forkAfterRewind(-5),
+  );
+
+  it.effect("keeps undo and replacement in run order on a legacy projection", () =>
+    forkAfterRewind(-2, true),
+  );
+  it.effect("a run undone on an older server is not given an undo time by a later update", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = yield* addRolledBackRecoveryCandidate("undone-touched");
+      const undoneAfter = sql<{ readonly at: number | null }>`
+        SELECT json_extract(payload_json, '$.rolledBackAfterOrdinal') AS at
+        FROM orchestration_v2_projection_runs WHERE thread_id = ${threadId}`.pipe(
+        Effect.map((rows) => rows.map((row) => row.at)),
+      );
+      const run = (yield* store.getThreadProjection(threadId)).runs[0]!;
+      const touch = (id: string) =>
+        store.apply({
+          id: EventId.make(`event:undone-touched:${id}`),
+          type: "run.updated",
+          threadId,
+          runId: run.id,
+          nodeId: run.rootNodeId!,
+          driver,
+          providerInstanceId,
+          occurredAt: run.requestedAt,
+          payload: run,
+        });
+      const known = yield* undoneAfter;
+      assert.isNotNull(known[0]);
+      yield* touch("known");
+      assert.deepEqual(yield* undoneAfter, known);
+      yield* sql`UPDATE orchestration_v2_projection_runs
+        SET payload_json = json_remove(payload_json, '$.rolledBackAfterOrdinal')
+        WHERE thread_id = ${threadId}`;
+      yield* touch("unknown");
+      assert.deepEqual(yield* undoneAfter, [null]);
+    }),
+  );
+  it.effect("keeps undo and replacement in run order during replay", () =>
+    forkAfterRewind(-3).pipe(Effect.provide(ProjectionStore.layerMemory)),
+  );
+
   it.effect("keeps fork visible items stable after a source run is rolled back", () =>
     Effect.gen(function* () {
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
@@ -9041,6 +9387,39 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           },
         });
       }
+
+      // This empty fork point still contains turn two, so it precedes the undo.
+      const emptyBoundaryRunId = RunId.make(
+        "run:projection-fork-source-rollback:source:empty-boundary",
+      );
+      yield* projectionStore.apply({
+        id: EventId.make("event:projection-fork-source-rollback:empty-boundary-run"),
+        type: "run.updated",
+        threadId: sourceThreadId,
+        runId: emptyBoundaryRunId,
+        nodeId: NodeId.make("node:projection-fork-source-rollback:source:empty-boundary"),
+        driver,
+        occurredAt: now,
+        payload: {
+          id: emptyBoundaryRunId,
+          threadId: sourceThreadId,
+          ordinal: 3,
+          providerInstanceId,
+          modelSelection,
+          providerThreadId: sourceProviderThreadId,
+          userMessageId: MessageId.make(
+            "message:projection-fork-source-rollback:user:empty-boundary",
+          ),
+          rootNodeId: NodeId.make("node:projection-fork-source-rollback:source:empty-boundary"),
+          activeAttemptId: null,
+          status: "completed",
+          requestedAt: now,
+          startedAt: now,
+          completedAt: now,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      });
 
       const targetBeforeRollback = yield* projectionStore.getThreadProjection(targetThreadId);
       assert.deepEqual(
@@ -9240,37 +9619,6 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         ["source one", "one", "fork"],
       );
 
-      const emptyBoundaryRunId = RunId.make(
-        "run:projection-fork-source-rollback:source:empty-boundary",
-      );
-      yield* projectionStore.apply({
-        id: EventId.make("event:projection-fork-source-rollback:empty-boundary-run"),
-        type: "run.updated",
-        threadId: sourceThreadId,
-        runId: emptyBoundaryRunId,
-        nodeId: NodeId.make("node:projection-fork-source-rollback:source:empty-boundary"),
-        driver,
-        occurredAt: now,
-        payload: {
-          id: emptyBoundaryRunId,
-          threadId: sourceThreadId,
-          ordinal: 3,
-          providerInstanceId,
-          modelSelection,
-          providerThreadId: sourceProviderThreadId,
-          userMessageId: MessageId.make(
-            "message:projection-fork-source-rollback:user:empty-boundary",
-          ),
-          rootNodeId: NodeId.make("node:projection-fork-source-rollback:source:empty-boundary"),
-          activeAttemptId: null,
-          status: "completed",
-          requestedAt: now,
-          startedAt: now,
-          completedAt: now,
-          checkpointId: null,
-          contextHandoffId: null,
-        },
-      });
       yield* sql`
         UPDATE orchestration_v2_projection_threads
         SET payload_json = json_set(payload_json, '$.forkedFrom.runId', ${emptyBoundaryRunId})
@@ -11043,6 +11391,188 @@ it.effect(
             phase,
           );
         }
+      }
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "counts retried and followed-up subagents once using their latest row across SQL and memory shells",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = yield* addRolledBackRecoveryCandidate("sibling-retries");
+      const base = (yield* store.getThreadProjection(threadId)).runs[0]!;
+      const now = yield* DateTime.now;
+      const makeRun = (key: string, ordinal: number): OrchestrationV2Run => ({
+        ...base,
+        id: RunId.make(`run:sibling-retries:${key}`),
+        ordinal,
+        userMessageId: MessageId.make(`message:sibling-retries:${key}`),
+        status: "completed",
+        completedAt: now,
+      });
+      const launchRun = makeRun("launch", 2);
+      const retryRun = makeRun("retry", 3);
+      const followupRun = makeRun("followup", 4);
+      for (const run of [launchRun, retryRun, followupRun]) {
+        yield* store.apply({
+          id: EventId.make(`sibling-retries:run:${run.id}`),
+          type: "run.updated",
+          threadId,
+          occurredAt: now,
+          payload: run,
+        });
+      }
+      const putSubagent = (input: {
+        readonly eventKey: string;
+        readonly id: string;
+        readonly childThreadId: ThreadId;
+        readonly run: OrchestrationV2Run;
+        readonly status: OrchestrationV2Subagent["status"];
+      }) =>
+        store.apply({
+          id: EventId.make(`sibling-retries:subagent:${input.eventKey}`),
+          type: "subagent.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: NodeId.make(input.id),
+            threadId,
+            runId: input.run.id,
+            parentNodeId: input.run.rootNodeId!,
+            origin: "app_owned",
+            createdBy: "agent",
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: base.providerInstanceId,
+            providerThreadId: null,
+            childThreadId: input.childThreadId,
+            nativeTaskRef: null,
+            title: input.id,
+            model: "qa-balanced",
+            prompt: "Do the job",
+            status: input.status,
+            result: input.status === "failed" ? "boom" : input.status === "completed" ? "ok" : null,
+            startedAt: now,
+            completedAt: input.status === "running" ? null : now,
+            updatedAt: now,
+          },
+        });
+      const readTotals = Effect.gen(function* () {
+        const all = [
+          yield* store.getThreadShell(threadId),
+          (yield* store.getShellSnapshot()).threads.find((t) => t.id === threadId),
+          ProjectionStore.threadShellFromProjection(yield* store.getThreadProjection(threadId)),
+        ];
+        return all.map((shell) => {
+          const tasks = (shell?.pendingBackgroundTasks ?? []).flatMap((task) =>
+            task.kind === "subagent" && !task.held && !task.usageLimitPause ? [task] : [],
+          );
+          return {
+            running: tasks.length,
+            done: tasks.reduce((sum, task) => sum + (task.finishedSiblingCount ?? 0), 0),
+            failed: tasks.reduce((sum, task) => sum + (task.failedSiblingCount ?? 0), 0),
+            stopped: tasks.reduce((sum, task) => sum + (task.stoppedSiblingCount ?? 0), 0),
+          };
+        });
+      });
+
+      const runningChild = ThreadId.make("thread:sibling-retries:running");
+      const failedChild = ThreadId.make("thread:sibling-retries:failed");
+      const doneChild = ThreadId.make("thread:sibling-retries:done");
+      yield* putSubagent({
+        eventKey: "launch-running",
+        id: "node:sibling-retries:launch-running",
+        childThreadId: runningChild,
+        run: launchRun,
+        status: "running",
+      });
+      yield* putSubagent({
+        eventKey: "launch-failed",
+        id: "node:sibling-retries:launch-failed",
+        childThreadId: failedChild,
+        run: launchRun,
+        status: "failed",
+      });
+      yield* putSubagent({
+        eventKey: "launch-done",
+        id: "node:sibling-retries:launch-done",
+        childThreadId: doneChild,
+        run: launchRun,
+        status: "completed",
+      });
+      for (const totals of yield* readTotals) {
+        assert.deepEqual(totals, { running: 1, done: 1, failed: 1, stopped: 0 });
+      }
+
+      // Retrying the failed child creates a newer row for the same child thread in retryRun.
+      yield* putSubagent({
+        eventKey: "retry-running",
+        id: "node:sibling-retries:retry-failed",
+        childThreadId: failedChild,
+        run: retryRun,
+        status: "running",
+      });
+      for (const totals of yield* readTotals) {
+        assert.deepEqual(totals, { running: 2, done: 1, failed: 0, stopped: 0 });
+      }
+
+      // Once the retry completes, the failed sibling is now done, not failed.
+      yield* putSubagent({
+        eventKey: "retry-completed",
+        id: "node:sibling-retries:retry-failed",
+        childThreadId: failedChild,
+        run: retryRun,
+        status: "completed",
+      });
+      for (const totals of yield* readTotals) {
+        assert.deepEqual(totals, { running: 1, done: 2, failed: 0, stopped: 0 });
+      }
+
+      // Following up on a completed child moves it from done back to running while active.
+      yield* putSubagent({
+        eventKey: "followup-running",
+        id: "node:sibling-retries:followup-done",
+        childThreadId: doneChild,
+        run: followupRun,
+        status: "running",
+      });
+      for (const totals of yield* readTotals) {
+        assert.deepEqual(totals, { running: 2, done: 1, failed: 0, stopped: 0 });
+      }
+
+      // A second sibling running in retryRun must not double-count failedChild across two live launches.
+      const extraChild = ThreadId.make("thread:sibling-retries:extra");
+      yield* putSubagent({
+        eventKey: "retry-extra-running",
+        id: "node:sibling-retries:retry-extra",
+        childThreadId: extraChild,
+        run: retryRun,
+        status: "running",
+      });
+      for (const totals of yield* readTotals) {
+        assert.deepEqual(totals, { running: 3, done: 1, failed: 0, stopped: 0 });
+      }
+
+      // A follow-up can finish while the original assignment still has background work.
+      yield* putSubagent({
+        eventKey: "overlap-completed",
+        id: "node:sibling-retries:overlap",
+        childThreadId: runningChild,
+        run: followupRun,
+        status: "completed",
+      });
+      for (const totals of yield* readTotals) {
+        assert.deepEqual(totals, { running: 3, done: 1, failed: 0, stopped: 0 });
+      }
+      yield* putSubagent({
+        eventKey: "original-completed",
+        id: "node:sibling-retries:launch-running",
+        childThreadId: runningChild,
+        run: launchRun,
+        status: "completed",
+      });
+      for (const totals of yield* readTotals) {
+        assert.deepEqual(totals, { running: 2, done: 2, failed: 0, stopped: 0 });
       }
     }).pipe(Effect.provide(layerTest)),
 );

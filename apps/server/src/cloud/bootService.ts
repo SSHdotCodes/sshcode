@@ -20,6 +20,7 @@ import {
   pinnedRuntimePaths,
   PinnedRuntimeInstallError,
 } from "./pinnedRuntime.ts";
+import { BOOT_SERVICE_LOG_FILE } from "./serviceLog.ts";
 import {
   SERVICE_LAUNCHER_PROTOCOL,
   SERVICE_RESTART_PENDING_FILE,
@@ -38,8 +39,12 @@ const BOOT_SERVICE_UNIT_FILE = `${BOOT_SERVICE_NAME}.service`;
 const BOOT_SERVICE_LAUNCHD_LABEL = "io.github.sshdotcodes.sshcode.service";
 const BOOT_SERVICE_PLIST_FILE = `${BOOT_SERVICE_LAUNCHD_LABEL}.plist`;
 const BOOT_SERVICE_UNIT_ENV = "T3_BOOT_SERVICE_UNIT";
-/** File in the logs dir that receives the service's stdout and stderr. `sshcode triage` points agents at it. */
-export const BOOT_SERVICE_LOG_FILE = "boot-service.log";
+
+/** Where each service manager looks for this user's service. */
+export const bootServiceUnitPaths = (path: Path.Path, homeDir: string) => ({
+  systemd: path.join(homeDir, ".config", "systemd", "user", BOOT_SERVICE_UNIT_FILE),
+  launchd: path.join(homeDir, "Library", "LaunchAgents", BOOT_SERVICE_PLIST_FILE),
+});
 
 /** systemd expands `%` specifiers, including in unquoted append-log paths. */
 function escapeSystemdSpecifiers(value: string): string {
@@ -94,8 +99,9 @@ export function renderBootServiceUnit(plan: BootServicePlan): string {
   return [
     "[Unit]",
     "Description=SSHCode server",
-    "StartLimitIntervalSec=300",
-    "StartLimitBurst=5",
+    // Like launchd, never give up: what stops five starts in a row, such as a
+    // disk that is not there yet, often passes, and nobody may be near.
+    "StartLimitIntervalSec=0",
     "",
     "[Service]",
     "Type=simple",
@@ -142,7 +148,7 @@ export function renderBootServicePlist(
   options: { readonly homeDir: string; readonly environmentPath: string },
 ): string {
   // KeepAlive + ThrottleInterval mirror Restart=always + RestartSec=5. launchd
-  // has no StartLimitBurst analog; a hard crash loop respawns every 5s forever.
+  // has no start limit either; a hard crash loop respawns every 5s forever.
   // ExitTimeOut 90 matches systemd's default TimeoutStopSec. A plain stop
   // completes within the launcher's 5s child grace, but a stop that queues
   // behind an in-flight update transition can take much longer; launchd's
@@ -242,13 +248,7 @@ function systemdManager(input: {
   readonly path: Path.Path;
   readonly homeDir: string;
 }): BootServiceManager {
-  const unitPath = input.path.join(
-    input.homeDir,
-    ".config",
-    "systemd",
-    "user",
-    BOOT_SERVICE_UNIT_FILE,
-  );
+  const unitPath = bootServiceUnitPaths(input.path, input.homeDir).systemd;
   return {
     kind: "systemd",
     unitPath,
@@ -272,8 +272,8 @@ function systemdManager(input: {
         command: "systemctl",
         args: ["--user", "enable", BOOT_SERVICE_UNIT_FILE],
       },
-      // After StartLimitBurst crashes systemd refuses every start for StartLimitIntervalSec,
-      // also this one, which is how a person repairs exactly that.
+      // Services set up by an earlier version gave up after five crashes. systemd then refuses
+      // every start for a while, also this one, which is how a person repairs exactly that.
       {
         step: "clearing earlier failed starts",
         command: "systemctl",
@@ -318,12 +318,7 @@ function launchdManager(input: {
   readonly uid: number;
   readonly environmentPath: string;
 }): BootServiceManager {
-  const unitPath = input.path.join(
-    input.homeDir,
-    "Library",
-    "LaunchAgents",
-    BOOT_SERVICE_PLIST_FILE,
-  );
+  const unitPath = bootServiceUnitPaths(input.path, input.homeDir).launchd;
   const domainTarget = `gui/${input.uid}`;
   const serviceTarget = `${domainTarget}/${BOOT_SERVICE_LAUNCHD_LABEL}`;
   // bootout/enable are optional: they fail on not-loaded states that are fine

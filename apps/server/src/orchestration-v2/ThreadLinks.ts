@@ -580,7 +580,25 @@ export const isLinkNotice = (item: OrchestrationV2TurnItem) =>
     (item.type === "file_change" && item.linkedEdit !== undefined)) &&
   item.id.startsWith(LINK_NOTICE_ID_PREFIX);
 
-export function linkedEditPrompt(note: NonNullable<OrchestrationV2AppThread["linkedEditNote"]>) {
+type LinkedEditNote = NonNullable<OrchestrationV2AppThread["linkedEditNote"]>;
+
+/** Edits wait in one note, including those returned by a prompt the agent missed. */
+export function mergeLinkedEdits(
+  pending: LinkedEditNote | undefined,
+  added: LinkedEditNote,
+): LinkedEditNote {
+  if (pending === undefined) return added;
+  if (pending.editId === added.editId) return pending;
+  const paths = [...new Set([...pending.paths, ...added.paths])];
+  return {
+    editId: added.editId,
+    peer: pending.peer === added.peer ? added.peer : "",
+    paths: paths.slice(0, 8),
+    ...(paths.length > 8 || pending.more || added.more ? { more: true } : {}),
+  };
+}
+
+export function linkedEditPrompt(note: LinkedEditNote) {
   const peer =
     note.peer === "" ? "Linked chats" : `Linked chat “${clipUtf8(linkPeerTitle(note.peer), 96)}”`;
   const count = note.paths.length;

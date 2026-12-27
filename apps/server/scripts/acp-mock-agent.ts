@@ -297,9 +297,9 @@ function promptMentions(prompt: AcpSchema.PromptRequest["prompt"], word: string)
 const promptText = (prompt: AcpSchema.PromptRequest["prompt"]) =>
   prompt.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
 
-/** "qa:say <text>": the rest of the line as the reply, for a look at any Markdown. */
+/** "qa:say <text>": the rest of the line as the reply, "\\n" for a new line, to look at any Markdown. */
 const qaSaid = (prompt: AcpSchema.PromptRequest["prompt"]) =>
-  /qa:say (.+)/.exec(promptText(prompt))?.[1];
+  /qa:say (.+)/.exec(promptText(prompt))?.[1]?.replaceAll("\\n", "\n");
 
 function qaDelegateOptions(prompt: AcpSchema.PromptRequest["prompt"]) {
   for (const part of prompt) {
@@ -1766,6 +1766,15 @@ const program = Effect.gen(function* () {
             kind: "search",
             status: "completed",
             rawInput: { query: "top story on Hacker News today" },
+          },
+          {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "antigravity-named-web-search",
+            name: "search_web",
+            title: '"weather" on Web',
+            kind: "search",
+            status: "completed",
+            rawInput: { query: "weather" },
           },
           {
             sessionUpdate: "tool_call_update",
@@ -3902,7 +3911,7 @@ const program = Effect.gen(function* () {
         });
       }
 
-      if (emitToolCalls) {
+      if (emitToolCalls || (qaFixture && promptMentions(request.prompt, "qa:approval"))) {
         const toolCallId = "tool-call-1";
 
         yield* agent.client.sessionUpdate({

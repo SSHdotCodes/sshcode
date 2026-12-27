@@ -126,7 +126,7 @@ it.effect("production mcp layer exposes orchestration and native-device tools ov
         Layer.build,
       );
 
-      const registry = McpSessionRegistry.issueActiveMcpCredential({
+      const registry = McpSessionRegistry.__testing.issue({
         threadId: ThreadId.make("thread-scratch"),
         providerInstanceId: ProviderInstanceId.make("claudeAgent"),
         // Explicit device access keeps this list stable when preview is also

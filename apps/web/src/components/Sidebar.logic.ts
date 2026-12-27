@@ -10,18 +10,22 @@ import {
   type ChatOrderInput,
   type ChatStatus,
   type ChatStatusInput,
+  chatIsUnread,
   chatNeedsYou,
   chatPlace,
   compareChatPlaces,
   hasUnseenCompletion,
   isChatBusy as isSidebarSessionBusy,
+  isChatOnSettledShelf,
   resolveChatStatus as resolveSidebarThreadStatus,
   resolveThreadLastVisitedAt,
 } from "@t3tools/client-runtime/state/chat-order";
 import { ALL_CHATS_TAB } from "@t3tools/client-runtime/state/chat-tabs";
+import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { failureText } from "@t3tools/client-runtime/needsYou";
+import { formatProviderResetTime } from "@t3tools/client-runtime/providerHealth";
 import { failureNeedsYou } from "@t3tools/client-runtime/state/thread-inbox";
-import * as DateTime from "effect/DateTime";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { turnWait } from "@t3tools/shared/chatControls";
 import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
@@ -40,18 +44,21 @@ import {
   threadSearchContextTerms,
   threadSearchMatchKey,
 } from "@t3tools/client-runtime/state/thread-search";
-import type {
-  ContextMenuItem,
-  EnvironmentId,
-  ThreadId,
-  OrchestrationV2ProjectedTurnItem,
-  OrchestrationV2ThreadShell,
+import {
+  SECRET_REQUEST_TURN_ITEM_ID_PREFIX,
+  type ContextMenuItem,
+  type EnvironmentId,
+  type ScopedThreadRef,
+  type ThreadId,
+  type OrchestrationV2ProjectedTurnItem,
+  type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
 import type { SidebarProjectSortOrder, SidebarThreadSortOrder } from "@t3tools/contracts/settings";
 import type { AsyncResult } from "effect/reactivity";
 import { planPinnedReorder } from "@t3tools/client-runtime/state/thread-sort";
 import {
   effectiveSnoozed,
+  threadWokeAt,
   type ThreadSnoozeShell,
 } from "@t3tools/client-runtime/state/thread-settled";
 import {
@@ -66,6 +73,7 @@ import { createKeeper, sameFlatEntries } from "../lib/keepValue";
 import { cn, normalizeSearchText } from "../lib/utils";
 import { arrayElementsEqual } from "@t3tools/client-runtime/state/entities";
 import { isLatestRunSettled } from "../session-logic";
+import { markUnreadMenuItem } from "./threadActionMenu.logic";
 import { threadMessagePreview } from "./threadMessagePreview";
 
 export { threadMessagePreview as sidebarMessagePreview };
@@ -93,26 +101,32 @@ export function shouldNavigateAfterThreadPark(input: {
   );
 }
 
+export { nextThreadKeyAfterPark } from "@t3tools/client-runtime/state/thread-settled";
+
 /**
- * Where the reader goes when the chat they read is settled or snoozed: to the chat beside it in
- * split view, else the next row of the list, from the top again after the last. Null when every
- * other chat is put away too.
+ * Climbs subagent lineage to the visible lead chat that owns a sidebar row.
+ * Guards against cycles and follows cross-computer parent links.
  */
-export function nextThreadKeyAfterPark(input: {
-  readonly orderedKeys: readonly string[];
-  readonly parkedKey: string;
-  readonly besideKey: string | null;
-  readonly isPutAway: (key: string) => boolean;
-}): string | null {
-  const { orderedKeys, parkedKey, besideKey, isPutAway } = input;
-  if (besideKey !== null && !isPutAway(besideKey)) return besideKey;
-  const index = orderedKeys.indexOf(parkedKey);
-  if (index === -1) return null;
-  return (
-    [...orderedKeys.slice(index + 1), ...orderedKeys.slice(0, index)].find(
-      (key) => !isPutAway(key),
-    ) ?? null
-  );
+export function resolveSidebarRootThreadRef(
+  threadRef: ScopedThreadRef,
+  lookup: (ref: ScopedThreadRef) => Pick<EnvironmentThreadShell, "lineage"> | null | undefined,
+): ScopedThreadRef {
+  let current = threadRef;
+  const seen = new Set<string>([scopedThreadKey(current)]);
+  for (;;) {
+    const thread = lookup(current);
+    if (!thread || thread.lineage.relationshipToParent !== "subagent") return current;
+    const parentId = thread.lineage.parentThreadId;
+    if (parentId === null) return current;
+    const next = scopeThreadRef(
+      thread.lineage.parentEnvironmentId ?? current.environmentId,
+      parentId,
+    );
+    const nextKey = scopedThreadKey(next);
+    if (seen.has(nextKey)) return current;
+    seen.add(nextKey);
+    current = next;
+  }
 }
 
 const THREAD_SELECTION_SAFE_SELECTOR = "[data-thread-item], [data-thread-selection-safe]";
@@ -744,10 +758,11 @@ export async function archiveSelectedThreadEntries<
 
 export function buildMultiSelectThreadContextMenuItems(input: {
   count: number;
+  markUnreadCount?: number;
   hasRunningThread: boolean;
 }): readonly ContextMenuItem<"mark-unread" | "archive" | "delete">[] {
   return [
-    { id: "mark-unread", label: `Mark unread (${input.count})` },
+    markUnreadMenuItem(input.markUnreadCount === 0, input.markUnreadCount ?? input.count),
     {
       id: "archive",
       label: `Archive (${input.count})`,
@@ -970,13 +985,84 @@ export function useThreadJumpHintVisibility(): {
 
 export type SidebarQuickFilter = "all" | "unread" | "needs-you";
 
+/** A plan can be ready for review while a monitor still waits in the background. */
+export function sidebarAttentionStatus(
+  thread: SidebarThreadSummary,
+  status = resolveSidebarThreadStatus(thread),
+) {
+  return thread.hasActionableProposedPlan && (status === "ready" || status === "waiting")
+    ? "plan"
+    : status;
+}
+
 export function sidebarThreadAttentionLabel(thread: SidebarThreadSummary): string | null {
-  const status = resolveSidebarThreadStatus(thread);
+  const status = sidebarAttentionStatus(thread);
   if (status === "approval") return "Needs approval";
   if (status === "input") return "Needs you";
   if (status === "failed") return "Failed";
   if (status === "limited") return "Usage limit";
-  return thread.hasActionableProposedPlan ? "Plan ready" : null;
+  return status === "plan" ? "Plan ready" : null;
+}
+
+/** Label for an `input` status row, matching Overview's "API key" and "Secret" kinds. */
+export function resolveSidebarInputStatusLabel(thread: {
+  readonly source?: Pick<SidebarThreadSummary["source"], "pendingRuntimeRequest">;
+}): string {
+  const requestId = thread.source?.pendingRuntimeRequest?.id;
+  if (requestId?.startsWith(`${SECRET_REQUEST_TURN_ITEM_ID_PREFIX}api-key:`)) return "API key";
+  if (requestId?.startsWith(SECRET_REQUEST_TURN_ITEM_ID_PREFIX)) return "Secret";
+  return "Needs you";
+}
+
+/** True when a usage-limited chat has a known reset time that has already passed. */
+export function isSidebarUsageLimitReset(
+  thread: Pick<SidebarThreadSummary, "runtime" | "latestRun" | "updatedAt">,
+  nowMs: number,
+): boolean {
+  const resetAt = thread.runtime?.usageLimitResetAt;
+  if (thread.runtime?.lastErrorClass !== "usage_limit" || !resetAt) return false;
+  const resetAtMs = Date.parse(resetAt);
+  if (Number.isNaN(resetAtMs) || resetAtMs > nowMs) return false;
+  const stoppedAtMs = Date.parse(thread.latestRun?.completedAt ?? thread.updatedAt);
+  return Number.isNaN(stoppedAtMs) || resetAtMs > stoppedAtMs;
+}
+
+/** Concise failure reason for the sidebar hover card; empty string when the chat has no error. */
+export function resolveSidebarHoverFailureText(
+  thread: Pick<SidebarThreadSummary, "runtime" | "latestRun" | "updatedAt">,
+  nowMs: number,
+): string {
+  if (!thread.runtime?.lastError) return "";
+  if (thread.runtime.lastErrorClass === "usage_limit") {
+    const resetAt = thread.runtime.usageLimitResetAt;
+    if (resetAt) {
+      const resetAtMs = Date.parse(resetAt);
+      if (!Number.isNaN(resetAtMs)) {
+        if (isSidebarUsageLimitReset(thread, nowMs)) return "Limit has reset";
+        if (resetAtMs > nowMs) {
+          return `Usage limit · Resets ${formatProviderResetTime(resetAt, nowMs)}`;
+        }
+      }
+    }
+    return "Usage limit reached";
+  }
+  return failureText(thread);
+}
+
+export function hasUnseenSnoozeWake(
+  thread: ThreadSnoozeShell & Pick<SidebarThreadSummary, "lastVisitedAt" | "settledOverride">,
+  localLastVisitedAt: string | undefined,
+  nowIso: string,
+): boolean {
+  if (thread.settledOverride === "settled") return false;
+  const wokeAt = threadWokeAt(thread, { now: nowIso });
+  if (wokeAt === null) return false;
+  const wokeAtMs = Date.parse(wokeAt);
+  if (Number.isNaN(wokeAtMs)) return false;
+  const lastVisitedAt = resolveThreadLastVisitedAt(thread.lastVisitedAt, localLastVisitedAt);
+  if (lastVisitedAt === undefined) return true;
+  const lastVisitedMs = Date.parse(lastVisitedAt);
+  return Number.isNaN(lastVisitedMs) || lastVisitedMs < wokeAtMs;
 }
 
 export function sidebarThreadIsUnread(
@@ -985,18 +1071,7 @@ export function sidebarThreadIsUnread(
   includeLatestMessage = false,
   now = Date.now(),
 ): boolean {
-  if (
-    thread.archivedAt !== null ||
-    thread.deletedAt !== null ||
-    (thread.snoozedUntil != null && effectiveSnoozed(thread, { now: new Date(now).toISOString() }))
-  )
-    return false;
-  const lastVisitedAt = resolveThreadLastVisitedAt(thread.lastVisitedAt, localLastVisitedAt);
-  if (hasUnseenCompletion({ latestRun: thread.latestRun, lastVisitedAt })) return true;
-  const message = thread.source.latestVisibleMessage;
-  if (!includeLatestMessage || !lastVisitedAt || message?.role !== "assistant") return false;
-  const visitedAt = Date.parse(lastVisitedAt);
-  return Number.isNaN(visitedAt) || DateTime.toEpochMillis(message.updatedAt) > visitedAt;
+  return chatIsUnread(thread, localLastVisitedAt, now, includeLatestMessage);
 }
 
 /** Filter shell summaries in one pass, before result paging, including
@@ -1016,7 +1091,11 @@ export function filterSidebarThreads<T extends SidebarThreadSummary>(
   let needsYouCount = 0;
   const matches: T[] = [];
   for (const thread of threads) {
-    const visitedAt = visits[`${thread.environmentId}:${thread.id}`];
+    // A server read mark, including null, wins. Only older servers need a local lookup.
+    const visitedAt =
+      thread.lastVisitedAt === undefined
+        ? visits[`${thread.environmentId}:${thread.id}`]
+        : undefined;
     const unread = sidebarThreadIsUnread(thread, visitedAt, includeLatestMessage, now);
     const needsYou = chatNeedsYou(thread, visitedAt, now);
     if (unread) unreadCount++;
@@ -1224,9 +1303,7 @@ export function belongsInSidebarSettledShelf(
   thread: ChatStatusInput & Pick<SidebarThreadSummary, "settledOverride">,
   supportsSettlement: boolean,
 ): boolean {
-  return (
-    supportsSettlement && thread.settledOverride === "settled" && !isSidebarSessionBusy(thread)
-  );
+  return supportsSettlement && isChatOnSettledShelf(thread);
 }
 
 /**
@@ -1475,10 +1552,6 @@ export function resolveThreadStatusPill(input: {
     };
   }
 
-  if (backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? [])) {
-    return WAITING_PILL;
-  }
-
   const hasPlanReadyPrompt =
     !thread.hasPendingUserInput &&
     thread.interactionMode === "plan" &&
@@ -1493,7 +1566,15 @@ export function resolveThreadStatusPill(input: {
     };
   }
 
-  if (hasUnseenCompletion(thread)) {
+  if (backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? [])) {
+    return WAITING_PILL;
+  }
+
+  if (
+    thread.runtime?.status !== "failed" &&
+    thread.latestRun?.status !== "failed" &&
+    chatIsUnread(thread, undefined, Date.now())
+  ) {
     return {
       label: "Completed",
       colorClass: "text-success-foreground",
@@ -1523,17 +1604,31 @@ export function resolveProjectStatusIndicator(
   return highestPriorityStatus;
 }
 
-/** Another chat to open in place of a deleted one. A subagent has no row, so it is never that. */
+/**
+ * Another chat to open in place of a deleted one: never one put away as settled, snoozed or
+ * archived, and never a subagent, which has no row.
+ */
 export function getFallbackThreadIdAfterDelete<
-  T extends Pick<Thread, "id" | "projectId" | "createdAt" | "updatedAt" | "lineage"> &
+  T extends Pick<
+    Thread,
+    | "id"
+    | "projectId"
+    | "createdAt"
+    | "updatedAt"
+    | "lineage"
+    | "archivedAt"
+    | "settledOverride"
+    | "snoozedUntil"
+  > &
     ThreadSortInput,
 >(input: {
   threads: readonly T[];
   deletedThreadId: T["id"];
   sortOrder: SidebarThreadSortOrder;
   deletedThreadIds?: ReadonlySet<T["id"]>;
+  now: string;
 }): T["id"] | null {
-  const { deletedThreadId, deletedThreadIds, sortOrder, threads } = input;
+  const { deletedThreadId, deletedThreadIds, now, sortOrder, threads } = input;
   const deletedThread = threads.find((thread) => thread.id === deletedThreadId);
   if (!deletedThread) {
     return null;
@@ -1546,6 +1641,9 @@ export function getFallbackThreadIdAfterDelete<
           thread.projectId === deletedThread.projectId &&
           thread.id !== deletedThreadId &&
           !deletedThreadIds?.has(thread.id) &&
+          thread.archivedAt === null &&
+          thread.settledOverride !== "settled" &&
+          !effectiveSnoozed(thread, { now }) &&
           !isSidebarSubagentThread(thread),
       ),
       sortOrder,
@@ -1719,19 +1817,35 @@ export function rankSidebarSearchResults<
   readonly query: string;
   readonly matches: ReadonlyArray<EnvironmentThreadSearchMatch>;
   readonly known: ReadonlyArray<T>;
+  readonly heldKeys?: readonly string[] | null;
   readonly projectOf?: (thread: T) => Parameters<typeof threadSearchContextTerms>[1];
+  readonly projectNameOf?: (thread: T) => string | undefined;
 }): Array<T | EnvironmentThreadSearchMatch> {
-  return mergeThreadSearchResults({
+  const ranked = mergeThreadSearchResults({
     query: input.query,
     threads: input.known,
     matches: input.matches,
     keyOf: (thread) =>
       threadSearchMatchKey({ environmentId: thread.environmentId, threadId: thread.id }),
-    titleOf: (thread) => thread.title,
+    titleOf: (thread) => displayThreadTitle(thread.title),
     activityAt: resolveThreadSearchActivityAt,
-    contextTerms: (thread) => threadSearchContextTerms(thread, input.projectOf?.(thread)),
+    contextTerms: (thread) => {
+      const terms = threadSearchContextTerms(thread, input.projectOf?.(thread));
+      // A named local folder can have no repository identity. Scratch chats have no label.
+      const name = input.projectNameOf?.(thread);
+      if (name && !terms.includes(name)) terms.push(name);
+      return terms;
+    },
     movesOf: (thread) => thread.source,
     fromMatch: (match) => match,
+  });
+  // Keep fresh rows and snippets, but insert late arrivals after what the pointer can reach.
+  if (!input.heldKeys?.length) return ranked;
+  return orderItemsByPreferredIds({
+    items: ranked,
+    preferredIds: input.heldKeys,
+    getId: (row) =>
+      scopedThreadKey(scopeThreadRef(row.environmentId, "id" in row ? row.id : row.threadId)),
   });
 }
 
@@ -1868,7 +1982,10 @@ export function resolveCollapsedGroupStatus(
     } else if (status === "limited") {
       if (nowMs === undefined || failureNeedsYou({ ...thread, lastVisitedAt }, nowMs)) {
         kind = "limited";
-        label = "Limited";
+        label =
+          nowMs !== undefined && isSidebarUsageLimitReset(thread, nowMs)
+            ? "Limit reset"
+            : "Limited";
       }
     } else if (status === "failed") {
       if (nowMs === undefined || failureNeedsYou({ ...thread, lastVisitedAt }, nowMs)) {
@@ -1881,12 +1998,7 @@ export function resolveCollapsedGroupStatus(
     } else if (status === "waiting") {
       kind = "waiting";
       label = "Waiting";
-    } else if (
-      hasUnseenCompletion({
-        latestRun: thread.latestRun ?? null,
-        lastVisitedAt: lastVisitedAt ?? null,
-      })
-    ) {
+    } else if (chatIsUnread(thread, localLastVisitedAtById[key], nowMs ?? Date.now())) {
       kind = "done";
       label = "Done";
     }

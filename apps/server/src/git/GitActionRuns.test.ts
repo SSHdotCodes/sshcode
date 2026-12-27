@@ -113,6 +113,26 @@ it.effect("the same request joins the running action, another one in the folder 
   }).pipe(Effect.scoped),
 );
 
+it.effect("a second window can reconnect to the Git action it joined", () =>
+  Effect.gen(function* () {
+    const runs = yield* GitActionRuns.make;
+    const { work, started, finish, seen } = yield* slowAction;
+    const first = yield* runs.follow(request("one"), work).pipe(Stream.runDrain, Effect.forkChild);
+    yield* Deferred.await(started);
+    // The second window loses the connection after seeing the first event.
+    yield* runs.follow(request("two"), work).pipe(Stream.runHead);
+    yield* finish;
+    yield* Fiber.join(first);
+
+    const resume = runs.follow({ ...request("two"), resume: true }, work).pipe(Stream.runCollect);
+    assert.deepStrictEqual(labels(yield* resume), ["two Committing...", "two Pushing..."]);
+    yield* runs.follow(request("two"), work).pipe(Stream.runDrain);
+    yield* TestClock.adjust("61 minutes");
+    assert.include((yield* Effect.flip(resume)).message, "no longer knows this action");
+    assert.equal(seen.runs, 1);
+  }).pipe(Effect.scoped),
+);
+
 it.effect("every follower gets the action's own error", () =>
   Effect.gen(function* () {
     const runs = yield* GitActionRuns.make;
@@ -139,7 +159,7 @@ it.effect("an action nobody comes back to ends, so its folder is free again", ()
     });
     yield* leave();
     yield* TestClock.adjust("10 minutes");
-    // Somebody looked in between, but the first wait still runs to its end.
+    // Somebody is watching again when the first grace period would have ended.
     const watching = yield* runs
       .follow(request("one"), hung.work)
       .pipe(Stream.runCollect, Effect.forkChild);
@@ -153,6 +173,21 @@ it.effect("an action nobody comes back to ends, so its folder is free again", ()
     yield* next.finish;
     yield* runs.follow(request("two"), next.work).pipe(Stream.runDrain);
     assert.equal(next.seen.finished, 1);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("reconnecting starts the grace period over on the next disconnect", () =>
+  Effect.gen(function* () {
+    const runs = yield* GitActionRuns.make;
+    const { work, seen } = yield* slowAction;
+    const leave = runs.follow(request("one"), work).pipe(Stream.runHead);
+    yield* leave;
+    yield* TestClock.adjust("14 minutes");
+    yield* leave;
+    yield* TestClock.adjust("2 minutes");
+    assert.equal(seen.stopped, 0);
+    yield* TestClock.adjust("13 minutes");
+    assert.deepStrictEqual(seen, { runs: 1, finished: 0, stopped: 1 });
   }).pipe(Effect.scoped),
 );
 

@@ -58,6 +58,13 @@ export function isChatBusy(thread: ChatStatusInput): boolean {
   );
 }
 
+/** Settling puts the chat away. A live request (including a subagent's) still brings it back. */
+export function isChatOnSettledShelf(
+  thread: ChatStatusInput & Partial<Pick<EnvironmentThreadShell, "settledOverride">>,
+): boolean {
+  return thread.settledOverride === "settled" && !isChatBusy(thread);
+}
+
 /**
  * Effective visited watermark for a thread. Servers with visited tracking
  * project `lastVisitedAt` on the shell and are authoritative, including explicit
@@ -74,6 +81,7 @@ export function resolveThreadLastVisitedAt(
 
 export function hasUnseenCompletion<
   T extends {
+    readonly runtime?: EnvironmentThreadShell["runtime"];
     readonly latestRun: Pick<
       NonNullable<EnvironmentThreadShell["latestRun"]>,
       "completedAt" | "status"
@@ -82,6 +90,7 @@ export function hasUnseenCompletion<
   },
 >(thread: T): boolean {
   if (!thread.latestRun?.completedAt) return false;
+  if (thread.latestRun.status === "failed" && thread.runtime?.retryAt !== undefined) return false;
   if (thread.latestRun.status === "interrupted" || thread.latestRun.status === "cancelled") {
     return false;
   }
@@ -93,6 +102,64 @@ export function hasUnseenCompletion<
   const lastVisitedAt = Date.parse(thread.lastVisitedAt);
   if (Number.isNaN(lastVisitedAt)) return true;
   return completedAt > lastVisitedAt;
+}
+
+type ChatAttentionInput = ChatStatusInput & {
+  readonly lastVisitedAt?: string | null | undefined;
+  readonly archivedAt?: string | null | undefined;
+  readonly deletedAt?: string | null | undefined;
+  readonly settledOverride?: EnvironmentThreadShell["settledOverride"];
+  readonly snoozedUntil?: string | null | undefined;
+};
+
+function chatIsPutAway(thread: ChatAttentionInput, nowMs: number): boolean {
+  return (
+    thread.archivedAt != null ||
+    thread.deletedAt != null ||
+    isChatOnSettledShelf(thread) ||
+    (thread.snoozedUntil != null &&
+      effectiveSnoozed(
+        { snoozedUntil: thread.snoozedUntil },
+        { now: DateTime.formatIso(DateTime.makeUnsafe(nowMs)) },
+      ))
+  );
+}
+
+type ChatUnreadInput = ChatAttentionInput &
+  Pick<EnvironmentThreadShell, "latestRun"> & {
+    readonly source?: EnvironmentThreadShell["source"] | undefined;
+  };
+
+// Discord asks about each shell several times per update. Only cache the part independent
+// of the clock, so a snooze ending can reveal the same shell's unread output.
+const unreadByThread = new WeakMap<ChatUnreadInput, { lastVisitedAt: string; unread: boolean }>();
+
+/** Unread completions on all clients. Discord also shows incoming assistant text mid-turn. */
+export function chatIsUnread(
+  thread: ChatUnreadInput,
+  localLastVisitedAt: string | undefined,
+  nowMs: number,
+  includeLatestMessage = false,
+): boolean {
+  if (chatIsPutAway(thread, nowMs)) return false;
+  const lastVisitedAt = resolveThreadLastVisitedAt(thread.lastVisitedAt, localLastVisitedAt);
+  if (!lastVisitedAt) return false;
+  const known = includeLatestMessage ? unreadByThread.get(thread) : undefined;
+  if (known?.lastVisitedAt === lastVisitedAt) return known.unread;
+  const completed = hasUnseenCompletion({
+    latestRun: thread.latestRun,
+    runtime: thread.runtime,
+    lastVisitedAt,
+  });
+  if (!includeLatestMessage) return completed;
+  const message = thread.source?.latestVisibleMessage;
+  const visitedAt = Date.parse(lastVisitedAt);
+  const unread =
+    completed ||
+    (message?.role === "assistant" &&
+      (Number.isNaN(visitedAt) || DateTime.toEpochMillis(message.updatedAt) > visitedAt));
+  unreadByThread.set(thread, { lastVisitedAt, unread });
+  return unread;
 }
 
 export type ChatOrderInput = ChatStatusInput &
@@ -181,27 +248,14 @@ export function chatWaitsOnYou(
  * read is unread, not this. Put-away chats never ask.
  */
 export function chatNeedsYou(
-  thread: ChatStatusInput &
+  thread: ChatAttentionInput &
     Pick<EnvironmentThreadShell, "latestRun" | "updatedAt" | "lineage"> & {
       readonly hasActionableProposedPlan?: boolean | undefined;
-      readonly lastVisitedAt?: string | null | undefined;
-      readonly archivedAt?: string | null | undefined;
-      readonly deletedAt?: string | null | undefined;
-      readonly snoozedUntil?: string | null | undefined;
     },
   localLastVisitedAt: string | undefined,
   nowMs: number,
 ): boolean {
-  if (
-    thread.archivedAt != null ||
-    thread.deletedAt != null ||
-    (thread.snoozedUntil != null &&
-      effectiveSnoozed(
-        { snoozedUntil: thread.snoozedUntil },
-        { now: DateTime.formatIso(DateTime.makeUnsafe(nowMs)) },
-      ))
-  )
-    return false;
+  if (chatIsPutAway(thread, nowMs)) return false;
   const status = resolveChatStatus(thread);
   if (status === "approval" || status === "input") return true;
   if (status === "working") return false;

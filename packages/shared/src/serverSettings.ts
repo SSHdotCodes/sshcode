@@ -14,14 +14,21 @@ import {
   type ProjectScopedServerSettingKey,
   type ProjectSettingsOverrides,
   ProviderDriverKind,
+  type ProviderInstanceConfig,
+  type ProviderInstanceEnvironmentVariable,
   ProviderInstanceId,
+  type ProviderInstanceMutation,
+  type ProviderRowEdit,
   REMEMBER_CHAT_RUNTIME_MODE,
   type ServerProvider,
   ServerSettings,
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
+import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 import { deepMerge } from "./Struct.ts";
 import { fromLenientJson } from "./schemaJson.ts";
 import { createModelSelection, readCustomModelEntries } from "./model.ts";
@@ -35,6 +42,86 @@ import {
 
 const ServerSettingsJson = fromLenientJson(ServerSettings);
 const decodeServerSettingsJson = Schema.decodeUnknownOption(ServerSettingsJson);
+
+function changedFields(
+  before: Readonly<Record<string, unknown>>,
+  after: Readonly<Record<string, unknown>>,
+) {
+  const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
+  return [...keys].filter((key) => !Equal.equals(before[key], after[key]));
+}
+
+function changedRows<T>(
+  before: readonly T[],
+  after: readonly T[],
+  key: (row: T) => string,
+): ProviderRowEdit {
+  const old = new Map(before.map((row) => [key(row), row]));
+  const next = new Map(after.map((row) => [key(row), row]));
+  return {
+    added: [...next.keys()].filter((id) => !old.has(id)),
+    changed: [...old.keys()].filter((id) => !Equal.equals(old.get(id), next.get(id))),
+  };
+}
+
+// A linked variable is shown redacted but the editor sends just the link back.
+function variableSetting(row: ProviderInstanceEnvironmentVariable) {
+  return row.sharedKey === undefined ? row : { name: row.name, sharedKey: row.sharedKey };
+}
+
+function configEdit(before: unknown, after: unknown) {
+  if (!Predicate.isObject(before) || !Predicate.isObject(after)) return {};
+  const configFields = changedFields(before, after);
+  if (!configFields.includes("customModels")) return { configFields };
+  const original = readCustomModelEntries(before.customModels);
+  const next = readCustomModelEntries(after.customModels);
+  const previous = new Map(original.map((model) => [model.slug, model]));
+  return {
+    configFields,
+    customModels: changedRows(original, next, (row) => row.slug),
+    customModelFields: Object.fromEntries(
+      next.flatMap((model) => {
+        const old = previous.get(model.slug);
+        if (!old) return [];
+        const fields = (["name", "capabilities"] as const).filter(
+          (key) => !Equal.equals(old[key], model[key]),
+        );
+        return fields.length ? [[model.slug, fields] as const] : [];
+      }),
+    ),
+  };
+}
+
+/** Describe the edit from the copy the control showed, without sending a second copy of any keys. */
+export function providerInstanceEdit(
+  instanceId: ProviderInstanceId,
+  previous: ProviderInstanceConfig | undefined,
+  instance: ProviderInstanceConfig,
+  existing = previous !== undefined,
+): ProviderInstanceMutation {
+  const fields = changedFields(previous ?? { driver: instance.driver }, instance);
+  return {
+    operation: "upsert",
+    instanceId,
+    instance,
+    edit: {
+      existing,
+      fields,
+      ...(fields.includes("environment")
+        ? {
+            environment: changedRows(
+              (previous?.environment ?? []).map(variableSetting),
+              (instance.environment ?? []).map(variableSetting),
+              (row) => row.name,
+            ),
+          }
+        : {}),
+      ...(fields.includes("config")
+        ? configEdit(previous?.config ?? {}, instance.config ?? {})
+        : {}),
+    },
+  };
+}
 
 /** @deprecated Read `resolveProjectSettings(...).settings.enableAgentBrowserAccess`. */
 export function resolveProjectAgentBrowserAccess(
@@ -352,13 +439,109 @@ function mergeSettingsEntries<Value>(
   return Object.fromEntries(next);
 }
 
+function mergeMcpServers(
+  current: ServerSettings["mcpServers"],
+  patch: NonNullable<ServerSettingsPatch["mcpServers"]>,
+) {
+  const next = new Map(Object.entries(current));
+  for (const [name, config] of Object.entries(patch)) {
+    if (config === null) {
+      next.delete(name);
+    } else if (config.only === undefined || config.only === "new") {
+      next.set(name, { enabled: config.enabled, transport: config.transport });
+    } else {
+      const saved = current[config.from ?? name];
+      if (saved)
+        next.set(
+          name,
+          config.only === "none" ? saved : { ...saved, [config.only]: config[config.only] },
+        );
+    }
+  }
+  return Object.fromEntries(next);
+}
+
+function mergeProjectMcpServer(
+  current: ProjectSettingsOverrides["mcpServers"],
+  next: ProjectSettingsOverrides["mcpServers"],
+  { name, from, only }: NonNullable<ServerSettingsPatch["projectMcpServerEdit"]>,
+) {
+  const servers = new Map(Object.entries(current ?? {}));
+  const previous = servers.get(from ?? name);
+  const desired = next?.[name];
+  if (only === "inherited" && previous?.transport !== undefined) {
+    return Object.fromEntries(servers);
+  }
+  if (from) servers.delete(from);
+  if (!desired) servers.delete(name);
+  else if (!only || only === "inherited") servers.set(name, desired);
+  else if (previous) {
+    servers.set(name, only === "none" ? previous : { ...previous, [only]: desired[only] });
+  }
+  return Object.fromEntries(servers);
+}
+
 /** Older clients replace whole project entries without knowing about the provider, MCP and skill maps. */
 function mergeProjectSettingsOverridesPatch(
-  current: Readonly<Record<string, ProjectSettingsOverrides>>,
+  settings: ServerSettings,
   patch: Readonly<Record<string, ProjectSettingsOverrides | null>>,
+  {
+    projectSettingsOverrideKeys: keys,
+    projectProviderInstanceId: providerId,
+    projectMcpServerEdit: mcpEdit,
+    projectWorktreeRuleKeys,
+    projectWorktreeRuleKeysByProject,
+    projectWritingStyleKeys: styleKeys,
+  }: ServerSettingsPatch,
 ): Record<string, ProjectSettingsOverrides> {
+  const current: Readonly<Record<string, ProjectSettingsOverrides>> =
+    settings.projectSettingsOverrides;
   const next = new Map(Object.entries(current));
   for (const [projectId, entry] of Object.entries(patch)) {
+    if (keys !== undefined) {
+      const ruleKeys =
+        projectWorktreeRuleKeys ?? projectWorktreeRuleKeysByProject?.[projectId as ProjectId];
+      // A second window may have edited another field since this entry was read.
+      const merged: Record<string, unknown> = { ...next.get(projectId) };
+      for (const key of keys) {
+        if (key === "providerInstances" && providerId !== undefined) {
+          const instances = { ...current[projectId]?.providerInstances };
+          const choice = entry?.providerInstances?.[providerId];
+          if (choice === undefined) delete instances[providerId];
+          else instances[providerId] = choice;
+          if (Object.keys(instances).length === 0) delete merged[key];
+          else merged[key] = instances;
+        } else if (key === "mcpServers" && mcpEdit) {
+          merged[key] = mergeProjectMcpServer(
+            current[projectId]?.mcpServers,
+            entry?.mcpServers,
+            mcpEdit,
+          );
+        } else if (key === "worktreeCleanup" && ruleKeys) {
+          const policy = current[projectId]?.worktreeCleanup;
+          // A stale rule cannot switch cleanup back on after a reset or a change to Off.
+          if (policy?.mode === "custom" && entry?.worktreeCleanup?.mode === "custom") {
+            merged[key] = {
+              mode: "custom",
+              rules: { ...policy.rules, ...Struct.pick(entry.worktreeCleanup.rules, ruleKeys) },
+            };
+          }
+        } else if (
+          key === "sourceControlWritingStyle" &&
+          styleKeys &&
+          entry?.sourceControlWritingStyle
+        ) {
+          merged[key] = {
+            ...(current[projectId]?.sourceControlWritingStyle ??
+              settings.sourceControlWritingStyle),
+            ...Struct.pick(entry.sourceControlWritingStyle, styleKeys),
+          };
+        } else if (entry?.[key] === undefined) delete merged[key];
+        else merged[key] = entry[key];
+      }
+      next.set(projectId, merged);
+      continue;
+    }
     if (entry === null) {
       next.delete(projectId);
       continue;
@@ -462,6 +645,30 @@ function translateLegacyProjectOverridePatch(
   } as ServerSettingsPatch;
 }
 
+/** Apply the named edit to one computer's profile, including for clients preparing a full legacy write. */
+export function applyBackgroundActivityPatch(
+  current: ServerSettings["backgroundActivity"],
+  patch: NonNullable<ServerSettingsPatch["backgroundActivity"]>,
+): ServerSettings["backgroundActivity"] {
+  const key = patch.edit;
+  if (!key) return { ...current, ...patch };
+  // A different window may have changed the profile or another interval since this editor opened.
+  const overrides = { ...current.overrides };
+  if (key !== "baseProfile") {
+    const value = patch.overrides?.[key];
+    if (value === undefined) delete overrides[key];
+    else Object.assign(overrides, { [key]: value });
+  }
+  return {
+    schemaVersion: 1,
+    profile: "custom",
+    baseProfile:
+      (key === "baseProfile" ? patch.baseProfile : undefined) ??
+      getBackgroundActivityBaseProfile(current),
+    overrides,
+  };
+}
+
 export function applyServerSettingsPatch(
   current: ServerSettings,
   rawPatch: ServerSettingsPatch,
@@ -493,8 +700,18 @@ export function applyServerSettingsPatch(
     usagePlanPrices: usagePlanPricesPatch,
     usageModelAliases: usageModelAliasesPatch,
     mcpServers: mcpServersPatch,
+    disabledSkills: disabledSkillsPatch,
+    disabledSkillName,
     // Entry replacement: deepMerge would keep keys the client meant to clear.
     projectSettingsOverrides: projectSettingsOverridesPatch,
+    projectSettingsOverrideKeys: _overrideKeys,
+    projectWorktreeRuleKeys: _ruleKeys,
+    projectWorktreeRuleKeysByProject: _projectRuleKeys,
+    projectWritingStyleKeys: _styleKeys,
+    projectProviderInstanceId: _projectProvider,
+    projectMcpServerEdit: _mcpEdit,
+    // Only says what the editor showed.
+    expectedDeviceHosts: _expectedDeviceHosts,
     // Whole-object replacement. Decoding defaults make a partial policy look
     // complete, and deepMerge would keep tool keys Enable all meant to clear.
     // Clients send the policy they want stored.
@@ -618,11 +835,20 @@ export function applyServerSettingsPatch(
     };
   }
   const next = deepMerge(current, patchForMerge);
+  let disabledSkills = disabledSkillsPatch ?? current.disabledSkills;
+  if (disabledSkillsPatch && disabledSkillName) {
+    const matches = (name: string) => name.toLowerCase() === disabledSkillName.toLowerCase();
+    disabledSkills = disabledSkillsPatch.some(matches)
+      ? current.disabledSkills.some(matches)
+        ? current.disabledSkills
+        : [...current.disabledSkills, disabledSkillName]
+      : current.disabledSkills.filter((name) => !matches(name));
+  }
   let projectSettingsOverrides = next.projectSettingsOverrides;
   if (projectSettingsOverridesPatch !== undefined) {
     projectSettingsOverrides = Object.fromEntries(
       Object.entries(
-        mergeProjectSettingsOverridesPatch(projectSettingsOverrides, projectSettingsOverridesPatch),
+        mergeProjectSettingsOverridesPatch(next, projectSettingsOverridesPatch, patch),
       ).filter(([, entry]) => Object.keys(entry).length > 0),
     );
   }
@@ -687,19 +913,9 @@ export function applyServerSettingsPatch(
                 }
               : worktreeCleanupPatch,
         }),
-    ...(backgroundActivity !== undefined
-      ? {
-          backgroundActivity: {
-            ...deepMerge(currentBackgroundActivity, backgroundActivity),
-            ...(backgroundActivity.overrides !== undefined
-              ? { overrides: backgroundActivity.overrides }
-              : {}),
-          },
-        }
-      : { backgroundActivity: currentBackgroundActivity }),
-    ...(backgroundActivity === undefined && backgroundActivityPatch !== undefined
-      ? { backgroundActivity: backgroundActivityPatch }
-      : {}),
+    backgroundActivity: backgroundActivity
+      ? applyBackgroundActivityPatch(currentBackgroundActivity, backgroundActivity)
+      : (backgroundActivityPatch ?? currentBackgroundActivity),
     ...(patch.providerInstances !== undefined
       ? { providerInstances: patch.providerInstances }
       : {}),
@@ -770,17 +986,19 @@ export function applyServerSettingsPatch(
           ),
         }
       : {}),
-    // Each server is replaced whole: deepMerge would mix a stdio and an http
-    // transport, or keep a variable the client removed.
+    // A transport is replaced whole, so clearing a variable removes it.
     ...(mcpServersPatch !== undefined
-      ? { mcpServers: mergeSettingsEntries(current.mcpServers, mcpServersPatch) }
+      ? { mcpServers: mergeMcpServers(current.mcpServers, mcpServersPatch) }
       : {}),
-    ...(patch.disabledSkills !== undefined ? { disabledSkills: patch.disabledSkills } : {}),
+    disabledSkills,
     ...(patch.sourceControlWriterModelSelection !== undefined
       ? { sourceControlWriterModelSelection: patch.sourceControlWriterModelSelection }
       : {}),
     ...(patch.reviewGuideModelSelection !== undefined
       ? { reviewGuideModelSelection: patch.reviewGuideModelSelection }
+      : {}),
+    ...(patch.handoffBriefModelSelection !== undefined
+      ? { handoffBriefModelSelection: patch.handoffBriefModelSelection }
       : {}),
     ...(automaticGitFetchInterval !== undefined ? { automaticGitFetchInterval } : {}),
     ...(providerHealthRefreshInterval !== undefined ? { providerHealthRefreshInterval } : {}),

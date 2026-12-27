@@ -7,7 +7,6 @@ import {
   waitForHttpReady as waitForHttpReadyShared,
 } from "@t3tools/shared/httpReadiness";
 import {
-  cliReleaseDownloadBaseUrl,
   ServerDownloadsPublished,
   serverDownloadsUnavailable,
   CLI_ARCHIVE_PLATFORM_KEYS,
@@ -1765,7 +1764,7 @@ const readRemoteServerLogTail = Effect.fn("ssh/tunnel.readRemoteServerLogTail")(
     ...(input?.batchMode === undefined ? {} : { batchMode: input.batchMode }),
     ...(input?.interactiveAuth === undefined ? {} : { interactiveAuth: input.interactiveAuth }),
   });
-  return result.stdout.trim();
+  return redactSshErrorOutput(result.stdout.trim());
 });
 
 export const waitForHttpReady = (input: {
@@ -1986,12 +1985,13 @@ const startSshTunnel = Effect.fn("ssh/tunnel.startSshTunnel")(function* (input: 
         }),
     ),
     Effect.flatMap(([stderr, exitCode]) => {
+      const redactedStderr = redactSshErrorOutput(stderr);
       const error = new SshCommandError({
         command: tunnelCommand,
         exitCode,
-        stderr,
+        stderr: redactedStderr,
         message: normalizeSshErrorMessage(
-          stderr,
+          redactedStderr,
           `The SSH connection to ${input.resolvedTarget.alias} ended (error ${exitCode}). Try connecting again.`,
         ),
       });
@@ -2003,7 +2003,7 @@ const startSshTunnel = Effect.fn("ssh/tunnel.startSshTunnel")(function* (input: 
         remotePort: input.remotePort,
         httpBaseUrl: input.httpBaseUrl,
         exitCode,
-        stderr,
+        stderr: redactedStderr,
       }).pipe(Effect.andThen(Effect.fail(error)));
     }),
   );

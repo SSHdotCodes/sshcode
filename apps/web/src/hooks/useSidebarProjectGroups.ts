@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import { usePrivacyLabel } from "./usePrivacyMode";
 import { useMemo, useState } from "react";
 
@@ -7,14 +8,14 @@ import { arrayElementsEqual } from "@t3tools/client-runtime/state/entities";
 import { getProjectOrderKey, selectProjectGroupingSettings } from "../logicalProject";
 import { buildSidebarProjectSnapshots } from "../sidebarProjectGrouping";
 import { useEnvironmentIdentities, usePrimaryEnvironmentId } from "../state/environments";
-import { useProjects, useTopLevelThreadShells } from "../state/entities";
+import { useProjects } from "../state/entities";
+import { environmentThreadShells } from "../state/threads";
 import { legacyProjectCwdPreferenceKey, useUiStateStore } from "../uiStateStore";
 import { useClientSettings } from "./useSettings";
 
 /** The sidebar's project groups, in the order the sidebar shows them. */
 export function useSidebarProjectGroups() {
   const projects = useProjects();
-  const threads = useTopLevelThreadShells();
   const projectOrder = useUiStateStore((store) => store.projectOrder);
   const sortOrder = useClientSettings((s) => s.sidebarProjectSortOrder);
   const groupingSettings = useClientSettings(selectProjectGroupingSettings);
@@ -60,10 +61,11 @@ export function useSidebarProjectGroups() {
     projects,
     sortOrder,
   ]);
-  // Chats sort the groups, but most of their updates leave the order as it is.
+  // Compare the groups inside the subscription. A step of a running chat
+  // changes its shell, but usually leaves the order of the projects alone.
   const [keepGroups] = useState(() => createKeeper<typeof unsortedGroups>(arrayElementsEqual));
-  return useMemo(
-    () => keepGroups(sortSidebarV2ProjectGroups(unsortedGroups, threads, sortOrder)),
-    [keepGroups, sortOrder, threads, unsortedGroups],
-  );
+  return useAtomValue(environmentThreadShells.topLevelThreadShellsAtom, (threads) => {
+    if (sortOrder === "manual") return unsortedGroups;
+    return keepGroups(sortSidebarV2ProjectGroups(unsortedGroups, threads, sortOrder));
+  });
 }

@@ -91,6 +91,7 @@ const fixture = (respond: (request: HttpClientRequest) => Effect.Effect<Response
       url: "http://opencode.test",
       version: "2.0.30",
       external: false,
+      environment: {},
     };
     let borrowers = 0;
     const adapter = yield* make(instanceId).pipe(

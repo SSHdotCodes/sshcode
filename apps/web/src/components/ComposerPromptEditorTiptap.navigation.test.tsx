@@ -116,6 +116,7 @@ it.each([
   { metaKey: true },
   { ctrlKey: true },
   { isComposing: true },
+  { keyCode: 229 },
 ])("preserves modified Up behavior for %j", async (options) => {
   const editor = await mountEditor(draft);
   await act(async () => {
@@ -290,4 +291,70 @@ it("leaves the focus with whatever took it while the editor changed", async () =
   await mountEditor("", true, undefined, "chat");
   expect(document.activeElement).toBe(search);
   search.remove();
+});
+
+it("suppresses triggers and defers controlled rewrites during IME composition, and isolates IME Escape", async () => {
+  const prevGetClientRects = Range.prototype.getClientRects;
+  const prevGetBoundingClientRect = Range.prototype.getBoundingClientRect;
+  Range.prototype.getClientRects = () => Object.assign([], { item: () => null });
+  Range.prototype.getBoundingClientRect = () => new DOMRect();
+  try {
+    const onChange = vi.fn();
+    const render = (value: string, cursor = value.length) =>
+      act(async () =>
+        root.render(
+          <ComposerPromptEditor
+            editorRef={createRef<ComposerPromptEditorHandle>()}
+            value={value}
+            cursor={cursor}
+            richTextEnabled
+            contextRecords={new Map()}
+            skills={[]}
+            disabled={false}
+            placeholder=""
+            onChange={onChange}
+            onPaste={() => {}}
+          />,
+        ),
+      );
+    await render("");
+    const editor = container.querySelector<HTMLElement & { editor: Editor }>(".tiptap")!.editor;
+    const composing = vi.spyOn(editor.view, "composing", "get").mockReturnValue(true);
+
+    await act(async () => {
+      editor.view.focus();
+      editor.view.dispatch(editor.state.tr.insertText("/cl"));
+    });
+    expect(onChange).toHaveBeenLastCalledWith("/cl", 3, 3, true, []);
+
+    // Escape during composition must not bubble to dialogs or stop handlers, and must not preventDefault.
+    const parentEscape = vi.fn();
+    container.addEventListener("keydown", parentEscape);
+    const esc = new KeyboardEvent("keydown", {
+      key: "Escape",
+      keyCode: 229,
+      bubbles: true,
+      cancelable: true,
+    });
+    await act(async () => {
+      editor.view.dom.dispatchEvent(esc);
+    });
+    container.removeEventListener("keydown", parentEscape);
+    expect(parentEscape).not.toHaveBeenCalled();
+    expect(esc.defaultPrevented).toBe(false);
+
+    // A controlled store rewrite arriving mid-composition must wait until composition ends.
+    await render("remote edit");
+    expect(serializeEditorDoc(editor.state.doc).value).toBe("/cl");
+
+    composing.mockReturnValue(false);
+    await act(async () => {
+      editor.view.dom.dispatchEvent(new Event("compositionend"));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+    expect(serializeEditorDoc(editor.state.doc).value).toBe("remote edit");
+  } finally {
+    Range.prototype.getClientRects = prevGetClientRects;
+    Range.prototype.getBoundingClientRect = prevGetBoundingClientRect;
+  }
 });

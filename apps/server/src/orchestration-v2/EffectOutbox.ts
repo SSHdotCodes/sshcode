@@ -34,6 +34,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { announceBoxChange } from "../sessionBoxes/boxNamerCache.ts";
 import { forkParked } from "../serverActivation.ts";
 
 const AccountMove = Schema.Struct({
@@ -329,6 +330,10 @@ export interface EffectOutboxV2Shape extends EffectAvailability {
   readonly pendingRestartContinuation: (
     threadId: ThreadId,
   ) => Effect.Effect<RunId | undefined, EffectOutboxError>;
+  /** Includes account switches and a moved chat's first turn, which also start by themselves. */
+  readonly hasPendingContinuation: (
+    threadId: ThreadId,
+  ) => Effect.Effect<boolean, EffectOutboxError>;
   readonly listByCommandId: (
     commandId: CommandId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationEffectV2>, EffectOutboxError>;
@@ -349,7 +354,10 @@ export interface EffectOutboxV2Shape extends EffectAvailability {
     readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
     readonly reason: string;
   }) => Effect.Effect<ReadonlyArray<string>, EffectOutboxError>;
-  readonly signalCancellations: (effectIds: ReadonlyArray<string>) => Effect.Effect<void>;
+  readonly signalCancellations: (
+    effectIds: ReadonlyArray<string>,
+    threadId: ThreadId,
+  ) => Effect.Effect<void>;
   readonly awaitCancellation: (effectId: string) => Effect.Effect<void>;
   readonly clearCancellation: (effectId: string) => Effect.Effect<void>;
   /** Resolves once the effect is neither pending nor running, or right away when it does not exist. */
@@ -416,6 +424,17 @@ export function isAccountMoveContinuationSource(
 export class EffectOutboxV2 extends Context.Service<EffectOutboxV2, EffectOutboxV2Shape>()(
   "t3/orchestration-v2/EffectOutbox/EffectOutboxV2",
 ) {}
+
+export const hasPendingContinuation = (sql: SqlClient.SqlClient, threadId: ThreadId) =>
+  sql`
+    SELECT 1 FROM orchestration_v2_effect_outbox
+    WHERE thread_id = ${threadId} AND status IN ('pending', 'running')
+      AND effect_type IN ('provider-runtime.continue', 'moved-chat.arrive')
+    LIMIT 1
+  `.pipe(
+    Effect.map((rows) => rows.length > 0),
+    Effect.mapError((cause) => new EffectOutboxError({ operation: "pending-continuation", cause })),
+  );
 
 const accountMoveForRun = (outbox: EffectOutboxV2["Service"], runId: RunId, pendingOnly: boolean) =>
   outbox
@@ -492,10 +511,14 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
     };
     const cancellationSignals = new Map<string, Deferred.Deferred<void>>();
     const settledSignals = new Map<string, Deferred.Deferred<void>>();
-    const signalSettled = (effectIds: ReadonlyArray<string>) =>
+    // A restart can be declined without a new run event. Refresh the list after
+    // the durable change, including for clients that reconnect across it.
+    const signalSettled = (effectIds: ReadonlyArray<string>, threadId?: ThreadId) =>
       Effect.forEach(
         effectIds,
         (effectId) => {
+          if (threadId !== undefined && effectId.startsWith("effect:restart-continuation:"))
+            announceBoxChange(threadId);
           const signal = settledSignals.get(effectId);
           if (signal === undefined) return Effect.void;
           settledSignals.delete(effectId);
@@ -812,6 +835,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         }).pipe(
           Effect.mapError((cause) => new EffectOutboxError({ operation: "recover-steers", cause })),
         ),
+      hasPendingContinuation: (threadId) => hasPendingContinuation(sql, threadId),
       pendingRestartContinuation: (threadId) =>
         sql<{ readonly run_id: RunId }>`
           SELECT json_extract(payload_json, '$.sourceRunId') AS run_id
@@ -866,7 +890,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             (cause) => new EffectOutboxError({ operation: "cancel-unsettled", cause }),
           ),
         ),
-      signalCancellations: (effectIds) =>
+      signalCancellations: (effectIds, threadId) =>
         Effect.gen(function* () {
           yield* Effect.forEach(
             effectIds,
@@ -876,7 +900,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             },
             { discard: true },
           );
-          yield* signalSettled(effectIds);
+          yield* signalSettled(effectIds, threadId);
           // Cancellation can unblock other pending work on the same thread.
           // This method is deliberately post-commit, so it is also the safe
           // place to wake claimers after the durable status change.
@@ -1009,7 +1033,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       succeed: ({ effectId, workerId }) =>
         Effect.gen(function* () {
           const now = DateTime.formatIso(yield* DateTime.now);
-          const rows = yield* sql<{ readonly effect_id: string }>`
+          const rows = yield* sql<{ readonly thread_id: ThreadId }>`
             UPDATE orchestration_v2_effect_outbox
             SET
               status = 'succeeded',
@@ -1021,11 +1045,11 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             WHERE effect_id = ${effectId}
               AND status = 'running'
               AND lease_owner = ${workerId}
-            RETURNING effect_id
+            RETURNING thread_id
           `;
           if (rows.length === 1) {
             cancellationSignals.delete(effectId);
-            yield* signalSettled([effectId]);
+            yield* signalSettled([effectId], rows[0]!.thread_id);
             yield* notifyAvailable();
           }
           return rows.length === 1;
@@ -1081,7 +1105,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       fail: ({ effectId, workerId, error }) =>
         Effect.gen(function* () {
           const now = DateTime.formatIso(yield* DateTime.now);
-          const rows = yield* sql<{ readonly effect_id: string }>`
+          const rows = yield* sql<{ readonly thread_id: ThreadId }>`
             UPDATE orchestration_v2_effect_outbox
             SET
               status = 'failed',
@@ -1093,11 +1117,11 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             WHERE effect_id = ${effectId}
               AND status = 'running'
               AND lease_owner = ${workerId}
-            RETURNING effect_id
+            RETURNING thread_id
           `;
           if (rows.length === 1) {
             cancellationSignals.delete(effectId);
-            yield* signalSettled([effectId]);
+            yield* signalSettled([effectId], rows[0]!.thread_id);
             yield* notifyAvailable();
           }
           return rows.length === 1;

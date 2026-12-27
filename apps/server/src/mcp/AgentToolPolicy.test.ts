@@ -10,7 +10,6 @@ import { ComputerToolkit } from "./toolkits/computer/tools.ts";
 import { expect, it } from "@effect/vitest";
 import {
   AuthMcpClientAccess,
-  DEFAULT_AGENT_BEHAVIOR,
   EnvironmentId,
   DEFAULT_AGENT_TOOL_POLICY,
   isAgentToolEnabled,
@@ -53,8 +52,6 @@ import {
   callerUsesCompactCatalog,
   deferredMcpHarness,
 } from "./EagerAgentToolCatalog.ts";
-import { refreshesLinkFilesCatalog } from "./LinkFilesCatalog.ts";
-import { TEAM_BOARD_TOOL } from "../teamBoard/model.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";

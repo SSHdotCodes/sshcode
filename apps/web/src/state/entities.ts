@@ -172,11 +172,6 @@ export function useTopLevelThreadShells(enabled = true): ReadonlyArray<Environme
   );
 }
 
-/** Top-level chats plus the subagents that can add to a "needs you" or unread mark themselves. */
-export function useAttentionThreadShells(): ReadonlyArray<EnvironmentThreadShell> {
-  return useAtomValue(environmentThreadShells.attentionThreadShellsAtom);
-}
-
 export function useAllEnvironmentShellsBootstrapped(): boolean {
   return useAtomValue(allEnvironmentShellsBootstrappedAtom);
 }
@@ -272,16 +267,91 @@ const apartFromProgress = (shell: EnvironmentThreadShell) => ({
   },
 });
 
+function onlyProgressChanged(kept: EnvironmentThreadShell, next: EnvironmentThreadShell) {
+  return (
+    kept.runtime?.status === "running" &&
+    next.runtime?.status === "running" &&
+    Equal.equals(apartFromProgress(kept), apartFromProgress(next))
+  );
+}
+
 const steadyThreadShellAtom = Atom.family((key: string) => {
   const keep = createKeeper<EnvironmentThreadShell | null>(
     (kept, next) =>
-      kept === next ||
-      (kept?.runtime?.status === "running" &&
-        next?.runtime?.status === "running" &&
-        Equal.equals(apartFromProgress(kept), apartFromProgress(next))),
+      kept === next || (kept !== null && next !== null && onlyProgressChanged(kept, next)),
   );
   return Atom.map(environmentThreadShells.threadShellAtom(parseThreadKey(key)), keep);
 });
+
+// Comparisons combine several chats. Older servers may sort by updatedAt or signal a wait
+// through the step itself. Those changes still belong to the list.
+function readsOwnProgress(shell: EnvironmentThreadShell) {
+  return (
+    shell.runtime?.status === "running" &&
+    shell.source.comparison == null &&
+    shell.latestRun?.startedAt != null &&
+    turnWait(shell.source) === null
+  );
+}
+
+function useThreadList(
+  list: Atom.Atom<ReadonlyArray<EnvironmentThreadShell>>,
+  skipProgress: ((shell: EnvironmentThreadShell) => boolean) | null,
+) {
+  const steady = useMemo(() => {
+    if (!skipProgress) return list;
+    // Compare adjacent updates, even when we keep showing the same list. Comparing with
+    // the displayed rows would recheck every chat that has made progress since it drew.
+    let previous: ReadonlyArray<EnvironmentThreadShell> = [];
+    let shown = previous;
+    return Atom.map(list, (next) => {
+      const same =
+        previous.length === next.length &&
+        previous.every((shell, index) => {
+          const current = next[index]!;
+          return (
+            shell === current ||
+            (skipProgress(shell) && skipProgress(current) && onlyProgressChanged(shell, current))
+          );
+        });
+      previous = next;
+      if (!same) shown = next;
+      return shown;
+    });
+  }, [list, skipProgress]);
+  return useAtomValue(steady);
+}
+
+/** Top-level chats and subagents with attention marks. Classic rows read progress separately. */
+export function useAttentionThreadShells(separateProgress = false) {
+  return useThreadList(
+    environmentThreadShells.attentionThreadShellsAtom,
+    separateProgress ? readsOwnProgress : null,
+  );
+}
+
+// The palette shows status, not the current step. Without a user message its project and
+// chat order can still depend on updatedAt, including the subagents in Open beside.
+function paletteIgnoresProgress(shell: EnvironmentThreadShell) {
+  return shell.latestUserMessageAt !== null && readsOwnProgress(shell);
+}
+
+export function useCommandPaletteThreadShells() {
+  return useThreadList(environmentThreadShells.threadShellsAtom, paletteIgnoresProgress);
+}
+
+/** Preserve changes the list projects onto a row during a drag, settle or snooze. */
+export function useSidebarRowThread(listed: EnvironmentThreadShell, separateProgress: boolean) {
+  const current = useAtomValue(
+    separateProgress && readsOwnProgress(listed)
+      ? environmentThreadShells.threadShellAtom({
+          environmentId: listed.environmentId,
+          threadId: listed.id,
+        })
+      : EMPTY_THREAD_SHELL_ATOM,
+  );
+  return current && current !== listed && onlyProgressChanged(listed, current) ? current : listed;
+}
 
 /**
  * A chat's row for the open chat, which reads most of it. While an agent works, a new step alone

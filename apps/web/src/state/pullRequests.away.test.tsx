@@ -29,6 +29,17 @@ vi.mock("./presentation", async (importOriginal) => {
   return {
     ...(await importOriginal<object>()),
     environmentPresentations: {
+      presentationsAtom: Atom.make(
+        new Map([
+          [
+            "Orchard",
+            {
+              entry: { target: { _tag: "PrimaryConnectionTarget", label: "Orchard" } },
+              serverConfig: { environment: { label: "Garden" } },
+            },
+          ],
+        ]),
+      ),
       presentationAtom: Atom.family((environmentId: string) =>
         Atom.make(() => ({
           entry: { target: { label: environmentId } },
@@ -96,6 +107,10 @@ it("does not keep the whole list waiting for a computer that is switched off", a
   expect(away.isPending).toBe(false);
   expect(away.error).toBe("Tower is not connected.");
   expect(away.data?.entries).toEqual([]);
+});
+
+it("uses the last name reported by a computer that is away", async () => {
+  expect((await read("Orchard", "reconnecting")).error).toBe("Garden is not connected.");
 });
 
 it("does not say the name of a computer that is away while names are hidden", async () => {

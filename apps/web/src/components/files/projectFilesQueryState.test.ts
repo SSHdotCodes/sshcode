@@ -23,6 +23,7 @@ import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { projectEnvironment } from "~/state/projects";
 import { FileSaveCoordinator } from "./fileSaveCoordinator";
 import {
+  askBeforeLosingFileEdits,
   clearProjectFileQueryData,
   confirmProjectFileQueryData,
   getOptimisticProjectFileQueryData,
@@ -96,6 +97,19 @@ describe("project files queries", () => {
     reopened.dispose();
     drainRegistryTasks();
     expect(appAtomRegistry.getNodes().has(optimisticFile)).toBe(false);
+  });
+
+  it("asks before leaving the page while an edit is not saved", () => {
+    const leave = () => {
+      const event = { preventDefault: vi.fn() };
+      askBeforeLosingFileEdits(event);
+      return event.preventDefault.mock.calls.length > 0;
+    };
+    expect(leave()).toBe(false);
+    setProjectFileQueryData(environmentId, "/repo", "convex.json", "typed text");
+    expect(leave()).toBe(true);
+    confirmProjectFileQueryData(environmentId, "/repo", "convex.json", "typed text");
+    expect(leave()).toBe(false);
   });
 
   it("releases a retained unsaved draft when explicitly cleared", () => {

@@ -50,14 +50,17 @@ const makeServer = Effect.gen(function* () {
   let version = 0;
 
   const threadManagement = {
-    readShellSnapshot: (options?: { readonly interruptibleRunsOnly?: boolean }) =>
+    readShellSnapshot: (options?: { readonly threadIds?: ReadonlyArray<ThreadId> }) =>
       Effect.sync(() => {
-        const running = options?.interruptibleRunsOnly === true;
-        if (running) setReads += 1;
+        const ids = options?.threadIds;
+        if (ids) setReads += 1;
         return Effect.succeed({
           schemaVersion: 1,
           snapshotSequence: 0,
-          threads: running ? [...rows.values()].filter((row) => row.activeRunId !== null) : [],
+          // Omit stopped chats to exercise the fallback for a missing row.
+          threads: [...rows.values()].filter(
+            (row) => row.activeRunId !== null && ids?.includes(row.id),
+          ),
           archivedThreads: [],
         });
       }),
@@ -249,10 +252,33 @@ it.effect("reads many changed running chats together, and long or stopped ones o
     assert.equal(server.setReads(), 1);
     assert.sameMembers(server.reads, [chat("long"), chat("stopped")]);
 
-    // One changed chat is not worth reading every running one.
+    // One changed chat needs no group read.
     yield* server.change("a");
     assert.deepEqual(titles(yield* window), [server.rows.get(chat("a"))!.title]);
     assert.equal(server.setReads(), 1);
+  }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);
+
+it.effect("a few chats changing among many working ones keep sharing a read", () =>
+  Effect.gen(function* () {
+    const server = yield* makeServer;
+    for (let i = 0; i < 80; i++) {
+      const id = chat(String(i));
+      server.rows.set(id, { ...v2ThreadShell, id, activeRunId: `run:${i}` as never });
+    }
+    const window = yield* server.connect;
+    for (const names of [
+      ["2", "4", "5", "7"],
+      ["7", "8", "10", "11"],
+    ]) {
+      yield* server.change(...names);
+      assert.deepEqual(
+        titles(yield* window),
+        names.map((name) => server.rows.get(chat(name))!.title),
+      );
+    }
+    assert.deepEqual(server.reads, []);
+    assert.equal(server.setReads(), 2);
   }).pipe(Effect.scoped, Effect.provide(TestLayer)),
 );
 
@@ -277,6 +303,28 @@ it.effect("goes back to single reads when most running chats are long", () =>
     }
     assert.equal(server.setReads(), 1);
     assert.lengthOf(server.reads, 15);
+  }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);
+
+it.effect("a burst larger than the shared cache still delivers each row once in order", () =>
+  Effect.gen(function* () {
+    const server = yield* makeServer;
+    const names = Array.from({ length: 540 }, (_, i) => String(i));
+    for (const name of names) {
+      const id = chat(name);
+      server.rows.set(id, { ...v2ThreadShell, id, activeRunId: `run:${name}` as never });
+    }
+    const window = yield* server.connect;
+    yield* server.change(...names);
+    // Deliver the whole burst to the projector before its first batch deadline.
+    yield* TestClock.adjust("0 millis");
+    const received: string[] = [];
+    while (received.length < names.length) received.push(...titles(yield* window));
+    assert.deepEqual(
+      received,
+      names.map((name) => server.rows.get(chat(name))!.title),
+    );
+    assert.deepEqual(server.reads, []);
   }).pipe(Effect.scoped, Effect.provide(TestLayer)),
 );
 

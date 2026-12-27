@@ -11,9 +11,6 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { createModelPickerCatalog, resolveModelPickerFavorites } from "./modelPickerCatalog.ts";
 import {
-  defaultModelRoute,
-  modelPickerRowRoute,
-  rememberChosenModelRoute,
   findMakerModel,
   orderMakerModelsByUse,
   groupModelsByMaker,
@@ -64,6 +61,34 @@ const generic = provider("opencode", "opencode", [model("openrouter/anthropic/cl
 const ref = (instanceId: string, slug: string): ModelRouteRef => ({ instanceId, slug });
 
 describe("model picker catalog", () => {
+  it("can find an older release by the old or short name in the catalog", () => {
+    const providers = [
+      provider("orchard", "orchard", [
+        model("pear", {
+          name: "Winter Pear",
+          shortName: "Snowdrop",
+          aliases: ["Frost Pear"],
+          isLegacy: true,
+        }),
+      ]),
+    ];
+    const rows = [
+      {
+        instanceId: "orchard",
+        instanceName: "Orchard",
+        driver: "orchard",
+        name: "Winter Pear",
+        slug: "pear",
+        isLegacy: true,
+      },
+    ];
+    const find = (search: string) =>
+      createModelPickerCatalog(rows, { providers, search }).sources.map((row) => row.slug);
+    expect(find("")).toEqual([]);
+    expect(find("Snowdrop")).toEqual(["pear"]);
+    expect(find("Frost Pear")).toEqual(["pear"]);
+  });
+
   it("keeps frontier makers in their own harnesses and open makers on generic routes", () => {
     const natives = [
       claude,

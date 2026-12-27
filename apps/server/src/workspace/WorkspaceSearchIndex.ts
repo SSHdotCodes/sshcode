@@ -53,6 +53,8 @@ export const WORKSPACE_INDEX_IDLE_TTL = "15 minutes";
 const WORKSPACE_INDEX_NEW_FILES_PER_SCAN = 1024;
 /** A read answers from the previous scan when the one that takes in missed changes takes longer. */
 const MISSED_CHANGES_WAIT = "2 seconds";
+/** Nothing was missed as far as we know, so a folder too large to look through at once can answer. */
+const ROUTINE_CHECK_WAIT = "200 millis";
 const IGNORE_FILE = /[\\/]\.(?:git)?ignore$/;
 const CONTENT_SEARCH_TIME_BUDGET_MS = 250;
 const CONTENT_SEARCH_MAX_MATCHES_PER_FILE = 100;
@@ -432,6 +434,9 @@ interface IgnoredPaths {
   readonly filters: string;
 }
 
+/** A name that begins with a dot, or anything in a folder with such a name. */
+const HIDDEN_PATH = /(?:^|[\\/])\.[^\\/]/;
+
 const NOTHING_IGNORED: IgnoredPaths = { paths: new Set(), filters: "" };
 
 /**
@@ -554,6 +559,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       catch: (cause) => new WorkspaceSearchIndexDestroyFailed({ cwd, cause }),
     }).pipe(Effect.orDie),
   );
+  let lastScanAt = yield* Clock.currentTimeMillis;
   let initialScanTimedOut = false;
   yield* waitForIndexReady(
     cwd,
@@ -633,11 +639,30 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     return result.value;
   });
 
-  let lastIgnored: { readonly value: IgnoredPaths; readonly at: number } | undefined;
+  /**
+   * Without Git, fff's scans leave out all that is hidden. What appears there later still comes in
+   * through its watcher (`.env` files everywhere, whole folders on macOS) until the next scan.
+   */
+  const leavesOutHidden = Effect.try(() => {
+    const health = finder.healthCheck(cwd);
+    return health.ok && !health.value.git.repositoryFound;
+  }).pipe(Effect.orElseSucceed(() => false));
+
+  let lastIgnored:
+    | {
+        readonly value: IgnoredPaths & { readonly hides: (path: string) => boolean };
+        readonly at: number;
+      }
+    | undefined;
   const currentIgnoredPaths = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
-    if (lastIgnored === undefined || now - lastIgnored.at > IGNORED_PATHS_REUSE_MS)
-      lastIgnored = { value: yield* listIgnoredPaths, at: now };
+    if (lastIgnored === undefined || now - lastIgnored.at > IGNORED_PATHS_REUSE_MS) {
+      const ignored = yield* listIgnoredPaths;
+      const hides = (yield* leavesOutHidden)
+        ? (path: string) => HIDDEN_PATH.test(path) || isAtOrBelow(ignored.paths, path)
+        : (path: string) => isAtOrBelow(ignored.paths, path);
+      lastIgnored = { value: { ...ignored, hides }, at: now };
+    }
     return lastIgnored.value;
   });
 
@@ -662,10 +687,10 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       const result = yield* runSearch(query, size, operation, () =>
         execute(`${ignored.filters}${query}`, size),
       );
-      if (ignored.paths.size === 0) return result;
       const kept = result.items.flatMap((item, index) =>
-        isAtOrBelow(ignored.paths, pathOf(item)) ? [] : [index],
+        ignored.hides(pathOf(item)) ? [] : [index],
       );
+      if (kept.length === result.items.length) return result;
       if (
         kept.length < wanted &&
         result.items.length < result.totalMatched &&
@@ -700,6 +725,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         reason: result.error,
       });
     }
+    lastScanAt = yield* Clock.currentTimeMillis;
     missedChangesScanned = scanned;
     yield* waitForIndexReady(
       cwd,
@@ -724,7 +750,12 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   const takeInMissedChanges = Effect.gen(function* () {
     yield* watch;
     if (takingIn === undefined) {
-      if (missedChanges === missedChangesScanned || tooLargeToScanAgain) return;
+      if (tooLargeToScanAgain) return;
+      // Even a watcher that started successfully can go silent. Reconcile on demand, sharing
+      // the existing scan and its bounded wait. Never wake an unused index.
+      const age = (yield* Clock.currentTimeMillis) - lastScanAt;
+      const missed = missedChanges !== missedChangesScanned;
+      if (!missed && age >= 0 && age < 30_000) return;
       const answer = yield* Deferred.make<void>();
       takingIn = answer;
       yield* scanAgain().pipe(
@@ -743,7 +774,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         ),
         Effect.forkIn(scope),
       );
-      yield* Effect.sleep(MISSED_CHANGES_WAIT).pipe(
+      yield* Effect.sleep(missed ? MISSED_CHANGES_WAIT : ROUTINE_CHECK_WAIT).pipe(
         Effect.andThen(Deferred.succeed(answer, undefined)),
         Effect.forkIn(scope),
       );
@@ -776,10 +807,12 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     },
   );
 
-  const search: WorkspaceSearchIndex["Service"]["search"] = Effect.fn(
-    "WorkspaceSearchIndex.search",
-  )(function* (query, limit, kind, imageOnly) {
-    yield* takeInMissedChanges;
+  const searchNames = Effect.fnUntraced(function* (
+    query: string,
+    limit: number,
+    kind: "file" | "directory" | undefined,
+    imageOnly: boolean | undefined,
+  ) {
     const ranked = query.length > 0 && !imageOnly && limit <= WORKSPACE_INDEX_SCORED_PAGE_SIZE;
     const pageSize = ranked
       ? WORKSPACE_INDEX_SCORED_PAGE_SIZE
@@ -833,6 +866,34 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     return { ...mapped, truncated: incompleteBeforeQuery || mapped.truncated };
   });
 
+  const search: WorkspaceSearchIndex["Service"]["search"] = Effect.fn(
+    "WorkspaceSearchIndex.search",
+  )(function* (query, limit, kind, imageOnly) {
+    yield* takeInMissedChanges;
+    const found = yield* searchNames(query, limit, kind, imageOnly);
+    if (found.entries.length > 0 || !query.includes("?")) return found;
+    // fff takes a word with "?" for a pattern of the whole path. A "?" also ends a question
+    // ("@src/main.ts?"), so only paths that hold it where the query has it count.
+    const marked = query
+      .toLowerCase()
+      .split(/[\s/]+/)
+      .filter((part) => part.includes("?"));
+    const named = yield* searchNames(
+      query.replaceAll("?", "").toLowerCase(),
+      Math.max(limit, WORKSPACE_INDEX_SCORED_PAGE_SIZE),
+      kind,
+      imageOnly,
+    );
+    const entries = named.entries.filter(({ path }) => {
+      const name = path.toLowerCase();
+      return marked.every((part) => name.includes(part));
+    });
+    return {
+      entries: entries.slice(0, limit),
+      truncated: entries.length > limit || (named.truncated && entries.length > 0),
+    };
+  });
+
   const searchContents: WorkspaceSearchIndex["Service"]["searchContents"] = Effect.fn(
     "WorkspaceSearchIndex.searchContents",
   )(function* (input) {
@@ -870,7 +931,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       );
 
       for (const match of result.items) {
-        if (isAtOrBelow(ignored.paths, match.relativePath)) continue;
+        if (ignored.hides(match.relativePath)) continue;
         const inFile = (matchesPerFile.get(match.relativePath) ?? 0) + 1;
         matchesPerFile.set(match.relativePath, inFile);
         if (inFile > maxMatchesPerFile) {

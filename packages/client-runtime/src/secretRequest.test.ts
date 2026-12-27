@@ -303,7 +303,7 @@ describe("composer secret helpers", () => {
 
   it("says why a key could not be saved when the owner can act on it", () => {
     expect(apiKeySaveError(new ApiKeyError({ reason: "owner_required" }))).toContain(
-      "direct owner connection",
+      "SSHCode on the computer itself",
     );
     // Written for an agent, so the owner gets the caller's own sentence.
     expect(apiKeySaveError(new ApiKeyError({ reason: "unavailable" }), "Try again.")).toBe(

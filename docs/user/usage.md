@@ -52,6 +52,13 @@ saved totals first, then updates them when Cursor's API responds.
 If recent work is missing or a new model shows no cost, refresh to rescan session history and
 update model pricing.
 
+## Look back on your year
+
+From December 1 to January 31, search for **Your 2026 in SSHCode** in the command palette or pick
+`/wrapped` in the message box to see your year: messages, turns, subagents, tokens and the models
+you used most, over all your connected computers. It counts the chats still stored on each computer
+and reads no text, and only your own devices can open it.
+
 ## Compare model recommendations
 
 **Best models for you** uses the last 30 days of recorded usage. Quality combines public benchmarks

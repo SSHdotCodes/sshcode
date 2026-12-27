@@ -28,7 +28,7 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
+import { HttpClient, HttpClientError } from "effect/http";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as NodeCrypto from "node:crypto";
@@ -37,7 +37,7 @@ import * as EffectAcpErrors from "effect-acp/errors";
 
 import { NoSignatureVerdictError, verifyMacNativeIdentity } from "./MacHarnessIdentity.ts";
 import { HarnessTimeoutError } from "./HarnessRollout.ts";
-import { selectManagedRelease } from "./managedRelease.ts";
+import { downloadManagedRelease, selectManagedRelease } from "./managedRelease.ts";
 import * as ServerConfig from "../config.ts";
 import { openZipArchive } from "../zipArchive.ts";
 import { managedReleaseRetention } from "./ManagedReleaseRetention.ts";
@@ -771,9 +771,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
       let downloadedBytes = 0;
       let lastProgressAt = yield* Clock.currentTimeMillis;
       yield* Effect.gen(function* () {
-        const response = yield* http
-          .execute(HttpClientRequest.get(asset.url))
-          .pipe(Effect.flatMap(HttpClientResponse.filterStatusOk));
+        const response = yield* downloadManagedRelease(http, asset.url);
         // dl.google.com gzips the zip when the client accepts it, so
         // `content-length` is the encoded size. The decoded stream is still
         // checked against the pinned byte count and hash below.

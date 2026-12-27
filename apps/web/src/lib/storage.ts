@@ -1,4 +1,4 @@
-import { Debouncer } from "@tanstack/react-pacer";
+import { Debouncer, Throttler } from "@tanstack/react-pacer";
 import type { PersistStorage, StorageValue } from "zustand/middleware";
 
 import { isChatWindow } from "../chatWindow/chatWindowRole";
@@ -74,6 +74,23 @@ export function windowLayoutStorage(): StateStorage {
   return resolveStorage(isChatWindow() ? window.sessionStorage : window.localStorage);
 }
 
+const toDisk = new Throttler(
+  () => void window.desktopBridge?.writeLocalStorage?.().catch(() => {}),
+  {
+    // A draft with pictures is several megabytes, so not at every pause in the typing.
+    wait: 2_000,
+  },
+);
+
+/**
+ * Call after storing what somebody typed. The desktop app keeps stored text in memory for up to a
+ * minute, and a crash or a power cut would take it along.
+ */
+export function keepStoredText(): void {
+  if (typeof window !== "undefined" && window.desktopBridge?.writeLocalStorage)
+    toDisk.maybeExecute();
+}
+
 /** Keep the latest value and serialize it when the debounce fires or `flush` runs. */
 export function createDeferredStorage<TValue>(
   baseStorage: Partial<StateStorage> | null | undefined,
@@ -84,6 +101,7 @@ export function createDeferredStorage<TValue>(
   const debouncedSetItem = new Debouncer(
     (name: string, value: TValue) => {
       resolvedStorage.setItem(name, serialize(value));
+      keepStoredText();
     },
     { wait: debounceMs },
   );
@@ -107,9 +125,91 @@ export function createDeferredStorage<TValue>(
 
 /** The saved fields of a store. Each holds records by chat, card or review. */
 type SavedRecords = Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+type MergeRecord = (next: unknown, saved: unknown, previous: unknown) => unknown;
 
 const sameRecord = (left: unknown, right: unknown) =>
   left === right || JSON.stringify(left) === JSON.stringify(right);
+
+/**
+ * How a store keeps a window's layout as records by chat. Browser tabs share it, and each saves
+ * all the records it has: only those changed here go over what another tab saved meanwhile.
+ */
+export function windowLayoutRecords<S extends object>(
+  mergeRecord?: MergeRecord,
+): PersistStorage<S> {
+  return recordStorage<S>(windowLayoutStorage(), undefined, mergeRecord);
+}
+
+/** Only replace records edited here, even when the other tab's storage event hasn't arrived. */
+function recordStorage<S extends object>(
+  storage: StateStorage,
+  keep?: (state: S) => S,
+  mergeRecord?: MergeRecord,
+) {
+  /** This tab's own records when it last read or wrote them. */
+  let known: SavedRecords = {};
+  /** The last write, to read it back without parsing. */
+  let written: { readonly text: string; readonly state: SavedRecords } | null = null;
+  const parse = (raw: unknown) => {
+    try {
+      return typeof raw === "string" ? (JSON.parse(raw) as StorageValue<S> | null) : null;
+    } catch {
+      return null;
+    }
+  };
+  const stored = (name: string, version: number | undefined): SavedRecords | null => {
+    const raw = storage.getItem(name);
+    if (written !== null && raw === written.text) return written.state;
+    const saved = parse(raw);
+    return saved?.version === version ? ((saved?.state ?? null) as SavedRecords | null) : null;
+  };
+  return {
+    known: () => known,
+    getItem: (name: string) => {
+      const saved = parse(storage.getItem(name));
+      known = (saved?.state ?? {}) as SavedRecords;
+      return saved;
+    },
+    setItem: (name: string, value: StorageValue<S>) => {
+      const mine = (keep ? keep(value.state) : value.state) as SavedRecords;
+      const theirs = stored(name, value.version);
+      let state = mine;
+      if (theirs) {
+        const merged: Record<string, SavedRecords[string]> = {};
+        for (const [field, records] of Object.entries(mine)) {
+          const next = { ...theirs[field] };
+          const before = known[field] ?? {};
+          for (const key of new Set([...Object.keys(records), ...Object.keys(before)])) {
+            if (sameRecord(records[key], before[key])) continue;
+            const changed =
+              mergeRecord && !sameRecord(next[key], before[key])
+                ? mergeRecord(records[key], next[key], before[key])
+                : records[key];
+            if (changed === undefined) delete next[key];
+            else next[key] = changed;
+          }
+          merged[field] = next;
+        }
+        // Apply the retention rules to the combined records too.
+        state = keep ? (keep(merged as S) as SavedRecords) : merged;
+      }
+      const text = JSON.stringify({ state, version: value.version });
+      storage.setItem(name, text);
+      // Refused because storage is full: the next change saves this one too.
+      if (storage.getItem(name) !== text) return;
+      written = { text, state };
+      known = mine;
+    },
+    removeItem: (name: string) => storage.removeItem(name),
+  };
+}
+
+export function localRecords<S extends object>(keep?: (state: S) => S) {
+  return recordStorage(
+    resolveStorage(typeof localStorage === "undefined" ? undefined : localStorage),
+    keep,
+  );
+}
 
 /**
  * How a store keeps what somebody is still writing: saved a moment after each change, and at
@@ -127,33 +227,37 @@ export function persistUnsentText<T extends object, Saved extends keyof T>(
   readonly merge: (saved: unknown, current: T) => T;
 } {
   type S = Pick<T, Saved>;
-  /** What storage held when this window last read or wrote it. */
-  let known: SavedRecords = {};
-  const waiting = createDeferredStorage<StorageValue<S>>(
-    typeof localStorage === "undefined" ? undefined : localStorage,
-    ({ state, version }) => {
-      const kept = keep(state);
-      known = kept as SavedRecords;
-      return JSON.stringify({ state: kept, version });
+  const records = localRecords(keep);
+  let beforeRead: SavedRecords = {};
+  let version: number | undefined;
+  const waiting = new Debouncer(
+    (value: StorageValue<S>) => {
+      records.setItem(name, value);
+      keepStoredText();
     },
+    { wait: 300 },
   );
+  const flush = () => waiting.flush();
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-    window.addEventListener("beforeunload", waiting.flush);
-    window.addEventListener("t3code:flush-pending-storage", waiting.flush);
+    window.addEventListener("beforeunload", flush);
+    window.addEventListener("t3code:flush-pending-storage", flush);
   }
   return {
     name,
     storage: {
       getItem: (name) => {
-        const raw = waiting.getItem(name);
-        try {
-          return typeof raw === "string" ? (JSON.parse(raw) as StorageValue<S>) : null;
-        } catch {
-          return null;
-        }
+        beforeRead = records.known();
+        return records.getItem(name);
       },
-      setItem: waiting.setItem,
-      removeItem: waiting.removeItem,
+      setItem: (_, value) => {
+        version = value.version;
+        waiting.maybeExecute(value);
+      },
+      removeItem: (name) => {
+        waiting.cancel();
+        waiting.reset();
+        records.removeItem(name);
+      },
     },
     merge: (saved, current) => {
       if (typeof saved !== "object" || saved === null) return current;
@@ -162,7 +266,7 @@ export function persistUnsentText<T extends object, Saved extends keyof T>(
       const merged: Record<string, SavedRecords[string]> = {};
       let unsaved = false;
       for (const [field, after] of Object.entries(theirs)) {
-        const before = known[field] ?? {};
+        const before = beforeRead[field] ?? {};
         const records = { ...mine[field] };
         for (const key of new Set([...Object.keys(records), ...Object.keys(after)])) {
           if (!sameRecord(records[key], before[key])) {
@@ -172,10 +276,12 @@ export function persistUnsentText<T extends object, Saved extends keyof T>(
         }
         merged[field] = records;
       }
-      known = theirs;
       const next = { ...current, ...merged };
       // The save still waiting was made without the other window's records.
-      if (unsaved) waiting.setItem(name, { state: next, version: 0 });
+      waiting.cancel();
+      waiting.reset();
+      if (unsaved)
+        waiting.maybeExecute(version === undefined ? { state: next } : { state: next, version });
       return next;
     },
   };

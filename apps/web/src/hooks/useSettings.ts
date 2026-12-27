@@ -19,8 +19,8 @@ import {
   type EnvironmentId,
   type ProviderInstanceMutation,
   type ProviderInstanceId,
-  ServerSettings,
-  type ServerSettingsPatch,
+  type ServerSettings,
+  ServerSettingsPatch,
   sessionGrantsScope,
 } from "@t3tools/contracts";
 import {
@@ -43,6 +43,7 @@ import {
   supportsSharedSettingsSync,
 } from "@t3tools/client-runtime/state/shared-settings";
 import { ensureLocalApi } from "~/localApi";
+import { dismissContextMenu } from "~/contextMenuFallback";
 import {
   getThemeDefinition,
   getThemePreviewSidebarArtwork,
@@ -54,6 +55,7 @@ import {
   modelPreferencesMigrationPatch,
   resolveModelPreferences,
 } from "@t3tools/shared/serverSettings";
+import * as Equal from "effect/Equal";
 import * as Struct from "effect/Struct";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -92,6 +94,11 @@ let clientSettingsHydrationPromise: Promise<void> | null = null;
 let clientSettingsHydrationGeneration = 0;
 let clientSettingsPersistenceQueue: Promise<void> = Promise.resolve();
 let deferredClientSettingsPatchCount = 0;
+let pendingClientPatch: ClientSettingsPatch = {};
+// A hide is broadcast before the write, which can fail. Keep it until we see it saved
+// or someone explicitly turns privacy off.
+let privacyAwaitingSave = false;
+let privacyRevision = 0;
 
 function emitClientSettingsChange() {
   for (const listener of clientSettingsListeners) {
@@ -110,19 +117,49 @@ function getClientSettingsSnapshot(): ClientSettings {
 }
 
 function replaceClientSettingsSnapshot(settings: ClientSettings): void {
+  const hidingNames =
+    settings.screenRecordingPrivacy && !clientSettingsSnapshot.screenRecordingPrivacy;
   clientSettingsSnapshot = settings;
+  // Open browser menus keep the labels they were given, even when the sidebar masks its own.
+  if (hidingNames) dismissContextMenu();
   emitClientSettingsChange();
 }
 
-/** Shows a change in the app's other windows at once, so none of them saves over it later. */
+/** Publish saved edits in write order. A window with an edit of its own keeps showing it. */
 function shareClientSettings(patch: ClientSettingsPatch): void {
-  postToOtherWindows({ type: "settings", patch });
+  if (Object.keys(patch).length)
+    postToOtherWindows({
+      type: "settings",
+      patch,
+      ...(patch.screenRecordingPrivacy ? { privacySaved: true } : {}),
+    });
 }
 
 onWindowMessage((message) => {
   if (message.type !== "settings") return;
+  if (message.patch.screenRecordingPrivacy !== undefined) {
+    privacyRevision++;
+    privacyAwaitingSave = message.patch.screenRecordingPrivacy && !message.privacySaved;
+  }
+  // A failed or unfinished request to show names must not override a newer request to hide them.
+  if (message.patch.screenRecordingPrivacy) {
+    if (pendingClientPatch.screenRecordingPrivacy === false) {
+      const { screenRecordingPrivacy: _, ...remaining } = pendingClientPatch;
+      pendingClientPatch = remaining;
+    }
+    if (clientSettingsHydrationStatus !== "ready") {
+      replaceClientSettingsSnapshot({
+        ...getClientSettingsSnapshot(),
+        screenRecordingPrivacy: true,
+      });
+    }
+  }
   const apply = () =>
-    replaceClientSettingsSnapshot({ ...getClientSettingsSnapshot(), ...message.patch });
+    replaceClientSettingsSnapshot({
+      ...getClientSettingsSnapshot(),
+      ...message.patch,
+      ...pendingClientPatch,
+    });
   if (clientSettingsHydrationStatus === "ready") apply();
   else void hydrateClientSettings().then(apply, () => undefined);
 });
@@ -180,7 +217,14 @@ async function hydrateClientSettings(): Promise<void> {
         return;
       }
       if (persistedSettings) {
-        replaceClientSettingsSnapshot({ ...DEFAULT_CLIENT_SETTINGS, ...persistedSettings });
+        if (persistedSettings.screenRecordingPrivacy) privacyAwaitingSave = false;
+        replaceClientSettingsSnapshot({
+          ...DEFAULT_CLIENT_SETTINGS,
+          ...persistedSettings,
+          screenRecordingPrivacy:
+            getClientSettingsSnapshot().screenRecordingPrivacy ||
+            persistedSettings.screenRecordingPrivacy,
+        });
       }
       setClientSettingsHydrationStatus("ready");
     } catch (error) {
@@ -240,6 +284,83 @@ function noteClientSettingsSaved(): void {
   toastManager.close(UNSAVED_CLIENT_SETTINGS_TOAST_ID);
 }
 
+/**
+ * A window can save before it hears about another window's edit. Merge this window's
+ * changes into the latest copy under one origin-wide lock, including the desktop IPC
+ * read and write. Plain HTTP browsers without Web Locks still read before saving.
+ */
+function saveClientSettings(
+  persist: (settings: ClientSettings) => Promise<void>,
+  update?: (current: ClientSettings) => ClientSettings,
+): Promise<ClientSettings> {
+  const save = async (stored: ClientSettings | null, revisionAtRead?: number) => {
+    if (stored?.screenRecordingPrivacy) privacyAwaitingSave = false;
+    for (;;) {
+      const current = getClientSettingsSnapshot();
+      const edits = pendingClientPatch;
+      // Only without a lock can the other window change privacy during our read or write.
+      const changedDuringSave = revisionAtRead !== undefined && revisionAtRead !== privacyRevision;
+      const base = stored
+        ? {
+            ...stored,
+            screenRecordingPrivacy: changedDuringSave
+              ? current.screenRecordingPrivacy
+              : privacyAwaitingSave || stored.screenRecordingPrivacy,
+            ...edits,
+          }
+        : current;
+      const next = update ? update(base) : base;
+      await persist(next);
+      noteClientSettingsSaved();
+      const latest = getClientSettingsSnapshot();
+      if (
+        latest !== current &&
+        (update || latest.screenRecordingPrivacy !== next.screenRecordingPrivacy)
+      )
+        continue;
+
+      // Later clicks have their own saves. On failure leave all edits for the next try.
+      pendingClientPatch = Struct.pick(
+        pendingClientPatch,
+        Struct.keys(pendingClientPatch).filter((key) => pendingClientPatch[key] !== edits[key]),
+      );
+      const shown = { ...next, ...pendingClientPatch };
+      if (update || (stored && current === latest && !Equal.equals(shown, current))) {
+        replaceClientSettingsSnapshot(shown);
+      }
+      const changes = update
+        ? Struct.pick(
+            next,
+            Struct.keys(next).filter((key) => next[key] !== base[key]),
+          )
+        : {};
+      shareClientSettings({ ...edits, ...changes });
+      return next;
+    }
+  };
+  if (persist !== defaultClientSettingsPersistence || typeof window === "undefined")
+    return save(null);
+  // An earlier save can already have included this click.
+  if (!update && Object.keys(pendingClientPatch).length === 0) {
+    return Promise.resolve(getClientSettingsSnapshot());
+  }
+  const locks = window.navigator?.locks;
+  const saveLatest = async () => {
+    const revision = locks ? undefined : privacyRevision;
+    return save(await ensureLocalApi().persistence.getClientSettings(), revision);
+  };
+  return locks ? locks.request("sshcode:client-settings", saveLatest) : saveLatest();
+}
+
+function showClientSettingsPatch(patch: ClientSettingsPatch) {
+  if (patch.screenRecordingPrivacy === false) privacyAwaitingSave = false;
+  pendingClientPatch = { ...pendingClientPatch, ...patch };
+  replaceClientSettingsSnapshot({ ...getClientSettingsSnapshot(), ...patch });
+  // Hide names in the other windows immediately, even if saving fails.
+  if (patch.screenRecordingPrivacy)
+    postToOtherWindows({ type: "settings", patch: { screenRecordingPrivacy: true } });
+}
+
 export function persistClientSettingsPatch(
   patch: ClientSettingsPatch,
   persist: (settings: ClientSettings) => Promise<void> = defaultClientSettingsPersistence,
@@ -251,8 +372,7 @@ export function persistClientSettingsPatch(
   if (deferPatch) {
     deferredClientSettingsPatchCount += 1;
   } else {
-    replaceClientSettingsSnapshot({ ...getClientSettingsSnapshot(), ...patch });
-    shareClientSettings(patch);
+    showClientSettingsPatch(patch);
   }
   let shown = !deferPatch;
   return enqueueClientSettingsPersistence(async () => {
@@ -261,15 +381,13 @@ export function persistClientSettingsPatch(
         if (clientSettingsHydrationStatus !== "ready") {
           await hydrateClientSettings();
         }
-        replaceClientSettingsSnapshot({ ...getClientSettingsSnapshot(), ...patch });
-        shareClientSettings(patch);
+        showClientSettingsPatch(patch);
         shown = true;
       } finally {
         deferredClientSettingsPatchCount -= 1;
       }
     }
-    await persist(getClientSettingsSnapshot());
-    noteClientSettingsSaved();
+    await saveClientSettings(persist);
   }).catch((error) => {
     noteClientSettingsUnsaved(shown);
     console.error(`${CLIENT_SETTINGS_PERSISTENCE_ERROR_SCOPE} persist failed`, {
@@ -293,28 +411,25 @@ export async function persistClientSettingsUpdate(
     if (clientSettingsHydrationStatus !== "ready") {
       await hydrateClientSettings();
     }
-    for (;;) {
-      const current = getClientSettingsSnapshot();
-      const next = update(current);
-      await persist(next);
-      noteClientSettingsSaved();
-      if (getClientSettingsSnapshot() === current) {
-        replaceClientSettingsSnapshot(next);
-        shareClientSettings(
-          Struct.pick(
-            next,
-            Struct.keys(next).filter((key) => next[key] !== current[key]),
-          ),
-        );
-        return next;
-      }
-    }
+    return saveClientSettings(persist, update);
+  });
+}
+
+export function saveProjectGroupingOverride(
+  key: string,
+  mode: ClientSettings["sidebarProjectGroupingMode"] | "inherit",
+) {
+  return persistClientSettingsUpdate((current) => {
+    const overrides = { ...current.sidebarProjectGroupingOverrides };
+    if (mode === "inherit") delete overrides[key];
+    else overrides[key] = mode;
+    return { ...current, sidebarProjectGroupingOverrides: overrides };
   });
 }
 
 // ── Key sets for routing patches ─────────────────────────────────────
 
-const SERVER_SETTINGS_KEYS = new Set<string>(Struct.keys(ServerSettings.fields));
+const SERVER_SETTINGS_KEYS = new Set<string>(Struct.keys(ServerSettingsPatch.fields));
 
 function splitPatch(patch: UnifiedSettingsPatch): {
   serverPatch: ServerSettingsPatch;
@@ -696,8 +811,7 @@ export function useEnvironmentSettings<T = UnifiedSettings>(
 }
 
 /**
- * Atomically mutate one provider instance against the server's latest settings snapshot. An
- * instance is saved whole, so an edit shows at once: the next one then includes it.
+ * Show the edited instance at once so the next control starts from that change.
  */
 export function usePersistEnvironmentProviderInstanceMutation(environmentId: EnvironmentId) {
   const registry = use(RegistryContext);
@@ -970,6 +1084,9 @@ export function __resetClientSettingsPersistenceForTests(): void {
   clientSettingsHydrationPromise = null;
   clientSettingsPersistenceQueue = Promise.resolve();
   deferredClientSettingsPatchCount = 0;
+  pendingClientPatch = {};
+  privacyAwaitingSave = false;
+  privacyRevision = 0;
   clientSettingsUnsaved = false;
   clientSettingsListeners.clear();
   clientSettingsHydrationListeners.clear();

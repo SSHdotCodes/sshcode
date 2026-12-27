@@ -1,10 +1,12 @@
+import type { EnvironmentId } from "@t3tools/contracts";
 import type { ClientSettingsPatch } from "@t3tools/contracts/settings";
 import type { AutocorrectFix, AutocorrectRequest } from "@t3tools/shared/autocorrect";
 
 /** What the app's open windows tell each other. Only pages of the same origin can listen. */
 export type WindowMessage =
-  | { readonly type: "settings"; readonly patch: ClientSettingsPatch }
+  | { readonly type: "settings"; readonly patch: ClientSettingsPatch; readonly privacySaved?: true }
   | { readonly type: "connections-changed" }
+  | { readonly type: "connection-removed"; readonly environmentId: EnvironmentId }
   /** A browser popup says which chat it shows; "who" asks all of them to. */
   | {
       readonly type: "chat-popup";

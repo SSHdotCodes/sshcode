@@ -17,6 +17,7 @@ import {
   decideThreadResume,
   isThreadReplayRawPayloadSafe,
   threadReplayEncodedBytes,
+  threadSnapshotComparisonBytes,
   THREAD_RESUME_MAX_RAW_PAYLOAD_BYTES,
   THREAD_RESUME_MAX_REPLAY_ENCODED_BYTES,
   THREAD_RESUME_MAX_REPLAY_EVENTS,
@@ -170,6 +171,32 @@ describe("decideThreadResume", () => {
     };
     expect(decideThreadResume(input).mode).toBe("replay");
     expect(decideThreadResume({ ...input, replayEncodedBytes: 801 }).mode).toBe("snapshot");
+  });
+
+  it("stops measuring a full history once the replay is small enough", () => {
+    const projection = timelineProjection(600);
+    const snapshot = { kind: "snapshot" as const, snapshotSequence: 42, projection };
+    const full = threadReplayEncodedBytes([snapshot]);
+    const threshold = Math.floor(full * 0.8);
+    expect(threshold).toBeLessThan(THREAD_RESUME_MAX_REPLAY_ENCODED_BYTES);
+    for (const replayEncodedBytes of [1024, threshold, threshold + 1]) {
+      const snapshotEncodedBytes = threadSnapshotComparisonBytes(snapshot, replayEncodedBytes);
+      const input = { afterSequence: 1, highWater: 200, replayEventCount: 199, replayEncodedBytes };
+      expect(decideThreadResume({ ...input, snapshotEncodedBytes })).toEqual(
+        decideThreadResume({ ...input, snapshotEncodedBytes: full }),
+      );
+    }
+    let visitedLast = false;
+    const last = projection.visibleTurnItems.at(-1)!;
+    Object.defineProperty(last, "position", {
+      enumerable: true,
+      get: () => {
+        visitedLast = true;
+        return 599;
+      },
+    });
+    expect(threadSnapshotComparisonBytes(snapshot, 1024)).toBeGreaterThanOrEqual(1280);
+    expect(visitedLast).toBe(false);
   });
 
   it("rejects pathological raw payloads before decoding them", () => {

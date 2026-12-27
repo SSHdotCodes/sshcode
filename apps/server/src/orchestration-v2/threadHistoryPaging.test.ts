@@ -1123,6 +1123,75 @@ describe("threadHistoryPaging", () => {
     // History pages carry only items; their nodes come from this snapshot.
     expect(bounded.projection.nodes).toEqual(populated.nodes);
   });
+
+  it("limits each jump page to 400 user turns or 800 items and continues at the next row", () => {
+    for (const userTurns of [true, false]) {
+      const items = Array.from({ length: 850 }, (_, i) =>
+        userTurns ? makeTurnStart(i, "user") : makeRow(i),
+      );
+      const throughEntryId = userTurns ? "prompt-0" : "item-0";
+      const read = (cursor: string) =>
+        selectHistoryPageFromCursor({ items, cursor, snapshotSequence: 1, throughEntryId });
+      const page = read(
+        encodeThreadHistoryCursor({
+          snapshotSequence: 1,
+          sourceThreadId: THREAD,
+          sourceItemId: "item-849",
+          position: 849,
+        }),
+      );
+      expect(page.items).toHaveLength(userTurns ? 400 : 800);
+      expect(read(page.nextCursor!).items.at(-1)?.sourceItemId).toEqual(
+        items[848 - page.items.length]?.sourceItemId,
+      );
+    }
+  });
+
+  it("reaches a far targeted entry within the byte budget instead of stopping at 40 turns", () => {
+    const turns = 350;
+    const items = Array.from({ length: turns }, (_, turn) => {
+      const user = makeTurnStart(turn * 2, "user");
+      const assistant = {
+        ...makeRow(turn * 2 + 1),
+        item: {
+          ...makeRow(turn * 2 + 1).item,
+          type: "assistant_message" as const,
+          messageId: MessageId.make(`assistant-${turn}`),
+          text: `Answer ${turn}`,
+          streaming: false,
+        },
+      } as OrchestrationV2ProjectedTurnItem;
+      return [user, assistant];
+    }).flat();
+
+    const recent = selectRecentTimelineWindow({ items, snapshotSequence: 1 });
+    expect(recent.hasMoreHistory).toBe(true);
+    const targetId = MessageId.make("assistant-10");
+
+    // Targeted jump reaches 300+ turns back in one page while staying under maxEncodedBytes.
+    const targeted = selectHistoryPageFromCursor({
+      items,
+      cursor: recent.nextCursor!,
+      snapshotSequence: 1,
+      throughEntryId: targetId,
+    });
+    expect(
+      targeted.items.some(
+        (row) => row.item.type === "assistant_message" && row.item.messageId === targetId,
+      ),
+    ).toBe(true);
+    expect(
+      targeted.items.reduce((sum, row) => sum + projectedRowEncodedBytes(row), 0),
+    ).toBeLessThanOrEqual(THREAD_HISTORY_PAGE_POLICY.maxEncodedBytes);
+
+    // Ordinary load-earlier paging stays at OLDER_THREAD_USER_TURN_LIMIT (20 turns).
+    const ordinary = selectHistoryPageFromCursor({
+      items,
+      cursor: recent.nextCursor!,
+      snapshotSequence: 1,
+    });
+    expect(ordinary.items.filter((row) => row.item.type === "user_message")).toHaveLength(20);
+  });
 });
 
 describe("media history cursors", () => {

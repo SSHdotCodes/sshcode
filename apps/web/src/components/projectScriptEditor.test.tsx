@@ -113,6 +113,31 @@ afterEach(async () => {
 });
 
 describe("project action editor save lifecycle", () => {
+  it("keeps an invalid preview address for correction and accepts a bare host and port", async () => {
+    onSubmit.mockResolvedValue(AsyncResult.success(undefined));
+    open(request("build"));
+    const editUrl = (value: string) =>
+      act(() =>
+        renderer!.root.findByProps({ id: "script-preview-url" }).props.onChange({
+          target: { value },
+        }),
+      );
+    editUrl("bad url");
+    await act(submit);
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(renderer!.root.findByProps({ id: "script-preview-url" }).props.value).toBe("bad url");
+
+    editUrl("http://");
+    await act(submit);
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    editUrl("localhost:5173");
+    await act(submit);
+    expect(onSubmit.mock.lastCall?.[1].previewUrl).toBe("localhost:5173");
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
   it("blocks repeated submits and edits until the current save completes", async () => {
     const save = deferredSave();
     onSubmit.mockReturnValue(save.promise);

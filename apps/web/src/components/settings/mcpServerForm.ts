@@ -1,7 +1,7 @@
 import {
   McpServerConfig,
   McpServerName,
-  type McpServerProjectOverride,
+  type ProjectSettingsOverrides,
   type McpServerTransport,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
@@ -12,7 +12,12 @@ const record = (values: ReadonlyArray<{ name: string; value: string }>) =>
 export function mcpFormText(transport: McpServerTransport): string {
   return JSON.stringify(
     transport.type === "stdio"
-      ? { command: transport.command, args: transport.args, env: record(transport.env) }
+      ? {
+          command: transport.command,
+          args: transport.args,
+          env: record(transport.env),
+          ...(transport.eager && { eager: true }),
+        }
       : {
           url: transport.url,
           headers: record(transport.headers),
@@ -52,7 +57,8 @@ export function readMcpForm(name: string, text: string, enabled: boolean): McpSe
     if (!isRecord(value)) throw new Error("Enter env and headers as JSON objects.");
     return Object.entries(value).map(([key, reference]) => ({ name: key, value: reference }));
   };
-  const allowed = "command" in raw ? ["command", "args", "env"] : ["url", "headers", "oauth"];
+  const allowed =
+    "command" in raw ? ["command", "args", "env", "eager"] : ["url", "headers", "oauth"];
   if (Object.keys(raw).some((key) => !allowed.includes(key)))
     throw new Error("Check the fields for this transport.");
   const oauth = raw.oauth;
@@ -64,7 +70,13 @@ export function readMcpForm(name: string, text: string, enabled: boolean): McpSe
     throw new Error("OAuth accepts clientId and clientSecret.");
   const transport =
     "command" in raw
-      ? { type: "stdio", command: raw.command, args: raw.args ?? [], env: variables(raw.env) }
+      ? {
+          type: "stdio",
+          command: raw.command,
+          args: raw.args ?? [],
+          env: variables(raw.env),
+          ...("eager" in raw && { eager: raw.eager }),
+        }
       : {
           type: "http",
           url: raw.url,
@@ -92,19 +104,17 @@ export function readMcpForm(name: string, text: string, enabled: boolean): McpSe
  * new name, so a server that is off in a project does not turn on there by being renamed.
  */
 export function renamedProjectChoices(
-  overrides: Readonly<
-    Record<string, { readonly mcpServers?: Readonly<Record<string, McpServerProjectOverride>> }>
-  >,
+  overrides: Readonly<Record<string, ProjectSettingsOverrides>>,
   from: string,
   to: string,
-): Record<string, { readonly mcpServers: Readonly<Record<string, McpServerProjectOverride>> }> {
+): Record<string, ProjectSettingsOverrides> {
   return Object.fromEntries(
-    Object.entries(overrides).flatMap(([projectId, { mcpServers }]) => {
-      const { [from]: choice, ...rest } = mcpServers ?? {};
+    Object.entries(overrides).flatMap(([projectId, project]) => {
+      const { [from]: choice, ...rest } = project.mcpServers ?? {};
       // An entry with its own transport is the project's own server of that name.
       return choice === undefined || choice.transport !== undefined || Object.hasOwn(rest, to)
         ? []
-        : [[projectId, { mcpServers: { ...rest, [to]: choice } }]];
+        : [[projectId, { ...project, mcpServers: { ...rest, [to]: choice } }]];
     }),
   );
 }

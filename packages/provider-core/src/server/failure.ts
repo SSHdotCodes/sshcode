@@ -82,6 +82,8 @@ export const UNREADABLE_OUTPUT =
 
 /** Why a session was closed: its chat got another permission mode. */
 export const RUNTIME_MODE_CHANGED = "Runtime mode changed.";
+/** Its chat goes on with another program, account or model. */
+export const SELECTION_CHANGED = "Provider or model selection changed.";
 
 /** Whether the program took a request at its start and never answered it. */
 export function isUnansweredStart(error: unknown): boolean {
@@ -121,9 +123,12 @@ function requestErrorDetail(data: unknown): string | undefined {
   return (
     detailText(data) ??
     detailText(field(data, "details")) ??
+    detailText(field(data, "detail")) ??
     detailText(field(data, "message")) ??
     detailText(field(data, "error")) ??
-    detailText(field(field(data, "error"), "message"))
+    detailText(field(field(data, "error"), "message")) ??
+    // MiniMax's API.
+    detailText(field(field(data, "base_resp"), "status_msg"))
   );
 }
 
@@ -133,11 +138,15 @@ export function acpRequestErrorMessage(cause: {
   readonly data?: unknown;
 }): string {
   const detail = requestErrorDetail(cause.data);
-  if (detail === undefined || cause.errorMessage.includes(detail)) return cause.errorMessage;
-  // The JSON-RPC title for an uncaught error says nothing next to the detail.
-  return /^internal error$/iu.test(cause.errorMessage.trim())
-    ? detail
-    : `${cause.errorMessage}: ${detail}`;
+  // The JSON-RPC title for an uncaught error says nothing next to the reason.
+  const title = cause.errorMessage.replace(/^\s*internal error:\s*(?=\S)/iu, "");
+  if (/^\s*internal error[.!]?\s*$/iu.test(title)) {
+    if (detail !== undefined) return detail;
+    // A name such as "queue_paused" is no explanation, but more than the title alone.
+    const name = detailText(field(cause.data, "reason")) ?? detailText(field(cause.data, "code"));
+    return name === undefined ? title : `${title.trim()}: ${name}`;
+  }
+  return detail === undefined || title.includes(detail) ? title : `${title}: ${detail}`;
 }
 
 /** Upstream HTTP errors may be nested inside a JSON-RPC Internal error. */
@@ -201,6 +210,12 @@ function causeDetails(
         (typeof record.errcode === "number" && (record.errcode & 0xff) === 13)
       )
         return { message: DISK_FULL_REASON };
+      // A wrapped socket error can be the only evidence of an outage. The error's
+      // text may contain private data, so use only the system's fixed code.
+      if (cause instanceof TypeError && cause.message === "fetch failed")
+        return { message: "fetch failed" };
+      if (typeof record.code === "string" && SOCKET_CODE.test(record.code))
+        return { message: `Connection failed (${record.code}).` };
       // Every ACP registry agent shares one driver, so its name says nothing.
       if (typeof record.driver === "string" && record.driver !== "acpRegistry")
         program = PROVIDER_DISPLAY_NAMES[record.driver as ProviderDriverKind] ?? program;
@@ -239,6 +254,7 @@ function causeDetails(
           };
         case "ClaudeAgentSdkQueryRunnerError": {
           if (record.rejectedLaunch === true) return { message: programTooOld("Claude") };
+          if (typeof record.startupFailure === "string") return { message: record.startupFailure };
           if (field(record.cause, "_tag") === "ClaudeCutMessageError")
             return { message: UNREADABLE_OUTPUT };
           // The SDK's own fixed text. What follows it is the program's private error output.
@@ -331,7 +347,18 @@ function causeDetails(
           if (String(record.operation).startsWith("encode")) break;
           return { message: UNREADABLE_OUTPUT };
         case "AcpProcessExitedError": {
-          // 125 is our own launch script, which says why.
+          // The env -C launcher can fail before the agent runs. Its output names the folder.
+          if (
+            opening &&
+            record.code === 125 &&
+            typeof record.stderr === "string" &&
+            record.stderr.startsWith("env: cannot change directory to ")
+          ) {
+            return {
+              message:
+                "The agent could not open the project folder. Check that it exists and SSHCode can access it, then try again.",
+            };
+          }
           if (
             record.code === 126 ||
             record.code === 127 ||
@@ -556,7 +583,7 @@ function providerHttpStatus(message: string, code: string | null): number | unde
     httpStatusCode(code) ??
     httpStatusCode(message.trim()) ??
     httpStatusCode(
-      /(?:\b(?:HTTP(?:\/[\d.]+)?|status(?: code)?|API Error|error (?:code|response))[: =]*|"(?:status(?:Code)?|code)"\s*:\s*"?)([45]\d{2})\b|^([45]\d{2})[ :]/iu
+      /(?:\b(?:HTTP(?:\/[\d.]+)?|status(?: code)?|API Error|upstream error|error (?:code|response))[: =]*|"(?:status(?:Code)?|code)"\s*:\s*"?)([45]\d{2})\b|^([45]\d{2})[ :]/iu
         .exec(message.trimStart())
         ?.slice(1)
         .find(Boolean),
@@ -565,15 +592,29 @@ function providerHttpStatus(message: string, code: string | null): number | unde
 }
 
 const CONTEXT_LIMIT =
-  /\b(?:contextWindowExceeded|contextOverflowError|context(?: window| length)? (?:limit |length )?(?:exceeded|overflow)|(?:maximum|max) context length|(?:prompt|input|conversation) (?:is )?too long|prompt exceeds (?:the )?(?:model|maximum|context)|exceeds? (?:the )?(?:model'?s? )?(?:maximum |available )?context (?:window|limit|length))\b/iu;
+  /\b(?:contextWindowExceeded|contextOverflowError|context (?:window|length) exceeds|context(?: window| length)? (?:limit |length )?(?:exceeded|overflow)|(?:maximum|max) context length|(?:prompt|input|conversation) (?:is )?too long|prompt exceeds (?:the )?(?:model|maximum|context)|exceeds? (?:the )?(?:model'?s? )?(?:maximum |available )?context (?:window|limit|length))\b/iu;
+/** A provider that will not answer this request, whoever sends it. MiniMax says "new_sensitive", Alibaba "data_inspection_failed". */
+const REFUSED_REQUEST =
+  /\b(?:safeguards flagged|flagged as potentially violating|violat\w* (?:our |the )?usage polic|model declined the request|stop reason: refusal|(?:in|out)put new sensitive|data inspection failed|content (?:filter|management policy)|cyberPolicy|safety policy)/iu;
 // Without a network, every system and runtime has its own words for a name it cannot look up.
+const SOCKET_CODE =
+  /^(?:EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|ENETDOWN|ENETUNREACH|UND_ERR_CONNECT_TIMEOUT)$/u;
 const NO_NETWORK =
-  /\b(?:nodename nor servname provided|name or service not known|temporary failure in name resolution|failed to lookup address information|no such host|could not resolve host|network is (?:unreachable|down)|no route to host|EHOSTUNREACH|ENETDOWN|TLS handshake timeout|network socket disconnected before secure TLS|internet connection appears to be offline|is the computer able to access the url)\b/iu;
+  /\b(?:nodename nor servname provided|name or service not known|temporary failure in name resolution|failed to lookup address information|no such host|could not resolve host|network (?:is )?(?:unreachable|down)|no route to host|EHOSTUNREACH|ENETDOWN|TLS handshake timeout|network socket disconnected before secure TLS|internet connection appears to be offline|is the computer able to access the url)\b/iu;
 const CONNECTION_FAILURE =
   /^\s*(?:\S+\s)?connection error\.?\s*$|\b(?:all connection attempts failed|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|fetch failed|socket (?:hang up|timed out)|connection (?:failed|closed|reset|refused|timed out|error, send a message to continue retrying)|upstream error: connection error|error sending request|network error|(?:unable to connect to|can[’']t reach) (?:the )?API|(?:sign[ -]?in|auth(?:entication)?[ _-]refresh)(?: request)?[ _-](?:timed[ _-]out|timeout)|sent nothing for \d+ minutes?|(?:SSL|TLS)[^\n]{0,48}(?:hostname|certificate)|ERR_TLS_CERT_ALTNAME_INVALID|CERT_HAS_EXPIRED|UNABLE_TO_VERIFY_LEAF_SIGNATURE|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_GET_ISSUER_CERT_LOCALLY|self[ -]signed certificate|certificate (?:verification failed|has expired|hostname mismatch))\b/iu;
 export function isProviderConnectionFailure(message: string, code: string | null): boolean {
   const text = `${code ?? ""} ${message}`;
-  return CONNECTION_FAILURE.test(text) || NO_NETWORK.test(text);
+  return (
+    CONNECTION_FAILURE.test(text) ||
+    NO_NETWORK.test(text) ||
+    /\b(?:httpConnectionFailed|waiting for network|APIConnectionError|network[ _-]?(?:request failed|error|failure)|ERR_INTERNET_DISCONNECTED|UND_ERR_CONNECT_TIMEOUT|DNS lookup failed|dial tcp[^\n]{0,160}i\/o timeout|failed to connect to|unable to connect\. Check your internet connection)\b/iu.test(
+      text,
+    ) ||
+    /(?:^|: )(?:connection error(?: \(ConnectError\))?|connection lost|failed to fetch)\.?$/iu.test(
+      message,
+    )
+  );
 }
 
 /**
@@ -583,6 +624,16 @@ export function isProviderConnectionFailure(message: string, code: string | null
  */
 const ANSWER_CUT_OFF =
   /\bstream (?:closed|ended) (?:before|without)\b|\bidle timeout waiting for (?:SSE|websocket)\b|\bwebsocket closed by server before\b|\bstream idle timeout\b|\bUND_ERR_(?:BODY_TIMEOUT|HEADERS_TIMEOUT|SOCKET)\b|^(?:API Error: )?Request timed out\b|(?:^|upstream error: )terminated\b|\brequest timed out: (?:no response from the provider|the provider stream was idle)\b|\bsocket connection was closed unexpectedly\b|\bserver disconnected without sending a response\b|\bpeer closed connection without\b|\bnetwork connection (?:was )?lost\b|\berror decoding response body\b/iu;
+
+/** A stream can end because either the provider or this computer went offline. */
+export const isProviderAnswerCutOff = (message: string, code: string | null) =>
+  ANSWER_CUT_OFF.test(message) ||
+  // Codex also uses this code for model capacity, limits and refused responses.
+  (code === "responseStreamDisconnected" && /^Reconnecting\.{3}/u.test(message)) ||
+  code === "STREAM_IDLE_TIMEOUT" ||
+  /\b(?:response stream disconnected|stream disconnected before completion(?=[.!]?$)|websocket connection lost)\b/iu.test(
+    message,
+  );
 
 const TECHNICAL_FAILURE =
   /[\r\n]|(?:^|[\s:])(?:\{\s*"|\[\s*\{|<(?:!doctype|html)\b)|^\s*(?:[\w.-]*(?:Error|Exception)\s*:|(?:HTTP|API|RPC|[45]\d{2})\b|(?:internal|unknown) error[.!]?\s*$|request (?:failed|rejected)[.!]?\s*$|[\w.-]+[.!]?\s*$)/iu;
@@ -602,6 +653,10 @@ const ADAPTER_INTERNALS =
 const FILE_FAILURE = /^\s*E[A-Z]{3,}: [^\n]{1,80}, [a-z]+(?: '|$)/u;
 const OWN_STORE_FAILURE =
   /^\s*(?:(?:SQL|Decode) error in |Project store operation |Failed to (?:load orchestration|capture checkpoint|prepare root checkpoint|ensure checkpoint)\b)/u;
+
+/** Our own words for a program that ended or gave up. They name no next step, and no provider does. */
+const PROGRAM_ENDED =
+  /^[\w ]{1,24} (?:exited unexpectedly(?: with code \d+)?|was killed by signal \w+|stopped sending responses|stopped unexpectedly \((?:out of memory|sign-in expired)\)|gave up after repeated (?:API errors|malformed tool calls)|could not start the turn)\.$|^Claude stopped: the (?:model returned an error|turn's token budget was exhausted)\.$/u;
 
 /** What a Pi command answered, without the name of the command. Empty when Pi itself broke. */
 const piAnswer = (message: string) =>
@@ -684,7 +739,7 @@ export function classifyProviderFailure(message: string, code: string | null, st
     return "billing_error" as const;
   if (
     isRefusedKey(message, code) ||
-    /unauthenticated|not authenticated|unauthorized|(?:auth|authentication)[ _-]?(?:required|failed|error)|(?:failed to|could not|couldn't|unable to) authenticate\b|oauth[^\n]{0,40}(?:expired|revoked|could not be refreshed)|providerautherror|(?:signed|logged) out|no api[ _-]?key|not (?:logged|signed) in|(?:sign|log)[ -]?in (?:again|required)|(?:invalid|expired|revoked|missing|incorrect)[^\n]{0,40}(?:api[ _-]?key|token|credential)|(?:api[ _-]?key|token|credential)[^\n]{0,40}(?:invalid|expired|revoked|missing|incorrect)/iu.test(
+    /unauthenticated|not authenticated|unauthorized|(?:auth|authentication)[ _-]?(?:required|failed|error)|(?:failed to|could not|couldn't|unable to) authenticate\b|oauth[^\n]{0,40}(?:expired|revoked|could not be refreshed)|providerautherror|\bauth info not found\b|\blogin fail(?:ed)?\b|(?:signed|logged) out|no api[ _-]?key|not (?:logged|signed) in|(?:sign|log)[ -]?in (?:again|required)|(?:invalid|expired|revoked|missing|incorrect)[^\n]{0,40}(?:api[ _-]?key|token|credential)|(?:api[ _-]?key|token|credential)[^\n]{0,40}(?:invalid|expired|revoked|missing|incorrect)/iu.test(
       text,
     )
   )
@@ -826,6 +881,8 @@ function providerFailureSummary(
       return "The provider denied access to this request, so check your account permissions before you try again.";
   }
   if (isDiskFullMessage(text)) return DISK_FULL_REASON;
+  if (PROGRAM_ENDED.test(message))
+    return `${message} ${message.endsWith("(sign-in expired).") ? "Sign in again, then try again." : "Try again to go on."}`;
   if (CONTEXT_LIMIT.test(text)) {
     return "This conversation exceeds the model’s context limit, so shorten it or choose a model with a larger context window.";
   }
@@ -835,11 +892,7 @@ function providerFailureSummary(
   if (isModelGoneFailure({ class: kind, message, code })) {
     return "The provider reported an unknown model, so choose another model and try again.";
   }
-  if (
-    /\b(?:safeguards flagged|flagged as potentially violating|violat\w* (?:our |the )?usage polic)/iu.test(
-      message,
-    )
-  ) {
+  if (REFUSED_REQUEST.test(text)) {
     return "The provider flagged this request under its usage policy, so change it before you try again.";
   }
   if (kind === "transport_error" && /\bcertificate hostname mismatch\b/iu.test(message)) {
@@ -848,7 +901,7 @@ function providerFailureSummary(
   if (
     CONNECTION_FAILURE.test(text) ||
     isProviderConnectionFailure(message, code) ||
-    ANSWER_CUT_OFF.test(message) ||
+    isProviderAnswerCutOff(message, code) ||
     (kind === "transport_error" && TECHNICAL_FAILURE.test(message))
   ) {
     return "The connection to the provider was interrupted, so try again.";
@@ -874,6 +927,8 @@ function providerFailureSummary(
   if (/^(?:Type|Reference|Range|Syntax)Error$/u.test(code ?? ""))
     return "Something in SSHCode went wrong. Try again.";
   const sentence = jsonErrorSentence(own) ?? own;
+  if (/^\s*(?:internal|unknown) error[.!]?\s*$/iu.test(sentence))
+    return "The agent’s program failed and gave no reason. Try again; if it fails the same way, use another model or provider.";
   if (!TECHNICAL_FAILURE.test(sentence)) return sentence;
   return kind === "validation_error" || (status !== undefined && status < 500 && status !== 408)
     ? "The provider rejected this request, so check the error details before you try again."
@@ -899,6 +954,24 @@ export function providerAccountFailureReason(
     default:
       return undefined;
   }
+}
+
+/**
+ * What a lead reads of a subagent's failed turn: the provider's words, then what to do. A lead
+ * cannot sign in or pay, and without the second line it gives the next task to the same account.
+ */
+export function providerFailureReport(failure: OrchestrationV2ProviderFailure): string {
+  const account = providerAccountFailureReason(failure.class, failure);
+  const step =
+    account !== undefined
+      ? failure.class === "subscription_error"
+        ? account
+        : `${account} Until then this model fails here, follow-ups too: switch the subagent's model or use another provider.`
+      : failure.class === "usage_limit" && failure.resetAt != null
+        ? `The limit ends at ${failure.resetAt}. Use another provider until then.`
+        : failure.summary;
+  if (step === undefined) return failure.message;
+  return step.startsWith(failure.message) ? step : `${failure.message}\n${step}`;
 }
 
 /** What a signed-out account needs, naming the command that signs it in again when one is known. */
@@ -950,11 +1023,21 @@ export function makeProviderFailure(input: {
   ) {
     failureClass = classifyProviderFailure(rawMessage, code, status) ?? failureClass;
   }
+  const interrupted = connection || isProviderAnswerCutOff(message, code);
   const rejected =
-    /\b(?:invalid request|bad request|policy (?:block(?:ed)?|violation)|blocked by policy|request refused|refusal|content policy|safeguards flagged)\b/iu.test(
+    /\b(?:invalid request|bad request|policy (?:block(?:ed)?|violation)|blocked by policy|request refused|refusal|content policy|content filter|safeguards flagged)\b/iu.test(
       `${code ?? ""} ${message}`.replaceAll(/[_-]/gu, " "),
     ) ||
+    (interrupted && (MODEL_GONE.test(`${code ?? ""} ${message}`) || code === "invalid_model")) ||
     (status !== undefined && status >= 400 && status < 500 && status !== 408);
+  // An adapter may supply an HTTP refusal separately from words like "connection
+  // reset". Preserve it when the transient status code is no longer available.
+  if (
+    rejected &&
+    interrupted &&
+    (failureClass === "provider_error" || failureClass === "transport_error")
+  )
+    failureClass = "validation_error";
   const network =
     !rejected &&
     (failureClass === "provider_error" ||
@@ -996,7 +1079,8 @@ export function makeProviderFailure(input: {
         : (input.retryable ??
           (status === 408 ||
           (status !== undefined && status >= 500) ||
-          (failureClass === "provider_error" && ANSWER_CUT_OFF.test(message))
+          ((failureClass === "provider_error" || failureClass === "transport_error") &&
+            isProviderAnswerCutOff(message, code))
             ? true
             : null));
   return {
@@ -1082,6 +1166,15 @@ export const providerQuietFailure = () =>
     message: "The provider has sent nothing for over a minute.",
     code: PROVIDER_WAIT_CODE,
   });
+
+/** What the card of a subagent says while its model is asked again. */
+export const providerRetryProgress = (
+  failure: OrchestrationV2ProviderFailure,
+  { attempt, maxAttempts }: OrchestrationV2ProviderRetry,
+): string =>
+  `${failure.message.trim().replace(/([^.!?…])$/u, "$1.")} Retrying (${
+    maxAttempts === null ? attempt : `${attempt}/${maxAttempts}`
+  }).`;
 
 export function makeProviderRetryTurnItem(input: {
   readonly driver: ProviderDriverKind;

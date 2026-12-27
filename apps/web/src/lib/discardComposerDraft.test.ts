@@ -6,10 +6,16 @@ import { toastManager } from "../components/ui/toast";
 import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { useThreadUndoNotice } from "../hooks/showThreadUndoNotice";
 import { useRightPanelStore } from "../rightPanelStore";
+import { terminalEnvironment } from "../state/terminal";
 import { releaseDraftAttachments } from "./attachmentUploadQueue";
 import { discardComposerDraft } from "./discardComposerDraft";
 
 vi.mock("./attachmentUploadQueue", () => ({ releaseDraftAttachments: vi.fn() }));
+const runAtomCommand = vi.hoisted(() => vi.fn(async () => undefined));
+vi.mock("@t3tools/client-runtime/state/runtime", async (load) => ({
+  ...(await load<typeof import("@t3tools/client-runtime/state/runtime")>()),
+  runAtomCommand,
+}));
 
 const environmentId = EnvironmentId.make("environment-local");
 const projectRef = scopeProjectRef(environmentId, ProjectId.make("project-1"));
@@ -59,7 +65,7 @@ describe("discardComposerDraft", () => {
     expect(releaseDraftAttachments).not.toHaveBeenCalled();
   });
 
-  it("forgets the panels of a discarded new chat once undo expires, and keeps a real chat's", () => {
+  it("forgets the panels and ends the terminals of a discarded new chat once undo expires, and keeps a real chat's", () => {
     const store = useComposerDraftStore.getState();
     const panels = () => Object.keys(useRightPanelStore.getState().byThreadKey);
     store.setProjectDraftThreadId(projectRef, draftId, { threadId: ThreadId.make("new-chat") });
@@ -73,8 +79,16 @@ describe("discardComposerDraft", () => {
     discardComposerDraft(draftId);
     discardComposerDraft(threadRef);
     expect(panels()).toHaveLength(2);
+    expect(runAtomCommand).not.toHaveBeenCalled();
     vi.runAllTimers();
     expect(panels()).toEqual(["environment-local:thread-1"]);
+    // What runs in its terminals ends with it, and nothing of the real chat.
+    expect(runAtomCommand).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      terminalEnvironment.close,
+      { environmentId, input: { threadId: "new-chat", deleteHistory: true } },
+      expect.anything(),
+    );
   });
 
   it("clears a thread draft for good and releases its uploads once undo expires", async () => {

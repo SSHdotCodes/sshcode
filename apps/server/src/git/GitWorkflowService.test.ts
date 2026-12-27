@@ -10,6 +10,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as FileSystem from "effect/FileSystem";
 
 import * as ServerConfig from "../config.ts";
+import * as WarmWorktreePool from "../project/WarmWorktreePool.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as GitManager from "./GitManager.ts";
 import * as GitWorkflowService from "./GitWorkflowService.ts";
@@ -227,6 +228,35 @@ it.layer(NodeServices.layer)("GitWorkflowService", (it) => {
       ),
     );
   });
+
+  it.effect("keeps a clean worktree when another chat took it during confirmation", () =>
+    Effect.gen(function* () {
+      const workflow = yield* GitWorkflowService.GitWorkflowService;
+      const result = yield* workflow
+        .removeWorktree({ cwd: "/project", path: "/checkout", force: false })
+        .pipe(Effect.flip);
+      assert.include(result.detail, "still uses this worktree");
+    }).pipe(
+      Effect.provide(
+        GitWorkflowService.layer.pipe(
+          Layer.provide(
+            Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({
+              resolve: () => Effect.succeed({ kind: "git" } as VcsDriverRegistry.VcsDriverHandle),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(WarmWorktreePool.WarmWorktreePool)({
+              recycle: () => Effect.succeed("in-use" as const),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(GitVcsDriver.GitVcsDriver)({ removeWorktree: () => Effect.void }),
+          ),
+          Layer.provide(Layer.mock(GitManager.GitManager)({})),
+        ),
+      ),
+    ),
+  );
 
   it.effect("finds a name among the refs of every namespace", () =>
     Effect.gen(function* () {

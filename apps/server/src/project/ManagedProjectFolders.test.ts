@@ -59,6 +59,7 @@ const layerEnrichment = ProjectEnrichmentService.layer.pipe(
 const layerRealGit = GitVcsDriver.layer.pipe(Layer.provide(VcsProcess.layer));
 
 interface HarnessOptions {
+  readonly fileSystem?: (fs: FileSystem.FileSystem) => FileSystem.FileSystem;
   /** The processes repository detection runs, such as a machine with no Git. */
   readonly vcsProcess?: Layer.Layer<VcsProcess.VcsProcess>;
   /** An empty `.git` beside the data dir: not a checkout, but detection has to ask git. */
@@ -77,6 +78,7 @@ interface HarnessOptions {
  */
 const layer = (baseDir: string, options?: HarnessOptions) =>
   ManagedProjectFolders.layer.pipe(
+    Layer.updateService(FileSystem.FileSystem, (fs) => options?.fileSystem?.(fs) ?? fs),
     Layer.provide(
       options?.projects === undefined
         ? Layer.empty
@@ -216,6 +218,39 @@ it.effect("offers the Scratch folder once a Git check that timed out is asked ag
       ).pipe(Layer.provide(ProcessRunner.layer), Layer.provide(NodeServices.layer)),
     },
   ),
+);
+
+it.effect.each(["EACCES", "EPERM", "EROFS"])(
+  "explains how to start a chat when folder creation fails with %s",
+  (code) =>
+    withScratch(
+      () =>
+        Effect.gen(function* () {
+          const folders = yield* ManagedProjectFolders.ManagedProjectFolders;
+          const scratch = yield* Effect.flip(folders.ensureScratchProject);
+          const named = yield* Effect.flip(folders.createNamedProject({ name: "First App" }));
+          for (const error of [scratch, named]) {
+            assert.include(error.message, code === "EROFS" ? "read-only" : "permission");
+            assert.include(error.message, "existing folder");
+            assert.notInclude(error.message, "disk");
+          }
+        }),
+      {
+        fileSystem: (fs) => ({
+          ...fs,
+          makeDirectory: (folder) =>
+            Effect.fail(
+              PlatformError.systemError({
+                _tag: code === "EACCES" ? "PermissionDenied" : "Unknown",
+                module: "FileSystem",
+                method: "makeDirectory",
+                pathOrDescriptor: folder,
+                cause: { code },
+              }),
+            ),
+        }),
+      },
+    ),
 );
 
 it.effect("creates one Scratch project, even for concurrent first requests", () =>

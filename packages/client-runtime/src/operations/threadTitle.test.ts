@@ -65,10 +65,28 @@ describe("deriveThreadTitleSeed", () => {
   it("seeds a chip-only message with the chip's label", () => {
     expect(
       deriveThreadTitleSeed({
-        text: "[AI Garden Bot megathread](t3-context://v1/thread/thread-1)",
+        text: "[AI Garden Log megathread](t3-context://v1/thread/thread-1)",
         attachments: [],
       }),
-    ).toBe("AI Garden Bot megathread");
+    ).toBe("AI Garden Log megathread");
+  });
+
+  it("uses file chip labels before truncating, including the last chip in a trimmed prompt", () => {
+    expect(
+      deriveThreadTitleSeed({
+        text: "Read [market notes.txt](market%20notes.txt) then check [fruit.ts](src/fruit.ts)",
+        attachments: [],
+      }),
+    ).toBe("Read market notes.txt then check fruit.ts");
+  });
+
+  it("leaves ordinary links and @ text alone beside a file chip", () => {
+    expect(
+      deriveThreadTitleSeed({
+        text: "@dev [docs](https://example.org) [a.ts](src/a.ts)",
+        attachments: [],
+      }),
+    ).toBe("@dev [docs](https://example.org) a.ts");
   });
 
   it("falls back to New thread", () => {
@@ -99,5 +117,14 @@ describe("model mention titles", () => {
         attachments: [],
       }),
     ).toBe("anthropic/opus, then gpt-5.4.");
+  });
+
+  it("keeps literal model text inside fenced code blocks untouched", () => {
+    expect(
+      deriveThreadTitleSeed({
+        text: "```\nmodel:codex/gpt-5.4\n```",
+        attachments: [],
+      }),
+    ).toBe("``` model:codex/gpt-5.4 ```");
   });
 });

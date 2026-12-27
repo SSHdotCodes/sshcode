@@ -181,9 +181,8 @@ Keep that condition when remapping them if you want the same behavior.
 ## Desktop quit shortcut
 
 Use `Cmd+Q` on macOS or `Ctrl+Q` on Windows and Linux. In the default **Hold** mode,
-hold for 1.2 seconds or press twice within 500 milliseconds. Holding requires
-keyboard repeat; if repeat is disabled, use two presses or the application menu.
+hold the shortcut for 1.2 seconds. This requires keyboard repeat.
 
-Change **Settings → Chats → Confirmations → Quit shortcut** to **Direct** for a
-single press or **Double press** for two presses only. Choosing **Quit** from the
-application menu always quits immediately.
+In **Settings → Chats → Confirmations → Quit shortcut**, choose **Direct** for a
+single press or **Double press** for two presses within 500 milliseconds.
+Choosing **Quit** from the application menu always quits immediately.

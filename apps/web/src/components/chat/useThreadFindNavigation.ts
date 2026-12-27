@@ -1,5 +1,8 @@
 import type { LegendListRef } from "@legendapp/list/react";
+import { HISTORY_TARGET_UNAVAILABLE } from "@t3tools/client-runtime/state/threads";
 import { useCallback, useEffect, useLayoutEffect, useRef, type RefObject } from "react";
+import { toastManager } from "../ui/toast";
+import { observeResize } from "~/lib/observeResize";
 import type { ThreadFindMatch } from "./threadFind";
 import { useThreadFindHighlights } from "./threadFindHighlights";
 
@@ -32,6 +35,7 @@ export function useThreadFindNavigation({
         readonly hasMoreHistory: boolean;
         readonly loading: boolean;
         readonly error: string | null;
+        readonly unavailableEntryId?: string | undefined;
         readonly onLoadEarlier: (throughEntryId?: string) => void;
       }
     | undefined;
@@ -48,6 +52,8 @@ export function useThreadFindNavigation({
   const pagingPositionRef = useRef<{ key: string; entries: typeof entries; top: number } | null>(
     null,
   );
+  /** A text cut to one line that was moved along to its match. */
+  const movedLineRef = useRef<HTMLElement | null>(null);
   const currentEntriesRef = useRef(entries);
   useLayoutEffect(() => {
     currentEntriesRef.current = entries;
@@ -69,8 +75,8 @@ export function useThreadFindNavigation({
         pagingPositionRef.current = null;
       else position.top = rect.top;
     };
-    container.addEventListener("scroll", onScroll, { passive: true });
-    return () => container.removeEventListener("scroll", onScroll);
+    container.addEventListener("scroll", onScroll, { passive: true, capture: true });
+    return () => container.removeEventListener("scroll", onScroll, true);
   }, [container]);
   const revealRef = useRef<(range: Range | null) => void>(() => {});
   useLayoutEffect(() => {
@@ -79,9 +85,18 @@ export function useThreadFindNavigation({
       currentMatchKeyRef.current = null;
     };
   }, [matchKey]);
-  const revealedMatchRef = useRef<string | null>(null);
+  const revealedMatchRef = useRef<{
+    key: string;
+    scroll: number | undefined;
+    width: number;
+    height: number;
+  } | null>(null);
   const positionedEntriesRef = useRef<typeof entries | null>(null);
-  const requestedPagesRef = useRef<{ key: string | null; pages: Set<string> }>({
+  const requestedPagesRef = useRef<{
+    key: string | null;
+    pages: Set<string>;
+    unavailable?: boolean;
+  }>({
     key: null,
     pages: new Set(),
   });
@@ -95,17 +110,38 @@ export function useThreadFindNavigation({
       entries.some((entry) => entry.id === match.entryId)
     )
       return;
-    if (!historyControls?.hasMoreHistory || historyControls.loading || historyControls.error)
+    const request = requestedPagesRef.current;
+    if (request.unavailable || historyControls?.loading || historyControls?.error) return;
+    // Older servers can only tell us the target is missing at the end of history.
+    if (
+      historyControls?.unavailableEntryId === match.entryId ||
+      (!historyControls?.hasMoreHistory && request.pages.size > 0)
+    ) {
+      request.unavailable = true;
+      toastManager.add({ type: "info", title: HISTORY_TARGET_UNAVAILABLE });
       return;
+    }
+    if (!historyControls?.hasMoreHistory) return;
     const cursor = entries[0]?.id ?? "first";
-    if (requestedPagesRef.current.pages.has(cursor)) return;
-    requestedPagesRef.current.pages.add(cursor);
+    if (request.pages.has(cursor)) return;
+    request.pages.add(cursor);
 
     historyControls.onLoadEarlier(match.entryId);
   }, [entries, historyControls, listReady, match, matchKey, rowIndex]);
   const reveal = useCallback(
     (range: Range | null) => {
       activeRangeRef.current = range;
+      const parent = range?.startContainer.parentElement;
+      const line =
+        parent?.closest<HTMLElement>(
+          '.truncate, .chat-markdown-table-container[data-expanded="false"] :is(th, td)',
+        ) ?? null;
+      const movedLine = movedLineRef.current;
+      if (movedLine !== null && movedLine !== line) {
+        movedLine.scrollLeft = 0;
+        movedLine.style.textOverflow = "";
+        movedLineRef.current = null;
+      }
       if (!matchKey) {
         positioningRef.current = null;
         settledMatchRef.current = null;
@@ -146,7 +182,7 @@ export function useThreadFindNavigation({
         );
       }
       if (historyControls?.error) pagingPositionRef.current = null;
-      if (revealedMatchRef.current === matchKey) return;
+      if (revealedMatchRef.current?.key === matchKey) return;
       if (!listReady || rowIndex < 0) return;
       const materialize = () => {
         const list = listRef.current;
@@ -183,17 +219,37 @@ export function useThreadFindNavigation({
         return;
       }
 
-      const codeScroller = range.startContainer.parentElement?.closest("pre");
-      if (codeScroller) {
+      // A wide table can clip the cell's text as well as the column. Reveal the text
+      // first, then measure it again to move the column clear of the table's edge fade.
+      const tableViewport = parent?.closest<HTMLElement>(
+        '.chat-markdown-table-container [data-slot="scroll-area-viewport"]',
+      );
+      for (const sideScroller of [parent?.closest("pre") ?? line, tableViewport]) {
+        if (!sideScroller) continue;
         const rect = range.getBoundingClientRect();
-        const viewport = codeScroller.getBoundingClientRect();
-        if (rect.left < viewport.left) codeScroller.scrollLeft += rect.left - viewport.left - 16;
-        else if (rect.right > viewport.right)
-          codeScroller.scrollLeft += rect.right - viewport.right + 16;
+        const viewport = sideScroller.getBoundingClientRect();
+        const fade = sideScroller === tableViewport ? 24 : 0;
+        const padding = Math.max(16, fade);
+        // The last 16 px of a cut line can hold its "…".
+        if (rect.left < viewport.left + fade) {
+          sideScroller.scrollLeft += rect.left - viewport.left - padding;
+        } else if (rect.right > viewport.right - (sideScroller === line ? 16 : fade)) {
+          if (sideScroller === line) {
+            // Browsers draw nothing past the "…", not even once it is scrolled into view.
+            line.style.textOverflow = "clip";
+            movedLineRef.current = line;
+          }
+          sideScroller.scrollLeft += rect.right - viewport.right + padding;
+        }
       }
       const rect = range.getBoundingClientRect();
-      const viewport = container?.getBoundingClientRect();
-      if (!viewport || rect.height === 0) return;
+      if (!container) return;
+      const viewport = container.getBoundingClientRect();
+      if (rect.height === 0) {
+        // A narrow window leaves a team's results out of its lines; the line itself is there.
+        if (viewport.height > 0) materialize();
+        return;
+      }
       // Shrink the margin when the band above the composer is short, so the match stays inside it.
       const margin = Math.min(
         FIND_MATCH_VIEW_MARGIN,
@@ -216,7 +272,12 @@ export function useThreadFindNavigation({
       const scroll = listRef.current?.getState?.().scroll;
       positionedEntriesRef.current = entries;
 
-      revealedMatchRef.current = matchKey;
+      revealedMatchRef.current = {
+        key: matchKey,
+        scroll,
+        width: viewport.width,
+        height: viewport.height,
+      };
       if (historyControls?.loading)
         pagingPositionRef.current = { key: matchKey, entries, top: rect.top - delta };
       if (Math.abs(delta) >= 1 && typeof scroll === "number") {
@@ -250,6 +311,36 @@ export function useThreadFindNavigation({
   useLayoutEffect(() => {
     revealRef.current = reveal;
   }, [reveal]);
+
+  // Rewrapping a long answer can move the selected word by several screens. Leave
+  // the reader alone if they have scrolled since Find positioned the result.
+  const finding = matchKey !== null;
+  useEffect(() => {
+    if (!container || !finding) return;
+    let frame: number | null = null;
+    const reflow = () => {
+      frame = null;
+      const last = revealedMatchRef.current;
+      if (!last || last.key !== currentMatchKeyRef.current) return;
+      const { width, height } = container.getBoundingClientRect();
+      if (!width || !height || (last.width === width && last.height === height)) return;
+      if (last.scroll === undefined || last.scroll !== listRef.current?.getState?.().scroll) return;
+      revealedMatchRef.current = null;
+      settledMatchRef.current = null;
+      // The rewrap can push the row so far away that the list drops it. Then it is a new jump.
+      positioningRef.current = null;
+      const range = activeRangeRef.current;
+      revealRef.current(range?.startContainer.isConnected ? range : null);
+    };
+    // The same resize also changes the chat layout and virtual row measurements.
+    const stop = observeResize(container, () => {
+      if (frame === null) frame = requestAnimationFrame(reflow);
+    });
+    return () => {
+      stop();
+      if (frame !== null) cancelAnimationFrame(frame);
+    };
+  }, [container, finding, listRef]);
 
   useThreadFindHighlights({
     container,

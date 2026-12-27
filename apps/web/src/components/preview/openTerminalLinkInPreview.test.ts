@@ -2,6 +2,7 @@ import type { PreviewSessionSnapshot, ScopedThreadRef } from "@t3tools/contracts
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import * as previewRuntime from "~/browser/previewRuntime";
 
 import {
   openTerminalLinkInPreview,
@@ -11,6 +12,12 @@ import {
 vi.mock("~/previewStateStore", () => ({
   applyPreviewServerSnapshot: vi.fn(),
   isPreviewSupportedInRuntime: () => true,
+}));
+
+vi.mock("~/state/session", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/state/session")>()),
+  readPreparedConnection: (id: string) =>
+    id === "remote" ? { httpBaseUrl: "http://test-computer.local:4100" } : null,
 }));
 
 vi.mock("~/rightPanelStore", () => ({
@@ -68,6 +75,41 @@ afterEach(() => {
 });
 
 describe("openTerminalLinkInPreview", () => {
+  it.each(["desktop", "server", "system", "fallback"] as const)(
+    "opens a remote terminal's loopback link on the right computer (%s)",
+    async (browser) => {
+      const url = "http://localhost:5173/page?mode=test#results";
+      const remote = "http://test-computer.local:5173/page?mode=test#results";
+      vi.spyOn(previewRuntime, "previewRuntimeFor").mockReturnValue(
+        browser === "server" || browser === "fallback" ? "server" : undefined,
+      );
+      const fallbackToBrowser = vi.fn();
+      const openPreview = vi.fn(async () =>
+        browser === "fallback"
+          ? AsyncResult.failure<PreviewSessionSnapshot, string>(Cause.fail("offline"))
+          : AsyncResult.success(snapshot),
+      );
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      await openTerminalLinkInPreview({
+        url,
+        threadRef: { ...threadRef, environmentId: "remote" as ScopedThreadRef["environmentId"] },
+        openPreview,
+        fallbackToBrowser,
+        forceBrowser: browser === "system",
+      });
+      if (browser === "system" || browser === "fallback") {
+        expect(fallbackToBrowser).toHaveBeenCalledExactlyOnceWith(remote);
+      } else {
+        expect(openPreview).toHaveBeenCalledWith(
+          expect.objectContaining({
+            input: expect.objectContaining({ url: browser === "server" ? url : remote }),
+          }),
+        );
+        expect(fallbackToBrowser).not.toHaveBeenCalled();
+      }
+    },
+  );
+
   it.each(["target", "defaults"] as const)(
     "does not open either browser when reading %s fails",
     async (setting) => {

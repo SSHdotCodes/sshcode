@@ -1,5 +1,7 @@
 import type * as ParentEditsSnapshot from "../git/ParentEditsSnapshot.ts";
 import * as NodeBuffer from "node:buffer";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- FileSystem.stat follows links, including ones to offline drives.
+import * as NodeFSP from "node:fs/promises";
 
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
@@ -76,9 +78,11 @@ export interface ExecuteGitResult {
 }
 
 export interface GitStatusDetails {
+  /** The tip reported alongside the branch, absent before the first commit. */
+  headCommit?: string;
   isRepo: boolean;
   sourceControlProvider?: VcsStatusResult["sourceControlProvider"];
-  hasOriginRemote: boolean;
+  primaryRemoteName: string | null;
   isDefaultBranch: boolean;
   branch: string | null;
   upstreamRef: string | null;
@@ -111,6 +115,9 @@ export interface GitRemoteStatusDetails {
 }
 
 export interface GitPreparedCommitContext {
+  readonly tree: string;
+  /** The commits a merge, cherry-pick or revert under way would join or finish. Empty for none. */
+  readonly joins: string;
   stagedSummary: string;
   stagedPatch: string;
 }
@@ -135,7 +142,7 @@ export interface CreateWorktreeProgress {
   /**
    * Fires once `git worktree add` has created and registered the directory,
    * before the project's post-checkout hook and the (possibly long) submodule
-   * step, so it can fire although the call fails. Git refuses an existing path,
+   * step, so it can fire although the call is cancelled. Git refuses an existing path,
    * so a path reported here belongs to this call and is safe to remove on
    * cancel.
    */
@@ -145,6 +152,8 @@ export interface CreateWorktreeProgress {
     completed: number;
     total: number;
   }) => Effect.Effect<void, never>;
+  /** The project's post-checkout hook failed. The worktree is there all the same. */
+  readonly onHookFailed?: () => Effect.Effect<void, never>;
   readonly onSubmodulesStarted?: () => Effect.Effect<void, never>;
   /** Fires when `.gitmodules` exists but the resolved submodule mode is `"none"`. */
   readonly onSubmodulesDisabled?: (input: {
@@ -189,6 +198,15 @@ export interface GitCommitOptions {
   readonly stage?: { readonly filePaths?: readonly string[] };
   /** Fails, staging and committing nothing, when this is no longer checked out; null is detached. */
   readonly expectedBranch?: string | null;
+  /**
+   * The parent, the complete tree and the merge under way that the message was written for. Later
+   * edits stay uncommitted.
+   */
+  readonly expectedCommit?: {
+    readonly parent: string | null;
+    readonly tree: string;
+    readonly joins: string;
+  };
 }
 
 export interface GitDeleteLocalBranchInput {
@@ -349,6 +367,8 @@ export class GitVcsDriver extends Context.Service<
         readonly remoteName?: string | null;
         /** Fails, pushing nothing, when another branch is checked out. */
         readonly expectedBranch?: string;
+        /** Push this commit even if another chat adds one before the push starts. */
+        readonly commitSha?: string | null;
       },
     ) => Effect.Effect<GitPushResult, GitCommandError>;
     readonly readRangeContext: (
@@ -373,7 +393,10 @@ export class GitVcsDriver extends Context.Service<
     readonly listRefs: (
       input: VcsListRefsInput,
     ) => Effect.Effect<VcsListRefsResult, GitCommandError>;
-    readonly pullCurrentBranch: (cwd: string) => Effect.Effect<VcsPullResult, GitCommandError>;
+    readonly pullCurrentBranch: (
+      cwd: string,
+      expectedBranch?: string | null,
+    ) => Effect.Effect<VcsPullResult & { readonly headCommit: string }, GitCommandError>;
     readonly createWorktree: (
       input: VcsCreateWorktreeInput,
       options?: CreateWorktreeOptions,
@@ -465,6 +488,9 @@ export class GitVcsDriver extends Context.Service<
   }
 >()("t3/vcs/GitVcsDriver") {}
 
+/** The branch setting that keeps where a branch began when no branch was there to name. */
+export const BRANCH_START_COMMIT_KEY = "sshcode-start-commit";
+
 const WORKSPACE_FILES_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 /** Lists a restore protects files by: one cut short would lose some of them, so it fails instead. */
 const RESTORE_LIST_OUTPUT = { maxOutputBytes: 64 * 1024 * 1024, outputMode: "error" } as const;
@@ -474,6 +500,8 @@ const CHECKPOINT_RECOVERY_TIMEOUT = "5 seconds";
 const MAX_WRITTEN_REFS = 5_000;
 const GIT_CHECK_IGNORE_MAX_STDIN_BYTES = 256 * 1024;
 const CHECKPOINT_DIFF_MAX_OUTPUT_BYTES = 10_000_000;
+/** For what we do in a repository on our own: its hooks are for the commands of its users. */
+export const HOOKS_OFF = ["-c", "core.hooksPath=/dev/null"] as const;
 const WORKSPACE_GIT_HARDENED_CONFIG_ARGS = [
   "-c",
   "core.fsmonitor=false",
@@ -934,6 +962,10 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     "core.fsyncMethod=fsync",
   ] as const;
 
+  // A snapshot is not a Git command of the user, so writing its ref never runs their hooks.
+  // A name reused as a symbolic ref must not redirect a write or deletion to another snapshot.
+  const updateRef = [...HOOKS_OFF, "update-ref", "--no-deref"] as const;
+
   /**
    * What tells a file from what it was before, and a folder from another one in its place: a
    * folder's own times change with everything done in it. Undefined when nothing is there.
@@ -1372,13 +1404,13 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             ? {
                 operation,
                 cwd: input.cwd,
-                args: [...durableWrite, "update-ref", input.checkpointRef, commitOid],
+                args: [...durableWrite, ...updateRef, input.checkpointRef, commitOid],
               }
             : {
                 operation,
                 cwd: input.cwd,
                 // One transaction: Git locks every ref before it changes the first.
-                args: [...durableWrite, "update-ref", "--stdin"],
+                args: [...durableWrite, ...updateRef, "--stdin"],
                 stdin: [input.checkpointRef, ...additionalRefs]
                   .map((checkpointRef) => `update ${checkpointRef} ${commitOid}\n`)
                   .join(""),
@@ -1606,8 +1638,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       });
       // A folder ignored as a whole is listed as "folder/".
       const ignoredPaths = ignored.stdout.split("\0").filter(Boolean);
-      const ignoredFiles = new Set(ignoredPaths.filter((entry) => !entry.endsWith("/")));
-      const ignoredFolders = new Set(ignoredPaths.filter((entry) => entry.endsWith("/")));
+      const ignoredEntries = new Set(ignoredPaths);
       // Every folder with an ignored file in it. The checkpoint may have a file of that name.
       const foldersOfIgnored = new Set<string>();
       for (const entry of ignoredPaths) {
@@ -1619,19 +1650,36 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       }
       const keptPaths: Array<string> = [];
       if (ignoredPaths.length > 0) {
+        // A link to an offline file or folder still occupies its name. Follow no links
+        // inside an ignored folder, and restore only what is definitely missing.
+        const occupied = (folder: string, rest: string) =>
+          Effect.promise(async () => {
+            let current = path.join(input.cwd, folder);
+            try {
+              for (const name of rest.split("/")) {
+                current = path.join(current, name);
+                if (!(await NodeFSP.lstat(current)).isDirectory()) return true;
+              }
+              return true;
+            } catch (error) {
+              return !(error instanceof Error && "code" in error && error.code === "ENOENT");
+            }
+          });
         for (const file of trackedPaths) {
-          let slash = ignoredFolders.size === 0 ? -1 : file.indexOf("/");
-          while (slash !== -1 && !ignoredFolders.has(file.slice(0, slash + 1)))
-            slash = file.indexOf("/", slash + 1);
-          if (
-            ignoredFiles.has(file) ||
-            foldersOfIgnored.has(file) ||
-            (slash !== -1 &&
-              (yield* fileSystem
-                .exists(path.join(input.cwd, file))
-                .pipe(Effect.orElseSucceed(() => true))))
-          )
-            keptPaths.push(file);
+          let keep = ignoredEntries.has(file) || foldersOfIgnored.has(file);
+          for (
+            let slash = file.indexOf("/");
+            !keep && slash !== -1;
+            slash = file.indexOf("/", slash + 1)
+          ) {
+            // Git would replace an ignored file with a directory to restore any of its children.
+            if (ignoredEntries.has(file.slice(0, slash))) keep = true;
+            else if (ignoredEntries.has(file.slice(0, slash + 1))) {
+              keep = yield* occupied(file.slice(0, slash), file.slice(slash + 1));
+              break;
+            }
+          }
+          if (keep) keptPaths.push(file);
         }
       }
       const unstage = Effect.gen(function* () {
@@ -1942,7 +1990,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         yield* execute({
           operation: "GitVcsDriver.checkpoints.deleteCheckpointRefs",
           cwd: input.cwd,
-          args: ["update-ref", "--stdin"],
+          args: [...updateRef, "--stdin"],
           stdin: input.checkpointRefs.map((checkpointRef) => `delete ${checkpointRef}\n`).join(""),
         });
       },

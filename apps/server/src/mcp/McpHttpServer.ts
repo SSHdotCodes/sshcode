@@ -54,6 +54,7 @@ import {
   ComputerUseError,
   DeviceToolError,
   OrchestratorMcpFailure,
+  OrchestratorMcpSubagentTarget,
   OrchestratorMcpTarget,
   PreviewAutomationError,
   type PreviewAutomationSnapshot,
@@ -907,12 +908,17 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                 Effect.gen(function* () {
                   const snapshot = encodedResult as PreviewAutomationSnapshot;
                   const { screenshot } = snapshot;
-                  const png = new Uint8Array(Buffer.from(screenshot.data, "base64"));
+                  const png =
+                    screenshot.data.length > 0
+                      ? new Uint8Array(Buffer.from(screenshot.data, "base64"))
+                      : undefined;
                   const screenshotPath =
-                    payload?.save === true ? yield* saveScreenshot(snapshot.url, png) : undefined;
+                    payload?.save === true && png !== undefined
+                      ? yield* saveScreenshot(snapshot.url, png)
+                      : undefined;
                   // Images stay out of tool history unless asked for: providers replay them on every
                   // later request, and some reject inline images outright.
-                  const includeImage = payload?.includeImage === true;
+                  const includeImage = payload?.includeImage === true && png !== undefined;
                   if (screenshotPath !== undefined && !includeImage) {
                     // The agent only wants a file to show the user. The url keeps the site icon on the tool row.
                     const saved = {
@@ -933,6 +939,9 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                   const metadata = {
                     ...observation,
                     ...(screenshotPath === undefined ? {} : { screenshotPath }),
+                    ...(png === undefined && (payload?.includeImage || payload?.save)
+                      ? { noScreenshot: "It might show a password. Take another snapshot." }
+                      : {}),
                     ...(includeImage
                       ? {
                           screenshot: {
@@ -1088,7 +1097,7 @@ const registerImageTool = <T extends Tool.Any, E, R>(
                     const { screenshot, ...rest } = encodedResult as ImageToolResult;
                     const includeImage =
                       (payload as { readonly includeImage?: boolean } | undefined)?.includeImage !==
-                      false;
+                        false && screenshot.data.length > 0;
                     const metadata = {
                       ...rest,
                       screenshot: {
@@ -1205,14 +1214,18 @@ const registerHtmlPreview = Effect.fn("McpHttpServer.registerHtmlPreview")(funct
   );
 });
 
-const TARGET_KEYS: ReadonlySet<string> = new Set(Object.keys(OrchestratorMcpTarget.fields));
+const TARGET_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
+  delegate_task: new Set(Object.keys(OrchestratorMcpSubagentTarget.fields)),
+  create_threads: new Set(Object.keys(OrchestratorMcpTarget.fields)),
+};
 
 /**
  * Decoding drops a key it does not know, so a mistyped one inside `target` would
  * start a child on a fallback provider or model without saying so. Refuse it by name.
  */
 const refuseUnknownTargetKeys = (toolName: string, payload: unknown) => {
-  if (toolName !== "delegate_task" && toolName !== "create_threads") return undefined;
+  const accepted = TARGET_KEYS[toolName];
+  if (accepted === undefined) return undefined;
   if (!Predicate.isObject(payload)) return undefined;
   const requests = Array.isArray(payload.threads) ? payload.threads : [payload];
   const unknown = requests.flatMap((request) => {
@@ -1223,7 +1236,7 @@ const refuseUnknownTargetKeys = (toolName: string, payload: unknown) => {
         ? Option.getOrUndefined(decodeJsonText(request.target))
         : request.target;
     return Predicate.isObject(target)
-      ? Object.keys(target).filter((key) => !TARGET_KEYS.has(key))
+      ? Object.keys(target).filter((key) => !accepted.has(key))
       : [];
   });
   return unknown.length === 0
@@ -1233,7 +1246,7 @@ const refuseUnknownTargetKeys = (toolName: string, payload: unknown) => {
         content: [
           {
             type: "text",
-            text: `Unknown key ${unknown.map((key) => `"${key}"`).join(", ")} in target. Accepted keys: ${[...TARGET_KEYS].join(", ")}.`,
+            text: `Unknown key ${unknown.map((key) => `"${key}"`).join(", ")} in target. Accepted keys: ${[...accepted].join(", ")}.`,
           },
         ],
       });

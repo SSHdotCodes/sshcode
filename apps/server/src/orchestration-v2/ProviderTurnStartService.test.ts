@@ -919,13 +919,29 @@ effectIt.effect("says in the chat which MCP server it does not get, and why", ()
 );
 
 // Claude with the 512K window reports its trigger at 479k. The copy was cut at 390k.
-effectIt.effect.each(["manual", "auto", "early", "unknown-point", "busy", "off"] as const)(
+effectIt.effect.each([
+  "manual",
+  "auto",
+  "leading-path",
+  "other-slash",
+  "early",
+  "unknown-point",
+  "busy",
+  "off",
+] as const)(
   "hands off a prepared summary at turn start exactly once, never before the live point (%s)",
   (mode) =>
     Effect.gen(function* () {
       const entries = yield* BackgroundCompactionService.BackgroundCompactions;
       const harness = makeLocalCommandHarness({
-        text: mode === "manual" ? "/compact" : "Continue",
+        text:
+          mode === "manual"
+            ? "/compact"
+            : mode === "leading-path"
+              ? "/home/me/app.log explain this"
+              : mode === "other-slash"
+                ? "/status"
+                : "Continue",
         previousMessages: ["hello"],
         failReadsAfterRunning: true,
         driver: ProviderDriverKind.make("claudeAgent"),
@@ -1021,7 +1037,7 @@ effectIt.effect.each(["manual", "auto", "early", "unknown-point", "busy", "off"]
       expect(harness.projection().turnItems.filter((item) => item.type === "error")).toMatchObject([
         { title: "Provider started", status: "completed" },
       ]);
-      const applied = mode === "manual" || mode === "auto";
+      const applied = mode === "manual" || mode === "auto" || mode === "leading-path";
       expect(harness.projection().providerThreads[0]?.nativeThreadRef?.nativeId).toBe(
         applied ? "after" : "before",
       );
@@ -1034,9 +1050,13 @@ effectIt.effect.each(["manual", "auto", "early", "unknown-point", "busy", "off"]
       expect(harness.projection().runs.at(-1)?.status).toBe(
         mode === "manual" ? "completed" : "running",
       );
-      expect(harness.getTurnStartContext).toHaveBeenCalledTimes(mode === "auto" ? 2 : 1);
+      expect(harness.getTurnStartContext).toHaveBeenCalledTimes(
+        mode === "auto" || mode === "leading-path" ? 2 : 1,
+      );
       // A copy that is not due yet stays for a later turn; Claude compacts as before otherwise.
-      expect(yield* entries.has(pt.id)).toBe(mode === "early" || mode === "unknown-point");
+      expect(yield* entries.has(pt.id)).toBe(
+        mode === "early" || mode === "unknown-point" || mode === "other-slash",
+      );
     }).pipe(Effect.provide(BackgroundCompactionService.layer)),
 );
 
@@ -1903,6 +1923,59 @@ effectIt.effect(
     }),
 );
 
+effectIt.effect.each([
+  ["whose messages are only in it is not answered by a new one", undefined, false],
+  ["whose messages are here goes on in a new one", "v1_import", true],
+] as const)("a chat opened from an agent's session that is gone, %s", ([, historyOrigin, goesOn]) =>
+  Effect.gen(function* () {
+    const driver = ProviderDriverKind.make("acpRegistry");
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      driver,
+      threadId: IdAllocator.deriveThreadFromProviderThread({
+        driver,
+        providerInstanceId: ProviderInstanceId.make("codex-personal"),
+        nativeThreadId: "native-resume-thread",
+      }),
+      historyReadFailureAfterFallback: new Error("the replacement was reached"),
+    });
+    const { thread } = harness.projection();
+    harness.setProjection({
+      ...harness.projection(),
+      thread: historyOrigin === undefined ? thread : { ...thread, historyOrigin },
+    });
+    const resumeThread = vi.fn(() =>
+      Effect.fail(
+        new ProviderAdapter.ProviderAdapterResumeThreadError({
+          driver,
+          providerSessionId: ProviderSessionId.make("new-provider-session"),
+          providerThreadId: ProviderThreadId.make("new-provider-thread"),
+          cause: new Error("session not found"),
+        }),
+      ),
+    );
+    const ensureThread = vi.fn(() => Effect.succeed(harness.projection().providerThreads[0]!));
+    harness.open.mockImplementation(() =>
+      Effect.succeed({ driver, resumeThread, ensureThread } as never),
+    );
+
+    yield* harness.start.pipe(Effect.exit);
+    expect(resumeThread).toHaveBeenCalledOnce();
+    expect(ensureThread.mock.calls.length > 0).toBe(goesOn);
+    if (goesOn) return;
+    expect(harness.projection()).toMatchObject({
+      runs: [{ status: "failed" }],
+      turnItems: [
+        {
+          type: "error",
+          title: "The turn could not start",
+          failure: { message: "session not found" },
+        },
+      ],
+    });
+  }),
+);
+
 effectIt.effect("a permission mode picked while the program opens counts for that turn", () =>
   Effect.gen(function* () {
     const harness = makeLocalCommandHarness({
@@ -2111,10 +2184,34 @@ effectIt.effect("reports a missing workspace on the first start attempt", () =>
     yield* harness.startWithRetry;
     expect(harness.projection().runs.at(-1)?.status).toBe("failed");
     expect(harness.projection().turnItems).toMatchObject([
-      { type: "error", failure: { code: error._tag, message: error.message } },
+      // Not the account's or the model's failure: no other one gets past it.
+      { type: "error", failure: { class: "unknown", code: error._tag, message: error.message } },
     ]);
     expect(harness.startRootRun).not.toHaveBeenCalled();
   }),
+);
+
+effectIt.effect.each(["openFailure", "ensureThreadFailure"] as const)(
+  "parks a turn as soon as its %s reports a lost network",
+  (stage) =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Do the work.",
+        [stage]: new Error("getaddrinfo ENOTFOUND provider.example"),
+      });
+      yield* harness.startWithRetry;
+      const after = harness.projection();
+      const run = after.runs.at(-1)!;
+      expect(run.status).toBe("failed");
+      expect(run.startedAt).toBeNull();
+      expect(run.automaticProviderRetry?.status).toBe("scheduled");
+      expect(run.automaticProviderRetry?.networkDeadline).toBeDefined();
+      expect(after.turnItems.at(-1)).toMatchObject({
+        type: "error",
+        automaticProviderRetry: run.automaticProviderRetry,
+      });
+      expect(harness.startRootRun).not.toHaveBeenCalled();
+    }),
 );
 
 effectIt.effect("keeps a session-open failure retryable when terminal persistence fails", () =>

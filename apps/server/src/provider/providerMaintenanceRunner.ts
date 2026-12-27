@@ -20,7 +20,6 @@ import {
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import * as Cause from "effect/Cause";
-import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
@@ -38,9 +37,6 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as NodeUtil from "node:util";
 
 import { parseSemver, compareSemverVersions } from "@t3tools/shared/semver";
-import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as ServerSettings from "../serverSettings.ts";
-import * as ServerConfig from "../config.ts";
 import * as ModelManifest from "./ModelManifest.ts";
 import { resolveProviderCompatibility } from "./providerCompatibility.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
@@ -637,7 +633,19 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                 );
               }
             }).pipe(Effect.ignoreCause);
-            if (recoverId) {
+            // A cut switch can look current even when the new program cannot start. Finish it
+            // first. Recovery may change the selected version, invalidating this request's Undo base.
+            const last = installation
+              ? yield* Effect.tryPromise({
+                  try: () => lastUpdate(installation),
+                  catch: (cause) =>
+                    new ProviderMaintenanceCommandError({
+                      message: "Could not read the last update. Check the installation.",
+                      cause,
+                    }),
+                })
+              : undefined;
+            if (recoverId || last?.phase === "checking" || last?.phase === "blocked") {
               if (!installation)
                 return yield* finish(
                   makeUpdateState({
@@ -648,17 +656,15 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                   }),
                 );
               const record = yield* Effect.tryPromise({
-                try: async () => {
-                  const prior = await lastUpdate(installation);
-                  return prior?.id === recoverId
-                    ? recoverUpdate(installation, stopping.signal)
-                    : prior;
-                },
-                catch: () =>
+                try: async () =>
+                  recoverId && last?.id !== recoverId
+                    ? last
+                    : recoverUpdate(installation, stopping.signal),
+                catch: (cause) =>
                   new ProviderMaintenanceCommandError({
                     message:
                       "The update was cut off, and the version before it could not be checked. Update again.",
-                    cause: undefined,
+                    cause,
                   }),
               }).pipe(Effect.uninterruptible);
               // Settled by somebody who installed the program anew: nothing to say about it.
@@ -762,16 +768,8 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
               }
             }
             if (installation) {
-              const last = yield* Effect.tryPromise(() => lastUpdate(installation)).pipe(
-                Effect.orElseSucceed(() => undefined),
-              );
               // Another account on this program was updated a moment ago, or somebody did it by hand.
-              if (
-                !targetVersion &&
-                last?.phase !== "checking" &&
-                last?.phase !== "blocked" &&
-                isCurrentRelease(fresh, previousVersion, candidateVersion)
-              ) {
+              if (!targetVersion && isCurrentRelease(fresh, previousVersion, candidateVersion)) {
                 if (last?.phase === "updated" && last.to === previousVersion)
                   return yield* publish(last);
                 if (providerRegistry.noteRelease)
@@ -801,18 +799,14 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                 );
               }
               yield* setRunningMessage(`Checking ${name} ${candidateVersion}`);
-              let attempted = false;
+              // A skipped release was logged when it failed.
+              if (automatic && last && skipRelease(last, candidateVersion))
+                return yield* publish(last);
+
               let deferredMessage: string | null = null;
               const record = yield* Effect.tryPromise({
                 try: async () => {
                   const signal = AbortSignal.timeout(command.timeoutMs ?? 21 * 60_000);
-                  const pending = await recoverUpdate(installation, stopping.signal);
-                  if (
-                    pending?.phase === "blocked" ||
-                    (automatic && pending && skipRelease(pending, candidateVersion))
-                  )
-                    return pending;
-                  attempted = true;
                   try {
                     return await installRelease(
                       installation,
@@ -855,8 +849,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                   }),
                 );
               }
-              // Only this attempt's outcome: a skipped release was logged when it failed.
-              if (attempted && record.phase !== "updated")
+              if (record.phase !== "updated")
                 yield* Effect.logWarning("Provider update did not install", {
                   instanceId,
                   from: record.from,
@@ -1051,6 +1044,21 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
         run: runProviderUpdate(),
       })
       .pipe(
+        Effect.catchTags({
+          MachineLockError: () =>
+            Effect.gen(function* () {
+              const providers = yield* setUpdateState(
+                makeUpdateState({
+                  status: "failed",
+                  startedAt: null,
+                  finishedAt: yield* nowIso,
+                  message:
+                    "SSHCode couldn't lock the update. Check the temporary folder and free disk space, then try again.",
+                }),
+              );
+              return { providers };
+            }),
+        }),
         Effect.mapError((error) =>
           isServerProviderUpdateError(error)
             ? new ServerProviderUpdateError({
@@ -1160,7 +1168,10 @@ export const checkInstalledHarnesses = (
         if (registry.noteRelease && latest) yield* registry.noteRelease(id, capabilities, latest);
         const told = provider.updateState;
         const upToDate = isCurrentRelease(capabilities, current, latest);
-        if (upToDate && (told?.status === "failed" || told?.status === "unchanged"))
+        if (
+          (upToDate && (told?.status === "failed" || told?.status === "unchanged")) ||
+          (told?.undoId && update?.installation && !record)
+        )
           yield* registry.setProviderMaintenanceActionState({
             instanceId: id,
             action: "update",

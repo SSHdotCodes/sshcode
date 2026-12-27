@@ -5,7 +5,7 @@ import type {
   RunId,
 } from "@t3tools/contracts";
 
-import { createMemoryStorage } from "../../lib/storage";
+import { createMemoryStorage, keepStoredText } from "../../lib/storage";
 import type { ChatMessage } from "../../types";
 
 const PREFIX = "t3code:rewinding-message:v1:";
@@ -13,6 +13,7 @@ const PREFIX = "t3code:rewinding-message:v1:";
 /** A message on its way out of a chat and back into the message box ("Edit from here"). */
 export interface RewindBackup {
   readonly requestId: CommandId;
+  readonly earlierRequests?: ReadonlyArray<CommandId>;
   readonly message: Pick<ChatMessage, "text" | "attachments" | "context"> & {
     readonly id: MessageId;
     readonly runId: RunId | null;
@@ -50,22 +51,42 @@ export const leftRewind = (threadKey: string): RewindBackup | null => left.get(t
 /** Keeps the words while only this page knows them. `refuse` when the message stays in the chat. */
 export function backUpRewind(threadKey: string, backup: RewindBackup) {
   const earlier = left.get(threadKey);
-  left.delete(threadKey);
+  const saved = read(threadKey);
+  // After a lost reply, even a refused retry may be followed by a snapshot of the
+  // first rewind. Only keep request IDs for the very same message and target.
+  const previous =
+    saved?.message.id === backup.message.id &&
+    saved.message.runId === backup.message.runId &&
+    saved.afterOrdinal === backup.afterOrdinal
+      ? saved
+      : null;
+  const pending = previous
+    ? { ...backup, earlierRequests: [...(previous.earlierRequests ?? []), previous.requestId] }
+    : backup;
   const save = (entry: RewindBackup) => {
     try {
       storage.setItem(PREFIX + threadKey, JSON.stringify(entry));
-    } catch (error) {
-      console.error("[rewind] could not save the message being edited", error);
+    } catch (cause) {
+      throw new Error("Could not save a copy of this message. Free some space and try again.", {
+        cause,
+      });
     }
+    keepStoredText();
   };
-  save(backup);
+  save(pending);
+  left.delete(threadKey);
   return {
+    pending,
     refuse: () => {
-      takeRewind(threadKey, backup.requestId);
-      // The one from before the reload can be the reason, and still take the message away.
-      if (earlier?.message.id !== backup.message.id) return;
-      left.set(threadKey, earlier);
-      save(earlier);
+      if (!previous) {
+        takeRewind(threadKey, backup.requestId);
+        return;
+      }
+      // Another window may have saved the first copy after this page opened.
+      // Replace our retry directly so a failed write never leaves the chat without a copy.
+      if (read(threadKey)?.requestId !== backup.requestId) return;
+      save(previous);
+      if (earlier?.requestId === previous.requestId) left.set(threadKey, previous);
     },
   };
 }
@@ -87,13 +108,23 @@ export function forgetRewinds(chats: string): void {
   }
 }
 
+/** A queued message stays when the conversation goes back. */
+export function rewindThroughOrdinal(runs: OrchestrationV2ThreadProjection["runs"]): number {
+  return runs.reduce(
+    (last, run) => (run.status === "queued" ? last : Math.max(last, run.ordinal)),
+    0,
+  );
+}
+
 /** How a rewind ended that this page did not see the end of; `null` while nobody can tell. */
 export function rewindEnd(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
-  { requestId, message, afterOrdinal, throughOrdinal }: RewindBackup,
+  { requestId, earlierRequests, message, afterOrdinal, throughOrdinal }: RewindBackup,
 ): "gone" | "failed" | null {
   if (projection.thread.rollbackFailure?.requestId === requestId) return "failed";
-  if (projection.thread.rollbackRequestId !== requestId) return null;
+  const { rollbackRequestId, rollbackFailure } = projection.thread;
+  if (!rollbackRequestId || rollbackFailure?.requestId === rollbackRequestId) return null;
+  if (rollbackRequestId !== requestId && !earlierRequests?.includes(rollbackRequestId)) return null;
   // A freshly loaded chat lists neither the runs it went back over nor their messages.
   const own = projection.runs.find((run) => run.id === message.runId);
   if (own ? own.status !== "rolled_back" : projection.messages.some(({ id }) => id === message.id))

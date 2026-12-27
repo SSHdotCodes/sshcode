@@ -20,6 +20,7 @@ import * as DateTime from "effect/DateTime";
 
 import {
   applyOrchestrationV2ProjectionEvent,
+  findLatestProjectedSubagent,
   findProjectedSubagent,
   visibleTurnItemsRevision,
 } from "./orchestrationV2Projection.ts";
@@ -716,6 +717,24 @@ it("restores deduped bodies from the records it already holds, also in a partial
     event("subagent.updated", anotherSubagent),
   );
   expect(findProjectedSubagent(appended?.subagents, anotherSubagent.id)).toEqual(anotherSubagent);
+  const childId = ThreadId.make("child-retried");
+  const failedAttempt = {
+    ...subagent,
+    id: NodeId.make("subagent-failed"),
+    childThreadId: childId,
+    status: "failed" as const,
+    startedAt: now,
+  };
+  const succeededRetry = {
+    ...failedAttempt,
+    id: NodeId.make("subagent-retried"),
+    status: "completed" as const,
+    startedAt: DateTime.add(now, { seconds: 5 }),
+    updatedAt: DateTime.add(now, { seconds: 10 }),
+  };
+  const roster = [failedAttempt, succeededRetry];
+  expect(findLatestProjectedSubagent(roster, failedAttempt.id, childId)).toBe(succeededRetry);
+  expect(findLatestProjectedSubagent(roster, failedAttempt.id, null)).toBe(failedAttempt);
 });
 
 it("drops subagents another chat took over when their move notice arrives", () => {

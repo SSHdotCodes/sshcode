@@ -165,6 +165,13 @@ export const ProviderInstanceConfig = Schema.Struct({
 });
 export type ProviderInstanceConfig = typeof ProviderInstanceConfig.Type;
 
+/** Changed names include removals. Only additions may insert a missing row. */
+const ProviderRowEdit = Schema.Struct({
+  added: Schema.Array(Schema.String),
+  changed: Schema.Array(Schema.String),
+});
+export type ProviderRowEdit = typeof ProviderRowEdit.Type;
+
 /** Atomic mutation for one provider-instance map entry. */
 export const ProviderInstanceMutation = Schema.Union([
   Schema.Struct({
@@ -176,6 +183,19 @@ export const ProviderInstanceMutation = Schema.Union([
     operation: Schema.Literal("upsert"),
     instanceId: ProviderInstanceId,
     instance: ProviderInstanceConfig,
+    /** Older writers replace the instance. An editor names just the fields it set or cleared. */
+    edit: Schema.optionalKey(
+      Schema.Struct({
+        existing: Schema.Boolean,
+        fields: Schema.Array(Schema.String),
+        configFields: Schema.optionalKey(Schema.Array(Schema.String)),
+        customModels: Schema.optionalKey(ProviderRowEdit),
+        customModelFields: Schema.optionalKey(
+          Schema.Record(Schema.String, Schema.Array(Schema.Literals(["name", "capabilities"]))),
+        ),
+        environment: Schema.optionalKey(ProviderRowEdit),
+      }),
+    ),
   }),
   Schema.Struct({
     operation: Schema.Literal("remove"),

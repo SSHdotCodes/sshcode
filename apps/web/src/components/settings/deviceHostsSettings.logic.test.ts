@@ -41,6 +41,25 @@ describe("device host changes across environments", () => {
     ]);
   });
 
+  it("renames a shared device without replacing how another computer reaches it", () => {
+    const original = { id: "device", label: "Device", target: "first", port: 2300 };
+    const other = { ...original, target: "second", port: 2400, identityFile: "other-file" };
+    const renamed = { ...original, label: "Tablet" };
+    expect(updateDeviceHosts([other], renamed, false, original)).toEqual([
+      { ...other, label: "Tablet" },
+    ]);
+    expect(updateDeviceHosts([], renamed, false, original)).toEqual([]);
+  });
+
+  it("clears an edited port while preserving a computer's own name and local ID on retry", () => {
+    const original = { id: "one", label: "First", target: "device", port: 2300 };
+    const other = { ...original, id: "two", label: "Second" };
+    const changed = { id: "one", label: "First", target: "device" };
+    const saved = updateDeviceHosts([other], changed, false, original);
+    expect(saved).toEqual([{ id: "two", label: "Second", target: "device" }]);
+    expect(updateDeviceHosts(saved, changed, false, original)).toEqual(saved);
+  });
+
   it("prefers the selected ID over a sibling with the same destination", () => {
     const sibling = { ...shared, id: "sibling", label: "Another entry" };
     const edited = { ...shared, label: "Renamed" };

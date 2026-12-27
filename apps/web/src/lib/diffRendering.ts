@@ -75,6 +75,23 @@ export function getDiffLineStat(files: ReadonlyArray<FileDiffMetadata>): DiffLin
   );
 }
 
+/** The parser drops the line in which Git says that a file is binary. */
+type ParsedFileDiff = FileDiffMetadata & { isBinary?: boolean };
+
+const BINARY_FILE_PATTERN =
+  /^index ([0-9a-f]+)\.\.([0-9a-f]+)[^\n]*\n(?:Binary files |GIT binary patch)/gm;
+
+/** Notes on each file whether the patch calls it binary. A file's contents are named by its ids. */
+function markBinaryFiles(files: ReadonlyArray<ParsedFileDiff>, patch: string) {
+  const candidates = files.filter((file) => file.hunks.length === 0 && file.newObjectId);
+  if (candidates.length === 0) return;
+  const binary = new Set<string>();
+  for (const [, prevId, newId] of patch.matchAll(BINARY_FILE_PATTERN))
+    binary.add(`${prevId}..${newId}`);
+  for (const file of candidates)
+    if (binary.has(`${file.prevObjectId}..${file.newObjectId}`)) file.isBinary = true;
+}
+
 interface RenderablePatchOptions {
   ignoreWhitespace?: boolean;
   /**
@@ -214,6 +231,7 @@ export function getRenderablePatch(
       buildPatchCacheKey(normalizedPatch, cacheScope),
     );
     const sourceFiles = parsedPatches.flatMap((parsedPatch) => parsedPatch.files);
+    markBinaryFiles(sourceFiles, normalizedPatch);
     const files = sourceFiles.map((file) => {
       const filtered = options.ignoreWhitespace ? hideWhitespaceChanges(file) : file;
       return options.compactPartialHunkOffsets ? compactPartialHunkOffsets(filtered) : filtered;
@@ -268,6 +286,27 @@ export function describeFileModeChange({
   if (prevMode === "100644" && mode === "100755") return "Now executable";
   if (prevMode === "100755" && mode === "100644") return "No longer executable";
   return null;
+}
+
+const EMPTY_GIT_BLOB_PATTERN = /^(?:e69de29|473a0f4)/;
+
+/**
+ * Plain label for a loaded diff entry with no text hunks (binary files, empty files, pure renames),
+ * so its header explains why there are no diff lines instead of opening into empty space.
+ */
+export function describeFileDiffWithoutHunks(fileDiff: ParsedFileDiff): string | null {
+  if (fileDiff.cacheKey?.endsWith(":pending") || fileDiff.hunks.length > 0) return null;
+  if (fileDiff.type === "rename-pure") return "Renamed";
+  const prevId = fileDiff.prevObjectId;
+  const nextId = fileDiff.newObjectId;
+  if (
+    (fileDiff.type === "new" && nextId !== undefined && EMPTY_GIT_BLOB_PATTERN.test(nextId)) ||
+    (fileDiff.type === "deleted" && prevId !== undefined && EMPTY_GIT_BLOB_PATTERN.test(prevId))
+  ) {
+    return "Empty file";
+  }
+  // Different ids are no proof: with whitespace ignored, a text file can change without hunks.
+  return fileDiff.isBinary ? "Binary file" : null;
 }
 
 /**
@@ -368,6 +407,12 @@ export function getDiffCollapseIconClassName(fileDiff: FileDiffMetadata): string
  * panel and the file preview.
  */
 export const DIFF_SURFACE_THEME_UNSAFE_CSS = `
+/* In Chromium, trapping horizontal overscroll on a code column also traps
+   the vertical part of a diagonal gesture. Let it reach the panel. */
+[data-code] {
+  overscroll-behavior-x: auto;
+}
+
 [data-diffs-header],
 [data-diff],
 [data-file],

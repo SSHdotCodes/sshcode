@@ -134,7 +134,7 @@ export const deliverThreadSendCompletion = Effect.fn("ThreadSendCompletion.deliv
     messageRoles: ["assistant"],
     messageRunIds: [run.id],
     turnItemRunIds: [run.id],
-    turnItemTypes: ["assistant_message", "error"],
+    turnItemTypes: ["assistant_message", "proposed_plan", "error"],
   });
   const report = subagentResultForRun(result, run);
   const summary = `Thread ${threadId} run ${run.ordinal} ${run.status}`;

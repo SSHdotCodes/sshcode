@@ -7,20 +7,17 @@ import type {
 } from "@t3tools/contracts";
 
 /**
- * A one-time task with nothing left to do: its time has passed and it either
- * ran or was paused. A failed or running one stays live, since it may need attention.
+ * A one-time task with nothing left to do: it already ran, or its time has passed
+ * while paused. A failed or running one stays live, since it may need attention.
  */
 export function isFinishedOnceTask(
   task: Pick<ScheduledTask, "schedule" | "nextRunAt" | "lastRunStatus">,
   nowMs: number,
 ): boolean {
-  return (
-    task.schedule.type === "once" &&
-    task.nextRunAt === null &&
-    task.lastRunStatus !== "running" &&
-    task.lastRunStatus !== "failed" &&
-    Date.parse(task.schedule.runAt) <= nowMs
-  );
+  if (task.schedule.type !== "once" || task.nextRunAt !== null) return false;
+  if (task.lastRunStatus === "succeeded") return true;
+  if (task.lastRunStatus === "running" || task.lastRunStatus === "failed") return false;
+  return Date.parse(task.schedule.runAt) <= nowMs;
 }
 
 /** What running a task by hand is called right now. A webhook only runs when it is called. */
@@ -40,7 +37,13 @@ export function splitScheduledTasks(tasks: ReadonlyArray<ScheduledTask>, nowMs: 
   const finished: ScheduledTask[] = [];
   for (const task of tasks) (isFinishedOnceTask(task, nowMs) ? finished : scheduled).push(task);
   const ranAt = (task: ScheduledTask) =>
-    task.schedule.type === "once" ? Date.parse(task.schedule.runAt) : 0;
+    task.schedule.type === "once"
+      ? Date.parse(
+          task.lastRunStatus === "succeeded" && task.lastRunAt
+            ? task.lastRunAt
+            : task.schedule.runAt,
+        )
+      : 0;
   return { scheduled, finished: finished.sort((a, b) => ranAt(b) - ranAt(a)) };
 }
 

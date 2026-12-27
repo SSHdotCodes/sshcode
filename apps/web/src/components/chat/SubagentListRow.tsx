@@ -196,7 +196,11 @@ export function SubagentListRowLink(
       part={props.part ?? "row"}
       className="h-10"
       disabled={props.missing}
-      onClick={() => props.onOpen(props.threadId)}
+      onClick={(event) => {
+        // Expanding the finished list can put a different chat under the pointer.
+        if (event.detail > 1) return;
+        props.onOpen(props.threadId);
+      }}
     />
   );
   return (

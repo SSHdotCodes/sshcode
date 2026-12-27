@@ -29,11 +29,23 @@ const onToggleOption = vi.fn();
 const onAdvance = vi.fn();
 const onDismiss = vi.fn();
 
-function render(responseCapability = prompt.responseCapability, responding = false) {
+function render(
+  responseCapability = prompt.responseCapability,
+  responding = false,
+  id = "request",
+  multiSelect = false,
+) {
   act(() =>
     root.render(
       <ComposerPendingUserInputPanel
-        pendingUserInputs={[{ ...prompt, responseCapability }]}
+        pendingUserInputs={[
+          {
+            ...prompt,
+            requestId: RuntimeRequestId.make(id),
+            responseCapability,
+            questions: [{ ...prompt.questions[0]!, multiSelect }],
+          },
+        ]}
         cwd="/repo"
         threadRef={{ environmentId: EnvironmentId.make("env"), threadId: ThreadId.make("thread") }}
         respondingRequestIds={responding ? [prompt.requestId] : []}
@@ -123,21 +135,25 @@ it.each(["dialog", "alertdialog", "menu", "listbox", "floating"])(
   },
 );
 
-it.each(["repeat", "isComposing", "defaultPrevented"])("ignores a %s number-key event", (kind) => {
-  render();
-  readQuestion();
-  const event = new KeyboardEvent("keydown", {
-    key: "1",
-    bubbles: true,
-    cancelable: true,
-    repeat: kind === "repeat",
-    isComposing: kind === "isComposing",
-  });
-  if (kind === "defaultPrevented") event.preventDefault();
-  act(() => document.body.dispatchEvent(event));
-  act(() => vi.advanceTimersByTime(200));
-  expect(onAdvance).not.toHaveBeenCalled();
-});
+it.each(["repeat", "isComposing", "keyCode229", "defaultPrevented"])(
+  "ignores a %s number-key event",
+  (kind) => {
+    render();
+    readQuestion();
+    const event = new KeyboardEvent("keydown", {
+      key: "1",
+      bubbles: true,
+      cancelable: true,
+      repeat: kind === "repeat",
+      isComposing: kind === "isComposing",
+      keyCode: kind === "keyCode229" ? 229 : 49,
+    });
+    if (kind === "defaultPrevented") event.preventDefault();
+    act(() => document.body.dispatchEvent(event));
+    act(() => vi.advanceTimersByTime(200));
+    expect(onAdvance).not.toHaveBeenCalled();
+  },
+);
 
 it("still selects a question by number from the transcript", () => {
   render();
@@ -185,4 +201,43 @@ it("dismisses from a sibling native button without toggling the disclosure", () 
   expect(
     container.querySelector("[data-pending-user-input-toggle]")!.getAttribute("aria-expanded"),
   ).toBe("true");
+});
+
+const choose = (detail: number) =>
+  act(() => {
+    option().dispatchEvent(new MouseEvent("click", { bubbles: true, detail }));
+  });
+
+it("counts rapid checks and unchecks on the same multiple choice question", () => {
+  render("live", false, "request", true);
+  choose(1);
+  choose(2);
+  choose(3);
+  expect(onToggleOption).toHaveBeenCalledTimes(3);
+});
+
+it("leaves a multiple choice question untouched by the previous card’s second click", () => {
+  render();
+  choose(1);
+  act(() => vi.advanceTimersByTime(200));
+  render("live", false, "next", true);
+  choose(2);
+  expect(onToggleOption).toHaveBeenCalledOnce();
+  choose(1);
+  choose(2);
+  expect(onToggleOption).toHaveBeenCalledTimes(3);
+});
+
+it("leaves the next question unanswered when a double click straddles the cards", () => {
+  render();
+  choose(1);
+  act(() => vi.advanceTimersByTime(200));
+  expect(onAdvance).toHaveBeenCalledOnce();
+  render("live", false, "next");
+  choose(2);
+  act(() => vi.advanceTimersByTime(200));
+  expect(onAdvance).toHaveBeenCalledOnce();
+  choose(1);
+  act(() => vi.advanceTimersByTime(200));
+  expect(onAdvance).toHaveBeenCalledTimes(2);
 });

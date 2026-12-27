@@ -2,6 +2,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
+  EnvironmentId,
   MessageId,
   type ModelSelection,
   NodeId,
@@ -13,29 +14,36 @@ import {
   ProviderSessionId,
   RunAttemptId,
   RunId,
+  ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import {
   type AcpAdapterV2ExtensionContext,
   type AcpAdapterV2Flavor,
+  type AcpAdapterV2RuntimeInput,
   AcpProviderCapabilitiesV2,
   makeAcpAdapterV2,
 } from "@t3tools/provider-acp/server/adapter";
 import { ACP_SESSION_MODE_OPTION_ID } from "@t3tools/provider-acp/server/sessionConfig";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import { GrokSettings } from "@t3tools/provider-grok/settings";
+import { makeGrokAcpAdapterFlavor } from "@t3tools/provider-grok/testing";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import type * as EffectAcpErrors from "effect-acp/errors";
+import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 type Runtime = AcpSessionRuntime.AcpSessionRuntime["Service"];
@@ -49,6 +57,7 @@ const layerTest = Layer.mergeAll(
 const firstInstanceId = ProviderInstanceId.make("acp-scripted");
 const threadId = ThreadId.make("thread-acp-scripted");
 const sessionId = "scripted-session";
+const grokSettings = Schema.decodeSync(GrokSettings)({});
 
 /** One opened session of an agent whose every message the test sends. */
 const openAgent = Effect.fnUntraced(function* (
@@ -113,6 +122,7 @@ const openAgent = Effect.fnUntraced(function* (
         target[name] ?? (String(name).startsWith("handle") ? keep(name) : undefined),
     },
   );
+  let runtimeInput: AcpAdapterV2RuntimeInput;
   const adapter = yield* makeAcpAdapterV2({
     instanceId,
     selfInvocation: yield* resolveSelfInvocation(),
@@ -120,7 +130,10 @@ const openAgent = Effect.fnUntraced(function* (
     flavor: {
       driver: ProviderDriverKind.make("acp-test"),
       capabilities: AcpProviderCapabilitiesV2,
-      makeRuntime: () => Effect.succeed(fake),
+      makeRuntime: (input) => {
+        runtimeInput = input;
+        return Effect.succeed(fake);
+      },
       ...options.flavor,
     },
   });
@@ -208,6 +221,7 @@ const openAgent = Effect.fnUntraced(function* (
     offers,
     turn,
     settle,
+    runtimeInput: () => runtimeInput,
     handler: <K extends keyof Runtime>(name: K) =>
       handlers[name] as Runtime[K] extends (handler: infer H) => unknown ? H : never,
     send: (update: EffectAcpSchema.SessionUpdate, session = sessionId) =>
@@ -236,6 +250,44 @@ const openAgent = Effect.fnUntraced(function* (
 
 const messages = (items: ReadonlyArray<OrchestrationV2TurnItem>) =>
   items.flatMap((item) => (item.type === "assistant_message" ? [item.text] : []));
+
+it.effect("prepares the eight command servers once for an ACP session, across prompts", () =>
+  Effect.gen(function* () {
+    const sessions = yield* McpProviderSessions.McpProviderSessions;
+    const registrations: string[][] = [];
+    const names = Array.from({ length: 8 }, (_, index) => `files-${index}`);
+    yield* sessions.set({
+      environmentId: EnvironmentId.make("fixture"),
+      threadId,
+      providerInstanceId: firstInstanceId,
+      providerSessionId: "scripted",
+      endpoint: "https://example.invalid/mcp",
+      authorizationHeader: "fixture",
+      browserToolsAvailable: false,
+      tools: {
+        fingerprint: "eight",
+        disabledSkills: [],
+        servers: names.map((name) => ({
+          name,
+          transport: { type: "stdio", command: process.execPath, args: [], env: [] },
+        })),
+      },
+      relayCommands: (session) =>
+        Effect.sync(() => {
+          registrations.push(session.tools!.servers.map((server) => server.name));
+          return session;
+        }),
+    });
+    const agent = yield* openAgent();
+    for (const ordinal of [1, 2]) {
+      yield* agent.session.startTurn(agent.turn(ordinal));
+      yield* agent.settle;
+      yield* agent.say("Here it is.");
+      yield* agent.endPrompt();
+    }
+    assert.deepEqual(registrations, [names]);
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
 
 it.live("a question after the chat was opened again keeps the earlier question's card", () =>
   Effect.gen(function* () {
@@ -711,6 +763,46 @@ it.live(
     }).pipe(Effect.provide(layerTest), Effect.scoped),
 );
 
+it.effect.each([
+  { saved: "plan", interactionMode: "default", expected: "bypassPermissions" },
+  { saved: "plan", interactionMode: "plan", expected: "plan" },
+  { saved: "ask", interactionMode: "default", expected: "ask" },
+] as const)(
+  "restores saved $saved in $interactionMode interaction mode as $expected",
+  ({ saved, interactionMode, expected }) =>
+    Effect.gen(function* () {
+      const sent: string[] = [];
+      const options = ["code", "smart", "ask", "plan", "bypassPermissions"].map((value) => ({
+        value,
+        name: value,
+      }));
+      const agent = yield* openAgent({
+        modelOptions: [{ id: "mode", value: saved }],
+        policy: { interactionMode },
+        runtime: {
+          getConfigOptions: Effect.sync(() => [
+            {
+              id: "mode",
+              name: "Mode",
+              category: "mode",
+              type: "select" as const,
+              currentValue: sent.at(-1) ?? "code",
+              options,
+            },
+          ]),
+          setMode: (id) =>
+            Effect.sync(() => {
+              sent.push(id);
+              return {};
+            }),
+        },
+      });
+      yield* agent.session.startTurn(agent.turn(1));
+      assert.deepEqual(sent, [expected]);
+      yield* agent.endPrompt();
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
 it.live("restores the turn's approval mode after a live mode change moved the agent", () =>
   Effect.gen(function* () {
     let mode = "default";
@@ -759,4 +851,728 @@ it.live("restores the turn's approval mode after a live mode change moved the ag
     yield* agent.endPrompt();
     assert.equal(mode, "default");
   }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect("a prompt ending cannot close the next turn while it waits for permission", () =>
+  Effect.gen(function* () {
+    let report: AcpAdapterV2ExtensionContext;
+    const agent = yield* openAgent({
+      policy: { runtimeMode: "approval-required" },
+      flavor: {
+        enablePostSettleContinuation: true,
+        wakeOnDetachedRequest: true,
+        registerExtensions: (context) => {
+          report = context;
+          return Effect.void;
+        },
+      },
+    });
+    const work = (state: "running" | "idle") =>
+      report.reportForegroundWork({ sessionId, state, ownTurn: true });
+    yield* agent.session.startTurn(agent.turn(1));
+    yield* agent.settle;
+    yield* work("running");
+    yield* agent.say("Scheduled.");
+    yield* work("idle");
+    yield* agent.endPrompt();
+
+    // The permission request arrives before any tool or message announces the new turn.
+    const permission = yield* agent
+      .handler("handleRequestPermission")(
+        {
+          sessionId,
+          toolCall: { toolCallId: "build", title: "pnpm build", kind: "execute" },
+          options: [{ optionId: "yes", name: "Allow once", kind: "allow_once" }],
+        },
+        { requestId: "0", method: "session/request_permission" } as never,
+      )
+      .pipe(Effect.forkScoped);
+    yield* agent.settle;
+    assert.lengthOf(agent.offers, 1);
+    yield* agent.session.startTurn(
+      agent.turn(2, { createdBy: "agent", creationSource: "provider" }),
+    );
+    yield* agent.settle;
+    const ends = () => agent.events.filter((event) => event.type === "turn.terminal");
+    assert.lengthOf(ends(), 1);
+    const approval = agent.items().find((item) => item.type === "approval_request");
+    assert.isDefined(approval);
+    const response = yield* agent.session
+      .respondToRuntimeRequest({
+        requestId: approval!.requestId,
+        decision: "accept",
+      })
+      .pipe(Effect.forkScoped);
+    assert.deepEqual((yield* Fiber.join(permission)).outcome, {
+      outcome: "selected",
+      optionId: "yes",
+    });
+    yield* agent.runtimeInput().onOutgoingResponse!("0");
+    yield* Fiber.join(response);
+    yield* work("running");
+    yield* agent.say("Built.");
+    yield* work("idle");
+    yield* agent.settle;
+    assert.deepEqual(
+      ends().map((event) => event.status),
+      ["completed", "completed"],
+    );
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.live("an approval in a turn the agent starts by itself names the command", () =>
+  Effect.gen(function* () {
+    const agent = yield* openAgent({
+      policy: { runtimeMode: "approval-required" },
+      flavor: { enablePostSettleContinuation: true, wakeOnDetachedRequest: true },
+    });
+    yield* agent.session.startTurn(agent.turn(1));
+    yield* agent.settle;
+    yield* agent.say("Scheduled.");
+    yield* agent.endPrompt();
+    // As Mistral Vibe: the request names only a call it sent before the run for it began.
+    yield* agent.send({
+      sessionUpdate: "tool_call",
+      toolCallId: "call",
+      title: "bash: pnpm build",
+      kind: "execute",
+      status: "in_progress",
+      rawInput: { command: "pnpm build" },
+    });
+    yield* agent
+      .handler("handleRequestPermission")(
+        {
+          sessionId,
+          toolCall: { toolCallId: "call" },
+          options: [{ optionId: "yes", name: "Yes", kind: "allow_once" }],
+        },
+        { requestId: "0", method: "session/request_permission" } as never,
+      )
+      .pipe(Effect.ignore, Effect.forkScoped);
+    yield* agent.settle;
+    assert.lengthOf(agent.offers, 1);
+    yield* agent.session.startTurn(
+      agent.turn(2, { createdBy: "agent", creationSource: "provider" }),
+    );
+    yield* agent.settle;
+    const approval = agent.items().find((item) => item.type === "approval_request");
+    assert.equal(approval?.prompt, "pnpm build");
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect("a form in a later turn keeps the descriptions from its buffered tool call", () =>
+  Effect.gen(function* () {
+    const agent = yield* openAgent({
+      flavor: { enablePostSettleContinuation: true, wakeOnDetachedRequest: true },
+    });
+    yield* agent.session.startTurn(agent.turn(1));
+    yield* agent.settle;
+    yield* agent.say("Scheduled.");
+    yield* agent.endPrompt();
+
+    const ask = agent.handler("handleElicitation") as Parameters<Runtime["handleElicitation"]>[0];
+    const form = { sessionId, toolCallId: "ask", mode: "form", message: "Which checks?" } as const;
+    const request = { requestId: "0", method: "elicitation/create" } as never;
+    const schema = (choices: string[]) => ({
+      type: "object" as const,
+      properties: { checks: { type: "string" as const, enum: choices } },
+    });
+    // An unanswerable form must not start a turn.
+    assert.deepEqual(yield* ask({ ...form, requestedSchema: schema([]) }, request), {
+      action: "decline",
+    });
+    assert.isEmpty(agent.offers);
+
+    const options = [
+      { label: "Fast", description: "Skips slow checks" },
+      { label: "All", description: "Includes integration tests" },
+    ];
+    yield* agent.send({
+      sessionUpdate: "tool_call",
+      toolCallId: form.toolCallId,
+      title: "Asking: Which checks?",
+      status: "in_progress",
+      rawInput: { questions: [{ question: form.message, options }] },
+    });
+    yield* ask({ ...form, requestedSchema: schema(["Fast", "All"]) }, request).pipe(
+      Effect.ignore,
+      Effect.forkScoped,
+    );
+    yield* agent.settle;
+    assert.lengthOf(agent.offers, 1);
+    yield* agent.session.startTurn(
+      agent.turn(2, { createdBy: "agent", creationSource: "provider" }),
+    );
+    yield* agent.settle;
+    const question = agent.items().find((item) => item.type === "user_input_request");
+    assert.deepEqual(
+      question?.questions[0]?.options,
+      options.map((option) => ({ ...option, value: option.label })),
+    );
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect.each(["Stop", "process exit"])("an active goal stays paused after %s", (end) =>
+  Effect.gen(function* () {
+    let extension: AcpAdapterV2ExtensionContext;
+    const agent = yield* openAgent({
+      flavor: {
+        deferFinalizeForBackgroundWork: true,
+        terminateRuntimeProcessGroupOnInterrupt: true,
+        registerExtensions: (context) => {
+          extension = context;
+          return Effect.void;
+        },
+      },
+      runtime: { terminateProcessGroup: Effect.void },
+    });
+    const latest = () =>
+      agent.events.findLast((event) => event.type === "provider_thread.updated")!.providerThread;
+    const goal = { objective: "Build the app", tokensUsed: 120 };
+    yield* agent.session.startTurn(agent.turn(1));
+    yield* agent.settle;
+    yield* extension!.reportGoal({ sessionId, goal: { ...goal, status: "active" } });
+    yield* agent.settle;
+    assert.equal(latest().goal?.status, "active");
+    const runtime = agent.runtimeInput();
+    if (end === "process exit") {
+      yield* runtime.onTermination(
+        new EffectAcpErrors.AcpTransportError({ detail: "Agent exited", cause: "exit" }),
+      );
+    } else {
+      const running = agent.events.findLast((event) => event.type === "provider_turn.updated")!;
+      yield* agent.session.interruptTurn({
+        providerThread: latest(),
+        providerTurnId: running.providerTurn.id,
+        requestRuntimeRestart: true,
+      });
+    }
+    yield* agent.settle;
+    assert.deepEqual(latest().goal, { ...goal, status: "paused" });
+    if (end === "process exit") return;
+    // The saved thread has a newer count than the stopped process reported.
+    const paused = { ...goal, status: "paused" as const, tokensUsed: 135 };
+    yield* agent.session.startTurn({
+      ...agent.turn(2),
+      providerThread: { ...latest(), goal: paused },
+    });
+    yield* agent.settle;
+    assert.notEqual(agent.runtimeInput(), runtime);
+    yield* agent.say("Hello.");
+    yield* agent.endPrompt();
+    assert.deepEqual(latest().goal, paused);
+    // A plain reply finishes without waiting out the three seconds for another goal round.
+    assert.deepEqual(
+      agent.events.flatMap((event) => (event.type === "turn.terminal" ? [event.status] : [])),
+      ["interrupted", "completed"],
+    );
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.live("a plan Grok hands in is a card of its own, and waits for the next message", () =>
+  Effect.gen(function* () {
+    const { makeRuntime: _, ...flavor } = makeGrokAcpAdapterFlavor(
+      {
+        instanceId: firstInstanceId,
+        settings: grokSettings,
+        environment: {},
+        hostPlatform: "linux",
+        selfInvocation: yield* resolveSelfInvocation(),
+      },
+      "/home/ada",
+    );
+    const requests = new Map<
+      string,
+      (params: unknown, context: unknown) => Effect.Effect<unknown>
+    >();
+    const sent: Array<unknown> = [];
+    const agent = yield* openAgent({
+      flavor,
+      runtime: {
+        setSessionModel: () => Effect.succeed({}),
+        handleExtRequest: (method, _schema, handler) =>
+          Effect.sync(() => void requests.set(method, handler as never)),
+        request: (method, params) => Effect.sync(() => void sent.push({ method, params })),
+      },
+    });
+    // Grok went into plan mode by itself. The front matter and the refused call are Grok 2's.
+    yield* agent.session.startTurn(agent.turn(1));
+    yield* agent.settle;
+    const write = {
+      toolCallId: "write",
+      title: "write",
+      rawInput: { file_path: "/home/ada/.grok/sessions/work/1/plan.md", content: "# Greet" },
+    };
+    yield* agent.send({ sessionUpdate: "tool_call", ...write });
+    yield* agent.send({ sessionUpdate: "tool_call_update", ...write, status: "completed" });
+    yield* agent.send({ sessionUpdate: "tool_call", toolCallId: "plan", title: "CreatePlan" });
+    const answer = yield* requests.get("_x.ai/exit_plan_mode")!(
+      {
+        sessionId,
+        toolCallId: "plan",
+        planContent: "---\nname: Greet\ntodos:\n  - id: t1\n---\n\n# Greet\n\n1. Write b.txt\n",
+      },
+      { requestId: "0" },
+    );
+    yield* agent.send({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "plan",
+      title: "CreatePlan (The user wants to revise the plan.)",
+      status: "failed",
+    });
+    yield* agent.say("Here is the plan.");
+    yield* agent.endPrompt();
+    assert.deepEqual(
+      agent
+        .items()
+        .map((item) =>
+          item.type === "proposed_plan"
+            ? item.markdown
+            : item.type === "assistant_message"
+              ? item.text
+              : item.type,
+        ),
+      ["# Greet\n\n1. Write b.txt", "Here is the plan."],
+    );
+    // Not "abandoned": Grok would tell its model that the person dropped the plan.
+    assert.propertyVal(answer, "outcome", "cancelled");
+    // Out of plan mode, where it would refuse the edits of "go ahead".
+    assert.deepEqual(sent, [
+      { method: "session/set_mode", params: { sessionId, modeId: "default" } },
+    ]);
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.live(
+  "enters plan mode directly without flip-flopping sessionModeForPolicy, denies workspace edits, and restores build mode",
+  () =>
+    Effect.gen(function* () {
+      let mode = "default";
+      const sent: Array<string> = [];
+      const availableModes = [
+        { id: "default", name: "Default" },
+        { id: "auto_edit", name: "Auto edit" },
+        { id: "plan", name: "Plan" },
+      ];
+      const agent = yield* openAgent({
+        policy: { runtimeMode: "full-access", interactionMode: "plan" },
+        flavor: {
+          sessionModeForPolicy: (policy) =>
+            policy.runtimeMode === "auto-accept-edits" ? "auto_edit" : "default",
+        },
+        runtime: {
+          getModeState: Effect.sync(() => ({ currentModeId: mode, availableModes })),
+          setMode: (id: string) =>
+            Effect.sync(() => {
+              sent.push(id);
+              mode = id;
+              return {};
+            }),
+        },
+      });
+      assert.deepEqual(sent, ["plan"]);
+      yield* agent.session.startTurn(
+        agent.turn(1, {}, { runtimeMode: "full-access", interactionMode: "plan" }),
+      );
+      yield* agent.settle;
+      const editPermission = yield* agent.handler("handleRequestPermission")(
+        {
+          sessionId,
+          toolCall: { toolCallId: "edit-1", title: "Write b.txt", kind: "edit" },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        },
+        { requestId: "1", method: "session/request_permission" } as never,
+      );
+      assert.deepEqual(editPermission.outcome, { outcome: "selected", optionId: "deny" });
+      yield* agent.endPrompt();
+
+      yield* agent.session.startTurn(
+        agent.turn(2, {}, { runtimeMode: "auto-accept-edits", interactionMode: "default" }),
+      );
+      yield* agent.settle;
+      yield* agent.endPrompt();
+      assert.deepEqual(sent, ["plan", "auto_edit"]);
+      assert.equal(mode, "auto_edit");
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.live("an agent entering and leaving Plan cannot change the chat mode", () =>
+  Effect.gen(function* () {
+    let ext!: AcpAdapterV2ExtensionContext;
+    const agent = yield* openAgent({
+      policy: { runtimeMode: "full-access", interactionMode: "default" },
+      flavor: {
+        registerExtensions: (context) => {
+          ext = context;
+          return Effect.void;
+        },
+      },
+      runtime: {
+        getModeState: Effect.sync(() => ({
+          currentModeId: "default",
+          availableModes: [
+            { id: "default", name: "Agent" },
+            { id: "plan", name: "Plan" },
+          ],
+        })),
+        request: () => Effect.succeed({}),
+      },
+    });
+    yield* agent.session.startTurn(
+      agent.turn(1, {}, { runtimeMode: "full-access", interactionMode: "default" }),
+    );
+    yield* agent.settle;
+    yield* agent.send({ sessionUpdate: "current_mode_update", currentModeId: "plan" });
+    yield* ext.captureProposedPlan({ planMarkdown: "# Plan\n\n1. Do it" });
+    yield* agent.send({ sessionUpdate: "current_mode_update", currentModeId: "default" });
+    yield* agent.endPrompt();
+
+    const reported = agent.events.flatMap((event) =>
+      event.type === "provider_thread.updated" && "reportedInteractionMode" in event
+        ? [event.reportedInteractionMode]
+        : [],
+    );
+    assert.deepEqual(reported, []);
+    assert.deepEqual(
+      agent
+        .items()
+        .filter((item) => item.type === "proposed_plan")
+        .map((item) => item.markdown),
+      ["# Plan\n\n1. Do it"],
+    );
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.live.each(["web", "mobile", "server", "mcp"] as const)(
+  "a native plan cannot block a subsequent %s message in Build",
+  (creationSource) =>
+    Effect.gen(function* () {
+      let ext!: AcpAdapterV2ExtensionContext;
+      const native = planAgent();
+      yield* native.runtime.setMode("code");
+      const agent = yield* openAgent({
+        runtime: native.runtime,
+        flavor: {
+          registerExtensions: (context) => {
+            ext = context;
+            return Effect.void;
+          },
+        },
+      });
+      yield* agent.session.startTurn(agent.turn(1));
+      yield* agent.settle;
+      yield* native.runtime.setMode("plan");
+      yield* agent.send({ sessionUpdate: "current_mode_update", currentModeId: "plan" });
+      if (creationSource !== "web") yield* ext.captureProposedPlan({ planMarkdown: "Write b.txt" });
+      else yield* agent.say("I need a plan.");
+      yield* agent.endPrompt();
+
+      const next = agent.turn(2, {
+        creationSource,
+        ...(creationSource === "server"
+          ? { scheduledTaskId: ScheduledTaskId.make("schedule") }
+          : {}),
+        ...(creationSource === "mcp"
+          ? { createdBy: "agent" as const, senderThreadId: ThreadId.make("lead") }
+          : {}),
+      });
+      yield* agent.session.startTurn(next);
+      yield* agent.settle;
+      assert.equal(native.mode(), "code");
+      const answer = yield* agent.handler("handleRequestPermission")(
+        {
+          sessionId,
+          toolCall: { toolCallId: "write", title: "Write b.txt", kind: "edit" },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        },
+        { requestId: "follow-up", method: "session/request_permission" },
+      );
+      assert.deepEqual(answer.outcome, { outcome: "selected", optionId: "allow" });
+      yield* agent.say("Done.");
+      yield* agent.endPrompt();
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.live(
+  "Grok can request its plan file before tool_call, but cannot reuse it for a workspace edit",
+  () =>
+    Effect.gen(function* () {
+      const { makeRuntime: _, ...flavor } = makeGrokAcpAdapterFlavor(
+        {
+          instanceId: firstInstanceId,
+          settings: grokSettings,
+          environment: {},
+          hostPlatform: "linux",
+          selfInvocation: yield* resolveSelfInvocation(),
+        },
+        "/home/ada",
+      );
+      const agent = yield* openAgent({
+        flavor,
+        policy: { interactionMode: "plan" },
+        runtime: { setSessionModel: () => Effect.succeed({}) },
+      });
+      yield* agent.session.startTurn(agent.turn(1));
+      yield* agent.settle;
+      const write = {
+        toolCallId: "write",
+        title: "write",
+        kind: "edit" as const,
+        rawInput: { file_path: "/home/ada/.grok/sessions/work/1/plan.md", content: "# Greet" },
+      };
+      const ask = (
+        toolCall: EffectAcpSchema.RequestPermissionRequest["toolCall"],
+        requestId: string,
+      ) =>
+        agent.handler("handleRequestPermission")(
+          {
+            sessionId,
+            toolCall,
+            options: [
+              { optionId: "approve", kind: "allow_once", name: "Yes" },
+              { optionId: "refuse", kind: "reject_once", name: "No" },
+            ],
+          },
+          { requestId, method: "session/request_permission" },
+        );
+      assert.deepEqual((yield* ask(write, "1")).outcome, {
+        outcome: "selected",
+        optionId: "approve",
+      });
+      yield* agent.send({ sessionUpdate: "tool_call", ...write });
+      assert.deepEqual(
+        (yield* ask(
+          { ...write, rawInput: { file_path: "src/plan.md", content: "overwrite" } },
+          "2",
+        )).outcome,
+        { outcome: "selected", optionId: "refuse" },
+      );
+      yield* agent.send({
+        sessionUpdate: "tool_call",
+        ...write,
+        toolCallId: "project",
+        rawInput: { file_path: "src/plan.md", content: "overwrite" },
+      });
+      assert.deepEqual((yield* ask({ toolCallId: "project" }, "3")).outcome, {
+        outcome: "selected",
+        optionId: "refuse",
+      });
+      yield* agent.endPrompt();
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect.each(["silent", "intervening prompt", "retried"] as const)(
+  "a failed goal round with no text or tools still reports its failure once (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const interleaved = scenario === "intervening prompt";
+      let report!: AcpAdapterV2ExtensionContext;
+      const agent = yield* openAgent({
+        flavor: {
+          enablePostSettleContinuation: true,
+          wakeOnProviderRetry: true,
+          registerExtensions: (context) => {
+            report = context;
+            return Effect.void;
+          },
+        },
+      });
+      yield* agent.session.startTurn(agent.turn(1));
+      yield* agent.settle;
+      yield* agent.say("Goal set.");
+      yield* agent.endPrompt();
+      if (scenario === "retried") {
+        yield* report.reportForegroundWork({ sessionId, state: "running", ownTurn: true });
+        yield* report.reportProviderRetry({
+          sessionId,
+          failure: makeProviderFailure({ class: "provider_error", message: "Retrying." }),
+          attempt: 3,
+        });
+      }
+      yield* report.reportForegroundWork({
+        sessionId,
+        state: "idle",
+        ownTurn: true,
+        failure: makeProviderFailure({ class: "provider_error", message: "No answer." }),
+      });
+      assert.lengthOf(agent.offers, 1);
+      if (interleaved) {
+        yield* agent.session.startTurn(agent.turn(2));
+        yield* agent.settle;
+        yield* agent.say("Unrelated answer");
+        yield* agent.endPrompt();
+      }
+      yield* agent.session.startTurn(
+        agent.turn(interleaved ? 3 : 2, { createdBy: "agent", creationSource: "provider" }),
+      );
+      yield* agent.settle;
+      assert.deepEqual(
+        agent.events.flatMap((e) => (e.type === "turn.terminal" ? [e.status] : [])),
+        interleaved ? ["completed", "completed", "failed"] : ["completed", "failed"],
+      );
+      assert.deepEqual(
+        agent.events.flatMap((e) =>
+          e.type === "turn.terminal" && e.status === "failed"
+            ? [[e.failure.message, e.retry?.attempt]]
+            : [],
+        ),
+        [["No answer.", scenario === "retried" ? 3 : undefined]],
+      );
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect.each(["before", "during", "late start", "pending", "duplicate"] as const)(
+  "a background command keeps its output on the original run (%s follow-up)",
+  (when) =>
+    Effect.gen(function* () {
+      const agent = yield* openAgent({
+        flavor: {
+          enablePostSettleContinuation: true,
+          isBackgroundCommand: (tool) => tool.kind === "execute" && tool.status === "inProgress",
+        },
+      });
+      const launch = {
+        sessionUpdate: "tool_call",
+        toolCallId: "server",
+        title: "npm run dev",
+        kind: "execute",
+        status: "in_progress",
+        rawInput: { command: "npm run dev" },
+      } as const;
+      const progress = {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "server",
+        status: "in_progress",
+        rawOutput: "ready",
+      } as const;
+      const finish = {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "server",
+        status: "completed",
+      } as const;
+      yield* agent.session.startTurn(agent.turn(1));
+      yield* agent.settle;
+      if (when !== "late start" && when !== "pending") yield* agent.send(launch);
+      yield* agent.say("Started.");
+      yield* agent.endPrompt();
+      if (when === "late start") yield* agent.send(launch);
+      if (when === "pending") yield* agent.send({ ...launch, status: "pending" });
+      if (when === "during") {
+        yield* agent.session.startTurn(agent.turn(2));
+        yield* agent.settle;
+        yield* agent.say("The result ");
+      }
+      yield* agent.send(progress);
+      yield* agent.send(finish);
+      if (when === "duplicate") yield* agent.send(finish);
+      assert.isEmpty(agent.offers);
+      if (when === "during") {
+        yield* agent.say("is here.");
+        yield* agent.send({
+          ...launch,
+          toolCallId: "next",
+          title: "date",
+          rawInput: { command: "date" },
+          status: "completed",
+        });
+        yield* agent.endPrompt();
+      } else {
+        yield* agent.say("The result is here.");
+        assert.lengthOf(agent.offers, 1);
+        yield* agent.session.startTurn(
+          agent.turn(2, { createdBy: "agent", creationSource: "provider" }),
+        );
+        yield* TestClock.adjust("1 minute");
+        yield* agent.settle;
+      }
+      if (when === "duplicate") {
+        yield* agent.send(finish);
+        assert.lengthOf(agent.offers, 1);
+        yield* agent.send({ ...finish, rawOutput: "ready and done" });
+        yield* agent.settle;
+        assert.lengthOf(agent.offers, 1);
+      }
+      const commands = agent.events.flatMap((event) =>
+        event.type === "turn_item.updated" && event.turnItem.nativeItemRef?.nativeId === "server"
+          ? [event.turnItem]
+          : [],
+      );
+      assert.deepEqual([...new Set(commands.map((item) => item.runId))], ["run-1"]);
+      assert.deepEqual(
+        commands
+          .filter((item) => item.status === "completed")
+          .map((item) => (item.type === "command_execution" ? item.output : item.type)),
+        when === "duplicate" ? ["ready", "ready and done"] : ["ready"],
+      );
+      assert.equal(commands.at(-1)?.status, "completed");
+      assert.deepEqual(messages(agent.items()), ["Started.", "The result is here."]);
+      assert.equal(
+        agent.items().filter((i) => i.type === "command_execution").length,
+        when === "during" ? 2 : 1,
+      );
+      assert.isFalse(yield* agent.session.hasPendingBackgroundWork!);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect.each(["end only", "usage only", "reply"] as const)(
+  "a queued prompt supersedes a command end only when it has no reply (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const hasReply = scenario === "reply";
+      const agent = yield* openAgent({
+        flavor: {
+          enablePostSettleContinuation: true,
+          isBackgroundCommand: (tool) => tool.kind === "execute" && tool.status === "inProgress",
+          wakeOnBackgroundCommandEnd: true,
+          replyEndsWithUsageUpdate: true,
+          deferFinalizeForBackgroundWork: true,
+        },
+      });
+      yield* agent.session.startTurn(agent.turn(1));
+      yield* agent.settle;
+      yield* agent.send({
+        sessionUpdate: "tool_call",
+        toolCallId: "build",
+        title: "Build",
+        kind: "execute",
+        status: "in_progress",
+      });
+      yield* agent.say("Started.");
+      yield* agent.endPrompt();
+      yield* agent.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "build",
+        status: "completed",
+      });
+      if (hasReply) yield* agent.say("Built.");
+      if (scenario !== "end only")
+        yield* agent.send({ sessionUpdate: "usage_update", used: 1, size: 100 });
+      assert.lengthOf(agent.offers, 1);
+      yield* agent.session.startTurn(agent.turn(2));
+      yield* agent.settle;
+      yield* agent.say("Other answer.");
+      yield* agent.endPrompt();
+      assert.equal(yield* agent.session.hasPendingBackgroundWork!, hasReply);
+      // Even a continuation dispatched before the prompt should end immediately if empty.
+      yield* agent.session.startTurn(
+        agent.turn(3, { createdBy: "agent", creationSource: "provider" }),
+      );
+      if (hasReply) yield* TestClock.adjust("1 minute");
+      yield* agent.settle;
+      assert.lengthOf(
+        agent.events.filter((event) => event.type === "turn.terminal"),
+        3,
+      );
+      assert.deepEqual(messages(agent.items()), [
+        "Started.",
+        "Other answer.",
+        ...(hasReply ? ["Built."] : []),
+      ]);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
 );

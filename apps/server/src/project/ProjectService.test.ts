@@ -1,11 +1,14 @@
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { CommandId, type Project, ProjectId, ProviderInstanceId } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
 import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -23,6 +26,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "./ProjectFaviconResolver.ts";
+import { projectMutationFailureMessage } from "./ProjectMutation.ts";
 import * as ProjectService from "./ProjectService.ts";
 import * as RepositoryIdentityResolver from "./RepositoryIdentityResolver.ts";
 
@@ -730,6 +734,37 @@ it.effect("invalidates workspace-derived metadata when a project moves", () =>
       );
     }).pipe(Effect.provide(layerTestFor(layerVersionedMetadata)));
   }),
+);
+
+it.effect("a Mac folder that can be inspected but not opened is not saved as a project", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const folder = yield* fs.makeTempDirectoryScoped();
+    const denied = PlatformError.systemError({
+      _tag: "PermissionDenied",
+      module: "FileSystem",
+      method: "open",
+      pathOrDescriptor: folder,
+    });
+    const paths = yield* WorkspacePaths.make.pipe(
+      Effect.provideService(HostProcess.Platform, "darwin"),
+      Effect.provideService(FileSystem.FileSystem, { ...fs, open: () => Effect.fail(denied) }),
+    );
+    const service = yield* ProjectService.make.pipe(
+      Effect.provideService(WorkspacePaths.WorkspacePaths, paths),
+    );
+    const input = {
+      commandId: CommandId.make("command:protected"),
+      projectId: ProjectId.make("project:protected"),
+      workspaceRoot: folder,
+      title: "Protected",
+      createWorkspaceRootIfMissing: true,
+    };
+    const failure = yield* service.create(input).pipe(Effect.flip);
+    assert.include(projectMutationFailureMessage("project.create", failure), "allowed to read");
+    assert.isTrue(Option.isNone(yield* service.getById(input.projectId)));
+    assert.isTrue(Option.isNone(yield* service.getByWorkspaceRoot(folder)));
+  }).pipe(Effect.provide(Layer.merge(layerProjectServiceDependencies, NodeServices.layer))),
 );
 
 it.effect("serializes two projects claiming the same workspace root", () =>

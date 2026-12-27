@@ -14,6 +14,7 @@ const baseState: ThreadActionMenuState = {
   hasProject: true,
   isPinned: false,
   isSettled: false,
+  isOnSettledShelf: false,
   autoSettleEnabled: true,
   isSnoozed: false,
   isMuted: false,
@@ -43,6 +44,18 @@ function allIds(state: ThreadActionMenuState): string[] {
 }
 
 describe("buildThreadActionMenuItems", () => {
+  it("explains why a settled chat cannot be marked unread", () => {
+    const mark = (isSettled: boolean) =>
+      buildThreadActionMenuItems({ ...baseState, isSettled, isOnSettledShelf: isSettled }).find(
+        (item) => item.id === "mark-unread",
+      );
+    expect(mark(true)).toMatchObject({
+      disabled: true,
+      sublabel: expect.stringMatching(/un-settle/i),
+    });
+    expect(mark(false)?.disabled).toBeFalsy();
+  });
+
   it("offers to message the subagents only while there are some to message", () => {
     expect(ids(baseState)).not.toContain("message-subagents");
     expect(ids({ ...baseState, canMessageSubagents: true })).toContain("message-subagents");
@@ -56,6 +69,7 @@ describe("buildThreadActionMenuItems", () => {
         canOperate: false,
         isPinned: reversed,
         isSettled: reversed,
+        isOnSettledShelf: reversed,
         isSnoozed: reversed,
         isMuted: reversed,
       });
@@ -67,6 +81,7 @@ describe("buildThreadActionMenuItems", () => {
             "unmute-notifications",
             "rename",
             "regenerate-title",
+            "mark-unread",
             "auto-settle",
             "archive",
             "delete",

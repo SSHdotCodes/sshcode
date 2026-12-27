@@ -7,6 +7,7 @@ import type {
   UserInputQuestion,
 } from "@t3tools/contracts";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
+import { toolTitleWithDetail } from "@t3tools/shared/toolActivity";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
@@ -16,7 +17,10 @@ import * as EffectAcpErrors from "effect-acp/errors";
 import * as AcpWireSchema from "effect-acp/schema-v1";
 
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
-import { acpToolCallDiffPatch } from "@t3tools/provider-acp/server/adapter";
+import {
+  acpToolCallDiffPatch,
+  type AcpAdapterV2Flavor,
+} from "@t3tools/provider-acp/server/adapter";
 import { acpPromptFailure, acpRequestErrorMessage } from "@t3tools/provider-acp/server/failure";
 import type { AcpToolCallState } from "@t3tools/provider-acp/server/runtimeModel";
 
@@ -489,6 +493,41 @@ export function makeAntigravityReadRepair() {
   };
 }
 
+/** Carries a whole plan past the limits on tool data, which would cut a long one. */
+const WRITTEN_PLAN_META = "sshcode/writtenPlan";
+const WRITTEN_PLAN_LIMIT = 200_000;
+
+/** agy asks for an answer to a document it writes, most of all its `/plan`, in the file's metadata. */
+const asksForApproval = (rawInput: unknown) =>
+  Predicate.isObject(rawInput) &&
+  Predicate.isObject(rawInput.ArtifactMetadata) &&
+  rawInput.ArtifactMetadata.RequestFeedback === true;
+
+function writtenPlan(
+  update: Extract<
+    EffectAcpSchema.SessionUpdate,
+    { readonly sessionUpdate: "tool_call" | "tool_call_update" }
+  >,
+): string | undefined {
+  if (update.status !== "completed" || !asksForApproval(update.rawInput)) return undefined;
+  const diff = update.content?.find((entry) => entry.type === "diff");
+  const text: unknown = diff !== undefined && "newText" in diff ? diff.newText : undefined;
+  return typeof text === "string" ? text.slice(0, WRITTEN_PLAN_LIMIT) : undefined;
+}
+
+/**
+ * The plan of agy's `/plan`, which it writes to a file in a folder of its own and is told not to
+ * repeat in its reply.
+ */
+export const antigravityPlanFile: NonNullable<AcpAdapterV2Flavor["planFile"]> = (toolCall) => {
+  if (toolCall.kind !== "edit" || !asksForApproval(toolCall.data.rawInput)) return undefined;
+  const { meta } = toolCall.data;
+  const markdown = Predicate.isObject(meta) ? meta[WRITTEN_PLAN_META] : undefined;
+  if (typeof markdown === "string") return { markdown };
+  // Written without telling its text: the file's own row then shows it.
+  return toolCall.status === "completed" ? undefined : {};
+};
+
 export function normalizeAntigravitySessionUpdate(
   notification: EffectAcpSchema.SessionNotification,
 ): EffectAcpSchema.SessionNotification {
@@ -507,7 +546,12 @@ export function normalizeAntigravitySessionUpdate(
     );
     return decoded === undefined ? [] : [decoded];
   });
-  const meta = sanitizeAntigravityToolPayload(update._meta);
+  const sanitizedMeta = sanitizeAntigravityToolPayload(update._meta);
+  const plan = writtenPlan(update);
+  const meta =
+    plan === undefined
+      ? sanitizedMeta
+      : { ...(Predicate.isObject(sanitizedMeta) ? sanitizedMeta : {}), [WRITTEN_PLAN_META]: plan };
   return {
     ...notification,
     update: {
@@ -520,7 +564,7 @@ export function normalizeAntigravitySessionUpdate(
         ? { rawOutput: sanitizeAntigravityToolPayload(update.rawOutput) }
         : {}),
       ...(update.content !== undefined ? { content: content ?? [] } : {}),
-      ...(update._meta !== undefined ? { _meta: isToolCallMeta(meta) ? meta : null } : {}),
+      ...(meta !== undefined ? { _meta: isToolCallMeta(meta) ? meta : null } : {}),
     },
   };
 }
@@ -642,6 +686,28 @@ function antigravityOrchestrationToolTitle(
     if (typeof input?.CronExpression === "string") return "Schedule recurring job";
     return "Schedule task";
   }
+  if (/^Run(?:ning)? run_workflow\b/u.test(rawTitle))
+    return toolTitleWithDetail("Workflow", input?.Description);
+  if (/^Run(?:ning)? define_subagent\b/u.test(rawTitle))
+    return toolTitleWithDetail("Define subagent", input?.Name);
+  if (/^Run(?:ning)? ask_question\b/u.test(rawTitle)) return "Asked a question";
+  if (/^Run(?:ning)? send_message\b/u.test(rawTitle)) return "Message an agent";
+  if (/^Run(?:ning)? swarm\b/u.test(rawTitle)) {
+    switch (input?.action) {
+      case "status":
+        return "Check the swarm";
+      case "models":
+        return "List models for the swarm";
+      case "model":
+        return toolTitleWithDetail("Change a swarm worker's model", input.name);
+      case "kill":
+        return toolTitleWithDetail("Stop swarm worker", input.name);
+      case "title":
+        return toolTitleWithDetail("Name the swarm", input.title);
+      default:
+        return undefined;
+    }
+  }
   return undefined;
 }
 
@@ -693,6 +759,8 @@ export function normalizeAntigravityToolCall(toolCall: AcpToolCallState): AcpToo
   const sanitizedData = sanitizeAntigravityToolPayload(toolCall.data);
   const data: Record<string, unknown> = Predicate.isObject(sanitizedData) ? sanitizedData : {};
   const kind = toolCall.kind ?? (command !== undefined ? "execute" : undefined);
+  const { meta } = toolCall.data;
+  if (Predicate.isObject(meta) && typeof meta[WRITTEN_PLAN_META] === "string") data.meta = meta;
   if (kind !== undefined) data.kind = kind;
   if (command !== undefined) data.command = command;
   if (cwd !== undefined) data.cwd = cwd;
@@ -793,6 +861,10 @@ export function antigravitySubagentOutput(toolCall: AcpToolCallState): string | 
   return typeof output === "string" && output.trim() ? boundText(output.trim()) : undefined;
 }
 
+/** agy's own title, which `normalizeAntigravityToolCall` keeps when it shows a plainer one. */
+const nativeTitle = (tool: AcpToolCallState) =>
+  (typeof tool.data.title === "string" ? tool.data.title : (tool.title ?? "")).trim();
+
 /** Native metadata survives renamed tools. Older agy versions only supply the title. */
 function swarmTool(tool: AcpToolCallState) {
   const { meta, rawInput } = tool.data;
@@ -803,7 +875,7 @@ function swarmTool(tool: AcpToolCallState) {
   const name =
     swarm?.tool ??
     /^Run(?:ning)? (swarm|post_message|swarm_wait|send_message|manage_subagents|read_board)\??$/u.exec(
-      tool.title?.trim() ?? "",
+      nativeTitle(tool),
     )?.[1];
   if (
     name === undefined ||

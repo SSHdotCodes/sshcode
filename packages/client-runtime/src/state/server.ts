@@ -48,6 +48,7 @@ import { publishSharedSkillsCatalog } from "../providerSkills.ts";
 import { failureMessage } from "../errors/plainFailure.ts";
 import { safeErrorLogAttributes } from "../errors/safeLog.ts";
 import * as Persistence from "../platform/persistence.ts";
+import { savedDigest } from "../platform/savedDigest.ts";
 import { runCachePersistence } from "./cachePersistence.ts";
 import { sameData } from "./sameData.ts";
 import {
@@ -188,6 +189,8 @@ export class ServerUpdateTerminalError extends Schema.TaggedError<ServerUpdateTe
     return `${failed}${why === undefined ? "" : `: ${why}`}. The computer is back on the version before.`;
   }
 }
+
+const isNotRegistered = Schema.is(EnvironmentRegistry.EnvironmentNotRegisteredError);
 
 // Covers the service launcher's 30-minute trial deadline (PREPARED_TIMEOUT_MS)
 // and a final restart of the previous version when the trial rolls back.
@@ -423,6 +426,17 @@ export function resolveServerUpdateProgressResult<E>(
   return Effect.fail(new ServerUpdateProgressIncompleteError({ targetVersion }));
 }
 
+/**
+ * For a feed that must last as long as its computer. Without this one refusal, such as a settings
+ * file that could not be read at that moment, would end it for good, also for every later connection.
+ */
+const askAgainAfterRefusal = (message: string) => ({
+  onExpectedFailure: (cause: Cause.Cause<unknown>) =>
+    Effect.logWarning(message, { cause: Cause.pretty(cause) }),
+  retryExpectedFailureAfter: Duration.seconds(1),
+});
+const LIFECYCLE_FEED = askAgainAfterRefusal("The server refused its status feed.");
+
 const cachedConfigSnapshotEvent = (config: ServerConfig): ServerConfigStreamEvent => ({
   version: 1,
   type: "snapshot",
@@ -436,6 +450,13 @@ export interface ServerConfigSubscriptionOptions {
   readonly usageLimitsCommand?: boolean;
   readonly compactProviders?: boolean;
 }
+
+/** Caches that persist a boot digest need the one from this exact projection. */
+export type SaveServerConfig = (
+  environmentId: EnvironmentId,
+  config: ServerConfig,
+  digest?: string,
+) => Effect.Effect<void, Persistence.ConnectionPersistenceError>;
 
 export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConfigState.make")(
   function* (subscription: ServerConfigSubscriptionOptions) {
@@ -461,32 +482,20 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
         return { config, latestEvent: cachedConfigSnapshotEvent(config), source: "cache" as const };
       }),
     );
-    const persistence = yield* Queue.sliding<ServerConfig>(1);
-    const pendingPersistence = yield* Ref.make<Option.Option<ServerConfig>>(Option.none());
+    const saveConfig: SaveServerConfig = cache.saveServerConfig;
+    type Write = {
+      readonly save: ReturnType<SaveServerConfig>;
+      readonly digest: string | undefined;
+    };
+    const persistence = yield* Queue.sliding<Write>(1);
+    const pendingPersistence = yield* Ref.make<Option.Option<Write>>(Option.none());
+    let configDigest: string | undefined;
     // The session saves a digest as soon as it arrives, up to ten seconds before the settings it
     // stands for are written. An app closed in between would claim settings it never saved and
     // keep showing the old ones, so the saved digest is taken back until they are.
     const cursors = yield* Persistence.BootSyncCursorStore;
-    let withheldDigest: string | undefined;
-    const withholdDigest = Effect.suspend(() => {
-      const digest = cursors.readSync(environmentId)?.serverConfigDigest;
-      if (!digest) return Effect.void;
-      withheldDigest = digest;
-      return cursors.save(environmentId, { serverConfigDigest: "" });
-    });
-    const releaseDigest = Effect.suspend(() => {
-      const digest = withheldDigest;
-      withheldDigest = undefined;
-      // Anything else was saved since, or forgotten with the computer.
-      return digest === undefined || cursors.readSync(environmentId)?.serverConfigDigest !== ""
-        ? Effect.void
-        : cursors.save(environmentId, { serverConfigDigest: digest });
-    });
-
-    const persist = Effect.fn("EnvironmentServerConfigState.persist")(function* (
-      config: ServerConfig,
-    ) {
-      return yield* cache.saveServerConfig(environmentId, withoutEnvironmentThemes(config)).pipe(
+    const persist = Effect.fn("EnvironmentServerConfigState.persist")(function* (write: Write) {
+      return yield* write.save.pipe(
         Effect.as(true),
         Effect.catch((error) =>
           Effect.logWarning("Could not persist cached server configuration.").pipe(
@@ -501,17 +510,20 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
     });
 
     const persistPending = Effect.fn("EnvironmentServerConfigState.persistPending")(function* (
-      config: ServerConfig,
+      write: Write,
     ) {
-      if (supervisor.isRemoved?.() === true || !(yield* persist(config))) {
+      if (supervisor.isRemoved?.() === true || !(yield* persist(write))) {
         return;
       }
       const settled = yield* Ref.modify(pendingPersistence, (pending) =>
-        Option.isSome(pending) && pending.value === config
+        Option.isSome(pending) && pending.value === write
           ? [true, Option.none()]
           : [false, pending],
       );
-      if (settled) yield* releaseDigest;
+      // Another session may have saved a different digest or removed the computer.
+      if (settled && write.digest && cursors.readSync(environmentId)?.serverConfigDigest === "") {
+        yield* cursors.save(environmentId, { serverConfigDigest: write.digest });
+      }
     });
 
     yield* Effect.addFinalizer(() =>
@@ -527,13 +539,17 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
 
     yield* runCachePersistence(persistence, persistPending).pipe(Effect.forkScoped);
 
-    yield* subscribe(WS_METHODS.subscribeServerConfig, {
-      ...(subscription.environmentThemes === true ? { environmentThemes: true } : {}),
-      ...(subscription.chatTabs === true ? { chatTabs: true } : {}),
-      ...(subscription.usageLimitSources === true ? { usageLimitSources: true } : {}),
-      ...(subscription.usageLimitsCommand === true ? { usageLimitsCommand: true } : {}),
-      ...(subscription.compactProviders === true ? { compactProviders: true } : {}),
-    }).pipe(
+    yield* subscribe(
+      WS_METHODS.subscribeServerConfig,
+      {
+        ...(subscription.environmentThemes === true ? { environmentThemes: true } : {}),
+        ...(subscription.chatTabs === true ? { chatTabs: true } : {}),
+        ...(subscription.usageLimitSources === true ? { usageLimitSources: true } : {}),
+        ...(subscription.usageLimitsCommand === true ? { usageLimitsCommand: true } : {}),
+        ...(subscription.compactProviders === true ? { compactProviders: true } : {}),
+      },
+      askAgainAfterRefusal("The server refused its settings feed."),
+    ).pipe(
       Stream.runForEach((event) =>
         Effect.gen(function* () {
           const next = applyServerConfigProjection(yield* SubscriptionRef.get(state), event);
@@ -544,13 +560,31 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
           // Still give an earlier pending or failed write its usual retry.
           const liveOnly =
             event.type === "environmentThemesUpdated" || event.type === "usageLimitSourcesUpdated";
-          const save = !liveOnly || Option.isSome(yield* Ref.get(pendingPersistence));
-          if (save) {
-            yield* Ref.set(pendingPersistence, Option.some(next.value.config));
-            yield* withholdDigest;
+          if (!liveOnly && event.type !== "chatTabsUpdated") {
+            configDigest =
+              "configDigest" in event && typeof event.configDigest === "string"
+                ? savedDigest(event.configDigest)
+                : undefined;
+          }
+          // The session may already have received a newer digest by the time the queue drains.
+          const write = liveOnly
+            ? Option.getOrUndefined(yield* Ref.get(pendingPersistence))
+            : {
+                digest: configDigest,
+                save: saveConfig(
+                  environmentId,
+                  withoutEnvironmentThemes(next.value.config),
+                  configDigest,
+                ),
+              };
+          if (write && !liveOnly) {
+            yield* Ref.set(pendingPersistence, Option.some(write));
+            if (cursors.readSync(environmentId)?.serverConfigDigest) {
+              yield* cursors.save(environmentId, { serverConfigDigest: "" });
+            }
           }
           yield* SubscriptionRef.set(state, next);
-          if (save) yield* Queue.offer(persistence, next.value.config);
+          if (write) yield* Queue.offer(persistence, write);
         }),
       ),
       Effect.forkScoped,
@@ -591,6 +625,7 @@ export interface EnvironmentServerWelcomeState {
 
 interface EnvironmentServerLifecycleState extends EnvironmentServerWelcomeState {
   readonly legacyThreadMigration: Option.Option<ServerLifecycleLegacyThreadMigrationPayload>;
+  readonly legacyThreadMigrationSession: RpcSession | null;
 }
 
 const EMPTY_SERVER_LIFECYCLE_STATE: EnvironmentServerLifecycleState = {
@@ -598,6 +633,7 @@ const EMPTY_SERVER_LIFECYCLE_STATE: EnvironmentServerLifecycleState = {
   welcomeSession: null,
   welcome: null,
   legacyThreadMigration: Option.none(),
+  legacyThreadMigrationSession: null,
 };
 
 export function applyServerWelcomeEvent(
@@ -634,10 +670,16 @@ function applyServerLifecycleEvent(
         welcome: event.payload as ServerLifecycleWelcomePayload,
       };
     case "ready":
-      return current;
+      // A server that is moving old chats says so before it is ready. After a restart that
+      // finished them it says nothing, so what the one before said is over.
+      return current.legacyThreadMigrationSession === session ||
+        Option.isNone(current.legacyThreadMigration)
+        ? current
+        : { ...current, legacyThreadMigration: Option.none() };
     case "legacyThreadMigration":
       return {
         ...current,
+        legacyThreadMigrationSession: session,
         legacyThreadMigration: Option.some(
           event.payload as ServerLifecycleLegacyThreadMigrationPayload,
         ),
@@ -704,6 +746,7 @@ export const makeEnvironmentServerWelcomeState = Effect.fn("EnvironmentServerLif
         );
         return {};
       }),
+      LIFECYCLE_FEED,
     ).pipe(
       Stream.runForEach(([session, event]) =>
         updateWithCurrentSession((current, currentSession) =>
@@ -1003,6 +1046,17 @@ export function createServerEnvironmentAtoms<R, E>(
           ),
         );
 
+        // A computer that is removed meanwhile never reports back here.
+        const removed = SubscriptionRef.changes(environmentRegistry.entries).pipe(
+          Stream.filter((entries) => !entries.has(target.environmentId)),
+          Stream.runHead,
+          Effect.andThen(
+            new EnvironmentRegistry.EnvironmentNotRegisteredError({
+              environmentId: target.environmentId,
+            }),
+          ),
+        );
+
         // The update restart is intentional and the server stays unreachable
         // for the whole restart, so hold the retry cadence flat instead of
         // letting the supervisor climb its backoff ladder.
@@ -1014,11 +1068,15 @@ export function createServerEnvironmentAtoms<R, E>(
         if (result.method === "desktop-app" && desktopCommitLostTransport) {
           yield* Deferred.await(desktopReconnected).pipe(
             Effect.timeout(SERVER_UPDATE_RESUME_TIMEOUT),
+            Effect.raceFirst(removed),
           );
         }
 
         const waitForReady = environmentRegistry
-          .followStream(target.environmentId, subscribe(WS_METHODS.subscribeServerLifecycle, {}))
+          .followStream(
+            target.environmentId,
+            subscribe(WS_METHODS.subscribeServerLifecycle, {}, LIFECYCLE_FEED),
+          )
           .pipe(
             Stream.filter(
               (event): event is ServerLifecycleStreamReadyEvent =>
@@ -1041,9 +1099,9 @@ export function createServerEnvironmentAtoms<R, E>(
           ),
         );
         const desktopUpdateToken = result.desktopUpdateToken;
-        const resumed =
+        const resumed = yield* (
           result.method === "desktop-app" && desktopUpdateToken !== undefined
-            ? yield* waitForDesktopUpdateTarget(
+            ? waitForDesktopUpdateTarget(
                 result.targetVersion,
                 nextReady,
                 runDesktopCommitWithReconnectObserver(
@@ -1058,7 +1116,8 @@ export function createServerEnvironmentAtoms<R, E>(
                     .pipe(Effect.asVoid),
                 ),
               )
-            : yield* nextReady;
+            : nextReady
+        ).pipe(Effect.raceFirst(removed));
         yield* validateServerUpdateReadyEvent(result, resumed);
 
         atomRegistry.set(stateAtom, IDLE_SERVER_UPDATE_STATE);
@@ -1069,7 +1128,8 @@ export function createServerEnvironmentAtoms<R, E>(
             if (Exit.isSuccess(exit)) {
               return;
             }
-            if (Cause.hasInterruptsOnly(exit.cause)) {
+            const error = Cause.squash(exit.cause);
+            if (Cause.hasInterruptsOnly(exit.cause) || isNotRegistered(error)) {
               atomRegistry.set(stateAtom, IDLE_SERVER_UPDATE_STATE);
               return;
             }
@@ -1078,7 +1138,7 @@ export function createServerEnvironmentAtoms<R, E>(
               stage: currentStage,
               fromVersion,
               targetVersion,
-              message: serverUpdateFailureMessage(Cause.squash(exit.cause)),
+              message: serverUpdateFailureMessage(error),
             });
           }),
         ),
@@ -1568,10 +1628,23 @@ export function createServerEnvironmentAtoms<R, E>(
           ),
         ),
     }),
+    wrapped: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:server:wrapped",
+      staleTimeMs: 5 * 60_000,
+      revalidateOnRemount: true,
+      revalidateOnReconnect: "stale",
+      execute: (input: EnvironmentRpcInput<typeof WS_METHODS.wrappedRead>) =>
+        Effect.flatMap(AtomRegistry.AtomRegistry, (registry) =>
+          requestGuarded(WS_METHODS.wrappedRead, input).pipe(
+            provideRpcPermissions(runtime, registry),
+          ),
+        ),
+    }),
     // A cold transcript scan is measured in seconds, so keep the result around
     // long enough that switching windows or re-rendering does not rescan.
     // Slow sources answer from cache first: that summary stays on screen, with
-    // the query waiting, until one `awaitRefresh` request replaces it.
+    // the query waiting, until one `awaitRefresh` request replaces it. Once a
+    // client has a value, skip the round trip to get another provisional one.
     threadUsage: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:thread-usage",
       tag: WS_METHODS.serverGetThreadUsage,
@@ -1581,8 +1654,11 @@ export function createServerEnvironmentAtoms<R, E>(
       // Matches how long the server keeps one corpus: asking sooner only repeats it.
       refreshIntervalMs: 180_000,
       refreshTrigger: ({ environmentId }) => usageScanSettingsAtom(environmentId),
-      execute: (input, emit) =>
-        request(WS_METHODS.serverGetThreadUsage, input).pipe(
+      execute: (input, emit, previous) =>
+        (Option.isSome(previous)
+          ? Effect.succeed({ ...previous.value, refreshing: true as const })
+          : request(WS_METHODS.serverGetThreadUsage, input)
+        ).pipe(
           Effect.flatMap((usage) => {
             const { refreshing, ...cached } = usage;
             return refreshing === true
@@ -1629,10 +1705,13 @@ export function createServerEnvironmentAtoms<R, E>(
       revalidateOnRemount: true,
       revalidateOnReconnect: "stale",
       refreshTrigger: ({ environmentId }) => usageScanSettingsAtom(environmentId),
-      execute: (input, emit) =>
-        request(WS_METHODS.serverGetUsageSummary, input).pipe(
+      execute: (input, emit, previous) =>
+        (Option.isSome(previous)
+          ? Effect.succeed(previous.value)
+          : request(WS_METHODS.serverGetUsageSummary, input)
+        ).pipe(
           Effect.flatMap((summary) =>
-            summary.sources.some((source) => source.refreshing === true)
+            Option.isSome(previous) || summary.sources.some((source) => source.refreshing === true)
               ? emit(summary).pipe(
                   Effect.andThen(
                     request(WS_METHODS.serverGetUsageSummary, { ...input, awaitRefresh: true }),

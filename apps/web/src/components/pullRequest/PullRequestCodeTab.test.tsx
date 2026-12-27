@@ -13,20 +13,30 @@ import type { CodeViewDiffItem } from "@pierre/diffs/react";
 import { act, cloneElement, useEffect, type ReactElement, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import { environmentRpcKey } from "@t3tools/client-runtime/state/runtime";
 
+type Page = { data: unknown; error: string | null; isPending: boolean };
 /** The host: its answer per page, and what a page read again gives once the host has answered. */
 const host = vi.hoisted(() => ({
-  pages: new Map<string | null, { data: unknown; error: string | null; isPending: boolean }>(),
+  pages: new Map<string | null, Page>(),
+  cached: new Map<string, Page>(),
+  reuse: false,
   asked: [] as Array<string | null>,
   /** The commit that a file ticked now is ticked at. */
   tickedAt: undefined as string | undefined,
+  viewed: null as string[] | null,
+  reveal: null as { path: string; nonce: number } | null,
   /** Says that a tick was refused. */
   revert: (_files: Array<{ path: string; viewed: boolean }>) => {},
   redraw: () => {},
 }));
 vi.mock("~/state/query", () => ({
-  useEnvironmentQuery: (cursor: string | null) => {
-    const page = host.pages.get(cursor) ?? { data: null, error: null, isPending: true };
+  useEnvironmentQuery: (target: { environmentId: EnvironmentId; input: { cursor?: string } }) => {
+    const cursor = target.input.cursor ?? null;
+    const key = environmentRpcKey(target);
+    const page = (host.reuse ? host.cached.get(key) : undefined) ??
+      host.pages.get(cursor) ?? { data: null, error: null, isPending: true };
+    host.cached.set(key, page);
     return { ...page, isSuccess: page.data !== null, refresh: refreshOf(cursor) };
   },
 }));
@@ -49,7 +59,7 @@ function refreshOf(cursor: string | null) {
 }
 vi.mock("~/state/pullRequests", () => ({
   pullRequestEnvironment: {
-    diff: ({ input }: { input: { cursor?: string } }) => input.cursor ?? null,
+    diff: (target: unknown) => target,
   },
 }));
 vi.mock("~/state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
@@ -65,11 +75,24 @@ vi.mock("./usePullRequestFilesViewed", () => {
     usePullRequestFilesViewed: (options: { headSha?: string; onReverted: typeof host.revert }) => {
       host.tickedAt = options.headSha;
       host.revert = options.onReverted;
-      return view;
+      const viewed = host.viewed;
+      return viewed === null
+        ? view
+        : {
+            ...view,
+            enabled: true,
+            viewedCount: viewed.length,
+            isViewed: (path: string) => viewed.includes(path),
+            error: null,
+          };
     },
   };
 });
-vi.mock("../diffs/DiffFileTree", () => ({ DiffFileTree: () => null }));
+vi.mock("../diffs/DiffFileTree", () => ({
+  DiffFileTree: ({ entries }: { entries: { path: string }[] }) => (
+    <nav>{entries.map((entry) => entry.path).join(",")}</nav>
+  ),
+}));
 vi.mock("../ui/tooltip", () => ({
   Tooltip: ({ children }: { children: ReactNode }) => children,
   TooltipTrigger: (props: { children?: ReactNode; render?: ReactElement }) =>
@@ -213,6 +236,7 @@ host.redraw = () =>
       onSelectedCommitChange={noop}
       onPlaceRestored={restored}
       onRefresh={noop}
+      revealRequest={host.reveal}
       refreshToken={refreshToken}
     />,
   );
@@ -267,7 +291,11 @@ beforeEach(async () => {
       disconnect() {}
     },
   );
+  host.viewed = null;
+  host.reveal = null;
   host.pages.clear();
+  host.cached.clear();
+  host.reuse = false;
   host.asked.length = 0;
   scrolled.length = 0;
   restored.mockClear();
@@ -315,6 +343,49 @@ it("keeps the diff on screen while it is read again, and when that fails", async
   expect(host.asked).toEqual([null, null]);
 });
 
+it("does not reuse the last commit's cached pages when reopening after a push", async () => {
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  head = "second";
+  host.reuse = true;
+  answer(null, patch("new-first.ts", 1, "first"), "2");
+  answer("2", patch("new-last.ts", 1, "last"));
+  await draw();
+  await readOn();
+  expect(files()).toEqual(["new-first.ts", "new-last.ts"]);
+  expect(host.tickedAt).toBe("second");
+});
+
+it("checks the first page before using a new last page after a push", async () => {
+  head = "second";
+  answer("3", patch("new-last.ts", 1, "third page after push"));
+  await draw();
+  expect(files()).toEqual(["a.ts", "b.ts", "c.ts"]);
+  expect(host.tickedAt).toBe("first");
+  expect(host.asked).toEqual([null]);
+  answer(null, patch("new-first.ts", 1, "first page after push"));
+  await draw();
+  expect(files()).toEqual(["new-first.ts"]);
+  expect(host.tickedAt).toBe("second");
+});
+
+it("starts over if another push lands while checking the second page", async () => {
+  head = "second";
+  await draw();
+  answer(null, patch("a.ts", 1, "one"), "2");
+  await draw();
+  expect(host.asked).toEqual([null, "2"]);
+  head = "third";
+  answer("2", patch("second.ts", 1, "second push"), "3");
+  await draw();
+  expect(host.asked).toEqual([null, "2", null]);
+  expect(host.tickedAt).toBe("first");
+  answer(null, patch("third.ts", 1, "third push"));
+  await draw();
+  expect(files()).toEqual(["third.ts"]);
+  expect(host.tickedAt).toBe("third");
+});
+
 it("finds what a push changed on a later page only", async () => {
   head = "second";
   refreshToken = 1;
@@ -339,6 +410,18 @@ it("keeps a file unfolded when a push changes it", async () => {
   answer(null, patch("a.ts", 1, "pushed"), "2");
   await draw();
   expect(folded()).toBe("false");
+});
+
+it("lists an outdated conversation separately even when its old line still exists", async () => {
+  head = "outdated";
+  details.set(head, { ...detailAt(head), reviewThreads: [{ ...conversation, isOutdated: true }] });
+  await draw();
+  expect(container.querySelector("[data-viewer]")?.textContent).not.toContain("Old words");
+  const offDiff = [...container.querySelectorAll("button")].find((button) =>
+    button.textContent?.includes("Conversations not on the current diff"),
+  );
+  await act(async () => offDiff!.click());
+  expect(container.textContent).toContain("Old words");
 });
 
 it("keeps a comment being written when a push changes its file", async () => {
@@ -553,4 +636,112 @@ it("comes back to where its code was left, also when that is on a later page", a
   scrolled.length = 0;
   await reopen();
   expect(scrolled).toEqual([]);
+});
+
+const toggleViewed = () =>
+  act(async () => {
+    container.querySelector<HTMLButtonElement>('[aria-label="Hide viewed files"]')!.click();
+  });
+
+it("filters the tree and diff together and brings a changed file back", async () => {
+  expect(container.querySelector('[aria-label="Hide viewed files"]')).toBeNull();
+  host.viewed = ["a.ts", "c.ts"];
+  await draw();
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[aria-label="Show file tree"]')!.click(),
+  );
+  await toggleViewed();
+  expect(files()).toEqual(["b.ts"]);
+  expect(container.querySelector("nav")?.textContent).toBe("b.ts");
+  expect(container.textContent).toContain("2 / 3");
+  host.viewed = ["a.ts", "b.ts", "c.ts"];
+  await draw();
+  expect(files()).toEqual([]);
+  expect(container.textContent).toContain("All files viewed");
+  host.viewed = ["a.ts", "b.ts"];
+  await draw();
+  expect(files()).toEqual(["c.ts"]);
+  await toggleViewed();
+  expect(files()).toEqual(["a.ts", "b.ts", "c.ts"]);
+});
+
+it("keeps an open comment and reveals a viewed file requested by another tab", async () => {
+  await commentOn("a.ts", 2);
+  await type("Still writing");
+  host.viewed = ["a.ts", "b.ts"];
+  await draw();
+  await toggleViewed();
+  expect(files()).toEqual(["a.ts", "c.ts"]);
+  expect(box()?.value).toBe("Still writing");
+  host.reveal = { path: "b.ts", nonce: 1 };
+  await draw();
+  expect(files()).toContain("b.ts");
+  expect(box()?.value).toBe("Still writing");
+});
+
+it("keeps loading when the first page was all viewed", async () => {
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  host.viewed = ["a.ts"];
+  await draw();
+  await toggleViewed();
+  expect(files()).toEqual([]);
+  expect(container.textContent).not.toContain("All files viewed");
+  await readOn();
+  expect(files()).toEqual(["b.ts"]);
+  await toggleViewed();
+});
+
+it("distinguishes a failed refresh from a failed next page on a partial diff", async () => {
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  await draw();
+  expect(files()).toEqual(["a.ts"]);
+  head = "second";
+  host.pages.delete(null);
+  await draw();
+  host.pages.set(null, { data: null, isPending: false, error: "Rate limited" });
+  await draw();
+  expect(container.textContent).toContain("Rate limited This diff may be out of date.");
+  expect(container.textContent).not.toContain("The rest of this diff could not be loaded.");
+  await press("Try again");
+  expect(host.asked).toEqual([null]);
+  answer(null, patch("new.ts", 1, "pushed"), "2");
+  await draw();
+  expect(files()).toEqual(["new.ts"]);
+  expect(container.textContent).not.toContain("out of date");
+
+  host.pages.set("2", { data: null, isPending: false, error: "Offline" });
+  await readOn();
+  expect(container.textContent).toContain("The rest of this diff could not be loaded.");
+  expect(container.textContent).not.toContain("out of date");
+  await press("Try again");
+  expect(host.asked).toEqual([null, "2"]);
+});
+
+it("warns and retries when a push cannot replace a fully loaded diff", async () => {
+  head = "second";
+  host.pages.delete(null);
+  await draw();
+  host.pages.set(null, { data: null, isPending: false, error: "Rate limited" });
+  await draw();
+  expect(files()).toEqual(["a.ts", "b.ts", "c.ts"]);
+  expect(host.tickedAt).toBe("first");
+  expect(container.textContent).toContain("Rate limited");
+  await press("Try again");
+  expect(host.asked).toEqual([null]);
+  answer(null, patch("new.ts", 1, "pushed"));
+  await draw();
+  expect(files()).toEqual(["new.ts"]);
+  expect(host.tickedAt).toBe("second");
+  expect(container.textContent).not.toContain("Try again");
+});
+
+it("uses a new head's first page already fetched by the guide", async () => {
+  head = "second";
+  answer(null, patch("cached.ts", 1, "already here"));
+  await draw();
+  expect(files()).toEqual(["cached.ts"]);
+  expect(host.tickedAt).toBe("second");
+  expect(host.asked).toEqual([]);
 });

@@ -43,6 +43,7 @@ import {
   projectDomainEventForWire,
   projectStoredEventForWire,
   projectThreadProjectionForWire,
+  projectFullThreadForWire,
 } from "./WireProjection.ts";
 import { threadShellFromProjection } from "./ProjectionStore.ts";
 import { MAX_TOOL_OUTPUT_IMAGES, toolOutputImages } from "@t3tools/shared/toolOutput";
@@ -72,6 +73,51 @@ const base = {
 };
 
 describe("orchestration V2 wire projection", () => {
+  it.live("answers while preparing a full history and projects local and inherited rows once", () =>
+    Effect.gen(function* () {
+      const turnItems = Array.from({ length: 1100 }, (_, index) => ({
+        ...base,
+        id: TurnItemId.make(`tool-${index}`),
+        ordinal: index,
+        type: "command_execution" as const,
+        input: "echo one",
+        output: "one",
+      }));
+      const visibleTurnItems = turnItems.map((item, position) => ({
+        position,
+        sourceThreadId: item.threadId,
+        sourceItemId: item.id,
+        item,
+        visibility: "local" as const,
+      }));
+      const first = visibleTurnItems[0]!;
+      const history = {
+        ...v2Projection,
+        turnItems,
+        visibleTurnItems: [
+          ...visibleTurnItems,
+          {
+            ...first,
+            position: turnItems.length,
+            visibility: "inherited" as const,
+            sourceThreadId: ThreadId.make("parent"),
+            item: { ...first.item, threadId: ThreadId.make("parent"), output: "one", exitCode: 1 },
+          },
+        ],
+      };
+      let answered = false;
+      setImmediate(() => {
+        answered = true;
+      });
+      const wire = yield* projectFullThreadForWire(history);
+      expect(answered).toBe(true);
+      expect(wire).toEqual(projectThreadProjectionForWire(history));
+      expect(wire.turnItems.at(-1)).toBe(wire.visibleTurnItems.at(-2)?.item);
+      expect(wire.visibleTurnItems.at(-1)?.item).toMatchObject({ outputIndicatesFailure: true });
+      expect(wire.visibleTurnItems.at(-1)?.item).not.toHaveProperty("output");
+    }),
+  );
+
   it("shows a historical Antigravity checklist as a snapshot with unfinished steps", () => {
     const item = {
       ...base,

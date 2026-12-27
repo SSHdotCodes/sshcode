@@ -16,6 +16,8 @@ import * as TxRef from "effect/TxRef";
 export interface KeyedCoalescingWorker<K, V> {
   readonly enqueue: (key: K, value: V) => Effect.Effect<void>;
   readonly drainKey: (key: K) => Effect.Effect<void>;
+  /** Wait for all keys, including work queued while earlier batches finish. */
+  readonly drain: Effect.Effect<void>;
 }
 
 interface KeyedCoalescingWorkerState<K, V> {
@@ -124,5 +126,14 @@ export const makeKeyedCoalescingWorker = <K, V, E, R>(options: {
         Effect.tx,
       );
 
-    return { enqueue, drainKey } satisfies KeyedCoalescingWorker<K, V>;
+    const drain = TxRef.get(stateRef).pipe(
+      Effect.flatMap((state) =>
+        state.latestByKey.size || state.queuedKeys.size || state.activeKeys.size
+          ? Effect.txRetry
+          : Effect.void,
+      ),
+      Effect.tx,
+    );
+
+    return { enqueue, drainKey, drain } satisfies KeyedCoalescingWorker<K, V>;
   });

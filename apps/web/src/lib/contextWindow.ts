@@ -1,10 +1,10 @@
 import type {
-  OrchestrationV2ProviderTurn,
   OrchestrationV2ProviderTurnTokenUsage,
   OrchestrationV2ProviderThread,
   OrchestrationV2TurnItem,
   ThreadTokenUsageSnapshot,
 } from "@t3tools/contracts";
+import { contextUsageFilter, type ContextHistory } from "@t3tools/shared/orchestrationV2Timeline";
 import * as DateTime from "effect/DateTime";
 
 function asFiniteNumber(value: unknown): number | null {
@@ -24,33 +24,17 @@ export type ContextWindowSnapshot = NullableContextWindowUsage & {
   readonly updatedAt: string;
 };
 
-/**
- * Newest report by timestamp among the active provider thread's turns, since a provider switch leaves
- * the previous provider's report behind. Without an active provider thread, every turn is a candidate.
- */
-export function latestProviderTurnTokenUsage(
-  turns: ReadonlyArray<Pick<OrchestrationV2ProviderTurn, "providerThreadId" | "tokenUsage">>,
-  providerThread?: Pick<OrchestrationV2ProviderThread, "id"> | null,
-): OrchestrationV2ProviderTurnTokenUsage | null {
-  let latest: OrchestrationV2ProviderTurnTokenUsage | null = null;
-  for (const { providerThreadId, tokenUsage } of turns) {
-    if (tokenUsage === undefined) continue;
-    if (providerThread != null && providerThreadId !== providerThread.id) continue;
-    // Ties go to the later entry, since live upserts append.
-    if (latest === null || Date.parse(tokenUsage.updatedAt) >= Date.parse(latest.updatedAt)) {
-      latest = tokenUsage;
-    }
-  }
-  return latest;
-}
-
 /** Prefers the provider's live usage report (#8144); falls back to the last compaction item. */
 export function deriveLatestContextWindowSnapshot(
   entries: ReadonlyArray<{
     readonly item: OrchestrationV2TurnItem;
   }>,
   liveUsage?: OrchestrationV2ProviderTurnTokenUsage | null,
-  providerThread?: Pick<OrchestrationV2ProviderThread, "id" | "contextUsage" | "updatedAt"> | null,
+  providerThread?:
+    | (Pick<OrchestrationV2ProviderThread, "id" | "contextUsage" | "updatedAt"> &
+        Partial<Pick<OrchestrationV2ProviderThread, "nativeThreadRef">>)
+    | null,
+  history?: ContextHistory,
 ): ContextWindowSnapshot | null {
   if (liveUsage != null) {
     const usedTokens = Math.max(0, liveUsage.usedTokens);
@@ -119,39 +103,28 @@ export function deriveLatestContextWindowSnapshot(
       updatedAt: DateTime.formatIso(providerUsageUpdatedAt),
     };
   }
+  let current: ReturnType<typeof contextUsageFilter> | undefined;
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index];
     if (!entry || entry.item.type !== "compaction") {
       continue;
     }
     const payload = entry.item;
-    // A retired provider thread's compaction says nothing about the active conversation.
-    if (
-      providerThread != null &&
-      payload.providerThreadId != null &&
-      payload.providerThreadId !== providerThread.id
-    ) {
-      continue;
-    }
     const usedTokens = asFiniteNumber(payload.afterTokenCount);
     if (usedTokens === null || usedTokens < 0) {
       continue;
     }
 
-    const maxTokens = null;
-    const usedPercentage =
-      maxTokens !== null && maxTokens > 0 ? Math.min(100, (usedTokens / maxTokens) * 100) : null;
-    const remainingTokens =
-      maxTokens !== null ? Math.max(0, Math.round(maxTokens - usedTokens)) : null;
-    const remainingPercentage = usedPercentage !== null ? Math.max(0, 100 - usedPercentage) : null;
+    current ??= contextUsageFilter(providerThread, history);
+    if (!current(payload)) continue;
 
     return {
       usedTokens,
       totalProcessedTokens: asFiniteNumber(payload.beforeTokenCount),
-      maxTokens,
-      remainingTokens,
-      usedPercentage,
-      remainingPercentage,
+      maxTokens: null,
+      remainingTokens: null,
+      usedPercentage: null,
+      remainingPercentage: null,
       inputTokens: null,
       cachedInputTokens: null,
       outputTokens: null,

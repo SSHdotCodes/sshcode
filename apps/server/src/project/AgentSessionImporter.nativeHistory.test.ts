@@ -34,6 +34,7 @@ const makeHarness = Effect.fnUntraced(function* () {
   let historyOrigin: "v1_import" | undefined;
   let hasRun = false;
   let failRead = true;
+  let onlyResumes = false;
   let beforeRead = Effect.void;
   let closed = 0;
   const opened: Array<ProviderAdapter.ProviderAdapterV2OpenSessionInput> = [];
@@ -58,6 +59,9 @@ const makeHarness = Effect.fnUntraced(function* () {
         Effect.sync(() => {
           opened.push(input);
           return {
+            providerSession: {
+              capabilities: { threads: { canReadThreadSnapshot: !onlyResumes } },
+            } as ProviderAdapter.ProviderAdapterV2SessionRuntime["providerSession"],
             readThreadSnapshot: ({ providerThread }) =>
               beforeRead.pipe(
                 Effect.andThen(() =>
@@ -81,7 +85,10 @@ const makeHarness = Effect.fnUntraced(function* () {
                       }),
                 ),
               ),
-          } satisfies Pick<ProviderAdapter.ProviderAdapterV2SessionRuntime, "readThreadSnapshot">;
+          } satisfies Pick<
+            ProviderAdapter.ProviderAdapterV2SessionRuntime,
+            "providerSession" | "readThreadSnapshot"
+          >;
         }),
         () =>
           Effect.sync(() => {
@@ -142,6 +149,9 @@ const makeHarness = Effect.fnUntraced(function* () {
     opened,
     written,
     closed: () => closed,
+    setOnlyResumes: (value: boolean) => {
+      onlyResumes = value;
+    },
     allowRead: () => {
       failRead = false;
     },
@@ -188,6 +198,19 @@ it.effect(
         payload: { historyOrigin: "v1_import" },
       });
     }).pipe(Effect.scoped),
+);
+
+it.effect("an agent that only resumes its session leaves the messages to be read later", () =>
+  Effect.gen(function* () {
+    const harness = yield* makeHarness();
+    harness.allowRead();
+    harness.setOnlyResumes(true);
+    expect(yield* harness.load).toBe(0);
+    expect(harness.written).toEqual([]);
+    // An update of the agent taught it to tell them.
+    harness.setOnlyResumes(false);
+    expect(yield* harness.load).toBe(3);
+  }).pipe(Effect.scoped),
 );
 
 it.effect("times out an unanswered native history read and releases its runtime", () =>

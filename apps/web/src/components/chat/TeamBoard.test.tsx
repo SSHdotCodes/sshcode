@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { EnvironmentRpcUnavailableError } from "@t3tools/client-runtime/rpc";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
+import { teamBoardOpens } from "@t3tools/client-runtime/state/team-board";
 import { EnvironmentId, type ScopedThreadRef, ThreadId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -15,11 +17,20 @@ const board = vi.hoisted(() => ({
   posted: [] as string[],
   postIds: [] as string[],
   problem: undefined as string | undefined,
+  delaySummary: false,
+  deliverSummary: () => {},
   finishPost: (_result: AsyncResult.AsyncResult<void, unknown>) => {},
 }));
 
 vi.mock("@tanstack/react-router", () => ({ useNavigate: () => board.navigate }));
 vi.mock("../../state/entities", () => ({ useServerConfig: () => null }));
+vi.mock("../../state/environmentLabels", async () => {
+  const { Atom } = await import("effect/reactivity");
+  return { displayLabelsAtom: Atom.make(new Map([["environment-1", "Orchard"]])) };
+});
+vi.mock("../../hooks/usePrivacyMode", () => ({
+  usePrivacyLabel: () => (_kind: string, _id: string, label: string) => label,
+}));
 vi.mock("../../state/use-atom-command", async () => {
   const { appAtomRegistry } = await import("../../rpc/atomRegistry");
   return {
@@ -59,6 +70,10 @@ vi.mock("../../state/teamBoard", async () => {
         // The server names each repository's members with its posts.
         snapshot: (get, ref, subagents, request) => {
           const snapshot = source.snapshot(get, ref, subagents, request);
+          if (request.kind === "summary" && board.delaySummary) {
+            board.deliverSummary = () => get.setSelf(snapshot);
+            return null;
+          }
           if (
             board.problem !== undefined &&
             (request.kind === "details" || request.kind === "push")
@@ -88,7 +103,7 @@ vi.mock("../../state/teamBoard", async () => {
 });
 
 import { appAtomRegistry, AppAtomRegistryProvider } from "../../rpc/atomRegistry";
-import { teamBoardOpenAtom, type TeamBoardView } from "../../state/teamBoard";
+import { teamBoardEnvironment, teamBoardOpenAtom, type TeamBoardView } from "../../state/teamBoard";
 import { TeamBoardDialog } from "./TeamBoard";
 
 let leads = 0;
@@ -112,6 +127,8 @@ beforeEach(() => {
     value: () => [],
   });
   board.navigate.mockClear();
+  board.delaySummary = false;
+  board.deliverSummary = () => {};
   board.posted.length = 0;
   board.postIds.length = 0;
   const container = document.createElement("div");
@@ -131,7 +148,7 @@ const settle = async () => {
   await act(() => vi.advanceTimersToNextFrame());
 };
 
-async function open(view: TeamBoardView) {
+async function open(view: TeamBoardView | null) {
   appAtomRegistry.set(teamBoardOpenAtom(threadKey(lead)), view);
   await act(() =>
     root.render(
@@ -155,6 +172,15 @@ async function click(element: Element | null | undefined) {
   await act(() => element!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
   await settle();
 }
+
+it("has a live board for the chat menu before anyone opens the dialog", async () => {
+  board.delaySummary = true;
+  await open(null);
+  await act(() => board.deliverSummary());
+  // The menu reads once, synchronously, when the user opens it.
+  expect(teamBoardOpens(appAtomRegistry.get(teamBoardEnvironment.summaryAtom(lead)))).toBe("board");
+  expect(posts()).toBe(0);
+});
 
 it("shows a repository's posts after picking one the chosen subagent does not work in", async () => {
   await open({ kind: "live", taskId: null });
@@ -249,28 +275,48 @@ it("keeps the keyboard in the message box while a message goes out", async () =>
   expect(board.posted).toEqual(["First"]);
 });
 
-it("sends a post without an answer again as the same one, and typed words as a new one", async () => {
-  await open({ kind: "live", taskId: null });
-  const box = find<HTMLTextAreaElement>('[aria-label="Message the team"]')!;
-  const type = (text: string) =>
-    act(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box, text);
-      box.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-  const send = async (answer: AsyncResult.AsyncResult<void, unknown>) => {
-    await act(() =>
-      box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })),
-    );
-    await act(async () => board.finishPost(answer));
-  };
-  await type("Ship it");
-  await send(AsyncResult.failure(Cause.interrupt()));
-  expect(box.value).toBe("Ship it");
-  await send(AsyncResult.success(undefined));
-  expect(box.value).toBe("");
-  await type("Ship it");
-  await send(AsyncResult.success(undefined));
-  const [first, again, later] = board.postIds;
-  expect(again).toBe(first);
-  expect(later).not.toBe(first);
-});
+it.each([
+  { failure: "interrupted", cause: Cause.interrupt() },
+  {
+    failure: "offline",
+    cause: Cause.fail(
+      new EnvironmentRpcUnavailableError({
+        environmentId: EnvironmentId.make("environment-1"),
+        message: "Garden is not connected.",
+      }),
+    ),
+  },
+])(
+  "keeps an $failure post for retry under the same id and names its computer",
+  async ({ cause }) => {
+    await open({ kind: "live", taskId: null });
+    const box = find<HTMLTextAreaElement>('[aria-label="Message the team"]')!;
+    const type = (text: string) =>
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+          box,
+          text,
+        );
+        box.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    const send = async (answer: AsyncResult.AsyncResult<void, unknown>) => {
+      await act(() =>
+        box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })),
+      );
+      await act(async () => board.finishPost(answer));
+    };
+    await type("Ship it");
+    await send(AsyncResult.failure(cause));
+    expect(box.value).toBe("Ship it");
+    expect(document.body.textContent).toContain("Orchard didn’t confirm this post. Try again.");
+    expect(document.body.textContent).not.toContain("is not connected");
+    await send(AsyncResult.success(undefined));
+    expect(box.value).toBe("");
+    expect(document.body.textContent).not.toContain("Try again");
+    await type("Ship it");
+    await send(AsyncResult.success(undefined));
+    const [first, again, later] = board.postIds;
+    expect(again).toBe(first);
+    expect(later).not.toBe(first);
+  },
+);

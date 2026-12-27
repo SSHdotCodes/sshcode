@@ -54,6 +54,8 @@ const testState = vi.hoisted(() => {
     completeProjectFileRead: (value: null) => completeProjectFileRead(value),
     draftStore,
     harnessDefaultsState: vi.fn(),
+    newProjectsRoot: undefined as string | undefined,
+    loadProjectThreadShells: vi.fn(async (): Promise<readonly object[]> => []),
     pickRuntimeMode: vi.fn(),
     updateSettings: vi.fn(),
     get projectFileRead() {
@@ -75,6 +77,8 @@ const testState = vi.hoisted(() => {
         startFromOrigin: false,
       },
     ) {
+      this.newProjectsRoot = undefined;
+      this.loadProjectThreadShells.mockClear();
       storedDraft = nextStoredDraft;
       projectRemoved = false;
       targetSettings = {
@@ -111,7 +115,15 @@ vi.mock("@effect/atom-react", () => ({
               },
             },
           ],
-          ["environment-ssh", { settings: testState.targetSettings }],
+          [
+            "environment-ssh",
+            {
+              environment: { capabilities: {} },
+              shellAppOwnedSubagentOmission: true,
+              newProjectsRoot: testState.newProjectsRoot,
+              settings: testState.targetSettings,
+            },
+          ],
         ]),
 }));
 vi.mock("@t3tools/client-runtime/environment", () => ({
@@ -120,7 +132,7 @@ vi.mock("@t3tools/client-runtime/environment", () => ({
   scopeThreadRef: (environmentId: string, threadId: string) => ({ environmentId, threadId }),
 }));
 vi.mock("@t3tools/client-runtime/state/runtime", () => ({ executeAtomQuery: vi.fn() }));
-vi.mock("@t3tools/shared/projectSettings", () => ({
+vi.mock("@t3tools/shared/projectSettings", async (original) => ({
   // No provider catalog here, so the saved default passes through unchanged.
   resolveNewChatModelSelection: (input: { fallbackSelection: unknown }) =>
     input.fallbackSelection ?? null,
@@ -144,10 +156,8 @@ vi.mock("@t3tools/shared/projectSettings", () => ({
     sources: { defaultModelSelection: "environment", defaultThreadEnvMode: "environment" },
     overrides: {},
   }),
-  // The new-project rule has its own tests in projectSettings.test.ts.
-  resolveNewThreadEnvMode: (input: {
-    projectSettings: { settings: { defaultThreadEnvMode: "local" | "worktree" } };
-  }) => input.projectSettings.settings.defaultThreadEnvMode,
+  resolveNewThreadEnvMode: (await original<typeof import("@t3tools/shared/projectSettings")>())
+    .resolveNewThreadEnvMode,
 }));
 vi.mock("@tanstack/react-router", () => ({
   useParams: () => null,
@@ -205,6 +215,7 @@ vi.mock("../state/entities", () => {
     readProjects: () => (testState.projectRemoved ? [] : [project]),
     readThreadShell: () => null,
     readThreadShells: () => [],
+    loadProjectThreadShells: testState.loadProjectThreadShells,
     useProjects: () => [],
     useThread: () => null,
   };
@@ -298,6 +309,29 @@ describe("preparing the next new chat", () => {
     environmentId: EnvironmentId.make("environment-ssh"),
     projectId: ProjectId.make("project-remote"),
   };
+
+  it("opens a local draft without waiting for omitted subagents on the other computer", async () => {
+    testState.reset(null);
+    await useNewThreadHandler()(projectRef);
+    expect(testState.router.navigate).toHaveBeenCalledOnce();
+    expect(testState.loadProjectThreadShells).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])(
+    "checks for earlier work only for the first-chat exception (has work: %s)",
+    async (hasWork) => {
+      testState.reset(null, { envMode: "worktree", startFromOrigin: false });
+      testState.newProjectsRoot = "/remote";
+      testState.loadProjectThreadShells.mockResolvedValueOnce(hasWork ? [{}] : []);
+      await useNewThreadHandler()(projectRef);
+      expect(testState.draftStore.setLogicalProjectDraftThreadId).toHaveBeenCalledWith(
+        "remote-project",
+        projectRef,
+        "draft-delayed",
+        expect.objectContaining({ envMode: hasWork ? "worktree" : "local" }),
+      );
+    },
+  );
 
   it("stores an empty draft without opening it", async () => {
     testState.reset(null);

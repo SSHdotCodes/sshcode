@@ -2054,7 +2054,7 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
           reason: "The owning run was interrupted.",
         });
         assert.deepEqual(cancelledEffectIds, [effectId]);
-        yield* outbox.signalCancellations(cancelledEffectIds);
+        yield* outbox.signalCancellations(cancelledEffectIds, threadId);
         assert.isTrue(yield* Fiber.join(workerFiber));
         yield* Deferred.await(interrupted);
       }).pipe(Effect.provide(layerWorker));
@@ -2804,7 +2804,7 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
         effectTypes: ["provider-turn.start"],
         reason: "Test cancellation wakeup.",
       });
-      yield* outbox.signalCancellations(cancelledEffectIds);
+      yield* outbox.signalCancellations(cancelledEffectIds, threadId);
 
       const wake = yield* outbox.awaitAvailable.pipe(Effect.forkChild);
       yield* Effect.yieldNow;

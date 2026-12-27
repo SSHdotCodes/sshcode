@@ -2,6 +2,10 @@ import { EnvironmentAuthorizationError, type AuthEnvironmentScope } from "@t3too
 import * as Schema from "effect/Schema";
 
 export const CONNECTION_DROPPED_MESSAGE = "The connection dropped before an answer came.";
+export const UNCONFIRMED_CHANGE = {
+  title: "That may not have gone through",
+  description: `${CONNECTION_DROPPED_MESSAGE} Check before trying again.`,
+} as const;
 const UNREADABLE_ANSWER_MESSAGE =
   "The answer could not be read. Reload SSHCode, or update it on both computers.";
 

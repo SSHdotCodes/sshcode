@@ -1,5 +1,12 @@
 // @vitest-environment jsdom
-import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  type ProviderOptionSelection,
+  ProviderDriverKind,
+  ProviderInstanceId,
+} from "@t3tools/contracts";
+import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts/settings";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -47,7 +54,22 @@ vi.mock("./SettingsScopeContext", () => ({
             status: "ready",
             auth: { status: "authenticated" },
             checkedAt: "2026-01-01T00:00:00.000Z",
-            models: [{ slug: "gpt-6", name: "GPT 6", isCustom: false, capabilities: null }],
+            models: ["gpt-6", "other"].map((slug) => ({
+              slug,
+              name: slug,
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    type: "select",
+                    id: "effort",
+                    label: "Effort",
+                    options: ["low", "high"].map((id) => ({ id, label: id })),
+                  },
+                  { type: "boolean", id: "fast", label: "Fast" },
+                ],
+              },
+            })),
             slashCommands: [],
             skills: [],
           },
@@ -64,9 +86,16 @@ vi.mock("./SettingsScopeContext", () => ({
     };
   },
 }));
-vi.mock("./useScopedModelAvailability", () => ({
-  useScopedModelDisabledReason: () => () => h.unavailable,
-}));
+vi.mock("./useScopedModelAvailability", async (importOriginal) => {
+  const { useScopedModelDisabledReason } =
+    await importOriginal<typeof import("./useScopedModelAvailability")>();
+  return {
+    useScopedModelDisabledReason: (...input: Parameters<typeof useScopedModelDisabledReason>) => {
+      const reason = useScopedModelDisabledReason(...input);
+      return (...args: Parameters<typeof reason>) => h.unavailable ?? reason(...args);
+    },
+  };
+});
 vi.mock("../bots/useBots", () => ({
   useBotPresence: () => ({ avatarState: "idle", status: { kind: "idle", label: "Ready" } }),
   useEnvironmentBots: (environmentId: string) => ({
@@ -80,11 +109,35 @@ vi.mock("../bots/BotAvatar", () => ({ BotAvatar: () => null }));
 vi.mock("../bots/botRequests", () => ({ openBotSheet: vi.fn() }));
 vi.mock("./ProjectDefaultsSettings", () => ({ ProjectDefaultsSettings: () => null }));
 vi.mock("../chat/ProviderModelPicker", () => ({
-  ProviderModelPicker: (props: { triggerLabel?: string; triggerAriaLabel: string }) => (
-    <span data-picker={props.triggerAriaLabel}>{props.triggerLabel}</span>
+  ProviderModelPicker: (props: {
+    triggerLabel?: string;
+    triggerAriaLabel?: string;
+    onInstanceModelChange: (id: ProviderInstanceId, model: string) => void;
+  }) => (
+    <button
+      data-picker={props.triggerAriaLabel ?? "Text generation"}
+      onClick={() => props.onInstanceModelChange(ProviderInstanceId.make("codex"), "gpt-6")}
+    >
+      {props.triggerLabel}
+    </button>
   ),
 }));
-vi.mock("../chat/TraitsPicker", () => ({ TraitsPicker: () => null }));
+vi.mock("../chat/TraitsPicker", () => ({
+  TraitsPicker: ({
+    modelOptions,
+    onModelOptionsChange,
+  }: {
+    modelOptions?: readonly ProviderOptionSelection[];
+    onModelOptionsChange: (options: readonly ProviderOptionSelection[]) => void;
+  }) => (
+    <button
+      data-fast
+      onClick={() => onModelOptionsChange([...(modelOptions ?? []), { id: "fast", value: true }])}
+    >
+      Fast
+    </button>
+  ),
+}));
 vi.mock("./settingsLayout", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./settingsLayout")>()),
   SettingsPageContainer: ({ children }: { children: ReactNode }) => <main>{children}</main>,
@@ -106,6 +159,8 @@ import { openBotSheet } from "../bots/botRequests";
 import { BotsSettings } from "./BotsSettings";
 import { GeneralSettingsPanel } from "./SettingsPanels";
 import { SourceControlWritingSettingsSection } from "./SourceControlWritingSettings";
+import { planScopedSettingsPatch } from "./scopedSettings";
+import { resolveSettingsScope } from "./settingsScope";
 
 let root: Root;
 beforeEach(() => {
@@ -178,6 +233,105 @@ it("lists the bots of every selected computer, under its name", async () => {
 const writer = "Use a separate source control writer model";
 const selection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6" };
 
+function savedSettings() {
+  const computers = h.settings.map((settings, index) => ({
+    environmentId: EnvironmentId.make(`computer-${index}`),
+    label: `computer-${index}`,
+    connection: { phase: "connected" as const },
+    serverConfig: { settings: { ...DEFAULT_SERVER_SETTINGS, ...settings } },
+  }));
+  const plan = planScopedSettingsPatch(
+    resolveSettingsScope({}, [], computers),
+    computers,
+    h.update.mock.lastCall![0],
+  );
+  return computers.map(({ environmentId, serverConfig }) => {
+    const write = plan.serverWrites.find((item) => item.environmentId === environmentId);
+    return write
+      ? applyServerSettingsPatch(serverConfig.settings, write.patch)
+      : serverConfig.settings;
+  });
+}
+
+const review = "Use a separate review guide model";
+const handoff = "Choose the handoff brief writer";
+const writers = [
+  [writer, "sourceControlWriterModelSelection", "Source control writer model"],
+  [review, "reviewGuideModelSelection", "Review guide model"],
+  [handoff, "handoffBriefModelSelection", "Handoff brief writer"],
+] as const;
+
+it.each(writers)("starts with each computer's own model when enabling %s", async (name, key) => {
+  const other = { ...selection, model: "other" };
+  const first = { reviewGuidesEnabled: true, textGenerationModelSelection: selection };
+  const second = { reviewGuidesEnabled: true, textGenerationModelSelection: other };
+  const page = (id = "off") =>
+    name === handoff ? (
+      <GeneralSettingsPanel key={id} />
+    ) : (
+      <SourceControlWritingSettingsSection key={id} />
+    );
+  await show(page(), first, second);
+  await act(async () => switchNamed(name).click());
+  expect(savedSettings().map((settings) => settings[key])).toEqual([selection, other]);
+  await show(page("mixed"), first, { ...first, [key]: other });
+  await act(async () => switchNamed(name).click());
+  expect(savedSettings().map((settings) => settings[key])).toEqual([selection, other]);
+  await show(page("on"), { ...first, [key]: selection }, { ...second, [key]: other });
+  expect(switchNamed(name).getAttribute("aria-checked")).toBe("true");
+  await act(async () => switchNamed(name).click());
+  expect(savedSettings().map((settings) => settings[key])).toEqual([null, null]);
+});
+
+it.each([
+  ...writers,
+  ["Text generation", "textGenerationModelSelection", "Text generation"] as const,
+])("keeps each computer's options when reselecting a model for %s", async (name, key, label) => {
+  const choices = ["high", "low"].map((value) => ({
+    ...selection,
+    options: [{ id: "effort", value }],
+  }));
+  await show(
+    name === handoff || name === "Text generation" ? (
+      <GeneralSettingsPanel />
+    ) : (
+      <SourceControlWritingSettingsSection />
+    ),
+    ...choices.map((choice) => ({ reviewGuidesEnabled: true, [key]: choice })),
+  );
+  await act(async () =>
+    document.querySelector<HTMLButtonElement>(`[data-picker="${label}"]`)!.click(),
+  );
+  expect(savedSettings().map((settings) => settings[key])).toEqual(choices);
+});
+
+it("changes a text generation option without copying the first computer's effort", async () => {
+  const choices = ["high", "low"].map((value) => ({
+    textGenerationModelSelection: { ...selection, options: [{ id: "effort", value }] },
+  }));
+  await show(<GeneralSettingsPanel />, ...choices);
+  await act(async () => document.querySelector<HTMLButtonElement>("[data-fast]")!.click());
+  expect(savedSettings().map((settings) => settings.textGenerationModelSelection.options)).toEqual([
+    [
+      { id: "effort", value: "high" },
+      { id: "fast", value: true },
+    ],
+    [
+      { id: "effort", value: "low" },
+      { id: "fast", value: true },
+    ],
+  ]);
+});
+
+it("does not offer one model's options for a different text generation model", async () => {
+  await show(
+    <GeneralSettingsPanel />,
+    { textGenerationModelSelection: selection },
+    { textGenerationModelSelection: { ...selection, model: "other" } },
+  );
+  expect(document.querySelector("[data-fast]")).toBeNull();
+});
+
 it("shows the source control writer model as mixed when only another computer has one", async () => {
   await show(
     <SourceControlWritingSettingsSection />,
@@ -197,6 +351,20 @@ it("offers the handoff writers for all computers when only another computer has 
     { handoffBriefModelSelection: selection },
   );
   expect(document.querySelector('[data-picker="Handoff brief writer"]')?.textContent).toBe("Mixed");
+});
+
+it("shows no handoff writer while briefs are off, even with a saved writer", async () => {
+  await show(<GeneralSettingsPanel />, {
+    handoffBriefEnabled: false,
+    handoffBriefModelSelection: selection,
+  });
+  expect(document.body.textContent).toContain("No brief");
+  expect(document.body.textContent).not.toContain("Model being left");
+  await show(<GeneralSettingsPanel key="on" />, {
+    handoffBriefEnabled: true,
+    handoffBriefModelSelection: selection,
+  });
+  expect(switchNamed("Choose the handoff brief writer").getAttribute("aria-checked")).toBe("true");
 });
 
 it.each<[string, () => ReactNode]>([

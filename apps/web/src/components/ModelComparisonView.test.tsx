@@ -85,6 +85,16 @@ it("sends a follow-up again only to the chat without it, after a look at another
   await first.leave();
 
   server.off = "";
+  // The list can still be catching up when the comparison opens again.
+  server.threads = [makeThreadFixture({ id: ids[0]! })];
+  const partial = await open();
+  await partial.send();
+  expect(partial.host.querySelector("textarea")!.value).toBe("And tests?");
+  expect(partial.host.textContent).toContain("Try 1 again");
+  expect(partial.host.textContent).toContain("unavailable");
+  await partial.leave();
+
+  server.threads = ids.map((id) => makeThreadFixture({ id }));
   const second = await open();
   expect(second.host.textContent).toContain("Try 1 again");
   await second.send();

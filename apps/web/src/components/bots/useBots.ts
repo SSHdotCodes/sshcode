@@ -174,7 +174,7 @@ export function useBotCommand() {
       failureTitle: string,
     ): Promise<BotCommandResult> => {
       const result =
-        operation.type === "send"
+        operation.type === "send" || operation.type === "create"
           ? await sendOnceWithinMinutes([environmentId, operation], (clientRequestId) =>
               mutate({ environmentId, input: { ...operation, clientRequestId } }),
             )

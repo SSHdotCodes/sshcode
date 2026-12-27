@@ -47,12 +47,22 @@ const hashText = (html: string) => NodeCrypto.createHash("sha256").update(html).
 
 export const hashToolInput = (input: unknown) => hashText(stableStringify(input));
 
+/**
+ * The session manager sets this around everything a session's program does. A thread can have two
+ * live sessions, and each one reads what it was set up with, or that it has nothing, not what the
+ * thread got last. Unset outside a session.
+ */
+export const OwnMcpProviderSession = Context.Reference<
+  ((threadId: ThreadId) => McpProviderSessionConfig | undefined) | undefined
+>("@t3tools/provider-core/server/OwnMcpProviderSession", { defaultValue: () => undefined });
+
 export class McpProviderSessions extends Context.Service<
   McpProviderSessions,
   {
     readonly set: (config: McpProviderSessionConfig) => Effect.Effect<void>;
     readonly read: (threadId: ThreadId) => Effect.Effect<McpProviderSessionConfig | undefined>;
-    readonly clear: (threadId: ThreadId) => Effect.Effect<void>;
+    /** With a credential's id, only while the thread still has that one: another may replace it. */
+    readonly clear: (threadId: ThreadId, providerSessionId?: string) => Effect.Effect<void>;
     readonly recordHtmlRender: (
       threadId: ThreadId,
       input: {
@@ -133,6 +143,12 @@ const matchingPageIndex = (
   return matches.length === 1 ? matches[0]! : -1;
 };
 
+const without = <V>(current: ReadonlyMap<ThreadId, V>, threadId: ThreadId) => {
+  const next = new Map(current);
+  next.delete(threadId);
+  return next;
+};
+
 const make = Effect.gen(function* () {
   const sessions = yield* Ref.make(new Map<ThreadId, McpProviderSessionConfig>());
   const htmlRenders = yield* Ref.make(new Map<ThreadId, ReadonlyArray<KeptHtmlRender>>());
@@ -141,39 +157,30 @@ const make = Effect.gen(function* () {
     set: Effect.fn("McpProviderSessions.set")(function* (config) {
       const current = yield* Ref.get(sessions);
       if (current.get(config.threadId)?.providerSessionId !== config.providerSessionId) {
-        yield* Ref.update(htmlRenders, (kept) => {
-          const next = new Map(kept);
-          next.delete(config.threadId);
-          return next;
-        });
-        yield* Ref.update(toolResults, (kept) => {
-          const next = new Map(kept);
-          next.delete(config.threadId);
-          return next;
-        });
+        yield* Ref.update(htmlRenders, (kept) => without(kept, config.threadId));
+        yield* Ref.update(toolResults, (kept) => without(kept, config.threadId));
       }
       yield* Ref.update(sessions, (current) => new Map(current).set(config.threadId, config));
     }),
-    read: (threadId) => Ref.get(sessions).pipe(Effect.map((current) => current.get(threadId))),
-    clear: (threadId) =>
-      Ref.update(sessions, (current) => {
-        const next = new Map(current);
-        next.delete(threadId);
-        return next;
-      }).pipe(
-        Effect.andThen(
-          Ref.update(htmlRenders, (current) => {
-            const next = new Map(current);
-            next.delete(threadId);
-            return next;
-          }),
-        ),
-        Effect.andThen(
-          Ref.update(toolResults, (current) => {
-            const next = new Map(current);
-            next.delete(threadId);
-            return next;
-          }),
+    read: (threadId) =>
+      Effect.flatMap(OwnMcpProviderSession, (own) =>
+        own === undefined
+          ? Effect.map(Ref.get(sessions), (current) => current.get(threadId))
+          : Effect.succeed(own(threadId)),
+      ),
+    clear: (threadId, providerSessionId) =>
+      Ref.modify(sessions, (current) =>
+        providerSessionId === undefined ||
+        current.get(threadId)?.providerSessionId === providerSessionId
+          ? ([true, without(current, threadId)] as const)
+          : ([false, current] as const),
+      ).pipe(
+        Effect.flatMap((cleared) =>
+          cleared
+            ? Ref.update(htmlRenders, (kept) => without(kept, threadId)).pipe(
+                Effect.andThen(Ref.update(toolResults, (kept) => without(kept, threadId))),
+              )
+            : Effect.void,
         ),
       ),
     recordHtmlRender: (threadId, input, reference) =>

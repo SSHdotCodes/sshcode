@@ -19,8 +19,15 @@ import {
   stripPairingTokenFromUrl as stripPairingTokenUrl,
 } from "../../pairingUrl";
 
+import { isLocalEnvironmentDisabled } from "../../localEnvironment";
 import { PrimaryEnvironmentHttpClient } from "./httpClient";
 import { runPrimaryHttp } from "../../lib/runtime";
+import { readDesktopPrimaryBearerToken } from "./desktopAuth";
+import {
+  isLoopbackHostname,
+  readPrimaryEnvironmentTarget,
+  resolvePrimaryEnvironmentHttpUrl,
+} from "./target";
 
 const PrimaryEnvironmentRequestOperation = Schema.Literals([
   "fetch-session-state",
@@ -195,12 +202,32 @@ export function takePairingTokenFromUrl(): string | null {
 }
 
 function getDesktopPrimaryBootstrap() {
-  const bootstraps = window.desktopBridge?.getLocalEnvironmentBootstraps() ?? [];
+  const bootstraps = window.desktopBridge?.getLocalEnvironmentBootstraps?.() ?? [];
   return bootstraps.find((entry) => entry.id === PRIMARY_LOCAL_ENVIRONMENT_ID) ?? null;
 }
 
 function hasDesktopPrimaryBootstrap(): boolean {
   return getDesktopPrimaryBootstrap() !== null;
+}
+
+function canUseDesktopPrimaryToken(): boolean {
+  if (typeof window === "undefined" || !window.desktopBridge || isLocalEnvironmentDisabled()) {
+    return false;
+  }
+  if (typeof window.desktopBridge.getLocalEnvironmentBootstraps === "function") {
+    try {
+      return (
+        hasDesktopPrimaryBootstrap() && readPrimaryEnvironmentTarget()?.source === "desktop-managed"
+      );
+    } catch {
+      return false;
+    }
+  }
+  try {
+    return isLoopbackHostname(new URL(resolvePrimaryEnvironmentHttpUrl("/")).hostname);
+  } catch {
+    return false;
+  }
 }
 
 function getDesktopBootstrapCredential(): string | null {
@@ -251,14 +278,49 @@ async function waitForDesktopBootstrapCredential(): Promise<string | null> {
   }
 }
 
+const askSessionState = (): Promise<AuthSessionState> =>
+  runPrimaryHttp(
+    PrimaryEnvironmentHttpClient.pipe(
+      Effect.flatMap((client) => client.auth.session({ headers: {} })),
+    ),
+  );
+
+const SIGN_IN_CHECK_LIMIT_MS = 3_000;
+let connectedDesktopToken: string | null = null;
+
+/**
+ * The desktop app's token to connect to its own server with. Another device can sign the app out,
+ * which ends its connection. The app then signs in again, as it does at every start, and not only
+ * after a restart. So a token that has connected before is checked first.
+ */
+export async function desktopTokenToConnect(): Promise<string | null> {
+  if (!canUseDesktopPrimaryToken()) return null;
+  const token = await readDesktopPrimaryBearerToken();
+  if (token !== null && token === connectedDesktopToken) {
+    // A server that is down or slow to answer is for the connection itself to report.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const refused = await Promise.race([
+      askSessionState().then(
+        (session) => !session.authenticated,
+        () => false,
+      ),
+      new Promise<false>((resolve) => {
+        timer = setTimeout(resolve, SIGN_IN_CHECK_LIMIT_MS, false);
+      }),
+    ]).finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+    });
+    if (refused && window.desktopBridge)
+      return (connectedDesktopToken =
+        await window.desktopBridge.getLocalEnvironmentBearerToken(token));
+  }
+  return (connectedDesktopToken = token);
+}
+
 export async function fetchSessionState(): Promise<AuthSessionState> {
   return retryTransientBootstrap(async () => {
     try {
-      return await runPrimaryHttp(
-        PrimaryEnvironmentHttpClient.pipe(
-          Effect.flatMap((client) => client.auth.session({ headers: {} })),
-        ),
-      );
+      return await askSessionState();
     } catch (error) {
       throw PrimaryEnvironmentRequestError.fromCause({
         operation: "fetch-session-state",
@@ -719,6 +781,7 @@ export function __resetServerAuthBootstrapForTests(options?: {
   pendingUrlPairing = null;
   pendingUrlPairingPromise = null;
   desktopSignInConfirmation = null;
+  connectedDesktopToken = null;
   signInEnded = false;
   if (!options?.preserveSessionStorage) {
     rememberPrimarySignInEnded(false);

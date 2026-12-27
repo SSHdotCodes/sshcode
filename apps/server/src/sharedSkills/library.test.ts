@@ -367,6 +367,7 @@ describe("shared skills library", () => {
       expect(httpsArgs).not.toContain("protocol.file.allow=always");
       expect(httpsArgs).not.toContain("--no-local");
       expect(httpsArgs).toContain("core.fsmonitor=false");
+      expect(httpsArgs).toContain("maintenance.autoDetach=false");
       expect(httpsArgs).toContain("core.symlinks=false");
       expect(httpsArgs).toContain("init.templateDir=");
       expect(httpsArgs).toContain("submodule.recurse=false");

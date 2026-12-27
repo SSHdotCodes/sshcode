@@ -204,6 +204,31 @@ describe("monitorBufferingProblem", () => {
     expect(monitorBufferingProblem(command)).toBeUndefined();
   });
 
+  it.each([
+    "tail -f app.log | stdbuf -oL python3 -c 'import sys; [print(l) for l in sys.stdin]'",
+    "tail -f app.log | stdbuf -oL perl -pe s/a/b/",
+    "tail -f app.log | stdbuf -oL rg error",
+    "tail -f app.log | stdbuf -oL sort",
+  ])("says that stdbuf does not help in %s", (command) => {
+    expect(monitorBufferingProblem(command)).toMatch(/`stdbuf` has no effect on this/);
+  });
+
+  it("knows what stdbuf does to the coreutils written in Rust", () => {
+    const rust = (command: string) => monitorBufferingProblem(command, { rustCoreutils: true });
+    for (const filter of ["cut -c1-80", "head -20", "uniq", "fold -w 80", "nl"]) {
+      expect(rust(`tail -f app.log | stdbuf -oL ${filter}`)).toContain("`stdbuf` has no effect");
+      expect(monitorBufferingProblem(`tail -f app.log | stdbuf -oL ${filter}`)).toBeUndefined();
+      // Another computer has its own tools.
+      expect(rust(`ssh host 'tail -f app.log | stdbuf -oL ${filter}'`)).toBeUndefined();
+      expect(rust(`bash -c 'tail -f app.log | stdbuf -oL ${filter}'`)).toBeDefined();
+    }
+    expect(rust("tail -f app.log | stdbuf -oL grep error")).toBeUndefined();
+    expect(rust("tail -f app.log | stdbuf -oL head -1")).toBeUndefined();
+    expect(rust("tail -f app.log | cut -c1-80")).not.toContain("stdbuf");
+    expect(rust("tail -f app.log | tr a b")).toBeUndefined();
+    expect(monitorBufferingProblem("tail -f app.log | tr a b")).toBeDefined();
+  });
+
   it("stays fast on adversarial input", () => {
     const spent = startCpuTimer();
     monitorBufferingProblem(`echo ${"tail ".repeat(1600)}-${"f".repeat(1600)}!`);

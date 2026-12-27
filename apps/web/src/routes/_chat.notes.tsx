@@ -24,6 +24,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { NoteId, type EnvironmentId, type Note, type NoteOperation } from "@t3tools/contracts";
 import { createFileRoute } from "@tanstack/react-router";
+import * as Equal from "effect/Equal";
 import {
   ChevronDownIcon,
   GripVerticalIcon,
@@ -43,18 +44,20 @@ import { Skeleton } from "../components/ui/skeleton";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../components/ui/tooltip";
 import { isElectron } from "../env";
 import { useNewThreadHandler } from "../hooks/useHandleNewThread";
-import { useKeptState } from "../hooks/useKeptState";
+import { forgetKeptState, useKeptState } from "../hooks/useKeptState";
 import { useKeptText } from "../hooks/useKeptText";
 import { useScratchProject } from "../hooks/useScratchProject";
+import { useStableCallback } from "../hooks/useStableCallback";
 import { readLocalApi } from "../localApi";
 import { reorderAccessibility } from "../lib/reorderAccessibility";
-import { cn, randomUUID } from "../lib/utils";
+import { cn } from "../lib/utils";
 import {
   useEnvironments,
   usePrimaryEnvironmentId,
   usePrimaryEnvironmentPending,
 } from "../state/environments";
 import { useEnvironmentQuery } from "../state/query";
+import { sendOnceWithinMinutes } from "../state/sendOnce";
 import { serverEnvironment } from "../state/server";
 import { useAtomCommand } from "../state/use-atom-command";
 
@@ -63,25 +66,55 @@ async function confirmDelete(message: string) {
   return (await readLocalApi()?.dialogs.confirm(message, { variant: "destructive" })) ?? false;
 }
 
+type IdeaDraft = { base: string; text: string; pending: string | undefined };
+
 function NoteRow({
+  environmentId,
   item,
   canEdit,
   mutate,
+  remove,
   startChat,
 }: {
+  readonly environmentId: EnvironmentId;
   readonly item: Note;
   readonly canEdit: boolean;
   readonly mutate: (operation: NoteOperation) => Promise<boolean>;
+  readonly remove: (item: Note) => void;
   readonly startChat: (text: string) => void;
 }) {
-  const [text, setText] = useState<string | null>(null);
+  const [draft, setDraft] = useKeptState<IdeaDraft | null>(
+    `idea:${environmentId}:${item.id}`,
+    null,
+  );
+  const text = draft?.text;
+  const trimmed = text?.trim();
+  // The first save may arrive while the same person is already typing the next change.
+  const base = item.text === draft?.pending ? item.text : (draft?.base ?? item.text);
+  const conflict = trimmed && trimmed !== item.text && trimmed !== base && base !== item.text;
   const cancelBlur = useRef(false);
-  // A shortcut to another page takes the field away without a blur.
-  const saveOnLeaving = useEffectEvent(() => {
-    const trimmed = text?.trim();
-    if (trimmed && trimmed !== item.text)
-      void mutate({ type: "updateText", id: item.id, text: trimmed });
-  });
+  const saving = useRef<typeof draft>(null);
+  const save = async () => {
+    if (!draft || saving.current === draft) return;
+    if (!trimmed || trimmed === item.text || trimmed === base) {
+      setDraft(null);
+      return;
+    }
+    if (!canEdit || conflict) return;
+    const stillCurrent = setDraft(draft);
+    saving.current = draft;
+    const saved = await mutate({
+      type: "updateText",
+      id: item.id,
+      text: trimmed,
+      expectedText: base,
+      ...(draft.pending && draft.pending !== base ? { pendingText: draft.pending } : {}),
+    });
+    if (saving.current === draft) saving.current = null;
+    if (saved && stillCurrent()) setDraft(null);
+  };
+  // A shortcut can take the field away without a blur. Keep unsaved edits across that trip.
+  const saveOnLeaving = useEffectEvent(() => void save());
   useEffect(() => () => saveOnLeaving(), []);
   const { setNodeRef, transform, transition, isDragging, attributes, listeners } = useSortable({
     id: item.id,
@@ -95,8 +128,9 @@ function NoteRow({
         transition: transition,
       }}
       className={cn(
-        "group flex items-start gap-3 rounded-xl border border-border/60 bg-card/55 px-3 py-2 shadow-2xs/5 transition-colors duration-150 hover:border-border/90 dark:bg-card/80 dark:inset-shadow-card-highlight",
-        isDragging && "relative z-10 opacity-70",
+        "group flex items-start gap-2 py-1.5 hover:bg-accent/40 focus-within:bg-accent/40 sm:gap-2.5",
+        isDragging && "relative z-10 rounded-md bg-background shadow-md",
+        conflict && "flex-wrap",
       )}
     >
       {/* Controls sit in first-line-high boxes so they stay level with the
@@ -136,31 +170,25 @@ function NoteRow({
           item.done && "text-muted-foreground line-through",
         )}
         value={text ?? item.text}
-        onChange={(event) => setText(event.target.value)}
-        onBlur={async (event) => {
+        onChange={(event) =>
+          setDraft({
+            base,
+            text: event.target.value,
+            pending: saving.current?.text.trim() ?? draft?.pending,
+          })
+        }
+        onBlur={() => {
           if (cancelBlur.current) {
             cancelBlur.current = false;
             return;
           }
-          if (text === null) return;
-          const submitted = event.target.value;
-          const trimmed = submitted.trim();
-          if (!trimmed) {
-            setText(null);
-            return;
-          }
-          if (
-            trimmed === item.text ||
-            (await mutate({ type: "updateText", id: item.id, text: trimmed }))
-          ) {
-            setText((current) => (current === submitted ? null : current));
-          }
+          void save();
         }}
         onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing) return;
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
           if (event.key === "Escape") {
             cancelBlur.current = true;
-            setText(null);
+            setDraft(null);
             event.currentTarget.blur();
           }
           // Enter saves instead of adding a line break.
@@ -170,7 +198,7 @@ function NoteRow({
           }
         }}
       />
-      <div className="flex h-9 shrink-0 items-center gap-1 opacity-100 pointer-fine:opacity-0 pointer-fine:group-hover:opacity-100 group-focus-within:opacity-100">
+      <div className="flex h-9 shrink-0 items-center opacity-100 pointer-fine:opacity-0 pointer-fine:group-hover:opacity-100 group-focus-within:opacity-100">
         <Tooltip>
           <TooltipTrigger
             render={
@@ -192,16 +220,16 @@ function NoteRow({
           size="icon-sm"
           disabled={!canEdit}
           aria-label={`Delete ${item.text}`}
-          onClick={async () => {
-            const firstLine = item.text.split("\n", 1)[0]!.slice(0, 120);
-            if (await confirmDelete(`Delete this idea?\n${firstLine}`)) {
-              void mutate({ type: "delete", id: item.id });
-            }
-          }}
+          onClick={() => remove(item)}
         >
           <Trash2Icon className="size-4" />
         </Button>
       </div>
+      {conflict ? (
+        <p role="alert" className="w-full text-sm text-destructive">
+          This idea changed elsewhere. Copy your edit, then press Esc to see the saved idea.
+        </p>
+      ) : null}
     </li>
   );
 }
@@ -229,14 +257,20 @@ function EnvironmentNotes({
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
   const items = query.data?.items ?? [];
+  useEffect(() => {
+    if (!query.data || !query.isSuccess) return;
+    const prefix = `idea:${environmentId}:`;
+    const ids = new Set<string>(query.data.items.map((item) => item.id));
+    forgetKeptState((key) => key.startsWith(prefix) && !ids.has(key.slice(prefix.length)));
+  }, [environmentId, query.data, query.isSuccess]);
   // The notes subscription stays open, so it never stops "waiting": it has
   // loaded once its first state has arrived.
   const loading = query.data === null && query.error === null;
   const active = items.filter((item) => !item.done);
   const done = items.filter((item) => item.done);
 
-  const mutate = async (operation: NoteOperation) => {
-    const result = await runMutation({ environmentId, input: operation });
+  const send = (input: NoteOperation) => runMutation({ environmentId, input });
+  const heard = (result: Awaited<ReturnType<typeof send>>) => {
     if (result._tag === "Success") {
       setError(null);
       return true;
@@ -247,6 +281,34 @@ function EnvironmentNotes({
     }
     return false;
   };
+  const mutate = async (operation: NoteOperation) => heard(await send(operation));
+  // A second window can edit an idea or mark more done while the question is open.
+  const removeConfirmed = useStableCallback((shown: Note | readonly Note[]) => {
+    if (!canEdit) return;
+    const current = "id" in shown ? items.find((item) => item.id === shown.id) : done;
+    if (!Equal.equals(shown, current)) {
+      setError("The ideas changed. Check them and try again.");
+      return;
+    }
+    void mutate(
+      "id" in shown
+        ? { type: "delete", id: shown.id, expectedUpdatedAt: shown.updatedAt }
+        : {
+            type: "clearDone",
+            expectedDone: shown.map(({ id, updatedAt }) => ({ id, updatedAt })),
+          },
+    );
+  });
+  const remove = async (item: Note) => {
+    const firstLine = item.text.split("\n", 1)[0]!.slice(0, 120);
+    if (await confirmDelete(`Delete this idea?\n${firstLine}`)) removeConfirmed(item);
+  };
+  const add = async (idea: string) =>
+    heard(
+      await sendOnceWithinMinutes(["idea", environmentId, idea], (id) =>
+        send({ type: "add", id: NoteId.make(id), text: idea }),
+      ),
+    );
   const startChat = async (idea: string) => {
     if (startingChat.current) return;
     startingChat.current = true;
@@ -268,26 +330,33 @@ function EnvironmentNotes({
         <NoteAddField
           inputRef={inputRef}
           value={text}
-          disabled={!canEdit}
+          // A short drop of the line must not take the focus away from someone typing.
+          disabled={connected && !permission}
+          canAdd={canEdit}
           onChange={setText}
           onAdd={async () => {
             const idea = text.trim();
             if (!idea || !canEdit) return;
             setText("");
             inputRef.current?.focus();
-            if (!(await mutate({ type: "add", id: NoteId.make(randomUUID()), text: idea }))) {
+            if (!(await add(idea))) {
               // The add field is one line, so a newline would just vanish.
               setText((current) => (current ? `${idea} ${current}` : idea));
             }
           }}
         />
         {error || query.error ? (
-          <p role="alert" className="mt-3 text-sm text-destructive">
-            {error ?? query.error}
-          </p>
-        ) : null}
-        {!connected ? (
-          <p className="mt-3 text-sm text-muted-foreground">Reconnect to sync your ideas.</p>
+          <div
+            role="alert"
+            className="mt-3 flex flex-wrap items-center gap-2 text-sm text-destructive"
+          >
+            <span className="min-w-0 wrap-anywhere">{query.error ?? error}</span>
+            {connected && query.error ? (
+              <Button size="sm" variant="outline" onClick={query.refresh}>
+                Try again
+              </Button>
+            ) : null}
+          </div>
         ) : null}
         {connected && !permission ? (
           <p className="mt-3 text-sm text-muted-foreground">
@@ -296,7 +365,7 @@ function EnvironmentNotes({
         ) : null}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <WorkspacePageContainer>
+        <WorkspacePageContainer className="gap-4 pt-3">
           <DndContext
             sensors={sensors}
             collisionDetection={closestCenter}
@@ -318,33 +387,34 @@ function EnvironmentNotes({
               items={active.map((item) => item.id)}
               strategy={verticalListSortingStrategy}
             >
-              <ul className="flex flex-col gap-2" aria-label="Ideas">
+              <ul className="divide-y divide-border/60" aria-label="Ideas">
                 {active.map((item) => (
                   <NoteRow
                     key={item.id}
+                    environmentId={environmentId}
                     item={item}
                     canEdit={canEdit}
                     mutate={mutate}
+                    remove={remove}
                     startChat={(idea) => void startChat(idea)}
                   />
                 ))}
               </ul>
             </SortableContext>
           </DndContext>
-          {active.length === 0 ? (
+          {items.length === 0 && connected && !query.error ? (
             loading ? (
               <div
                 role="status"
                 aria-live="polite"
                 aria-label="Loading ideas"
-                className="flex flex-col gap-2"
+                className="divide-y divide-border/60"
               >
                 {(["medium", "long", "short"] as const).map((width) => (
-                  <div
-                    key={width}
-                    className="flex h-13 items-center gap-3 rounded-xl border border-border/60 bg-card/55 px-3 dark:bg-card/80 dark:inset-shadow-card-highlight"
-                  >
-                    <Skeleton className="size-4 shrink-0" />
+                  <div key={width} className="flex h-12 items-center gap-2 sm:gap-2.5">
+                    <span className="flex w-8 shrink-0 justify-center sm:w-7">
+                      <Skeleton className="size-4" />
+                    </span>
                     <Skeleton className="size-4 shrink-0" />
                     <Skeleton
                       shape="pill"
@@ -368,7 +438,7 @@ function EnvironmentNotes({
             )
           ) : null}
           {done.length > 0 ? (
-            <section className="flex flex-col gap-3">
+            <section className="flex flex-col gap-1 border-t border-border/60 pt-2">
               <div className="flex items-center justify-between">
                 <Button
                   variant="ghost"
@@ -387,7 +457,7 @@ function EnvironmentNotes({
                   onClick={async () => {
                     const what = done.length === 1 ? "1 done idea" : `${done.length} done ideas`;
                     if (await confirmDelete(`Delete ${what}?`)) {
-                      void mutate({ type: "clearDone" });
+                      removeConfirmed(done);
                     }
                   }}
                 >
@@ -395,13 +465,15 @@ function EnvironmentNotes({
                 </Button>
               </div>
               {doneOpen ? (
-                <ul id="notes-done" className="flex flex-col gap-2">
+                <ul id="notes-done" className="divide-y divide-border/60">
                   {done.map((item) => (
                     <NoteRow
                       key={item.id}
+                      environmentId={environmentId}
                       item={item}
                       canEdit={canEdit}
                       mutate={mutate}
+                      remove={remove}
                       startChat={(idea) => void startChat(idea)}
                     />
                   ))}
@@ -430,10 +502,16 @@ function NotesPage() {
       <WorkspacePageHeader electron={isElectron}>
         <ListChecksIcon className="size-4" />
         <h1 className="text-sm font-medium">Notes</h1>
+        {/* Up here, so the list below does not move each time the line drops. */}
+        {environment && environment.connection.phase !== "connected" ? (
+          <p className="min-w-0 truncate text-xs text-muted-foreground">
+            Reconnect to sync your ideas.
+          </p>
+        ) : null}
         {environment && environments.length > 1 ? (
           <select
             aria-label="Computer for notes"
-            className="ml-auto rounded-md border border-border/70 bg-card px-2 py-1 text-xs text-foreground"
+            className="ml-auto min-w-0 max-w-full rounded-md border border-border/70 bg-card px-2 py-1 text-xs text-foreground"
             value={environment.environmentId}
             onChange={(event) => setSelected(event.target.value as EnvironmentId)}
           >

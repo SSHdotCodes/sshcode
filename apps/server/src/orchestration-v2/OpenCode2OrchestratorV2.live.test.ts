@@ -118,9 +118,9 @@ const layerMcpRegistry = Layer.succeed(
         },
       }),
     resolve: () => Effect.succeed(undefined),
-    touch: () => Effect.void,
-    revokeProviderSession: () => Effect.void,
+    revokeProviderSession: () => Effect.succeed(true),
     revokeThread: () => Effect.void,
+    askWhetherHeld: () => Effect.void,
     revokeAll: Effect.void,
   }),
 );

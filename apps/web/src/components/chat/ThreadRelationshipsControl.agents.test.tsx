@@ -895,6 +895,14 @@ it("shows the matching child agent details and refreshes them when the agent set
   // Only the rows near the viewport are drawn.
   expect(rows()).toBeGreaterThan(10);
   expect(rows()).toBeLessThan(30);
+  // The second click on All finished lands on a row in the expanded list.
+  const newlyVisible = renderer.root.findAllByProps({ "data-subagent-row": true })[4]!;
+  const open = newlyVisible.findAllByType("button")[0]!;
+  state.navigate.mockClear();
+  await act(async () => open.props.onClick({ detail: 2 }));
+  expect(state.navigate).not.toHaveBeenCalled();
+  await act(async () => open.props.onClick({ detail: 1 }));
+  expect(state.navigate).toHaveBeenCalledOnce();
   const find = async (query: string) =>
     act(async () =>
       renderer.root
@@ -1632,7 +1640,7 @@ it("opens and stops a remote subagent without a local child, then lists it with 
       .find((button) =>
         button.findAllByType("span").some((span) => span.children.includes(agent.title)),
       )!;
-  await act(async () => open().props.onClick());
+  await act(async () => open().props.onClick({ detail: 1 }));
   expect(state.navigate).toHaveBeenCalledWith({
     to: "/$environmentId/$threadId",
     params: { environmentId: "studio", threadId: "studio-child" },
@@ -1670,7 +1678,7 @@ it("opens and stops a remote subagent without a local child, then lists it with 
   expect(text()).toContain("Finished");
   expect(text()).toContain("Review complete");
   expect(text()).toContain(agent.title);
-  await act(async () => open().props.onClick());
+  await act(async () => open().props.onClick({ detail: 0 }));
   expect(state.navigate).toHaveBeenLastCalledWith({
     to: "/$environmentId/$threadId",
     params: { environmentId: "studio", threadId: "studio-child" },
@@ -1794,7 +1802,7 @@ it("opens an idle delegated child from the family even though the navigation sna
       node.findAllByType("span").some((span) => span.children.includes(childShell.source.title)),
     );
   expect(childButton).toBeDefined();
-  await act(async () => childButton?.props.onClick());
+  await act(async () => childButton?.props.onClick({ detail: 1 }));
   expect(state.navigate).toHaveBeenCalledWith({
     to: "/$environmentId/$threadId",
     params: { environmentId, threadId: child },
@@ -2056,4 +2064,52 @@ it("offers a new subagent before the chat has loaded, once the chat list knows i
   expect(await offers({ latestRun: { status: "completed" }, movedTo: { label: "Mac" } })).toBe(
     false,
   );
+});
+
+it("caps the running subagents list shorter when finished subagents share the details panel", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const environmentId = EnvironmentId.make("remote");
+  const parent = ThreadId.make("parent");
+  const lineage = { parentThreadId: null, relationshipToParent: null, rootThreadId: parent };
+  const makeSubagent = (id: string, status: "running" | "completed") => ({
+    id,
+    origin: "app_owned",
+    driver: "codex",
+    providerInstanceId: "codex-work",
+    childThreadId: ThreadId.make(`${id}-chat`),
+    title: id,
+    status,
+    startedAt: DateTime.makeUnsafe("2026-09-21T12:00:00Z"),
+    completedAt: status === "completed" ? DateTime.makeUnsafe("2026-09-21T12:01:00Z") : null,
+    updatedAt: DateTime.makeUnsafe("2026-09-21T12:01:00Z"),
+  });
+  state.shells = [{ environmentId, id: parent, source: { id: parent, lineage } }];
+
+  const renderWith = async (subagents: ReadonlyArray<ReturnType<typeof makeSubagent>>) => {
+    state.projection = {
+      thread: { id: parent, lineage },
+      runs: [],
+      providerThreads: [],
+      providerSessions: [],
+      contextTransfers: [],
+      subagents,
+    };
+    await act(async () => {
+      renderer = create(
+        <ThreadRelationshipsPanel environmentId={environmentId} threadId={parent} />,
+      );
+    });
+    const list = renderer.root.findByProps({ "aria-label": "Running subagents" });
+    return String(list.props.className);
+  };
+
+  const onlyRunning = await renderWith([makeSubagent("live-1", "running")]);
+  expect(onlyRunning).toContain("max-h-[18.75rem]");
+
+  const mixed = await renderWith([
+    makeSubagent("live-1", "running"),
+    makeSubagent("done-1", "completed"),
+  ]);
+  expect(mixed).toContain("max-h-[11.25rem]");
+  expect(mixed).not.toContain("max-h-[18.75rem]");
 });

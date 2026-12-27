@@ -18,7 +18,7 @@ export const makeRefreshAfterFileSave = (
       waiting.add(cwd);
       return Effect.sleep("2 seconds").pipe(
         Effect.andThen(Effect.sync(() => waiting.delete(cwd))),
-        Effect.andThen(vcsStatus.refreshLocalStatus(cwd)),
+        Effect.andThen(vcsStatus.refreshLocalStatus(cwd, { filesSaved: true })),
         Effect.catch((error) =>
           Effect.logDebug("changes were not refreshed after a file was saved", {
             cwd,

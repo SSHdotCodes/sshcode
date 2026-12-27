@@ -250,14 +250,18 @@ describe("pi T3 MCP injection", () => {
 });
 
 describe("Step Code launch policy", () => {
-  it("leaves Full access to the native preset and maps supervised edits explicitly", () => {
+  it("leaves Full access to the native preset, forwards env policy to subagents, and maps apply_patch as an edit", () => {
     const build = (
       runtimeMode: "full-access" | "auto" | "auto-accept-edits" | "approval-required",
     ) =>
       buildPiRpcLaunch({
         flavor: STEP_CODE_FLAVOR,
         launchArgs: [],
-        environment: { STEP_APPROVAL_MODE: "confirm" },
+        environment: {
+          STEP_APPROVAL_MODE: "confirm",
+          STEP_PERMISSION_MODE: "strict",
+          STEP_NONINTERACTIVE_APPROVAL: "deny",
+        },
         mcpSession,
         extensionPath: "/tmp/cache/pi-t3-mcp-extension.ts",
         runtimeMode,
@@ -265,14 +269,64 @@ describe("Step Code launch policy", () => {
     const full = build("full-access");
     assert.equal(full.env.STEP_PERMISSION_PRESET, "full-access");
     assert.isUndefined(full.env.STEP_APPROVAL_MODE);
+    assert.isUndefined(full.env.STEP_PERMISSION_MODE);
+    assert.isUndefined(full.env.STEP_NONINTERACTIVE_APPROVAL);
+    assert.equal(full.env.STEP_NON_INTERACTIVE_APPROVAL, "allow");
+    assert.equal(full.env.STEP_NON_INTERACTIVE_DENIAL, "continue");
     assert.notInclude(full.args, "--approval-mode");
 
     const edits = build("auto-accept-edits");
     assert.equal(edits.env.STEP_PERMISSION_PRESET, "ask");
-    assert.includeMembers([...edits.args], ["confirm", "write_file=allow", "edit_file=allow"]);
+    assert.equal(edits.env.STEP_APPROVAL_MODE, "confirm");
+    assert.equal(edits.env.STEP_NON_INTERACTIVE_APPROVAL, "deny");
+    assert.equal(edits.env.STEP_NON_INTERACTIVE_DENIAL, "continue");
+    assert.includeMembers(
+      [...edits.args],
+      ["confirm", "write_file=allow", "edit_file=allow", "apply_patch=allow"],
+    );
+
     const supervised = build("approval-required");
+    assert.equal(supervised.env.STEP_PERMISSION_PRESET, "ask");
+    assert.equal(supervised.env.STEP_APPROVAL_MODE, "confirm");
+    assert.equal(supervised.env.STEP_NON_INTERACTIVE_APPROVAL, "deny");
+    assert.equal(supervised.env.STEP_NON_INTERACTIVE_DENIAL, "continue");
     assert.notInclude(supervised.args, "write_file=allow");
+    assert.notInclude(supervised.args, "apply_patch=allow");
     assert.include(supervised.args, "confirm");
-    assert.include(build("auto").args, "auto");
+
+    const auto = build("auto");
+    assert.equal(auto.env.STEP_PERMISSION_PRESET, "approve-for-me");
+    assert.equal(auto.env.STEP_APPROVAL_MODE, "auto");
+    assert.equal(auto.env.STEP_NON_INTERACTIVE_APPROVAL, "allow");
+    assert.equal(auto.env.STEP_NON_INTERACTIVE_DENIAL, "continue");
+    assert.include(auto.args, "auto");
+  });
+
+  it("keeps Step's saved settings, even when the parent had Full access", () => {
+    const environment = {
+      STEP_CODING_AGENT_DIR: "/profiles/step/agent",
+      STEPCODE_AUTH_PATH: "/profiles/auth.json",
+      STEP_PERMISSION_PRESET: "full-access",
+      STEP_NON_INTERACTIVE_APPROVAL: "allow",
+    };
+    for (const runtimeMode of [
+      "approval-required",
+      "auto-accept-edits",
+      "auto",
+      undefined,
+    ] as const) {
+      const { env } = buildPiRpcLaunch({
+        flavor: STEP_CODE_FLAVOR,
+        launchArgs: [],
+        environment,
+        mcpSession,
+        extensionPath: undefined,
+        ...(runtimeMode ? { runtimeMode } : {}),
+      });
+      assert.equal(env.STEP_CODING_AGENT_DIR, environment.STEP_CODING_AGENT_DIR);
+      assert.equal(env.STEPCODE_AUTH_PATH, environment.STEPCODE_AUTH_PATH);
+      assert.equal(env.STEP_PERMISSION_PRESET, runtimeMode === "auto" ? "approve-for-me" : "ask");
+      if (runtimeMode !== "auto") assert.equal(env.STEP_NON_INTERACTIVE_APPROVAL, "deny");
+    }
   });
 });

@@ -1,4 +1,27 @@
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
+import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
+import * as Stream from "effect/Stream";
+import { type HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+
+// Large downloads can take most of the installer's 45 minutes. A connection
+// that stops answering should let the user try again much sooner.
+const DOWNLOAD_IDLE_TIMEOUT = "90 seconds";
+export function downloadManagedRelease(http: HttpClient.HttpClient, url: string) {
+  return http.execute(HttpClientRequest.get(url)).pipe(
+    Effect.timeout(DOWNLOAD_IDLE_TIMEOUT),
+    Effect.flatMap(HttpClientResponse.filterStatusOk),
+    Effect.map((response) => ({
+      headers: response.headers,
+      stream: response.stream.pipe(
+        Stream.timeoutOrElse({
+          duration: DOWNLOAD_IDLE_TIMEOUT,
+          orElse: () => Stream.fail(new Cause.TimeoutError()),
+        }),
+      ),
+    })),
+  );
+}
 
 // Older pins recorded non-semver versions such as `agy_acp_server_1.1.1`; any
 // other release is an update from those.

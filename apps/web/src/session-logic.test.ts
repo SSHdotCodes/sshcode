@@ -214,7 +214,7 @@ describe("V2 session presentation", () => {
     expect(workEntryDisplayIndicatesToolFailure(recoveredEntry.entry)).toBe(false);
     expect(providerErrorPresentation(retryItem)).toEqual({
       label: "Retrying provider (2/10)",
-      detail: "Claude API overloaded. Retrying in 1.5s.",
+      detail: "Claude API overloaded. Waiting 1.5s before retry.",
     });
     expect(
       providerErrorPresentation({
@@ -734,6 +734,24 @@ describe("V2 session presentation", () => {
         optimisticMessages: [optimisticMessage],
       }),
     ).toEqual([]);
+
+    const { visibleTurnItems } = makeStreamingTimelineFixture();
+    const before = deriveTimelineEntriesFromVisibleTurnItemsWithState({
+      visibleTurnItems,
+      optimisticMessages: [],
+    });
+    const queued = deriveTimelineEntriesFromVisibleTurnItemsWithState(
+      { visibleTurnItems, optimisticMessages: [optimisticMessage] },
+      before,
+    );
+    expect(queued.entries).toBe(before.entries);
+    const removed = deriveTimelineEntriesFromVisibleTurnItemsWithState(before.input, queued);
+    expect(removed.entries).toBe(before.entries);
+    const steered = deriveTimelineEntriesFromVisibleTurnItemsWithState(
+      { visibleTurnItems, optimisticMessages: [{ ...optimisticMessage, inputIntent: "steer" }] },
+      queued,
+    );
+    expect(steered.entries.at(-1)?.id).toBe(messageId);
 
     const dispatchedItem = {
       id: TurnItemId.make("item-dispatched-queued"),

@@ -1,5 +1,6 @@
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
@@ -7,6 +8,13 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
 import { forkParked } from "../serverActivation.ts";
+
+/**
+ * Whether work last done at `lastMs` is due again. Work done in the future is from before
+ * the computer's clock was set back, and would otherwise stop until the clock caught up.
+ */
+export const intervalPassed = (lastMs: number, nowMs: number, intervalMs: number) =>
+  Math.abs(nowMs - lastMs) >= intervalMs;
 
 /** Sources load due work from their durable state; registration owns its execution lifetime. */
 export class Scheduler extends Context.Service<
@@ -19,7 +27,7 @@ export class Scheduler extends Context.Service<
   }
 >()("t3/scheduling/Scheduler") {}
 
-const make = Effect.gen(function* () {
+const make = Effect.fnUntraced(function* (every: Duration.Input) {
   const sources = yield* Ref.make(new Map<symbol, Effect.Effect<void>>());
   const register: Scheduler["Service"]["register"] = Effect.fn("Scheduler.register")(function* <
     E,
@@ -57,8 +65,11 @@ const make = Effect.gen(function* () {
   );
   // One clock for all due-work sources. A slow source cannot block another
   // source or overlap itself, and no extra missed-tick backlog is queued.
-  yield* forkParked(Effect.sleep("5 seconds").pipe(Effect.andThen(tick), Effect.forever));
+  yield* forkParked(Effect.sleep(every).pipe(Effect.andThen(tick), Effect.forever));
   return Scheduler.of({ register });
 });
 
-export const layer = Layer.effect(Scheduler, make);
+/** Tests that let days pass look less often: the clock stops for every look. */
+export const layerEvery = (every: Duration.Input) => Layer.effect(Scheduler, make(every));
+
+export const layer = layerEvery("5 seconds");

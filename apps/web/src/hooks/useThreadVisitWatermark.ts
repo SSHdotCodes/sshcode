@@ -1,4 +1,11 @@
-import { useEffectEvent, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  createContext,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
 const subscribeVisibility = (listener: () => void) => {
   document.addEventListener("visibilitychange", listener);
@@ -38,10 +45,14 @@ export function isMarkedUnreadWhileOpen(input: {
   );
 }
 
+export const ThreadVisitContext =
+  createContext<ReturnType<typeof useThreadVisitWatermark>["visitWatermark"]>(null);
+
 /** Hold the unread boundary that was visible when this thread opened. */
 export function useThreadVisitWatermark(
   threadKey: string,
-  lastVisitedAt: string | null | undefined,
+  ready: boolean,
+  readLastVisitedAt: () => string | null | undefined,
 ) {
   const lastDispatchedVisitRef = useRef<string | null>(null);
   const lastVisitDispatchAtRef = useRef(0);
@@ -54,11 +65,10 @@ export function useThreadVisitWatermark(
     lastVisitedAt: string | null;
   } | null>(null);
   const visible = useSyncExternalStore(subscribeVisibility, isVisible, () => true);
-  const ready = lastVisitedAt !== undefined;
   const capture = useEffectEvent((key: string) => {
     setWatermark({
       threadKey: key,
-      lastVisitedAt: lastVisitedAt ?? null,
+      lastVisitedAt: readLastVisitedAt() ?? null,
       openedAt: new Date().toISOString(),
     });
   });

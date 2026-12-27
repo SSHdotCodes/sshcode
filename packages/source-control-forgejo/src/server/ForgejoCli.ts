@@ -40,6 +40,7 @@ export class ForgejoCliError extends Schema.TaggedError<ForgejoCliError>()("Forg
     ]),
   ),
   httpStatus: Schema.optional(Schema.Int),
+  unanswered: Schema.optional(Schema.Boolean),
   cause: Schema.optional(Schema.Defect()),
 }) {}
 
@@ -256,6 +257,10 @@ export const make = Effect.gen(function* () {
               command: input.command ?? "tea",
               cwd: input.cwd,
               ...(input.command === "fj" ? {} : { cause }),
+              ...(cause._tag === "VcsProcessTimeoutError" ||
+              (cause._tag === "VcsProcessExitError" && cause.unanswered)
+                ? { unanswered: true }
+                : {}),
               ...(cause._tag === "VcsProcessSpawnError"
                 ? { reason: "missing-cli" as const }
                 : cause._tag === "VcsProcessExitError" && cause.failureKind === "authentication"
@@ -461,6 +466,8 @@ export const make = Effect.gen(function* () {
             : new ForgejoCliError({
                 command: "fj",
                 cwd: input.cwd,
+                // Keep only the category. The request in the cause carries credentials.
+                unanswered: error._tag === "TimeoutError" || error.reason._tag === "TransportError",
                 detail: "Forgejo did not answer. Try again.",
               }),
         ),

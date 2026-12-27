@@ -1481,19 +1481,7 @@ export function withTrackedPermissionToolCall(
 export function parsePermissionRequest(
   params: EffectAcpSchema.RequestPermissionRequest,
 ): AcpPermissionRequest {
-  const toolCall = makeToolCallState(
-    {
-      toolCallId: params.toolCall.toolCallId,
-      title: params.toolCall.title,
-      kind: params.toolCall.kind,
-      status: params.toolCall.status,
-      rawInput: params.toolCall.rawInput,
-      rawOutput: params.toolCall.rawOutput,
-      content: params.toolCall.content,
-      locations: params.toolCall.locations,
-    },
-    { fallbackStatus: "pending" },
-  );
+  const toolCall = makeToolCallState(params.toolCall, { fallbackStatus: "pending" });
   const kind = normalizeToolKind(params.toolCall.kind) ?? "unknown";
   const paths =
     kind === "edit" || kind === "delete" || kind === "move"

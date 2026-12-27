@@ -95,9 +95,9 @@ const chatListLiveAtom = Atom.family((environmentId: EnvironmentId) =>
   ).pipe(Atom.setIdleTTL(0)),
 );
 
-// One template for the heading and every row, so each column starts at one edge.
+// In a narrow pane the time stays beside the task and its update gets the next line.
 const COLUMNS =
-  "grid grid-cols-[1.25rem_minmax(0,5fr)_minmax(0,7fr)_4.5rem] items-center gap-x-4 px-3 @3xl/team-page:grid-cols-[1.25rem_minmax(0,5fr)_minmax(0,7fr)_9rem_8rem_4.5rem]";
+  "grid grid-cols-[auto_1fr_auto] items-center gap-x-3 px-2 @xl/team-page:gap-x-4 @xl/team-page:px-3 @3xl/team-page:grid-cols-[1.25rem_minmax(0,5fr)_minmax(0,7fr)_9rem_8rem_4.5rem]";
 
 /**
  * Every subagent of one lead on one page: what each is doing or what came of it, its model and
@@ -291,16 +291,18 @@ export function TeamPage(props: {
           chatListLive,
           leadStatus,
         });
+  const summary = placeholder === null ? teamSummary(rows, olderCount) : null;
 
   return (
-    <SidebarInset className="h-dvh min-h-0 overflow-hidden">
+    <SidebarInset className="@container/team h-dvh min-h-0 overflow-hidden">
       <WorkspacePageHeader electron={isElectron}>
         <UsersRoundIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-        <h1 className="min-w-0 truncate text-sm font-medium">{leadTitle}</h1>
-        <span className="shrink-0 text-xs text-muted-foreground">
-          {subagents === undefined ? null : teamSummary(rows, olderCount)}
-        </span>
-        <span className="flex-1" />
+        <div className="min-w-0 flex-1">
+          <h1 className="truncate text-sm font-medium">{leadTitle}</h1>
+          {summary ? (
+            <p className="hidden text-xs text-muted-foreground @2xl/team:block">{summary}</p>
+          ) : null}
+        </div>
         {placeholder === "gone" ? null : (
           <Button variant="outline" size="sm" onClick={() => open({ environmentId, threadId })}>
             Open chat
@@ -309,6 +311,9 @@ export function TeamPage(props: {
       </WorkspacePageHeader>
       <div className="min-h-0 flex-1 overflow-y-auto px-5 pt-3 pb-10 scrollbar-gutter-both">
         <div className="@container/team-page mx-auto w-full max-w-6xl">
+          {summary ? (
+            <p className="mb-1 px-2 text-xs text-muted-foreground @2xl/team:hidden">{summary}</p>
+          ) : null}
           {placeholder === "loading" ? (
             <p className="py-16 text-center text-sm text-muted-foreground">Loading…</p>
           ) : placeholder === "gone" ? (
@@ -326,29 +331,32 @@ export function TeamPage(props: {
           ) : (
             <div
               aria-hidden
-              className={cn(COLUMNS, "pb-1 text-2xs font-medium text-muted-foreground")}
+              className={cn(
+                COLUMNS,
+                "hidden pb-1 text-2xs font-medium text-muted-foreground @3xl/team-page:grid",
+              )}
             >
               <span />
               <span>Subagent</span>
-              <span>Now</span>
-              <span className="hidden @3xl/team-page:block">Model</span>
-              <span className="hidden @3xl/team-page:block">Computer</span>
+              <span>Activity</span>
+              <span>Model</span>
+              <span>Computer</span>
               <span className="text-end">Time</span>
             </div>
           )}
           {TEAM_GROUPS.map(({ group, label }) =>
             groups[group].length === 0 ? null : (
-              <section key={group} aria-label={label} className="mb-5">
+              <section key={group} aria-label={label} className="mb-4">
                 <h2
                   className={cn(
-                    "px-3 py-1.5 text-xs font-medium",
+                    "px-2 py-1.5 text-xs font-medium @xl/team-page:px-3",
                     group === "needsYou" ? "text-warning-foreground" : "text-muted-foreground",
                   )}
                 >
                   {label}
                   <span className="ml-1.5 font-normal">{groups[group].length}</span>
                 </h2>
-                <ul className="divide-y divide-border/60 border-y border-border/60">
+                <ul className="divide-y divide-border/60 border-t border-border/60">
                   {groups[group].map((row) => (
                     // Rows off the screen cost nothing to lay out: a lead can have a thousand.
                     <li
@@ -405,7 +413,7 @@ function TeamRowButton(props: {
       onClick={props.onOpen}
       className={cn(
         COLUMNS,
-        "h-11 w-full cursor-pointer text-left text-sm outline-none hover:bg-accent/45 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+        "min-h-11 w-full cursor-pointer gap-y-0.5 py-1.5 text-left text-sm outline-none hover:bg-accent/45 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
       )}
     >
       <ThreadRelationshipIcon
@@ -415,16 +423,8 @@ function TeamRowButton(props: {
         status={row.agent.usageLimitPause === undefined ? row.agent.status : null}
         needsYou={row.needsYou}
       />
-      <span className="min-w-0">
-        <span className="block truncate font-medium">{title}</span>
-        {/* A narrow page folds model and computer under the name. */}
-        {facts === "" ? null : (
-          <span className="block truncate text-2xs text-muted-foreground @3xl/team-page:hidden">
-            {facts}
-          </span>
-        )}
-      </span>
-      <span className="min-w-0 truncate text-xs text-muted-foreground">
+      <span className="min-w-0 font-medium wrap-anywhere">{title}</span>
+      <span className="col-start-2 col-end-4 row-start-2 min-w-0 line-clamp-2 text-xs wrap-anywhere text-muted-foreground empty:hidden @xl/team-page:col-end-3 @3xl/team-page:col-auto @3xl/team-page:row-auto @3xl/team-page:empty:block">
         {lead === null ? null : (
           <span
             className={cn(
@@ -439,13 +439,18 @@ function TeamRowButton(props: {
         {lead !== null && detail !== null && !hidden ? " · " : null}
         {hidden ? null : detail}
       </span>
+      {facts ? (
+        <span className="col-span-2 col-start-2 truncate text-2xs text-muted-foreground @xl/team-page:col-span-1 @xl/team-page:col-start-3 @xl/team-page:row-start-2 @xl/team-page:max-w-40 @xl/team-page:text-end @3xl/team-page:hidden">
+          {facts}
+        </span>
+      ) : null}
       <span className="hidden min-w-0 truncate text-xs text-muted-foreground @3xl/team-page:block">
         {row.modelLabel}
       </span>
       <span className="hidden min-w-0 truncate text-xs text-muted-foreground @3xl/team-page:block">
         {row.computer}
       </span>
-      <span className="text-end text-xs text-muted-foreground tabular-nums">
+      <span className="col-start-3 row-start-1 text-end text-xs whitespace-nowrap text-muted-foreground tabular-nums @3xl/team-page:col-auto @3xl/team-page:row-auto">
         {row.agent.usageLimitPause !== undefined ? null : row.working ? (
           <AgentElapsed agent={row.agent} compact />
         ) : row.finishedAtText !== null ? (

@@ -27,6 +27,8 @@ interface Follower {
 }
 
 interface ActionRun {
+  /** Each window reconnects under the id it first sent, even when it joined another's action. */
+  readonly actionIds: Set<string>;
   /** The request without its action id, which is all that tells two windows' requests apart. */
   readonly request: GitRunStackedActionInput;
   /** What a window that joins late is shown. Of a hook's output only the newest line is kept. */
@@ -35,6 +37,7 @@ interface ActionRun {
   readonly ended: Deferred.Deferred<void>;
   exit: Exit.Exit<unknown, GitManagerServiceError> | null;
   fiber: Fiber.Fiber<void> | null;
+  stopTimer: Fiber.Fiber<void> | null;
 }
 
 type GitActionWork<R> = (
@@ -50,7 +53,7 @@ type GitActionWork<R> = (
  */
 export const make = Effect.gen(function* () {
   const scope = yield* Effect.scope;
-  const runs = new Map<string, ActionRun>();
+  const runs = new Set<ActionRun>();
 
   const publish = (run: ActionRun, event: GitActionProgressEvent) =>
     Effect.suspend(() => {
@@ -74,18 +77,20 @@ export const make = Effect.gen(function* () {
     work: GitActionWork<R>,
   ) =>
     Effect.gen(function* () {
-      const earlier = [...runs.values()].filter(
+      const earlier = [...runs].filter(
         (other) => other.exit === null && other.request.cwd === input.cwd,
       );
       const run: ActionRun = {
+        actionIds: new Set([input.actionId]),
         request,
         events: [],
         followers: new Set(),
         ended: yield* Deferred.make<void>(),
         exit: null,
         fiber: null,
+        stopTimer: null,
       };
-      runs.set(input.actionId, run);
+      runs.add(run);
       run.fiber = yield* Effect.forEach(earlier, (other) => Deferred.await(other.ended)).pipe(
         Effect.andThen(Effect.suspend(() => work((event) => publish(run, event)))),
         Effect.onExit((exit) =>
@@ -98,7 +103,7 @@ export const make = Effect.gen(function* () {
         ),
         Effect.exit,
         Effect.andThen(Effect.sleep(FINISHED_TTL)),
-        Effect.ensuring(Effect.sync(() => runs.delete(input.actionId))),
+        Effect.ensuring(Effect.sync(() => runs.delete(run))),
         Effect.forkIn(scope),
       );
       return run;
@@ -114,6 +119,9 @@ export const make = Effect.gen(function* () {
         ),
       ),
       Effect.forkIn(scope),
+      Effect.map((timer) => {
+        run.stopTimer = timer;
+      }),
     );
 
   return {
@@ -123,7 +131,8 @@ export const make = Effect.gen(function* () {
         const follower: Follower = { actionId: input.actionId, queue };
         return Effect.acquireRelease(
           Effect.gen(function* () {
-            const known = runs.get(input.actionId);
+            const recent = [...runs];
+            const known = recent.find((other) => other.actionIds.has(input.actionId));
             if (input.resume === true && known === undefined) {
               return yield* new GitManagerError({
                 operation: "resumeStackedAction",
@@ -135,15 +144,19 @@ export const make = Effect.gen(function* () {
             const request = { ...input, actionId: "" };
             const run =
               known ??
-              [...runs.values()].find(
-                (other) => other.exit === null && Equal.equals(other.request, request),
-              ) ??
+              recent.find((other) => other.exit === null && Equal.equals(other.request, request)) ??
               (yield* start(input, request, work));
+            run.actionIds.add(input.actionId);
             for (const event of run.events) {
               yield* Queue.offer(queue, { ...event, actionId: input.actionId });
             }
-            if (run.exit === null) run.followers.add(follower);
-            else yield* close(follower, run.exit);
+            if (run.exit === null) {
+              run.followers.add(follower);
+              // A later disconnect gets its own full grace period.
+              const timer = run.stopTimer;
+              run.stopTimer = null;
+              if (timer !== null) yield* Fiber.interrupt(timer);
+            } else yield* close(follower, run.exit);
             return run;
           }),
           (run) =>

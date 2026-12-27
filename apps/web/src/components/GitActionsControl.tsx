@@ -6,7 +6,11 @@ import {
   SourceControlProviderKind,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
-import { gitFailureDescription, trackHookOutput } from "@t3tools/client-runtime/state/vcs";
+import {
+  commitMessageError,
+  gitFailureDescription,
+  trackHookOutput,
+} from "@t3tools/client-runtime/state/vcs";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -20,7 +24,6 @@ import type {
   SourceControlProviderDiscoveryItem,
   SourceControlPublishRepositoryResult,
   SourceControlRepositoryVisibility,
-  VcsStatusResult,
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import * as Option from "effect/Option";
@@ -49,6 +52,7 @@ import { useOpenPrLink } from "~/lib/openPullRequestLink";
 import {
   type DefaultBranchConfirmableAction,
   getGitActionDisabledReason,
+  gitConfirmationProblem,
   type GitActionIconName,
   requiresDefaultBranchConfirmation,
   resolveDefaultBranchActionDialogCopy,
@@ -196,7 +200,7 @@ interface RunGitActionWithToastInput {
   onConfirmed?: () => void;
   onDone?: () => void;
   skipDefaultBranchPrompt?: boolean;
-  statusOverride?: VcsStatusResult | null;
+  expectedBranch?: string | null;
   featureBranch?: boolean;
   filePaths?: string[];
 }
@@ -796,7 +800,11 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
                     setPublishRepositoryOverride(event.target.value);
                   }}
                   onKeyDown={(event) => {
-                    if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                    if (
+                      event.key === "Enter" &&
+                      !event.nativeEvent.isComposing &&
+                      event.keyCode !== 229
+                    ) {
                       event.preventDefault();
                       submitPublishRepository();
                     }
@@ -1084,9 +1092,12 @@ export default function GitActionsControl({
   const isLocalDraftThread = activeDraftThread !== null && activeServerThread === null;
   const canChangeThreadBranch = canWriteSourceControl && (isLocalDraftThread || canOperateThread);
   const setDraftThreadContext = useComposerDraftStore((store) => store.setDraftThreadContext);
-  const [isCommitDialogOpen, setIsCommitDialogOpen] = useState(false);
+  // Undefined closes the dialog. Null means the user opened it on a detached HEAD.
+  const [commitBranch, setCommitBranch] = useState<string | null>();
+  const isCommitDialogOpen = commitBranch !== undefined;
   const commitDraft = useCommitDrafts((drafts) => drafts[successScopeKey]);
   const dialogCommitMessage = commitDraft?.message ?? "";
+  const messageError = commitMessageError(dialogCommitMessage);
   const chosenFiles = commitDraft?.files ?? null;
   const setDialogCommitMessage = (message: string) => editCommitDraft(successScopeKey, { message });
   const setChosenFiles = (files: ReadonlySet<string> | null) =>
@@ -1100,7 +1111,7 @@ export default function GitActionsControl({
   const [dialogScopeKey, setDialogScopeKey] = useState(successScopeKey);
   if (dialogScopeKey !== successScopeKey) {
     setDialogScopeKey(successScopeKey);
-    setIsCommitDialogOpen(false);
+    setCommitBranch(undefined);
     setIsPublishDialogOpen(false);
     setPendingDefaultBranchAction(null);
   }
@@ -1212,6 +1223,10 @@ export default function GitActionsControl({
   const isRepo = gitStatus?.isRepo ?? true;
   const hasPrimaryRemote = gitStatus?.hasPrimaryRemote ?? false;
   const gitStatusForActions = gitStatus;
+  const commitBranchChanged = isCommitDialogOpen && commitBranch !== gitStatus?.refName;
+  const confirmationProblem = pendingDefaultBranchAction
+    ? gitConfirmationProblem(pendingDefaultBranchAction.branchName, gitStatus)
+    : null;
   // Matches the diff panel's Changes view. Older servers only report uncommitted totals.
   const changesTotals = gitStatusForActions?.branchChanges ?? gitStatusForActions?.workingTree;
   const changesSummary = isPanel && changesTotals ? formatDiffSummary(changesTotals) : undefined;
@@ -1226,6 +1241,7 @@ export default function GitActionsControl({
   const selectedFiles = allFiles.filter((f) => chosenFiles?.has(f.path) ?? true);
   const allSelected = selectedFiles.length === allFiles.length;
   const noneSelected = selectedFiles.length === 0;
+  const commitBlocked = commitBranchChanged || noneSelected || messageError !== null;
 
   const initAction = useVcsInitAction(sourceControlScope);
   const runImmediateGitAction = useGitStackedAction(sourceControlScope);
@@ -1336,7 +1352,7 @@ export default function GitActionsControl({
       onConfirmed,
       onDone,
       skipDefaultBranchPrompt = false,
-      statusOverride,
+      expectedBranch = gitStatusForActions?.refName ?? null,
       featureBranch = false,
       filePaths,
     }: RunGitActionWithToastInput) {
@@ -1348,18 +1364,17 @@ export default function GitActionsControl({
           !readEnvironmentScope(activeEnvironmentId, AuthOrchestrationOperateScope))
       )
         return;
-      const actionStatus = statusOverride ?? gitStatusForActions;
-      const actionBranch = actionStatus?.refName ?? null;
-      const actionIsDefaultBranch = featureBranch ? false : isDefaultRef;
+      const actionIsDefaultBranch =
+        !featureBranch && isDefaultRef && expectedBranch === gitStatusForActions?.refName;
       const actionCanCommit =
         action === "commit" || action === "commit_push" || action === "commit_push_pr";
       const includesCommit =
         actionCanCommit &&
-        (action === "commit" || !!actionStatus?.hasWorkingTreeChanges || featureBranch);
+        (action === "commit" || !!gitStatusForActions?.hasWorkingTreeChanges || featureBranch);
       if (
         !skipDefaultBranchPrompt &&
         requiresDefaultBranchConfirmation(action, actionIsDefaultBranch) &&
-        actionBranch
+        expectedBranch
       ) {
         if (
           action !== "push" &&
@@ -1371,7 +1386,7 @@ export default function GitActionsControl({
         }
         setPendingDefaultBranchAction({
           action,
-          branchName: actionBranch,
+          branchName: expectedBranch,
           includesCommit,
           ...(commitMessage ? { commitMessage } : {}),
           ...(onConfirmed ? { onConfirmed } : {}),
@@ -1390,6 +1405,7 @@ export default function GitActionsControl({
         actionId,
         onProgress: hookOutput.onProgress,
         action,
+        expectedBranch,
         ...(commitMessage ? { commitMessage } : {}),
         ...(featureBranch ? { featureBranch } : {}),
         ...(filePaths ? { filePaths } : {}),
@@ -1451,6 +1467,7 @@ export default function GitActionsControl({
             closeResultToast();
             void runGitActionWithToast({
               action: toastCta.action.kind,
+              expectedBranch: actionResult.branch.name ?? expectedBranch,
             });
           },
         };
@@ -1510,7 +1527,7 @@ export default function GitActionsControl({
   );
 
   const continuePendingDefaultBranchAction = () => {
-    if (!pendingDefaultBranchAction) return;
+    if (!pendingDefaultBranchAction || confirmationProblem) return;
     const { action, commitMessage, onConfirmed, filePaths } = pendingDefaultBranchAction;
     setPendingDefaultBranchAction(null);
     void runGitActionWithToast({
@@ -1523,19 +1540,20 @@ export default function GitActionsControl({
   };
 
   /** The server makes the branch only together with a commit; commits already made need it first. */
-  const moveToFeatureBranch = async (): Promise<boolean> => {
-    if (activeEnvironmentId === null || gitCwd === null) return false;
+  const moveToFeatureBranch = async (expectedBranch: string) => {
+    if (activeEnvironmentId === null || gitCwd === null) return null;
     const result = await createRef({
       environmentId: activeEnvironmentId,
       input: {
         cwd: gitCwd,
+        expectedBranch,
         refName: resolveAutoFeatureBranchName((featureBranchNames ?? []).map(({ name }) => name)),
         switchRef: true,
       },
     });
     if (result._tag === "Success") {
       persistThreadBranchSync(result.value.refName, true);
-      return true;
+      return result.value.refName;
     }
     if (!isAtomCommandInterrupted(result)) {
       keepFailureToast(
@@ -1551,17 +1569,22 @@ export default function GitActionsControl({
         ),
       );
     }
-    return false;
+    return null;
   };
 
   const checkoutFeatureBranchAndContinuePendingAction = async () => {
-    if (!canChangeThreadBranch || !pendingDefaultBranchAction) return;
+    if (!canChangeThreadBranch || !pendingDefaultBranchAction || confirmationProblem) return;
     const { action, includesCommit, commitMessage, onConfirmed, filePaths } =
       pendingDefaultBranchAction;
     setPendingDefaultBranchAction(null);
     if (!includesCommit) {
-      if (await moveToFeatureBranch())
-        void runGitActionWithToast({ action, skipDefaultBranchPrompt: true });
+      const created = await moveToFeatureBranch(pendingDefaultBranchAction.branchName);
+      if (created)
+        void runGitActionWithToast({
+          action,
+          expectedBranch: created,
+          skipDefaultBranchPrompt: true,
+        });
       return;
     }
     void runGitActionWithToast({
@@ -1575,7 +1598,7 @@ export default function GitActionsControl({
   };
 
   const closeCommitDialog = () => {
-    setIsCommitDialogOpen(false);
+    setCommitBranch(undefined);
     setIsEditingFiles(false);
   };
 
@@ -1586,8 +1609,8 @@ export default function GitActionsControl({
     if (now?.files === chosenFiles) setChosenFiles(null);
   };
 
-  const runDialogActionOnNewBranch = () => {
-    if (!canChangeThreadBranch || !isCommitDialogOpen) return;
+  const runDialogAction = (featureBranch: boolean) => {
+    if (!isCommitDialogOpen || commitBlocked || (featureBranch && !canChangeThreadBranch)) return;
     const commitMessage = dialogCommitMessage.trim();
     closeCommitDialog();
 
@@ -1595,9 +1618,9 @@ export default function GitActionsControl({
       action: "commit",
       onDone: forgetCommitDraft,
       ...(commitMessage ? { commitMessage } : {}),
-      ...(!allSelected ? { filePaths: selectedFiles.map((f) => f.path) } : {}),
-      featureBranch: true,
-      skipDefaultBranchPrompt: true,
+      // An excluded file can disappear from status and come back before Git stages the files.
+      ...(chosenFiles !== null ? { filePaths: selectedFiles.map((f) => f.path) } : {}),
+      ...(featureBranch ? { featureBranch: true, skipDefaultBranchPrompt: true } : {}),
     });
   };
 
@@ -1685,19 +1708,7 @@ export default function GitActionsControl({
     // A choice whose files are all committed or gone by now chooses nothing.
     if (chosenFiles !== null && noneSelected) setChosenFiles(null);
     setIsEditingFiles(false);
-    setIsCommitDialogOpen(true);
-  };
-
-  const runDialogAction = () => {
-    if (!isCommitDialogOpen) return;
-    const commitMessage = dialogCommitMessage.trim();
-    closeCommitDialog();
-    void runGitActionWithToast({
-      action: "commit",
-      onDone: forgetCommitDraft,
-      ...(commitMessage ? { commitMessage } : {}),
-      ...(!allSelected ? { filePaths: selectedFiles.map((f) => f.path) } : {}),
-    });
+    setCommitBranch(gitStatusForActions?.refName);
   };
 
   const openChangedFileInEditor = useCallback(
@@ -2081,7 +2092,11 @@ export default function GitActionsControl({
         <DialogPopup>
           <DialogHeader>
             <DialogTitle>{COMMIT_DIALOG_TITLE}</DialogTitle>
-            <DialogDescription>{COMMIT_DIALOG_DESCRIPTION}</DialogDescription>
+            <DialogDescription>
+              {commitBranchChanged
+                ? "The branch changed. Close this dialog and check the current branch before committing."
+                : COMMIT_DIALOG_DESCRIPTION}
+            </DialogDescription>
           </DialogHeader>
           <DialogPanel>
             <div className="space-y-3 rounded-xl bg-zinc-25 p-3 text-sm ring-1 ring-black/5 dark:bg-white/[0.035] dark:ring-white/5">
@@ -2188,11 +2203,17 @@ export default function GitActionsControl({
               <p className="text-sm font-medium">Commit message (optional)</p>
               <Textarea
                 aria-label="Commit message"
+                aria-invalid={messageError !== null}
                 value={dialogCommitMessage}
                 onChange={(event) => setDialogCommitMessage(event.target.value)}
                 placeholder="Leave empty to auto-generate"
                 size="sm"
               />
+              {messageError && (
+                <p role="alert" className="text-xs text-destructive">
+                  {messageError}
+                </p>
+              )}
             </div>
           </DialogPanel>
           <DialogFooter variant="bare">
@@ -2209,15 +2230,15 @@ export default function GitActionsControl({
             <Button
               variant="outline"
               size="sm"
-              disabled={!canChangeThreadBranch || noneSelected}
-              onClick={runDialogActionOnNewBranch}
+              disabled={!canChangeThreadBranch || commitBlocked}
+              onClick={() => runDialogAction(true)}
             >
               Commit on new branch
             </Button>
             <Button
               size="sm"
-              disabled={!canWriteSourceControl || noneSelected}
-              onClick={runDialogAction}
+              disabled={!canWriteSourceControl || commitBlocked}
+              onClick={() => runDialogAction(false)}
             >
               Commit
             </Button>
@@ -2247,7 +2268,9 @@ export default function GitActionsControl({
             <DialogTitle>
               {pendingDefaultBranchActionCopy?.title ?? "Run action on default branch?"}
             </DialogTitle>
-            <DialogDescription>{pendingDefaultBranchActionCopy?.description}</DialogDescription>
+            <DialogDescription>
+              {confirmationProblem ?? pendingDefaultBranchActionCopy?.description}
+            </DialogDescription>
           </DialogHeader>
           <DialogFooter variant="bare" className="sm:flex-wrap sm:items-center">
             <Button
@@ -2263,7 +2286,7 @@ export default function GitActionsControl({
               variant="outline"
               size="sm-multiline"
               onClick={continuePendingDefaultBranchAction}
-              disabled={!canWriteSourceControl}
+              disabled={!canWriteSourceControl || confirmationProblem !== null}
             >
               {pendingDefaultBranchActionCopy?.continueLabel ?? "Continue"}
             </Button>
@@ -2271,7 +2294,7 @@ export default function GitActionsControl({
               className="w-full max-w-full sm:w-auto"
               size="sm-multiline"
               onClick={() => void checkoutFeatureBranchAndContinuePendingAction()}
-              disabled={!canChangeThreadBranch}
+              disabled={!canChangeThreadBranch || confirmationProblem !== null}
             >
               Check out feature branch & continue
             </Button>

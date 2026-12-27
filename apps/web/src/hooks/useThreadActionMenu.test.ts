@@ -22,6 +22,8 @@ const OWN_CHAT = { rootThreadId: "thread", parentThreadId: null, relationshipToP
 const state = vi.hoisted(() => ({
   granted: new Set<string>(),
   lineage: {} as object,
+  runtime: null as object | null,
+  settledOverride: null as "settled" | "active" | null,
   subagents: 0,
   metadata: vi.fn(),
   effects: [] as string[],
@@ -83,7 +85,8 @@ vi.mock("../state/entities", () => ({
     title: "Thread",
     branch: "main",
     worktreePath: null,
-    runtime: null,
+    runtime: state.runtime,
+    settledOverride: state.settledOverride,
     latestRun: null,
     lineage: state.lineage,
     archivedAt: null,
@@ -228,6 +231,17 @@ describe("thread menu permissions", () => {
     expect(items.find((item) => item.id === "copy")?.disabled).not.toBe(true);
   });
 
+  it("leaves Rename out where the title cannot be typed over, and keeps its line", () => {
+    createMenu().openMenu(position);
+    useThreadActionMenu({ threadRef: target }).openMenu(position);
+    const [withRename, without] = state.show.mock.calls.map(([items]) => items);
+    const at = withRename!.findIndex((item) => item.id === "rename");
+    expect(without!.map((item) => item.id)).toEqual(
+      withRename!.flatMap((item) => (item.id === "rename" ? [] : [item.id])),
+    );
+    expect(without![at]).toEqual({ ...withRename![at + 1], separatorBefore: true });
+  });
+
   it("allows the target grant even when the primary environment is denied", () => {
     state.granted = new Set(["secondary"]);
     createMenu().openMenu(position);
@@ -297,6 +311,20 @@ describe("thread menu permissions", () => {
     createMenu().openMenu(position);
     await state.completed.promise;
     expect(state.copied).toBe("/worktrees/app-made");
+  });
+
+  it("offers Un-settle on a lead marked settled while its subagents are still running", () => {
+    state.runtime = { status: "idle" };
+    state.settledOverride = "settled";
+    try {
+      createMenu().openMenu(position);
+      const ids = state.show.mock.calls[0]![0].map((item) => item.id);
+      expect(ids).toContain("unsettle");
+      expect(ids).not.toContain("settle");
+    } finally {
+      state.runtime = null;
+      state.settledOverride = null;
+    }
   });
 
   it("offers no muting on a subagent, whose alerts are its lead chat's", () => {

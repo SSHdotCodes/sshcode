@@ -29,7 +29,7 @@ function boundLines(text: string, maxChars: number) {
   let hintStart = lines.length;
   while (
     hintStart > 0 &&
-    /^\[(tree truncated|accessibility degraded: [^\n]*)\]$/.test(lines[hintStart - 1]!)
+    /^\[(tree truncated|(?:accessibility degraded|recovery): [^\n]*)\]$/.test(lines[hintStart - 1]!)
   )
     hintStart--;
   const hints = lines.slice(hintStart);

@@ -113,6 +113,11 @@ describe("ResourceCleanupService", () => {
       cleanup.trackThread(moved);
       yield* cleanup.cleanupAttachments([attachment]);
       expect(NodeFS.existsSync(file)).toBe(true);
+      // A saved message with whitespace still names the very same file.
+      yield* sql`UPDATE orchestration_v2_projection_messages
+        SET payload_json = json_pretty(payload_json) WHERE thread_id = 'recovered'`;
+      yield* cleanup.cleanupAttachments([attachment]);
+      expect(NodeFS.existsSync(file)).toBe(true);
       yield* sql`UPDATE orchestration_v2_projection_threads SET deleted_at = '2026-01-02' WHERE thread_id = 'recovered'`;
       cleanup.trackThread({ ...moved, deletedAt: DateTime.makeUnsafe("2026-01-02T00:00:00Z") });
       yield* cleanup.cleanupAttachments([attachment]);

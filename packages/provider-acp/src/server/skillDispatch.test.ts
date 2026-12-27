@@ -18,6 +18,19 @@ describe("dispatchAcpSkillMention", () => {
     expect(dispatchAcpSkillMention("$nova", skills)).toBe("/nova");
   });
 
+  it("runs a skill after a leading file path and preserves real commands on retry", () => {
+    for (const mention of ["$nova", "/nova"]) {
+      const prompt = dispatchAcpSkillMention(
+        `  /workspace/file.ts:12 check this ${mention}`,
+        skills,
+      );
+      expect(prompt).toBe("/nova /workspace/file.ts:12 check this");
+      expect(dispatchAcpSkillMention(prompt, skills)).toBe(prompt);
+    }
+    const command = "/apps/web:deploy $nova";
+    expect(dispatchAcpSkillMention(command, skills)).toBe(command);
+  });
+
   it("leaves unknown names, paths, prices and native commands alone", () => {
     for (const prompt of ["echo $HOME", "check /usr/bin", "costs $20k", "/review $nova now"])
       expect(dispatchAcpSkillMention(prompt, skills)).toBe(prompt);

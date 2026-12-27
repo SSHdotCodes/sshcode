@@ -46,6 +46,7 @@ vi.mock("../state/environments", async (load) => ({
       {
         environmentId: thread.environmentId,
         label: "This Mac",
+        entry: { enabled: true },
         connection: { phase: state.phase, resting: false },
         serverConfig: null,
       },

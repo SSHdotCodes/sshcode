@@ -1,4 +1,5 @@
 import * as ICloudFolders from "../workspace/ICloudFolders.ts";
+import { mayBeInGitWorkTree } from "../vcs/gitWorkTreeHint.ts";
 import { SourceControlProviderKind } from "@t3tools/contracts";
 import * as Arr from "effect/Array";
 import * as Cache from "effect/Cache";
@@ -103,6 +104,16 @@ export interface GitRemoteStatusOptions extends GitVcsDriver.GitRemoteStatusOpti
   readonly refreshMissingPullRequest?: boolean;
 }
 
+/** The local branch Git counted, which can differ from the PR's head on a fork. */
+export interface GitRemoteStatus {
+  readonly branch: string | null;
+  readonly status: VcsStatusRemoteResult;
+}
+
+export function matchesLocalBranch(local: VcsStatusLocalResult, remote: GitRemoteStatus | null) {
+  return remote === null ? !local.isRepo : local.isRepo && local.refName === remote.branch;
+}
+
 export type GitBranchPullRequest = NonNullable<VcsStatusResult["pr"]> & {
   readonly repositoryKey: string | null;
   readonly updatedAt: string | null;
@@ -133,7 +144,7 @@ export class GitManager extends Context.Service<
     readonly remoteStatus: (
       input: VcsStatusInput,
       options?: GitRemoteStatusOptions,
-    ) => Effect.Effect<VcsStatusRemoteResult | null, GitManagerServiceError>;
+    ) => Effect.Effect<GitRemoteStatus | null, GitManagerServiceError>;
     /**
      * Resolve the PR for a saved branch without changing the current checkout.
      * `refresh` asks the host again. `freshGitState` rereads the branch's git
@@ -609,6 +620,8 @@ function sanitizeProgressText(value: string): string | null {
 }
 
 interface CommitAndBranchSuggestion {
+  tree: string;
+  joins: string;
   subject: string;
   body: string;
   branch?: string | undefined;
@@ -1142,7 +1155,7 @@ export const make = Effect.gen(function* () {
   const normalizeStatusCacheKey = canonicalizeExistingPath;
   const nonRepositoryStatusDetails: GitVcsDriver.GitStatusDetails = {
     isRepo: false,
-    hasOriginRemote: false,
+    primaryRemoteName: null,
     isDefaultBranch: false,
     branch: null,
     upstreamRef: null,
@@ -1160,7 +1173,7 @@ export const make = Effect.gen(function* () {
         Effect.catchIf(isNotGitRepositoryError, () => Effect.succeed(nonRepositoryStatusDetails)),
       );
     const hostingProvider = details.isRepo
-      ? yield* resolveHostingProvider(cwd, details.branch, details.hasOriginRemote)
+      ? yield* resolveHostingProvider(cwd, details.branch, details.primaryRemoteName)
       : null;
 
     return {
@@ -1169,7 +1182,7 @@ export const make = Effect.gen(function* () {
         : {}),
       isRepo: details.isRepo,
       ...(hostingProvider ? { sourceControlProvider: hostingProvider } : {}),
-      hasPrimaryRemote: details.hasOriginRemote,
+      hasPrimaryRemote: details.primaryRemoteName !== null,
       isDefaultRef: details.isDefaultBranch,
       refName: details.branch,
       hasWorkingTreeChanges: details.hasWorkingTreeChanges,
@@ -1473,12 +1486,15 @@ export const make = Effect.gen(function* () {
         : null;
 
     return {
-      hasUpstream: details.hasUpstream,
-      aheadCount: details.aheadCount,
-      behindCount: details.behindCount,
-      aheadOfDefaultCount: details.aheadOfDefaultCount,
-      pr,
-    } satisfies VcsStatusRemoteResult;
+      branch: details.branch,
+      status: {
+        hasUpstream: details.hasUpstream,
+        aheadCount: details.aheadCount,
+        behindCount: details.behindCount,
+        aheadOfDefaultCount: details.aheadOfDefaultCount,
+        pr,
+      },
+    } satisfies GitRemoteStatus;
   });
   const remoteStatusResultCache = yield* Cache.makeWith((cwd: string) => readRemoteStatus(cwd), {
     capacity: STATUS_RESULT_CACHE_CAPACITY,
@@ -1495,19 +1511,17 @@ export const make = Effect.gen(function* () {
   const resolveHostingProvider = Effect.fn("resolveHostingProvider")(function* (
     cwd: string,
     branch: string | null,
-    hasOriginRemote: boolean,
+    primary: string | null,
   ) {
-    const preferredRemoteName =
-      branch === null
-        ? "origin"
-        : ((yield* readConfigValueNullable(cwd, `branch.${branch}.remote`)) ?? "origin");
-    const remoteUrl =
-      preferredRemoteName === "origin"
-        ? hasOriginRemote
-          ? yield* readConfigValueNullable(cwd, "remote.origin.url")
-          : null
-        : ((yield* readConfigValueNullable(cwd, `remote.${preferredRemoteName}.url`)) ??
-          (hasOriginRemote ? yield* readConfigValueNullable(cwd, "remote.origin.url") : null));
+    const remote =
+      branch === null ? null : yield* readConfigValueNullable(cwd, `branch.${branch}.remote`);
+    let preferredRemoteName = remote ?? primary;
+    if (!preferredRemoteName) return null;
+    let remoteUrl = yield* readConfigValueNullable(cwd, `remote.${preferredRemoteName}.url`);
+    if (!remoteUrl && primary && primary !== preferredRemoteName) {
+      preferredRemoteName = primary;
+      remoteUrl = yield* readConfigValueNullable(cwd, `remote.${primary}.url`);
+    }
 
     const provider = remoteUrl ? detectSourceControlProviderFromGitRemoteUrl(remoteUrl) : null;
     if (!remoteUrl || provider?.kind !== "unknown") return provider;
@@ -2187,6 +2201,8 @@ export const make = Effect.gen(function* () {
       const customCommit = parseCustomCommitMessage(input.commitMessage ?? "");
       if (customCommit) {
         return {
+          tree: context.tree,
+          joins: context.joins,
           subject: customCommit.subject,
           body: customCommit.body,
           ...(input.includeBranch
@@ -2211,6 +2227,8 @@ export const make = Effect.gen(function* () {
         .pipe(Effect.map((result) => sanitizeCommitMessage(result)));
 
       return {
+        tree: context.tree,
+        joins: context.joins,
         subject: generated.subject,
         body: generated.body,
         ...(generated.branch !== undefined ? { branch: generated.branch } : {}),
@@ -2224,6 +2242,7 @@ export const make = Effect.gen(function* () {
     cwd: string,
     action: "commit" | "commit_push" | "commit_push_pr",
     branch: string | null,
+    parent: string | null,
     commitMessage?: string,
     preResolvedSuggestion?: CommitAndBranchSuggestion,
     filePaths?: readonly string[],
@@ -2316,6 +2335,7 @@ export const make = Effect.gen(function* () {
       timeoutMs: COMMIT_TIMEOUT_MS,
       // Another chat or a terminal can switch the checkout while the message is written.
       expectedBranch: branch,
+      expectedCommit: { parent, tree: suggestion.tree, joins: suggestion.joins },
       stage: filePaths ? { filePaths } : {},
       ...(commitProgress ? { progress: commitProgress } : {}),
     });
@@ -2556,10 +2576,21 @@ export const make = Effect.gen(function* () {
     },
   );
   const status: GitManager["Service"]["status"] = Effect.fn("status")(function* (input) {
-    const [local, remote] = yield* Effect.all([localStatus(input), remoteStatus(input)], {
+    let [local, remote] = yield* Effect.all([localStatus(input), remoteStatus(input)], {
       concurrency: "unbounded",
     });
-    return mergeGitStatusParts(local, remote);
+    if (!matchesLocalBranch(local, remote)) {
+      yield* invalidateLocalStatusResultCache(input.cwd);
+      local = yield* localStatus(input);
+      if (local.isRepo && !matchesLocalBranch(local, remote)) {
+        yield* invalidateRemoteStatusResultCache(input.cwd);
+        remote = yield* remoteStatus(input, { refreshUpstream: false });
+      }
+    }
+    return mergeGitStatusParts(
+      local,
+      matchesLocalBranch(local, remote) ? (remote?.status ?? null) : null,
+    );
   });
   // Discovery and the settlement sweep call branchPullRequest for every thread
   // each minute, and most calls find the PR answer already cached. The git
@@ -2572,8 +2603,17 @@ export const make = Effect.gen(function* () {
   // for fresh reads (`freshGitState`) before it persists an answer.
   const prLookupGitStateByKey = new Map<
     string,
-    { readonly readAtMs: number; readonly result: Result.Result<string | null, GitCommandError> }
+    {
+      readonly readAtMs: number;
+      readonly result: Result.Result<string | null, GitCommandError>;
+      readonly missingCheckout: boolean;
+    }
   >();
+  const mayHaveCheckout = (cwd: string) =>
+    mayBeInGitWorkTree(cwd, { recheckFailedRemote: true }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
   const rememberPrLookupGitState = (
     cwd: string,
     key: string,
@@ -2600,6 +2640,10 @@ export const make = Effect.gen(function* () {
       if (Result.isFailure(result) && result.failure.reason !== "not_a_repository") {
         return yield* Effect.fail(result.failure);
       }
+      // An ambiguous marker, like HEAD in a broken bare repo, should
+      // keep the normal TTL instead of forcing a retry for every branch.
+      const missingCheckout =
+        key === "remotes" && Result.isFailure(result) && !(yield* mayHaveCheckout(cwd));
       const latest = prLookupGitStateByKey.get(entryKey);
       if (prLookupEpoch(cwd) !== epoch || (latest !== undefined && latest.readAtMs > readAtMs)) {
         return yield* Effect.fromResult(result);
@@ -2609,7 +2653,7 @@ export const make = Effect.gen(function* () {
         const oldestKey = prLookupGitStateByKey.keys().next().value;
         if (oldestKey !== undefined) prLookupGitStateByKey.delete(oldestKey);
       }
-      prLookupGitStateByKey.set(entryKey, { readAtMs, result });
+      prLookupGitStateByKey.set(entryKey, { readAtMs, result, missingCheckout });
       return yield* Effect.fromResult(result);
     });
   const settledPrLookupByBranchKey = new Map<
@@ -2866,6 +2910,18 @@ export const make = Effect.gen(function* () {
     "branchPullRequest",
   )(function* ({ cwd, branch }, options) {
     const cacheCwd = yield* normalizeStatusCacheKey(cwd);
+    // A failed checkout answers for all branches, even across sweep intervals
+    // and turn-end refreshes. Keep the error: "no PR" could unlink a chat.
+    const remotesKey = `${cacheCwd}\u0000remotes`;
+    const previous = prLookupGitStateByKey.get(remotesKey);
+    if (previous?.missingCheckout && Result.isFailure(previous.result)) {
+      const mayHaveReturned = yield* mayHaveCheckout(cacheCwd);
+      if (prLookupGitStateByKey.get(remotesKey) === previous) {
+        if (!mayHaveReturned) return yield* Effect.fail(previous.result.failure);
+        // A replacement repository must not inherit the old refs or PR answers.
+        yield* invalidateStatus(cacheCwd);
+      }
+    }
     const refresh = options?.refresh === true;
     const freshGitState = refresh || options?.freshGitState === true;
     const pullRequest = yield* lookupBranchPullRequest(cacheCwd, branch, {
@@ -3355,6 +3411,14 @@ export const make = Effect.gen(function* () {
         GitManagerServiceError
       > {
         const initialStatus = yield* gitCore.statusDetails(input.cwd);
+        if (input.expectedBranch !== undefined && input.expectedBranch !== initialStatus.branch) {
+          return yield* new GitManagerError({
+            operation: "runStackedAction",
+            cwd: input.cwd,
+            detail:
+              "The branch changed before Git started. Check the current branch and try again.",
+          });
+        }
         const wantsCommit = isCommitAction(input.action);
         const wantsPush =
           input.action === "push" ||
@@ -3398,6 +3462,7 @@ export const make = Effect.gen(function* () {
           });
         }
 
+        let parent = initialStatus.headCommit ?? null;
         // The host refuses a push from a branch that is behind, and once the commit is made only a
         // merge or rebase helps. So the new commits come first, as "Pull" takes them. Where they
         // touch files changed here, Git changes nothing and the push says what to do.
@@ -3414,13 +3479,16 @@ export const make = Effect.gen(function* () {
             phase: "commit",
             label: "Pulling new commits...",
           });
-          yield* gitCore
-            .pullCurrentBranch(input.cwd)
+          const pulled = yield* gitCore
+            .pullCurrentBranch(input.cwd, initialStatus.branch)
             .pipe(
               Effect.catch((error) =>
                 Effect.logInfo("new commits could not be pulled before committing", { error }),
               ),
             );
+          if (pulled?.status === "pulled") {
+            parent = pulled.headCommit;
+          }
         }
 
         let branchStep: { status: "created" | "skipped_not_requested"; name?: string };
@@ -3496,6 +3564,7 @@ export const make = Effect.gen(function* () {
                   input.cwd,
                   commitAction,
                   currentBranch,
+                  parent,
                   commitMessageForStep,
                   preResolvedCommitSuggestion,
                   input.filePaths,
@@ -3506,6 +3575,7 @@ export const make = Effect.gen(function* () {
             )
           : { status: "skipped_not_requested" as const };
 
+        const tip = commit.status === "created" ? commit.commitSha : parent;
         const push = wantsPush
           ? yield* progress
               .emit({
@@ -3520,7 +3590,10 @@ export const make = Effect.gen(function* () {
                     input.cwd,
                     currentBranch,
                     // Push the branch the action started on, not one checked out since.
-                    currentBranch === null ? undefined : { expectedBranch: currentBranch },
+                    {
+                      ...(currentBranch === null ? {} : { expectedBranch: currentBranch }),
+                      commitSha: tip ?? null,
+                    },
                   ),
                 ),
               )

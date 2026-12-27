@@ -27,6 +27,7 @@ import {
   mergeEnvironmentSettings,
   persistClientSettingsPatch,
   persistClientSettingsUpdate,
+  saveProjectGroupingOverride,
   prepareModelPreferencesPatch,
   resolveEnvironmentIdentificationMode,
 } from "./useSettings";
@@ -45,6 +46,230 @@ afterEach(() => {
 });
 
 describe("the app's other windows", () => {
+  it("keeps another project's grouping when a stale window saves or clears its own", async () => {
+    let disk: ClientSettings = DEFAULT_CLIENT_SETTINGS;
+    persistenceMocks.getClientSettings.mockImplementation(async () => disk);
+    persistenceMocks.setClientSettings.mockImplementation(async (settings) => {
+      disk = settings;
+    });
+    await ensureClientSettingsHydrated();
+    vi.stubGlobal("window", { navigator: {} });
+    try {
+      disk = { ...disk, sidebarProjectGroupingOverrides: { first: "separate" } };
+      await saveProjectGroupingOverride("second", "repository_path");
+      expect(disk.sidebarProjectGroupingOverrides).toEqual({
+        first: "separate",
+        second: "repository_path",
+      });
+      disk = {
+        ...disk,
+        sidebarProjectGroupingOverrides: { first: "repository", second: "repository_path" },
+      };
+      await saveProjectGroupingOverride("second", "inherit");
+      expect(disk.sidebarProjectGroupingOverrides).toEqual({ first: "repository" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([
+    { enabled: false, save: "patch" },
+    { enabled: false, save: "update" },
+    { enabled: true, save: "patch" },
+    { enabled: true, save: "update" },
+  ])(
+    "keeps privacy $enabled when another window uses $save before hearing the change",
+    async ({ enabled, save }) => {
+      let disk = { ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: !enabled };
+      persistenceMocks.getClientSettings.mockImplementation(async () => disk);
+      persistenceMocks.setClientSettings.mockImplementation(async (settings) => {
+        disk = settings;
+      });
+      await ensureClientSettingsHydrated();
+      vi.resetModules();
+      const other = await import("./useSettings");
+      await other.ensureClientSettingsHydrated();
+      vi.stubGlobal("window", { navigator: {} });
+      try {
+        await persistClientSettingsPatch({ screenRecordingPrivacy: enabled });
+        expect(other.getClientSettings().screenRecordingPrivacy).toBe(!enabled);
+        if (save === "patch") await other.persistClientSettingsPatch({ wordWrap: false });
+        else
+          await other.persistClientSettingsUpdate((settings) => ({ ...settings, wordWrap: false }));
+        expect(disk).toMatchObject({ screenRecordingPrivacy: enabled, wordWrap: false });
+        expect(other.getClientSettings().screenRecordingPrivacy).toBe(enabled);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it.each([
+    { when: "during our write", initial: false, enabled: true },
+    { when: "during our write with a stale copy", initial: true, enabled: true },
+    { when: "during our write", initial: true, enabled: false },
+    { when: "before a later switch off", initial: false, enabled: false },
+  ])(
+    "keeps privacy $enabled when the other window saves $when",
+    async ({ when, initial, enabled }) => {
+      let disk = { ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: initial };
+      persistenceMocks.getClientSettings.mockImplementation(async () => disk);
+      persistenceMocks.setClientSettings.mockImplementation(async (settings) => {
+        disk = settings;
+      });
+      await ensureClientSettingsHydrated();
+      vi.resetModules();
+      const other = await import("./useSettings");
+      const messages = await import("~/chatWindow/windowMessages");
+      await other.ensureClientSettingsHydrated();
+      let deliver = true;
+      vi.stubGlobal(
+        "BroadcastChannel",
+        class extends EventTarget {
+          postMessage(message: Parameters<typeof receiveWindowMessage>[0]) {
+            if (deliver) receiveWindowMessage(message);
+          }
+        },
+      );
+      vi.stubGlobal("window", { navigator: {} });
+      try {
+        messages.connectWindows();
+        const setPrivacy = (value: boolean) =>
+          other.persistClientSettingsPatch({ screenRecordingPrivacy: value });
+        if (when === "before a later switch off") {
+          await setPrivacy(true);
+          expect(getClientSettings().screenRecordingPrivacy).toBe(true);
+          deliver = false;
+          await setPrivacy(false);
+        } else {
+          if (when === "during our write with a stale copy") {
+            deliver = false;
+            await setPrivacy(false);
+            deliver = true;
+          }
+          persistenceMocks.setClientSettings.mockImplementationOnce(async (settings) => {
+            await setPrivacy(enabled);
+            disk = settings;
+          });
+        }
+        await persistClientSettingsPatch({ wordWrap: false });
+        expect(disk.screenRecordingPrivacy).toBe(enabled);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it.each([true, false])(
+    "keeps locked privacy %s through an older message during the save",
+    async (enabled) => {
+      let disk = { ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: enabled };
+      persistenceMocks.getClientSettings.mockImplementation(async () => disk);
+      persistenceMocks.setClientSettings.mockImplementation(async (settings) => {
+        disk = settings;
+      });
+      await ensureClientSettingsHydrated();
+      const locks = { request: (_name: string, work: () => Promise<void>) => work() };
+      vi.stubGlobal("window", { navigator: { locks } });
+      try {
+        persistenceMocks.setClientSettings.mockImplementationOnce(async (settings) => {
+          receiveWindowMessage({
+            type: "settings",
+            patch: { screenRecordingPrivacy: !enabled },
+            privacySaved: true,
+          });
+          disk = settings;
+        });
+        await persistClientSettingsPatch({ wordWrap: false });
+        expect(disk).toMatchObject({ screenRecordingPrivacy: enabled, wordWrap: false });
+        expect(getClientSettings().screenRecordingPrivacy).toBe(enabled);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it.each(["before a save", "during an update", "during a patch", "after a failed save"])(
+    "keeps names hidden when the other window turns privacy on %s",
+    async (when) => {
+      await ensureClientSettingsHydrated();
+      vi.stubGlobal("window", { navigator: {} });
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      // The other window broadcasts immediately, but its own disk write failed.
+      persistenceMocks.getClientSettings.mockResolvedValue(DEFAULT_CLIENT_SETTINGS);
+      const hide = () =>
+        receiveWindowMessage({ type: "settings", patch: { screenRecordingPrivacy: true } });
+      try {
+        if (when === "during an update" || when === "during a patch") {
+          persistenceMocks.setClientSettings.mockImplementationOnce(async () => hide());
+          if (when === "during a patch") {
+            await persistClientSettingsPatch({ screenRecordingPrivacy: false });
+            expect(persistenceMocks.setClientSettings).toHaveBeenLastCalledWith(
+              expect.objectContaining({ screenRecordingPrivacy: true }),
+            );
+          }
+        } else {
+          if (when === "after a failed save") {
+            persistenceMocks.setClientSettings.mockRejectedValueOnce(new Error("disk full"));
+            await persistClientSettingsPatch({ screenRecordingPrivacy: false });
+          }
+          hide();
+          expect(getClientSettings().screenRecordingPrivacy).toBe(true);
+          await persistClientSettingsPatch({ wordWrap: false });
+          expect(getClientSettings().screenRecordingPrivacy).toBe(true);
+        }
+        const saved = await persistClientSettingsUpdate((current) => ({
+          ...current,
+          fontSizeCode: 15,
+        }));
+        expect(saved.screenRecordingPrivacy).toBe(true);
+        expect(getClientSettings().screenRecordingPrivacy).toBe(true);
+        expect(persistenceMocks.setClientSettings).toHaveBeenLastCalledWith(saved);
+
+        persistenceMocks.getClientSettings.mockResolvedValue(saved);
+        await persistClientSettingsPatch({ screenRecordingPrivacy: false });
+        expect(getClientSettings().screenRecordingPrivacy).toBe(false);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it("keeps a request to hide names through a failed first read", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    persistenceMocks.getClientSettings.mockRejectedValueOnce(new Error("read failed"));
+    receiveWindowMessage({ type: "settings", patch: { screenRecordingPrivacy: true } });
+    await expect(ensureClientSettingsHydrated()).rejects.toThrow("read failed");
+    persistenceMocks.getClientSettings.mockResolvedValue(DEFAULT_CLIENT_SETTINGS);
+    await ensureClientSettingsHydrated();
+    expect(getClientSettings().screenRecordingPrivacy).toBe(true);
+  });
+
+  it("registers a profile against the latest saved list and retries a failed switch", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const first = { id: "first", name: "First", kind: "persistent" as const };
+    const second = { id: "second", name: "Second", kind: "persistent" as const };
+    await ensureClientSettingsHydrated();
+    persistenceMocks.setClientSettings.mockRejectedValueOnce(new Error("disk full"));
+    await persistClientSettingsPatch({ wordWrap: false });
+    persistenceMocks.getClientSettings.mockResolvedValue({
+      ...DEFAULT_CLIENT_SETTINGS,
+      browserProfiles: [first],
+    });
+    vi.stubGlobal("window", { navigator: {} });
+    try {
+      const saved = await persistClientSettingsUpdate((current) => ({
+        ...current,
+        browserProfiles: [...current.browserProfiles, second],
+      }));
+      expect(saved.browserProfiles).toEqual([first, second]);
+      expect(saved.wordWrap).toBe(false);
+      expect(persistenceMocks.setClientSettings).toHaveBeenLastCalledWith(saved);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("get each change at once and save nothing themselves", async () => {
     await ensureClientSettingsHydrated();
     receiveWindowMessage({ type: "settings", patch: { fontSizeInterface: 18 } });
@@ -619,4 +844,33 @@ describe("Auto model client preference", () => {
     await ensureClientSettingsHydrated();
     expect(getClientSettings().autoModelEnabled).toBe(false);
   });
+});
+
+it("keeps simultaneous edits from two windows even before they hear each other", async () => {
+  // Hold the window messages. Both windows have already loaded the same settings.
+  let disk = DEFAULT_CLIENT_SETTINGS;
+  persistenceMocks.getClientSettings.mockImplementation(async () => disk);
+  persistenceMocks.setClientSettings.mockImplementation(async (settings) => {
+    disk = settings;
+  });
+  await ensureClientSettingsHydrated();
+  vi.resetModules();
+  const other = await import("./useSettings");
+  await other.ensureClientSettingsHydrated();
+  let pending = Promise.resolve();
+  const locks = {
+    request: (_name: string, work: () => Promise<void>) => (pending = pending.then(work)),
+  };
+  vi.stubGlobal("window", { navigator: { locks } });
+  try {
+    await Promise.all([
+      persistClientSettingsPatch({ wordWrap: false }),
+      other.persistClientSettingsPatch({ fontSizeInterface: 18 }),
+    ]);
+    __resetClientSettingsPersistenceForTests();
+    await ensureClientSettingsHydrated();
+    expect(getClientSettings()).toMatchObject({ wordWrap: false, fontSizeInterface: 18 });
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

@@ -25,6 +25,7 @@ import {
   ProjectSettingsOverrides,
   ProviderInstanceConfig,
   type ProviderInstanceMutation,
+  type ProviderRowEdit,
   defaultInstanceIdForDriver,
   isProviderDriverKind,
   ProviderDriverKind,
@@ -41,7 +42,6 @@ import {
   McpServerProjectOverride,
 } from "@t3tools/contracts";
 import * as Cache from "effect/Cache";
-import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -192,12 +192,98 @@ export function redactServerSettingsForClient(settings: ServerSettings): ServerS
   return { ...redacted, remoteLinks: settings.remoteLinks === true };
 }
 
+function applyEditedFields(
+  current: Readonly<Record<string, unknown>>,
+  next: Readonly<Record<string, unknown>>,
+  fields: readonly string[],
+) {
+  const changed = new Set(fields);
+  return Object.fromEntries([
+    ...Object.entries(current).filter(([key]) => !changed.has(key)),
+    ...Object.entries(next).filter(([key]) => changed.has(key)),
+  ]);
+}
+
+function applyEditedRows<T>(
+  current: readonly T[],
+  next: readonly T[],
+  edit: ProviderRowEdit,
+  key: (row: T) => string,
+  merge: (before: T, after: T) => T = (_, after) => after,
+) {
+  const changed = new Set(edit.changed);
+  const added = new Set(edit.added);
+  const replacements = new Map(next.map((row) => [key(row), row]));
+  const rows: T[] = [];
+  for (const row of current) {
+    const id = key(row);
+    added.delete(id);
+    if (!changed.has(id)) rows.push(row);
+    else if (replacements.has(id)) rows.push(merge(row, replacements.get(id)!));
+  }
+  for (const row of next) if (added.delete(key(row))) rows.push(row);
+  return rows;
+}
+
+function modelSlug(row: unknown): string {
+  const slug = isSettingsObject(row) ? row.slug : row;
+  return typeof slug === "string" ? slug.trim() : "";
+}
+
+function applyProviderEdit(
+  current: ProviderInstanceConfig | undefined,
+  { instance, edit }: Extract<ProviderInstanceMutation, { operation: "upsert" }>,
+): ProviderInstanceConfig {
+  if (!edit || !current) return instance;
+  const updated = applyEditedFields(current, instance, edit.fields);
+  if (edit.environment && edit.fields.includes("environment")) {
+    const rows = applyEditedRows(
+      current.environment ?? [],
+      instance.environment ?? [],
+      edit.environment,
+      (row) => row.name,
+    );
+    if (rows.length > 0 || instance.environment !== undefined) updated.environment = rows;
+  }
+  if (edit.configFields && edit.fields.includes("config")) {
+    const before = isSettingsObject(current.config) ? current.config : {};
+    const after = isSettingsObject(instance.config) ? instance.config : {};
+    const config = applyEditedFields(before, after, edit.configFields);
+    if (edit.customModels && edit.configFields.includes("customModels")) {
+      config.customModels = applyEditedRows(
+        Array.isArray(before.customModels) ? before.customModels : [],
+        Array.isArray(after.customModels) ? after.customModels : [],
+        edit.customModels,
+        modelSlug,
+        (saved, desired) => {
+          const slug = modelSlug(saved);
+          const fields = edit.customModelFields;
+          if (!fields || !Object.hasOwn(fields, slug)) return desired;
+          const merged = applyEditedFields(
+            isSettingsObject(saved) ? saved : { slug },
+            isSettingsObject(desired) ? desired : { slug },
+            fields[slug]!,
+          );
+          return Object.keys(merged).length === 1 ? slug : merged;
+        },
+      );
+    }
+    if (Object.keys(config).length > 0 || instance.config !== undefined) updated.config = config;
+  }
+  return { ...updated, driver: current.driver };
+}
+
 export function applyProviderInstanceMutation(
   settings: ServerSettings,
   mutation: ProviderInstanceMutation,
 ): ServerSettings {
   const providerInstances = { ...settings.providerInstances };
-  if (mutation.operation === "upsert" || mutation.operation === "create") {
+  if (mutation.operation === "upsert") {
+    providerInstances[mutation.instanceId] = applyProviderEdit(
+      providerInstances[mutation.instanceId],
+      mutation,
+    );
+  } else if (mutation.operation === "create") {
     providerInstances[mutation.instanceId] = mutation.instance;
   } else {
     delete providerInstances[mutation.instanceId];
@@ -205,15 +291,52 @@ export function applyProviderInstanceMutation(
   return { ...settings, providerInstances };
 }
 
+// A rename removes the old name and adds the new one together. If another
+// window took the new name, dropping the old one would lose its value.
+function variableNameTaken(
+  current: ProviderInstanceConfig,
+  mutation: Extract<ProviderInstanceMutation, { operation: "upsert" }>,
+) {
+  const added = mutation.edit?.environment?.added;
+  if (!added?.length) return false;
+  const saved = new Map(current.environment?.map((row) => [row.name, row]));
+  const next = new Map(mutation.instance.environment?.map((row) => [row.name, row]));
+  return added.some((id) => {
+    const taken = saved.get(id);
+    const wanted = next.get(id);
+    if (!taken) return false;
+    // A stored secret cannot be compared with a typed one, and the same save may come twice.
+    if (taken.sensitive && wanted?.sensitive && !wanted.valueRedacted) return false;
+    return (
+      taken.value !== wanted?.value ||
+      taken.sensitive !== wanted.sensitive ||
+      taken.sharedKey !== wanted.sharedKey
+    );
+  });
+}
+
 function ensureProviderInstanceMutationAllowed(
   settings: ServerSettings,
   mutation: ProviderInstanceMutation,
   settingsPath: string,
 ): Effect.Effect<void, ServerSettingsError> {
+  const current = settings.providerInstances[mutation.instanceId];
   if (
-    mutation.operation === "create" &&
-    settings.providerInstances[mutation.instanceId] !== undefined
+    mutation.operation === "upsert" &&
+    mutation.edit &&
+    (current
+      ? current.driver !== mutation.instance.driver || variableNameTaken(current, mutation)
+      : mutation.edit.existing)
   ) {
+    return Effect.fail(
+      new ServerSettingsError({
+        settingsPath,
+        operation: "edit-provider-instance",
+        providerInstanceId: mutation.instanceId,
+      }),
+    );
+  }
+  if (mutation.operation === "create" && current !== undefined) {
     return Effect.fail(
       new ServerSettingsError({
         settingsPath,
@@ -254,6 +377,9 @@ export class ServerSettingsService extends Context.Service<
     /** Await settings runtime readiness. */
     readonly ready: Effect.Effect<void, ServerSettingsError>;
 
+    /** File-backed settings can catch up on an outside edit when a window returns. */
+    readonly checkForFileChanges?: Effect.Effect<void>;
+
     /** Read the current settings. */
     readonly getSettings: Effect.Effect<ServerSettings, ServerSettingsError>;
 
@@ -290,7 +416,10 @@ export class ServerSettingsService extends Context.Service<
     readonly updateProviderInstance: (
       mutation: ProviderInstanceMutation,
       patch?: ServerSettingsPatch,
-      guard?: ModelRankingsWriteGuard,
+      guard?: ModelRankingsWriteGuard & {
+        /** End this account's sessions only on explicit deletion, after the save. */
+        readonly onRemoved?: (id: ProviderInstanceId) => Effect.Effect<void, Error>;
+      },
     ) => Effect.Effect<ServerSettings, ServerSettingsError | ModelRankingsSaveError>;
 
     /** Run an effect against a settings snapshot while settings writes are paused. */
@@ -313,9 +442,81 @@ export class ServerSettingsService extends Context.Service<
   static readonly layerTest = (overrides: DeepPartial<ServerSettings> = {}) => layerTest(overrides);
 }
 
+function mcpEditConflicts(current: ServerSettings, patch: ServerSettingsPatch) {
+  for (const [name, change] of Object.entries(patch.mcpServers ?? {})) {
+    if (!change) continue;
+    const saved = Object.hasOwn(current.mcpServers, name) ? current.mcpServers[name] : undefined;
+    if (change.from) {
+      if (patch.mcpServers?.[change.from] !== null) return true;
+      if (saved) {
+        // The same save may come twice: its rename is done then, and changes nothing more.
+        if (
+          Object.hasOwn(current.mcpServers, change.from) ||
+          !Equal.equals(saved.transport, change.transport)
+        )
+          return true;
+        continue;
+      }
+    }
+    if (change.only === "new") {
+      if (
+        saved &&
+        (saved.enabled !== change.enabled || !Equal.equals(saved.transport, change.transport))
+      )
+        return true;
+    } else if (change.only && !Object.hasOwn(current.mcpServers, change.from ?? name)) return true;
+  }
+  const edit = patch.projectMcpServerEdit;
+  if (!edit || !patch.projectSettingsOverrideKeys?.includes("mcpServers")) return false;
+  const { name, from, only } = edit;
+  return Object.entries(patch.projectSettingsOverrides ?? {}).some(([id, entry]) => {
+    const servers = current.projectSettingsOverrides[id as ProjectId]?.mcpServers;
+    const previous = servers?.[from ?? name];
+    const desired = entry?.mcpServers?.[name];
+    if (from) {
+      const taken = servers?.[name];
+      if (!desired || (previous && taken)) return true;
+      // Renamed already, or the project went back to the environment's choice meanwhile.
+      if (!previous)
+        return taken
+          ? !Equal.equals(taken.transport, desired.transport)
+          : desired.transport !== undefined;
+    }
+    if (only === "inherited") return previous?.transport !== undefined;
+    if (only)
+      return !previous || !desired || Boolean(previous.transport) !== Boolean(desired.transport);
+    return previous && desired && !Equal.equals(previous, desired);
+  });
+}
+
 /** Stamp explicit choices under the settings write lock, including a reset to the default. */
 function applySettingsPatch(current: ServerSettings, patch: ServerSettingsPatch) {
-  const next = applyServerSettingsPatch(current, patch);
+  if (mcpEditConflicts(current, patch)) {
+    return Effect.fail(
+      new ServerSettingsError({ settingsPath: "<memory>", operation: "normalize" }),
+    );
+  }
+  const { expectedDeviceHosts, ...changes } = patch;
+  if (expectedDeviceHosts && changes.deviceHosts) {
+    const byId = (hosts: ServerSettings["deviceHosts"]) =>
+      new Map(hosts.map((host) => [host.id, host]));
+    const before = byId(expectedDeviceHosts);
+    const desired = byId(changes.deviceHosts);
+    const saved = byId(current.deviceHosts);
+    for (const id of new Set([...before.keys(), ...desired.keys()])) {
+      const value = desired.get(id);
+      if (Equal.equals(before.get(id), value) || Equal.equals(saved.get(id), value)) continue;
+      if (!Equal.equals(saved.get(id), before.get(id))) {
+        return Effect.fail(
+          new ServerSettingsError({ settingsPath: "<memory>", operation: "edit-device-host" }),
+        );
+      }
+      if (value) saved.set(id, value);
+      else saved.delete(id);
+    }
+    changes.deviceHosts = [...saved.values()];
+  }
+  const next = applyServerSettingsPatch(current, changes);
   if (patch.chatListTabsEnabled === undefined && patch.agentBehavior === undefined)
     return Effect.succeed(next);
   return Clock.currentTimeMillis.pipe(
@@ -445,27 +646,67 @@ const IGNORED_TOP_LEVEL_KEYS = new Set([
   "constructor",
   "prototype",
 ]);
-const collectUnknownSettings = (original: Readonly<Record<string, unknown>>): UnreadableSetting[] =>
-  Object.entries(original).flatMap(([key, raw]) =>
-    PERSISTED_SETTING_KEYS.has(key) || IGNORED_TOP_LEVEL_KEYS.has(key)
-      ? []
-      : [{ key, raw, unknown: true }],
-  );
+// Forward-compatible fields decode newer choices as unset. Keep the originals on
+// disk just like unknown keys, including during migrations on the first read.
+function collectUnknownSettings(
+  original: unknown,
+  decoded: typeof PersistedServerSettings.Type,
+): UnreadableSetting[] {
+  const unknown: UnreadableSetting[] = [];
+  if (!isSettingsObject(original)) return unknown;
+  for (const [key, raw] of Object.entries(original)) {
+    if (IGNORED_TOP_LEVEL_KEYS.has(key)) continue;
+    if (
+      !PERSISTED_SETTING_KEYS.has(key) ||
+      ((key === "environmentIcon" ||
+        key === "defaultThreadEnvMode" ||
+        key === "worktreeSubmodules") &&
+        raw !== null &&
+        decoded[key] === null)
+    )
+      unknown.push({ key, raw, unknown: true });
+  }
+  const projects = original.projectSettingsOverrides;
+  if (!isSettingsObject(projects)) return unknown;
+  for (const [entry, project] of Object.entries(projects)) {
+    const readable = decoded.projectSettingsOverrides[entry as ProjectId];
+    if (!isSettingsObject(project) || !readable) continue;
+    for (const [field, raw] of Object.entries(project)) {
+      if (IGNORED_TOP_LEVEL_KEYS.has(field)) continue;
+      if (
+        !Object.hasOwn(ProjectSettingsOverrides.fields, field) ||
+        ((field === "worktreeSubmodules" || field === "disabledSkills") &&
+          readable[field] === undefined)
+      )
+        unknown.push({ key: "projectSettingsOverrides", entry, field, raw, unknown: true });
+    }
+  }
+  return unknown;
+}
 
 const decodeServerSettingsJsonExit = (raw: string, dropped: DroppedMcpEntry[]) => {
   const parsed = decodeSettingsJson(raw);
   if (parsed._tag === "Failure") return parsed;
-  const unknown = isSettingsObject(parsed.value) ? collectUnknownSettings(parsed.value) : [];
   const file = readMcpServerSnippets(parsed.value, dropped);
   const decoded = decodePersistedSettings(file);
   if (decoded._tag === "Success")
-    return { _tag: "Success" as const, value: decoded.value, unknown };
+    return {
+      _tag: "Success" as const,
+      value: decoded.value,
+      unknown: collectUnknownSettings(parsed.value, decoded.value),
+    };
   if (!isSettingsObject(file) || !isSettingsObject(parsed.value)) return decoded;
   const { readable, unreadable } = splitReadableSettings(file, parsed.value);
   const partial = decodePersistedSettings(readable);
   return partial._tag === "Failure"
     ? decoded
-    : { _tag: "Success" as const, value: partial.value, unreadable, unknown, failure: decoded };
+    : {
+        _tag: "Success" as const,
+        value: partial.value,
+        unreadable,
+        unknown: collectUnknownSettings(parsed.value, partial.value),
+        failure: decoded,
+      };
 };
 
 /**
@@ -477,7 +718,9 @@ interface UnreadableSetting {
   /** One entry of a keyed map; every other entry still counts. */
   readonly entry?: string;
   readonly raw: unknown;
-  /** Top-level key this build does not know about, kept across saves for rollback safety. */
+  /** One field of a project entry, independent of the rest of that project. */
+  readonly field?: string;
+  /** Unknown key or choice kept across saves for rollback safety. */
   readonly unknown?: boolean;
 }
 
@@ -729,7 +972,7 @@ function patchTouchesKey(
 
 /** Whether a save left a setting it could not read alone. */
 function stillUnreadable(
-  { key, entry }: UnreadableSetting,
+  { key, entry, field }: UnreadableSetting,
   patch: Readonly<Record<string, unknown>>,
   current: Readonly<Record<string, unknown>>,
   updated: Readonly<Record<string, unknown>>,
@@ -737,6 +980,13 @@ function stillUnreadable(
 ): boolean {
   if (entry === undefined) {
     return !patchTouchesKey(key, undefined, patch) && Equal.equals(current[key], updated[key]);
+  }
+  if (field !== undefined) {
+    const changes = isSettingsObject(patch[key]) ? patch[key][entry] : undefined;
+    if (changes === undefined) return true;
+    if (Array.isArray(patch.projectSettingsOverrideKeys))
+      return !patch.projectSettingsOverrideKeys.includes(field);
+    return isSettingsObject(changes) && !Object.hasOwn(changes, field);
   }
   if (key === "providerInstances" && mutation?.instanceId === entry) return false;
   const currentEntry = isSettingsObject(current[key]) ? current[key][entry] : undefined;
@@ -750,12 +1000,23 @@ function stillUnreadable(
 function restoreUnreadable(file: unknown, unreadable: readonly UnreadableSetting[]): unknown {
   if (!unreadable.length || !isSettingsObject(file)) return file;
   const restored: Record<string, unknown> = { ...file };
-  for (const { key, entry, raw } of unreadable) {
-    const entries = restored[key];
-    restored[key] =
-      entry === undefined
-        ? raw
-        : { ...(isSettingsObject(entries) ? entries : undefined), [entry]: raw };
+  for (const [key, items] of Map.groupBy(unreadable, (item) => item.key)) {
+    const whole = items.find((item) => item.entry === undefined);
+    if (whole) {
+      restored[key] = whole.raw;
+      continue;
+    }
+    const existing = restored[key];
+    const entries = new Map(Object.entries(isSettingsObject(existing) ? existing : {}));
+    for (const { entry, field, raw } of items) {
+      if (entry === undefined) continue;
+      const current = entries.get(entry);
+      entries.set(
+        entry,
+        field === undefined ? raw : { ...(isSettingsObject(current) ? current : {}), [field]: raw },
+      );
+    }
+    restored[key] = Object.fromEntries(entries);
   }
   return withoutUndefined(restored);
 }
@@ -870,6 +1131,19 @@ function restoreMcpEntries(
 }
 
 function stillDropped(entry: DroppedMcpEntry, patch: ServerSettingsPatch): boolean {
+  if (
+    entry.projectId !== undefined &&
+    patch.projectMcpServerEdit &&
+    entry.name !== patch.projectMcpServerEdit.name &&
+    entry.name !== patch.projectMcpServerEdit.from
+  )
+    return true;
+  if (
+    entry.projectId !== undefined &&
+    patch.projectSettingsOverrideKeys &&
+    !patch.projectSettingsOverrideKeys.includes("mcpServers")
+  )
+    return true;
   const project =
     entry.projectId === undefined
       ? undefined
@@ -2072,16 +2346,20 @@ const make = Effect.gen(function* () {
     const directory = pathService.dirname(filePath);
     const fileName = pathService.basename(filePath);
     const resolvedFilePath = pathService.resolve(filePath);
-    return fs
-      .watch(directory)
-      .pipe(
-        Stream.filter(
-          (event) =>
-            event.path === fileName ||
-            event.path === filePath ||
-            pathService.resolve(directory, event.path) === resolvedFilePath,
-        ),
-      );
+    return fs.watch(directory).pipe(
+      // Running out of watches must not cancel the independent symlink and startup checks.
+      Stream.catchCause((cause) =>
+        Stream.fromEffect(
+          Effect.logWarning("Settings directory watch unavailable", { cause }),
+        ).pipe(Stream.drain),
+      ),
+      Stream.filter(
+        (event) =>
+          event.path === fileName ||
+          event.path === filePath ||
+          pathService.resolve(directory, event.path) === resolvedFilePath,
+      ),
+    );
   };
 
   const startWatcher = Effect.gen(function* () {
@@ -2190,6 +2468,7 @@ const make = Effect.gen(function* () {
   return {
     start,
     ready: Deferred.await(startedDeferred),
+    checkForFileChanges: revalidateAndEmit.pipe(Effect.ignoreCause({ log: true })),
     getProviderPolicy: getSettingsFromCache.pipe(Effect.flatMap(overlaySettings)),
     getSettings: getSettingsFromCache.pipe(
       Effect.flatMap(materializeSettingsSecrets),
@@ -2205,15 +2484,40 @@ const make = Effect.gen(function* () {
         materializeSettingsSecrets(current).pipe(Effect.flatMap(update)),
       ),
     updateProviderInstance: (mutation, patch = {}, guard) =>
-      updateAndPersistSettings(
-        (current) =>
-          Effect.gen(function* () {
-            yield* ensureModelRankingsBase(current, patch, guard);
-            yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
-            return patch;
-          }),
-        mutation,
-      ),
+      Effect.suspend(() => {
+        let removed = false;
+        const save = updateAndPersistSettings(
+          (current) =>
+            Effect.gen(function* () {
+              yield* ensureModelRankingsBase(current, patch, guard);
+              yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
+              removed =
+                mutation.operation === "remove" &&
+                Object.hasOwn(current.providerInstances, mutation.instanceId);
+              return patch;
+            }),
+          mutation,
+        );
+        const close = guard?.onRemoved;
+        if (mutation.operation !== "remove" || !close) return save;
+        // Release the settings lock before waiting for programs to stop. Once saved,
+        // a disconnect must not cancel cleanup or a timeout undo the deletion.
+        return save.pipe(
+          Effect.tap(() =>
+            removed
+              ? close(mutation.instanceId).pipe(
+                  Effect.catch((cause) =>
+                    Effect.logWarning("Could not stop all chats of a deleted account", {
+                      instanceId: mutation.instanceId,
+                      cause,
+                    }),
+                  ),
+                )
+              : Effect.void,
+          ),
+          Effect.uninterruptible,
+        );
+      }),
     withSettingsSnapshot,
     get streamChanges() {
       return materializeChanges(Stream.fromPubSub(changesPubSub));

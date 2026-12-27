@@ -11,7 +11,7 @@ import type { ProjectService } from "../project/ProjectService.ts";
 import { privateCommandChat } from "../bots/botsRuntime.ts";
 import type { ProjectCommands, ProjectCaller } from "./ProjectCommands.ts";
 import { keyChat } from "./ProjectAccess.ts";
-import { repositoryAt, repoIdentity } from "./ProjectWorkspace.ts";
+import { repositoryAt } from "./ProjectWorkspace.ts";
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
 
 export const commandDenied = () =>

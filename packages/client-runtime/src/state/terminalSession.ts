@@ -25,23 +25,20 @@ export {
 } from "./terminalOutput.ts";
 export { DEFAULT_MAX_TERMINAL_BUFFER_BYTES } from "@t3tools/contracts";
 
-export interface TerminalSessionState {
+export interface TerminalSessionState extends TerminalBufferState {
   readonly summary: TerminalSummary | null;
-  readonly output: TerminalOutputState;
-  readonly status: TerminalSessionSnapshot["status"] | "closed";
-  readonly error: string | null;
   readonly hasRunningSubprocess: boolean;
-  readonly updatedAt: string | null;
-  readonly version: number;
-  readonly lifecycleVersion: number;
 }
 
 export interface TerminalBufferState {
   readonly output: TerminalOutputState;
   readonly status: TerminalSessionSnapshot["status"] | "closed";
+  readonly exitCode: number | null;
+  readonly exitSignal: number | null;
   readonly error: string | null;
   readonly updatedAt: string | null;
   readonly version: number;
+  readonly shellId?: string | undefined;
   readonly lifecycleVersion: number;
 }
 
@@ -67,6 +64,8 @@ export function selectRunningSubprocessTerminalIds(
 export const EMPTY_TERMINAL_BUFFER_STATE = Object.freeze<TerminalBufferState>({
   output: EMPTY_TERMINAL_OUTPUT_STATE,
   status: "closed",
+  exitCode: null,
+  exitSignal: null,
   error: null,
   updatedAt: null,
   version: 0,
@@ -74,14 +73,9 @@ export const EMPTY_TERMINAL_BUFFER_STATE = Object.freeze<TerminalBufferState>({
 });
 
 export const EMPTY_TERMINAL_SESSION_STATE = Object.freeze<TerminalSessionState>({
+  ...EMPTY_TERMINAL_BUFFER_STATE,
   summary: null,
-  output: EMPTY_TERMINAL_OUTPUT_STATE,
-  status: "closed",
-  error: null,
   hasRunningSubprocess: false,
-  updatedAt: null,
-  version: 0,
-  lifecycleVersion: 0,
 });
 
 let terminalAttachGeneration = 0;
@@ -97,21 +91,6 @@ export function nextTerminalAttachSeedState(): TerminalBufferState {
   };
 }
 
-function terminalBufferStateFromSnapshot(
-  snapshot: TerminalSessionSnapshot,
-  maxBufferBytes: number,
-  current: TerminalBufferState = EMPTY_TERMINAL_BUFFER_STATE,
-): TerminalBufferState {
-  return {
-    output: resetOutput(current.output, snapshot.history, maxBufferBytes),
-    status: snapshot.status,
-    error: null,
-    updatedAt: snapshot.updatedAt,
-    version: current.version + 1,
-    lifecycleVersion: current.lifecycleVersion,
-  };
-}
-
 function latestTimestamp(left: string | null, right: string | null): string | null {
   if (left === null) return right;
   if (right === null) return left;
@@ -123,14 +102,13 @@ export function combineTerminalSessionState(
   buffer: TerminalBufferState,
 ): TerminalSessionState {
   return {
+    ...buffer,
     summary,
-    output: buffer.output,
     status: buffer.version > 0 ? buffer.status : (summary?.status ?? buffer.status),
-    error: buffer.error,
+    exitCode: buffer.version > 0 ? buffer.exitCode : (summary?.exitCode ?? null),
+    exitSignal: buffer.version > 0 ? buffer.exitSignal : (summary?.exitSignal ?? null),
     hasRunningSubprocess: summary?.hasRunningSubprocess ?? false,
     updatedAt: latestTimestamp(summary?.updatedAt ?? null, buffer.updatedAt),
-    version: buffer.version,
-    lifecycleVersion: buffer.lifecycleVersion,
   };
 }
 
@@ -141,16 +119,26 @@ export function applyTerminalAttachStreamEvent(
 ): TerminalBufferState {
   switch (event.type) {
     case "snapshot":
+    case "restarted": {
+      const { snapshot } = event;
+      // Keep the lifecycle signal for older servers without stable shell IDs.
+      const shellId =
+        snapshot.shellId ?? (snapshot.pid === null ? current.shellId : `pid/${snapshot.pid}`);
+      const changed =
+        event.type === "restarted" ||
+        (current.version > 0 && (!snapshot.shellId || current.shellId !== shellId));
       return {
-        ...terminalBufferStateFromSnapshot(event.snapshot, maxBufferBytes, current),
-        lifecycleVersion:
-          current.version === 0 ? current.lifecycleVersion : current.lifecycleVersion + 1,
+        shellId,
+        output: resetOutput(current.output, snapshot.history, maxBufferBytes),
+        status: snapshot.status,
+        exitCode: snapshot.exitCode,
+        exitSignal: snapshot.exitSignal,
+        error: null,
+        updatedAt: snapshot.updatedAt,
+        version: current.version + 1,
+        lifecycleVersion: current.lifecycleVersion + Number(changed),
       };
-    case "restarted":
-      return {
-        ...terminalBufferStateFromSnapshot(event.snapshot, maxBufferBytes, current),
-        lifecycleVersion: current.lifecycleVersion + 1,
-      };
+    }
     case "output":
       return {
         ...current,
@@ -170,6 +158,8 @@ export function applyTerminalAttachStreamEvent(
       return {
         ...current,
         status: "exited",
+        exitCode: event.exitCode,
+        exitSignal: event.exitSignal,
         error: null,
         version: current.version + 1,
       };
@@ -177,6 +167,8 @@ export function applyTerminalAttachStreamEvent(
       return {
         ...current,
         status: "closed",
+        exitCode: null,
+        exitSignal: null,
         error: null,
         version: current.version + 1,
       };
@@ -192,7 +184,30 @@ export function applyTerminalAttachStreamEvent(
   }
 }
 
+const serverStarts = new WeakMap<ReadonlyArray<TerminalSummary>, string>();
+
+/**
+ * Which start of the server a list of its terminals is from, or null when it does not say. A
+ * terminal missing from a later list of the same start was ended; after a restart all are missing.
+ */
+export function terminalListServerStart(
+  terminals: ReadonlyArray<TerminalSummary> | null,
+): string | null {
+  return (terminals && serverStarts.get(terminals)) ?? null;
+}
+
 export function applyTerminalMetadataStreamEvent(
+  current: ReadonlyArray<TerminalSummary>,
+  event: TerminalMetadataStreamEvent,
+): ReadonlyArray<TerminalSummary> {
+  const next = applyTerminalListEvent(current, event);
+  const serverStart =
+    event.type === "snapshot" ? event.serverStart : (terminalListServerStart(current) ?? undefined);
+  if (serverStart !== undefined) serverStarts.set(next, serverStart);
+  return next;
+}
+
+function applyTerminalListEvent(
   current: ReadonlyArray<TerminalSummary>,
   event: TerminalMetadataStreamEvent,
 ): ReadonlyArray<TerminalSummary> {

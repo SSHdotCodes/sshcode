@@ -182,7 +182,7 @@ const WorkflowStopTool = Tool.make("t3_workflow_stop", {
 
 export const ScheduleTaskTool = Tool.make("schedule_task", {
   description:
-    "Create, edit or pause scheduled work. Pass prompt + schedule to create; scheduledTaskId patches supplied fields; enabled=false pauses. The schedule is an object: {type:'interval',everyMs:3600000}, {type:'fixed_time',timeOfDay:'09:00',weekdays:[1,2,3,4,5]}, {type:'once',runAt:'2027-01-15T14:30:00.000Z'} or {type:'webhook'}. One-shots steer active or start idle threads. Report nextRunAt or webhookSetup (URL copied in app). Binds to this thread by default.",
+    "Create with prompt + schedule. Patch via scheduledTaskId, pause with enabled=false. schedule is an object like {type:'interval',everyMs:60000}, {type:'fixed_time',timeOfDay:'09:00'}, {type:'once',runAt:'2027-01-15T14:30:00Z'} or {type:'webhook'}. Defaults to this chat. Once steers or starts. Report nextRunAt or webhookSetup (copy URL in app).",
   parameters: OrchestratorMcpSaveScheduledTaskInput,
   success: OrchestratorMcpScheduleTaskResult,
   failure: OrchestratorMcpFailure,
@@ -194,7 +194,7 @@ export const ScheduleTaskTool = Tool.make("schedule_task", {
   .annotate(Tool.OpenWorld, true);
 
 const ListScheduledTaskRunsTool = Tool.make("scheduled_task_runs", {
-  description: "Read recent dispatches and run outcomes. Pass nextCursor as before for older runs.",
+  description: "Recent dispatches and results. Set before=nextCursor for older runs.",
   parameters: ScheduledTaskListRunsInput,
   success: ScheduledTaskListRunsResult,
   failure: OrchestratorMcpFailure,
@@ -214,7 +214,7 @@ const PreviewWebhookTool = Tool.make("webhook_preview", {
 const ListScheduledTasksTool = Tool.make("list_scheduled_tasks", {
   parameters: OrchestratorMcpListScheduledTasksInput,
   description:
-    "List this project’s schedules, or all outside a thread. Pass scheduledTaskId for a full prompt. Edit via schedule_task.",
+    "List project schedules or all outside chats. scheduledTaskId adds the prompt. Edit via schedule_task.",
   success: OrchestratorMcpListScheduledTasksResult,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
@@ -226,8 +226,7 @@ const ListScheduledTasksTool = Tool.make("list_scheduled_tasks", {
   .annotate(Tool.Idempotent, true);
 
 const DeleteScheduledTaskTool = Tool.make("delete_scheduled_task", {
-  description:
-    "Permanently remove a scheduledTaskId and stop future runs. To pause it, use schedule_task with enabled=false.",
+  description: "Delete permanently. To pause use schedule_task with enabled=false.",
   parameters: OrchestratorMcpDeleteScheduledTaskInput,
   success: OrchestratorMcpDeleteScheduledTaskResult,
   failure: OrchestratorMcpFailure,

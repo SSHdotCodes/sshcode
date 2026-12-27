@@ -70,7 +70,9 @@ export function createTerminalEnvironmentAtoms<R, E>(
     }),
     attach: createEnvironmentSubscriptionAtomFamily(runtime, {
       label: "environment-data:terminal:attach",
-      idleTtlMs: options?.streamIdleTtlMs ?? 5 * 60_000,
+      // A writable stream tells the server someone can answer program queries.
+      // Never leave a closed window in charge of replies.
+      idleTtlMs: options?.streamIdleTtlMs ?? 0,
       subscribe: (input: EnvironmentRpcInput<typeof WS_METHODS.terminalAttach>) =>
         Stream.suspend(() =>
           subscribe(WS_METHODS.terminalAttach, {

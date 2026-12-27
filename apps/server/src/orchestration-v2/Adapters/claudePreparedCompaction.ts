@@ -1,3 +1,6 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- an incremental digest of a streamed file.
+import * as NodeCrypto from "node:crypto";
+
 import { field } from "../unknownField.ts";
 
 // Reads Claude Code's undocumented session transcript. Anything this does not recognize makes
@@ -74,28 +77,126 @@ const blockIds = (entry: Entry, type: "tool_use" | "tool_result") => {
   });
 };
 
-/** Only a running writer can still complete an unfinished final line. */
-function parseTranscript(text: string, live = false): ReadonlyArray<Entry> | undefined {
-  const lines = text.split("\n");
+// Tool output, mostly screenshots stored twice per result, is nearly all of a long session's
+// bytes and nothing here reads it. Only entries that can be copied into a fork are kept whole.
+const outputDropped = new WeakSet<Entry>();
+
+const drop = (value: unknown, key: string) =>
+  typeof value === "object" &&
+  value !== null &&
+  Object.hasOwn(value, key) &&
+  Reflect.deleteProperty(value, key);
+
+function dropToolOutput(entry: Entry) {
+  let dropped = drop(entry, "toolUseResult");
+  if (!CHAIN_TYPES.has(field(entry, "type"))) dropped = drop(entry, "data") || dropped;
+  const content = field(field(entry, "message"), "content");
+  if (Array.isArray(content)) {
+    for (const block of content) {
+      if (field(block, "type") === "tool_result") dropped = drop(block, "content") || dropped;
+    }
+  }
+  if (dropped) outputDropped.add(entry);
+}
+
+/** Splits bytes on "\n" as `String.split("\n")` does, one chunk at a time. */
+export function claudeTranscriptLines(onLine: (line: Uint8Array) => void) {
+  let pending: Array<Uint8Array> = [];
+  const take = (piece: Uint8Array) => {
+    const line = pending.length === 0 ? piece : Buffer.concat([...pending, piece]);
+    pending = [];
+    return line;
+  };
+  return {
+    push(chunk: Uint8Array) {
+      let start = 0;
+      for (let end = chunk.indexOf(0x0a); end >= 0; end = chunk.indexOf(0x0a, start)) {
+        onLine(take(chunk.subarray(start, end)));
+        start = end + 1;
+      }
+      if (start < chunk.length) pending.push(chunk.subarray(start));
+    },
+    /** The piece after the last newline, empty when the input ends with one. */
+    end: () => take(new Uint8Array()),
+  };
+}
+
+export interface ClaudeTranscriptReadOptions {
+  /** Only a running writer can still complete an unfinished final line. */
+  readonly live?: boolean;
+  /** Keeps entries after the first one with this id whole, so they can be copied. */
+  readonly keepAfter?: string;
+  /** Hashes the bytes, to tell later whether the file changed. */
+  readonly digest?: boolean;
+}
+
+/**
+ * Parses a transcript fed in chunks without holding its text. `entries` is undefined when a line
+ * is not a JSON object.
+ */
+export function claudeTranscriptReader(options: ClaudeTranscriptReadOptions = {}) {
   const entries: Array<Entry> = [];
-  for (const [index, line] of lines.entries()) {
-    if (line.trim() === "") continue;
+  const hash = options.digest ? NodeCrypto.createHash("sha256") : undefined;
+  let failed = false;
+  let keep = false;
+  let backgroundTasks = false;
+  let endsWithNewline = false;
+  // Decoded as one string would be: only the file's own first byte order mark is dropped.
+  let decoder = new TextDecoder();
+  const laterLines = new TextDecoder("utf-8", { ignoreBOM: true });
+  const parse = (bytes: Uint8Array, last: boolean) => {
+    const line = decoder.decode(bytes);
+    decoder = laterLines;
+    backgroundTasks ||= mayStartClaudeBackgroundWork(line);
+    if (failed || line.trim() === "") return;
     let entry: unknown;
     try {
       entry = JSON.parse(line);
     } catch {
-      if (live && index === lines.length - 1) break;
-      return undefined;
+      if (!(options.live && last)) failed = true;
+      return;
     }
-    if (typeof entry !== "object" || entry === null) return undefined;
+    if (typeof entry !== "object" || entry === null) {
+      failed = true;
+      return;
+    }
+    if (!keep) dropToolOutput(entry);
     entries.push(entry);
-  }
-  return entries;
+    if (options.keepAfter !== undefined && uuidOf(entry) === options.keepAfter) keep = true;
+  };
+  const lines = claudeTranscriptLines((line) => parse(line, false));
+  return {
+    push(chunk: Uint8Array) {
+      if (chunk.length === 0) return;
+      hash?.update(chunk);
+      endsWithNewline = chunk[chunk.length - 1] === 0x0a;
+      lines.push(chunk);
+    },
+    end() {
+      parse(lines.end(), true);
+      return {
+        entries: failed ? undefined : (entries as ReadonlyArray<Entry>),
+        /** Whether any line can hold a result that names background work. */
+        backgroundTasks,
+        endsWithNewline,
+        digest: hash?.digest("hex"),
+      };
+    },
+  };
 }
 
+export type ClaudeTranscript = ReturnType<ReturnType<typeof claudeTranscriptReader>["end"]>;
+
+export function readClaudeTranscriptText(text: string, options?: ClaudeTranscriptReadOptions) {
+  const reader = claudeTranscriptReader(options);
+  reader.push(Buffer.from(text));
+  return reader.end();
+}
+
+type Entries = ReadonlyArray<Entry> | undefined;
+
 // A fork can also be opened from Claude itself. Never append to or delete someone else's work.
-export function isUnusedClaudeCompaction(text: string, interruptedCut?: string) {
-  const entries = parseTranscript(text);
+export function isUnusedClaudeCompaction(entries: Entries, interruptedCut?: string) {
   const title = entries?.findLast((entry) => field(entry, "type") === "custom-title");
   if (!entries || field(title, "customTitle") !== CLAUDE_COMPACTION_TITLE) return false;
   // Only cleanup may accept Claude's queued task notification: a failed copy is still
@@ -171,52 +272,53 @@ const backgroundWorkField = (result: unknown) => {
     : undefined;
 };
 
-/** Whether a transcript, or one line of it, can hold a result `backgroundWorkField` knows. */
-export const mayStartClaudeBackgroundWork = (transcript: string) =>
-  /"(backgroundTaskId|resumedAgentId|async_launched|persistent)"/.test(transcript);
+/** Whether a line can hold a result `backgroundWorkField` knows. */
+const mayStartClaudeBackgroundWork = (line: string) =>
+  /"(backgroundTaskId|resumedAgentId|async_launched|persistent)"/.test(line);
 
 // On resume Claude queues a notification for inherited background tasks. Its result can
-// arrive before /compact's boundary. Only the parent session owns those tasks.
-export function detachClaudeCompactionTasks(copy: string, sourceSessionId: string) {
-  if (!isUnusedClaudeCompaction(copy)) return undefined;
-  const lines = copy.split("\n");
-  for (const [index, line] of lines.entries()) {
-    if (!mayStartClaudeBackgroundWork(line)) continue;
-    const entry: unknown = JSON.parse(line);
-    if (
-      field(entry, "type") !== "user" ||
-      field(field(entry, "forkedFrom"), "sessionId") !== sourceSessionId
-    )
-      continue;
-    const result = field(entry, "toolUseResult");
-    const work = backgroundWorkField(result);
-    if (work === undefined) continue;
-    Reflect.deleteProperty(result as object, work);
-    lines[index] = JSON.stringify(entry);
-  }
-  return lines.join("\n");
+// arrive before /compact's boundary. Only the parent session owns those tasks. The copy must
+// be an unused compaction; this rewrites one of its lines.
+export function detachClaudeCompactionTask(line: string, sourceSessionId: string) {
+  if (!mayStartClaudeBackgroundWork(line)) return line;
+  const entry: unknown = JSON.parse(line);
+  if (
+    field(entry, "type") !== "user" ||
+    field(field(entry, "forkedFrom"), "sessionId") !== sourceSessionId
+  )
+    return line;
+  const result = field(entry, "toolUseResult");
+  const work = backgroundWorkField(result);
+  if (work === undefined) return line;
+  Reflect.deleteProperty(result as object, work);
+  return JSON.stringify(entry);
 }
 
 /**
  * Whether Claude has read every report queued for this background task, inside its turn or as a
  * turn of its own. False while one still waits, or when the transcript names none.
  */
-export function claudeReadTaskReports(transcript: string, taskId: string) {
-  let queued = 0;
-  let read = 0;
-  for (const line of transcript.split("\n")) {
-    if (!line.includes(`<task-id>${taskId}</task-id>`)) continue;
-    const [entry] = parseTranscript(line, true) ?? [];
-    if (entry === undefined || field(entry, "isSidechain") === true) continue;
-    const report = queuedCommand(entry)
-      ? field(field(entry, "attachment"), "prompt")
-      : field(entry, "type") === "user"
-        ? field(field(entry, "message"), "content")
-        : undefined;
-    if (isEnqueue(entry)) queued += 1;
-    else if (startsWithTaskNotification(report)) read += 1;
+export function claudeReadTaskReports(entries: Entries, taskId: string) {
+  let pending = 0;
+  let read = false;
+  for (const entry of entries ?? []) {
+    if (field(entry, "isSidechain") === true) continue;
+    const report = isEnqueue(entry)
+      ? field(entry, "content")
+      : queuedCommand(entry)
+        ? field(field(entry, "attachment"), "prompt")
+        : field(entry, "type") === "user"
+          ? field(field(entry, "message"), "content")
+          : undefined;
+    if (typeof report !== "string" || !report.includes(`<task-id>${taskId}</task-id>`)) continue;
+    if (isEnqueue(entry)) pending += 1;
+    else if (startsWithTaskNotification(report)) {
+      read = true;
+      // A copy can inherit a read without its enqueue. It cannot cover a later report.
+      if (pending > 0) pending -= 1;
+    }
   }
-  return read > 0 && read >= queued;
+  return read && pending === 0;
 }
 
 /** These entries from the end of a transcript, or undefined when one of them is not there. */
@@ -230,15 +332,14 @@ export function claudeEntriesByUuid(transcriptEnd: string, uuids: ReadonlyArray<
       transcriptEnd.lastIndexOf("\n", at) + 1,
       end < 0 ? undefined : end,
     );
-    const [entry] = parseTranscript(line) ?? [];
+    const [entry] = readClaudeTranscriptText(line).entries ?? [];
     if (entry === undefined || uuidOf(entry) !== uuid) return undefined;
     entries.push(entry);
   }
   return entries;
 }
 
-/** The active branch from its first entry to the newest one, following `parentUuid`. */
-function activeChain(entries: ReadonlyArray<Entry>): ReadonlyArray<Entry> | undefined {
+function indexTranscript(entries: ReadonlyArray<Entry>) {
   // Other entries with an id, such as progress, can sit between two chain entries; the walk
   // passes through them without keeping them, as Claude's own fork does.
   const byUuid = new Map<string, Entry>();
@@ -249,6 +350,12 @@ function activeChain(entries: ReadonlyArray<Entry>): ReadonlyArray<Entry> | unde
     byUuid.set(uuid, entry);
     if (isChainEntry(entry)) head = entry;
   }
+  return { byUuid, head };
+}
+
+/** The active branch from its first entry to the newest one, following `parentUuid`. */
+function activeChain(entries: ReadonlyArray<Entry>): ReadonlyArray<Entry> | undefined {
+  const { byUuid, head } = indexTranscript(entries);
   const chain: Array<Entry> = [];
   let steps = 0;
   for (let entry = head; entry !== undefined;) {
@@ -369,8 +476,7 @@ function tailWithParallelCalls(
 }
 
 /** The newest completed entry on the session's active branch, the point to copy it at. */
-export function claudeCompactionCutPoint(transcript: string): string | undefined {
-  const entries = parseTranscript(transcript, true);
+export function claudeCompactionCutPoint(entries: Entries): string | undefined {
   const chain = entries === undefined ? undefined : activeChain(entries);
   if (entries === undefined || chain === undefined) return undefined;
   // Every tool call up to the cut must have its result by then, or the tail would carry a result
@@ -436,17 +542,17 @@ function withoutTokenUsage(message: unknown) {
  * the source entry it came from, as Claude's own fork does.
  */
 export function claudePreparedCompactionTail(input: {
-  readonly source: string;
-  readonly sourceLive?: boolean;
+  /** Read with `keepAfter: cutPoint`, so the tail is whole. */
+  readonly source: Entries;
   readonly settledCursor?: string | null | undefined;
-  readonly copy: string;
+  readonly copy: Entries;
   readonly sourceSessionId: string;
   readonly copySessionId: string;
   readonly cutPoint: string;
   readonly newUuid: () => string;
 }) {
-  const sourceEntries = parseTranscript(input.source, input.sourceLive);
-  const copyEntries = parseTranscript(input.copy);
+  const sourceEntries = input.source;
+  const copyEntries = input.copy;
   const sourceChain = sourceEntries === undefined ? undefined : activeChain(sourceEntries);
   if (sourceEntries === undefined || copyEntries === undefined || sourceChain === undefined) {
     return undefined;
@@ -472,7 +578,7 @@ export function claudePreparedCompactionTail(input: {
   if (parentUuid === undefined) return undefined;
 
   const tail = tailWithParallelCalls(sourceEntries, sourceChain, cutIndex, input.cutPoint);
-  if (tail === undefined) return undefined;
+  if (tail === undefined || tail.some((entry) => outputDropped.has(entry))) return undefined;
   if (
     input.settledCursor != null &&
     !sourceChain.some((entry) => uuidOf(entry) === input.settledCursor) &&
@@ -555,13 +661,12 @@ export function claudePreparedCompactionTail(input: {
  * neither is here; `sources` lists the sessions this one copied entries from.
  */
 export function claudeCursorInTranscript(
-  transcript: string,
+  entries: Entries,
   cursor: string,
 ): { readonly uuid: string | undefined; readonly sources: ReadonlyArray<string> } {
-  const entries = parseTranscript(transcript) ?? [];
   const sources = new Set<string>();
   let copied: string | undefined;
-  for (const entry of entries) {
+  for (const entry of entries ?? []) {
     const uuid = uuidOf(entry);
     if (uuid === cursor) return { uuid, sources: [] };
     const forkedFrom = field(entry, "forkedFrom");
@@ -574,37 +679,38 @@ export function claudeCursorInTranscript(
 
 /**
  * The last answer the session already held at `since`, walking back from its newest entry: where
- * a moved, imported or forked chat picked it up. Undefined when the session began after that.
+ * a moved, imported or forked chat picked it up. With `kind` "message" also a prompt nobody
+ * answered. Undefined when the session began after that.
  */
-export function claudeAnswerBefore(transcript: string, since: number): string | undefined {
-  const chain = new Map(
-    (parseTranscript(transcript, true) ?? [])
-      .filter(isChainEntry)
-      .map((entry) => [uuidOf(entry), entry] as const),
-  );
-  let uuid = [...chain.keys()].at(-1);
-  for (let entry = chain.get(uuid); entry !== undefined; entry = chain.get(uuid)) {
+export function claudeCursorBefore(
+  entries: Entries,
+  since: number,
+  kind: "answer" | "message",
+): string | undefined {
+  const { byUuid, head } = indexTranscript(entries ?? []);
+  let steps = 0;
+  for (let entry = head; entry !== undefined && ++steps <= byUuid.size;) {
     const timestamp = field(entry, "timestamp");
+    const type = field(entry, "type");
     if (
-      field(entry, "type") === "assistant" &&
+      (type === "assistant" || (kind === "message" && type === "user")) &&
       typeof timestamp === "string" &&
       Date.parse(timestamp) < since
     )
-      return uuid;
-    chain.delete(uuid);
+      return uuidOf(entry);
     const parent = field(entry, "parentUuid") ?? field(entry, "logicalParentUuid");
-    uuid = typeof parent === "string" ? parent : undefined;
+    entry = typeof parent === "string" ? byUuid.get(parent) : undefined;
   }
   return undefined;
 }
 
 /** The entry copied from `sourceUuid` of `sourceSessionId`, when this transcript holds one. */
 export function claudeCopyOf(
-  transcript: string,
+  entries: Entries,
   sourceSessionId: string,
   sourceUuid: string,
 ): string | undefined {
-  for (const entry of parseTranscript(transcript) ?? []) {
+  for (const entry of entries ?? []) {
     const forkedFrom = field(entry, "forkedFrom");
     if (
       field(forkedFrom, "sessionId") === sourceSessionId &&

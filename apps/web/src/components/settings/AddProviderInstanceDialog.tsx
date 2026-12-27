@@ -136,6 +136,8 @@ export function AddProviderInstanceDialog({
   // they update live so fixing the problem clears the message in place.
   const [hasAttemptedSubmit, setHasAttemptedSubmit] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [refusedFieldCount, setRefusedFieldCount] = useState(0);
+  const reportRefusedField = (change: 1 | -1) => setRefusedFieldCount((count) => count + change);
   const [createdInstanceId, setCreatedInstanceId] = useState<ProviderInstanceId | null>(null);
 
   // Codex and Claude run at their default slots before they are configured, so
@@ -215,6 +217,8 @@ export function AddProviderInstanceDialog({
 
   const applyWizardNavigation = (navigation: WizardNavigation) => {
     if (isSaving || isPreparingRegistryAgent || createdInstanceId) return;
+    // Both Next and the step headings unmount the manual fields, taking their errors with them.
+    if (isManualAcpConfiguration && refusedFieldCount > 0 && navigation.step > wizardStep) return;
     if (navigation.kind === "blocked") {
       setHasAttemptedSubmit(true);
     }
@@ -314,6 +318,8 @@ export function AddProviderInstanceDialog({
     if (isSaving || createdInstanceId) return;
     setHasAttemptedSubmit(true);
     if (instanceIdError !== null || (isAcpRegistry && acpSelectionError !== null)) return;
+    // The field says what is wrong; adding now would leave it out without a word.
+    if (refusedFieldCount > 0) return;
 
     const config =
       driver === "codex"
@@ -505,6 +511,7 @@ export function AddProviderInstanceDialog({
                           idPrefix="add-provider-acpRegistry-manual"
                           variant="settings"
                           onChange={setConfigDraft}
+                          onRefusedCountChange={reportRefusedField}
                         />
                         {isLocalAcp ? (
                           <ProviderEnvironmentSection
@@ -649,11 +656,13 @@ export function AddProviderInstanceDialog({
               {!isAcpRegistry && driverSettingsFields.length > 0 ? (
                 <SettingsGroup variant="plain" className={cn(wizardStep !== 2 && "hidden")}>
                   <ProviderSettingsForm
+                    key={driver}
                     definition={driverOption}
                     value={configDraft}
                     idPrefix={`add-provider-${driver}`}
                     variant="settings"
                     onChange={setConfigDraft}
+                    onRefusedCountChange={reportRefusedField}
                   />
                 </SettingsGroup>
               ) : !isAcpRegistry && wizardStep === 2 ? (

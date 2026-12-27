@@ -115,6 +115,14 @@ it("offers a diff without a local editor or a resolvable host path", () => {
   ).toEqual([{ id: "open-diff", label: "Open diff" }]);
 });
 
+it("offers a copy of the file itself where that is allowed", () => {
+  const offered = (canCopyFile: boolean, hasAbsolutePath = true) =>
+    buildFileContextMenuItems({ hasAbsolutePath, capabilities: EMPTY_CAPABILITIES, canCopyFile });
+  expect(offered(true)).toEqual([{ id: "copy-file", label: "Copy file" }]);
+  expect(offered(false)).toEqual([]);
+  expect(offered(true, false)).toEqual([]);
+});
+
 it("targets working edits before the latest checkpoint and ignores unchanged or unrelated files", () => {
   const workingTree = {
     rootPath: "/repo",

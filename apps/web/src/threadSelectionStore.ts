@@ -11,6 +11,8 @@ export interface ThreadSelectionState {
   selectedThreadKeys: ReadonlySet<string>;
   /** The scoped thread key that anchors shift-click range selection. */
   anchorThreadKey: string | null;
+  /** What the last range from this anchor added, so the next one can replace it. */
+  rangeThreadKeys: ReadonlySet<string>;
 }
 
 interface ThreadSelectionStore extends ThreadSelectionState {
@@ -20,6 +22,7 @@ interface ThreadSelectionStore extends ThreadSelectionState {
    * Select a range of threads (Shift+Click).
    * Requires the ordered list of scoped thread keys within the same project
    * so the store can compute which threads fall between anchor and target.
+   * Another range from the same anchor replaces the last one, so it can also get shorter.
    */
   rangeSelectTo: (threadKey: string, orderedThreadKeys: readonly string[]) => void;
   /** Clear all selection state. */
@@ -46,6 +49,7 @@ export function getThreadKeysToDeselectAfterDelete(
 export const useThreadSelectionStore = create<ThreadSelectionStore>((set, get) => ({
   selectedThreadKeys: EMPTY_SET,
   anchorThreadKey: null,
+  rangeThreadKeys: EMPTY_SET,
 
   toggleThread: (threadKey) => {
     set((state) => {
@@ -55,9 +59,12 @@ export const useThreadSelectionStore = create<ThreadSelectionStore>((set, get) =
       } else {
         next.add(threadKey);
       }
+      const anchorThreadKey = next.has(threadKey) ? threadKey : state.anchorThreadKey;
       return {
         selectedThreadKeys: next,
-        anchorThreadKey: next.has(threadKey) ? threadKey : state.anchorThreadKey,
+        anchorThreadKey,
+        rangeThreadKeys:
+          anchorThreadKey === state.anchorThreadKey ? state.rangeThreadKeys : EMPTY_SET,
       };
     });
   },
@@ -69,7 +76,11 @@ export const useThreadSelectionStore = create<ThreadSelectionStore>((set, get) =
         // No anchor yet — treat as a single toggle
         const next = new Set(state.selectedThreadKeys);
         next.add(threadKey);
-        return { selectedThreadKeys: next, anchorThreadKey: threadKey };
+        return {
+          selectedThreadKeys: next,
+          anchorThreadKey: threadKey,
+          rangeThreadKeys: EMPTY_SET,
+        };
       }
 
       const anchorIndex = orderedThreadKeys.indexOf(anchor);
@@ -78,32 +89,36 @@ export const useThreadSelectionStore = create<ThreadSelectionStore>((set, get) =
         // Anchor or target not in this list (different project?) — fallback to toggle
         const next = new Set(state.selectedThreadKeys);
         next.add(threadKey);
-        return { selectedThreadKeys: next, anchorThreadKey: threadKey };
+        return {
+          selectedThreadKeys: next,
+          anchorThreadKey: threadKey,
+          rangeThreadKeys: EMPTY_SET,
+        };
       }
 
       const start = Math.min(anchorIndex, targetIndex);
       const end = Math.max(anchorIndex, targetIndex);
-      const next = new Set(state.selectedThreadKeys);
-      for (let i = start; i <= end; i++) {
-        const key = orderedThreadKeys[i];
-        if (key !== undefined) {
-          next.add(key);
-        }
-      }
-      // Keep anchor stable so subsequent shift-clicks extend from the same point
-      return { selectedThreadKeys: next, anchorThreadKey: anchor };
+      const kept = [...state.selectedThreadKeys].filter((key) => !state.rangeThreadKeys.has(key));
+      const next = new Set(kept);
+      const added = orderedThreadKeys.slice(start, end + 1).filter((key) => !next.has(key));
+      // Keep anchor stable so subsequent shift-clicks start from the same point
+      return {
+        selectedThreadKeys: new Set([...kept, ...added]),
+        anchorThreadKey: anchor,
+        rangeThreadKeys: new Set(added),
+      };
     });
   },
 
   clearSelection: () => {
     const state = get();
     if (state.selectedThreadKeys.size === 0 && state.anchorThreadKey === null) return;
-    set({ selectedThreadKeys: EMPTY_SET, anchorThreadKey: null });
+    set({ selectedThreadKeys: EMPTY_SET, anchorThreadKey: null, rangeThreadKeys: EMPTY_SET });
   },
 
   setAnchor: (threadKey) => {
     if (get().anchorThreadKey === threadKey) return;
-    set({ anchorThreadKey: threadKey });
+    set({ anchorThreadKey: threadKey, rangeThreadKeys: EMPTY_SET });
   },
 
   removeFromSelection: (threadKeys) => {
@@ -123,7 +138,11 @@ export const useThreadSelectionStore = create<ThreadSelectionStore>((set, get) =
         state.anchorThreadKey !== null && toRemove.has(state.anchorThreadKey)
           ? null
           : state.anchorThreadKey;
-      return { selectedThreadKeys: next, anchorThreadKey: newAnchor };
+      return {
+        selectedThreadKeys: next,
+        anchorThreadKey: newAnchor,
+        rangeThreadKeys: newAnchor === null ? EMPTY_SET : state.rangeThreadKeys,
+      };
     });
   },
 

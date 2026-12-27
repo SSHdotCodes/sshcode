@@ -22,6 +22,7 @@ import {
 import * as Console from "effect/Console";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -411,6 +412,45 @@ it.effect("continues every active thread sharing a session at startup", () =>
   }).pipe(Effect.provide(Layer.fresh(layerTest))),
 );
 
+it.effect("keeps each continuation when startup is cut between chats sharing one session", () =>
+  Effect.gen(function* () {
+    yield* seedScenario({ settled: 0, active: 3, sharedSession: true });
+    const sink = yield* EventSink.EventSinkV2;
+    for (let completed = 1; completed <= 3; completed++) {
+      // Lose everything in memory as soon as one more cut run is durably reconciled.
+      const interrupted = yield* ProviderRuntimeRecovery.make.pipe(
+        Effect.provideService(EventSink.EventSinkV2, {
+          ...sink,
+          commitCommand: (input) =>
+            sink
+              .commitCommand(input)
+              .pipe(
+                Effect.tap(() =>
+                  input.events.some((event) => event.type === "run.updated")
+                    ? Effect.interrupt
+                    : Effect.void,
+                ),
+              ),
+        }),
+      );
+      assert.isTrue(Exit.hasInterrupts(yield* Effect.exit(interrupted.recover)));
+      assert.equal(yield* continuationEffectCount, completed);
+    }
+    const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+    yield* recovery.recover;
+    yield* recovery.recover;
+    assert.equal(yield* continuationEffectCount, 3);
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    for (let index = 0; index < 3; index++) {
+      const projection = yield* projections.getThreadProjection(
+        ThreadId.make(`thread:bench:active:${index}`),
+      );
+      assert.equal(projection.providerSessions[0]?.status, "stopped");
+      assert.equal(projection.turnItems.filter((item) => item.type === "system_notice").length, 1);
+    }
+  }).pipe(Effect.provide(Layer.fresh(layerTest))),
+);
+
 it.effect("reads one idle thread of a shared session, with the same outcome", () =>
   Effect.gen(function* () {
     yield* seedScenario({ settled: 6, active: 2, sharedSession: true });
@@ -443,7 +483,7 @@ it.effect("reads one idle thread of a shared session, with the same outcome", ()
       });
     }
     const candidates = new Set(yield* projections.getRecoveryThreadIds("runtime"));
-    // Only the session's first thread is read for the binding; it stops the session.
+    // Only the session's first thread is read for the binding.
     assert.isAtMost(idle.filter((threadId) => candidates.has(threadId)).length, 1);
     const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
     const summary = yield* recovery.recover;

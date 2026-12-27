@@ -32,6 +32,8 @@ describe("shouldOpenMarkdownFileLinkInBrowserByDefault", () => {
   it("keeps PDFs browser-first while source files open in the file viewer", () => {
     expect(shouldOpenMarkdownFileLinkInBrowserByDefault("report.pdf")).toBe(true);
     expect(shouldOpenMarkdownFileLinkInBrowserByDefault("report.PDF?download=1")).toBe(true);
+    expect(shouldOpenMarkdownFileLinkInBrowserByDefault("docs#2/report?.PDF")).toBe(true);
+    expect(shouldOpenMarkdownFileLinkInBrowserByDefault("report.pdf#2.html")).toBe(false);
     expect(shouldOpenMarkdownFileLinkInBrowserByDefault("report.html")).toBe(false);
     expect(shouldOpenMarkdownFileLinkInBrowserByDefault("report.xml")).toBe(false);
   });
@@ -108,9 +110,9 @@ describe("relative links inside a rendered host file", () => {
     });
     expect(
       resolveInlineCodeFileLinkMeta("./src/index.ts", "/repo", "/repo/packages/a"),
-    ).toMatchObject({ filePath: "/repo/packages/a/./src/index.ts" });
+    ).toMatchObject({ filePath: "/repo/packages/a/src/index.ts" });
     expect(resolveInlineCodeFileLinkMeta("../b/notes.md", "/repo", "/repo/docs/a")).toMatchObject({
-      filePath: "/repo/docs/a/../b/notes.md",
+      filePath: "/repo/docs/b/notes.md",
     });
   });
 

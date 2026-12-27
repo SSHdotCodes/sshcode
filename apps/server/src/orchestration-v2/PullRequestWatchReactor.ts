@@ -1,6 +1,7 @@
 import {
   CommandId,
   MessageId,
+  VcsProcessTimeoutError,
   type OrchestrationV2Notification,
   type PullRequestActivity,
   type PullRequestComment,
@@ -62,6 +63,7 @@ const QUIET_REREAD_MS = 10 * 60_000;
 const FINGERPRINT_REREAD_MS = 30 * 60_000;
 
 const isProviderError = Schema.is(PullRequestProviderError);
+const isProcessTimeout = Schema.is(VcsProcessTimeoutError);
 
 /** A rate limit is the host asking us to wait, not a sign the pull request cannot be read. */
 const isRateLimited = (cause: Cause.Cause<PullRequestService.PullRequestError>) =>
@@ -77,7 +79,8 @@ const isUnanswered = (cause: Cause.Cause<PullRequestService.PullRequestError>) =
   let error: unknown = Cause.squash(cause);
   while (error instanceof Error) {
     if (HttpClientError.isHttpClientError(error)) return error.reason._tag === "TransportError";
-    if (Cause.isTimeoutError(error)) return true;
+    if (Cause.isTimeoutError(error) || isProcessTimeout(error)) return true;
+    if ("unanswered" in error && error.unanswered === true) return true;
     error = error.cause;
   }
   return false;
@@ -112,7 +115,7 @@ interface LastRead {
   readonly fingerprint: string;
   /** A check was still running or mergeability unknown, so the detail can move unannounced. */
   readonly inFlight: boolean;
-  /** The last activity read listed every remark; an incomplete one is read again. */
+  /** A partial read waits for a change or the quiet reread, even while checks run. */
   readonly remarksComplete: boolean;
   /** The watches this read evaluated; a watch started since takes its first look next pass. */
   readonly watches: ReadonlySet<string>;
@@ -184,8 +187,8 @@ const snapshotFingerprint = ({ link }: WatchTarget) => {
 /**
  * With a host fingerprint, the detail (1 point on GitHub) is read when anything moved or a check
  * is still running, since check counts by state cannot tell which check finished, and the
- * activity (15 points) only when the remarks moved. Without one, both are read whenever the sync
- * snapshot moved or something is in flight.
+ * activity (15 points) only when the remarks moved. Without one, the sync snapshot and pending
+ * checks drive both reads, except that a pending check alone cannot restart incomplete pagination.
  */
 function planRead(
   group: WatchGroup,
@@ -198,17 +201,13 @@ function planRead(
     return { detail: true, activity: true };
   }
   if (fingerprint === null) {
-    const read =
-      last.inFlight ||
-      !last.remarksComplete ||
+    const activity =
+      (last.inFlight && last.remarksComplete) ||
       last.fingerprint !== group.fingerprint ||
       now - last.at >= QUIET_REREAD_MS;
-    return { detail: read, activity: read };
+    return { detail: last.inFlight || activity, activity };
   }
-  const activity =
-    last.remarks !== fingerprint.remarks ||
-    !last.remarksComplete ||
-    now - last.at >= FINGERPRINT_REREAD_MS;
+  const activity = last.remarks !== fingerprint.remarks || now - last.at >= FINGERPRINT_REREAD_MS;
   return { detail: activity || last.status !== fingerprint.status || last.inFlight, activity };
 }
 
@@ -301,13 +300,6 @@ export const make = Effect.gen(function* () {
   // Reads in a row that failed, per pull request. Kept in memory: a restart only delays the stop.
   const readFailures = new Map<string, number>();
   const lastReads = new Map<string, LastRead>();
-  // Replies past each long thread's first page, per pull request, so a pass pages a thread
-  // again only when the host's count of it moves. A restart pages each thread once more.
-  const threadTails = new Map<
-    string,
-    Map<string, { readonly count: number; readonly comments: ReadonlyArray<PullRequestComment> }>
-  >();
-
   // Host-level identity, with the repository as linked, the way pull request sync reads it.
   const identityOf = (link: ThreadPullRequestLink) => ({
     host: normalizeThreadPullRequestKey(link).host,
@@ -355,58 +347,46 @@ export const make = Effect.gen(function* () {
       Effect.tap(() => ended(target, "unreadable")),
     );
 
-  const readRemarks = Effect.fn("PullRequestWatchReactor.readRemarks")(
-    function* (key: string, reference: PullRequestRef, activity: PullRequestActivity) {
-      // Comment cursors cannot account for missing threads. Only finish a truncated read
-      // when the host confirms that every thread was listed.
-      if (activity.commentsTruncated && activity.reviewThreadsTruncated !== false) return null;
+  const readRemarks = Effect.fn("PullRequestWatchReactor.readRemarks")(function* (
+    reference: PullRequestRef,
+    activity: PullRequestActivity,
+  ) {
+    // Comment cursors cannot account for missing threads. Only finish a truncated read
+    // when the host confirms that every thread was listed.
+    if (activity.commentsTruncated && activity.reviewThreadsTruncated !== false) return null;
 
-      let tails = threadTails.get(key);
-      if (tails === undefined) {
-        tails = new Map();
-        threadTails.set(key, tails);
-      }
-      const remarks = [...activity.comments];
-      for (const thread of activity.reviewThreads) {
-        let cursor = thread.nextCommentsCursor ?? null;
-        if (cursor === null) continue;
-        const count = thread.commentCount ?? 0;
-        let tail = tails.get(thread.id);
-        if (tail?.count !== count) {
-          const comments = new Map<string, PullRequestComment>();
-          const cursors = new Set<string>();
-          while (cursor !== null) {
-            if (cursors.has(cursor)) return null;
-            cursors.add(cursor);
-            const page: PullRequestThreadCommentsResult = yield* pullRequests.threadComments({
-              ...reference,
-              threadId: thread.id,
-              cursor,
-            });
-            for (const comment of page.comments) {
-              comments.set(comment.id, {
-                ...comment,
-                kind: "review-comment",
-                path: thread.path,
-                reviewState: null,
-              });
-            }
-            cursor = page.nextCursor;
-          }
-          if (thread.comments.length + comments.size < count) return null;
-          tail = { count, comments: [...comments.values()] };
-          tails.set(thread.id, tail);
+    // A reply can be edited without changing the count or cursor. When planRead
+    // asks for fresh activity, refresh every page before advancing the watermark.
+    const remarks = [...activity.comments];
+    for (const thread of activity.reviewThreads) {
+      let cursor = thread.nextCommentsCursor ?? null;
+      if (cursor === null) continue;
+      const count = thread.commentCount ?? 0;
+      const comments = new Map<string, PullRequestComment>();
+      const cursors = new Set<string>();
+      while (cursor !== null) {
+        if (cursors.has(cursor)) return null;
+        cursors.add(cursor);
+        const page: PullRequestThreadCommentsResult = yield* pullRequests.threadComments({
+          ...reference,
+          threadId: thread.id,
+          cursor,
+        });
+        for (const comment of page.comments) {
+          comments.set(comment.id, {
+            ...comment,
+            kind: "review-comment",
+            path: thread.path,
+            reviewState: null,
+          });
         }
-        remarks.push(...tail.comments);
+        cursor = page.nextCursor;
       }
-      return remarks.sort((left, right) => left.createdAt.localeCompare(right.createdAt));
-    },
-    Effect.catch((error) =>
-      Effect.logWarning("pull request watch comment pagination failed", { error }).pipe(
-        Effect.as(null),
-      ),
-    ),
-  );
+      if (thread.comments.length + comments.size < count) return null;
+      remarks.push(...comments.values());
+    }
+    return remarks.sort((left, right) => left.createdAt.localeCompare(right.createdAt));
+  }, Effect.exit);
 
   // A closed pull request can reopen, but the watch has nothing to report until then.
   const closed = (target: WatchTarget) =>
@@ -484,6 +464,23 @@ export const make = Effect.gen(function* () {
       ),
     );
 
+  // Detail, activity and the last page of replies all use the host's rate-limit pause.
+  // Only other failures count towards ending the watch.
+  const failedRead = Effect.fnUntraced(function* (
+    group: WatchGroup,
+    cause: Cause.Cause<PullRequestService.PullRequestError>,
+  ) {
+    if (isRateLimited(cause)) return false;
+    yield* logFailure("pull request watch check failed", { pullRequest: group.key })(cause);
+    const failures =
+      (readFailures.get(group.key) ?? 0) + (isUnanswered(cause) ? UNANSWERED_READ_WEIGHT : 1);
+    readFailures.set(group.key, failures);
+    if (failures < READ_FAILURE_LIMIT) return false;
+    // Keep the count until every stop lands.
+    if (yield* eachTarget(group, giveUp)) readFailures.delete(group.key);
+    return true;
+  });
+
   const readGroup = Effect.fn("PullRequestWatchReactor.readGroup")(function* (
     group: WatchGroup,
     fingerprint: ProviderChangeRequestWatchFingerprint | null,
@@ -493,9 +490,10 @@ export const make = Effect.gen(function* () {
     const plan = planRead(group, last, fingerprint, now);
     if (!plan.detail) return;
     const reference = referenceOf(group);
-    // The reads are recorded against this fingerprint, so a cached answer older than it must not
-    // stand in for them. Clients are not told: this only drops this pull request's cached reads.
-    if (fingerprint !== null) yield* pullRequests.invalidate({ reference });
+    // The reads are recorded against this fingerprint (or sync snapshot), so a cached answer
+    // older than it must not stand in for them. Clients are not told: this only drops this pull
+    // request's cached reads.
+    yield* pullRequests.invalidate({ reference });
     const read = yield* Effect.exit(
       Effect.all(
         [
@@ -508,22 +506,10 @@ export const make = Effect.gen(function* () {
       ),
     );
     if (Exit.isFailure(read)) {
-      if (Cause.hasInterruptsOnly(read.cause)) return yield* Effect.failCause(read.cause);
-      lastReads.delete(group.key);
-      // The host's pause refuses later reads without a request, so waiting it out is free.
-      if (isRateLimited(read.cause)) return;
-      const failures =
-        (readFailures.get(group.key) ?? 0) +
-        (isUnanswered(read.cause) ? UNANSWERED_READ_WEIGHT : 1);
-      readFailures.set(group.key, failures);
-      // The count stays until every stop lands, so a failed stop is tried again on the next
-      // failed read, and a watch started after the stops begins from zero.
-      if (failures >= READ_FAILURE_LIMIT && (yield* eachTarget(group, giveUp))) {
-        readFailures.delete(group.key);
-      }
-      return yield* Effect.failCause(read.cause);
+      if (plan.activity) lastReads.delete(group.key);
+      yield* failedRead(group, read.cause);
+      return;
     }
-    readFailures.delete(group.key);
     const [detail, activity] = read.value;
     const headSha = detail.headSha ?? null;
     for (const target of group.targets) {
@@ -540,6 +526,7 @@ export const make = Effect.gen(function* () {
       });
     }
     if (detail.state !== "open") {
+      readFailures.delete(group.key);
       lastReads.delete(group.key);
       return yield* eachTarget(group, (target) =>
         detail.state === "closed"
@@ -550,20 +537,27 @@ export const make = Effect.gen(function* () {
 
     // Never advance the remark watermark past comments an incomplete read could have missed.
     // A pass that did not read the activity has no remarks to report.
-    const remarks = Option.isSome(activity)
-      ? yield* readRemarks(group.key, reference, activity.value)
-      : null;
+    let remarks: ReadonlyArray<PullRequestComment> | null = null;
+    if (Option.isSome(activity)) {
+      const pages = yield* readRemarks(reference, activity.value);
+      if (Exit.isFailure(pages)) {
+        if (yield* failedRead(group, pages.cause)) return;
+      } else {
+        remarks = pages.value;
+        readFailures.delete(group.key);
+      }
+    } else if (last?.remarksComplete) readFailures.delete(group.key);
     lastReads.set(group.key, {
       at: plan.activity || last === undefined ? now : last.at,
       fingerprint: group.fingerprint,
       inFlight:
         detail.mergeability === "unknown" ||
         detail.checks.some((check) => check.status === "pending"),
-      // Comments a partial read could not see are read again next pass.
+      // Remember even an incomplete attempt so unchanged pages do not get fetched every pass.
       remarksComplete: plan.activity ? remarks !== null : (last?.remarksComplete ?? false),
       watches: new Set(group.targets.map(watchKey)),
       status: fingerprint?.status ?? null,
-      remarks: fingerprint?.remarks ?? null,
+      remarks: plan.activity ? (fingerprint?.remarks ?? null) : (last?.remarks ?? null),
     });
     yield* eachTarget(group, (target) => {
       const report = evaluatePullRequestWatch(target.watch, detail, remarks);
@@ -620,7 +614,7 @@ export const make = Effect.gen(function* () {
       targets: members,
       fingerprint: [...new Set(members.map(snapshotFingerprint))].toSorted().join("\n"),
     }));
-    for (const cache of [readFailures, lastReads, threadTails]) {
+    for (const cache of [readFailures, lastReads]) {
       for (const key of cache.keys()) if (!byPullRequest.has(key)) cache.delete(key);
     }
     yield* Effect.forEach(

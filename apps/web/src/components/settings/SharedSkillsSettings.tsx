@@ -66,7 +66,8 @@ export function SharedSkillsSettings(props: {
       folder = picked;
     }
     if (folder.length === 0) return;
-    if (await command({ type: "addFolder", path: folder })) setFolderPath("");
+    if (await command({ type: "addFolder", path: folder }))
+      setFolderPath((current) => (current === folderPath ? "" : current));
   };
 
   const remove = async (skill: SharedSkill) => {
@@ -229,7 +230,7 @@ export function SharedSkillsSettings(props: {
                   const url = gitUrl.trim();
                   if (url.length === 0) return;
                   void command({ type: "addGit", url }).then((added) => {
-                    if (added) setGitUrl("");
+                    if (added) setGitUrl((current) => (current === gitUrl ? "" : current));
                   });
                 }}
               >

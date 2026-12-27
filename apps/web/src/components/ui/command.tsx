@@ -52,15 +52,19 @@ function CommandDialogViewport({ className, ...props }: CommandDialogPrimitive.V
 function CommandDialogPopup({
   className,
   children,
+  aboveMedia,
   onBackdropPointerDown,
   ...props
 }: CommandDialogPrimitive.Popup.Props & {
+  /** The global palette opens over a picture (60) and below confirmations (70). */
+  aboveMedia?: boolean;
   onBackdropPointerDown?: React.PointerEventHandler<HTMLDivElement>;
 }) {
+  const layer = aboveMedia ? "z-[65]" : undefined;
   return (
     <CommandDialogPortal>
-      <CommandDialogBackdrop onPointerDown={onBackdropPointerDown} />
-      <CommandDialogViewport>
+      <CommandDialogBackdrop className={layer} onPointerDown={onBackdropPointerDown} />
+      <CommandDialogViewport className={layer}>
         <CommandDialogPrimitive.Popup
           className={cn(
             DIALOG_POPUP_CLASS,

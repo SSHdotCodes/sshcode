@@ -33,6 +33,7 @@ export type ComposerSlashCommand =
   | "default"
   | "debug"
   | "workflow"
+  | "wrapped"
   | "fork";
 export type ComposerSubmissionIntent = "foreground" | "background" | "alternate";
 

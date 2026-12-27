@@ -236,7 +236,6 @@ export const SETTINGS_INDEX_SECTIONS: ReadonlyArray<SettingsIndexSection> = [
           "machines",
           "link chats",
           "linked computers",
-          "accept chat moves",
           "guests",
           "sharing",
           "encryption",

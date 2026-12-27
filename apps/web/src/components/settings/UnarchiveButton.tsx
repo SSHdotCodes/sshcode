@@ -12,7 +12,7 @@ export function UnarchiveButton({ unarchive }: { readonly unarchive: () => Promi
   return (
     <Button
       type="button"
-      variant="outline"
+      variant="ghost"
       size="xs"
       className="shrink-0"
       disabled={busy}

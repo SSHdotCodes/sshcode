@@ -4,14 +4,19 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it, vi } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import { ChildProcessSpawner } from "effect/process";
 import * as Logger from "effect/Logger";
+import type * as Scope from "effect/Scope";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -19,6 +24,7 @@ import * as NodeChildProcess from "node:child_process";
 
 import {
   agentSliceMemoryLimits,
+  CgroupWatch,
   CHAT_ID_ENV,
   classifyScope,
   DARWIN_NICE,
@@ -29,6 +35,7 @@ import {
   make,
   ownedAgentSlice,
   parseDarwinProcessList,
+  programsLeftBy,
   type ScopeState,
 } from "./agentScope.ts";
 
@@ -81,7 +88,11 @@ describe("agentSliceMemoryLimits", () => {
 // Runs the real service against a fake user manager. `units` holds the
 // ActiveState and Result that `systemctl show` reports for each scope or
 // slice, and `calls` records every command in order.
+const invocationId = "a".repeat(32);
 interface FakeUnit {
+  invocationId?: string;
+  failNextShow?: boolean;
+  onKill?: () => void;
   activeState: string;
   result: string;
   controlGroup?: string;
@@ -90,11 +101,22 @@ interface FakeUnit {
 const withFakeSystemd = <A, E>(
   body: (input: {
     readonly scope: Effect.Success<typeof make>;
+    /** Another server on the same state, as after a restart. */
+    readonly restart: Effect.Effect<Effect.Success<typeof make>, Effect.Error<typeof make>>;
     readonly units: Map<string, FakeUnit>;
+    readonly firstKill: Effect.Effect<void>;
     readonly calls: ReadonlyArray<ReadonlyArray<string>>;
     readonly stateDir: string;
     readonly cgroupRoot: string;
-  }) => Effect.Effect<A, E>,
+    readonly memory: { count: number; populated: boolean; retained: boolean };
+    readonly notify: (file: string, event?: "error") => Effect.Effect<void>;
+    /** Cgroup files watched now. */
+    readonly watched: ReadonlySet<string>;
+    readonly watchStarted: Effect.Effect<void>;
+    readonly watchEnded: Effect.Effect<void>;
+    /** From now on no command answers before its timeout. */
+    readonly stall: () => void;
+  }) => Effect.Effect<A, E, Scope.Scope>,
   // A user manager older than systemd 253 rejects OOMPolicy on scopes.
   {
     oomPolicy = true,
@@ -104,6 +126,10 @@ const withFakeSystemd = <A, E>(
     noBinSh = false,
     noScopes = false,
     answersAfterSeconds = 0,
+    shared = false,
+    stdinPeers,
+    rejectProperty = false,
+    killsBeforeWatch = 0,
   }: {
     readonly oomPolicy?: boolean;
     readonly journalTimestamp?: string;
@@ -112,6 +138,10 @@ const withFakeSystemd = <A, E>(
     readonly noScopes?: boolean;
     /** How long the busy user manager takes for each answer. */
     readonly answersAfterSeconds?: number;
+    readonly shared?: boolean;
+    readonly stdinPeers?: ReadonlyArray<{ pid: number; endpoints: string[] }>;
+    readonly rejectProperty?: boolean;
+    readonly killsBeforeWatch?: number;
     /** SwapTotal in /proc/meminfo; undefined leaves meminfo unreadable. */
     readonly swapKb?: number | undefined;
   } = {},
@@ -123,6 +153,24 @@ const withFakeSystemd = <A, E>(
       NodeFS.writeFileSync(NodePath.join(bin, name), "", { mode: 0o755 });
     const cgroupRoot = NodePath.join(bin, "cgroup");
     const units = new Map<string, FakeUnit>();
+    const memory = { count: 0, populated: false, retained: false };
+    const watchers = new Map<string, (event?: "error") => void>();
+    const watched = new Set<string>();
+    const watchStarted = yield* Deferred.make<void>();
+    const watchEnded = yield* Deferred.make<void>();
+    let stalled = false;
+    const stall = () => {
+      stalled = true;
+    };
+    const notify = (file: string, event?: "error") =>
+      Effect.gen(function* () {
+        watchers.get(file)?.(event);
+        for (let turn = 0; turn < 50; turn++) yield* Effect.yieldNow;
+      });
+    const { stateDir } = yield* ServerConfig.ServerConfig;
+    const owned = ownedAgentSlice(stateDir);
+    const sharedGroup = "/user.slice/app.slice/" + owned;
+    const firstKill = yield* Deferred.make<void>();
     const calls: Array<ReadonlyArray<string>> = [];
     const output = (stdout: string, code = 0): ProcessRunner.ProcessRunOutput => ({
       stdout,
@@ -138,13 +186,25 @@ const withFakeSystemd = <A, E>(
       run: ({ command, args, timeout }) =>
         Effect.gen(function* () {
           calls.push(args);
+          if (args[1] === "kill") yield* Deferred.succeed(firstKill, undefined);
           const timeoutMs = Duration.toMillis(timeout ?? "60 seconds");
+          if (stalled) {
+            yield* Effect.sleep(timeoutMs);
+            return yield* new ProcessRunner.ProcessTimeoutError({
+              command,
+              argumentCount: args.length,
+              timeoutMs,
+            });
+          }
           if (timeoutMs < answersAfterSeconds * 1_000) {
             return yield* new ProcessRunner.ProcessTimeoutError({
               command,
               argumentCount: args.length,
               timeoutMs,
             });
+          }
+          if (NodePath.basename(command) === "lsfd") {
+            return stdinPeers ? output(JSON.stringify({ lsfd: stdinPeers })) : output("", 1);
           }
           if (NodePath.basename(command) === "journalctl") {
             return output(journalTimestamp ? journalTimestamp + " systemd: OOM" : "");
@@ -157,6 +217,13 @@ const withFakeSystemd = <A, E>(
             return output("", 1);
           }
           const [, verb, unit = ""] = args;
+          if (shared && verb === "set-property" && args.includes(owned)) {
+            if (rejectProperty) return output("", 1);
+            if (!memory.populated) memory.retained = false;
+          }
+          if (shared && verb === "start" && unit === owned) {
+            units.set(owned, { activeState: "active", result: "success" });
+          }
           if (stopFails && verb === "stop") {
             return {
               ...output(""),
@@ -165,34 +232,85 @@ const withFakeSystemd = <A, E>(
             };
           }
           if (verb === "reset-failed") units.delete(unit);
+          if (verb === "kill") units.get(args.at(-1)!)?.onKill?.();
           if (verb !== "show") return output("");
           const state = units.get(unit);
+          if (state?.failNextShow) {
+            state.failNextShow = false;
+            return output("", 1);
+          }
+          if (shared && unit === owned) {
+            return output(
+              state
+                ? `ActiveState=active\nControlGroup=${sharedGroup}\nDisableControllers=\n`
+                : "ActiveState=inactive\nControlGroup=\nDisableControllers=\n",
+            );
+          }
           return output(
             state === undefined
               ? "LoadState=not-found\nActiveState=inactive\nResult=success\n"
               : `LoadState=loaded\nActiveState=${state.activeState}\nResult=${state.result}\n` +
-                  `ControlGroup=${state.controlGroup ?? ""}\n`,
+                  `ControlGroup=${state.controlGroup ?? ""}\nInvocationID=${state.invocationId ?? invocationId}\n`,
           );
         }),
     });
-    const scope = yield* make.pipe(
+    // Made-up processes have files of their own, see `inScope`.
+    const hostPath = (file: string) =>
+      file
+        .replace("/sys/fs/cgroup", cgroupRoot)
+        .replace(/^\/proc\/(?=41943\d\d\/)/, `${bin}/proc/`);
+    const start = make.pipe(
       Effect.provideService(ProcessRunner.ProcessRunner, runner),
       Effect.provideService(HostProcess.Platform, "linux"),
       Effect.provideService(
         HostProcess.Environment,
         noScopes ? { PATH: bin } : { PATH: bin, XDG_RUNTIME_DIR: "/run/user/1" },
       ),
+      Effect.provideService(CgroupWatch, (file, onChange) => {
+        const name = NodePath.basename(file);
+        // A kill just before the watch: part of what the first read finds.
+        if (name === "memory.events") memory.count += killsBeforeWatch;
+        watchers.set(name, onChange);
+        watched.add(name);
+        if (name === "cgroup.events") Deferred.doneUnsafe(watchStarted, Effect.void);
+        return () => {
+          watched.delete(name);
+          if (name === "cgroup.events") Deferred.doneUnsafe(watchEnded, Effect.void);
+        };
+      }),
       Effect.provideService(FileSystem.FileSystem, {
         ...fileSystem,
         exists: (file) => (file === "/bin/sh" ? Effect.succeed(!noBinSh) : fileSystem.exists(file)),
+        readDirectory: (directory, options) =>
+          fileSystem.readDirectory(directory.replace("/sys/fs/cgroup", cgroupRoot), options),
+        readLink: (file) => fileSystem.readLink(hostPath(file)),
         readFileString: (path, encoding) =>
-          path === "/proc/meminfo" && swapKb !== undefined
-            ? Effect.succeed(`MemTotal:       16384 kB\nSwapTotal:      ${swapKb} kB\n`)
-            : fileSystem.readFileString(path.replace("/sys/fs/cgroup", cgroupRoot), encoding),
+          path === "/sys/fs/cgroup" + sharedGroup + "/memory.events"
+            ? Effect.sync(() => `oom 99\noom_kill ${memory.count}\n`)
+            : path === "/sys/fs/cgroup" + sharedGroup + "/cgroup.events"
+              ? Effect.succeed(`populated ${Number(memory.populated)}\n`)
+              : path === "/sys/fs/cgroup" + sharedGroup + "/cgroup.subtree_control"
+                ? Effect.succeed(memory.retained ? "cpu memory pids" : "cpu pids")
+                : path === "/proc/meminfo" && swapKb !== undefined
+                  ? Effect.succeed(`MemTotal:       16384 kB\nSwapTotal:      ${swapKb} kB\n`)
+                  : fileSystem.readFileString(hostPath(path), encoding),
       }),
     );
-    const { stateDir } = yield* ServerConfig.ServerConfig;
-    return yield* body({ scope, units, calls, stateDir, cgroupRoot });
+    return yield* body({
+      scope: yield* start,
+      restart: Effect.provide(start, yield* Effect.context<Effect.Services<typeof start>>()),
+      units,
+      calls,
+      firstKill: Deferred.await(firstKill),
+      stateDir,
+      cgroupRoot,
+      memory,
+      notify,
+      watched,
+      watchStarted: Deferred.await(watchStarted),
+      watchEnded: Deferred.await(watchEnded),
+      stall,
+    });
   }).pipe(
     Effect.scoped,
     Effect.provide(
@@ -212,10 +330,11 @@ const sliceOf = (launch: { readonly args: ReadonlyArray<string> }) =>
 const exitedAgent = (
   units: Map<string, FakeUnit>,
   cgroupRoot: string,
-  unit: string,
+  launch: { readonly args: ReadonlyArray<string> },
   { populated, oomKills }: { readonly populated: boolean; readonly oomKills: number | undefined },
 ) => {
-  const controlGroup = `/${unit}`;
+  const unit = unitOf(launch);
+  const controlGroup = `/user.slice/app.slice/${sliceOf(launch)}/${unit}`;
   NodeFS.mkdirSync(NodePath.join(cgroupRoot, controlGroup), { recursive: true });
   NodeFS.writeFileSync(
     NodePath.join(cgroupRoot, controlGroup, "cgroup.events"),
@@ -231,9 +350,397 @@ const exitedAgent = (
   units.set(unit, { activeState: "active", result: "success", controlGroup });
 };
 
+/** Scopes an earlier server on the same state left running, as the kernel lists them. */
+const leftoverScopes = (cgroupRoot: string, slice: string, names: ReadonlyArray<string>) => {
+  const directory = NodePath.join(cgroupRoot, "user.slice/app.slice", slice);
+  NodeFS.mkdirSync(directory, { recursive: true });
+  NodeFS.writeFileSync(NodePath.join(directory, "cgroup.events"), "populated 1\n");
+  for (const name of names) NodeFS.mkdirSync(NodePath.join(directory, name));
+};
+
+interface MadeUpProcess {
+  readonly pid: number;
+  readonly ppid: number;
+  readonly pgid?: number;
+  readonly started?: number;
+  readonly argv: ReadonlyArray<string>;
+  readonly stdin: string;
+}
+
+const agentPid = 4_194_300;
+const theAgent: MadeUpProcess = {
+  pid: agentPid,
+  ppid: process.pid,
+  argv: ["claude"],
+  stdin: "socket:[1]",
+};
+const devServer: MadeUpProcess = {
+  pid: 4_194_301,
+  ppid: 1,
+  argv: ["node", "vite"],
+  stdin: "/dev/null",
+};
+const mcpServer: MadeUpProcess = {
+  pid: 4_194_302,
+  ppid: agentPid,
+  argv: ["node", "mcp.js"],
+  stdin: "pipe:[2]",
+};
+
+/** Puts made-up processes, and only these, in a scope of a slice. */
+const inScope = (
+  { units, cgroupRoot }: { units: Map<string, FakeUnit>; cgroupRoot: string },
+  slice: string,
+  unit: string,
+  processes: ReadonlyArray<MadeUpProcess>,
+) => {
+  const controlGroup = `/user.slice/app.slice/${slice}/${unit}`;
+  const group = NodePath.join(cgroupRoot, controlGroup);
+  NodeFS.mkdirSync(group, { recursive: true });
+  NodeFS.writeFileSync(
+    NodePath.join(group, "cgroup.events"),
+    `populated ${processes.length > 0 ? 1 : 0}\n`,
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(group, "cgroup.procs"),
+    processes.map(({ pid }) => `${pid}\n`).join(""),
+  );
+  for (const { pid, ppid, pgid = pid, started = 123, argv, stdin } of processes) {
+    const proc = NodePath.join(cgroupRoot, "../proc", String(pid));
+    NodeFS.rmSync(proc, { recursive: true, force: true });
+    NodeFS.mkdirSync(NodePath.join(proc, "fd"), { recursive: true });
+    NodeFS.writeFileSync(
+      NodePath.join(proc, "stat"),
+      `${pid} (x) S ${ppid} ${pgid} ${"0 ".repeat(16)}${started} 0`,
+    );
+    NodeFS.writeFileSync(NodePath.join(proc, "cgroup"), `0::${controlGroup}\n`);
+    NodeFS.writeFileSync(NodePath.join(proc, "cmdline"), `${argv.join("\0")}\0`);
+    NodeFS.symlinkSync(stdin, NodePath.join(proc, "fd/0"));
+  }
+  units.set(unit, { activeState: "active", result: "success", controlGroup });
+};
+
+const recordedIn = (stateDir: string): ReadonlyArray<{ readonly unit: string }> => {
+  const file = NodePath.join(stateDir, "left-programs.json");
+  return NodeFS.existsSync(file) ? JSON.parse(NodeFS.readFileSync(file, "utf8")) : [];
+};
+
 const stopsOf = (calls: ReadonlyArray<ReadonlyArray<string>>) =>
   calls.filter(([, verb]) => verb === "stop");
 describe("AgentScope service", () => {
+  it.effect("shares only memory across agents, helpers and durable jobs", () =>
+    withFakeSystemd(
+      ({ scope, calls, stateDir }) =>
+        Effect.gen(function* () {
+          const owned = ownedAgentSlice(stateDir);
+          const wrap = (name: string, threadId?: string, survivesRestart = false) =>
+            scope.wrap({ command: "agent", args: [], name, threadId, survivesRestart });
+          const chat = yield* wrap("claude", "a");
+          const job = yield* wrap("job", undefined, true);
+          const helper = yield* wrap("mcp");
+          const terminal = yield* wrap("terminal", undefined, true);
+          expect([chat, job, helper].map(sliceOf)).toEqual([owned, owned, owned]);
+          expect(new Set([chat, job, helper].map(unitOf)).size).toBe(3);
+          expect(sliceOf(terminal)).toBe("app-t3code-agents.slice");
+          expect(chat.args).toContain("--property=CPUWeight=800");
+          expect(job.args).toContain("--property=CPUWeight=100");
+          expect(calls.filter((args) => args.includes("DisableControllers=memory"))).toEqual([
+            ["--user", "set-property", "--runtime", owned, "DisableControllers=memory"],
+          ]);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect(
+    "reapplies the controller change when a job that goes on ends, without stopping it",
+    () =>
+      withFakeSystemd(
+        ({ scope, units, stateDir, calls, cgroupRoot, memory, notify }) =>
+          Effect.gen(function* () {
+            const owned = ownedAgentSlice(stateDir);
+            units.set(owned, { activeState: "active", result: "success" });
+            leftoverScopes(cgroupRoot, owned, ["t3code-job-1a2b3c4d.scope"]);
+            memory.populated = memory.retained = true;
+            const job = yield* scope.wrap({
+              command: "agent",
+              args: [],
+              name: "job",
+              survivesRestart: true,
+            });
+            expect(sliceOf(job)).toBe(owned);
+            expect(memory.retained).toBe(true);
+            memory.populated = false;
+            yield* notify("cgroup.events");
+            expect(memory.retained).toBe(false);
+            expect(stopsOf(calls)).toEqual([]);
+          }),
+        { shared: true },
+      ),
+  );
+
+  it.effect(
+    "uses the leaf OOM evidence and original job placement when the manager rejects the property",
+    () =>
+      withFakeSystemd(
+        ({ scope, units, cgroupRoot }) =>
+          Effect.gen(function* () {
+            const agent = yield* scope.wrap({
+              command: "agent",
+              args: [],
+              name: "t",
+              threadId: "a",
+            });
+            const job = yield* scope.wrap({
+              command: "agent",
+              args: [],
+              name: "job",
+              survivesRestart: true,
+            });
+            expect(sliceOf(job)).toBe("app-t3code-agents.slice");
+            exitedAgent(units, cgroupRoot, agent, { populated: true, oomKills: 1 });
+            yield* scope.stop(unitOf(agent), true);
+            expect(yield* scope.oomKilled("a")).toBe(true);
+          }),
+        { shared: true, rejectProperty: true },
+      ),
+  );
+
+  it.effect("requires both a fresh shared kill and this agent's unexpected SIGKILL", () =>
+    withFakeSystemd(
+      ({ scope, memory, notify }) =>
+        Effect.gen(function* () {
+          memory.count = 5;
+          const agent = (threadId: string) =>
+            scope.wrap({ command: "agent", args: [], name: "t", threadId });
+          const stale = yield* agent("stale");
+          const killed = yield* agent("killed");
+          const stopped = yield* agent("stopped");
+          const plain = yield* agent("plain");
+          yield* scope.stop(unitOf(plain), true);
+          expect(yield* scope.oomKilled("plain")).toBe(false);
+          memory.count++; // Only a command died.
+          yield* notify("memory.events");
+          // The agent lives: its exit is awaited for a moment, then it was something else.
+          const asked = yield* Effect.forkChild(scope.oomKilled("killed"));
+          yield* TestClock.adjust("2 seconds");
+          expect(yield* Fiber.join(asked)).toBe(false);
+          yield* TestClock.adjust("3 seconds");
+          yield* scope.stop(unitOf(stale), true);
+          expect(yield* scope.oomKilled("stale")).toBe(false);
+          memory.count++;
+          yield* notify("memory.events");
+          yield* scope.stop(unitOf(stopped));
+          yield* scope.stop(unitOf(stopped), true);
+          expect(yield* scope.oomKilled("stopped")).toBe(false);
+          yield* scope.stop(unitOf(killed), true);
+          yield* TestClock.adjust("10 seconds");
+          expect(yield* scope.oomKilled("killed")).toBe(true);
+          expect(yield* scope.oomKilled("plain")).toBe(false);
+          const replacement = yield* agent("killed");
+          yield* scope.stop(unitOf(replacement), true);
+          expect(yield* scope.oomKilled("killed")).toBe(false);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect("waits for the exit when a turn fails before the kill was looked at", () =>
+    withFakeSystemd(
+      ({ scope, memory }) =>
+        Effect.gen(function* () {
+          const agent = yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
+          memory.count++;
+          const asked = yield* Effect.forkChild(scope.oomKilled("a"), { startImmediately: true });
+          for (let turn = 0; turn < 50; turn++) yield* Effect.yieldNow;
+          yield* scope.stop(unitOf(agent), true);
+          expect(yield* Fiber.join(asked)).toBe(true);
+          expect(yield* scope.oomKilled("a")).toBe(true);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect("answers at once when nothing was killed", () =>
+    withFakeSystemd(
+      ({ scope }) =>
+        Effect.gen(function* () {
+          yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
+          // The test clock stands still, so any wait would hang here.
+          expect(yield* scope.oomKilled("a")).toBe(false);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect("never blames an agent for a kill from before the watch", () =>
+    withFakeSystemd(
+      ({ scope }) =>
+        Effect.gen(function* () {
+          const agent = yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
+          yield* TestClock.adjust("1 hour");
+          yield* scope.stop(unitOf(agent), true);
+          expect(yield* scope.oomKilled("a")).toBe(false);
+        }),
+      { shared: true, killsBeforeWatch: 1 },
+    ),
+  );
+
+  it.effect("tells two agents killed three seconds apart", () =>
+    withFakeSystemd(
+      ({ scope, memory, notify }) =>
+        Effect.gen(function* () {
+          const agent = (threadId: string) =>
+            scope.wrap({ command: "agent", args: [], name: "t", threadId });
+          const first = yield* agent("first");
+          const second = yield* agent("second");
+          memory.count++;
+          yield* notify("memory.events");
+          yield* TestClock.adjust("1 second");
+          yield* scope.stop(unitOf(first), true);
+          yield* TestClock.adjust("2 seconds");
+          memory.count++;
+          yield* scope.stop(unitOf(second), true);
+          expect(yield* scope.oomKilled("first")).toBe(true);
+          expect(yield* scope.oomKilled("second")).toBe(true);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect("keeps the old layout when a busy slice refuses the setting", () =>
+    withFakeSystemd(
+      ({ scope, units, stateDir, cgroupRoot, memory, watched }) =>
+        Effect.gen(function* () {
+          const owned = ownedAgentSlice(stateDir);
+          units.set(owned, { activeState: "active", result: "success" });
+          leftoverScopes(cgroupRoot, owned, ["t3code-job-1a2b3c4d.scope"]);
+          memory.populated = memory.retained = true;
+          expect(yield* scope.sharesAgentMemory!).toBe(false);
+          const job = yield* scope.wrap({
+            command: "agent",
+            args: [],
+            name: "job",
+            survivesRestart: true,
+          });
+          expect(sliceOf(job)).toBe("app-t3code-agents.slice");
+          expect([...watched]).toEqual([]);
+        }),
+      { shared: true, rejectProperty: true },
+    ),
+  );
+
+  it.effect("stops watching a slice that emptied during the change", () =>
+    withFakeSystemd(
+      ({ scope, units, stateDir, memory, watched }) =>
+        Effect.gen(function* () {
+          units.set(ownedAgentSlice(stateDir), { activeState: "active", result: "success" });
+          memory.retained = true;
+          expect(yield* scope.sharesAgentMemory!).toBe(true);
+          expect(memory.retained).toBe(false);
+          expect([...watched]).toEqual(["memory.events"]);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect("lets systemd unload every scope whose result nobody reads", () =>
+    withFakeSystemd(
+      ({ scope }) =>
+        Effect.gen(function* () {
+          const agent = yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
+          expect(agent.args).toContain("--collect");
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect.each([true, false])("ends a scope by killing what is left in it (dies=%s)", (dies) =>
+    withFakeSystemd(
+      ({ scope, units, cgroupRoot, calls, firstKill }) =>
+        Effect.gen(function* () {
+          const agent = yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
+          const unit = unitOf(agent);
+          exitedAgent(units, cgroupRoot, agent, { populated: true, oomKills: undefined });
+          const ending = yield* Effect.forkChild(scope.end!(unit), { startImmediately: true });
+          const nextTurn = Effect.promise(() => new Promise((resolve) => setImmediate(resolve)));
+          for (let turn = 0; turn < 5_000 && calls.at(-1)?.[1] !== "kill"; turn++) yield* nextTurn;
+          expect(calls).toContainEqual(["--user", "kill", "--signal=SIGKILL", unit]);
+          if (dies)
+            exitedAgent(units, cgroupRoot, agent, { populated: false, oomKills: undefined });
+          // The files are read for real, so give each step its turn.
+          for (let step = 0; step < 5_000 && ending.pollUnsafe() === undefined; step++) {
+            yield* TestClock.adjust("50 millis");
+            yield* nextTurn;
+          }
+          expect(yield* Fiber.join(ending)).toBe(dies);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect("never sends a stop or a kill to a job, a pattern or another server's scope", () =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          const { scope, stateDir, calls } = host;
+          const own = ownedAgentSlice(stateDir);
+          const other = ownedAgentSlice(stateDir + "-other");
+          const job = "t3code-job-keep.scope";
+          const pattern = "t3code-*.scope";
+          const foreign = "t3code-claude-other.scope";
+          yield* scope.wrap({ command: "agent", args: [], name: "t" });
+          for (const unit of [job, pattern, foreign]) {
+            inScope(host, unit === foreign ? other : own, unit, [theAgent, devServer]);
+            yield* scope.stop(unit);
+            const ending = yield* Effect.forkChild(scope.end!(unit), { startImmediately: true });
+            while (ending.pollUnsafe() === undefined) yield* TestClock.adjust("1 second");
+            yield* Fiber.join(ending);
+          }
+          expect(calls.filter(([, verb]) => verb === "kill" || verb === "stop")).toEqual([]);
+          expect(calls.flat()).not.toContain(pattern);
+          expect(calls.flat()).not.toContain(job);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect("gives up on a scope within seconds when systemd stops answering", () =>
+    withFakeSystemd(
+      ({ scope, calls, stall }) =>
+        Effect.gen(function* () {
+          const agent = yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
+          stall();
+          const startedAt = yield* Clock.currentTimeMillis;
+          const ending = yield* Effect.forkChild(scope.end!(unitOf(agent)), {
+            startImmediately: true,
+          });
+          while (ending.pollUnsafe() === undefined) yield* TestClock.adjust("100 millis");
+          expect(yield* Fiber.join(ending)).toBe(false);
+          expect((yield* Clock.currentTimeMillis) - startedAt).toBeLessThan(7_000);
+          expect(
+            calls.filter(([, verb, unit]) => verb === "show" && unit === unitOf(agent)).length,
+          ).toBeGreaterThan(1);
+          expect(calls.filter(([, verb]) => verb === "kill")).toEqual([]);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect("captures the shared count at exit even when SIGCHLD arrives first", () =>
+    withFakeSystemd(
+      ({ scope, memory }) =>
+        Effect.gen(function* () {
+          const agent = yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
+          memory.count++;
+          yield* scope.stop(unitOf(agent), true);
+          yield* TestClock.adjust("10 seconds");
+          expect(yield* scope.oomKilled("a")).toBe(true);
+        }),
+      { shared: true },
+    ),
+  );
+
   it.effect.each([true, false])("launches through sh on PATH (systemd: %s)", (systemd) =>
     withFakeSystemd(
       ({ scope }) =>
@@ -262,6 +769,65 @@ describe("AgentScope service", () => {
           expect(yield* weightOf(other)).toEqual(["--property=CPUWeight=100"]);
       }),
     ),
+  );
+
+  it.effect.each([true, false])(
+    "gives a chat's agent its chat id and leaves every other launch as it was (systemd: %s)",
+    (systemd) =>
+      withFakeSystemd(
+        ({ scope }) =>
+          Effect.gen(function* () {
+            const plain = yield* scope.wrap({ command: "agent", args: ["--x", "a=b"], name: "t" });
+            const agent = NodePath.join(NodePath.dirname(plain.args.at(-3)!), "agent");
+            const script = plain.args[1]!;
+            const scoped = (launch: { readonly args: ReadonlyArray<string> }, tail: number) =>
+              systemd
+                ? [
+                    "/run/user/1",
+                    NodePath.join(NodePath.dirname(agent), "systemd-run"),
+                    "--user",
+                    "--scope",
+                    "--quiet",
+                    `--slice=${sliceOf(plain)}`,
+                    `--unit=${unitOf(launch)}`,
+                    ...launch.args.slice(
+                      launch.args.indexOf(`--unit=${unitOf(launch)}`) + 1,
+                      -tail,
+                    ),
+                    "--",
+                  ]
+                : [];
+            // Without a chat: the launch from before chat ids reached Linux agents.
+            expect(plain).toMatchObject({
+              command: "/bin/sh",
+              args: ["-c", script, "t3-agent", ...scoped(plain, 4), agent, "--x", "a=b"],
+            });
+            expect(plain.args.join(" ")).not.toContain("T3CODE_THREAD_ID");
+            expect(sliceOf(plain).length > 0).toBe(systemd);
+            // With one: the same, with `env T3CODE_THREAD_ID=<id>` in front of the agent.
+            const chat = yield* scope.wrap({
+              command: "agent",
+              args: ["--x", "a=b"],
+              name: "t",
+              threadId: "chat-1",
+            });
+            expect(chat).toMatchObject({
+              command: "/bin/sh",
+              args: [
+                "-c",
+                script,
+                "t3-agent",
+                ...scoped(chat, 6),
+                "/usr/bin/env",
+                "T3CODE_THREAD_ID=chat-1",
+                agent,
+                "--x",
+                "a=b",
+              ],
+            });
+          }),
+        { noScopes: !systemd },
+      ),
   );
 
   it.effect("labels a thread from its newest scope until its next session clears it", () =>
@@ -332,6 +898,39 @@ describe("AgentScope service", () => {
     ),
   );
 
+  it.effect("stops a killed server's agents but not the jobs that share their slice", () =>
+    withFakeSystemd(
+      ({ scope, units, calls, stateDir, cgroupRoot, memory }) =>
+        Effect.gen(function* () {
+          const owned = ownedAgentSlice(stateDir);
+          units.set(owned, { activeState: "active", result: "success" });
+          memory.populated = true;
+          leftoverScopes(cgroupRoot, owned, [
+            "t3code-claude-1a2b3c4d.scope",
+            "t3code-job-2a2b3c4d.scope",
+            "t3code-mcp-3a2b3c4d.scope",
+            "run-u12.scope",
+          ]);
+          const launch = { command: "agent", args: [], name: "claude", threadId: "a" };
+          const agent = yield* scope.wrap(launch);
+          const [stop, ...more] = stopsOf(calls);
+          expect(more).toEqual([]);
+          expect(stop?.slice(0, 2)).toEqual(["--user", "stop"]);
+          expect(stop?.slice(2).toSorted()).toEqual([
+            "t3code-claude-1a2b3c4d.scope",
+            "t3code-mcp-3a2b3c4d.scope",
+          ]);
+          // Before anything new starts, and only once.
+          const firstRun = calls.findIndex((args) => args.includes("--scope"));
+          expect(calls.indexOf(stop!)).toBeLessThan(firstRun);
+          expect(sliceOf(agent)).toBe(owned);
+          yield* scope.wrap(launch);
+          expect(stopsOf(calls)).toHaveLength(1);
+        }),
+      { shared: true },
+    ),
+  );
+
   it.effect("a busy start still stops leftover agents and keeps scopes on", () =>
     withFakeSystemd(
       ({ scope, units, calls, stateDir }) =>
@@ -369,9 +968,9 @@ describe("AgentScope service", () => {
         yield* scope.stop("session-2.scope");
         expect(calls.some((args) => args.includes("session-2.scope"))).toBe(false);
         yield* scope.stop(unit);
-        exitedAgent(units, cgroupRoot, unit, { populated: false, oomKills: 0 });
+        exitedAgent(units, cgroupRoot, agent, { populated: false, oomKills: 0 });
         yield* scope.stop(unit);
-        exitedAgent(units, cgroupRoot, unit, { populated: true, oomKills: 0 });
+        exitedAgent(units, cgroupRoot, agent, { populated: true, oomKills: 0 });
         units.get(unit)!.activeState = "deactivating";
         yield* scope.stop(unit);
         expect(stopsOf(calls)).toEqual([]);
@@ -398,7 +997,7 @@ describe("AgentScope service", () => {
             });
             const unit = unitOf(agent);
             expect(agent.args.includes("--property=OOMPolicy=continue")).toBe(oomPolicy);
-            exitedAgent(units, cgroupRoot, unit, { populated: true, oomKills: 1 });
+            exitedAgent(units, cgroupRoot, agent, { populated: true, oomKills: 1 });
             expect(yield* scope.oomKilled("a")).toBe(false);
             yield* scope.stop(unit);
             expect(yield* scope.oomKilled("a")).toBe(false);
@@ -435,7 +1034,7 @@ describe("AgentScope service", () => {
       ({ scope, units, cgroupRoot }) =>
         Effect.gen(function* () {
           const agent = yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
-          exitedAgent(units, cgroupRoot, unitOf(agent), { populated: true, oomKills: 0 });
+          exitedAgent(units, cgroupRoot, agent, { populated: true, oomKills: 0 });
           yield* scope.stop(unitOf(agent));
           expect(warnings.flat()).toContain("Could not stop an exited agent's scope");
         }).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false }))),
@@ -470,6 +1069,794 @@ describe("AgentScope service", () => {
         yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
         expect(calls.filter(([, verb]) => verb === "stop")).toEqual([]);
       }),
+    ),
+  );
+});
+
+describe("programsLeftBy", () => {
+  const of = (...processes: ReadonlyArray<MadeUpProcess>) =>
+    programsLeftBy(agentPid, [theAgent, ...processes]);
+
+  it("keeps a dev server and all it started, also one the agent still has as its child", () => {
+    const worker = { ...devServer, pid: 4_194_303, ppid: devServer.pid };
+    expect(of(devServer, worker)).toEqual([devServer.pid, worker.pid]);
+    expect(of({ ...devServer, ppid: agentPid })).toEqual([devServer.pid]);
+    // `npm run dev | tee log`: the end of the pipe goes with it, the server itself goes on.
+    expect(of(devServer, { ...worker, stdin: "pipe:[3]" })).toEqual([devServer.pid]);
+  });
+
+  it("leaves out the agent's tools and what they started", () => {
+    const child = { ...devServer, pid: 4_194_303, ppid: mcpServer.pid };
+    expect(of()).toEqual([]);
+    expect(of(mcpServer, child)).toEqual([]);
+    expect(of({ ...mcpServer, argv: ["t3", "acp-mcp-bridge"], stdin: "/dev/null" })).toEqual([]);
+    const browser = { ...devServer, argv: ["chrome", "--remote-debugging-port=0"] };
+    expect(of(browser, { ...child, ppid: browser.pid })).toEqual([]);
+    expect(of({ ...devServer, argv: ["chrome", "http://localhost:5173"] })).toHaveLength(1);
+  });
+
+  it("recognizes Chromium's joined command lines even when the browser moved to its own scope", () => {
+    for (const command of [
+      "/opt/chrome --headless=new --remote-debugging-port=0 about:blank",
+      "chromium --remote-debugging-pipe",
+      "/opt/chrome_crashpad_handler --monitor-self",
+      "chrome --type=crashpad-handler",
+      "chrome --type=zygote --no-sandbox",
+      "chrome --type=gpu-process",
+      "chrome --type=renderer",
+      "chrome --type=utility --utility-sub-type=network",
+    ]) {
+      expect(of({ ...devServer, argv: [command] }), command).toEqual([]);
+    }
+    expect(of({ ...devServer, argv: ["node", "--type=renderer-tools"] })).toEqual([devServer.pid]);
+  });
+});
+
+describe("programs an idle agent leaves running", () => {
+  /** An agent of chat "a" in its scope, with what else runs there. */
+  const launch = (
+    host: Parameters<Parameters<typeof withFakeSystemd>[0]>[0],
+    others: ReadonlyArray<MadeUpProcess>,
+    threadId = "a",
+  ) =>
+    Effect.gen(function* () {
+      const unit = unitOf(
+        yield* host.scope.wrap({ command: "agent", args: [], name: "claude", threadId }),
+      );
+      inScope(host, ownedAgentSlice(host.stateDir), unit, [theAgent, ...others]);
+      yield* host.scope.trackSession!(threadId, "work");
+      const handOver = (turnBeganAt = 1) =>
+        host.scope.handOver!({ unit, threadId, instanceId: "work", turnBeganAt });
+      return { unit, handOver };
+    });
+
+  it.effect("go on after it closes and over a restart, until the chat ends", () =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          const { scope, calls, stateDir } = host;
+          const owned = ownedAgentSlice(stateDir);
+          const { unit, handOver } = yield* launch(host, [devServer, mcpServer]);
+          yield* handOver();
+          expect(recordedIn(stateDir)).toEqual([
+            {
+              unit,
+              invocationId,
+              threadId: "a",
+              instanceId: "work",
+              leftAt: 0,
+              closing: {
+                agent: { pid: agentPid, startTime: 123 },
+                programs: [{ pid: devServer.pid, startTime: 123 }],
+              },
+            },
+          ]);
+          // The agent's own exit asks for this.
+          inScope(host, owned, unit, [devServer]);
+          yield* scope.stop(unit);
+          expect(yield* scope.goesOn!(unit)).toBe(true);
+          expect(stopsOf(calls)).toEqual([]);
+
+          host.units.set(owned, { activeState: "active", result: "success" });
+          host.memory.populated = true;
+          leftoverScopes(host.cgroupRoot, owned, ["t3code-claude-old.scope"]);
+          const next = yield* host.restart;
+          yield* next.wrap({ command: "agent", args: [], name: "claude", threadId: "a" });
+          expect(stopsOf(calls)).toEqual([["--user", "stop", "t3code-claude-old.scope"]]);
+          expect((yield* next.left!).map(({ threadId }) => threadId)).toEqual(["a"]);
+
+          yield* next.endLeft!({ threadId: "b" });
+          yield* next.endLeft!({ instanceIds: ["other"] });
+          expect(stopsOf(calls)).toHaveLength(1);
+          yield* next.endLeft!({ threadId: "a" });
+          expect(stopsOf(calls).slice(1)).toEqual([["--user", "stop", "--no-block", unit]]);
+          // It stays on record until systemd says that nothing runs there.
+          expect(recordedIn(stateDir)).toHaveLength(1);
+          inScope(host, owned, unit, []);
+          yield* next.endLeft!({ instanceIds: ["work"] });
+          expect(recordedIn(stateDir)).toEqual([]);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect("cannot stop a later invocation of the same unit name", () =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          const { unit, handOver } = yield* launch(host, [devServer]);
+          yield* handOver();
+          host.units.get(unit)!.invocationId = "b".repeat(32);
+          yield* host.scope.endLeft!({ threadId: "a" });
+          expect(stopsOf(host.calls)).toEqual([]);
+          expect(recordedIn(host.stateDir)).toEqual([]);
+          expect(unit).toMatch(/^t3code-claude-[a-f0-9]{32}\.scope$/);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect("a stale record does not spare a new agent's scope when it exits", () =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          const { unit, handOver } = yield* launch(host, [devServer]);
+          yield* handOver();
+          inScope(host, ownedAgentSlice(host.stateDir), unit, [devServer]);
+          yield* host.scope.stop(unit);
+          host.units.get(unit)!.invocationId = "b".repeat(32);
+          expect(recordedIn(host.stateDir)).toHaveLength(1);
+          yield* host.scope.stop(unit);
+          expect(stopsOf(host.calls)).toEqual([["--user", "stop", "--no-block", unit]]);
+          expect(recordedIn(host.stateDir)).toEqual([]);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect("hands a reused scope to the new chat and ignores the previous owner's Stop", () =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          const { unit, handOver } = yield* launch(host, [devServer]);
+          yield* handOver();
+          const nextId = "b".repeat(32);
+          host.units.get(unit)!.invocationId = nextId;
+          yield* host.scope.handOver!({ unit, threadId: "b", instanceId: "work", turnBeganAt: 1 });
+          yield* host.scope.endLeft!({ threadId: "a" });
+          expect(recordedIn(host.stateDir)).toMatchObject([
+            { unit, invocationId: nextId, threadId: "b" },
+          ]);
+          expect(stopsOf(host.calls)).toEqual([]);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect("ends the current invocation and stops killing if the name is reused again", () =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          const { unit, handOver } = yield* launch(host, [devServer]);
+          yield* handOver();
+          const current = host.units.get(unit)!;
+          current.invocationId = "b".repeat(32);
+          const killed = yield* Deferred.make<void>();
+          current.onKill = () => {
+            current.invocationId = "c".repeat(32);
+            Deferred.doneUnsafe(killed, Effect.void);
+          };
+          const ending = yield* Effect.forkChild(host.scope.end!(unit), { startImmediately: true });
+          yield* Deferred.await(killed);
+          yield* TestClock.adjust("50 millis");
+          expect(yield* Fiber.join(ending)).toBe(true);
+          expect(host.calls.filter(([, verb]) => verb === "kill")).toEqual([
+            ["--user", "kill", "--signal=SIGKILL", unit],
+          ]);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect("an empty invocation id cannot protect an exited agent's active scope", () =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          const { unit, handOver } = yield* launch(host, [devServer]);
+          yield* handOver();
+          host.units.get(unit)!.invocationId = "";
+          yield* host.scope.stop(unit);
+          expect(stopsOf(host.calls)).toEqual([["--user", "stop", "--no-block", unit]]);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect("watches a recovered program even if the first query failed", () =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          const { unit } = yield* launch(host, [devServer]);
+          NodeFS.writeFileSync(
+            NodePath.join(host.stateDir, "left-programs.json"),
+            JSON.stringify([{ unit, invocationId, threadId: "a", instanceId: "work", leftAt: 0 }]),
+          );
+          host.units.get(unit)!.failNextShow = true;
+          const next = yield* host.restart;
+          expect(yield* next.left!).toHaveLength(1);
+          yield* host.watchStarted;
+          host.units.delete(unit);
+          yield* host.notify("cgroup.events");
+          yield* host.watchEnded;
+          expect(yield* next.left!).toEqual([]);
+          expect(recordedIn(host.stateDir)).toEqual([]);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect(
+    "notice a later exit even if the cgroup watch failed while the server was running",
+    () =>
+      withFakeSystemd(
+        (host) =>
+          Effect.gen(function* () {
+            const { unit, handOver } = yield* launch(host, [devServer]);
+            yield* handOver();
+            inScope(host, ownedAgentSlice(host.stateDir), unit, [devServer]);
+            yield* host.notify("cgroup.events", "error");
+            yield* host.scope.stop(unit);
+            expect(recordedIn(host.stateDir)).toHaveLength(1);
+            host.units.delete(unit);
+            yield* TestClock.adjust("1 minute");
+            yield* host.watchEnded;
+            expect(recordedIn(host.stateDir)).toEqual([]);
+          }),
+        { shared: true },
+      ),
+  );
+
+  it.effect("forget the scope when the last program exits, even after an asynchronous Stop", () =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          const { unit, handOver } = yield* launch(host, [devServer]);
+          yield* handOver();
+          yield* host.scope.endLeft!({ threadId: "a" });
+          expect(recordedIn(host.stateDir)).toHaveLength(1);
+          expect(host.watched.has("cgroup.events")).toBe(true);
+          host.units.delete(unit);
+          yield* host.notify("cgroup.events");
+          yield* host.watchEnded;
+          expect(recordedIn(host.stateDir)).toEqual([]);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect("forget an ended scope on restart even when the slice is empty", () =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          const { unit, handOver } = yield* launch(host, [devServer]);
+          yield* handOver();
+          host.units.delete(unit);
+          const next = yield* host.restart;
+          expect(yield* next.left!).toEqual([]);
+          expect(recordedIn(host.stateDir)).toEqual([]);
+        }),
+      { shared: true },
+    ),
+  );
+
+  const browser = { ...devServer, pid: 4_194_303, argv: ["chrome", "--remote-debugging-port=0"] };
+  const crashpad = { ...devServer, pid: 4_194_304, argv: ["/opt/chrome/chrome_crashpad_handler"] };
+  it.effect("never keep a driven browser because its crash handler has reparented", () =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          const { unit, handOver } = yield* launch(host, [browser, crashpad]);
+          yield* handOver();
+          expect(recordedIn(host.stateDir)).toEqual([]);
+          yield* host.scope.stop(unit);
+          expect(stopsOf(host.calls)).toEqual([["--user", "stop", "--no-block", unit]]);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect.each([false, true])(
+    "end just the agent's tools beside a dev server (crash=%s)",
+    (crash) =>
+      withFakeSystemd(
+        (host) =>
+          Effect.gen(function* () {
+            const others = [devServer, browser, crashpad, mcpServer];
+            const { unit, handOver } = yield* launch(host, others);
+            yield* handOver();
+            const worker = { ...mcpServer, pid: 4_194_305, ppid: devServer.pid };
+            const detached = { ...mcpServer, pid: 4_194_306, ppid: 1 };
+            const group = ownedAgentSlice(host.stateDir);
+            host.memory.populated = true;
+            inScope(host, group, unit, [...(crash ? [theAgent] : []), ...others, worker, detached]);
+            const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+            try {
+              if (crash) yield* host.restart;
+              else yield* host.scope.stop(unit);
+              const ended = [
+                ...(crash ? [agentPid] : []),
+                browser.pid,
+                crashpad.pid,
+                mcpServer.pid,
+                detached.pid,
+              ];
+              expect(kill.mock.calls).toEqual(ended.map((pid) => [pid, "SIGKILL"]));
+              // Later the agent's server starts a new detached worker. It belongs to that server.
+              inScope(host, group, unit, [devServer, worker, { ...detached, started: 789 }]);
+              const next = yield* host.restart;
+              expect(yield* next.goesOn!(unit)).toBe(true);
+              expect(kill.mock.calls).toHaveLength(ended.length);
+              expect(stopsOf(host.calls)).toEqual([]);
+            } finally {
+              kill.mockRestore();
+            }
+          }),
+        { shared: true },
+      ),
+  );
+
+  it.effect("never promise a nohup server in the process group the agent closes", () =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          const { unit, handOver } = yield* launch(host, [{ ...devServer, pgid: agentPid }]);
+          yield* handOver();
+          expect(recordedIn(host.stateDir)).toEqual([]);
+          expect(yield* host.scope.goesOn!(unit)).toBe(false);
+          yield* host.scope.stop(unit);
+          expect(stopsOf(host.calls)).toEqual([["--user", "stop", "--no-block", unit]]);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect.each(["pipe", "socket"])(
+    "keeps a detached server with a disconnected %s but ends the tool still connected to the agent",
+    (kind) =>
+      withFakeSystemd(
+        (host) =>
+          Effect.gen(function* () {
+            const { handOver } = yield* launch(host, [
+              // The launcher started a new session, then exited after forking the server.
+              { ...devServer, pgid: 4_194_303, stdin: `${kind}:[3]` },
+              { ...mcpServer, ppid: 1, stdin: `${kind}:[4]` },
+            ]);
+            yield* handOver();
+            expect(recordedIn(host.stateDir)).toMatchObject([
+              { closing: { programs: [{ pid: devServer.pid }] } },
+            ]);
+          }),
+        {
+          shared: true,
+          stdinPeers: [
+            { pid: devServer.pid, endpoints: [] },
+            { pid: mcpServer.pid, endpoints: [`${agentPid},agent,9rw`] },
+          ],
+        },
+      ),
+  );
+
+  it.effect.each([devServer.pid, 1])(
+    "keeps a detached server when its own worker or another left program writes its stdin (parent %i)",
+    (ppid) =>
+      withFakeSystemd(
+        (host) =>
+          Effect.gen(function* () {
+            const writer = { ...devServer, pid: 4_194_303, ppid, argv: ["sleep", "60"] };
+            const { handOver } = yield* launch(host, [{ ...devServer, stdin: "pipe:[3]" }, writer]);
+            yield* handOver();
+            expect(recordedIn(host.stateDir)).toMatchObject([
+              { closing: { programs: [{ pid: devServer.pid }, { pid: writer.pid }] } },
+            ]);
+          }),
+        {
+          shared: true,
+          stdinPeers: [
+            { pid: devServer.pid, endpoints: ["4194303,sleep,1-w", `${agentPid},agent,8r-`] },
+          ],
+        },
+      ),
+  );
+
+  it.effect("follows stdin through a tool's worker even when the agent isn't the writer", () =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          const { handOver } = yield* launch(host, [
+            { ...mcpServer, pid: 4_194_303, ppid: 1 },
+            { ...devServer, pid: 4_194_304, ppid: mcpServer.pid },
+            { ...mcpServer, ppid: 1 },
+            devServer,
+          ]);
+          yield* handOver();
+          expect(recordedIn(host.stateDir)).toMatchObject([
+            { closing: { programs: [{ pid: devServer.pid }] } },
+          ]);
+        }),
+      {
+        shared: true,
+        stdinPeers: [
+          { pid: 4_194_303, endpoints: [`${devServer.pid},node,5-w`, "4194304,worker,6rw"] },
+          { pid: mcpServer.pid, endpoints: [`${agentPid},agent,9rw`] },
+        ],
+      },
+    ),
+  );
+
+  it.effect("a browser working for a dev server can feed a second detached program", () =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          const { handOver } = yield* launch(host, [
+            { ...mcpServer, ppid: 1 },
+            { ...browser, ppid: devServer.pid },
+            devServer,
+          ]);
+          yield* handOver();
+          expect(recordedIn(host.stateDir)).toMatchObject([
+            {
+              closing: {
+                programs: [{ pid: mcpServer.pid }, { pid: browser.pid }, { pid: devServer.pid }],
+              },
+            },
+          ]);
+        }),
+      {
+        shared: true,
+        stdinPeers: [{ pid: mcpServer.pid, endpoints: [`${browser.pid},chrome,1-w`] }],
+      },
+    ),
+  );
+
+  it.effect("keeps a reparented nohup server even without lsfd or a group of its own", () =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          const { handOver } = yield* launch(host, [
+            { ...devServer, pgid: 4_194_305, stdin: "socket:[3]" },
+          ]);
+          yield* handOver();
+          expect(recordedIn(host.stateDir)).toMatchObject([
+            { closing: { programs: [{ pid: devServer.pid }] } },
+          ]);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect.each([false, true])(
+    "keeps a server's Chromium workers across a scope boundary, including new workers (crash=%s)",
+    (crash) =>
+      withFakeSystemd(
+        (host) =>
+          Effect.gen(function* () {
+            const group = ownedAgentSlice(host.stateDir);
+            const renderer = {
+              ...browser,
+              pid: 4_194_305,
+              ppid: browser.pid,
+              argv: ["chrome --type=renderer"],
+            };
+            const { unit, handOver } = yield* launch(host, [renderer, devServer, mcpServer]);
+            inScope(host, "other.slice", "browser.scope", [{ ...browser, ppid: devServer.pid }]);
+            yield* handOver();
+            expect(recordedIn(host.stateDir)).toMatchObject([
+              { closing: { programs: [{ pid: renderer.pid }, { pid: devServer.pid }] } },
+            ]);
+            inScope(host, group, unit, [
+              ...(crash ? [theAgent] : []),
+              { ...renderer, pid: 4_194_306 },
+              devServer,
+              mcpServer,
+            ]);
+            const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+            try {
+              if (crash) yield* host.restart;
+              else yield* host.scope.stop(unit);
+              expect(kill.mock.calls).toEqual([
+                ...(crash ? [[agentPid, "SIGKILL"]] : []),
+                [mcpServer.pid, "SIGKILL"],
+              ]);
+            } finally {
+              kill.mockRestore();
+            }
+          }),
+        { shared: true },
+      ),
+  );
+
+  it.effect(
+    "without peer information, keeps only an orphan in its own group with piped stdin",
+    () =>
+      withFakeSystemd(
+        (host) =>
+          Effect.gen(function* () {
+            const { handOver } = yield* launch(host, [
+              { ...devServer, stdin: "socket:[3]" },
+              mcpServer,
+              { ...mcpServer, pid: 4_194_303, ppid: 4_194_304, pgid: 4_194_304, argv: ["cat"] },
+            ]);
+            yield* handOver();
+            expect(recordedIn(host.stateDir)).toMatchObject([
+              { closing: { programs: [{ pid: devServer.pid }] } },
+            ]);
+          }),
+        { shared: true },
+      ),
+  );
+
+  it.effect("survive a restart beside a damaged entry in the file", () =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          const { unit, handOver } = yield* launch(host, [devServer]);
+          yield* handOver();
+          const owned = ownedAgentSlice(host.stateDir);
+          inScope(host, owned, unit, [devServer]);
+          host.memory.populated = true;
+          const file = NodePath.join(host.stateDir, "left-programs.json");
+          NodeFS.writeFileSync(
+            file,
+            JSON.stringify([null, ...recordedIn(host.stateDir), { unit: "*" }]),
+          );
+          const next = yield* host.restart;
+          expect((yield* next.left!).map(({ threadId }) => threadId)).toEqual(["a"]);
+          expect(yield* next.goesOn!(unit)).toBe(true);
+          expect(stopsOf(host.calls)).toEqual([]);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect("are nothing when only the agent's tools run, and its scope ends as before", () =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          const { unit, handOver } = yield* launch(host, [mcpServer]);
+          yield* handOver();
+          expect(recordedIn(host.stateDir)).toEqual([]);
+          yield* host.scope.stop(unit);
+          expect(stopsOf(host.calls)).toEqual([["--user", "stop", "--no-block", unit]]);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect("end with it once they are all that is left of the record", () =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          const { unit, handOver } = yield* launch(host, [devServer, mcpServer]);
+          yield* handOver();
+          // The server ended by itself while the agent closed. A tool that hangs is no reason to stay.
+          inScope(host, ownedAgentSlice(host.stateDir), unit, [mcpServer]);
+          yield* host.scope.stop(unit);
+          expect(stopsOf(host.calls)).toEqual([["--user", "stop", "--no-block", unit]]);
+          expect(recordedIn(host.stateDir)).toEqual([]);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect.each([123, 456])(
+    "ends a hung agent at stop only if its pid still has its original start time (now %i)",
+    (started) =>
+      withFakeSystemd(
+        (host) =>
+          Effect.gen(function* () {
+            const { unit, handOver } = yield* launch(host, [devServer, mcpServer]);
+            yield* handOver();
+            inScope(host, ownedAgentSlice(host.stateDir), unit, [
+              { ...theAgent, started },
+              devServer,
+              mcpServer,
+            ]);
+            const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+            try {
+              yield* host.scope.stop(unit);
+              yield* host.scope.stop(unit);
+              const ended = started === 123 ? [agentPid, mcpServer.pid] : [mcpServer.pid];
+              expect(kill.mock.calls).toEqual(ended.map((pid) => [pid, "SIGKILL"]));
+              expect(stopsOf(host.calls)).toEqual([]);
+            } finally {
+              kill.mockRestore();
+            }
+          }),
+        { shared: true },
+      ),
+  );
+
+  it.effect("end with it on an older systemd, and when the record can't be written", () =>
+    Effect.gen(function* () {
+      yield* withFakeSystemd((host) =>
+        Effect.gen(function* () {
+          const { unit, handOver } = yield* launch(host, [devServer]);
+          yield* handOver();
+          expect(recordedIn(host.stateDir)).toEqual([]);
+          expect(yield* host.scope.goesOn!(unit)).toBe(false);
+        }),
+      );
+      yield* withFakeSystemd(
+        (host) =>
+          Effect.gen(function* () {
+            const { unit, handOver } = yield* launch(host, [devServer]);
+            NodeFS.mkdirSync(NodePath.join(host.stateDir, "left-programs.json/in-the-way"), {
+              recursive: true,
+            });
+            yield* handOver();
+            yield* host.scope.stop(unit);
+            expect(stopsOf(host.calls)).toEqual([["--user", "stop", "--no-block", unit]]);
+          }),
+        { shared: true },
+      );
+    }),
+  );
+
+  it.effect.each(["stop", "sign-out"])(
+    "forgets a %s once the last affected session closes",
+    (reason) =>
+      withFakeSystemd(
+        (host) =>
+          Effect.gen(function* () {
+            yield* TestClock.setTime(1_000);
+            yield* Effect.scoped(
+              Effect.gen(function* () {
+                const old = yield* launch(host, [devServer]);
+                yield* host.scope.endLeft!(
+                  reason === "stop" ? { threadId: "a" } : { instanceIds: ["work"] },
+                );
+                yield* old.handOver(900);
+                expect(recordedIn(host.stateDir)).toEqual([]);
+                yield* host.scope.stop(old.unit);
+              }),
+            );
+            // Even in the same clock tick, no record of the old owner should affect a fresh one.
+            const fresh = yield* launch(host, [devServer]);
+            yield* fresh.handOver(1_000);
+            expect(recordedIn(host.stateDir)).toMatchObject([{ unit: fresh.unit }]);
+          }),
+        { shared: true },
+      ),
+  );
+
+  it.effect("end when the chat is stopped before or while the agent closes", () =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          const { scope, calls, stateDir } = host;
+          const first = yield* launch(host, [devServer]);
+          yield* TestClock.setTime(1_000);
+          yield* scope.endLeft!({ threadId: "a" });
+          yield* first.handOver(500);
+          expect(recordedIn(stateDir)).toEqual([]);
+          yield* scope.stop(first.unit);
+          expect(stopsOf(calls)).toEqual([["--user", "stop", "--no-block", first.unit]]);
+
+          // The next turn's agent leaves its own.
+          const second = yield* launch(host, [devServer]);
+          yield* Effect.all([second.handOver(1_500), scope.endLeft!({ threadId: "a" })], {
+            concurrency: "unbounded",
+          });
+          expect(stopsOf(calls).slice(1)).toEqual([["--user", "stop", "--no-block", second.unit]]);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect("end on sign-out even when a closing agent has yet to hand its programs over", () =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          const { scope, calls, stateDir } = host;
+          const first = yield* launch(host, [devServer]);
+          yield* TestClock.setTime(1_000);
+          yield* scope.endLeft!({ instanceIds: ["personal", "work"] });
+          yield* first.handOver(500);
+          expect(recordedIn(stateDir)).toEqual([]);
+          yield* scope.stop(first.unit);
+          expect(stopsOf(calls)).toEqual([["--user", "stop", "--no-block", first.unit]]);
+
+          const second = yield* launch(host, [devServer]);
+          yield* TestClock.setTime(2_000);
+          yield* second.handOver(1_500);
+          expect(recordedIn(stateDir)).toMatchObject([{ unit: second.unit }]);
+          yield* scope.endLeft!({ instanceIds: ["work"] });
+          expect(stopsOf(calls).slice(1)).toEqual([["--user", "stop", "--no-block", second.unit]]);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect("leave a worker that reused the agent's pid alone at restart", () =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          const { unit, handOver } = yield* launch(host, [devServer]);
+          yield* handOver();
+          const worker = { ...theAgent, ppid: 1, started: 456 };
+          inScope(host, ownedAgentSlice(host.stateDir), unit, [devServer, worker]);
+          host.memory.populated = true;
+          const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+          try {
+            const next = yield* host.restart;
+            expect(yield* next.goesOn!(unit)).toBe(true);
+            expect(kill.mock.calls).toEqual([]);
+          } finally {
+            kill.mockRestore();
+          }
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect("keep going while the agent a killed server was closing is ended at the start", () =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          const { unit, handOver } = yield* launch(host, [devServer]);
+          yield* handOver();
+          const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+          try {
+            const owned = ownedAgentSlice(host.stateDir);
+            host.units.set(owned, { activeState: "active", result: "success" });
+            host.memory.populated = true;
+            leftoverScopes(host.cgroupRoot, owned, []);
+            const next = yield* host.restart;
+            expect(kill.mock.calls).toEqual([[agentPid, "SIGKILL"]]);
+            yield* next.wrap({ command: "agent", args: [], name: "claude", threadId: "a" });
+            expect(kill.mock.calls).toEqual([[agentPid, "SIGKILL"]]);
+          } finally {
+            kill.mockRestore();
+          }
+          expect(stopsOf(host.calls)).toEqual([]);
+          expect(recordedIn(host.stateDir)).toMatchObject([{ unit }]);
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect.each([
+    { unit: "t3code-job-1a2b3c4d.scope", slice: undefined },
+    { unit: "t3code-*.scope", slice: undefined },
+    { unit: "p4-train.scope", slice: undefined },
+    // The same name in the slice of another server.
+    { unit: "t3code-claude-1a2b3c4d.scope", slice: "app-t3code-agents-0123456789ab.slice" },
+  ])("never touch $unit, whatever the file says", ({ unit, slice }) =>
+    withFakeSystemd(
+      (host) =>
+        Effect.gen(function* () {
+          inScope(host, slice ?? ownedAgentSlice(host.stateDir), unit, [devServer]);
+          NodeFS.writeFileSync(
+            NodePath.join(host.stateDir, "left-programs.json"),
+            JSON.stringify([
+              {
+                unit,
+                invocationId,
+                threadId: "a",
+                instanceId: "work",
+                leftAt: 0,
+                closing: {
+                  agent: { pid: agentPid, startTime: 123 },
+                  programs: [{ pid: devServer.pid, startTime: 123 }],
+                },
+              },
+            ]),
+          );
+          const next = yield* host.restart;
+          yield* next.endLeft!({ threadId: "a" });
+          expect(stopsOf(host.calls)).toEqual([]);
+        }),
+      { shared: true },
     ),
   );
 });

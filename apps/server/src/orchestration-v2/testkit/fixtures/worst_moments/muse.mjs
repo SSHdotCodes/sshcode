@@ -31,6 +31,7 @@ const session = () => ({
 });
 const errors = {
   "signed-out": { kind: "authRequired", message: "401 Unauthorized: sign in to Muse again" },
+  offline: { kind: "transport", message: "Connection error." },
   "disk-full": { kind: "internal", message: "No space left on device (os error 28)" },
 };
 
@@ -56,6 +57,7 @@ function run(turnId, text) {
   void notify("session/statusChanged", { status: "running" });
   void notify("turn/started", { turnId, commandId: turnId });
   return playTurn(text, {
+    session: sessionId,
     say: async (words) => {
       const itemId = `item-${unique}-${++count}`;
       const message = { itemId, kind: "agentMessage" };

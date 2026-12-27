@@ -72,6 +72,14 @@ it("survives the kernel OOM-killing a greedy agent child", () => {
   expect(unit).toContain("OOMPolicy=continue");
 });
 
+it("keeps trying to start again however often the server ends", () => {
+  const unit = BootService.renderBootServiceUnit(linuxPlan);
+
+  expect(unit).toContain("Restart=always");
+  expect(unit).toContain("StartLimitIntervalSec=0");
+  expect(unit).not.toContain("StartLimitBurst");
+});
+
 const macRuntime = "/Users/theo/.t3/runtime/versions/1.2.3/sshcode";
 const macPlan = {
   program: [macRuntime, "__service-launcher"],
@@ -169,10 +177,11 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
       const command = `${input.command} ${input.args.join(" ")}`;
       commands.push(command);
       timeouts.set(command, input.timeout);
-      if (command === "systemctl --user reset-failed t3code.service") control.startLimitHit = false;
+      if (command === "systemctl --user reset-failed sshcode-shared.service")
+        control.startLimitHit = false;
       const failed =
         command === control.failCommand ||
-        (control.startLimitHit && command === "systemctl --user restart t3code.service");
+        (control.startLimitHit && command === "systemctl --user restart sshcode-shared.service");
       if (!failed && command === "loginctl enable-linger --no-ask-password 501")
         control.linger = "yes";
       if (

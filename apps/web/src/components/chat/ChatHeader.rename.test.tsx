@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, type ScopedThreadRef, ThreadId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { act, type ComponentProps } from "react";
@@ -7,13 +7,18 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 const updateMetadata = vi.hoisted(() => vi.fn());
+const menusOpenedFor = vi.hoisted(() => [] as Array<ScopedThreadRef | null>);
+const mode = vi.hoisted(() => ({ current: "default" }));
 
 vi.mock("~/hooks/usePrivacyMode", () => ({
   usePrivacyLabel: () => (_kind: string, _id: string, label: string) => label,
   usePrivacyMode: () => false,
 }));
 vi.mock("~/hooks/useThreadActionMenu", () => ({
-  useThreadActionMenu: () => ({ openMenu: () => {}, closeMenu: () => {} }),
+  useThreadActionMenu: ({ threadRef }: { threadRef: ScopedThreadRef | null }) => ({
+    openMenu: () => menusOpenedFor.push(threadRef),
+    closeMenu: () => {},
+  }),
 }));
 vi.mock("../../state/use-orchestration-command", () => ({
   useOrchestrationCommand: () => updateMetadata,
@@ -33,7 +38,7 @@ vi.mock("../../state/entities", async (importOriginal) => ({
   useThreadShell: () => null,
 }));
 vi.mock("../../hooks/useOpenChatBeside", () => ({ useOpenChatBeside: () => async () => {} }));
-vi.mock("../../hooks/useTheme", () => ({ useUiMode: () => ["default"] }));
+vi.mock("../../hooks/useTheme", () => ({ useUiMode: () => [mode.current] }));
 vi.mock("../../hooks/useLocalStorage", () => ({ useLocalStorage: () => [true, () => {}] }));
 vi.mock("../../hooks/useMediaQuery", () => ({ useMediaQuery: () => false }));
 vi.mock("../../hooks/useSettings", () => ({ useClientSettings: () => undefined }));
@@ -83,6 +88,17 @@ const press = (key: string) =>
   act(() => titleField()!.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true })));
 
 beforeEach(() => {
+  mode.current = "default";
+  // A parent crumb makes the header measure itself, which jsdom cannot.
+  Object.defineProperty(document, "fonts", { value: new EventTarget(), configurable: true });
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   updateMetadata.mockReset();
   updateMetadata.mockResolvedValue({ _tag: "Success" });
@@ -134,17 +150,7 @@ it("keeps the typed title when another button takes focus, not when a breadcrumb
     });
     expect(titleField()).toBeNull();
   };
-  // A parent crumb makes the header measure itself, which jsdom cannot.
-  Object.defineProperty(document, "fonts", { value: new EventTarget(), configurable: true });
-  vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  );
-  render("Old", false, { threadId: ThreadId.make("parent"), title: "Parent" });
+  render("Old", false, { environmentId, threadId: ThreadId.make("parent"), title: "Parent" });
 
   leaveBy(host.querySelector('button[aria-label="Open parent chat: Parent"]')!);
   expect(updateMetadata).not.toHaveBeenCalled();
@@ -181,3 +187,40 @@ it("offers a typed title once more when the rename did not reach the computer", 
   expect(add).toHaveBeenCalledTimes(1);
   vi.restoreAllMocks();
 });
+
+it("opens the parent's menu on its name, and this chat's menu elsewhere in the header", () => {
+  menusOpenedFor.length = 0;
+  render("Subagent", false, {
+    environmentId,
+    threadId: ThreadId.make("parent"),
+    title: "Main task",
+  });
+  const rightClick = (selector: string) =>
+    act(() =>
+      host
+        .querySelector(selector)!
+        .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })),
+    );
+  rightClick('button[aria-label="Open parent chat: Main task"]');
+  rightClick('button[aria-haspopup="menu"]');
+  expect(menusOpenedFor).toEqual([
+    { environmentId, threadId: "parent" },
+    { environmentId, threadId },
+  ]);
+});
+
+it.each(["default", "discord"])(
+  "opens the lead's menu on its own computer in %s mode",
+  (uiMode) => {
+    mode.current = uiMode;
+    menusOpenedFor.length = 0;
+    const parent = { environmentId: EnvironmentId.make("away"), threadId: ThreadId.make("parent") };
+    render("Subagent", false, { ...parent, title: "Main task" });
+    act(() =>
+      host
+        .querySelector('button[aria-label$="Main task"]')!
+        .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })),
+    );
+    expect(menusOpenedFor).toEqual([parent]);
+  },
+);

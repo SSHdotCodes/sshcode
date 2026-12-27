@@ -8,10 +8,9 @@
  * pruned usage. A completed model call is journalled as a `core_input` whose
  * command is `completion_succeeded`, with its token usage and the call's
  * time; the journal never names the model, so a file's state starts from the
- * snapshot it follows. The transcript engine asks for that state synchronously
- * mid-parse, hence plain `node:fs`.
+ * snapshot it follows. Only a new journal needs to read that snapshot.
  */
-import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import * as Effect from "effect/Effect";
@@ -60,16 +59,16 @@ const CompletionInput = Schema.Struct({
 });
 const decodeCompletionInput = Schema.decodeUnknownOption(CompletionInput);
 
-function readText(filePath: string): string | undefined {
+async function readText(filePath: string) {
   try {
-    return NodeFS.readFileSync(filePath, "utf8");
+    return await NodeFSP.readFile(filePath, "utf8");
   } catch {
     return undefined;
   }
 }
 
-function readJsonFile(filePath: string): unknown {
-  const text = readText(filePath);
+async function readJsonFile(filePath: string): Promise<unknown> {
+  const text = await readText(filePath);
   if (text === undefined) return undefined;
   try {
     return JSON.parse(text);
@@ -78,14 +77,14 @@ function readJsonFile(filePath: string): unknown {
   }
 }
 
-function sessionActiveModel(
+async function sessionActiveModel(
   sessionDir: string,
   beforeGeneration: number,
   parentHops = 0,
-): string | undefined {
+): Promise<string | undefined> {
   let generations: number[];
   try {
-    generations = NodeFS.readdirSync(NodePath.join(sessionDir, "generations"))
+    generations = (await NodeFSP.readdir(NodePath.join(sessionDir, "generations")))
       .filter((name) => /^\d+$/.test(name))
       .map(Number)
       .toSorted((left, right) => right - left);
@@ -96,14 +95,14 @@ function sessionActiveModel(
   const generation =
     generations.find((candidate) => candidate <= beforeGeneration) ?? generations[0];
   if (generation === undefined) return undefined;
-  const state = readJsonFile(
+  const state = (await readJsonFile(
     NodePath.join(
       sessionDir,
       "generations",
       String(generation).padStart(16, "0"),
       "runtime-state.json",
     ),
-  ) as
+  )) as
     | {
         readonly session_metadata?: {
           readonly active_model?: unknown;
@@ -189,21 +188,20 @@ export function parseVibeExperiments(document: unknown): VibeConfig {
 }
 
 /** A journal's starting state: its session and the model that session ran on. */
-export function vibeJournalState(filePath: string): VibeScanState {
+export async function vibeJournalState(filePath: string): Promise<VibeScanState> {
   // <VIBE_HOME>/logs/session/unified/<session>/journal/<generation>.jsonl
   const sessionDir = NodePath.dirname(NodePath.dirname(filePath));
   const home = NodePath.resolve(sessionDir, "..", "..", "..", "..");
-  const config = parseVibeConfig(readText(NodePath.join(home, "config.toml")) ?? "");
-  const experiments = parseVibeExperiments(
-    readJsonFile(NodePath.join(home, "experiment_eval_cache.json")),
-  );
   const generation = Number.parseInt(NodePath.basename(filePath, ".jsonl"), 10) - 1;
+  const [toml, evaluations, activeModel] = await Promise.all([
+    readText(NodePath.join(home, "config.toml")),
+    readJsonFile(NodePath.join(home, "experiment_eval_cache.json")),
+    sessionActiveModel(sessionDir, Number.isFinite(generation) ? generation : Infinity),
+  ]);
+  const config = parseVibeConfig(toml ?? "");
+  const experiments = parseVibeExperiments(evaluations);
   // A session with no model ran on config's, else the routed default, else the built-in one.
-  const model =
-    sessionActiveModel(sessionDir, Number.isFinite(generation) ? generation : Infinity) ??
-    config.activeModel ??
-    experiments.activeModel ??
-    VIBE_DEFAULT_MODEL;
+  const model = activeModel ?? config.activeModel ?? experiments.activeModel ?? VIBE_DEFAULT_MODEL;
   // Sessions record the alias; rates are listed under the provider's model name.
   const configured = config.models.get(model) ?? experiments.models.get(model);
   return {

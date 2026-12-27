@@ -53,6 +53,52 @@ const busyChat = Effect.gen(function* () {
   return { server, run: runs[0]! };
 });
 
+it.effect("after Stop only the unread of two identical answers from one subagent comes along", () =>
+  Effect.gen(function* () {
+    const server = yield* bootServer({
+      folder: yield* makeFaultFolder,
+      jobs: {
+        one: [
+          { delegate: "near", wake: "settled_only" },
+          { wait: "near" },
+          { tell: "near", job: "more" },
+          { gate: "end" },
+        ],
+        near: [{ say: "same answer" }],
+        more: [{ say: "same answer" }, { gate: "late" }],
+        next: [{ say: "finished" }],
+      },
+    });
+    yield* createProject(server);
+    yield* server.send(createThread(chat));
+    yield* server.send(userMessage(chat, ask("one")));
+    yield* server.settle(10);
+    const { runs } = yield* server.projections.getThreadRecords(chat, ["runs"]);
+    server.world.stopping = "at once";
+    yield* server.send({
+      type: "run.interrupt",
+      commandId: CommandId.make("stop"),
+      threadId: chat,
+      runId: runs[0]!.id,
+      holdQueue: true,
+    });
+    yield* server.settle(3);
+    const { subagents } = yield* server.projections.getThreadRecords(chat, ["subagents"]);
+    assert.deepEqual(
+      subagents.map((t) => [t.result, t.completionDelivery?.state]),
+      [
+        ["same answer", "acknowledged"],
+        ["same answer", "disposed"],
+      ],
+    );
+    yield* server.send(userMessage(chat, ask("next")));
+    yield* server.settle(5);
+    const text = jobPrompts(server.world.state, "next")[0]!.text;
+    assert.lengthOf(text.match(/same answer/g) ?? [], 1, text);
+    assert.include(text, "runs 2-2");
+  }).pipe(Effect.scoped),
+);
+
 it.effect("a steer sent while Stop is still landing goes out after it, with the held queue", () =>
   Effect.gen(function* () {
     const { server, run } = yield* busyChat;
@@ -282,10 +328,11 @@ it.effect("a message the agent refused after its turn began reaches it with the 
   }).pipe(Effect.scoped),
 );
 
-it.effect.each(["later", "at once"] as const)(
-  "what a linked chat did goes along once more when the steer that told it was read %s",
-  (reading) =>
+it.effect.each(["later", "at once", "another edit", "unlinked"] as const)(
+  "what a linked chat did goes along once more if its steer was missed (%s)",
+  (scenario) =>
     Effect.gen(function* () {
+      const reading = scenario === "at once" ? "at once" : "later";
       const { server, run } = yield* busyChat;
       const peer = ThreadId.make("thread:peer");
       const sink = Context.get(server.context, EventSink.EventSinkV2);
@@ -297,17 +344,19 @@ it.effect.each(["later", "at once"] as const)(
         peerThreadId: peer,
         workspaceThreadId: chat,
       });
-      yield* sink.changeRemoteLink({
-        key: "edit",
-        threadId: chat,
-        change: (thread) =>
-          Effect.succeed({
-            thread: {
-              ...thread,
-              linkedEditNote: { editId: "edit", peer: "Peer", paths: ["notes.txt"] },
-            },
-          }),
-      });
+      const edit = (editId: string, file: string) =>
+        sink.changeRemoteLink({
+          key: editId,
+          threadId: chat,
+          change: (thread) =>
+            Effect.succeed({
+              thread: {
+                ...thread,
+                linkedEditNote: { editId, peer: "Peer", paths: [file] },
+              },
+            }),
+        });
+      yield* edit("edit", "notes.txt");
       server.world.reading = reading;
       yield* server.send({
         type: "message.dispatch",
@@ -324,6 +373,14 @@ it.effect.each(["later", "at once"] as const)(
       });
       yield* server.settle(2);
       assert.isUndefined((yield* server.projections.getThread(chat))?.linkedEditNote);
+      if (scenario === "another edit") yield* edit("next-edit", "changes.txt");
+      if (scenario === "unlinked")
+        yield* sink.commandThreadLink({
+          action: "unlink",
+          commandId: CommandId.make("unlink"),
+          linkId: (yield* server.projections.getThread(chat)).threadLinks![0]!.id,
+          threadId: chat,
+        });
       yield* server.send({
         type: "run.interrupt",
         commandId: CommandId.make("stop"),
@@ -338,10 +395,14 @@ it.effect.each(["later", "at once"] as const)(
         yield* server.settle();
       }
       const later = server.world.state.prompts.slice(-2).map((prompt) => prompt.text);
-      for (const text of ["notes.txt", "t3_thread_send this id"])
+      for (const [text, expected] of [
+        ["notes.txt", reading === "later"],
+        ["changes.txt", scenario === "another edit"],
+        ["t3_thread_send this id", reading === "later" && scenario !== "unlinked"],
+      ] as const)
         assert.deepEqual(
           later.map((prompt) => prompt.includes(text)),
-          [reading === "later", false],
+          [expected, false],
           JSON.stringify(server.world.state.prompts, null, 1),
         );
       assert.deepEqual(yield* findStuckWork(server, { restarted: false }), []);
@@ -1342,4 +1403,44 @@ it.effect.each([
       assert.isTrue(told()[0]?.text.endsWith(ask("next")));
       assert.deepEqual(yield* findStuckWork(server, { restarted: false }), []);
     }).pipe(Effect.scoped),
+);
+
+it.effect("a lead's follow-up releases the subagent queue held by the restart limit", () =>
+  Effect.gen(function* () {
+    const boot = {
+      folder: yield* makeFaultFolder,
+      jobs: {
+        lead: [{ delegate: "child" }, { say: "done" }],
+        child: [{ gate: "child" }, { say: resultOf("child") }],
+        queued: [{ say: "queued" }],
+        follow: [{ say: "follow" }],
+      },
+    };
+    let server = yield* bootServer(boot);
+    yield* createProject(server);
+    yield* server.send(createThread(chat));
+    yield* server.send(userMessage(chat, ask("lead")));
+    yield* server.settle(5);
+    const { subagents } = yield* server.projections.getThreadRecords(chat, ["subagents"]);
+    const child = subagents[0]!.childThreadId!;
+    yield* server.send(userMessage(child, ask("queued"), "queue"));
+    for (let cut = 0; cut < 4; cut++) {
+      server = yield* bootServer({ ...boot, from: yield* server.kill });
+      yield* server.settle(5);
+    }
+    const { runs } = yield* server.projections.getThreadRecords(child, ["runs"]);
+    assert.equal(runs.filter((r) => r.status === "cancelled").length, 4);
+    assert.isTrue(runs.find((r) => r.status === "queued")?.queueHeld);
+    yield* server.openGate("child");
+    const follow = yield* server.send({
+      ...userMessage(child, ask("follow")),
+      senderThreadId: chat,
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+    assert.isUndefined(refusal(follow));
+    yield* server.settle(20);
+    assert.lengthOf(jobPrompts(server.world.state, "follow"), 1);
+    assert.lengthOf(jobPrompts(server.world.state, "queued"), 1);
+  }).pipe(Effect.scoped),
 );

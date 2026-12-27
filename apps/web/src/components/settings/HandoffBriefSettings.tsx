@@ -21,6 +21,7 @@ import { ScopedSwitch } from "./ScopedSwitch";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { SETTINGS_PICKER_TRIGGER_CLASSNAME, SettingsRow } from "./settingsLayout";
 import { searchableSetting } from "./settingsSearch";
+import { useScopedWriterSwitch } from "./useScopedWriterSwitch";
 import { useScopedModelDisabledReason } from "./useScopedModelAvailability";
 import {
   useScopedSettings,
@@ -41,6 +42,7 @@ export function HandoffBriefSettingsRows() {
   const hasServerTargets = connectedEnvironments.length > 0;
   const serverProviders = environment?.serverConfig?.providers ?? EMPTY_SERVER_PROVIDERS;
   const mixedEnabled = useScopedSettingsMixed(["handoffBriefEnabled"]);
+  const briefsOff = !settings.handoffBriefEnabled && !mixedEnabled;
   const mixedWriter = useScopedSettingsMixed(["handoffBriefModelSelection"]);
 
   const providers = serverProviders.filter((provider) => provider.supportsTextGeneration !== false);
@@ -51,8 +53,12 @@ export function HandoffBriefSettingsRows() {
       target?.projectId ?? null,
     ),
   );
-  const disabledReason = useScopedModelDisabledReason(settings, instanceEntries);
-  const defaultSelection = resolveAppModelSelectionState(settings, providers);
+  const disabledReason = useScopedModelDisabledReason(instanceEntries);
+  const handoffSwitch = useScopedWriterSwitch(
+    "handoffBriefModelSelection",
+    "Handoff brief writer not saved",
+    disabledReason,
+  );
   const usesChosenWriter = settings.handoffBriefModelSelection !== null;
   const writerSelection = resolveAppModelSelectionState(
     {
@@ -93,10 +99,14 @@ export function HandoffBriefSettingsRows() {
         serverScoped
         settingKeys={["handoffBriefModelSelection"]}
         {...searchableSetting("handoff-brief-writer")}
-        description="Who writes the brief. Normally the model you are leaving writes it. Turn this on to always use one model you pick."
+        description={
+          briefsOff
+            ? "Turn on Handoff brief to choose a writer."
+            : "The model you're leaving writes the brief unless you choose a writer."
+        }
         control={
-          !settings.handoffBriefEnabled && !mixedEnabled ? (
-            <span className="text-xs text-muted-foreground">Model being left</span>
+          briefsOff ? (
+            <span className="text-xs text-muted-foreground">No brief, history only</span>
           ) : !hasServerTargets ? (
             <span className="text-xs text-muted-foreground">
               Connect a computer to choose who writes handoff briefs.
@@ -135,13 +145,13 @@ export function HandoffBriefSettingsRows() {
                       });
                       return;
                     }
-                    updateSettings({
+                    updateSettings((current) => ({
                       handoffBriefModelSelection: pickModelSelection(
-                        mixedWriter ? null : writerSelection,
+                        current.handoffBriefModelSelection,
                         instanceId,
                         model,
                       ),
-                    });
+                    }));
                   }}
                 />
               ) : null}
@@ -173,35 +183,8 @@ export function HandoffBriefSettingsRows() {
                 <span className="text-xs text-muted-foreground">Model being left</span>
               ) : null}
               <Switch
-                mixed={mixedWriter}
-                checked={mixedWriter ? false : usesChosenWriter}
+                {...handoffSwitch}
                 disabled={!usesChosenWriter && !canChooseWriter}
-                onCheckedChange={(checked) => {
-                  if (!checked) {
-                    updateSettings({ handoffBriefModelSelection: null });
-                    return;
-                  }
-                  // Every selected target gets this model, so it must run on all of them.
-                  const reason = disabledReason(
-                    defaultSelection.instanceId,
-                    defaultSelection.model,
-                  );
-                  if (reason) {
-                    toastManager.add({
-                      type: "error",
-                      title: "Handoff brief writer not saved",
-                      description: reason,
-                    });
-                    return;
-                  }
-                  updateSettings({
-                    handoffBriefModelSelection: createModelSelection(
-                      defaultSelection.instanceId,
-                      defaultSelection.model,
-                      defaultSelection.options,
-                    ),
-                  });
-                }}
                 aria-label="Choose the handoff brief writer"
               />
             </div>

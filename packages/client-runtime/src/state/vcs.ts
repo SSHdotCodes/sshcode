@@ -32,6 +32,7 @@ import { vcsCommandConcurrency, vcsCommandScheduler } from "./vcsCommandSchedule
 import {
   invalidateCachedVcsRefs,
   invalidateVcsRefsAndFiles,
+  vcsGitChangesAtom,
   vcsRefsCacheStateAtom,
   withVcsRefsPersistenceLock,
 } from "./vcsRefInvalidation.ts";
@@ -375,12 +376,19 @@ export function createVcsEnvironmentAtoms<R, E>(
             Stream.switchMap((wantFull) =>
               subscribe(
                 WS_METHODS.subscribeVcsStatus,
-                wantFull ? { cwd } : { cwd, includeRemote: false },
+                wantFull ? { cwd, includeFileSaves: true } : { cwd, includeRemote: false },
               ),
             ),
             Stream.mapAccum(
               () => null as VcsStatusResult | null,
               (current, event) => {
+                if (event._tag === "filesSaved") {
+                  registry.update(
+                    vcsGitChangesAtom({ environmentId: supervisor.target.environmentId, cwd }),
+                    (count) => count + 1,
+                  );
+                  return [current, []] as const;
+                }
                 const next = applyGitStatusStreamEvent(current, event);
                 return [next, [next]] as const;
               },

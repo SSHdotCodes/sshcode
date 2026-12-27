@@ -250,6 +250,280 @@ describe("DesktopLocalEnvironmentAuth", () => {
     }).pipe(Effect.provide(TestClock.layer())),
   );
 
+  it.effect("signs in again after the server refused the token, and keeps a newer one", () =>
+    Effect.gen(function* () {
+      const oauthCount = yield* Ref.make(0);
+      let activeToken = "";
+      let revoked = false;
+      const layerHttpClient = Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make((request) => {
+          const pathname = new URL(request.url).pathname;
+          if (pathname === "/api/auth/session") {
+            const authHeader = request.headers.authorization;
+            const authenticated = !revoked && authHeader === `Bearer ${activeToken}`;
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json({ authenticated }, { status: 200 }),
+              ),
+            );
+          }
+          return Ref.updateAndGet(oauthCount, (count) => count + 1).pipe(
+            Effect.map((count) => {
+              activeToken = `desktop-bearer-token-${count}`;
+              revoked = false;
+              return HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  access_token: activeToken,
+                  issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+                  token_type: "Bearer",
+                  expires_in: 3600,
+                  scope: "orchestration:read",
+                }),
+              );
+            }),
+          );
+        }),
+      );
+      const auth = yield* DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth.pipe(
+        Effect.provide(
+          DesktopLocalEnvironmentAuth.layer.pipe(
+            Layer.provide(Layer.mergeAll(layerPool, layerHttpClient)),
+          ),
+        ),
+      );
+      assert.strictEqual(yield* auth.getBearerToken, "desktop-bearer-token-1");
+      yield* auth.forgetBearerToken("an-earlier-token");
+      assert.strictEqual(yield* auth.getBearerToken, "desktop-bearer-token-1");
+      assert.strictEqual(yield* Ref.get(oauthCount), 1);
+
+      revoked = true;
+      yield* auth.forgetBearerToken("desktop-bearer-token-1");
+      assert.strictEqual(yield* auth.getBearerToken, "desktop-bearer-token-2");
+      assert.strictEqual(yield* Ref.get(oauthCount), 2);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("keeps a valid cached token when forgetBearerToken is called repeatedly", () =>
+    Effect.gen(function* () {
+      const oauthCount = yield* Ref.make(0);
+      const sessionCount = yield* Ref.make(0);
+      const layerHttpClient = Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make((request) => {
+          const pathname = new URL(request.url).pathname;
+          if (pathname === "/api/auth/session") {
+            return Ref.update(sessionCount, (count) => count + 1).pipe(
+              Effect.as(
+                HttpClientResponse.fromWeb(
+                  request,
+                  Response.json({ authenticated: true }, { status: 200 }),
+                ),
+              ),
+            );
+          }
+          return Ref.updateAndGet(oauthCount, (count) => count + 1).pipe(
+            Effect.map((count) =>
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  access_token: `good-token-${count}`,
+                  issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+                  token_type: "Bearer",
+                  expires_in: 3600,
+                  scope: "orchestration:read",
+                }),
+              ),
+            ),
+          );
+        }),
+      );
+      const auth = yield* DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth.pipe(
+        Effect.provide(
+          DesktopLocalEnvironmentAuth.layer.pipe(
+            Layer.provide(Layer.mergeAll(layerPool, layerHttpClient)),
+          ),
+        ),
+      );
+
+      assert.strictEqual(yield* auth.getBearerToken, "good-token-1");
+      for (let i = 0; i < 5; i++) {
+        yield* auth.forgetBearerToken("good-token-1");
+        assert.strictEqual(yield* auth.getBearerToken, "good-token-1");
+      }
+      assert.strictEqual(yield* Ref.get(oauthCount), 1);
+      assert.strictEqual(yield* Ref.get(sessionCount), 1);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("keeps the cached token when the server is down or slow during refusal check", () =>
+    Effect.gen(function* () {
+      const oauthCount = yield* Ref.make(0);
+      let mode: "error" | "slow" = "error";
+      const layerHttpClient = Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make((request) => {
+          if (new URL(request.url).pathname === "/api/auth/session") {
+            return mode === "slow"
+              ? Effect.never
+              : Effect.succeed(
+                  HttpClientResponse.fromWeb(request, new Response("", { status: 503 })),
+                );
+          }
+          return Ref.update(oauthCount, (count) => count + 1).pipe(
+            Effect.as(tokenResponse(request)),
+          );
+        }),
+      );
+      const auth = yield* DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth.pipe(
+        Effect.provide(
+          DesktopLocalEnvironmentAuth.layer.pipe(
+            Layer.provide(Layer.mergeAll(layerPool, layerHttpClient)),
+          ),
+        ),
+      );
+
+      assert.strictEqual(yield* auth.getBearerToken, "desktop-bearer-token");
+      yield* auth.forgetBearerToken("desktop-bearer-token");
+      assert.strictEqual(yield* auth.getBearerToken, "desktop-bearer-token");
+      assert.strictEqual(yield* Ref.get(oauthCount), 1);
+
+      mode = "slow";
+      const slowForget = yield* auth
+        .forgetBearerToken("desktop-bearer-token")
+        .pipe(Effect.forkChild);
+      yield* TestClock.adjust(Duration.seconds(5));
+      yield* Fiber.join(slowForget);
+      assert.strictEqual(yield* auth.getBearerToken, "desktop-bearer-token");
+      assert.strictEqual(yield* Ref.get(oauthCount), 1);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("bounds re-sign-in when the server keeps refusing newly minted tokens", () =>
+    Effect.gen(function* () {
+      const oauthCount = yield* Ref.make(0);
+      const layerHttpClient = Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make((request) => {
+          if (new URL(request.url).pathname === "/api/auth/session") {
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json({ authenticated: false }, { status: 200 }),
+              ),
+            );
+          }
+          return Ref.updateAndGet(oauthCount, (count) => count + 1).pipe(
+            Effect.map((count) =>
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  access_token: `token-${count}`,
+                  issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+                  token_type: "Bearer",
+                  expires_in: 3600,
+                  scope: "orchestration:read",
+                }),
+              ),
+            ),
+          );
+        }),
+      );
+      const auth = yield* DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth.pipe(
+        Effect.provide(
+          DesktopLocalEnvironmentAuth.layer.pipe(
+            Layer.provide(Layer.mergeAll(layerPool, layerHttpClient)),
+          ),
+        ),
+      );
+
+      assert.strictEqual(yield* auth.getBearerToken, "token-1");
+      yield* auth.forgetBearerToken("token-1");
+      assert.strictEqual(yield* auth.getBearerToken, "token-2");
+      assert.strictEqual(yield* Ref.get(oauthCount), 2);
+
+      // Immediate repeated refusals stay in cooldown instead of looping /oauth/token.
+      yield* auth.forgetBearerToken("token-2");
+      assert.strictEqual(yield* auth.getBearerToken, "token-2");
+      yield* auth.forgetBearerToken("token-2");
+      assert.strictEqual(yield* auth.getBearerToken, "token-2");
+      assert.strictEqual(yield* Ref.get(oauthCount), 2);
+
+      // Once the cooldown passes, a later genuine revocation recovers again.
+      yield* TestClock.adjust(Duration.seconds(31));
+      yield* auth.forgetBearerToken("token-2");
+      assert.strictEqual(yield* auth.getBearerToken, "token-3");
+      assert.strictEqual(yield* Ref.get(oauthCount), 3);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "does not loop /oauth/token after a non-transient bootstrap refusal until cooldown or restart",
+    () =>
+      Effect.gen(function* () {
+        const activePidRef = yield* Ref.make(Option.some(1001));
+        const oauthCount = yield* Ref.make(0);
+        const layerHttpClient = Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((request) =>
+            Ref.updateAndGet(oauthCount, (count) => count + 1).pipe(
+              Effect.map(() =>
+                HttpClientResponse.fromWeb(
+                  request,
+                  Response.json(
+                    {
+                      _tag: "EnvironmentAuthInvalidError",
+                      code: "auth_invalid",
+                      reason: "invalid_credential",
+                      traceId: "trace-1",
+                    },
+                    { status: 401 },
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        const poolLayer = Layer.succeed(DesktopBackendPool.DesktopBackendPool, {
+          list: Effect.succeed([
+            {
+              id: PRIMARY_LOCAL_ENVIRONMENT_ID,
+              label: Effect.succeed("Primary"),
+              currentConfig: Effect.succeedSome(config),
+              snapshot: Ref.get(activePidRef).pipe(
+                Effect.map((activePid) => ({
+                  activePid,
+                  desiredRunning: true,
+                  ready: true,
+                  restartAttempt: 0,
+                  restartScheduled: false,
+                })),
+              ),
+            },
+          ]),
+        } as unknown as DesktopBackendPool.DesktopBackendPool["Service"]);
+        const auth = yield* DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth.pipe(
+          Effect.provide(
+            DesktopLocalEnvironmentAuth.layer.pipe(
+              Layer.provide(Layer.mergeAll(poolLayer, layerHttpClient)),
+            ),
+          ),
+        );
+
+        yield* Effect.flip(auth.getBearerToken);
+        yield* Effect.flip(auth.getBearerToken);
+        yield* Effect.flip(auth.getBearerToken);
+        assert.strictEqual(yield* Ref.get(oauthCount), 1);
+
+        // A backend restart with a new pid retries immediately.
+        yield* Ref.set(activePidRef, Option.some(1002));
+        yield* Effect.flip(auth.getBearerToken);
+        assert.strictEqual(yield* Ref.get(oauthCount), 2);
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
+
   it.effect("waits through a backend that stalls for 30 seconds after it is ready", () =>
     Effect.gen(function* () {
       const requestCount = yield* Ref.make(0);

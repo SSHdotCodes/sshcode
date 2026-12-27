@@ -11,6 +11,9 @@ import * as NodePath from "node:path";
 /** Goes into every id a program makes up: two chats never share one. */
 export const unique = NodeCrypto.randomUUID();
 
+/** What stands in for a network: a file in the program's home while there is none. */
+const OFFLINE = "offline";
+
 /** Ends this program once everything it wrote has left it. */
 const die = (how) =>
   new Promise(() => {
@@ -21,13 +24,27 @@ const killed = () => die(() => process.kill(process.pid, "SIGKILL"));
 /**
  * `agent` is one turn in the program's own protocol: `say`, `command` (starts one that never
  * ends), `ask` (resolves with the answer), `raw` (bytes on its output), `output` (a finished
- * command with this output), `fail` ("signed-out" or "disk-full", in the program's own words),
- * `end`, and `stopped`, which resolves when the person pressed Stop.
+ * command with this output), `fail` ("signed-out", "disk-full" or "offline", in the program's
+ * own words), `end`, `stopped`, which resolves when the person pressed Stop, and `session`, the
+ * id of its conversation.
+ *
+ * Every prompt is noted in `heard.log` in the program's `home`. A turn without a network fails,
+ * at once or, for the moment "cut-off", after its first words; the same turn with one is fine.
  */
-export async function playTurn(text, agent) {
+export async function playTurn(text, agent, home = process.env.HOME) {
   const moment = /MOMENT:([\w-]+)/gu;
   const name = [...text.matchAll(moment)].at(-1)?.[1] ?? "fine";
-  if (name === "fine") {
+  const offline = NodeFS.existsSync(NodePath.join(home, OFFLINE));
+  if (NodeFS.existsSync(home))
+    NodeFS.appendFileSync(
+      NodePath.join(home, "heard.log"),
+      `${JSON.stringify({ text, offline, session: agent.session })}\n`,
+    );
+  if (offline) {
+    if (name === "cut-off") await agent.say("Part one.\n\n");
+    return agent.fail("offline");
+  }
+  if (name === "fine" || name === "offline" || name === "cut-off") {
     await agent.say("All good.");
     return agent.end();
   }

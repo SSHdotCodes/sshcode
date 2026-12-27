@@ -246,3 +246,25 @@ it("does not subscribe to sideChat.subscribe when disabled", () => {
   expect(harness.subscribeCalls).toBe(0);
   expect(current.session).toBeNull();
 });
+
+it("keeps an unanswered first question's id when its error is dismissed before retry", async () => {
+  mount();
+  const input = {
+    environmentId: threadRef.environmentId,
+    threadRef,
+    kind: "btw" as const,
+    prompt: "Can you count the flowers?",
+  };
+  act(() => {
+    void current.open(input);
+  });
+  await act(async () => harness.resolve!(AsyncResult.failure(Cause.interrupt())));
+  act(() => current.setOpen(false));
+  act(() => current.setOpen(true));
+  expect(current.session).toBeNull();
+  act(() => {
+    void current.open(input);
+  });
+  expect(harness.calls[1]?.input.messageId).toBe(harness.calls[0]?.input.messageId);
+  await act(async () => harness.resolve!(AsyncResult.success(complete)));
+});

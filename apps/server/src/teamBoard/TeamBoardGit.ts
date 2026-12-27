@@ -88,6 +88,7 @@ export class TeamBoardGit extends Context.Service<
       cwd: string,
     ) => Effect.Effect<{ readonly id: string; readonly name: string } | undefined>;
     readonly head: (cwd: string, branch?: string) => Effect.Effect<string | undefined>;
+    readonly rootOf: (cwd: string) => Effect.Effect<string | undefined>;
     readonly dirty: (cwd: string) => Effect.Effect<ReadonlySet<string> | undefined>;
     readonly worktreeBase: (cwd: string) => Effect.Effect<string | undefined>;
     readonly inspect: (
@@ -513,7 +514,16 @@ const make = Effect.gen(function* () {
       ).pipe(Effect.orElseSucceed(() => undefined));
     },
   );
-  return TeamBoardGit.of({ repository, head, dirty, worktreeBase, inspect, conflicts, mergeSteps });
+  return TeamBoardGit.of({
+    repository,
+    head,
+    rootOf,
+    dirty,
+    worktreeBase,
+    inspect,
+    conflicts,
+    mergeSteps,
+  });
 });
 
 export const layer = Layer.effect(TeamBoardGit, make);

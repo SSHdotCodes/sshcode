@@ -1,12 +1,13 @@
 import {
   activeProviderFailure,
-  failureModels,
+  rememberedAccountFailure,
   type ModelSelection,
   type ProjectId,
   type ProviderInstanceId,
   type ProviderInteractionMode,
   type ProviderOptionSelection,
   type ServerProvider,
+  type ServerProviderModel,
 } from "@t3tools/contracts";
 import type { UnifiedSettings } from "@t3tools/contracts/settings";
 import {
@@ -26,8 +27,9 @@ import { defaultModelOptions, rememberedOptionsForModel } from "@t3tools/shared/
 import { createModelSelection } from "@t3tools/shared/model";
 
 import { getComposerProviderState } from "./composerProviderState";
-import { resolveAppModelSelectionForInstance } from "../../modelSelection";
+import { getAppModelOptionsForInstance } from "../../modelSelection";
 import {
+  type ProviderInstanceEntry,
   deriveProviderInstanceEntries,
   isProviderInstancePickerReady,
 } from "../../providerInstances";
@@ -43,6 +45,19 @@ export interface ContinueCandidate {
   readonly options?: ReadonlyArray<{ readonly id: string; readonly value: string | boolean }>;
   /** The chat's own model on the user's other plan; the chat's options carry over. */
   readonly otherPlan?: true;
+}
+
+/** Check the account and this exact model before suggesting it from history or defaults. */
+export function canSuggestModel(provider: ServerProvider, model: ServerProviderModel, now: number) {
+  return (
+    !model.isLegacy &&
+    !model.unavailableReason &&
+    !activeProviderFailure(provider, now, model.slug) &&
+    !rememberedAccountFailure(provider, model.slug) &&
+    !usageWindowsForModel(provider, model.slug).some((window) =>
+      isUsageWindowLimited(afterReset(window, now)),
+    )
+  );
 }
 
 /**
@@ -63,13 +78,6 @@ export function continueOnModelCandidates(input: {
   readonly now?: number;
 }): ContinueCandidate[] {
   const now = input.now ?? Date.now();
-  const modelLimited = (provider: ServerProvider, model: string) =>
-    (provider.recentFailure !== undefined &&
-      failureModels(provider.recentFailure) !== undefined &&
-      activeProviderFailure(provider, now, model) !== null) ||
-    usageWindowsForModel(provider, model).some((window) =>
-      isUsageWindowLimited(afterReset(window, now)),
-    );
   const accepts = accountAcceptsModel(input.settings, input.projectId ?? null);
   const providers = input.providers.map((provider) => ({
     ...provider,
@@ -81,7 +89,11 @@ export function continueOnModelCandidates(input: {
       entry,
       instanceId: entry.instanceId,
       driver: entry.driverKind,
-      recentFailure: entry.snapshot.recentFailure,
+      // Only block the whole account for a failure that still applies to every model.
+      recentFailure:
+        activeProviderFailure(entry.snapshot, now) ??
+        rememberedAccountFailure(entry.snapshot) ??
+        undefined,
     }));
   const allowed = continueOnProviders(ready, input.failedInstanceId);
   const failedModel = input.failedModel ?? null;
@@ -101,24 +113,36 @@ export function continueOnModelCandidates(input: {
     plan === null
       ? undefined
       : allowed.find(({ instanceId }) => instanceId === plan.instanceId)?.entry;
+  const failed = providers.find((provider) => provider.instanceId === input.failedInstanceId);
+  // A second account can also come from history or defaults when neither plan reports limits.
+  // Changing only the account keeps this chat's options, as in the model picker.
+  const choice = (
+    entry: ProviderInstanceEntry,
+    model: string,
+    name: string,
+    options?: ContinueCandidate["options"],
+  ): ContinueCandidate => {
+    const sameModel = model === failedModel && entry.driverKind === failed?.driver;
+    const providerLabel =
+      sameModel && plan?.instanceId === entry.instanceId ? plan.label : entry.displayName;
+    const selected = sameModel ? input.failedOptions : options;
+    return {
+      instanceId: entry.instanceId,
+      model,
+      label: sameModel ? providerLabel : name || providerLabel,
+      providerLabel,
+      ...(sameModel ? { otherPlan: true } : {}),
+      ...(selected?.length ? { options: selected } : {}),
+    };
+  };
   const otherPlan: ContinueCandidate[] =
     plan !== null &&
     failedModel !== null &&
-    planEntry?.models.some((candidate) => candidate.slug === failedModel) &&
-    !modelLimited(planEntry.snapshot, failedModel)
-      ? [
-          {
-            instanceId: planEntry.instanceId,
-            model: failedModel,
-            // The model stays; the plan is what changes.
-            label: plan.label,
-            providerLabel: plan.label,
-            otherPlan: true,
-            ...(input.failedOptions && input.failedOptions.length > 0
-              ? { options: input.failedOptions }
-              : {}),
-          },
-        ]
+    planEntry?.models.some(
+      (candidate) =>
+        candidate.slug === failedModel && canSuggestModel(planEntry.snapshot, candidate, now),
+    )
+      ? [choice(planEntry, failedModel, plan.label)]
       : [];
   const skipModel = (instanceId: string, model: string) =>
     (!input.settings.balanceAccounts && model === failedModel) ||
@@ -126,44 +150,24 @@ export function continueOnModelCandidates(input: {
   const used = usedModels(input.history ?? [], now).flatMap((model): ContinueCandidate[] => {
     const entry = allowed.find(({ instanceId }) => instanceId === model.instanceId)?.entry;
     const found = entry?.models.find((candidate) => candidate.slug === model.model);
-    if (entry === undefined || found === undefined || modelLimited(entry.snapshot, found.slug))
+    if (entry === undefined || found === undefined || !canSuggestModel(entry.snapshot, found, now))
       return [];
     if (skipModel(entry.instanceId, found.slug)) return [];
     const options = rememberedOptionsForModel(found.capabilities?.optionDescriptors, model.options);
-    return [
-      {
-        instanceId: entry.instanceId,
-        model: found.slug,
-        label: found.name,
-        providerLabel: entry.displayName,
-        ...(options?.length ? { options } : {}),
-      },
-    ];
+    return [choice(entry, found.slug, found.name, options)];
   });
   if (used.length > 0) return [...otherPlan, ...used].slice(0, CONTINUE_ON_CHOICES);
   const defaults = allowed.flatMap(({ entry }): ContinueCandidate[] => {
-    const model = resolveAppModelSelectionForInstance(
-      entry.instanceId,
-      input.settings,
-      providers,
-      null,
-    );
-    if (
-      model === null ||
-      !accepts(entry.snapshot, model) ||
-      skipModel(entry.instanceId, model) ||
-      modelLimited(entry.snapshot, model)
-    )
-      return [];
-    const name = entry.models.find((candidate) => candidate.slug === model)?.name;
-    return [
-      {
-        instanceId: entry.instanceId,
-        model,
-        label: name ?? entry.displayName,
-        providerLabel: entry.displayName,
-      },
-    ];
+    const models = getAppModelOptionsForInstance(input.settings, entry);
+    const listed = new Map(entry.models.map((model) => [model.slug, model]));
+    const available = ({ slug }: { slug: string }) => {
+      const model = listed.get(slug);
+      return model !== undefined && canSuggestModel(entry.snapshot, model, now);
+    };
+    const model =
+      models.find((option) => option.isDefault && available(option)) ?? models.find(available);
+    if (!model || skipModel(entry.instanceId, model.slug)) return [];
+    return [choice(entry, model.slug, model.name)];
   });
   return [...otherPlan, ...defaults];
 }

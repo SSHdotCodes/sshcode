@@ -29,7 +29,7 @@ it("keeps an archived message hit above workspace and meaning rows in the web an
     environmentId: envB,
     projectId: ProjectId.make("project"),
     source: "assistant" as const,
-    title: "Build Prompt Based Image Redaction App",
+    title: "Build Prompt Based Image Cropping App",
     snippet: "Published at blur.example.dev",
     messageCreatedAt: null,
     archived: true,
@@ -415,7 +415,7 @@ it("orders about matches and passing mentions across environments and later page
     threadId: ThreadId.make(id),
     projectId: ProjectId.make("project"),
     source: "user" as const,
-    snippet: "BetterWright",
+    snippet: "SilverBridge",
     messageCreatedAt: null,
     about,
     activityAt,
@@ -448,7 +448,7 @@ it("orders about matches and passing mentions across environments and later page
   });
   const registry = AtomRegistry.make();
   try {
-    const search = family(makeThreadSearchKey([envA, envB], "betterwright"));
+    const search = family(makeThreadSearchKey([envA, envB], "silverbridge"));
     const unmount = registry.mount(search);
     const ids = () => registry.get(search).matches.map((match) => match.threadId);
     expect(ids()).toEqual(["wanted", "old-title", "fifteen-minutes"]);
@@ -465,12 +465,16 @@ it("uses scratch folder words, and project names only for a real repository", ()
   expect(
     threadSearchContextTerms(
       {
-        title: "Review Pi Prompt Parts Change",
-        worktreePath: "/Users/me/.t3/scratch/2026-11-25-https-github-com-betterwright-c44ee162",
+        title: "Review Pi Prompt Layout Change",
+        worktreePath: "/Users/me/.t3/scratch/2026-11-25-https-github-com-silverbridge-c44ee162",
       },
       scratch,
     ),
-  ).toEqual(["Review Pi Prompt Parts Change", "https-github-com-betterwright"]);
+  ).toEqual(["Review Pi Prompt Layout Change", "https-github-com-silverbridge"]);
+  expect(threadSearchContextTerms({ title: "New thread" }, scratch)).toEqual([
+    "New chat",
+    "New thread",
+  ]);
   expect(
     threadSearchContextTerms(
       {
@@ -496,4 +500,34 @@ it("uses scratch folder words, and project names only for a real repository", ()
     "github.com/sshdotcodes/sshcode",
     "sshcode",
   ]);
+});
+
+it("keeps an exact title first as other computers supply longer title matches", () => {
+  const recent = { key: "more", title: "Garden planner notes", at: "2026-11-20" };
+  const exact = { key: "exact", title: "Garden planner", at: "2026-10-20" };
+  for (const query of ["garden planner", "planner garden"]) {
+    const merged = mergeThreadSearchResults({
+      query,
+      threads: [recent, exact],
+      matches: [
+        {
+          environmentId: envB,
+          threadId: ThreadId.make("other"),
+          projectId: ProjectId.make("project"),
+          title: "Garden planner tasks",
+          source: "user",
+          snippet: "",
+          messageId: null,
+          messageCreatedAt: null,
+          activityAt: "2026-12-01",
+        },
+      ],
+      keyOf: (t) => t.key,
+      titleOf: (t) => t.title,
+      activityAt: (t) => t.at,
+      contextTerms: (t) => [t.title],
+      fromMatch: (match) => match,
+    });
+    expect(merged[0]).toBe(exact);
+  }
 });

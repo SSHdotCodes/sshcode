@@ -168,7 +168,20 @@ export const SourceControlProviderDiscoveryItem = Schema.Struct({
 });
 export type SourceControlProviderDiscoveryItem = typeof SourceControlProviderDiscoveryItem.Type;
 
+const SourceControlDiscoveryProbe = Schema.Union([
+  Schema.Struct({ vcs: VcsDriverKind }),
+  Schema.Struct({ provider: SourceControlProviderKind }),
+]);
+
+// Without a probe, return the whole scan as before. Older servers also
+// answer "list" with a complete scan, without advertising individual probes.
+export const SourceControlDiscoveryInput = Schema.Struct({
+  probe: Schema.optionalKey(Schema.Union([Schema.Literal("list"), SourceControlDiscoveryProbe])),
+});
+export type SourceControlDiscoveryInput = typeof SourceControlDiscoveryInput.Type;
+
 export const SourceControlDiscoveryResult = Schema.Struct({
+  probes: Schema.optionalKey(Schema.Array(SourceControlDiscoveryProbe)),
   versionControlSystems: Schema.Array(VcsDiscoveryItem),
   sourceControlProviders: Schema.Array(SourceControlProviderDiscoveryItem),
 });

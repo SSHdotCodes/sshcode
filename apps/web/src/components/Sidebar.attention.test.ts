@@ -9,6 +9,7 @@ import {
   sidebarAttentionSourceAtom,
   sidebarAttentionDescription,
   sidebarAttentionThreads,
+  sidebarToggleLabel,
 } from "./Sidebar.attention";
 
 describe("the chats the closed sidebar counts", () => {
@@ -144,6 +145,20 @@ describe("collapsed sidebar attention description", () => {
       }
     }),
   );
+
+  it("names the toggle with just the badges shown, including counts beyond 99", () => {
+    expect(sidebarToggleLabel(null)).toBe("Toggle main sidebar");
+    expect(sidebarToggleLabel({ unread: 0, needsYou: 0 })).toBe("Toggle main sidebar");
+    expect(sidebarToggleLabel({ unread: 1, needsYou: 0 })).toBe(
+      "Toggle main sidebar, 1 unread chat",
+    );
+    expect(sidebarToggleLabel({ unread: 0, needsYou: 1 })).toBe(
+      "Toggle main sidebar, 1 chat needs you",
+    );
+    expect(sidebarToggleLabel({ unread: 120, needsYou: 2 })).toBe(
+      "Toggle main sidebar, 120 unread chats, 2 chats need you",
+    );
+  });
 
   it("keeps exact counts accessible even when visual badges cap at 99+", () => {
     expect(sidebarAttentionDescription({ unread: 1200, needsYou: 103 })).toBe(

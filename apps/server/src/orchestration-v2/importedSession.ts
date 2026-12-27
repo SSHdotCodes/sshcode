@@ -1,4 +1,8 @@
-import { ThreadId, type OrchestrationV2ProviderThread } from "@t3tools/contracts";
+import {
+  ThreadId,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2ProviderThread,
+} from "@t3tools/contracts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 
 const PREFIX = "import:";
@@ -24,4 +28,26 @@ export const continuesImportedSession = (
     nativeThreadId !== undefined &&
     providerThread.id === derive.providerThread({ driver: providerThread.driver, nativeThreadId })
   );
+};
+
+/**
+ * Whether a chat was opened from an agent's saved session whose messages were never copied here.
+ * Until its first turn only that session knows them, so a new one would know nothing of the chat.
+ */
+export const onlyInAgentSession = (
+  thread: Pick<OrchestrationV2AppThread, "id" | "historyOrigin">,
+  providerThread: Pick<
+    OrchestrationV2ProviderThread,
+    "driver" | "providerInstanceId" | "nativeThreadRef"
+  >,
+) => {
+  const nativeThreadId = providerThread.nativeThreadRef?.nativeId;
+  if (nativeThreadId == null || thread.historyOrigin === "v1_import") return false;
+  const opened = derive.threadFromProviderThread({
+    driver: providerThread.driver,
+    providerInstanceId: providerThread.providerInstanceId,
+    nativeThreadId,
+  });
+  // One opened again after its chat was deleted has a number behind it.
+  return thread.id === opened || /^:\d+$/u.test(thread.id.replace(opened, ""));
 };

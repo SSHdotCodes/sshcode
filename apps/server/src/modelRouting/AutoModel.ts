@@ -12,6 +12,7 @@ import {
   type ChatAttachment,
   type ModelSelection,
   type OrchestratorMcpDelegateTaskInput,
+  type OrchestratorMcpSubagentTarget,
   type OrchestratorMcpTarget,
   type OrchestratorMcpTaskRole,
   type ProjectId,
@@ -51,6 +52,7 @@ import * as ServerSettingsService from "../serverSettings.ts";
 import { canHear, type Hearing } from "./hearing.ts";
 import { forSoundMaking } from "./soundMaking.ts";
 import * as ModelRoutingHook from "./ModelRoutingHook.ts";
+import { namedModels } from "./namedModels.ts";
 
 /** What a lead passes as `target.model` to have the router choose. */
 export const AUTO_MODEL = "auto";
@@ -78,9 +80,14 @@ export interface SuggestModelInput {
   /** Instances this server has an adapter for. Leave out for another computer's catalog. */
   readonly orchestrationCapableInstanceIds?: ReadonlySet<string>;
   readonly parentThreadId?: string | undefined;
+  readonly repositoryPath?: string | undefined;
   readonly parentModel?: string | undefined;
   /** Models already spoken for: council members should not all be the same one. */
   readonly without?: ReadonlySet<string> | undefined;
+  /** The only models to pick from, where the lead or the user gave a list. */
+  readonly among?: ((model: Model) => boolean) | undefined;
+  /** Models (or accounts for a model) that agents must not pick on their own. */
+  readonly rulesOut?: ((model: string, instanceId?: string) => boolean) | undefined;
   /** Only looking: the pick is not waiting for a delegation. */
   readonly preview?: boolean | undefined;
 }
@@ -114,7 +121,9 @@ const candidatesFor = (input: Omit<SuggestModelInput, "prompt" | "sessionKind">,
       ) &&
       (input.hearing === undefined || canHear(provider, model, input.hearing)) &&
       (input.imageCount === 0 || model.capabilities?.imageInput !== false) &&
-      input.without?.has(model.slug) !== true,
+      input.among?.(model) !== false &&
+      input.without?.has(model.slug) !== true &&
+      input.rulesOut?.(model.slug, provider.instanceId) !== true,
   }).map((provider) => withoutOldVerdicts(provider, now));
 
 /** With balancing off, work stays on the account last used, while that one can take it. */
@@ -156,22 +165,28 @@ const askRouter = (
         ? {}
         : { orchestrationCapableInstanceIds: input.orchestrationCapableInstanceIds }),
       parentThreadId: input.parentThreadId,
+      ...(input.repositoryPath === undefined ? {} : { repositoryPath: input.repositoryPath }),
       ...(input.parentModel === undefined ? {} : { parentModel: input.parentModel }),
       ...(input.preview === true ? { preview: true } : {}),
     }),
   );
 };
 
-/** Asks the router about the models a new session could start on, and no others. */
-export const suggestModel = (
+const suggestWithCandidates = (
   hook: ModelRoutingHook.ModelRoutingHookShape,
   input: SuggestModelInput,
 ) =>
   Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     const candidates = forSoundMaking(input.prompt, candidatesFor(input, now));
-    return yield* askRouter(hook, input, candidates, now);
+    return { candidates, suggestion: yield* askRouter(hook, input, candidates, now) };
   });
+
+/** Asks the router about the models a new session could start on, and no others. */
+export const suggestModel = (
+  hook: ModelRoutingHook.ModelRoutingHookShape,
+  input: SuggestModelInput,
+) => suggestWithCandidates(hook, input).pipe(Effect.map(({ suggestion }) => suggestion));
 
 const TASK_KIND_BY_ROLE: Partial<Record<OrchestratorMcpTaskRole, SubagentTaskKind>> = {
   implementation: "code",
@@ -192,11 +207,23 @@ const refuse = (code: OrchestratorMcpFailure["code"], message: string) =>
 export const imagePathCount = (paths: ReadonlyArray<string> | undefined) =>
   paths?.filter((path) => /\.(?:png|jpe?g|webp|gif)$/i.test(path)).length ?? 0;
 
-/** With an account or harness named, "auto" is that provider's own model id (Cursor has one). */
-export const asksForAuto = (target: Partial<OrchestratorMcpTarget> | undefined) =>
-  target?.model === AUTO_MODEL &&
-  target.providerInstanceId === undefined &&
-  target.driverKind === undefined;
+/**
+ * With an account or harness named, "auto" is that provider's own model id (Cursor has one). A
+ * list of models leaves the choice among them to Auto too.
+ */
+export const asksForAuto = (target: Partial<OrchestratorMcpSubagentTarget> | undefined) =>
+  (target?.model ?? (target?.models?.length ? AUTO_MODEL : undefined)) === AUTO_MODEL &&
+  target?.providerInstanceId === undefined &&
+  target?.driverKind === undefined;
+
+/** Some models fill in every field: an empty list beside a named model or account says nothing. */
+const withoutEmptyList = (
+  target: OrchestratorMcpSubagentTarget | undefined,
+): OrchestratorMcpSubagentTarget | undefined => {
+  if (target?.models?.length !== 0) return target;
+  const { models: _empty, ...rest } = target;
+  return Object.values(rest).some((value) => value !== undefined) ? rest : target;
+};
 
 /** The record a chat or subagent keeps of the pick it started on. */
 export const autoPickRecord = (
@@ -258,6 +285,55 @@ export const retiredForAgents = (
   );
 
 /**
+ * The account for a model a lead named without one, where the lead's own account has no such
+ * model: the router knows whose plan covers it and which has room. Undefined leaves the target be.
+ */
+const accountForNamedModel = (
+  hook: ModelRoutingHook.ModelRoutingHookShape | undefined,
+  input: Omit<SuggestModelInput, "prompt" | "sessionKind" | "taskKind"> & {
+    readonly inheritedInstanceId: ProviderInstanceId | undefined;
+    readonly task: string;
+    readonly role?: OrchestratorMcpTaskRole | undefined;
+    readonly sessionKind?: ModelRoutingHook.ModelRoutingSessionKind;
+  },
+  target: OrchestratorMcpTarget | undefined,
+) => {
+  const model = target?.model;
+  const inherited = input.providers.find((p) => p.instanceId === input.inheritedInstanceId);
+  if (
+    hook?.enabled !== true ||
+    model === undefined ||
+    target?.providerInstanceId !== undefined ||
+    target?.driverKind !== undefined ||
+    inherited === undefined ||
+    inherited.models.some(({ slug }) => slug === model)
+  )
+    return Effect.succeed(undefined);
+  return withinRouterDeadline(
+    suggestModel(hook, {
+      ...input,
+      among: (candidate) => candidate.slug === model,
+      rulesOut: target?.userNamedModel === true ? undefined : hook.rulesOut,
+      prompt: input.task,
+      sessionKind: input.sessionKind ?? "subagent",
+      taskKind: taskKindForRole(input.role),
+      preview: true,
+    }),
+    SUBAGENT_DEADLINE,
+  ).pipe(
+    Effect.map((suggestion) => {
+      const route = suggestion?.routes?.find(
+        (candidate) =>
+          candidate.model === model &&
+          (target?.userNamedModel === true ||
+            hook.rulesOut?.(candidate.model, candidate.instanceId) !== true),
+      );
+      return route === undefined ? undefined : ProviderInstanceId.make(route.instanceId);
+    }),
+  );
+};
+
+/**
  * Resolves an agent's target through `resolve`, naming the router's pick first when it asked for
  * `model: "auto"`; `resolve` then also gets the router's reasons, to keep with what it starts. A
  * pick that `resolve` refuses gives way to the router's backup, once and only here: a subagent
@@ -266,7 +342,9 @@ export const retiredForAgents = (
 export const resolveSubagentTarget = <A, R>(
   hook: ModelRoutingHook.ModelRoutingHookShape | undefined,
   input: Omit<SuggestModelInput, "prompt" | "sessionKind" | "taskKind"> & {
-    readonly target: OrchestratorMcpTarget | undefined;
+    readonly target: OrchestratorMcpSubagentTarget | undefined;
+    /** Re-read the local snapshot after a pick. A remote catalog belongs to its own computer. */
+    readonly currentProviders?: Effect.Effect<ReadonlyArray<ServerProvider>>;
     readonly inheritedInstanceId: ProviderInstanceId | undefined;
     readonly task: string;
     readonly role?: OrchestratorMcpTaskRole | undefined;
@@ -276,29 +354,56 @@ export const resolveSubagentTarget = <A, R>(
   resolve: (
     target: OrchestratorMcpTarget | undefined,
     why?: AutoModelWhy,
+    providers?: ReadonlyArray<ServerProvider>,
   ) => Effect.Effect<A, OrchestratorMcpFailure, R>,
 ): Effect.Effect<A, OrchestratorMcpFailure, R> =>
   Effect.gen(function* () {
-    const { target } = input;
+    const target = withoutEmptyList(input.target);
     // Here, so that it holds on whichever computer the subagent runs.
     const ruledOut = ruledOutPick(hook, target);
     if (ruledOut !== undefined) return yield* refuse("model_unavailable", ruledOut);
-    if (target === undefined || !asksForAuto(target)) return yield* resolve(target);
+    if (target?.models !== undefined && target.models.length === 0)
+      return yield* refuse("invalid_request", "`models` must list at least one model.");
+    if (target?.models?.length && !asksForAuto(target))
+      return yield* refuse(
+        "invalid_request",
+        "`models` leaves the pick and the account to Auto. Pass it alone, or name one model.",
+      );
+    if (target === undefined || !asksForAuto(target)) {
+      const account = yield* accountForNamedModel(hook, input, target);
+      return yield* resolve(
+        account === undefined ? target : { ...target, providerInstanceId: account },
+      );
+    }
     if (hook?.enabled !== true) {
       const inherited = input.providers.find((p) => p.instanceId === input.inheritedInstanceId);
-      return inherited?.models.some((model) => model.slug === AUTO_MODEL)
+      return !target.models?.length && inherited?.models.some((model) => model.slug === AUTO_MODEL)
         ? yield* resolve(target)
-        : yield* refuse("model_unavailable", `No model "${AUTO_MODEL}" here. Name a model.`);
+        : yield* refuse(
+            "model_unavailable",
+            target.models?.length
+              ? "Auto is not available here to pick from `models`. Name one model."
+              : `No model "${AUTO_MODEL}" here. Name a model.`,
+          );
     }
     if (target.options !== undefined || target.userNamedModel || target.userNamedAccount)
       return yield* refuse(
         "invalid_request",
         `"${AUTO_MODEL}" picks the model and uses the user's effort for it. Name a model to set anything else.`,
       );
+    const named = target.models?.length ? namedModels(target.models, input.providers) : undefined;
+    // Leaving one out in silence would look as if Auto had passed it over.
+    if (named !== undefined && named.unknown.length > 0)
+      return yield* refuse(
+        "model_unavailable",
+        `No model here goes by ${named.unknown.map((name) => `"${name}"`).join(", ")}. orchestrator_capabilities lists them.`,
+      );
     let late = false;
-    const suggestion = yield* withinRouterDeadline(
-      suggestModel(hook, {
+    const routed = yield* withinRouterDeadline(
+      suggestWithCandidates(hook, {
         ...input,
+        among: named?.includes,
+        rulesOut: hook.rulesOut,
         prompt: input.task,
         sessionKind: input.sessionKind ?? "subagent",
         taskKind: taskKindForRole(input.role),
@@ -312,29 +417,58 @@ export const resolveSubagentTarget = <A, R>(
     // the router knows, and the next try is likely to work.
     if (late)
       return yield* refuse("model_unavailable", "Auto took too long. Try again, or name a model.");
+    // Rebalancing must keep the same requirements (images, hearing, sound tools and model list).
+    // The limits check started with the pick may already have reported a spent plan.
+    const suggestion = routed?.suggestion;
+    const providers =
+      input.currentProviders && suggestion?.routes?.length
+        ? yield* input.currentProviders
+        : input.providers;
     const candidates =
-      input.settings.balanceAccounts === false
-        ? candidatesFor(input, yield* Clock.currentTimeMillis)
-        : [];
-    const [pick, backup] = (suggestion?.routes ?? []).map((route) => {
-      const asked = { instanceId: ProviderInstanceId.make(route.instanceId), model: route.model };
+      providers === input.providers
+        ? (routed?.candidates ?? [])
+        : forSoundMaking(
+            input.task,
+            candidatesFor(
+              {
+                ...input,
+                providers,
+                rulesOut: hook.rulesOut,
+                among: target.models?.length
+                  ? namedModels(target.models, providers).includes
+                  : undefined,
+              },
+              yield* Clock.currentTimeMillis,
+            ),
+          );
+    const domain = suggestion?.domain.trim();
+    const why = { ...suggestion?.why, ...(domain && domain !== "general" ? { domain } : {}) };
+    const [pick, backup] = (suggestion?.routes ?? []).flatMap((route, index) => {
+      const provider = candidates.find(({ instanceId }) => instanceId === route.instanceId);
+      if (!provider?.models.some(({ slug }) => slug === route.model)) return [];
+      const asked = { instanceId: provider.instanceId, model: route.model };
       const kept = accountToKeep(input.settings, candidates, asked, input.inheritedInstanceId);
-      return { providerInstanceId: kept?.instanceId ?? asked.instanceId, model: route.model };
+      return [
+        {
+          target: { providerInstanceId: kept?.instanceId ?? asked.instanceId, model: route.model },
+          why: index === 0 ? why : whyBackup(why, route.model),
+        },
+      ];
     });
     if (pick === undefined)
       return yield* refuse(
         "model_unavailable",
-        input.hearing === undefined
-          ? "Auto found no model for this task. Name one."
-          : "No model that can hear audio is free now. Name one to go ahead without listening.",
+        named !== undefined
+          ? "Auto can start none of these models on this task now. Name one, or leave the list out."
+          : input.hearing === undefined
+            ? "Auto found no model for this task. Name one."
+            : "No model that can hear audio is free now. Name one to go ahead without listening.",
       );
-    const domain = suggestion?.domain.trim();
-    const why = { ...suggestion?.why, ...(domain && domain !== "general" ? { domain } : {}) };
-    return yield* resolve(pick, why).pipe(
+    return yield* resolve(pick.target, pick.why, candidates).pipe(
       Effect.catch((refusal) =>
         backup === undefined
           ? Effect.fail(refusal)
-          : resolve(backup, whyBackup(why, backup.model)).pipe(Effect.mapError(() => refusal)),
+          : resolve(backup.target, backup.why, candidates).pipe(Effect.mapError(() => refusal)),
       ),
     );
   });
@@ -348,7 +482,9 @@ export const autoUnlessNamed = (
   routerOn: boolean,
   input: OrchestratorMcpDelegateTaskInput,
 ): OrchestratorMcpDelegateTaskInput =>
-  !routerOn || Object.values(input.target ?? {}).some((value) => value !== undefined)
+  !routerOn ||
+  asksForAuto(input.target) ||
+  Object.values(input.target ?? {}).some((value) => value !== undefined)
     ? input
     : { ...input, target: { model: AUTO_MODEL } };
 
@@ -506,27 +642,38 @@ const make = Effect.gen(function* () {
       const hears = input.attachments.some((file) => audioInputKind(file) === "audio")
         ? candidatesFor({ ...request, hearing: "clips" }, now)
         : [];
-      const candidates = forSoundMaking(
-        prompt,
-        hears.length > 0 ? hears : candidatesFor(request, now),
-      );
-      // Only models that run in the chosen modes. The modes give way when there are none.
-      const inChosenModes = candidates.flatMap((provider) => {
-        const models = provider.models.filter((model) => {
-          const modes = modesOnModel(provider, model, input);
-          return (
-            modes.runtimeMode === input.runtimeMode &&
-            modes.interactionMode === input.interactionMode
-          );
+      // Prefer accounts that run in the chosen modes, including when keeping the last account.
+      const inChosenModes = (available: ReadonlyArray<ServerProvider>) => {
+        const matching = available.flatMap((provider) => {
+          const models = provider.models.filter((model) => {
+            const modes = modesOnModel(provider, model, input);
+            return (
+              modes.runtimeMode === input.runtimeMode &&
+              modes.interactionMode === input.interactionMode
+            );
+          });
+          return models.length === 0 ? [] : [{ ...provider, models }];
         });
-        return models.length === 0 ? [] : [{ ...provider, models }];
-      });
-      const suggestion = yield* askRouter(
-        hook,
-        request,
-        inChosenModes.length > 0 ? inChosenModes : candidates,
-        now,
+        return matching.length > 0 ? matching : available;
+      };
+      const offered = inChosenModes(
+        forSoundMaking(prompt, hears.length > 0 ? hears : candidatesFor(request, now)),
       );
+      const suggestion = yield* askRouter(hook, request, offered, now);
+      if (!suggestion?.routes?.length) return null;
+      const providers = yield* registry.getProviders;
+      const candidates =
+        providers === request.providers
+          ? offered
+          : inChosenModes(
+              forSoundMaking(
+                prompt,
+                candidatesFor(
+                  { ...request, providers, hearing: hears.length ? "clips" : undefined },
+                  yield* Clock.currentTimeMillis,
+                ),
+              ),
+            );
       /** The account and model behind a route, if a chat could start on it now. */
       const startable = (route: { readonly instanceId: string; readonly model: string }) => {
         const routed = candidates.find(({ instanceId }) => instanceId === route.instanceId);
@@ -537,8 +684,8 @@ const make = Effect.gen(function* () {
         const model = provider.models.find(({ slug }) => slug === route.model);
         return model === undefined ? undefined : { asked, provider, model };
       };
-      const [first] = suggestion?.routes ?? [];
-      for (const route of suggestion?.routes ?? []) {
+      const [first] = suggestion.routes;
+      for (const route of suggestion.routes) {
         const found = startable(route);
         if (found === undefined) continue;
         const { asked, provider, model } = found;

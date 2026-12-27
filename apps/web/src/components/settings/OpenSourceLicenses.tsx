@@ -63,7 +63,15 @@ function LicenseNoticeRow({
 }) {
   return (
     <Collapsible open={open} onOpenChange={onOpenChange}>
-      <article>
+      <article
+        // Closed notices are a single row. Reserve its height offscreen, leaving the
+        // expanded notice at its measured height even after scrolling away.
+        className={
+          open
+            ? undefined
+            : "[content-visibility:auto] [contain-intrinsic-block-size:2.5rem] sm:[contain-intrinsic-block-size:2.25rem]"
+        }
+      >
         <div className="flex min-h-10 items-center hover:bg-muted/35 sm:min-h-9">
           <CollapsibleTrigger className="group flex min-h-10 min-w-0 flex-1 items-center gap-2.5 px-3 text-left sm:min-h-9 sm:px-4">
             <ChevronRightIcon

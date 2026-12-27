@@ -197,6 +197,17 @@ it.effect("scans again before the next search once the library may have missed a
         expect(yield* found).toBe(onDisk.length);
       }
       expect(scanFiles).toHaveBeenCalledTimes(5);
+
+      // A healthy-looking watcher can also miss every report. No scans while nobody searches.
+      onDisk.push(fileItem("src/silent.ts"));
+      yield* TestClock.adjust("2 minutes");
+      expect(scanFiles).toHaveBeenCalledTimes(5);
+      expect(yield* Effect.all([found, found], { concurrency: 2 })).toEqual([
+        onDisk.length,
+        onDisk.length,
+      ]);
+      expect(yield* found).toBe(onDisk.length);
+      expect(scanFiles).toHaveBeenCalledTimes(6);
     }),
   ),
 );

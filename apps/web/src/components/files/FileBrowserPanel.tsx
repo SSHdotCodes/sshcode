@@ -6,7 +6,7 @@ import type {
   ContextMenuItem as TreeContextMenuItem,
   ContextMenuOpenContext as TreeContextMenuOpenContext,
 } from "@pierre/trees";
-import type { EnvironmentId, ProjectEntry } from "@t3tools/contracts";
+import type { EnvironmentId, ProjectEntry, ThreadId } from "@t3tools/contracts";
 import { FileTree, useFileTree, useFileTreeSearch, useFileTreeSelector } from "@pierre/trees/react";
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
 import { ChevronsDownUp, ChevronsUpDown } from "lucide";
@@ -47,6 +47,7 @@ import { useProjectPathSearch } from "~/state/queries";
 interface FileBrowserPanelProps {
   diffForFile?: WorkspaceDiffAction | undefined;
   environmentId: EnvironmentId;
+  threadId: ThreadId;
   cwd: string;
   projectName: string;
   /** Entry currently open in the surface; revealed and selected in the tree. A directory is expanded. */
@@ -104,7 +105,7 @@ function FileSearchField(props: {
         spellCheck={false}
         onChange={(event) => props.onValueChange(event.target.value)}
         onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing) return;
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
           if (event.key === "Escape") {
             props.onClose();
             event.currentTarget.blur();
@@ -133,6 +134,7 @@ const MAX_FOLDERS_OPENED_WITH_PARENT = 16;
 export default function FileBrowserPanel({
   diffForFile,
   environmentId,
+  threadId,
   cwd,
   projectName,
   selectedPath,
@@ -144,6 +146,14 @@ export default function FileBrowserPanel({
   const resolvedTheme = useResolvedTheme();
   const composerRef = useComposerHandleContext();
   const fileContextMenu = useFileContextMenu(environmentId);
+  const expansionRoot = `${environmentId}:${cwd}`;
+  const [keptSearch] = useState(() => keptSearches.get(expansionRoot));
+  const [query, setQuery] = useState(keptSearch?.query ?? "");
+  // The file shown beside the kept search was revealed before; a reveal would end the search.
+  const keptRevealRef = useRef(keptSearch?.reveal ?? null);
+  const [expandAll, setExpandAll] = useState(false);
+  const pathSearch = useProjectPathSearch({ environmentId, cwd, query: query.slice(0, 256) }, 200);
+  const treeModelRef = useRef<ReturnType<typeof useFileTree>["model"] | null>(null);
   const {
     entries: directoryEntries,
     load,
@@ -153,17 +163,16 @@ export default function FileBrowserPanel({
     error,
     isPending,
     loadingDirectories,
-  } = useDirectoryEntries(environmentId, cwd);
-  const expansionRoot = `${environmentId}:${cwd}`;
-  const [keptSearch] = useState(() => keptSearches.get(expansionRoot));
-  const [query, setQuery] = useState(keptSearch?.query ?? "");
-  // The file shown beside the kept search was revealed before; a reveal would end the search.
-  const keptRevealRef = useRef(keptSearch?.reveal ?? null);
-  const [expandAll, setExpandAll] = useState(false);
-  const pathSearch = useProjectPathSearch({ environmentId, cwd, query: query.slice(0, 256) }, 200);
+  } = useDirectoryEntries(environmentId, cwd, () => {
+    const tree = treeModelRef.current;
+    tree?.setComposition(tree.getComposition());
+    if (query.trim() && !pathSearch.isPending) pathSearch.refresh();
+  });
+  // A recheck of the current query keeps the rows and selection until the new answer arrives.
+  const searching = pathSearch.isPending && !pathSearch.isSuccess;
   const entries = useMemo(() => {
     const result = new Map(directoryEntries.map((entry) => [entry.path, entry]));
-    if (query.trim() && !pathSearch.isPending) {
+    if (query.trim() && !searching) {
       for (const entry of pathSearch.entries) {
         if (!result.has(entry.path)) result.set(entry.path, entry);
         const segments = entry.path.split("/");
@@ -174,7 +183,7 @@ export default function FileBrowserPanel({
       }
     }
     return [...result.values()];
-  }, [directoryEntries, pathSearch.entries, pathSearch.isPending, query]);
+  }, [directoryEntries, pathSearch.entries, searching, query]);
   const entryKinds = useMemo(
     () => new Map(entries.map((entry) => [entry.path, entry.kind] as const)),
     [entries],
@@ -222,6 +231,8 @@ export default function FileBrowserPanel({
       : { x: anchorRect.left, y: anchorRect.bottom };
     const fileTarget = {
       environmentId,
+      threadId,
+      isDirectory: item.kind === "directory",
       filePath: relativePath,
       workspaceRoot: cwd,
       openDiff: entryKinds.get(relativePath) === "file" ? diffForFile?.(relativePath) : undefined,
@@ -290,7 +301,6 @@ export default function FileBrowserPanel({
   // children shows a spinner in its row instead of a banner that shifts the tree.
   const loadingDirectoriesRef = useRef(loadingDirectories);
   const revalidateDirectory = useStableCallback(revalidate);
-  const treeModelRef = useRef<ReturnType<typeof useFileTree>["model"] | null>(null);
   const dragMention = useMemo(
     () =>
       createFileTreeDragMentionController({
@@ -356,7 +366,7 @@ export default function FileBrowserPanel({
   const search = useFileTreeSearch(model);
   const showEmptyFiles =
     ready &&
-    !pathSearch.isPending &&
+    !searching &&
     !error &&
     !pathSearch.error &&
     (query.trim()
@@ -496,9 +506,10 @@ export default function FileBrowserPanel({
     if (query.trim()) pathSearch.refresh();
     onRefreshSelectedFile?.();
   };
+  const loadingRoot = !ready && error === null;
   useWorkspaceMutationRefresh({
     // The list always reads its folder anew when it opens.
-    firstLoad: !ready && error === null,
+    firstLoad: loadingRoot,
     mutationId: workspaceMutationId,
     refresh: () => {
       refreshDirectories();
@@ -695,7 +706,7 @@ export default function FileBrowserPanel({
           {error ?? pathSearch.error} Click to try again.
         </button>
       ) : null}
-      {query.trim() && pathSearch.truncated && !pathSearch.isPending ? (
+      {query.trim() && pathSearch.truncated && !searching ? (
         <div className="px-3 py-1 text-xs text-muted-foreground">
           More matches available. Refine your search.
         </div>
@@ -712,11 +723,11 @@ export default function FileBrowserPanel({
             style={pierreTreeStyle(resolvedTheme)}
           />
         </div>
-        {!ready ? (
+        {loadingRoot ? (
           <div className="pointer-events-none absolute inset-0">
             <PanelLoading label="Loading files…" variant="list" toolbar={false} />
           </div>
-        ) : pathSearch.isPending ? (
+        ) : searching ? (
           <div
             role="status"
             className="pointer-events-none absolute top-2 right-3 rounded-md border border-border/60 bg-background px-2 py-1 text-xs text-muted-foreground"

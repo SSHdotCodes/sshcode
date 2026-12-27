@@ -34,6 +34,7 @@ import { makeFastEffectDecoder } from "@t3tools/client-runtime/rpc/fast-codec";
 import { EnvironmentId, ServerConfig, ThreadId, VcsListRefsResult } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
@@ -43,7 +44,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { projectFaviconCache } from "../assets/projectFaviconCache";
 import { isChatWindow } from "../chatWindow/chatWindowRole";
-import { postToOtherWindows } from "../chatWindow/windowMessages";
+import { onWindowMessage, postToOtherWindows } from "../chatWindow/windowMessages";
 import { whenIdle } from "../lib/idleWork";
 import {
   decodeStoredThreadSnapshot,
@@ -282,10 +283,12 @@ function writeDatabaseValueOnConnection(
   storeName: string,
   key: IDBValidKey,
   value: unknown,
+  expected?: string | null,
 ) {
-  return Effect.callback<void, ConnectionTransientError>((resume) => {
+  return Effect.callback<void | "changed", ConnectionTransientError>((resume) => {
     try {
       const transaction = database.transaction(storeName, "readwrite");
+      let changed = false;
       // Every failed write fires "abort". A failed commit, such as
       // QuotaExceededError, fires only "abort" and no "error".
       transaction.addEventListener("abort", () => {
@@ -294,9 +297,25 @@ function writeDatabaseValueOnConnection(
         );
       });
       transaction.addEventListener("complete", () => {
-        resume(Effect.void);
+        resume(changed ? Effect.succeed("changed" as const) : Effect.void);
       });
-      transaction.objectStore(storeName).put(value, key);
+      const store = transaction.objectStore(storeName);
+      if (expected === undefined) {
+        store.put(value, key);
+        return;
+      }
+      // IndexedDB serializes readwrite transactions across tabs. Check the version
+      // inside this transaction so a newer list cannot slip in before the put.
+      const request = store.get(key);
+      request.addEventListener("success", () => {
+        changed = (typeof request.result === "string" ? request.result : null) !== expected;
+        if (changed) return;
+        try {
+          store.put(value, key);
+        } catch (cause) {
+          resume(Effect.fail(catalogError("write", cause)));
+        }
+      });
     } catch (cause) {
       resume(Effect.fail(catalogError("write", cause)));
     }
@@ -381,7 +400,7 @@ function writeDatabaseValue(
   value: unknown,
 ) {
   return withDatabase(database, (opened) =>
-    writeDatabaseValueOnConnection(opened, storeName, key, value),
+    Effect.asVoid(writeDatabaseValueOnConnection(opened, storeName, key, value)),
   );
 }
 
@@ -668,7 +687,11 @@ const encodeCatalog = Effect.fn("web.connectionStorage.encodeCatalog")(function*
 
 export interface CatalogBackend {
   readonly read: Effect.Effect<string | null, ConnectionTransientError>;
-  readonly write: (raw: string) => Effect.Effect<void, ConnectionTransientError>;
+  /** A browser tab that lost a race returns "changed" without writing. */
+  readonly write: (
+    raw: string,
+    expected?: string | null,
+  ) => Effect.Effect<void | "changed", ConnectionTransientError>;
   readonly quarantine?: (raw: string) => Effect.Effect<void, ConnectionTransientError>;
   /** Changes last as long as this window: `write` does nothing, so `read` never shows them. */
   readonly keepsChangesInWindow?: true;
@@ -683,9 +706,11 @@ export function makeCatalogBackend(database: DatabaseHandle): CatalogBackend {
   }
   return {
     ...saved,
-    write: (raw) =>
-      Effect.tap(saved.write(raw), () =>
-        Effect.sync(() => postToOtherWindows({ type: "connections-changed" })),
+    write: (raw, expected) =>
+      Effect.tap(saved.write(raw, expected), (result) =>
+        result === "changed"
+          ? Effect.void
+          : Effect.sync(() => postToOtherWindows({ type: "connections-changed" })),
       ),
   };
 }
@@ -721,13 +746,17 @@ function makeSavedCatalogBackend(database: DatabaseHandle): CatalogBackend {
     read: readDatabaseValue(database, CATALOG_STORE_NAME, CATALOG_KEY).pipe(
       Effect.map((value) => (typeof value === "string" ? value : null)),
     ),
-    write: (raw) => writeDatabaseValue(database, CATALOG_STORE_NAME, CATALOG_KEY, raw),
+    write: (raw, expected) =>
+      withDatabase(database, (opened) =>
+        writeDatabaseValueOnConnection(opened, CATALOG_STORE_NAME, CATALOG_KEY, raw, expected),
+      ),
     quarantine: (raw) =>
       writeDatabaseValue(database, CATALOG_STORE_NAME, `${CATALOG_KEY}:corrupt:${Date.now()}`, raw),
   };
 }
 
 interface CatalogStore {
+  readonly removedElsewhere: Stream.Stream<EnvironmentId>;
   readonly read: Effect.Effect<ConnectionCatalogDocumentType, ConnectionTransientError>;
   readonly update: (
     transform: (catalog: ConnectionCatalogDocumentType) => ConnectionCatalogDocumentType,
@@ -741,8 +770,9 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
   const lock = yield* Semaphore.make(1);
 
   /** The catalog as it is saved now, or none when nothing is saved. */
-  const readSaved = Effect.fn("web.connectionStorage.readSavedCatalog")(function* () {
-    const raw = yield* backend.read;
+  const readSaved = Effect.fn("web.connectionStorage.readSavedCatalog")(function* (
+    raw: string | null,
+  ) {
     if (raw === null || raw.trim() === "") return Option.none<ConnectionCatalogDocumentType>();
     return yield* decodeCatalog(raw).pipe(
       Effect.catch((error) =>
@@ -765,7 +795,7 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
             // With no copy of the unreadable part, the saved list stays until a real change.
             return readable;
           }
-          yield* backend.write(yield* encodeCatalog(readable)).pipe(
+          yield* backend.write(yield* encodeCatalog(readable), raw).pipe(
             Effect.catch((cause) =>
               Effect.logWarning("Could not persist the recovered web connection catalog.", {
                 error: cause.message,
@@ -784,7 +814,10 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
     if (Option.isSome(cached)) {
       return cached.value;
     }
-    const catalog = Option.getOrElse(yield* readSaved(), () => EMPTY_CONNECTION_CATALOG_DOCUMENT);
+    const catalog = Option.getOrElse(
+      yield* readSaved(yield* backend.read),
+      () => EMPTY_CONNECTION_CATALOG_DOCUMENT,
+    );
     yield* Ref.set(state, Option.some(catalog));
     return catalog;
   });
@@ -794,21 +827,53 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
     function* (transform) {
       yield* lock.withPermits(1)(
         Effect.gen(function* () {
-          // The whole list is written back, so start from what another tab may have saved since.
+          // A failed refresh must stop the write. The cached list may still include a
+          // computer another tab removed, or be missing one it just paired.
           const loaded = yield* loadUnlocked();
-          // A window that saves nothing would lose its own earlier changes that way.
-          const saved = backend.keepsChangesInWindow
-            ? Option.none()
-            : yield* readSaved().pipe(Effect.orElseSucceed(() => Option.none()));
-          const next = transform(Option.getOrElse(saved, () => loaded));
-          yield* backend.write(yield* encodeCatalog(next));
-          yield* Ref.set(state, Option.some(next));
+          while (true) {
+            const raw = backend.keepsChangesInWindow ? null : yield* backend.read;
+            const saved = yield* readSaved(raw);
+            const next = transform(Option.getOrElse(saved, () => loaded));
+            const result = yield* backend.write(yield* encodeCatalog(next), raw);
+            if (result === "changed") continue;
+            yield* Ref.set(state, Option.some(next));
+            return;
+          }
         }),
       );
     },
   );
 
-  return { read, update } satisfies CatalogStore;
+  // Listen before the first read so a removal during startup isn't missed.
+  const removals = yield* Queue.unbounded<EnvironmentId>();
+  yield* Effect.acquireRelease(
+    Effect.sync(() =>
+      onWindowMessage((message) => {
+        if (message.type === "connection-removed")
+          Queue.offerUnsafe(removals, message.environmentId);
+      }),
+    ),
+    (unsubscribe) => Effect.sync(unsubscribe),
+  );
+  const removedElsewhere = Stream.fromQueue(removals).pipe(
+    Stream.filterEffect((environmentId) =>
+      lock.withPermits(1)(
+        Effect.gen(function* () {
+          // The message is just a hint. A later registration or a failed read wins.
+          const raw = yield* backend.read;
+          if (raw === null) return false;
+          const saved = yield* decodeCatalog(raw);
+          if (saved.targets.some((target) => target.environmentId === environmentId)) return false;
+          yield* Ref.update(
+            state,
+            Option.map((document) => removeConnectionFromCatalog(document, environmentId)),
+          );
+          return true;
+        }).pipe(Effect.orElseSucceed(() => false)),
+      ),
+    ),
+  );
+  return { read, update, removedElsewhere } satisfies CatalogStore;
 });
 
 const GITHUB_ROUTING_KEY_PREFIX = "t3code:github-routing:";
@@ -939,6 +1004,7 @@ export const layer = Layer.effectContext(
     });
 
     const targetStore = Persistence.ConnectionTargetStore.of({
+      removedElsewhere: catalog.removedElsewhere,
       list: catalog.read.pipe(
         Effect.map((document) => document.targets),
         Effect.mapError((cause) => persistenceError("list-targets", cause)),
@@ -960,7 +1026,12 @@ export const layer = Layer.effectContext(
       remove: (environmentId) =>
         catalog
           .update((document) => removeConnectionFromCatalog(document, environmentId))
-          .pipe(Effect.mapError((cause) => persistenceError("remove-connection", cause))),
+          .pipe(
+            Effect.tap(() =>
+              Effect.sync(() => postToOtherWindows({ type: "connection-removed", environmentId })),
+            ),
+            Effect.mapError((cause) => persistenceError("remove-connection", cause)),
+          ),
       setEnabled: (environmentId, enabled) =>
         catalog
           .update((document) => setConnectionEnabledInCatalog(document, environmentId, enabled))
@@ -1039,6 +1110,17 @@ export const layer = Layer.effectContext(
     });
     const writeOrder = makeThreadCacheWriteOrder();
     const threadEncoders = new Map<string, ReturnType<typeof makeStoredThreadSnapshotEncoder>>();
+    // Publish overlapping local reads together. Otherwise a smaller saved list can
+    // briefly fill the sidebar and move every row just as the user clicks.
+    // Only IndexedDB reads participate, never either computer's connection.
+    const listsReady = yield* Latch.make();
+    let readingLists = 0;
+    const readSavedList = (environmentId: EnvironmentId) =>
+      Effect.acquireUseRelease(
+        Effect.suspend(() => (++readingLists === 1 ? listsReady.close : Effect.void)),
+        () => readDatabaseValue(database, SHELL_STORE_NAME, environmentId),
+        () => Effect.suspend(() => (--readingLists === 0 ? listsReady.open : Effect.void)),
+      ).pipe(Effect.tap(() => listsReady.await));
     const cacheStore = Persistence.EnvironmentCacheStore.of({
       retainThread: (environmentId, threadId) =>
         Effect.acquireRelease(
@@ -1056,8 +1138,10 @@ export const layer = Layer.effectContext(
           (release) => Effect.sync(release),
         ).pipe(Effect.asVoid),
       loadShell: (environmentId) =>
-        readDatabaseValue(database, SHELL_STORE_NAME, environmentId).pipe(
-          Effect.tap(() => Effect.promise(() => projectFaviconCache.hydrate())),
+        // Warm the icons alongside the saved lists. Only the icons themselves need that read.
+        Effect.promise(() => projectFaviconCache.hydrate()).pipe(
+          Effect.forkIn(storageScope, { startImmediately: true }),
+          Effect.andThen(readSavedList(environmentId)),
           Effect.flatMap((raw) => {
             if (typeof raw !== "string") {
               return Effect.succeedNone;

@@ -9,6 +9,7 @@ import {
   ProjectScript,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderInstanceMutation,
   SharedKeyId,
   resolveProviderInstanceEnabled,
   ServerSettings,
@@ -16,6 +17,7 @@ import {
   UsageLimitSourceId,
 } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
+import { providerInstanceEdit } from "@t3tools/shared/serverSettings";
 import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
@@ -31,6 +33,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -44,6 +47,7 @@ import * as ServerSettingsModule from "./serverSettings.ts";
 import { resolveProviderInstanceTerminalEnvironment } from "./terminal/Manager.ts";
 
 const decodeSettingsPatch = Schema.decodeUnknownEffect(ServerSettingsPatch);
+const decodeProviderMutation = Schema.decodeUnknownSync(ProviderInstanceMutation);
 const decodeServerSettings = Schema.decodeUnknownEffect(ServerSettings);
 const decodeServerSettingsJson = Schema.decodeUnknownEffect(Schema.fromJsonString(ServerSettings));
 const encodeModelSelectionJson = Schema.encodeEffect(Schema.fromJsonString(ModelSelection));
@@ -59,6 +63,36 @@ const layerServerSettings = () =>
       Layer.fresh(
         ServerConfig.layerTest(process.cwd(), {
           prefix: "t3code-server-settings-test-",
+        }),
+      ),
+    ),
+  );
+
+// Keep the real writes, notifications through the service's directory watch and its debounce.
+// Report a write when it lands, so the next part of a staged edit need not wait on macOS.
+const layerWithReportedWrites = () =>
+  layerServerSettings().pipe(
+    Layer.provideMerge(
+      Layer.effect(
+        FileSystem.FileSystem,
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const writes = yield* PubSub.unbounded<string>();
+          return FileSystem.FileSystem.of({
+            ...fs,
+            writeFileString: (file, text, options) =>
+              fs
+                .writeFileString(file, text, options)
+                .pipe(Effect.tap(() => PubSub.publish(writes, file))),
+            rename: (from, to) =>
+              fs.rename(from, to).pipe(Effect.tap(() => PubSub.publish(writes, to))),
+            watch: (directory) =>
+              Stream.fromPubSub(writes).pipe(
+                Stream.filter((file) => path.dirname(file) === directory),
+                Stream.map((file) => ({ _tag: "Update" as const, path: path.basename(file) })),
+              ),
+          });
         }),
       ),
     ),
@@ -529,6 +563,32 @@ it.layer(NodeServices.layer)("server settings", (it) => {
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
+  it.effect("a foreground check picks up an outside settings edit even without reports", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      yield* fs.writeFileString(config.settingsPath, '{ "branchNamePrefix": "before" }');
+      yield* service.start;
+      const changes = yield* service.subscribeChanges;
+      yield* writeFileStringAtomically({
+        filePath: config.settingsPath,
+        contents: '{ "branchNamePrefix": "outside" }',
+      });
+      yield* service.checkForFileChanges ?? Effect.void;
+      assert.equal((yield* service.getSettings).branchNamePrefix, "outside");
+      // A late notification or another window must not send it twice.
+      yield* service.checkForFileChanges ?? Effect.void;
+      yield* service.updateSettings({ branchNamePrefix: "after" });
+      const prefixes = yield* changes.pipe(
+        Stream.map((value) => value.branchNamePrefix),
+        Stream.take(2),
+        Stream.runCollect,
+      );
+      assert.deepEqual(prefixes, ["outside", "after"]);
+    }).pipe(Effect.scoped, Effect.provide(layerServerSettings())),
+  );
+
   it.effect("reloads when the destination of a symlinked settings file changes", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -651,7 +711,7 @@ it.layer(NodeServices.layer)("server settings", (it) => {
     ).pipe(
       TestClock.withLive,
       Effect.provide(
-        Layer.merge(layerServerSettings(), Logger.layer([logger], { mergeWithExisting: true })),
+        Layer.merge(layerWithReportedWrites(), Logger.layer([logger], { mergeWithExisting: true })),
       ),
     );
   });
@@ -717,7 +777,7 @@ it.layer(NodeServices.layer)("server settings", (it) => {
     ).pipe(
       TestClock.withLive,
       Effect.provide(
-        Layer.merge(layerServerSettings(), Logger.layer([logger], { mergeWithExisting: true })),
+        Layer.merge(layerWithReportedWrites(), Logger.layer([logger], { mergeWithExisting: true })),
       ),
     );
   });
@@ -1042,6 +1102,122 @@ it.layer(NodeServices.layer)("server settings", (it) => {
       );
       assert.deepEqual(steps, ["flush", "rename"]);
     }),
+  );
+
+  it.effect(
+    "a project reset from a stale window keeps newer edits and unreadable servers on disk",
+    () =>
+      Effect.gen(function* () {
+        const { settingsPath } = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const id = ProjectId.make("example");
+        const mcpServers = { broken: { transport: { type: "future" } } };
+        yield* fs.writeFileString(
+          settingsPath,
+          JSON.stringify({
+            projectSettingsOverrides: { [id]: { branchNamePrefix: "work/", mcpServers } },
+          }),
+        );
+        const reset = yield* decodeSettingsPatch({
+          projectSettingsOverrides: { [id]: null },
+          projectSettingsOverrideKeys: ["branchNamePrefix"],
+        });
+        yield* service.updateSettings({
+          projectSettingsOverrides: { [id]: { branchNamePrefix: "work/", defaultAutoPull: true } },
+        });
+        yield* service.updateSettings(reset);
+        const saved = yield* service.updateSettings(reset);
+        assert.deepEqual(saved.projectSettingsOverrides[id], {
+          defaultAutoPull: true,
+          mcpServers: {},
+        });
+        assert.deepEqual(
+          saved.mcpServerIssues?.map((issue) => issue.name),
+          ["broken"],
+        );
+        const disk = JSON.parse(yield* fs.readFileString(settingsPath));
+        assert.deepEqual(disk.projectSettingsOverrides[id], { defaultAutoPull: true, mcpServers });
+        assert.isUndefined(disk.projectSettingsOverrideKeys);
+      }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("keeps newer workspace choices on disk until those choices are edited", () =>
+    Effect.gen(function* () {
+      const { settingsPath } = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const id = ProjectId.make("example");
+      const newer = {
+        defaultThreadEnvMode: "future-workspace",
+        worktreeSubmodules: "future-mode",
+        environmentIcon: "future-icon",
+      };
+      const project = {
+        worktreeSubmodules: "future-mode",
+        disabledSkills: { example: "future-default" },
+        futureChoice: 42,
+      };
+      yield* fs.writeFileString(
+        settingsPath,
+        JSON.stringify({
+          ...newer,
+          projectSettingsOverrides: { [id]: project },
+        }),
+      );
+      const settings = yield* service.getSettings;
+      assert.isNull(settings.defaultThreadEnvMode);
+      assert.isNull(settings.worktreeSubmodules);
+      assert.isNull(settings.environmentIcon);
+      assert.isUndefined(settings.projectSettingsOverrides[id]?.worktreeSubmodules);
+      assert.isUndefined(settings.projectSettingsOverrides[id]?.disabledSkills);
+      const readDisk = fs.readFileString(settingsPath).pipe(Effect.map((raw) => JSON.parse(raw)));
+      yield* service.updateSettings({
+        projectSettingsOverrideKeys: ["defaultAutoPull"],
+        projectSettingsOverrides: { [id]: { defaultAutoPull: true } },
+      });
+      const disk = yield* readDisk;
+      assert.equal(disk.defaultThreadEnvMode, newer.defaultThreadEnvMode);
+      assert.equal(disk.worktreeSubmodules, newer.worktreeSubmodules);
+      assert.equal(disk.environmentIcon, newer.environmentIcon);
+      assert.deepEqual(disk.projectSettingsOverrides[id], { ...project, defaultAutoPull: true });
+
+      yield* service.updateSettings({
+        defaultThreadEnvMode: "local",
+        worktreeSubmodules: null,
+        environmentIcon: null,
+        projectSettingsOverrideKeys: ["worktreeSubmodules"],
+        projectSettingsOverrides: { [id]: { defaultAutoPull: true } },
+      });
+      const edited = yield* readDisk;
+      assert.equal(edited.defaultThreadEnvMode, "local");
+      assert.isUndefined(edited.worktreeSubmodules);
+      assert.isUndefined(edited.environmentIcon);
+      assert.deepEqual(edited.projectSettingsOverrides[id], {
+        disabledSkills: project.disabledSkills,
+        futureChoice: 42,
+        defaultAutoPull: true,
+      });
+      yield* service.updateSettings({ projectSettingsOverrides: { [id]: null } });
+      assert.isUndefined((yield* readDisk).projectSettingsOverrides?.[id]);
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect(
+    "applies only the skill switched, including a retry with different capitalization",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        yield* service.updateSettings({ disabledSkills: ["Violet", "Indigo"] });
+        const change = yield* decodeSettingsPatch({
+          disabledSkills: ["Old"],
+          disabledSkillName: "indigo",
+        });
+        yield* service.updateSettings(change);
+        const retry = yield* service.updateSettings(change);
+        assert.deepEqual(retry.disabledSkills, ["Violet"]);
+        assert.isFalse("disabledSkillName" in retry);
+      }).pipe(Effect.provide(layerServerSettings())),
   );
 
   it.effect("one item it cannot read leaves the rest of a list in use", () =>
@@ -1372,7 +1548,360 @@ it.layer(NodeServices.layer)("server settings", (it) => {
               : { defaultRuntimeMode: "full-access" }),
           });
         }),
-      ).pipe(TestClock.withLive, Effect.provide(layerServerSettings())),
+      ).pipe(TestClock.withLive, Effect.provide(layerWithReportedWrites())),
+  );
+
+  it.effect("a late project provider change or reset preserves other provider choices", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const id = ProjectId.make("demo");
+      const work = ProviderInstanceId.make("codex_work");
+      const other = ProviderInstanceId.make("codex_other");
+      const latest = { [other]: { enabled: false } };
+      yield* service.updateSettings({
+        projectSettingsOverrides: { [id]: { providerInstances: latest } },
+      });
+      const onlyWork = {
+        projectSettingsOverrideKeys: ["providerInstances"],
+        projectProviderInstanceId: work,
+      };
+      const edit = yield* decodeSettingsPatch({
+        ...onlyWork,
+        projectSettingsOverrides: { [id]: { providerInstances: { [work]: { enabled: true } } } },
+      });
+      const changed = yield* service.updateSettings(edit);
+      assert.deepEqual(changed.projectSettingsOverrides[id]?.providerInstances, {
+        ...latest,
+        [work]: { enabled: true },
+      });
+      const reset = yield* decodeSettingsPatch({
+        ...onlyWork,
+        projectSettingsOverrides: { [id]: null },
+      });
+      const cleared = yield* service.updateSettings(reset);
+      assert.deepEqual(cleared.projectSettingsOverrides[id]?.providerInstances, latest);
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("updates a single project server and refuses to rename it over a newer one", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const id = ProjectId.make("demo");
+      const server = (command: string) => ({
+        enabled: true,
+        transport: { type: "stdio" as const, command, args: [], env: [] },
+      });
+      const latest = { notes: server("new"), calendar: server("calendar") };
+      yield* service.updateSettings({ projectSettingsOverrides: { [id]: { mcpServers: latest } } });
+      const change = yield* decodeSettingsPatch({
+        projectSettingsOverrideKeys: ["mcpServers"],
+        projectMcpServerEdit: { name: "notes", only: "enabled" },
+        projectSettingsOverrides: {
+          [id]: { mcpServers: { notes: { ...server("old"), enabled: false } } },
+        },
+      });
+      yield* service.updateSettings(change);
+      const move = yield* decodeSettingsPatch({
+        projectSettingsOverrideKeys: ["mcpServers"],
+        projectMcpServerEdit: { from: "notes", name: "calendar", only: "none" },
+        projectSettingsOverrides: { [id]: { mcpServers: { calendar: server("old") } } },
+      });
+      assert.equal((yield* service.updateSettings(move).pipe(Effect.result))._tag, "Failure");
+      assert.deepEqual((yield* service.getSettings).projectSettingsOverrides[id]?.mcpServers, {
+        ...latest,
+        notes: { ...server("new"), enabled: false },
+      });
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("a delayed device host removal touches only the entry shown for confirmation", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const host = { id: "one", label: "First", target: "first.invalid" };
+      const other = { id: "two", label: "Second", target: "second.invalid" };
+      const remove = yield* decodeSettingsPatch({ deviceHosts: [], expectedDeviceHosts: [host] });
+      yield* service.updateSettings({ deviceHosts: [host, other] });
+      yield* service.updateSettings(remove);
+      const retried = yield* service.updateSettings(remove);
+      assert.deepEqual(retried.deviceHosts, [other]);
+      assert.isFalse("expectedDeviceHosts" in retried);
+      const renamed = { ...host, label: "Changed" };
+      yield* service.updateSettings({ deviceHosts: [renamed, other] });
+      assert.equal((yield* service.updateSettings(remove).pipe(Effect.result))._tag, "Failure");
+      assert.deepEqual((yield* service.getSettings).deviceHosts, [renamed, other]);
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("a stale host editor neither revives a removed host nor discards a new one", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const host = { id: "one", label: "First", target: "first.invalid" };
+      const other = { id: "two", label: "Second", target: "second.invalid" };
+      const edit = yield* decodeSettingsPatch({
+        deviceHosts: [{ ...host, label: "Edited" }],
+        expectedDeviceHosts: [host],
+      });
+      const add = yield* decodeSettingsPatch({ deviceHosts: [host], expectedDeviceHosts: [] });
+      yield* service.updateSettings({ deviceHosts: [other] });
+      assert.equal((yield* service.updateSettings(edit).pipe(Effect.result))._tag, "Failure");
+      yield* service.updateSettings(add);
+      yield* service.updateSettings(edit);
+      const retried = yield* service.updateSettings(edit);
+      assert.deepEqual(retried.deviceHosts, [other, { ...host, label: "Edited" }]);
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("renames the latest MCP server without replacing a name taken elsewhere", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const server = (command: string) => ({
+        enabled: false,
+        transport: { type: "stdio" as const, command, args: [], env: [] },
+      });
+      const rename = yield* decodeSettingsPatch({
+        mcpServers: {
+          notes: null,
+          diary: { ...server("old"), enabled: true, from: "notes", only: "none" },
+        },
+      });
+      yield* service.updateSettings({ mcpServers: { notes: server("latest") } });
+      const moved = yield* service.updateSettings(rename);
+      assert.deepEqual(moved.mcpServers, { diary: server("latest") });
+      yield* service.updateSettings({ mcpServers: { notes: server("other") } });
+      assert.equal((yield* service.updateSettings(rename).pipe(Effect.result))._tag, "Failure");
+      assert.deepEqual((yield* service.getSettings).mcpServers, {
+        notes: server("other"),
+        diary: server("latest"),
+      });
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("a rename that comes twice is saved once, whatever the projects chose meanwhile", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const [own, reset] = [ProjectId.make("own"), ProjectId.make("reset")];
+      const server = (command: string) => ({
+        enabled: true,
+        transport: { type: "stdio" as const, command, args: [], env: [] },
+      });
+      const off = { enabled: false };
+      const rename = yield* decodeSettingsPatch({
+        mcpServers: { notes: null, diary: { ...server("same"), from: "notes", only: "none" } },
+        projectSettingsOverrideKeys: ["mcpServers"],
+        projectMcpServerEdit: { from: "notes", name: "diary", only: "none" },
+        projectSettingsOverrides: {
+          [own]: { mcpServers: { diary: off } },
+          [reset]: { mcpServers: { diary: off } },
+        },
+      });
+      // The second project went back to the environment's choice after the page was opened.
+      yield* service.updateSettings({
+        mcpServers: { notes: server("same") },
+        projectSettingsOverrides: { [own]: { mcpServers: { notes: off } } },
+      });
+      for (const attempt of [rename, rename]) {
+        const saved = yield* service.updateSettings(attempt);
+        assert.deepEqual(saved.mcpServers, { diary: server("same") });
+        assert.deepEqual(saved.projectSettingsOverrides[own]?.mcpServers, { diary: off });
+        assert.deepEqual(saved.projectSettingsOverrides[reset]?.mcpServers ?? {}, {});
+      }
+
+      const project = yield* decodeSettingsPatch({
+        projectSettingsOverrideKeys: ["mcpServers"],
+        projectMcpServerEdit: { from: "mine", name: "ours", only: "none" },
+        projectSettingsOverrides: { [own]: { mcpServers: { ours: server("own") } } },
+      });
+      // Its own server is gone, so there is nothing to rename.
+      assert.equal((yield* service.updateSettings(project).pipe(Effect.result))._tag, "Failure");
+      yield* service.updateSettings({
+        projectSettingsOverrides: { [own]: { mcpServers: { mine: server("own") } } },
+      });
+      for (const attempt of [project, project]) {
+        const saved = yield* service.updateSettings(attempt);
+        assert.deepEqual(saved.projectSettingsOverrides[own]?.mcpServers, { ours: server("own") });
+      }
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("a delayed MCP switch changes only the switch on a still installed server", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const server = (command: string) => ({
+        enabled: true,
+        transport: { type: "stdio" as const, command, args: [], env: [] },
+      });
+      const change = yield* decodeSettingsPatch({
+        mcpServers: { notes: { ...server("old"), enabled: false, only: "enabled" } },
+      });
+      yield* service.updateSettings({ mcpServers: { notes: server("new") } });
+      const result = yield* service.updateSettings(change);
+      assert.deepEqual(result.mcpServers.notes, { ...server("new"), enabled: false });
+      yield* service.updateSettings({ mcpServers: { notes: null } });
+      assert.equal((yield* service.updateSettings(change).pipe(Effect.result))._tag, "Failure");
+      assert.deepEqual((yield* service.getSettings).mcpServers, {});
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("applies only edited provider fields and never revives a removed account", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const instanceId = ProviderInstanceId.make("codex_work");
+      const driver = ProviderDriverKind.make("codex");
+      const old = { driver, displayName: "Work", config: { binaryPath: "old" } };
+      const latest = {
+        ...old,
+        enabled: false,
+        config: { binaryPath: "old", customModels: ["rain"] },
+      };
+      yield* service.updateProviderInstance({ operation: "create", instanceId, instance: latest });
+      const edit = decodeProviderMutation(
+        providerInstanceEdit(instanceId, old, { driver, config: { binaryPath: "new" } }),
+      );
+      const expected = {
+        driver,
+        enabled: false,
+        config: { binaryPath: "new", customModels: ["rain"] },
+      };
+      for (const attempt of [edit, edit]) {
+        const result = yield* service.updateProviderInstance(attempt);
+        assert.deepEqual(result.providerInstances[instanceId], expected);
+      }
+      yield* service.updateProviderInstance({ operation: "remove", instanceId });
+      const result = yield* service.updateProviderInstance(edit).pipe(Effect.result);
+      assert.equal(result._tag, "Failure");
+      assert.isUndefined((yield* service.getSettings).providerInstances[instanceId]);
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("keeps other custom models on a late add, edit, removal or retry", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const instanceId = ProviderInstanceId.make("codex_work");
+      const instance = (...customModels: unknown[]) => ({
+        driver: ProviderDriverKind.make("codex"),
+        config: { customModels },
+      });
+      const old = instance("old", "gone", "keep");
+      const renamed = { slug: "keep", name: "Kept" };
+      const latest = instance("old", renamed, "other");
+      yield* service.updateProviderInstance({ operation: "create", instanceId, instance: latest });
+      const edit = decodeProviderMutation(
+        providerInstanceEdit(instanceId, old, instance("gone", "keep", "new")),
+      );
+      for (const attempt of [edit, edit]) {
+        const result = yield* service.updateProviderInstance(attempt);
+        assert.deepEqual(result.providerInstances[instanceId], instance(renamed, "other", "new"));
+      }
+      const result = yield* service.updateProviderInstance(
+        providerInstanceEdit(
+          instanceId,
+          old,
+          instance("old", "gone", { slug: "keep", name: "Second" }),
+        ),
+      );
+      assert.deepEqual(
+        result.providerInstances[instanceId],
+        instance({ slug: "keep", name: "Second" }, "other", "new"),
+      );
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("a model rename and its option edits can arrive in either order", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const instance = (model: unknown) => ({
+        driver: ProviderDriverKind.make("codex"),
+        config: { customModels: [model] },
+      });
+      const rename = { slug: "birch", name: "Amber" };
+      const options = { slug: "birch", capabilities: { contextWindow: 64000 } };
+      const original = instance("birch");
+      for (const [id, first, last] of [
+        ["first", rename, options],
+        ["second", options, rename],
+      ] as const) {
+        const instanceId = ProviderInstanceId.make(id);
+        yield* service.updateProviderInstance({
+          operation: "create",
+          instanceId,
+          instance: instance(first),
+        });
+        const edit = decodeProviderMutation(
+          providerInstanceEdit(instanceId, original, instance(last)),
+        );
+        yield* service.updateProviderInstance(edit);
+        const result = yield* service.updateProviderInstance(edit);
+        assert.deepEqual(result.providerInstances[instanceId], instance({ ...rename, ...options }));
+      }
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("keeps newer environment variables when adding and clearing other rows", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const instanceId = ProviderInstanceId.make("codex_work");
+      const instance = (values: Record<string, string>) => ({
+        driver: ProviderDriverKind.make("codex"),
+        environment: Object.entries(values).map(([name, value]) => ({
+          name,
+          value,
+          sensitive: false,
+        })),
+      });
+      const old = instance({ A: "first", B: "second" });
+      const latest = instance({ A: "first", B: "edited", C: "added" });
+      yield* service.updateProviderInstance({ operation: "create", instanceId, instance: latest });
+      const edit = decodeProviderMutation(
+        providerInstanceEdit(instanceId, old, instance({ B: "second", D: "last" })),
+      );
+      for (const attempt of [edit, edit]) {
+        const result = yield* service.updateProviderInstance(attempt);
+        assert.deepEqual(
+          result.providerInstances[instanceId]?.environment,
+          instance({ B: "edited", C: "added", D: "last" }).environment,
+        );
+      }
+      // A concurrent add took the name the other window is renaming B to.
+      const rename = providerInstanceEdit(instanceId, old, instance({ A: "first", C: "second" }));
+      const collision = yield* service.updateProviderInstance(rename).pipe(Effect.result);
+      assert.equal(collision._tag, "Failure");
+      assert.deepEqual(
+        (yield* service.getSettings).providerInstances[instanceId]?.environment,
+        instance({ B: "edited", C: "added", D: "last" }).environment,
+      );
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("takes the same new variable twice, as after a lost answer", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const instanceId = ProviderInstanceId.make("codex_work");
+      const driver = ProviderDriverKind.make("codex");
+      yield* service.updateProviderInstance({
+        operation: "create",
+        instanceId,
+        instance: { driver },
+      });
+      // The page marks a value that was just typed.
+      const typed = { valueRedacted: false };
+      const environment = [
+        { name: "TOKEN", value: "rain", sensitive: true, ...typed },
+        { name: "REGION", value: "north", sensitive: false, ...typed },
+      ];
+      const edit = decodeProviderMutation(
+        providerInstanceEdit(instanceId, { driver }, { driver, environment }),
+      );
+      for (const attempt of [edit, edit]) {
+        const saved = yield* service.updateProviderInstance(attempt);
+        assert.deepEqual(
+          saved.providerInstances[instanceId]?.environment?.map(({ name, value }) => [name, value]),
+          [
+            ["TOKEN", "rain"],
+            ["REGION", "north"],
+          ],
+        );
+      }
+    }).pipe(Effect.provide(layerServerSettings())),
   );
 
   it.effect("creates provider instances atomically without overwriting a concurrent add", () =>

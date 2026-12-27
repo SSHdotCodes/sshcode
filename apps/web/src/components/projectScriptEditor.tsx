@@ -6,6 +6,7 @@ import {
   type ProjectScriptIcon,
   type ResolvedKeybindingsConfig,
 } from "@t3tools/contracts";
+import { normalizePreviewUrl } from "@t3tools/shared/preview";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -278,6 +279,14 @@ export function ProjectScriptEditorDialog({
         command: commandForProjectScript(scriptIdForValidation),
       });
       const trimmedPreviewUrl = previewUrl.trim();
+      if (trimmedPreviewUrl) {
+        const address = new URL(normalizePreviewUrl(trimmedPreviewUrl));
+        // Chromium accepts spaces in the host as %20, but the server cannot open that address.
+        if (address.hostname.includes("%20")) {
+          setValidationError("Remove spaces from the preview host name.");
+          return;
+        }
+      }
       payload = {
         name: trimmedName,
         command: trimmedCommand,

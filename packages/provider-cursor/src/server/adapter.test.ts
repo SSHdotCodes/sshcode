@@ -693,7 +693,34 @@ describe("CursorAdapterV2", () => {
           toolCall: {
             type: "readLints",
             args: { paths: ["src/a.ts"] },
-            result: { status: "error", error: "lint failed" },
+            result: { status: "error", error: { errorMessage: "lint failed" } },
+          },
+        },
+        {
+          type: "tool-call-completed",
+          modelCallId: "native-model-call",
+          callId: "lints-odd",
+          toolCall: {
+            type: "readLints",
+            args: { paths: ["b.ts"] },
+            result: { status: "error", error: { message: "failed", code: 7 } },
+          },
+        },
+        {
+          type: "tool-call-completed",
+          modelCallId: "native-model-call",
+          callId: "shell-timeout",
+          toolCall: {
+            type: "shell",
+            args: { command: "sleep 9" },
+            result: {
+              status: "error",
+              error: {
+                message: "Command timed out",
+                command: "sleep 9",
+                workingDirectory: "/repo",
+              },
+            },
           },
         },
       ];
@@ -888,7 +915,27 @@ describe("CursorAdapterV2", () => {
             status: "failed",
             results: [{ fileName: "src/a.ts", preview: "lint failed" }],
           },
+          {
+            pattern: "b.ts",
+            status: "failed",
+            results: [
+              {
+                fileName: "b.ts",
+                preview: JSON.stringify({ message: "failed", code: 7 }, null, 2),
+              },
+            ],
+          },
         ],
+      );
+      assert.deepEqual(
+        events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "command_execution" &&
+          event.turnItem.status === "failed"
+            ? [event.turnItem.output]
+            : [],
+        ),
+        ["Command timed out"],
       );
     }).pipe(
       Effect.scoped,
@@ -2038,6 +2085,26 @@ describe("CursorAdapterV2", () => {
           "<t3_code_orchestration_instructions>",
           "Cursor must re-send standing orchestration instructions after /compress, not only runtime_info",
         );
+
+        const request = "/workspace/src/file.ts:12 needs a fix.";
+        for (const [index, text] of [
+          "/compress",
+          "/apps/web:deploy preview",
+          request,
+          "Continue.",
+        ].entries()) {
+          const input = turn(index + 4, text);
+          yield* text === "/compress" ? runtime.compactThread!(input) : runtime.startTurn(input);
+          yield* runtime.events.pipe(
+            Stream.filter((event) => event.type === "turn.terminal"),
+            Stream.runHead,
+          );
+        }
+        assert.equal(sentMessages[3], "/compress");
+        assert.equal(sentMessages[4], "/apps/web:deploy preview");
+        assert.include(sentMessages[5]!, "<t3_code_orchestration_instructions>");
+        assert.include(sentMessages[5]!, request);
+        assert.equal(sentMessages[6], "Continue.");
       }).pipe(
         Effect.scoped,
         Effect.provide(
@@ -2329,174 +2396,189 @@ describe("CursorAdapterV2", () => {
     ),
   );
 
-  it.effect("lets a run continue past its answer after turn-ended, a tool call or a steer", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const workspace = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "cursor-v2-repeat-ok-",
-      });
-      const instanceId = ProviderInstanceId.make("cursor");
-      const threadId = ThreadId.make("cursor-repeat-ok-thread");
-      const modelSelection = { instanceId, model: "composer-2.5" };
-      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        cwd: workspace,
-      });
-      let cancelled = false;
-      const answered = yield* Deferred.make<void>();
-      const steered = yield* Deferred.make<void>();
-      const adapter = yield* makeCursorAdapterV2({
-        instanceId,
-        settings: yield* decodeCursorSettings({}),
-        environment: { HOME: workspace },
-      }).pipe(
-        Effect.provideService(CursorAgentSdk.CursorAgentSdkRunner, {
-          assertComplete: Effect.void,
-          open: () =>
-            Effect.succeed({
-              agentId: "native-cursor-repeat-ok",
-              listMessages: Effect.succeed([]),
-              close: Effect.void,
-              send: (input) => {
-                let stepId = 0;
-                const emitDelta = (update: InteractionUpdate) =>
-                  (input.onDelta?.(update) ?? Effect.void).pipe(Effect.orDie);
-                const answerTwice = Effect.gen(function* () {
-                  for (let pass = 0; pass < 2; pass++) {
-                    yield* emitDelta({ type: "step-started", stepId });
-                    yield* emitDelta({ type: "text-delta", text: "The work is done." });
-                    yield* emitDelta({
-                      type: "step-completed",
-                      stepId: stepId++,
-                      stepDurationMs: 1,
-                    });
-                  }
-                });
-                const call = {
-                  callId: "read",
-                  modelCallId: "model-call",
-                  toolCall: { type: "read" as const, args: { path: "a.ts" } },
-                };
-                return Effect.succeed({
-                  agentId: "native-cursor-repeat-ok",
-                  runId: "cursor-repeat-ok-run",
-                  wait: Effect.gen(function* () {
-                    yield* answerTwice;
-                    yield* emitDelta({ type: "turn-ended" });
-                    yield* answerTwice;
-                    yield* emitDelta({ type: "tool-call-started", ...call });
-                    yield* emitDelta({ type: "tool-call-completed", ...call });
-                    yield* answerTwice;
-                    yield* Deferred.succeed(answered, undefined);
-                    yield* Deferred.await(steered);
-                    yield* answerTwice;
-                    yield* emitDelta({ type: "turn-ended" });
-                    return {
-                      id: "cursor-repeat-ok-run",
-                      requestId: "req-ok",
-                      status: "finished" as const,
-                      model: { id: "composer-2.5" },
-                      durationMs: 1,
-                    };
-                  }),
-                  steer: () =>
-                    Deferred.succeed(steered, undefined).pipe(
-                      Effect.as("complete_delivered" as const),
-                    ),
-                  cancel: Effect.sync(() => {
-                    cancelled = true;
-                  }),
-                });
-              },
-            }),
-        }),
-        Effect.provide(TestProviderHost.layer({ cwd: workspace })),
-      );
-      const now = yield* DateTime.now;
-      const runtime = yield* adapter.openSession({
-        threadId,
-        providerSessionId: ProviderSessionId.make("cursor-repeat-ok-session"),
-        modelSelection,
-        runtimePolicy,
-      });
-      const providerThread = yield* runtime.ensureThread({
-        threadId,
-        modelSelection,
-        runtimePolicy,
-      });
-      const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const providerTurnId = idAllocator.derive.providerTurn({
-        driver: CursorAgentSdk.CURSOR_PROVIDER,
-        nativeTurnId: "cursor-repeat-ok-run",
-      });
-      yield* runtime.startTurn({
-        threadId,
-        providerThread,
-        modelSelection,
-        runtimePolicy,
-        appThread: {
-          id: threadId,
-          projectId: ProjectId.make("cursor-repeat-ok-project"),
-          createdBy: "user",
-          creationSource: "web",
-          title: "Cursor repeat ok",
-          providerInstanceId: instanceId,
-          modelSelection,
+  it.effect(
+    "lets a run continue past its answer after turn-ended, a tool call, a web search or a steer",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "cursor-v2-repeat-ok-",
+        });
+        const instanceId = ProviderInstanceId.make("cursor");
+        const threadId = ThreadId.make("cursor-repeat-ok-thread");
+        const modelSelection = { instanceId, model: "composer-2.5" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
-          branch: null,
-          worktreePath: null,
-          activeProviderThreadId: providerThread.id,
-          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
-          forkedFrom: null,
-          createdAt: now,
-          updatedAt: now,
-          archivedAt: null,
-          settledOverride: null,
-          settledAt: null,
-          lastVisitedAt: null,
-          deletedAt: null,
-        },
-        runId: RunId.make("cursor-repeat-ok-1"),
-        runOrdinal: 1,
-        providerTurnOrdinal: 1,
-        attemptId: RunAttemptId.make("cursor-repeat-ok-a1"),
-        rootNodeId: NodeId.make("cursor-repeat-ok-r1"),
-        message: {
-          messageId: MessageId.make("cursor-repeat-ok-m1"),
-          createdBy: "user",
-          creationSource: "web",
-          text: "hi",
-          attachments: [],
-        },
-      });
-      yield* Deferred.await(answered);
-      yield* runtime.steerTurn({
-        threadId,
-        runId: RunId.make("cursor-repeat-ok-1"),
-        providerThread,
-        providerTurnId,
-        message: {
-          messageId: MessageId.make("cursor-repeat-ok-m2"),
-          createdBy: "user",
-          creationSource: "web",
-          text: "One more thing.",
-          attachments: [],
-        },
-      });
-      const terminalEvent = yield* runtime.events.pipe(
-        Stream.filter((event) => event.type === "turn.terminal"),
-        Stream.runHead,
-      );
-      const terminal = Option.getOrThrow(terminalEvent);
-      assert.isFalse(cancelled);
-      assert.equal(terminal.status, "completed");
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+          cwd: workspace,
+        });
+        let cancelled = false;
+        const answered = yield* Deferred.make<void>();
+        const steered = yield* Deferred.make<void>();
+        const adapter = yield* makeCursorAdapterV2({
+          instanceId,
+          settings: yield* decodeCursorSettings({}),
+          environment: { HOME: workspace },
+        }).pipe(
+          Effect.provideService(CursorAgentSdk.CursorAgentSdkRunner, {
+            assertComplete: Effect.void,
+            open: () =>
+              Effect.succeed({
+                agentId: "native-cursor-repeat-ok",
+                listMessages: Effect.succeed([]),
+                close: Effect.void,
+                send: (input) => {
+                  let stepId = 0;
+                  const emitDelta = (update: InteractionUpdate) =>
+                    (input.onDelta?.(update) ?? Effect.void).pipe(Effect.orDie);
+                  const answerTwice = Effect.gen(function* () {
+                    for (let pass = 0; pass < 2; pass++) {
+                      yield* emitDelta({ type: "step-started", stepId });
+                      yield* emitDelta({ type: "text-delta", text: "The work is done." });
+                      yield* emitDelta({
+                        type: "step-completed",
+                        stepId: stepId++,
+                        stepDurationMs: 1,
+                      });
+                    }
+                  });
+                  const call = {
+                    callId: "read",
+                    modelCallId: "model-call",
+                    toolCall: { type: "read" as const, args: { path: "a.ts" } },
+                  };
+                  return Effect.succeed({
+                    agentId: "native-cursor-repeat-ok",
+                    runId: "cursor-repeat-ok-run",
+                    wait: Effect.gen(function* () {
+                      // Cursor runs web search and fetch on its side: it lists the requests but sends
+                      // no tool-call updates for them.
+                      for (const callCount of [8, 8, 0]) {
+                        yield* emitDelta({ type: "step-started", stepId });
+                        yield* emitDelta({ type: "text-delta", text: "Checking sources." });
+                        yield* emitDelta({ type: "tool-requests-listed", callCount });
+                        yield* emitDelta({
+                          type: "step-completed",
+                          stepId: stepId++,
+                          stepDurationMs: 1,
+                        });
+                      }
+                      yield* emitDelta({ type: "turn-ended" });
+                      yield* answerTwice;
+                      yield* emitDelta({ type: "turn-ended" });
+                      yield* answerTwice;
+                      yield* emitDelta({ type: "tool-call-started", ...call });
+                      yield* emitDelta({ type: "tool-call-completed", ...call });
+                      yield* answerTwice;
+                      yield* Deferred.succeed(answered, undefined);
+                      yield* Deferred.await(steered);
+                      yield* answerTwice;
+                      yield* emitDelta({ type: "turn-ended" });
+                      return {
+                        id: "cursor-repeat-ok-run",
+                        requestId: "req-ok",
+                        status: "finished" as const,
+                        model: { id: "composer-2.5" },
+                        durationMs: 1,
+                      };
+                    }),
+                    steer: () =>
+                      Deferred.succeed(steered, undefined).pipe(
+                        Effect.as("complete_delivered" as const),
+                      ),
+                    cancel: Effect.sync(() => {
+                      cancelled = true;
+                    }),
+                  });
+                },
+              }),
+          }),
+          Effect.provide(TestProviderHost.layer({ cwd: workspace })),
+        );
+        const now = yield* DateTime.now;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("cursor-repeat-ok-session"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const providerTurnId = idAllocator.derive.providerTurn({
+          driver: CursorAgentSdk.CURSOR_PROVIDER,
+          nativeTurnId: "cursor-repeat-ok-run",
+        });
+        yield* runtime.startTurn({
+          threadId,
+          providerThread,
+          modelSelection,
+          runtimePolicy,
+          appThread: {
+            id: threadId,
+            projectId: ProjectId.make("cursor-repeat-ok-project"),
+            createdBy: "user",
+            creationSource: "web",
+            title: "Cursor repeat ok",
+            providerInstanceId: instanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: providerThread.id,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+          runId: RunId.make("cursor-repeat-ok-1"),
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: RunAttemptId.make("cursor-repeat-ok-a1"),
+          rootNodeId: NodeId.make("cursor-repeat-ok-r1"),
+          message: {
+            messageId: MessageId.make("cursor-repeat-ok-m1"),
+            createdBy: "user",
+            creationSource: "web",
+            text: "hi",
+            attachments: [],
+          },
+        });
+        yield* Deferred.await(answered);
+        yield* runtime.steerTurn({
+          threadId,
+          runId: RunId.make("cursor-repeat-ok-1"),
+          providerThread,
+          providerTurnId,
+          message: {
+            messageId: MessageId.make("cursor-repeat-ok-m2"),
+            createdBy: "user",
+            creationSource: "web",
+            text: "One more thing.",
+            attachments: [],
+          },
+        });
+        const terminalEvent = yield* runtime.events.pipe(
+          Stream.filter((event) => event.type === "turn.terminal"),
+          Stream.runHead,
+        );
+        const terminal = Option.getOrThrow(terminalEvent);
+        assert.isFalse(cancelled);
+        assert.equal(terminal.status, "completed");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+        ),
       ),
-    ),
   );
 });

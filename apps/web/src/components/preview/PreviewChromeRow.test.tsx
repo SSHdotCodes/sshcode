@@ -10,9 +10,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("opens the address once Enter no longer only picks a word in an input method", async () => {
-  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  const onSubmit = vi.fn();
+async function focusAddress(onSubmit: (url: string) => boolean) {
   const container = document.body.appendChild(document.createElement("div"));
   const root = createRoot(container);
   await act(() =>
@@ -32,6 +30,13 @@ it("opens the address once Enter no longer only picks a word in an input method"
   );
   const field = container.querySelector<HTMLInputElement>("[data-preview-url-input]")!;
   await act(() => field.focus());
+  return { root, field };
+}
+
+it("opens the address once Enter no longer only picks a word in an input method", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const onSubmit = vi.fn(() => true);
+  const { root, field } = await focusAddress(onSubmit);
   const press = (init: KeyboardEventInit) =>
     act(() => field.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, ...init })));
 
@@ -42,5 +47,30 @@ it("opens the address once Enter no longer only picks a word in an input method"
 
   await press({ key: "Enter" });
   expect(onSubmit).toHaveBeenCalledExactlyOnceWith("https://example.com/");
+  await act(() => root.unmount());
+});
+
+it("keeps a rejected address focused for correction until the browser accepts it", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const onSubmit = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+  const { root, field } = await focusAddress(onSubmit);
+  const enter = async (address: string) => {
+    await act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        field,
+        address,
+      );
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(() => {
+      field.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Enter" }));
+    });
+  };
+  await enter("htps://river.example/data");
+  expect(field.value).toBe("htps://river.example/data");
+  expect(document.activeElement).toBe(field);
+  await enter("https://river.example/data");
+  expect(onSubmit).toHaveBeenLastCalledWith("https://river.example/data");
+  expect(document.activeElement).not.toBe(field);
   await act(() => root.unmount());
 });

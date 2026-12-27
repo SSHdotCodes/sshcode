@@ -135,6 +135,18 @@ function makeRecentIds(max: number) {
 const formatNullable = (time: DateTime.Utc | null) =>
   time === null ? null : DateTime.formatIso(time);
 
+// SQLite can leave unchanged overflow pages alone when a record stays the same size.
+// Give a growing reply room for more text with spaces after its closing brace. JSON
+// readers ignore them. Only the two live projection rows get this room. The event log
+// and finished reply always keep the original encoding.
+const REPLY_BLOCK_BYTES = 4_096;
+function growingReply(json: string) {
+  if (json.length < 8_192) return json;
+  const bytes = Buffer.byteLength(json);
+  const room = Math.ceil(bytes / REPLY_BLOCK_BYTES) * REPLY_BLOCK_BYTES - bytes;
+  return json.padEnd(json.length + room);
+}
+
 export function makeStreamedRowStore() {
   // These only say which statement to try first, so an entry left by a rollback costs one
   // statement and nothing else.
@@ -192,7 +204,9 @@ export function makeStreamedRowStore() {
     db: NodeSqliteClient.DirectSql,
     message: OrchestrationV2ConversationMessage,
   ) => {
-    const payloadJson = takeEncodedPayload(message) ?? encodeMessage(message);
+    const encoded = takeEncodedPayload(message) ?? encodeMessage(message);
+    const payloadJson =
+      message.streaming && message.role === "assistant" ? growingReply(encoded) : encoded;
     const streaming = message.streaming ? 1 : 0;
     const createdAt = DateTime.formatIso(message.createdAt);
     const updatedAt = DateTime.formatIso(message.updatedAt);
@@ -228,7 +242,9 @@ export function makeStreamedRowStore() {
   };
 
   const storeTurnItem = (db: NodeSqliteClient.DirectSql, item: OrchestrationV2TurnItem) => {
-    const payloadJson = takeEncodedPayload(item) ?? encodeTurnItem(item);
+    const encoded = takeEncodedPayload(item) ?? encodeTurnItem(item);
+    const payloadJson =
+      item.type === "assistant_message" && item.streaming ? growingReply(encoded) : encoded;
     // The pending-work index follows display activity. The JSON keeps
     // the original completion for orchestration and notification consumers.
     const status =

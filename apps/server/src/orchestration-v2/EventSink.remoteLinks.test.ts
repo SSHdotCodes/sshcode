@@ -261,5 +261,15 @@ it.effect("what a linked chat was told is noted again when its message is sent o
         key,
       );
     }
+    // Both this delivery and the next one are dropped before the agent reads them.
+    const delivery = {
+      threadId: thread.id,
+      messageId: MessageId.make("resent"),
+      receipts: [{ linkId, key: "new title" }],
+    };
+    yield* sink.returnThreadLink(delivery);
+    yield* sink.acknowledgeThreadLink(delivery);
+    yield* sink.returnThreadLink(delivery);
+    assert.isUndefined((yield* sink.readLinkThread(thread.id))?.threadLinks?.[0]?.awarenessReceipt);
   }).pipe(Effect.provide(layerTest)),
 );

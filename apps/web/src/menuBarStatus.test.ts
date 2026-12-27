@@ -36,6 +36,20 @@ describe("menuBarChats", () => {
     visits: {},
   };
 
+  it("updates the menu without reading the titles of idle chats", () => {
+    let reads = 0;
+    const idle = {
+      ...make("idle", {}),
+      get title() {
+        reads++;
+        return "Idle";
+      },
+    };
+    const working = make("working", { runtime: runtime("running", "2026-10-26T01:59:00.000Z") });
+    expect(menuBarChats([idle, working], options).map((chat) => chat.title)).toEqual(["working"]);
+    expect(reads).toBe(0);
+  });
+
   it("needs you for the same chats as the sidebar, failures nobody opened included", () => {
     const threads = [
       make("idle", {}),
@@ -72,6 +86,17 @@ describe("menuBarChats", () => {
     const visits = { [`${failed.environmentId}:${failed.id}`]: "2026-10-26T01:10:00.000Z" };
     expect(menuBarChats([failed], { ...options, visits })).toEqual([]);
     expect(menuBarChats([failed], { ...options, isHidden: () => true })).toEqual([]);
+  });
+
+  it("keeps requests when an older computer no longer tracks a cached snooze", () => {
+    const request = make("question", {
+      hasPendingUserInput: true,
+      snoozedUntil: "2026-10-27T01:00:00.000Z",
+    });
+    expect(menuBarChats([request], { ...options, snoozes: () => false })).toMatchObject([
+      { threadId: request.id, needsYou: true },
+    ]);
+    expect(menuBarChats([request], { ...options, snoozes: () => true })).toEqual([]);
   });
 });
 

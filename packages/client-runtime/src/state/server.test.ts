@@ -30,6 +30,7 @@ import {
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { CONNECTION_DROPPED_MESSAGE } from "../errors/plainFailure.ts";
 import * as Persistence from "../platform/persistence.ts";
+import { savedDigest } from "../platform/savedDigest.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import {
@@ -745,6 +746,98 @@ describe("server state projection", () => {
     }),
   );
 
+  it.effect("asks for the welcome again after the server refused it", () =>
+    Effect.gen(function* () {
+      const welcome = {
+        environment: {} as ServerLifecycleWelcomePayload["environment"],
+        cwd: "/project",
+        projectName: "project",
+      } as ServerLifecycleWelcomePayload;
+      const refused = yield* Deferred.make<void>();
+      const refusedOnce = {
+        [WS_METHODS.subscribeServerLifecycle]: () =>
+          Stream.unwrap(
+            Effect.map(Deferred.succeed(refused, undefined), (first) =>
+              first
+                ? Stream.fail(new Error("Refused."))
+                : Stream.concat(Stream.make({ type: "welcome", payload: welcome }), Stream.never),
+            ),
+          ),
+      } as unknown as WsRpcProtocolClient;
+      const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+        target: TARGET,
+        state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
+        session: yield* SubscriptionRef.make(Option.some(session(refusedOnce))),
+        prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+        connect: Effect.void,
+        disconnect: Effect.void,
+        retryNow: Effect.void,
+      } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+      const state = yield* makeEnvironmentServerWelcomeState().pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+      );
+      const answered = yield* SubscriptionRef.changes(state).pipe(
+        Stream.map(resolveServerWelcomeState),
+        Stream.filter((value) => value !== null),
+        Stream.runHead,
+        Effect.forkChild,
+      );
+      yield* Deferred.await(refused);
+      yield* TestClock.adjust("5 seconds");
+      expect(Option.getOrNull(yield* Fiber.join(answered))).toBe(welcome);
+    }),
+  );
+
+  it.effect("ends the notice about old chats when a restart finished them silently", () =>
+    Effect.gen(function* () {
+      const migration = { status: "running", totalThreadCount: 3 } as const;
+      const clientOf = (cwd: string, events: ReadonlyArray<unknown>) =>
+        session({
+          [WS_METHODS.subscribeServerLifecycle]: () =>
+            Stream.concat(
+              Stream.fromIterable([...events, { type: "welcome", payload: { cwd } }]),
+              Stream.never,
+            ),
+        } as unknown as WsRpcProtocolClient);
+      const ready = { type: "ready", payload: {} };
+      const moving = { type: "legacyThreadMigration", payload: migration };
+      const supervisorSession = yield* SubscriptionRef.make(
+        Option.some(clientOf("first", [moving, ready])),
+      );
+      const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+        target: TARGET,
+        state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
+        session: supervisorSession,
+        prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+        connect: Effect.void,
+        disconnect: Effect.void,
+        retryNow: Effect.void,
+      } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+      const state = yield* makeEnvironmentServerWelcomeState().pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+      );
+      /** What it says once everything that connection sent has arrived. */
+      const noticeAfter = (cwd: string) =>
+        SubscriptionRef.changes(state).pipe(
+          Stream.filter((next) => resolveServerWelcomeState(next)?.cwd === cwd),
+          Stream.runHead,
+          Effect.map((next) => Option.getOrNull(Option.getOrThrow(next).legacyThreadMigration)),
+        );
+      expect(yield* noticeAfter("first")).toBe(migration);
+      // Only the connection changed: it goes on.
+      yield* SubscriptionRef.set(
+        supervisorSession,
+        Option.some(clientOf("second", [moving, ready])),
+      );
+      expect(yield* noticeAfter("second")).toBe(migration);
+      // The server restarted, and had nothing left to move once it was ready.
+      yield* SubscriptionRef.set(supervisorSession, Option.some(clientOf("starting", [])));
+      expect(yield* noticeAfter("starting")).toBe(migration);
+      yield* SubscriptionRef.set(supervisorSession, Option.some(clientOf("restarted", [ready])));
+      expect(yield* noticeAfter("restarted")).toBeNull();
+    }),
+  );
+
   it("prefers an active session config over cache until a live event arrives", () => {
     const config = (source: string, serverVersion: string) =>
       ({
@@ -791,7 +884,7 @@ describe("server state projection", () => {
 
   it.effect("throttles server configuration writes and flushes pending changes", () =>
     Effect.gen(function* () {
-      const events = yield* Queue.unbounded<ServerConfigStreamEvent>();
+      const events = yield* Queue.unbounded<ServerConfigStreamEvent & { configDigest?: string }>();
       const client = {
         [WS_METHODS.subscribeServerConfig]: () => Stream.fromQueue(events),
       } as unknown as WsRpcProtocolClient;
@@ -806,6 +899,8 @@ describe("server state projection", () => {
       } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
       const savedConfigs = yield* Queue.unbounded<ServerConfig>();
       let failNext = false;
+      const written: Array<[string, string | undefined]> = [];
+      let cursor = savedDigest("arrived-later");
       const cache = Persistence.EnvironmentCacheStore.of({
         loadShell: () => Effect.succeed(Option.none()),
         saveShell: () => Effect.void,
@@ -813,16 +908,20 @@ describe("server state projection", () => {
         saveThread: () => Effect.void,
         removeThread: () => Effect.void,
         loadServerConfig: () => Effect.succeed(Option.some(CONFIG)),
-        saveServerConfig: (_environmentId, config) => {
-          if (!failNext) return Queue.offer(savedConfigs, config);
-          failNext = false;
-          return Effect.fail(
-            new Persistence.ConnectionPersistenceError({
-              operation: "save-server-config",
-              message: "busy",
-            }),
-          );
-        },
+        saveServerConfig: (_environmentId, config, digest?: string) =>
+          Effect.suspend(() => {
+            if (!failNext) {
+              written.push([config.cwd, digest]);
+              return Queue.offer(savedConfigs, config);
+            }
+            failNext = false;
+            return Effect.fail(
+              new Persistence.ConnectionPersistenceError({
+                operation: "save-server-config",
+                message: "busy",
+              }),
+            );
+          }),
         loadVcsRefs: () => Effect.succeed(Option.none()),
         saveVcsRefs: () => Effect.void,
         removeVcsRefs: () => Effect.void,
@@ -837,18 +936,33 @@ describe("server state projection", () => {
       }).pipe(
         Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
         Effect.provideService(Persistence.EnvironmentCacheStore, cache),
+        Effect.provideService(Persistence.BootSyncCursorStore, {
+          readSync: () => ({ serverConfigDigest: cursor }),
+          save: (_, patch) =>
+            Effect.sync(() => {
+              cursor = patch.serverConfigDigest ?? cursor;
+            }),
+        }),
         Effect.provideService(Scope.Scope, scope),
       );
       const sendConfig = Effect.fn(function* (cwd: string) {
-        yield* Queue.offer(events, { version: 1, type: "snapshot", config: { ...CONFIG, cwd } });
+        yield* Queue.offer(events, {
+          version: 1,
+          type: "snapshot",
+          config: { ...CONFIG, cwd },
+          configDigest: cwd,
+        });
         yield* SubscriptionRef.changes(state).pipe(
           Stream.filter((value) => Option.isSome(value) && value.value.config.cwd === cwd),
           Stream.runHead,
         );
       });
+      // The socket has moved ahead of the event being projected. Only that event's digest belongs to it.
       yield* sendConfig("/first");
+      expect(cursor).toBe("");
       yield* TestClock.adjust("500 millis");
       expect((yield* Queue.take(savedConfigs)).cwd).toBe("/first");
+      expect(cursor).toBe(savedDigest("/first"));
       for (let index = 1; index <= 9; index++) {
         yield* sendConfig(`/repo-${index}`);
         yield* TestClock.adjust("1 second");
@@ -911,6 +1025,9 @@ describe("server state projection", () => {
       yield* Scope.close(scope, Exit.void);
       expect((yield* Queue.take(savedConfigs)).cwd).toBe("/final");
       expect(yield* Queue.poll(savedConfigs)).toEqual(Option.none());
+      expect(written).toEqual(
+        ["/first", "/repo-9", "/pending", "/final"].map((cwd) => [cwd, savedDigest(cwd)]),
+      );
     }),
   );
 

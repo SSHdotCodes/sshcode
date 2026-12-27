@@ -31,6 +31,7 @@ import { commandProgramName } from "./commandLabel.ts";
 
 import {
   summarizeT3ToolCalls,
+  t3ToolOutcomeLabel,
   t3ToolResultIndicatesFailure,
   type T3ToolSummaryCall,
 } from "@t3tools/client-runtime/t3ToolSummary";
@@ -171,6 +172,7 @@ function resolveT3McpToolPresentation(
   status: string | undefined,
   data?: unknown,
   parameters?: unknown,
+  output?: unknown,
 ) {
   if (!definition) return null;
   const [action, running, completed, detail] = definition.labels;
@@ -203,21 +205,33 @@ function resolveT3McpToolPresentation(
     asRecord(payload?.input) ??
     asRecord(payload?.rawInput);
   const urlTarget = typeof input?.url === "string" ? parseChangeRequestUrl(input.url) : null;
-  const number = urlTarget?.number ?? input?.number;
+  const rawNumber = urlTarget?.number ?? input?.number;
+  const pullRequestNumber =
+    actionKind !== undefined &&
+    actionKind !== "list-prs" &&
+    typeof rawNumber === "number" &&
+    Number.isSafeInteger(rawNumber) &&
+    rawNumber > 0
+      ? rawNumber
+      : undefined;
   const target =
     definition.summaryAction === "x-post-read" && typeof input?.url === "string"
       ? input.url
       : definition.summaryAction === "x-search" && typeof input?.query === "string"
         ? `X: ${input.query}`
-        : actionKind !== undefined &&
-            actionKind !== "list-prs" &&
-            typeof number === "number" &&
-            Number.isSafeInteger(number) &&
-            number > 0
-          ? `PR #${number}`
+        : pullRequestNumber !== undefined
+          ? `PR #${pullRequestNumber}`
           : detail;
+  const outcomeLabel =
+    status === "completed" && output !== undefined
+      ? t3ToolOutcomeLabel(
+          definition.summaryAction,
+          { input, output, outcome: "completed" },
+          pullRequestNumber,
+        )
+      : undefined;
   return {
-    displayName: `${verb} ${target}`,
+    displayName: outcomeLabel ?? `${verb} ${target}`,
     icon: definition.icon,
     ...(actionKind === undefined ? {} : { action: actionKind }),
   };
@@ -353,12 +367,14 @@ export function resolveWorkEntryToolPresentation(
     workEntryToolName(entry),
     workEntryToolInput(entry),
   );
+  const output = workEntryToolOutput(entry);
   const status = entry.toolLifecycleStatus ?? fallbackStatus;
   return resolveT3McpToolPresentation(
     definition,
-    definition && t3ToolResultIndicatesFailure(workEntryToolOutput(entry)) ? "failed" : status,
+    definition && t3ToolResultIndicatesFailure(output) ? "failed" : status,
     entry.toolData,
     workEntryToolInput(entry),
+    output,
   );
 }
 

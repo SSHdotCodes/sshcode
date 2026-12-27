@@ -269,5 +269,10 @@ describe("review comment context parsing", () => {
     })!;
     expect(restoreDiffReviewCommentRange(before, fromMessage)).toEqual(at(10));
     expect(restoreDiffReviewCommentRange(lower, fromMessage)).toEqual(at(12));
+    // Edit from here can bring the comment back after the agent removed the lines above it.
+    const shorter = parse("@@ -1,1 +1,1 @@\n-ten\n+ten!\n");
+    expect(restoreDiffReviewCommentRange(shorter, fromMessage)).toEqual(at(1));
+    const gone = parse("@@ -1,1 +1,1 @@\n-ten\n+eleven\n");
+    expect(restoreDiffReviewCommentRange(gone, fromMessage)).toBeNull();
   });
 });

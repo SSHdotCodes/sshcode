@@ -44,6 +44,7 @@ export function makeSendOnce(newId: () => string, kept?: KeptSendIds, rememberMs
     if (now - (unansweredSince.get(key) ?? now) > rememberMs) unanswered.delete(key);
     const id = unanswered.get(key) ?? leaving.get(key) ?? newId();
     unanswered.delete(key);
+    unansweredSince.delete(key);
     leaving.set(key, id);
     save();
     const result = await send(id);
@@ -51,8 +52,10 @@ export function makeSendOnce(newId: () => string, kept?: KeptSendIds, rememberMs
     const waited = leaving.get(key) === id;
     if (waited) leaving.delete(key);
     if (!isUnanswered(result)) {
-      if (unanswered.get(key) === id) unanswered.delete(key);
-      unansweredSince.delete(key);
+      if (unanswered.get(key) === id) {
+        unanswered.delete(key);
+        unansweredSince.delete(key);
+      }
     } else if (waited) {
       unanswered.set(key, id);
       unansweredSince.set(key, Date.now());

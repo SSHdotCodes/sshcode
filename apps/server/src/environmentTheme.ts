@@ -284,8 +284,15 @@ const make = Effect.gen(function* () {
   const watcherScope = yield* Scope.make("sequential");
   yield* Effect.addFinalizer(() => Scope.close(watcherScope, Exit.void));
 
+  const fingerprint = readThemesDirectoryFingerprint(environmentThemesDir).pipe(
+    Effect.provideService(FileSystem.FileSystem, fs),
+  );
+  /** The directory as it was just before it was last read. */
+  let lastRead: string | undefined;
+
   const refresh = refreshSemaphore.withPermits(1)(
     Effect.gen(function* () {
+      lastRead = yield* fingerprint;
       const themes = yield* readPublishedThemes(environmentThemesDir).pipe(
         Effect.provideService(FileSystem.FileSystem, fs),
       );
@@ -310,18 +317,10 @@ const make = Effect.gen(function* () {
     .makeDirectory(environmentThemesDir, { recursive: true })
     .pipe(Effect.ignoreCause({ log: true }));
 
-  const fingerprint = readThemesDirectoryFingerprint(environmentThemesDir).pipe(
-    Effect.provideService(FileSystem.FileSystem, fs),
-  );
-
   // Debounced for the same reason settings watching is: a theme script emits
   // several events per save and `fs.watch` can fire before the content is
   // flushed. Every event triggers a full re-read, so no event needs filtering.
   const watchEvents = fs.watch(environmentThemesDir).pipe(Stream.debounce(Duration.millis(100)));
-
-  // The fingerprint baseline is captured before the service can be used, so a
-  // change that lands before the polling fiber starts still reads as a change.
-  const initialFingerprint = yield* fingerprint;
 
   // Seeds the dedupe so a watch event that reports no actual change (a touch,
   // a rewrite with identical contents) does not retint every client.
@@ -350,13 +349,10 @@ const make = Effect.gen(function* () {
       }),
   );
   yield* Effect.gen(function* () {
-    let previous = initialFingerprint;
     while (true) {
       yield* followed.await;
       yield* Effect.sleep(RECONCILE_INTERVAL);
-      const current = yield* fingerprint;
-      if (current === previous) continue;
-      previous = current;
+      if ((yield* fingerprint) === lastRead) continue;
       yield* refresh.pipe(Effect.ignoreCause({ log: true }));
     }
   }).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(watcherScope), Effect.asVoid);

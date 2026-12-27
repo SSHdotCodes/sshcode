@@ -66,9 +66,28 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
     prompts += 1;
     prompt = id;
     if (prompts === 2) {
+      if (process.argv[3] === "reuse") {
+        update({
+          sessionUpdate: "tool_call",
+          toolCallId,
+          kind: "other",
+          title: "Search",
+          status: "pending",
+        });
+        update({
+          sessionUpdate: "tool_call_update",
+          toolCallId,
+          status: "failed",
+          content: text("Search failed."),
+        });
+      }
       say(`Mode ${modes.currentModeId}.`);
       send({ id, result: { stopReason: "end_turn" } });
       continue;
+    }
+    if (modes.currentModeId !== "plan") {
+      modes.currentModeId = "plan";
+      update({ sessionUpdate: "current_mode_update", currentModeId: "plan" });
     }
     update({
       sessionUpdate: "tool_call",

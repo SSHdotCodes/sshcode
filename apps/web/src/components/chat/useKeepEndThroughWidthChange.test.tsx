@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
-import { act, createRef, useState } from "react";
+import { Activity, act, createRef, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
-import { useKeepEndThroughWidthChange } from "./useKeepEndThroughWidthChange";
+import {
+  useKeepEndThroughWidthChange,
+  useKeepEndWhenWorkEnds,
+} from "./useKeepEndThroughWidthChange";
 
 // The real list with two long answers, in a page whose sizes, animation frames and scroll events
 // the test hands out in a browser's order: scroll events, then frames, then new sizes.
@@ -75,9 +78,18 @@ async function runFrames(count: number) {
   }
 }
 
-function Chat({ following, keepsEnd }: { following: boolean; keepsEnd: boolean }) {
+function Chat({
+  following,
+  keepsEnd,
+  working = false,
+}: {
+  following: boolean;
+  keepsEnd: boolean;
+  working?: boolean;
+}) {
   const [viewport, setViewport] = useState<HTMLElement | null>(null);
   useKeepEndThroughWidthChange({ viewport, listRef: list, following: keepsEnd });
+  useKeepEndWhenWorkEnds({ listRef: list, following: keepsEnd, working });
   return (
     <div ref={setViewport}>
       <LegendList
@@ -193,4 +205,52 @@ it("leaves a chat alone that does not follow its end", async () => {
   const scrollToEnd = vi.spyOn(list.current!, "scrollToEnd");
   await narrow();
   expect(scrollToEnd).not.toHaveBeenCalled();
+});
+
+it("pins the native scroller before the first paint at the new width", async () => {
+  await open({ following: true, keepsEnd: true });
+  width = NARROW;
+  await deliverSizes();
+  expect(gap()).toBe(0);
+  await runFrames(30);
+  expect(gap()).toBe(0);
+});
+
+it("remembers the width of a sleeping chat that reopens in split view", async () => {
+  const render = (mode: "visible" | "hidden") =>
+    act(async () =>
+      root.render(
+        <Activity mode={mode}>
+          <Chat following keepsEnd />
+        </Activity>,
+      ),
+    );
+  await render("visible");
+  await deliverSizes();
+  await runFrames(20);
+  expect(gap()).toBe(0);
+  await render("hidden");
+  width = NARROW;
+  await render("visible");
+  await deliverSizes();
+  expect(gap()).toBe(0);
+  await runFrames(30);
+  expect(gap()).toBe(0);
+});
+
+it.each([
+  { chat: "that follows its end", keepsEnd: true },
+  { chat: "that was scrolled up", keepsEnd: false },
+])("when a fast answer ends far below the view, a chat $chat", async ({ keepsEnd }) => {
+  await act(async () => root.render(<Chat following={false} keepsEnd={keepsEnd} working />));
+  await deliverSizes();
+  await runFrames(20);
+  // Where a smooth scroll is when the answer outran it.
+  scroller().scrollTo({ top: scroller().scrollTop - 5 * SCREEN });
+  await runFrames(5);
+  expect(gap()).toBe(5 * SCREEN);
+  await act(async () => root.render(<Chat following={keepsEnd} keepsEnd={keepsEnd} />));
+  await runFrames(20);
+  expect(gap()).toBe(keepsEnd ? 0 : 5 * SCREEN);
+  expect(frames.size).toBe(0);
 });

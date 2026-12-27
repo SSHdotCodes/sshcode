@@ -17,6 +17,7 @@ import {
   useScopedSettingsMixed,
   useUpdateScopedSettings,
 } from "./useScopedSettings";
+import { useScopedWriterSwitch } from "./useScopedWriterSwitch";
 import { useScopedModelDisabledReason } from "./useScopedModelAvailability";
 import { useSettingsScope } from "./SettingsScopeContext";
 import {
@@ -59,8 +60,7 @@ const MODE_OPTIONS: Record<SourceControlWritingStyleMode, { label: string; descr
     },
     custom: {
       label: "Custom instructions",
-      description:
-        "Use your instructions for change descriptions and change requests in every project.",
+      description: "Use your instructions for change descriptions and change requests.",
     },
   };
 
@@ -149,7 +149,17 @@ export function SourceControlWritingSettingsSection() {
     activeSelection.instanceId,
     activeSelection.model,
   );
-  const writerModelDisabledReason = useScopedModelDisabledReason(settings, instanceEntries);
+  const writerModelDisabledReason = useScopedModelDisabledReason(instanceEntries);
+  const reviewSwitch = useScopedWriterSwitch(
+    "reviewGuideModelSelection",
+    "Review guide model not saved",
+    writerModelDisabledReason,
+  );
+  const writerSwitch = useScopedWriterSwitch(
+    "sourceControlWriterModelSelection",
+    "Source control writer model not saved",
+    writerModelDisabledReason,
+  );
   const writerInstanceEntry = instanceEntries.find(
     (entry) => entry.instanceId === activeSelection.instanceId,
   );
@@ -379,13 +389,13 @@ export function SourceControlWritingSettingsSection() {
                       });
                       return;
                     }
-                    updateSettings({
+                    updateSettings((current) => ({
                       sourceControlWriterModelSelection: pickModelSelection(
-                        mixedWriterModel ? null : activeSelection,
+                        current.sourceControlWriterModelSelection,
                         instanceId,
                         model,
                       ),
-                    });
+                    }));
                   }}
                 />
               ) : null}
@@ -417,35 +427,8 @@ export function SourceControlWritingSettingsSection() {
                 />
               ) : null}
               <Switch
-                mixed={mixedWriterModel}
-                checked={mixedWriterModel ? false : usesDedicatedModel}
+                {...writerSwitch}
                 disabled={!usesDedicatedModel && !canEnableDedicatedModel}
-                onCheckedChange={(checked) => {
-                  if (!checked) {
-                    updateSettings({ sourceControlWriterModelSelection: null });
-                    return;
-                  }
-                  // Every selected target gets this model, so it must run on all of them.
-                  const reason = writerModelDisabledReason(
-                    defaultModelSelection.instanceId,
-                    defaultModelSelection.model,
-                  );
-                  if (reason) {
-                    toastManager.add({
-                      type: "error",
-                      title: "Source control writer model not saved",
-                      description: reason,
-                    });
-                    return;
-                  }
-                  updateSettings({
-                    sourceControlWriterModelSelection: createModelSelection(
-                      defaultModelSelection.instanceId,
-                      defaultModelSelection.model,
-                      defaultModelSelection.options,
-                    ),
-                  });
-                }}
                 aria-label="Use a separate source control writer model"
               />
             </div>
@@ -506,13 +489,13 @@ export function SourceControlWritingSettingsSection() {
                           });
                           return;
                         }
-                        updateSettings({
+                        updateSettings((current) => ({
                           reviewGuideModelSelection: pickModelSelection(
-                            mixedReviewGuideModel ? null : reviewGuideSelection,
+                            current.reviewGuideModelSelection,
                             instanceId,
                             model,
                           ),
-                        });
+                        }));
                       }}
                     />
                   ) : null}
@@ -544,35 +527,8 @@ export function SourceControlWritingSettingsSection() {
                     />
                   ) : null}
                   <Switch
-                    mixed={mixedReviewGuideModel}
-                    checked={mixedReviewGuideModel ? false : usesReviewGuideModel}
+                    {...reviewSwitch}
                     disabled={!usesReviewGuideModel && !canEnableDedicatedModel}
-                    onCheckedChange={(checked) => {
-                      if (!checked) {
-                        updateSettings({ reviewGuideModelSelection: null });
-                        return;
-                      }
-                      // Every selected target gets this model, so it must run on all of them.
-                      const reason = writerModelDisabledReason(
-                        activeSelection.instanceId,
-                        activeSelection.model,
-                      );
-                      if (reason) {
-                        toastManager.add({
-                          type: "error",
-                          title: "Review guide model not saved",
-                          description: reason,
-                        });
-                        return;
-                      }
-                      updateSettings({
-                        reviewGuideModelSelection: createModelSelection(
-                          activeSelection.instanceId,
-                          activeSelection.model,
-                          activeSelection.options,
-                        ),
-                      });
-                    }}
                     aria-label="Use a separate review guide model"
                   />
                 </div>

@@ -1,4 +1,9 @@
 import { testThreadLink } from "../../McpToolAccess.testkit.ts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import * as ServerSecretStore from "../../../auth/ServerSecretStore.ts";
+import * as ServerConfig from "../../../config.ts";
+import * as SqlitePersistence from "../../../persistence/Sqlite.ts";
 import * as Project from "../../../project/ProjectService.ts";
 import { expect, it } from "@effect/vitest";
 import {
@@ -286,6 +291,7 @@ it.effect("restricts preferences and server lists for linked chats", () =>
                 Layer.mock(Project.ProjectService)({}),
                 layerEnvironment,
                 Layer.mock(Settings.ServerSettingsService)({
+                  checkForFileChanges: Effect.void,
                   getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
                   updateSettings: () =>
                     Ref.update(updates, (count) => count + 1).pipe(
@@ -307,4 +313,60 @@ it.effect("restricts preferences and server lists for linked chats", () =>
     });
     expect(yield* Ref.get(updates)).toBe(1);
   }),
+);
+
+it.effect(
+  "an agent reading preferences or MCP servers gets the latest edit with no window open",
+  () =>
+    Effect.gen(function* () {
+      const settings = yield* Settings.ServerSettingsService;
+      const config = yield* ServerConfig.ServerConfig;
+      const write = (value: object) =>
+        writeFileStringAtomically({
+          filePath: config.settingsPath,
+          contents: JSON.stringify(value),
+        });
+      yield* write({ newWorktreesStartFromOrigin: false });
+      yield* settings.start;
+      yield* write({ newWorktreesStartFromOrigin: true });
+      const preferences = yield* (yield* EnvironmentToolkit)
+        .handle("t3_environment_read", {})
+        .pipe(Stream.unwrap, Stream.runCollect);
+      expect(preferences.at(-1)?.result).toMatchObject({
+        preferences: { newWorktreesStartFromOrigin: true },
+      });
+      yield* write({ mcpServers: { docs: { command: "fixture" } } });
+      const servers = yield* (yield* McpServerManagementToolkit)
+        .handle("t3_mcp_servers_read", {})
+        .pipe(Stream.unwrap, Stream.runCollect);
+      expect(servers.at(-1)?.result).toMatchObject({ servers: { docs: { command: "fixture" } } });
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          McpToolAccess.HandlersLayer.layer(EnvironmentHandlers.layer),
+          McpToolAccess.HandlersLayer.layer(EnvironmentHandlers.layerMcpServers),
+        ).pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(
+              ThreadCommandExecutor.layer,
+              Layer.succeed(McpInvocationContext.McpInvocationContext, caller),
+              Layer.mock(ThreadManagement.ThreadManagementService)({
+                getThreadShell: (id) => Effect.succeed(liveThreadShell(id)),
+                mayHaveThreadLink: () => Effect.succeed(false),
+              }),
+              Layer.mock(Project.ProjectService)({}),
+              layerEnvironment,
+              Settings.layer.pipe(
+                Layer.provide(ServerSecretStore.layer),
+                Layer.provide(SqlitePersistence.layerMemory),
+                Layer.provideMerge(
+                  ServerConfig.layerTest(process.cwd(), { prefix: "mcp-settings-" }),
+                ),
+              ),
+            ),
+          ),
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
 );

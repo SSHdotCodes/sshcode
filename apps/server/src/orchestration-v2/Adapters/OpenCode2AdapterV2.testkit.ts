@@ -68,6 +68,8 @@ const operationOf = (
   if (method === "POST" && path === "/api/session") return { type: "session.create", input: body };
   if (method === "GET" && path === "/api/session/active") return { type: "session.active" };
   if (method === "GET" && path === "/api/command") return { type: "command.list", input: query };
+  if (path.startsWith("/api/rpc/"))
+    return { type: "rpc.call", input: { path, ...(body as object) } };
   if (method === "GET" && path === "/api/mcp") return { type: "mcp.list", input: query };
   if (method === "GET" && path === "/api/plugin") return { type: "plugin.list", input: query };
   const mcp = /^\/api\/experimental\/mcp\/([^/]+)$/.exec(path);
@@ -76,6 +78,10 @@ const operationOf = (
   }
   if (mcp !== null && method === "DELETE") {
     return { type: "mcp.remove", input: { server: mcp[1], ...query } };
+  }
+  const connect = /^\/api\/experimental\/mcp\/([^/]+)\/connect$/.exec(path);
+  if (connect !== null && method === "POST") {
+    return { type: "mcp.connect", input: { server: connect[1], ...query } };
   }
   const entry = /^\/api\/experimental\/session\/([^/]+)\/instructions\/entries\/([^/]+)$/.exec(
     path,
@@ -257,6 +263,7 @@ export const replayServer = (
       version: transcript.version,
       ...(options?.processExit && !options.external ? { processExit: options.processExit } : {}),
       external: options?.external ?? false,
+      environment: {},
     };
     const borrowers = options?.borrowers;
     return OpenCode2Server.OpenCode2Server.of({

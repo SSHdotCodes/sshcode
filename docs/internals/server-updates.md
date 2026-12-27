@@ -84,7 +84,8 @@ Continuation effects wait for activation; a slow provider must not delay the ser
 readiness or the launcher's commit boundary. Until the continuation is sent or
 declined, nothing else may start in its thread: a wake, returned steer, or scheduled
 message that ran first would be the newer turn, and the cut one would never go on. A
-person's new message still goes first, unless the cut turn never reached its provider. A
+person's new message still goes first, unless the cut turn never reached its provider. If
+the next restart cuts that message too, the older turn steps aside for it. A
 wake that was cut unread has no continuation; its results are offered again instead.
 A steer the provider was never handed is marked unread when its turn is cut, so the
 continuation repeats it.

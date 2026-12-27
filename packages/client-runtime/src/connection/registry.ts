@@ -505,11 +505,15 @@ export const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const environmentId = entry.target.environmentId;
           const scope = yield* Scope.fork(registryScope);
+          // Only a restarting platform backend is parked. A saved computer with a
+          // missing profile can still connect over another route or report the loss.
+          const platformOffline =
+            entry.target._tag === "BearerConnectionTarget" &&
+            Option.isNone(entry.profile) &&
+            (yield* Ref.get(platformEnvironmentIds)).has(environmentId);
           const supervisor = yield* EnvironmentSupervisor.make(entry, {
             initiallyDesired:
-              entry.enabled &&
-              entry.unsupportedReason === undefined &&
-              (entry.target._tag !== "BearerConnectionTarget" || Option.isSome(entry.profile)),
+              entry.enabled && entry.unsupportedReason === undefined && !platformOffline,
             isRemoved: () => removedScopes.has(scope),
             learnRoutes: (input) => learnRoutes({ environmentId, ...input }),
             learnIntroductions: (input) =>
@@ -1095,6 +1099,47 @@ export const make = Effect.gen(function* () {
     yield* settle("platform");
   });
 
+  const closeRemoved = Effect.fnUntraced(function* (environmentId: EnvironmentId) {
+    yield* Ref.update(persistedEnvironmentIds, (current) => {
+      const next = new Set(current);
+      next.delete(environmentId);
+      return next;
+    });
+    yield* closeServiceScope(environmentId, true);
+    // Frees its pseudo-origin label and fails requests still waiting for its session.
+    if (Option.isSome(e2e)) e2e.value.sessions.forget(environmentId);
+  });
+  const dropEntry = (environmentId: EnvironmentId) =>
+    SubscriptionRef.update(entries, (current) => {
+      const next = new Map(current);
+      next.delete(environmentId);
+      return next;
+    });
+
+  // Only the window that removed the computer changes storage. Close this window's
+  // connection under the same lock as a registration, rechecking for a newer pairing.
+  if (storage.removedElsewhere) {
+    yield* storage.removedElsewhere.pipe(
+      Stream.runForEach((environmentId) =>
+        withLeaseLock(
+          environmentId,
+          Effect.gen(function* () {
+            if (
+              (yield* Ref.get(platformEnvironmentIds)).has(environmentId) ||
+              !(yield* Ref.get(persistedEnvironmentIds)).has(environmentId)
+            )
+              return;
+            if ((yield* storage.list).some((target) => target.environmentId === environmentId))
+              return;
+            yield* closeRemoved(environmentId);
+            yield* dropEntry(environmentId);
+          }).pipe(Effect.ignore),
+        ),
+      ),
+      Effect.forkScoped({ startImmediately: true }),
+    );
+  }
+
   /** Forgets a user-saved environment. Callers hold its lease lock. */
   const removeLocked = Effect.fn("EnvironmentRegistry.removeLocked")(function* (
     environmentId: EnvironmentId,
@@ -1109,22 +1154,11 @@ export const make = Effect.gen(function* () {
 
     yield* githubRoutingPermissions.forget(environmentId);
     yield* registrations.remove(environmentId);
-    yield* Ref.update(persistedEnvironmentIds, (current) => {
-      const next = new Set(current);
-      next.delete(environmentId);
-      return next;
-    });
-    yield* closeServiceScope(environmentId, true);
-    // Frees its pseudo-origin label and fails requests still waiting for its session.
-    if (Option.isSome(e2e)) e2e.value.sessions.forget(environmentId);
+    yield* closeRemoved(environmentId);
     yield* forgetSessionMode(environmentId, { forgetKey: true, forgetPin });
     // What it vouched for leaves with it.
     yield* forgetIntroductions(introductionServices, environmentId);
-    yield* SubscriptionRef.update(entries, (current) => {
-      const next = new Map(current);
-      next.delete(environmentId);
-      return next;
-    });
+    yield* dropEntry(environmentId);
     yield* Effect.all(
       [
         cache.clear(environmentId).pipe(

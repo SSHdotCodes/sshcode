@@ -125,7 +125,7 @@ const validateCardImagePath = Effect.fn("CardToolkit.validateCardImagePath")(fun
   }
   if (decision === "shared_only_own") {
     return yield* badPath(
-      "a shared or linked chat shows images only from its workspace or its own attachments.",
+      "a linked chat shows images only from its workspace or its own attachments.",
     );
   }
 

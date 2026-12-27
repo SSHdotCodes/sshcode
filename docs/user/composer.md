@@ -75,6 +75,11 @@ again. Any other monitor ends, and the agent is told.
 A monitor that keeps printing wakes a waiting agent less and less often, with up to
 10 minutes between wakes. Ask for a wake on certain lines to hear about those sooner.
 
+On Linux with a recent systemd, a program an agent leaves running on its own, such as a dev
+server started with `nohup`, keeps running after the idle agent closes and after a server
+restart. Settle, archive, or delete the thread to end it. Pressing Stop during a later turn or
+signing out of the agent's account ends it too.
+
 Pasting 32 KiB or more of text adds that fragment as a text-file attachment so
 the agent can inspect it without filling the model context. A smaller paste also
 becomes an attachment when inserting it would exceed the message limit. On a
@@ -312,15 +317,16 @@ and use **Attach again** or remove the missing file before sending.
 
 ## Voice input on iPhone
 
-On supported iPhones with iOS 26 or later, use the composer's microphone to record,
-then confirm to transcribe. Text is inserted where your selection was when
-recording started, ready for you to review and edit before sending.
+On supported iPhones with iOS 26 or later, tap the microphone in the composer.
+Wait for recording to start before you speak. Confirm when you're done. The
+transcript replaces the text you selected or goes where your cursor was when
+you tapped the microphone. You can review it before sending.
 
 The first use may download Apple's speech model and needs a network connection.
-Later transcription works offline for that language. Recordings can be up to five
-minutes long. Canceling, leaving the screen, or an audio interruption discards the
-recording and preserves your existing draft. While recording, the screen stays
-awake; it can sleep normally once recording stops.
+Later transcription works offline for that language. After ten minutes, recording
+stops and transcription starts automatically. Canceling, putting the app in the
+background while recording, or an audio interruption discards the recording
+and preserves your existing draft. The screen stays awake while you record.
 
 Voice input records from the first connected microphone in **Settings → Microphone**.
 The list mixes kinds (built-in, other wired, other Bluetooth, CarPlay) with wired and
@@ -334,11 +340,9 @@ transcription or cancellation; only the message text is sent when you submit.
 
 ## Queued messages
 
-On web and desktop, the composer shows **Interrupt** while the agent is working and the draft is
-empty. Adding text or attachments replaces it with a steer arrow. Click it to send a message into
-the active turn, or press `Enter` on desktop. Hold `Cmd` on macOS or `Ctrl` on Windows and Linux to
-switch the button to a queue icon. Click while holding that key, or press `Cmd+Enter` or
-`Ctrl+Enter` on desktop, to queue the message for after the active turn.
+On web and desktop, [Follow-up behavior](#send-while-the-agent-is-working) determines whether
+a message queues or steers the running agent. Hold `Cmd` on macOS or `Ctrl` on Windows and
+Linux while sending to switch actions for one message.
 
 Queued messages appear above the composer. Rows show a thumbnail of any attached image alongside
 the text. Drag a row by its handle to reorder it, use the handle's arrow keys, promote the message
@@ -349,13 +353,14 @@ and **Stop everything** hold queued messages, as can a server restart. Choose
 **Send queued messages** in the queue to send them in order. You can edit,
 reorder, or remove held messages without starting them.
 
-The pencil on a queued row opens that message in the composer for editing. The original message
-stays in the queue until you save, and its row is highlighted while you edit. The message's
-attachments appear above the text with a remove control, and new images can be added the usual way.
-The checkmark saves the queued message in place; **Cancel** on its row leaves it unchanged. Whatever
-you had typed in the composer before starting the edit is restored afterwards. If the queued
-message starts or is removed while you are editing, the edit ends: changed content moves into the
-composer when it is empty, and is discarded otherwise.
+Choose the pencil on a queued message to edit its text or attachments. The original stays in
+the queue until you save. The checkmark updates the message in place. **Cancel** leaves it
+unchanged. If the same edit is open in the main window and the chat's own window, saving
+or cancelling it in either one returns both to the chat draft.
+
+After a reload, choose **Resume** above the composer to finish an unsaved edit. If the message
+already started or was removed, choose **Restore** to use your changes in a new message.
+Send or stash any current draft first. The saved copy stays until you choose **Discard**.
 
 ## Commands and skills
 
@@ -383,16 +388,18 @@ provider supports it. Web and desktop also offer compaction from the context met
 
 ## Goals
 
-With Codex and Claude, send `/goal` followed by what "done" means, for example
-`/goal all tests in packages/api pass`. The agent keeps working across turns
-until it judges the goal met. The thread shows **Goal** while it works, and a
+With Codex, Claude, Grok, OpenCode 2, Step Code, Muse Code and Qwen Code, send `/goal` followed by
+what "done" means, for example `/goal all tests in packages/api pass`. The agent keeps working across
+turns until it judges the goal met. The thread shows **Goal** while it works, and a
 row above the composer shows the goal and its progress.
 
 - `/goal` alone shows the current goal. `/goal clear` removes it.
-- Codex also supports `/goal pause` and `/goal resume`. Stopping a Codex goal
-  pauses it.
+- Codex, Grok, OpenCode, Step Code, Muse Code and Qwen Code also support `/goal pause` and
+  `/goal resume`. Stopping a Codex, OpenCode, Step Code, Muse or Qwen goal pauses it.
 - Stopping Claude ends the current turn, but the goal stays set. Claude checks it
   again at the end of your next message.
+- Stopping Grok pauses the goal until your next message. Grok 2 cannot clear a goal
+  it has not met yet; set a new one instead.
 
 ## Context in your message
 
@@ -508,8 +515,12 @@ machine to the device you are using. This is also how you open a spreadsheet, an
 or any other file without a preview. On an iPhone, following a link to such a file opens
 the share sheet; a file over 50 MB waits until you choose **Save file**.
 
-Only your own sign-in can save files. Devices paired with standard access do not see the
-option.
+In the Mac app you can also right-click a file link, a file in the Files or Changes panel, an
+attachment, or a picture and choose **Copy file**. Then paste the file itself into Finder, a
+message, or a mail. A file on another computer is fetched first.
+
+Only your own sign-in can save or copy files. Devices paired with standard access do
+not see the options.
 
 ## HTML and PDF files in the file viewer
 

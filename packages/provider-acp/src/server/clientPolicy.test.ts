@@ -218,6 +218,26 @@ describe("acpPermissionDisposition", () => {
       );
     }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it("denies file mutations in plan mode even under full-access and auto-accept-edits", () => {
+    for (const runtimeMode of [
+      "approval-required",
+      "auto-accept-edits",
+      "auto",
+      "full-access",
+    ] as const) {
+      const policy: AcpRuntimePolicy = {
+        runtimeMode,
+        interactionMode: "plan",
+        cwd: process.cwd(),
+      };
+      assert.equal(acpPermissionDisposition(policy, permissionRequest("read")), "allow");
+      assert.equal(acpPermissionDisposition(policy, permissionRequest("search")), "allow");
+      assert.equal(acpPermissionDisposition(policy, permissionRequest("edit")), "deny");
+      assert.equal(acpPermissionDisposition(policy, permissionRequest("delete")), "deny");
+      assert.equal(acpPermissionDisposition(policy, permissionRequest("move")), "deny");
+    }
+  });
 });
 
 describe("acpMcpToolApprovalElicitationDisposition", () => {

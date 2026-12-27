@@ -3,7 +3,9 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   type ChatTabsCommand,
+  CommandId,
   EnvironmentId,
+  OrchestrationV2DispatchCommandError,
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
@@ -243,6 +245,31 @@ describe("a follow-up to all compared chats", () => {
     // The same words later are a new follow-up.
     await send("And tests?");
     expect(got.map(([id]) => id).slice(3)).toEqual(["opus", "sol"]);
+  });
+
+  it("can retry a refused follow-up even when the server remembers the refusal", async () => {
+    const accepted: string[] = [];
+    let refused: string | undefined;
+    const send = () =>
+      sendFollowUpToCompared({
+        key: "refused",
+        text: "Include a sketch.",
+        members,
+        send: async ({ id }, { messageId }) => {
+          if (id === "sol") refused ??= messageId;
+          if (messageId === refused)
+            throw new OrchestrationV2DispatchCommandError({
+              commandId: CommandId.make(`compare-follow-up:${messageId}`),
+              commandType: "message.dispatch",
+              notAccepted: true,
+              message: "Still preparing this chat.",
+            });
+          accepted.push(id);
+        },
+      });
+    expect(await send()).toBe(false);
+    expect(await send()).toBe(true);
+    expect(accepted).toEqual(["opus", "sol"]);
   });
 
   it("starts over when the text changed, and never sends twice at once", async () => {

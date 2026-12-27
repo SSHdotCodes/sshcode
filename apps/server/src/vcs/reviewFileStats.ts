@@ -1,6 +1,6 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- FileSystem.stat follows links and rounds timestamps to milliseconds.
 import * as NodeFS from "node:fs";
-import type { ReviewDiffFileStat } from "@t3tools/contracts";
+import type { ReviewDiffFileStat, ReviewDiffFileStatus } from "@t3tools/contracts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -109,6 +109,28 @@ export function parseRawDiff(stdout: string): {
     });
   }
   return { entries, numstat: stdout.slice(at) };
+}
+
+function toReviewFileStatus(status: string, previousPath: string | null): ReviewDiffFileStatus {
+  if (previousPath !== null || status === "R" || status === "C") return "renamed";
+  if (status === "A") return "added";
+  if (status === "D") return "deleted";
+  return "modified";
+}
+
+/** Parses combined `--raw --no-abbrev --numstat -z` output, preserving each file's change kind. */
+export function parseReviewStats(stdout: string): ReviewDiffFileStat[] {
+  const { entries, numstat } = parseRawDiff(stdout);
+  const statusByPath = new Map<string, ReviewDiffFileStatus>();
+  for (const entry of entries) {
+    const next = toReviewFileStatus(entry.status, entry.previousPath);
+    const previous = statusByPath.get(entry.path);
+    statusByPath.set(entry.path, previous === undefined || previous === next ? next : "modified");
+  }
+  return parseReviewNumstat(numstat).map((file) => {
+    const status = statusByPath.get(file.path);
+    return status ? { ...file, status } : file;
+  });
 }
 
 // -z preserves tabs/newlines in paths and gives renames two separate path fields.
@@ -281,8 +303,8 @@ export const make = Effect.gen(function* () {
     const startedAt = yield* Clock.currentTimeMillis;
     const result = yield* runDiff(["--raw", "--no-abbrev", "--numstat"], []);
     if (result.exitCode !== 0) return { ...result, files: [] };
-    const { entries: rawEntries, numstat } = parseRawDiff(result.stdout);
-    const files = parseReviewNumstat(numstat);
+    const { entries: rawEntries } = parseRawDiff(result.stdout);
+    const files = parseReviewStats(result.stdout);
     const done = { ...result, files };
     // Whatever stops this from being remembered, later reads must not wait for each other.
     if (!bases.has(key)) remember(key, "small");
@@ -401,11 +423,13 @@ export const make = Effect.gen(function* () {
       const pair = renames.pairs.get(entry.path);
       const counts = fresh ?? pair?.counts ?? base.counts.get(entry.key);
       if (counts === undefined) return null;
+      const previousPath = fresh ? fresh.previousPath : (pair?.previousPath ?? null);
       files.push({
         path: entry.path,
-        previousPath: fresh ? fresh.previousPath : (pair?.previousPath ?? null),
+        previousPath,
         additions: counts.additions,
         deletions: counts.deletions,
+        status: toReviewFileStatus(entry.status, previousPath),
       });
       if (!fresh || !entry.settled) continue;
       if (fresh.previousPath === null) {
@@ -441,8 +465,8 @@ export const make = Effect.gen(function* () {
     readonly runDiff: RunDiff<E>;
   }) {
     const { ref, root, runDiff } = input;
-    const readPlain = Effect.suspend(() => runDiff(["--numstat"], [])).pipe(
-      Effect.map((result) => ({ ...result, files: parseReviewNumstat(result.stdout) })),
+    const readPlain = Effect.suspend(() => runDiff(["--raw", "--no-abbrev", "--numstat"], [])).pipe(
+      Effect.map((result) => ({ ...result, files: parseReviewStats(result.stdout) })),
     );
     // A name like HEAD can point to something else by the next read.
     if (!isCommitId(ref)) return yield* readPlain;

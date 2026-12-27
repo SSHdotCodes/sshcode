@@ -412,8 +412,8 @@ interface ServerTab {
     readonly generation: number;
     readonly timer: ReturnType<typeof setTimeout>;
   } | null;
-  /** The latest queued start, so a stop can find a recording still starting. */
-  recordingStart: Promise<Recording> | null;
+  /** Agent starts still queued or running, so a stop sent meanwhile waits its turn. */
+  pendingRecordingStarts: number;
   /** Serializes captures and recording start/stop. */
   captureLock: Promise<void>;
   /** Scaled captures rendering now; screencasts stay stopped meanwhile. */
@@ -565,7 +565,7 @@ const CLIPBOARD_WORLD = "t3-preview-clipboard";
 // a viewer's copy or cut key makes is read from this world instead of the
 // clipboard. Page scripts cannot see the world, and only a copy made while a
 // real key is handled counts.
-const CLIPBOARD_SCRIPT = `(() => {
+export const CLIPBOARD_SCRIPT = `(() => {
   let keying = false;
   let copied = "";
   // The same Ctrl or Cmd + C or X that editingCommand sends as copy or cut.
@@ -580,6 +580,7 @@ const CLIPBOARD_SCRIPT = `(() => {
   const selection = () => {
     let field = document.activeElement;
     while (field?.shadowRoot?.activeElement) field = field.shadowRoot.activeElement;
+    if (field instanceof HTMLInputElement && field.type.toLowerCase() === "password") return "";
     if ((field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) && field.selectionStart !== null)
       return field.value.slice(field.selectionStart, field.selectionEnd ?? field.selectionStart);
     return String(document.getSelection() ?? "");
@@ -629,6 +630,11 @@ const make = Effect.gen(function* () {
 
   const tabs = new Map<string, ServerTab>();
   const pendingTabs = new Map<string, Promise<ServerTab>>();
+  /** Recording starts still finding their tab, which takes a while when its page is reopening. */
+  const startsFindingTab = new Set<{
+    readonly request: PreviewAutomationRequest;
+    readonly found: Promise<ServerTab>;
+  }>();
   /** Sessions closed while their tab was still opening; the open discards its page. */
   const closedPendingTabs = new Set<string>();
   /** Popup pages waiting for the tab their `opened` event creates. */
@@ -650,6 +656,7 @@ const make = Effect.gen(function* () {
   const pairedBrowserPeer = Option.isSome(pairedStore) ? pairedStore.value.browserPeer : undefined;
   const browserImports = Option.isSome(pairedStore) ? pairedStore.value.browserImports : undefined;
   const contexts = new ServerBrowserContexts({
+    platform: host.platform,
     ...(browserImports ? { browserImports } : {}),
     onStorageWarning: (message, details) => {
       runFork(Effect.logWarning(message, details));
@@ -1095,7 +1102,7 @@ const make = Effect.gen(function* () {
       closing: false,
       crashed: false,
       recording: null,
-      recordingStart: null,
+      pendingRecordingStarts: 0,
       initialNavigation: null,
       navigationGeneration: 0,
       abortedNavigation: null,
@@ -1162,6 +1169,15 @@ const make = Effect.gen(function* () {
         return;
       }
       tab.loading = false;
+      // Chrome reports the failure before committing its error page. An immediate
+      // retry can then report "interrupted" even though the new site loads.
+      // Report the error now, but let the outstanding navigation finish first.
+      control.track(
+        page.waitForEvent("framenavigated", {
+          predicate: (frame) => frame === page.mainFrame(),
+          timeout: 500,
+        }),
+      );
       const { code, description } = ServerBrowserPage.parseNetError(errorText);
       report(tab, {
         _tag: "LoadFailed",
@@ -1895,7 +1911,11 @@ const make = Effect.gen(function* () {
    * holds the page until it is answered: the call ends then, with the dialog in the tab's status,
    * and the rest of the work follows the answer. A page frozen by its own script is named as such.
    */
-  const runPageWork = async (tab: ServerTab, request: PreviewAutomationRequest) => {
+  const runPageWork = async (
+    tab: ServerTab,
+    request: PreviewAutomationRequest,
+    signal: AbortSignal,
+  ) => {
     const { timeoutMs } = request;
     const leftOpen = Promise.withResolvers<"dialog">();
     let dialogTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1906,16 +1926,20 @@ const make = Effect.gen(function* () {
       }, DIALOG_ANSWER_MS);
     };
     tab.page.on("dialog", onDialog);
+    const workTimeout = new AbortController();
+    const workSignal = AbortSignal.any([signal, workTimeout.signal]);
     // The caller stops waiting at its timeout. Free the queue then too, so
     // work that never settles cannot hold up every request behind it.
     const work = ServerBrowserPage.withDeadline(
-      executeTabOperation(tab, request),
+      executeTabOperation(tab, request, workSignal),
       timeoutMs,
-      () =>
-        new ServerBrowserPage.ServerBrowserOperationError(
+      () => {
+        workTimeout.abort();
+        return new ServerBrowserPage.ServerBrowserOperationError(
           "PreviewAutomationTimeoutError",
           `${request.operation} did not finish within ${timeoutMs}ms.`,
-        ),
+        );
+      },
     );
     let frozenSince: number | null = null;
     const frozenTimer = setTimeout(() => {
@@ -1929,7 +1953,11 @@ const make = Effect.gen(function* () {
     }, timeoutMs / 2);
     try {
       const first = await Promise.race([work.then((result) => ({ result })), leftOpen.promise]);
-      if (first !== "dialog") return first.result;
+      if (first !== "dialog") {
+        if (!tab.dialog && ACTS_ON_PAGE.has(request.operation))
+          await ServerBrowserPage.waitForActionPaint(tab.page);
+        return first.result;
+      }
       tab.control.track(work);
       if (request.operation === "navigate")
         return await statusWithTitle(tab, request.agentSessionId, request.restrictedCaller);
@@ -2018,8 +2046,13 @@ const make = Effect.gen(function* () {
     return run;
   };
 
-  const startRecording = (tab: ServerTab, timeoutMs: number): Promise<Recording> => {
-    const started = withCaptureLock(tab, async () => {
+  const startRecording = (
+    tab: ServerTab,
+    timeoutMs: number,
+    signal: AbortSignal,
+  ): Promise<Recording> =>
+    withCaptureLock(tab, async () => {
+      signal.throwIfAborted();
       if (tab.recording) return tab.recording;
       const encoder = await contexts.scratchPage();
       let session: CDPSession | null = null;
@@ -2036,6 +2069,7 @@ const make = Effect.gen(function* () {
           timeoutMs,
           () => new Error("The page sent no frame to record."),
         );
+        signal.throwIfAborted();
         await encoder.evaluate(
           ([data, width]) =>
             (globalThis as unknown as EncoderWindow).__t3Recorder.frame(data, width),
@@ -2066,6 +2100,7 @@ const make = Effect.gen(function* () {
         });
         await opened.send("Page.startScreencast", RECORDING_SCREENCAST);
         if (tab.closing) throw new Error("The tab closed while the recording started.");
+        signal.throwIfAborted();
         const recording: Recording = {
           encoder,
           session: opened,
@@ -2080,12 +2115,7 @@ const make = Effect.gen(function* () {
         await session?.detach().catch(constVoid);
         throw cause;
       }
-    }).finally(() => {
-      if (tab.recordingStart === started) tab.recordingStart = null;
     });
-    tab.recordingStart = started;
-    return started;
-  };
 
   // Scaled captures repaint every screencast; pause them to avoid leaking that frame.
   const withScreencastsPaused = <A>(tab: ServerTab, capture: () => Promise<A>): Promise<A> =>
@@ -2304,6 +2334,7 @@ const make = Effect.gen(function* () {
   const runOperation = async (
     request: PreviewAutomationRequest,
     line: { waiting: boolean },
+    signal: AbortSignal,
   ): Promise<unknown> => {
     const arrivedAt = Date.now();
     const input = request.input;
@@ -2505,12 +2536,19 @@ const make = Effect.gen(function* () {
             "Multiple tabs belong to this agent session. Pass a tabId from preview_open or preview_status tabs.",
             "tabRequired",
           );
+        // A start that came first joins its tab's queue before this stop looks for it.
+        const earlierStarts = [...startsFindingTab].filter(
+          (start) =>
+            start.request.agentSessionId === request.agentSessionId &&
+            (!request.tabIdExplicit || start.request.tabId === request.tabId),
+        );
+        for (const start of earlierStarts) await start.found.catch(constVoid);
         const recordings = [...tabs.values()].filter(
           (candidate) =>
             candidate.threadId === request.threadId &&
             isTabAllowedForRequest(candidate, request) &&
             candidate.control.agentMayAct(request.agentSessionId ?? "") &&
-            (candidate.recording || candidate.recordingStart),
+            (candidate.recording || candidate.pendingRecordingStarts > 0),
         );
         const targetTabId =
           request.tabId ??
@@ -2528,7 +2566,15 @@ const make = Effect.gen(function* () {
         return tab.control.agent(request.agentSessionId ?? "", () => stopRecording(tab));
       }
     }
-    const tab = await requireTab(request);
+    const found = requireTab(request);
+    const start = { request, found };
+    if (request.operation === "recordingStart") startsFindingTab.add(start);
+    let tab: ServerTab;
+    try {
+      tab = await found;
+    } finally {
+      startsFindingTab.delete(start);
+    }
     // Closing must unblock an action waiting on a dialog, without queueing behind it.
     if (request.operation === "close") {
       if (tab.control.agentId !== request.agentSessionId)
@@ -2567,7 +2613,7 @@ const make = Effect.gen(function* () {
             "A browser dialog is pending. Read preview_status.",
             "dialogPending",
           );
-        return runPageWork(tab, request);
+        return runPageWork(tab, request, signal);
       });
     }
     // In line it would wait for the dialog, which only the agent's next call can answer.
@@ -2577,7 +2623,7 @@ const make = Effect.gen(function* () {
         "dialogPending",
       );
     line.waiting = true;
-    return tab.control.agent(agentSessionId, async () => {
+    const acting = tab.control.agent(agentSessionId, async () => {
       // An action whose caller gave up in line must not happen later: the agent may have repeated it.
       const timeoutMs = request.timeoutMs - (Date.now() - arrivedAt);
       if (timeoutMs <= 0 || !(await stillAwaited(request))) throw timedOutInLine(request);
@@ -2589,14 +2635,23 @@ const make = Effect.gen(function* () {
         );
       const generation = tab.control.generation;
       try {
-        return await runPageWork(tab, { ...request, timeoutMs });
+        return await runPageWork(tab, { ...request, timeoutMs }, signal);
       } finally {
         if (generation !== tab.control.generation) ServerBrowserPage.invalidateRefs(tab.page);
       }
     });
+    if (request.operation !== "recordingStart") return acting;
+    tab.pendingRecordingStarts += 1;
+    return acting.finally(() => {
+      tab.pendingRecordingStarts -= 1;
+    });
   };
 
-  const executeTabOperation = async (tab: ServerTab, request: PreviewAutomationRequest) => {
+  const executeTabOperation = async (
+    tab: ServerTab,
+    request: PreviewAutomationRequest,
+    signal: AbortSignal,
+  ) => {
     // Page work ends before the request does, or the request's bare timeout wins the race and
     // the reason (covered, absent, disabled) never reaches the agent.
     const input: unknown = PAGE_TIMED_OPERATIONS.has(request.operation)
@@ -2643,15 +2698,17 @@ const make = Effect.gen(function* () {
           captureScreenshot?: boolean;
           mode?: "compact" | "interactive" | "full";
         };
-        return withScreencastsPaused(tab, () =>
+        const capture = () =>
           ServerBrowserPage.snapshot({
             ...tab,
             captureScreenshot: options.captureScreenshot !== false,
             // Short of the request's own deadline, so the screenshot's reason reaches the agent.
             screenshotTimeoutMs: Math.floor(request.timeoutMs * 0.8),
             compact: options.mode !== "full",
-          }),
-        );
+          });
+        return options.captureScreenshot === false
+          ? withCaptureLock(tab, capture)
+          : withScreencastsPaused(tab, capture);
       }
       case "click": {
         const clickInput = input as PreviewAutomationClickInput;
@@ -2699,7 +2756,7 @@ const make = Effect.gen(function* () {
           stillAwaited(request),
         );
       case "recordingStart": {
-        const recording = await startRecording(tab, request.timeoutMs);
+        const recording = await startRecording(tab, request.timeoutMs, signal);
         return { tabId: tab.tabId, recording: true, startedAt: recording.startedAt };
       }
     }
@@ -2712,26 +2769,52 @@ const make = Effect.gen(function* () {
       { reason: "queued" },
     );
 
-  const handleRequest = (connectionId: string, request: PreviewAutomationRequest) =>
-    Effect.tryPromise({
+  const handleRequest = (connectionId: string, request: PreviewAutomationRequest) => {
+    let answer: unknown;
+    const perform = Effect.tryPromise({
       // A call can wait in line behind another on its tab. Answer within the broker's grace even
       // then: an unanswered call disconnects this host and fails every other agent's call too.
-      try: () => {
+      try: async (signal) => {
         const line = { waiting: false };
-        return ServerBrowserPage.withDeadline(
-          runOperation(request, line).finally(() => markUsed(request)),
+        const deadlineAbort = new AbortController();
+        const combinedSignal = AbortSignal.any([signal, deadlineAbort.signal]);
+        answer = await ServerBrowserPage.withDeadline(
+          runOperation(request, line, combinedSignal).finally(() => markUsed(request)),
           request.timeoutMs + UNANSWERED_AFTER_MS,
-          () =>
-            line.waiting
+          () => {
+            deadlineAbort.abort();
+            return line.waiting
               ? timedOutInLine(request)
               : new ServerBrowserPage.ServerBrowserOperationError(
                   "PreviewAutomationTimeoutError",
                   `${request.operation} did not finish within ${request.timeoutMs}ms.`,
-                ),
+                );
+          },
         );
+        return answer;
       },
       catch: ServerBrowserPage.toOperationError,
-    }).pipe(
+    });
+    const outcome =
+      request.operation === "recordingStart"
+        ? perform.pipe(
+            // Running out of time aborts the start's signal, so it cannot record later.
+            Effect.timeoutOrElse({
+              duration: request.timeoutMs,
+              orElse: () =>
+                answer === undefined
+                  ? Effect.fail(
+                      new ServerBrowserPage.ServerBrowserOperationError(
+                        "PreviewAutomationTimeoutError",
+                        "The recording start timed out.",
+                        { reason: "The start was cancelled and will not record." },
+                      ),
+                    )
+                  : Effect.succeed(answer),
+            }),
+          )
+        : perform;
+    return outcome.pipe(
       Effect.match({
         onSuccess: (result) => ({ ok: true as const, result }),
         onFailure: (error) => ({
@@ -2753,6 +2836,7 @@ const make = Effect.gen(function* () {
       ),
       Effect.ignore,
     );
+  };
 
   /** Any client or agent may change these; the page follows what was published. */
   const applyPublished = (tab: ServerTab, event: Extract<PreviewEvent, { type: "resized" }>) =>

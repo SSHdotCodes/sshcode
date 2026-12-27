@@ -1,5 +1,6 @@
 import {
   deriveMessageRewindPlan,
+  REWIND_FILE_NOTICE,
   REWIND_STARTS_NEW_SESSION_NOTICE,
   type MessageRewindPlan,
 } from "@t3tools/client-runtime/state/thread-checkpoints";
@@ -62,9 +63,8 @@ export function editMessageTarget(input: {
 
 /** Body of the "Edit and resend?" alert for this rewind. */
 export function editMessageConfirmationText(plan: MessageRewindPlan): string {
-  const base = plan.canRestoreFiles
-    ? "Remove this message and everything after it, and put it back in the composer to edit?"
-    : "Remove this message and everything after it, and put it back in the composer to edit? Files are left as they are.";
+  const files = plan.canRestoreFiles ? REWIND_FILE_NOTICE : "Files are left as they are.";
+  const base = `Remove this message and everything after it, and put it back in the composer to edit? ${files}`;
   return plan.startsNewSession ? `${base} ${REWIND_STARTS_NEW_SESSION_NOTICE}` : base;
 }
 

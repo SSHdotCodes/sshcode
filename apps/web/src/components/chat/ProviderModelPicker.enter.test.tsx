@@ -118,6 +118,118 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+const orchard: ServerProvider = {
+  ...provider,
+  instanceId: ProviderInstanceId.make("orchard"),
+  driver: ProviderDriverKind.make("orchard"),
+  displayName: "Orchard",
+  models: [
+    { slug: "plum", name: "Plum", isCustom: false, capabilities: null },
+    { slug: "pear", name: "Winter Pear", isCustom: false, capabilities: null },
+  ],
+};
+function showOrchard(
+  props: Partial<ComponentProps<typeof ProviderModelPicker>> = {},
+  snapshot = orchard,
+) {
+  return render(
+    {
+      activeInstanceId: snapshot.instanceId,
+      model: "pear",
+      accountSession: "running",
+      modelOptionsByInstance: new Map([[snapshot.instanceId, snapshot.models]]),
+      ...props,
+    },
+    snapshot,
+  );
+}
+
+it("shows a running chat's missing model until the catalog recovers", async () => {
+  await showOrchard({}, { ...orchard, models: orchard.models.slice(0, 1) });
+  expect(host.textContent).toMatch(/pear.*Unavailable/i);
+  await showOrchard();
+  expect(host.textContent).toContain("Winter Pear");
+  expect(host.textContent).not.toContain("Unavailable");
+});
+
+it("keeps an unavailable placeholder visible without letting Enter pick it", async () => {
+  const available = orchard.models.slice(0, 1);
+  const options = [...available, { slug: "pear", name: "Winter Pear", isUnavailable: true }];
+  await showOrchard(
+    { modelOptionsByInstance: new Map([[orchard.instanceId, options]]) },
+    { ...orchard, models: available },
+  );
+  await search("pear");
+  expect(names()).toEqual(["Winter Pear"]);
+  await press("ArrowDown");
+  await press("Enter");
+  expect(change).not.toHaveBeenCalled();
+  await showOrchard();
+  await press("ArrowDown");
+  await press("Enter");
+  expect(change).toHaveBeenCalledOnce();
+});
+
+it("does not offer a signed-out account's cached models for a new chat", async () => {
+  await showOrchard({ accountSession: "new" }, { ...orchard, auth: { status: "unauthenticated" } });
+  await search("plum");
+  await press("ArrowDown");
+  await press("Enter");
+  expect(change).not.toHaveBeenCalled();
+  await showOrchard({ accountSession: "new" });
+  await press("ArrowDown");
+  await press("Enter");
+  expect(change).toHaveBeenCalledOnce();
+});
+
+it.each([
+  {
+    options: [
+      { id: "effort", value: "high" },
+      { id: "fastMode", value: true },
+    ],
+  },
+  { options: undefined },
+])("keeps the current options %j only when picking the same model again", async ({ options }) => {
+  await showOrchard({ activeModelOptions: options, accountSession: "new" });
+  await search("pear");
+  expect(names()).toEqual(["Winter Pear"]);
+  await press("ArrowDown");
+  await press("Enter");
+  expect(change).toHaveBeenLastCalledWith(
+    orchard.instanceId,
+    "pear",
+    options ?? [],
+    false,
+    undefined,
+  );
+  await search("plum");
+  await act(async () => rows()[0]!.click());
+  expect(change).toHaveBeenLastCalledWith(orchard.instanceId, "plum", undefined, false, undefined);
+});
+
+it.each(["Snowdrop", "Frost Pear", "WinterPear"])(
+  "finds a model by %s and picks its current id",
+  async (query) => {
+    await showOrchard(
+      { isComposerOwned: true },
+      {
+        ...orchard,
+        models: [
+          orchard.models[0]!,
+          { ...orchard.models[1]!, shortName: "Snowdrop", aliases: ["Frost Pear"] },
+        ],
+      },
+    );
+    expect(host.textContent).toContain("Snowdrop");
+    await search(query);
+    expect(names()).toEqual(["Winter Pear"]);
+    await press("ArrowDown");
+    await press("Enter");
+    expect(change.mock.calls[0]?.slice(0, 2)).toEqual([orchard.instanceId, "pear"]);
+  },
+);
+
 it("opens Skydive with Enter as with a click", async () => {
   await render();
   await search("skydive");
@@ -127,6 +239,32 @@ it("opens Skydive with Enter as with a click", async () => {
   expect(skydive.open).toHaveBeenCalledOnce();
   expect(change).not.toHaveBeenCalled();
   expect(openChange).toHaveBeenLastCalledWith(false);
+});
+
+it("picks a model once on double click while the picker stays open for effort", async () => {
+  await render({ reasoningColumn: <div>Effort</div> });
+  await search("luna");
+  expect(names()).toEqual(["GPT-6.3 Luna"]);
+  for (const detail of [1, 2]) {
+    await act(async () => {
+      rows()[0]!.dispatchEvent(new MouseEvent("click", { bubbles: true, detail }));
+    });
+  }
+  expect(change).toHaveBeenCalledOnce();
+  expect(change).toHaveBeenCalledWith(codex, "gpt-6.3-luna", undefined, false, undefined);
+
+  await search("sol");
+  await act(async () => rows()[0]!.click());
+  expect(change).toHaveBeenCalledTimes(2);
+});
+
+it("does not keep picking the highlighted model when Enter is held", async () => {
+  await render({ reasoningColumn: <div>Effort</div> });
+  await search("luna");
+  await press("ArrowDown");
+  await press("Enter");
+  await press("Enter", { repeat: true });
+  expect(change).toHaveBeenCalledOnce();
 });
 
 it("picks nothing with Enter when no model matches", async () => {

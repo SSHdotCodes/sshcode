@@ -19,9 +19,12 @@ import {
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Predicate from "effect/Predicate";
 import { RpcSerialization } from "effect/rpc";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
+
+import { snapshotJson } from "./orchestration-v2/snapshotJson.ts";
 
 type StreamItem = OrchestrationV2ShellStreamItem | OrchestrationV2ThreadStreamItem;
 
@@ -37,11 +40,33 @@ class EncodedValues {
   }
 }
 
+class LargeSnapshotValues extends EncodedValues {}
+
+export const isLargeSnapshotChunk = (response: unknown) =>
+  Predicate.hasProperty(response, "values") && response.values instanceof LargeSnapshotValues;
+
 const updateJson = new WeakMap<StreamItem, string>();
 
 /** A snapshot is one client's, and megabytes: nobody else will send it. */
 const isSharedUpdate = (item: StreamItem) =>
   item.kind !== "snapshot" && item.kind !== "synchronized";
+
+// A compact snapshot has one ID table for the whole window. Only full histories and
+// chat lists can grow without bound, and their records encode independently.
+function largeSnapshot(item: StreamItem) {
+  // Anything else is for the schema to refuse.
+  if (!Predicate.isObject(item) || item.kind !== "snapshot") return;
+  if ("idTable" in item && item.idTable === true) return;
+  const snapshot =
+    "snapshot" in item
+      ? { field: "snapshot", record: item.snapshot }
+      : { field: "projection", record: item.projection };
+  if (
+    snapshot.record &&
+    Object.values(snapshot.record).some((rows) => Array.isArray(rows) && rows.length >= 128)
+  )
+    return snapshot;
+}
 
 const sharedChunkCodec = <S extends Schema.Codec<StreamItem, unknown>>(itemSchema: S) => {
   const codecFor = RpcSerialization.json.codecFor;
@@ -68,8 +93,30 @@ const sharedChunkCodec = <S extends Schema.Codec<StreamItem, unknown>>(itemSchem
             Effect.mapError((error) => error.issue),
           ),
         encode: (values, options) => {
+          const items = values as ReadonlyArray<StreamItem>;
+          if (items.some(largeSnapshot)) {
+            return Effect.gen(function* () {
+              let json = "";
+              for (const item of items) {
+                const snapshot = largeSnapshot(item);
+                const text =
+                  snapshot === undefined
+                    ? textOf(item)
+                    : yield* snapshotJson(snapshot.record, snapshot.field, (record) => {
+                        const result = encodeItem({ ...item, [snapshot.field]: record });
+                        return Exit.isSuccess(result) ? result.value : undefined;
+                      });
+                if (text === undefined)
+                  return yield* encodeChunk(values, options).pipe(
+                    Effect.mapError((error) => error.issue),
+                  );
+                json += json === "" ? text : `,${text}`;
+              }
+              return new LargeSnapshotValues(`[${json}]`);
+            });
+          }
           let json = "";
-          for (const item of values as ReadonlyArray<StreamItem>) {
+          for (const item of items) {
             const text = textOf(item);
             // The whole chunk's own encoder reports what is wrong, as it did before.
             if (text === undefined)

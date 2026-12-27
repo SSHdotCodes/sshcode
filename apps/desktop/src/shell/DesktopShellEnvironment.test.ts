@@ -38,7 +38,7 @@ function envOutput(values: Readonly<Record<string, string>>): string {
 function makeProcess(output: string, exitCode = 0): ChildProcessSpawner.ChildProcessHandle {
   const stdout = output.length === 0 ? Stream.empty : Stream.make(textEncoder.encode(output));
   return ChildProcessSpawner.makeHandle({
-    pid: ChildProcessSpawner.ProcessId(123),
+    pid: ChildProcessSpawner.ProcessId(4194300),
     stdout,
     stderr: Stream.empty,
     all: stdout,
@@ -73,6 +73,7 @@ function withProcessEnv<A, E, R>(
 function runShellEnvironment(input: {
   readonly env: NodeJS.ProcessEnv;
   readonly platform: NodeJS.Platform;
+  readonly concurrentInstall?: boolean;
   readonly userShell?: string;
   readonly handler: (
     command: ChildProcess.Command,
@@ -100,7 +101,16 @@ function runShellEnvironment(input: {
 
   const program = Effect.gen(function* () {
     const shellEnvironment = yield* DesktopShellEnvironment.DesktopShellEnvironment;
-    yield* shellEnvironment.installIntoProcess;
+    if (input.concurrentInstall) {
+      yield* Effect.all(
+        [shellEnvironment.installIntoProcess, shellEnvironment.installIntoProcess],
+        {
+          concurrency: "unbounded",
+        },
+      );
+    } else {
+      yield* shellEnvironment.installIntoProcess;
+    }
   }).pipe(
     Effect.provide(
       DesktopShellEnvironment.layer.pipe(
@@ -110,18 +120,41 @@ function runShellEnvironment(input: {
   );
 
   return Effect.acquireUseRelease(
-    Effect.sync(() =>
-      vi.spyOn(NodeOS, "userInfo").mockReturnValue({
+    Effect.sync(() => ({
+      kill: vi.spyOn(process, "kill").mockReturnValue(true),
+      userInfo: vi.spyOn(NodeOS, "userInfo").mockReturnValue({
         ...NodeOS.userInfo(),
         shell: input.userShell ?? null,
       }),
-    ),
+    })),
     () => withProcessEnv(input.env, program),
-    (spy) => Effect.sync(() => spy.mockRestore()),
+    ({ userInfo, kill }) =>
+      Effect.sync(() => {
+        userInfo.mockRestore();
+        kill.mockRestore();
+      }),
   );
 }
 
 describe("DesktopShellEnvironment", () => {
+  it.effect("shares the login shell probe between app startup and the backend", () =>
+    Effect.gen(function* () {
+      let probes = 0;
+      const env: NodeJS.ProcessEnv = { SHELL: "/bin/zsh", PATH: "/usr/bin" };
+      yield* runShellEnvironment({
+        env,
+        platform: "darwin",
+        concurrentInstall: true,
+        handler: () => {
+          probes += 1;
+          return envOutput({ PATH: "/tools:/usr/bin" });
+        },
+      });
+      assert.equal(probes, 1);
+      assert.equal(env.PATH, "/tools:/usr/bin");
+    }),
+  );
+
   it.effect("rejects PATH output from a failed shell and tries the next candidate", () =>
     Effect.gen(function* () {
       const env: NodeJS.ProcessEnv = { SHELL: "/bin/failing", PATH: "/usr/bin" };

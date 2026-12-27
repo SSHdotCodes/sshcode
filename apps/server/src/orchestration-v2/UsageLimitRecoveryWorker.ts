@@ -1,4 +1,9 @@
-import { CommandId, MessageId, type OrchestrationV2Command } from "@t3tools/contracts";
+import {
+  CommandId,
+  MessageId,
+  type OrchestrationV2Command,
+  type ThreadId,
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -6,6 +11,9 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+
+export const LIMIT_RESET_PROMPT =
+  "Usage limit reset. Continue the task; files may have changed. This is not a request for a status update.";
 
 /** The persisted run and reset form the identity of one recovery opportunity. */
 export function limitRecoveryCommand(
@@ -37,10 +45,11 @@ export function limitRecoveryCommand(
   const armId = `limit-arm:${identity}`;
   const recovery = thread.limitRecovery;
   if (recovery?.runId !== thread.latestRunId || recovery.resetAt !== thread.usageLimitResetAt) {
-    // Turning the setting on must not wake stops whose reset passed long ago. Only a chat still
-    // waiting for its reset takes a continuation, or one that stopped while the setting was on
-    // and whose reset passed before this server looked again.
-    const missed = mayResume && missedSinceMs !== undefined && stoppedMs >= missedSinceMs;
+    // Turning the setting on must not wake old stops. An owner can have asked for this one.
+    const missed =
+      mayResume &&
+      (thread.autoResumeAtLimit === true ||
+        (missedSinceMs !== undefined && stoppedMs >= missedSinceMs));
     if ((resetMs <= nowMs && !missed) || (!mayResume && !snooze)) return null;
     return {
       type: "thread.metadata.update",
@@ -73,7 +82,7 @@ export function limitRecoveryCommand(
     ...(recovery.requestId === undefined
       ? {}
       : { usageLimitRecoveryRequestId: recovery.requestId }),
-    text: "Your usage limit has reset. Continue the task from where it stopped; this is not a request for a status update.",
+    text: LIMIT_RESET_PROMPT,
     attachments: [],
     dispatchMode: { type: "start_immediately" },
     createdBy: "user",
@@ -88,8 +97,9 @@ export const makeSweep = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const settings = yield* ServerSettings.ServerSettingsService;
-  // The last look that armed every chat it had to, while auto-resume was on. A computer that
-  // sleeps in the seconds after a limit wakes past the reset with that chat still unarmed.
+  const scope = yield* Effect.scope;
+  const dispatching = new Set<ThreadId>();
+  // How far back to check for a stop that reached its reset while the computer slept.
   let lastLookMs: number | undefined;
   return Effect.fn("UsageLimitRecoveryWorker.sweep")(function* () {
     const preferences = yield* settings.getSettings;
@@ -103,7 +113,7 @@ export const makeSweep = Effect.gen(function* () {
       ...(missedSinceMs === undefined ? {} : { missedSince: DateTime.makeUnsafe(missedSinceMs) }),
     });
     const nowMs = DateTime.toEpochMillis(now);
-    let armedAll = true;
+    let needsArming = false;
     for (const thread of candidates) {
       const command = limitRecoveryCommand(
         thread,
@@ -113,17 +123,27 @@ export const makeSweep = Effect.gen(function* () {
         missedSinceMs,
       );
       if (command === null) continue;
-      yield* threads.dispatch(command).pipe(
-        Effect.catchCause((cause) => {
-          armedAll = false;
-          return Effect.logWarning("orchestration-v2.limit-recovery.dispatch-failed", {
+      if (command.type === "thread.metadata.update" && command.limitRecovery?.autoResume)
+        needsArming = true;
+      // One chat can hold its lock for a long restore. Keep checking other chats on
+      // every tick, without lining up copies of this command behind that lock.
+      if (dispatching.has(thread.id)) continue;
+      dispatching.add(thread.id);
+      yield* Effect.suspend(() => threads.dispatch(command)).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("orchestration-v2.limit-recovery.dispatch-failed", {
             threadId: thread.id,
             cause,
-          });
-        }),
+          }),
+        ),
+        Effect.ensuring(Effect.sync(() => dispatching.delete(thread.id))),
+        Effect.forkIn(scope, { startImmediately: true }),
       );
     }
-    if (preferences.autoResumeLimitedThreads && armedAll) lastLookMs = nowMs;
+    // Start watching even when the first dispatch waits. Keep looking back until the
+    // database confirms the waits were armed, including after a failed write.
+    if (preferences.autoResumeLimitedThreads && (lastLookMs === undefined || !needsArming))
+      lastLookMs = nowMs;
   });
 });
 

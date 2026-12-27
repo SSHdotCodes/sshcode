@@ -133,4 +133,36 @@ describe("buildArchivedThreadGroups", () => {
 
     expect(result).toEqual([]);
   });
+
+  it("lists archived chats whose project was removed", () => {
+    const project = makeProject({ id: ProjectId.make("project-1"), title: "T3 Code" });
+    const kept = makeThread({
+      id: ThreadId.make("thread-kept"),
+      projectId: project.id,
+      title: "Kept",
+    });
+    const orphans = ["project-gone", "project-gone-too"].map((projectId, index) =>
+      makeThread({
+        id: ThreadId.make(`thread-orphan-${index}`),
+        projectId: ProjectId.make(projectId),
+        title: `Orphan ${index}`,
+        archivedAt: `2026-06-0${index + 3}T00:00:00.000Z`,
+      }),
+    );
+    const groups = (searchQuery: string) =>
+      buildArchivedThreadGroups({
+        snapshots: [makeSnapshot([project], [kept, ...orphans])],
+        environmentLabels: {},
+        environmentId: null,
+        searchQuery,
+        sortOrder: "newest",
+      }).map((group) => [group.project.title, group.threads.map((thread) => thread.title)]);
+
+    expect(groups("")).toEqual([
+      ["Removed project", ["Orphan 1", "Orphan 0"]],
+      ["T3 Code", ["Kept"]],
+    ]);
+    expect(groups("orphan 0")).toEqual([["Removed project", ["Orphan 0"]]]);
+    expect(groups("removed project")).toHaveLength(1);
+  });
 });

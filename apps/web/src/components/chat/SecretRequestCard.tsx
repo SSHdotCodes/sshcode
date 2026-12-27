@@ -7,6 +7,7 @@ import {
   savedKeyAction,
   savedKeyOffers,
   secretRequestApproval,
+  SECRET_REQUEST_OWNER_HINT,
   secretRequestInputs,
   takesSavedKey,
   type AccessScope,
@@ -271,7 +272,7 @@ function PendingSecretRequestForm(props: {
             {error ??
               (remote
                 ? "Approve this on the computer running SSHCode. Keys are released only from a direct connection."
-                : "Use a direct owner connection.")}
+                : SECRET_REQUEST_OWNER_HINT)}
           </p>
         ) : null}
         {remote ? null : (

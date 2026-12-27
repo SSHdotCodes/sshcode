@@ -13,7 +13,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import { ChildProcessSpawner } from "effect/process";
-import { assert, it } from "@effect/vitest";
+import { assert, it as one } from "@effect/vitest";
 
 import { CheckpointRef, GitCommandError, VcsProcessExitError } from "@t3tools/contracts";
 import * as ServerConfig from "../config.ts";
@@ -23,7 +23,10 @@ import * as GitVcsDriver from "./GitVcsDriver.ts";
 import type * as VcsDriver from "./VcsDriver.ts";
 import * as VcsDriverRegistry from "./VcsDriverRegistry.ts";
 import * as VcsProcess from "./VcsProcess.ts";
+import { sideBySide } from "../testUtils/sideBySide.ts";
 import { runVcsDriverContractSuite } from "./testing/VcsDriverContractHarness.ts";
+
+const it = sideBySide(one);
 
 const layerServerConfig = ServerConfig.layerTest(process.cwd(), {
   prefix: "t3-git-vcs-contract-",
@@ -185,7 +188,7 @@ it.effect("checkpoint capture keeps the shared index a split index still uses", 
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
-it.effect("checkpoint recovery discovers nested HEAD independently of inherited GIT_DIR", () =>
+one.effect("checkpoint recovery discovers nested HEAD independently of inherited GIT_DIR", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -630,6 +633,51 @@ it.effect("finds the repository of any folder, with one program unless a path is
     });
     assert.deepEqual((yield* detect(path.join(repository, ".git"))).place, null);
     assert.deepEqual((yield* detect(broken)).place, { root: broken, metadata: ".git" });
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect("writing and deleting snapshots does not run the repository's hooks", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-checkpoint-hooks-" });
+    const driver = yield* GitVcsDriver.makeVcsDriverShape();
+    const { git, checkpointRef } = yield* makeCheckpointFixture(driver, cwd);
+    const hooks = `${cwd}/.git/own-hooks`;
+    const log = `${cwd}/.git/hook.log`;
+    yield* fs.makeDirectory(hooks);
+    yield* fs.writeFileString(log, "");
+    yield* fs.writeFileString(`${hooks}/reference-transaction`, `#!/bin/sh\ncat >> '${log}'\n`);
+    yield* fs.chmod(`${hooks}/reference-transaction`, 0o755);
+    yield* git(["config", "core.hooksPath", hooks]);
+    const alsoRef = CheckpointRef.make(`${checkpointRef}-too`);
+    yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
+    yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef, additionalRefs: [alsoRef] });
+    yield* driver.checkpoints.deleteCheckpointRefs({ cwd, checkpointRefs: [checkpointRef] });
+    assert.isTrue(yield* driver.checkpoints.hasCheckpointRef({ cwd, checkpointRef: alsoRef }));
+    assert.equal(yield* fs.readFileString(log), "");
+    // The user's own Git commands still run it.
+    yield* git(["update-ref", "refs/heads/mine", "HEAD"]);
+    assert.include(yield* fs.readFileString(log), "refs/heads/mine");
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect("saving or deleting a symbolic checkpoint leaves its target alone", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-checkpoint-symbolic-" });
+    const driver = yield* GitVcsDriver.makeVcsDriverShape();
+    const { git, checkpointRef } = yield* makeCheckpointFixture(driver, cwd);
+    const other = "refs/t3/checkpoints/other";
+    yield* git(["update-ref", other, "HEAD"]);
+    const before = (yield* git(["rev-parse", other])).stdout;
+    yield* git(["symbolic-ref", checkpointRef, other]);
+    yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
+    assert.equal((yield* git(["rev-parse", other])).stdout, before);
+    assert.notEqual((yield* git(["rev-parse", checkpointRef])).stdout, before);
+    yield* git(["symbolic-ref", checkpointRef, other]);
+    yield* driver.checkpoints.deleteCheckpointRefs({ cwd, checkpointRefs: [checkpointRef] });
+    assert.equal((yield* git(["rev-parse", other])).stdout, before);
+    assert.isFalse(yield* driver.checkpoints.hasCheckpointRef({ cwd, checkpointRef }));
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
@@ -1439,6 +1487,60 @@ it.effect("a restore leaves files alone that were ignored since the checkpoint",
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "a restore keeps links to offline files and folders inside an ignored folder",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const driver = yield* GitVcsDriver.makeVcsDriverShape();
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ignored-link-" });
+      const { checkpointRef } = yield* makeCheckpointFixture(driver, cwd);
+      const cache = path.join(cwd, "cache");
+      yield* fs.makeDirectory(path.join(cache, "data"), { recursive: true });
+      yield* fs.writeFileString(path.join(cache, "data", "value"), "before\n");
+      yield* fs.writeFileString(path.join(cache, "model"), "before\n");
+      yield* fs.writeFileString(path.join(cache, "gone"), "gone\n");
+      yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
+      yield* fs.remove(cache, { recursive: true });
+      yield* fs.makeDirectory(cache);
+      yield* fs.writeFileString(path.join(cwd, ".gitignore"), "cache/\n");
+      yield* fs.symlink("../offline/model", path.join(cache, "model"));
+      yield* fs.symlink("../offline/data", path.join(cache, "data"));
+
+      assert.isTrue(yield* driver.checkpoints.restoreCheckpoint({ cwd, checkpointRef }));
+      assert.strictEqual(yield* fs.readLink(path.join(cache, "model")), "../offline/model");
+      assert.strictEqual(yield* fs.readLink(path.join(cache, "data")), "../offline/data");
+      assert.strictEqual(yield* fs.readFileString(path.join(cache, "gone")), "gone\n");
+    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect("a restore keeps an ignored file that took a folder's place", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const driver = yield* GitVcsDriver.makeVcsDriverShape();
+    const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-file-for-folder-" });
+    const { git, checkpointRef } = yield* makeCheckpointFixture(driver, cwd);
+    const data = path.join(cwd, "data");
+    yield* fs.makeDirectory(data);
+    yield* fs.writeFileString(path.join(data, "value"), "before\n");
+    yield* git(["add", "."]);
+    yield* git(["commit", "-m", "Folder"]);
+    yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
+    yield* git(["rm", "-r", "data"]);
+    yield* fs.writeFileString(path.join(cwd, ".gitignore"), "data\n");
+    yield* fs.writeFileString(data, "only copy\n");
+    yield* git(["add", ".gitignore"]);
+    yield* git(["commit", "-m", "Replace folder with ignored file"]);
+    yield* fs.writeFileString(path.join(cwd, "file.txt"), "after\n");
+
+    assert.isTrue(yield* driver.checkpoints.restoreCheckpoint({ cwd, checkpointRef }));
+    assert.strictEqual(yield* fs.readFileString(data), "only copy\n");
+    assert.strictEqual(yield* fs.readFileString(path.join(cwd, "file.txt")), "unstaged\n");
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
 it.effect("a restore keeps an ignored file in a folder that took a file's place", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
@@ -2032,7 +2134,10 @@ it.effect("GitVcsDriver flushes checkpoint objects and refs to disk before publi
       "core.fsync=objects,reference",
       "-c",
       "core.fsyncMethod=fsync",
+      "-c",
+      "core.hooksPath=/dev/null",
       "update-ref",
+      "--no-deref",
       "refs/t3/checkpoints/thread/turn/1",
       "commit0000",
     ]);

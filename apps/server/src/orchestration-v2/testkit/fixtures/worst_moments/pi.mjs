@@ -34,6 +34,7 @@ const addEntry = (message) => {
 const errors = {
   "signed-out":
     '401 {"error":{"message":"Invalid API key provided","type":"invalid_request_error"}}',
+  offline: "Connection error.",
   "disk-full": "ENOSPC: no space left on device, write",
 };
 
@@ -76,6 +77,7 @@ function run(text) {
     return toolCallId;
   };
   return playTurn(text, {
+    session: sessionFile,
     say: async (words) => {
       const event = (assistantMessageEvent) =>
         send({ type: "message_update", usage, assistantMessageEvent });

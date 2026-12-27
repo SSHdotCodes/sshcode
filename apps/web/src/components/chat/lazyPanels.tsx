@@ -5,6 +5,7 @@ import { lazyWithPreload } from "../../lib/lazyWithPreload";
 import type { DiffPanelProps } from "../DiffPanel";
 import type { FilePreviewPanelProps } from "../files/FilePreviewPanel";
 import { TerminalDrawer } from "../LazyThreadTerminalDrawer";
+import type { InlineDiffProps } from "./InlineDiff";
 import { PanelLoading } from "../ui/panel-loading";
 
 /** By now the first chat is on screen, and nothing here competes with it. */
@@ -13,6 +14,11 @@ const PRELOAD_AFTER_MS = 2_000;
 export const DiffPanel = lazyWithPreload<DiffPanelProps>(
   () => import("../DiffPanel").then((module) => module.default),
   () => <PanelLoading label="Loading changes…" />,
+);
+
+export const InlineDiff = lazyWithPreload<InlineDiffProps>(
+  () => import("./InlineDiff").then((module) => module.InlineDiff),
+  () => <PanelLoading label="Loading code…" />,
 );
 
 export const FilePreviewPanel = lazyWithPreload<FilePreviewPanelProps>(
@@ -29,7 +35,8 @@ export const FilePreviewPanel = lazyWithPreload<FilePreviewPanelProps>(
 export function usePreloadedPanels() {
   useEffect(() => {
     const timer = setTimeout(() => {
-      for (const panel of [DiffPanel, FilePreviewPanel, TerminalDrawer]) whenIdle(panel.preload);
+      for (const panel of [DiffPanel, InlineDiff, FilePreviewPanel, TerminalDrawer])
+        whenIdle(panel.preload);
     }, PRELOAD_AFTER_MS);
     return () => clearTimeout(timer);
   }, []);

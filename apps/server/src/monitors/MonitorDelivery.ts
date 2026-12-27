@@ -106,7 +106,7 @@ function combineEvents(
  * Hands monitor events to their thread through the notification mailbox,
  * with its active steering and idle queue promotion.
  *
- * Ends, urgent notices and output for a busy thread go out immediately.
+ * Failures, urgent notices and output for a busy thread go out immediately.
  * Idle progress waits briefly for the exit and respects the monitor's interval, which grows
  * while output nobody asked for keeps coming and starts over after a quiet spell.
  * Further output joins the pending wake without moving its deadline.
@@ -135,7 +135,8 @@ export const layer = Layer.effectDiscard(
               sequences: events.flatMap((e) => e.sequences ?? [e.sequence]),
             },
       );
-      const key = `${event.generation}:${event.monitorId}:${event.sequence}`;
+      const key = `${event.generation}:${event.monitorId}`;
+      const messageId = (sequence: number) => MessageId.make(`message:monitor:${key}:${sequence}`);
       const terminal = event.notification.outcome !== "updated";
       const rejected = (error: { readonly _tag: string }) =>
         Effect.logWarning("Monitor notification was permanently rejected", {
@@ -143,20 +144,29 @@ export const layer = Layer.effectDiscard(
           errorClass: error._tag,
         });
       // The ids are fixed per event, so a retry after an unclear failure can't post twice.
-      const send = Effect.suspend(() => {
-        if (!monitors.canDeliver(event)) return Effect.void;
+      const send = Effect.gen(function* () {
+        if (!monitors.canDeliver(event)) return;
+        // A crash after dispatch but before journal removal replays the progress first.
+        // If the exit already reached the chat, its original batch is accounted for too.
+        if (event.replayedWithExit !== undefined) {
+          const exit = messageId(event.replayedWithExit);
+          const { messages } = yield* engine.getThreadRecords(event.threadId, ["messages"], {
+            messageIds: [exit],
+          });
+          if (messages.some((message) => message.id === exit)) return;
+        }
         // A retry can arrive after newer progress. Never make an exit wait for it.
         const delayed =
           !terminal && event.sequence < state.latestSequence
             ? `[Earlier update #${event.sequence}, latest #${state.latestSequence}] `
             : "";
         // The orchestrator checks the generation in the message ID again under the thread lock.
-        return engine
+        yield* engine
           .dispatch({
             type: "message.dispatch",
-            commandId: CommandId.make(`server:monitor:${key}`),
+            commandId: CommandId.make(`server:monitor:${key}:${event.sequence}`),
             threadId: event.threadId,
-            messageId: MessageId.make(`message:monitor:${key}`),
+            messageId: messageId(event.sequence),
             text: delayed + event.text,
             notification: delayed
               ? { ...event.notification, summary: delayed + event.notification.summary }
@@ -228,12 +238,79 @@ export const layer = Layer.effectDiscard(
         yield* dispatch(state, held);
       });
 
+    // An idle lead can finish answering a monitor before its subagents report a second
+    // later. Give those reports (or other monitors) one short chance to share its turn.
+    // Keep each exit in its own journal until its own stable command has been accepted.
+    const exits = new Map<ThreadId, MonitorDeliveryState[]>();
+    const flushExits = Effect.fnUntraced(function* (threadId: ThreadId) {
+      const group = exits.get(threadId);
+      if (!group) return;
+      exits.delete(threadId);
+      const now = yield* Clock.currentTimeMillis;
+      for (const state of group) yield* deliverHeld(state, now);
+    });
+    const shareExit = Effect.fnUntraced(function* (
+      event: MonitorService.MonitorEvent,
+      state: MonitorDeliveryState,
+    ) {
+      const { threadId } = event;
+      const group = exits.get(threadId);
+      if (group) {
+        group.push(state);
+        return;
+      }
+      const first = [state];
+      exits.set(threadId, first);
+      // A question, failure or any other wake can start a turn before the deadline.
+      yield* Orchestrator.streamDomainEventsFiltered(engine, {
+        eventTypes: ["run.created", "run.updated"],
+        filter: (change) =>
+          change.threadId === threadId &&
+          (change.type === "run.created" ||
+            (change.type === "run.updated" && change.payload.status === "starting")),
+      }).pipe(
+        Stream.runHead,
+        Effect.timeoutOption(MONITOR_EXIT_GRACE_MS),
+        Effect.ignore,
+        Effect.andThen(
+          lock.withLock(
+            threadId,
+            Effect.suspend(() =>
+              exits.get(threadId) === first ? flushExits(threadId) : Effect.void,
+            ),
+          ),
+        ),
+        Effect.forkIn(scope, { startImmediately: true }),
+      );
+    });
+
     const handle = (event: MonitorService.MonitorEvent) =>
       lock.withLock(
         event.threadId,
         Effect.gen(function* () {
           if (!monitors.canDeliver(event)) return yield* monitors.acknowledge(event);
           const key = `${event.threadId}\u0000${event.monitorId}`;
+          if (event.notification.outcome === "cancelled") {
+            // An explicit stop from the user or agent ends the monitor without waking the chat.
+            const existing = states.get(key);
+            if (existing !== undefined) {
+              states.delete(key);
+              if (existing.timer !== null) yield* Fiber.interrupt(existing.timer);
+              const dropped = [...existing.held, ...[...existing.retrying].flat()];
+              existing.held = [];
+              existing.retrying.clear();
+              if (dropped.length > 0) {
+                return yield* monitors.acknowledge({
+                  ...event,
+                  sequences: [
+                    ...dropped.flatMap((entry) => entry.sequences ?? [entry.sequence]),
+                    ...(event.sequences ?? [event.sequence]),
+                  ],
+                });
+              }
+            }
+            return yield* monitors.acknowledge(event);
+          }
           const state: MonitorDeliveryState = states.get(key) ?? {
             lastDeliveredAt: null,
             interval: MONITOR_IDLE_WAKE_INTERVAL_MS,
@@ -247,7 +324,7 @@ export const layer = Layer.effectDiscard(
           const now = yield* Clock.currentTimeMillis;
           const timer = state.timer;
           if (event.notification.outcome !== "updated" || event.urgent === true) {
-            // The monitor ended or looks stuck: deliver what it held with this, now.
+            // The monitor ended or looks stuck: deliver what it held with this.
             if (event.notification.outcome !== "updated") {
               states.delete(key);
               for (const batch of state.retrying) state.held.push(...batch);
@@ -256,19 +333,40 @@ export const layer = Layer.effectDiscard(
             }
             if (timer !== null) yield* Fiber.interrupt(timer);
             state.held.push(event);
+            if (event.notification.outcome === "completed" && !event.urgent) {
+              const thread = yield* engine
+                .getThreadShell(event.threadId)
+                .pipe(Effect.orElseSucceed(() => null));
+              if (
+                thread?.activeRunId === null &&
+                thread.pendingBackgroundTasks?.some(
+                  (task) =>
+                    (task.kind === "subagent" && !task.usageLimitPause && !task.held) ||
+                    (task.kind === "monitor" && task.taskId !== `app-monitor:${event.monitorId}`) ||
+                    (task.kind === "command" && task.wakesAgent),
+                )
+              )
+                return yield* shareExit(event, state);
+            }
+            yield* flushExits(event.threadId);
             return yield* deliverHeld(state, now);
           }
           state.held.push(event);
           if (yield* threadIsBusy(event)) {
             // A running turn takes the output as a steer; no new turn starts.
             if (timer !== null) yield* Fiber.interrupt(timer);
+            yield* flushExits(event.threadId);
             return yield* deliverHeld(state, now);
           }
           if (timer !== null) return;
           const delay =
             state.lastDeliveredAt === null
               ? MONITOR_EXIT_GRACE_MS
-              : Math.max(MONITOR_EXIT_GRACE_MS, state.lastDeliveredAt + state.interval - now);
+              : Math.max(
+                  MONITOR_EXIT_GRACE_MS,
+                  // Never longer than the interval, also when the clock was set back since.
+                  Math.min(state.interval, state.lastDeliveredAt + state.interval - now),
+                );
           state.timer = yield* Effect.sleep(delay).pipe(
             Effect.andThen(
               lock.withLock(
@@ -283,6 +381,7 @@ export const layer = Layer.effectDiscard(
                   state.interval = keepsComing
                     ? Math.min(state.interval * 2, MONITOR_LONGEST_WAKE_INTERVAL_MS)
                     : MONITOR_IDLE_WAKE_INTERVAL_MS;
+                  yield* flushExits(event.threadId);
                   yield* deliverHeld(state, at);
                 }),
               ),

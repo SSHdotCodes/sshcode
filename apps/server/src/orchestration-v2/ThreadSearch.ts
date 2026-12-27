@@ -16,6 +16,7 @@ import {
   type OrchestrationV2DomainEvent,
   type ThreadSearchStatus,
 } from "@t3tools/contracts";
+import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -124,7 +125,15 @@ const decodeMovedChats = Schema.decodeUnknownEffect(
 const decodeAuthors = Schema.decodeUnknownEffect(
   Schema.Array(Schema.Struct({ id: MessageId, author: Schema.Literals(["agent", "system"]) })),
 );
-const decodeMessages = Schema.decodeUnknownEffect(Schema.Array(MessageRow));
+const decodeMessageRow = Schema.decodeUnknownResult(MessageRow);
+/** The messages that can be read. One that can't, after a power cut say, is left out alone. */
+const decodeMessages = (rows: ReadonlyArray<unknown>) => {
+  const [messages, failures] = Arr.partition(rows, (row) => decodeMessageRow(row));
+  return { messages, failures };
+};
+/** Null where the saved message is no JSON any more, which would otherwise fail the whole read. */
+const messageText = (sql: SqlClient.SqlClient) =>
+  sql`CASE WHEN json_valid(m.payload_json) THEN json_extract(m.payload_json, '$.text') END`;
 const decodeConfig = Schema.decodeUnknownEffect(Schema.fromJsonString(EmbeddingConfig));
 const encodeConfig = Schema.encodeSync(Schema.fromJsonString(EmbeddingConfig));
 const defaultHarnessLabels = new Map<string, string>(
@@ -233,9 +242,11 @@ const joinSearchActivityRun = (sql: SqlClient.SqlClient) => sql`
   )`;
 
 /** One rowid window of searchable messages, before embedding or index writes. */
-export const readSearchBackfillBatch = (sql: SqlClient.SqlClient, cursor: number) => sql`
+export const readSearchBackfillBatch = (sql: SqlClient.SqlClient, cursor: number) => sql<{
+  readonly rowId: number;
+}>`
   SELECT m.rowid AS "rowId", m.message_id AS "messageId", m.thread_id AS "threadId",
-    m.role AS source, json_extract(m.payload_json, '$.text') AS text,
+    m.role AS source, ${messageText(sql)} AS text,
     m.created_at AS "createdAt", m.updated_at AS "updatedAt", ${hiddenChatMessage(sql)} AS hidden
   FROM orchestration_v2_projection_messages m
   CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id = m.thread_id
@@ -248,6 +259,8 @@ export const readSearchBackfillBatch = (sql: SqlClient.SqlClient, cursor: number
 
 const SAID_BUDGET_MS = 500;
 const FULL_REFRESH_INTERVAL_MS = 30 * 60_000;
+/** Repairs that look again at a message that could not be read, 30 seconds apart. */
+const UNREAD_MESSAGE_TRIES = 10;
 const IDLE_CHECK_INTERVAL = "30 seconds";
 
 /** Messages read per pass, and the most text pieces sent to the model at once. */
@@ -333,6 +346,8 @@ export const make = Effect.gen(function* () {
   const hiddenThreads = new Set<string>();
   const threadProjectIds = new Map<string, string>();
   const restoredThreads = new Set<string>();
+  /** Changed messages that could not be read, with how often. The next repairs look again. */
+  const unreadMessages = new Map<string, number>();
   let modelStatus: ThreadSearchStatus["modelStatus"] = "checking";
   let retryEmbeddingsAt = 0;
   let embedPieces = MAX_EMBED_PIECES;
@@ -469,6 +484,7 @@ export const make = Effect.gen(function* () {
     Effect.gen(function* () {
       if (searchThreads.length === 0 && removedIds.length === 0) return;
       yield* index.patchThreads({ upsert: searchThreads, remove: removedIds });
+      let visibilityChanged = removedIds.length > 0;
       for (const id of removedIds) {
         knownThreads.delete(id);
         threadProjectIds.delete(id);
@@ -477,13 +493,17 @@ export const make = Effect.gen(function* () {
       }
       for (const row of visible) {
         const id = String(row.threadId);
-        if (repairSequence !== undefined && !knownThreads.has(id)) restoredThreads.add(id);
+        if (!knownThreads.has(id)) {
+          visibilityChanged = true;
+          if (repairSequence !== undefined) restoredThreads.add(id);
+        }
         knownThreads.add(id);
         hiddenThreads.delete(id);
         threadProjectIds.set(id, String(row.projectId));
         if (row.archived && row.context.movedTo !== null) movedChats.set(id, row.context.movedTo);
         else movedChats.delete(id);
       }
+      if (visibilityChanged) yield* invalidateCount;
     });
   const refreshThreadIds = (threadIds: ReadonlyArray<string>) =>
     Effect.gen(function* () {
@@ -586,6 +606,7 @@ export const make = Effect.gen(function* () {
     movedChats = new Map();
     streamingMessages.clear();
     restoredThreads.clear();
+    unreadMessages.clear();
     yield* Queue.offer(fill, undefined);
   });
   /**
@@ -626,7 +647,13 @@ export const make = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     const dueForFullRefresh =
       lastFullRefreshAt === undefined || now - lastFullRefreshAt >= FULL_REFRESH_INTERVAL_MS;
-    if (through === repairSequence && restoredThreads.size === 0 && !dueForFullRefresh) return;
+    if (
+      through === repairSequence &&
+      restoredThreads.size === 0 &&
+      unreadMessages.size === 0 &&
+      !dueForFullRefresh
+    )
+      return;
     // Only identities are read from the log. Large unchanged projection bodies
     // are never revisited, and timestamps need not be monotonic.
     const events =
@@ -676,28 +703,31 @@ export const make = Effect.gen(function* () {
       let createdAt = "",
         messageId = "";
       while (true) {
-        const rows = yield* read(sql`
+        const rows = yield* read(sql<{ readonly createdAt: string; readonly messageId: string }>`
           SELECT m.rowid AS "rowId", m.message_id AS "messageId", m.thread_id AS "threadId",
-            m.role AS source, json_extract(m.payload_json, '$.text') AS text,
+            m.role AS source, ${messageText(sql)} AS text,
             m.created_at AS "createdAt", m.updated_at AS "updatedAt"
           FROM orchestration_v2_projection_messages m
           WHERE m.thread_id = ${threadId} AND (m.created_at, m.message_id) > (${createdAt}, ${messageId})
             AND m.streaming = 0 AND m.role IN ('user','assistant') AND NOT ${hiddenMessage}
             AND m.message_id NOT GLOB ${boardNotePattern}
           ORDER BY m.created_at, m.message_id LIMIT 100
-        `).pipe(Effect.flatMap(decodeMessages));
-        if (knownThreads.has(threadId)) yield* index.upsert(rows);
+        `);
+        const { messages } = decodeMessages(rows);
+        if (knownThreads.has(threadId)) yield* index.upsert(messages);
         if (rows.length < 100) break;
         createdAt = rows.at(-1)!.createdAt;
         messageId = rows.at(-1)!.messageId;
       }
     }
-    const changes = [...changedMessageIds];
+    const changes = [...new Set([...changedMessageIds, ...unreadMessages.keys()])];
+    const unread: string[] = [];
+    let unreadable: Schema.SchemaError | undefined;
     for (let start = 0; start < changes.length; start += 100) {
       const ids = changes.slice(start, start + 100);
-      const rows = yield* read(sql`
+      const rows = yield* read(sql<{ readonly messageId: string }>`
         SELECT m.rowid AS "rowId", m.message_id AS "messageId", m.thread_id AS "threadId",
-          m.role AS source, json_extract(m.payload_json, '$.text') AS text,
+          m.role AS source, ${messageText(sql)} AS text,
           m.created_at AS "createdAt", m.updated_at AS "updatedAt"
         FROM orchestration_v2_projection_messages m
         JOIN orchestration_v2_projection_threads t ON t.thread_id = m.thread_id
@@ -706,13 +736,18 @@ export const make = Effect.gen(function* () {
           AND m.role IN ('user','assistant') AND t.deleted_at IS NULL
           AND m.message_id NOT GLOB ${boardNotePattern}
           AND p.deleted_at IS NULL AND ${visibleThread} AND NOT ${hiddenMessage}
-      `).pipe(Effect.flatMap(decodeMessages));
-      const present = new Set(
-        rows.filter((row) => knownThreads.has(row.threadId)).map((row) => row.messageId),
-      );
-      const gone = ids.filter((id) => !present.has(MessageId.make(id)));
+      `);
+      const { failures, messages } = decodeMessages(rows);
+      const known = messages.filter((row) => knownThreads.has(row.threadId));
+      const present = new Set<string>(known.map((row) => row.messageId));
+      const gone = ids.filter((id) => !present.has(id));
       if (gone.length > 0) yield* index.removeMessages(gone);
-      yield* index.upsert(rows.filter((row) => knownThreads.has(row.threadId)));
+      yield* index.upsert(known);
+      if (failures.length > 0) {
+        unreadable ??= failures[0];
+        const decoded = new Set<string>(messages.map((row) => row.messageId));
+        for (const row of rows) if (!decoded.has(row.messageId)) unread.push(row.messageId);
+      }
     }
     const runs = [...changedRunIds];
     for (let start = 0; start < runs.length; start += 100) {
@@ -726,7 +761,15 @@ export const make = Effect.gen(function* () {
     yield* invalidateCount;
     repairSequence = through;
     for (const id of restored) restoredThreads.delete(id);
+    const tried = new Map(unreadMessages);
+    unreadMessages.clear();
+    for (const id of unread) {
+      // One that stays broken is left alone until something changes it again.
+      const tries = changedMessageIds.has(id) ? 1 : (tried.get(id) ?? 0) + 1;
+      if (tries < UNREAD_MESSAGE_TRIES) unreadMessages.set(id, tries);
+    }
     yield* saveProgress;
+    if (unreadable !== undefined) return yield* unreadable;
   });
   const repair = mutex
     .withPermits(1)(Effect.andThen(checkIndex, repairNow))
@@ -768,20 +811,25 @@ export const make = Effect.gen(function* () {
       Effect.gen(function* () {
         if (!(yield* mayFill)) return false;
         yield* begin;
-        const rows = yield* read(readSearchBackfillBatch(sql, cursor)).pipe(
-          Effect.flatMap(decodeMessages),
-        );
+        const rows = yield* read(readSearchBackfillBatch(sql, cursor));
+        const { failures, messages } = decodeMessages(rows);
+        if (failures.length > 0)
+          yield* Effect.logWarning("chat search leaves out messages that can't be read", {
+            messages: failures.length,
+          });
         const missingThreadIds = [
           ...new Set(
-            rows
+            messages
               .filter((row) => !knownThreads.has(row.threadId))
               .map((row) => String(row.threadId)),
           ),
         ];
         if (missingThreadIds.length > 0) yield* refreshThreadIds(missingThreadIds);
         // Also clears hidden messages an index built before this rule still holds.
-        for (const row of rows) if (row.hidden) yield* index.removeMessage(row.messageId);
-        yield* index.upsert(rows.filter((row) => !row.hidden && knownThreads.has(row.threadId)));
+        for (const row of messages) if (row.hidden) yield* index.removeMessage(row.messageId);
+        yield* index.upsert(
+          messages.filter((row) => !row.hidden && knownThreads.has(row.threadId)),
+        );
         cursor = rows.at(-1)?.rowId ?? cursor;
         const completed = rows.length < BACKFILL_ROWS;
         if (completed && !backfillComplete) yield* invalidateCount;
@@ -830,7 +878,7 @@ export const make = Effect.gen(function* () {
         Effect.isSuccess,
       );
       if (!answers) return yield* modelIsUnavailable;
-      if (pending.length === 1) yield* index.skipVector(pending[0]!.id);
+      if (pending.length === 1) yield* index.skipVector(pending[0]!);
       else embedPieces = Math.ceil(pending.length / 4);
       return true;
     }
@@ -1057,7 +1105,10 @@ export const make = Effect.gen(function* () {
             }
             if (m.streaming || (m.role !== "user" && m.role !== "assistant")) {
               if (!streamingMessages.has(m.id)) {
-                if (!hiddenThreads.has(m.threadId)) yield* index.removeMessage(m.id);
+                if (!hiddenThreads.has(m.threadId)) {
+                  yield* index.removeMessage(m.id);
+                  yield* invalidateCount;
+                }
                 // Only saves work, so a reply that never ended may be forgotten.
                 if (streamingMessages.size >= 4_096) streamingMessages.clear();
                 streamingMessages.add(m.id);
@@ -1080,6 +1131,7 @@ export const make = Effect.gen(function* () {
                 updatedAt: DateTime.formatIso(m.updatedAt),
               },
             ]);
+            yield* invalidateCount;
             if (m.role === "user") yield* refreshActivity(m.threadId);
           } else if (event.type === "run.updated" || event.type === "run.created") {
             if (knownThreads.has(event.threadId)) yield* refreshActivity(event.threadId);
@@ -1090,6 +1142,7 @@ export const make = Effect.gen(function* () {
               WHERE m.run_id = ${event.payload.id} AND ${hiddenMessage}
             `);
             for (const row of hidden) yield* index.removeMessage(row.messageId);
+            if (hidden.length > 0) yield* invalidateCount;
           } else if (event.type === "thread.unsettled") {
             if (knownThreads.has(event.threadId)) yield* refreshActivity(event.threadId);
             else yield* refreshThreadIds([event.threadId]);
@@ -1101,6 +1154,7 @@ export const make = Effect.gen(function* () {
     .withPermits(1)(
       Effect.gen(function* () {
         yield* index.rebuild;
+        yield* invalidateCount;
         cursor = 0;
         backfillComplete = false;
         repairSequence = undefined;
@@ -1112,6 +1166,7 @@ export const make = Effect.gen(function* () {
         movedChats = new Map();
         streamingMessages.clear();
         restoredThreads.clear();
+        unreadMessages.clear();
         queryVectors.clear();
         retryEmbeddingsAt = 0;
         savedProgress = "";

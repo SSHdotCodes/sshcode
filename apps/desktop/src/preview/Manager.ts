@@ -115,7 +115,7 @@ export interface PreviewTabState {
   favicon?: DesktopPreviewFavicon;
   /** Set for a tab of the desktop's own server, which drives it over the browser channel. */
   serverTab?: { readonly threadId: string; readonly tabId: string };
-  /** The server is taking a screenshot of this tab; see `DesktopPreviewTabState.capturing`. */
+  /** The server needs frames even when this tab is hidden. */
   capturing?: boolean;
   updatedAt: string;
 }
@@ -396,7 +396,7 @@ interface ManagedListeners {
   readonly webContents: Electron.WebContents;
 }
 
-type FrameCaptureConsumer = "picture-in-picture" | "recording";
+type FrameCaptureConsumer = "picture-in-picture" | "recording" | "server";
 
 interface FrameCaptureSession {
   readonly recordingInputOptions?: RecordingInputOptions;
@@ -641,7 +641,9 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     string,
     { readonly semaphore: Semaphore.Semaphore; users: number }
   >();
-  const tabLifecycleGenerations = new Map<string, number>();
+  // A registration waiting on the lock must not attach to a reopened tab with the same ID.
+  // A fresh symbol distinguishes each opening without keeping IDs after close.
+  const tabLifecycleGenerations = new Map<string, symbol>();
 
   const attempt = <A>(errorContext: PreviewOperationContext, evaluate: () => A) =>
     Effect.try({
@@ -874,13 +876,20 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     );
   });
 
-  const stopAllRecordings = Effect.fn("PreviewManager.stopAllRecordings")(function* () {
+  const stopWindowCaptures = Effect.fn("PreviewManager.stopWindowCaptures")(function* () {
     pendingRecording = null;
     const sessions = yield* SynchronizedRef.get(frameCaptureSessionsRef);
-    yield* Effect.forEach(sessions.keys(), (tabId) => stopFrameCapture(tabId, "recording"), {
-      concurrency: "unbounded",
-      discard: true,
-    });
+    yield* Effect.forEach(
+      sessions.keys(),
+      (tabId) =>
+        stopFrameCapture(tabId, "recording").pipe(
+          Effect.andThen(stopFrameCapture(tabId, "server")),
+        ),
+      {
+        concurrency: "unbounded",
+        discard: true,
+      },
+    );
   });
 
   const deliverEvent = (
@@ -1786,7 +1795,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
           currentMainWindow = undefined;
           frameCaptureWindowOpen = false;
           mainWindowCleanupFiber = runFork(
-            Effect.all([closeAllPictureInPicture(), stopAllRecordings()], {
+            Effect.all([closeAllPictureInPicture(), stopWindowCaptures()], {
               concurrency: "unbounded",
               discard: true,
             }).pipe(Effect.ignore),
@@ -1827,6 +1836,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
           controller: "none",
           updatedAt,
         };
+        tabLifecycleGenerations.set(tabId, Symbol());
         return [
           { state: initial, created: true },
           replaceMap(tabs, (copy) => {
@@ -1835,10 +1845,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         ] as const;
       },
     );
-    if (result.created) {
-      tabLifecycleGenerations.set(tabId, (tabLifecycleGenerations.get(tabId) ?? 0) + 1);
-      if (result.state.serverTab) browserHost.announce(result.state.serverTab);
-    }
+    if (result.created && result.state.serverTab) browserHost.announce(result.state.serverTab);
     yield* emit(tabId, result.state);
     return result.state;
   });
@@ -1859,6 +1866,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         cancelPickElement(tabId),
         closePictureInPicture(tabId),
         stopFrameCapture(tabId, "recording"),
+        stopFrameCapture(tabId, "server"),
       ],
       {
         concurrency: 3,
@@ -1868,6 +1876,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     const tab = yield* SynchronizedRef.modify(tabsRef, (tabs) => {
       const current = tabs.get(tabId);
       if (!current) return [Option.none<PreviewTabState>(), tabs] as const;
+      tabLifecycleGenerations.delete(tabId);
       return [
         Option.some(current),
         replaceMap(tabs, (copy) => {
@@ -1925,7 +1934,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
   const registerWebviewUnlocked = Effect.fn("PreviewManager.registerWebviewUnlocked")(function* (
     tabId: string,
     webContentsId: number,
-    expectedGeneration: number | undefined,
+    expectedGeneration: symbol | undefined,
   ) {
     const tab = (yield* SynchronizedRef.get(tabsRef)).get(tabId);
     if (
@@ -3532,6 +3541,22 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         candidate.serverTab.tabId === capture.key.tabId,
     );
     if (!tab || (tab.capturing === true) === capture.capturing) return;
+    yield* (
+      capture.capturing
+        ? startFrameCapture(tab.tabId, "server")
+        : stopFrameCapture(tab.tabId, "server")
+    ).pipe(Effect.ignore);
+    // An already occluded window can stay at one frame per second even after
+    // unthrottling. Ask Chromium for frames once without copying a screenshot
+    // or replacing a viewer's CDP screencast.
+    if (capture.capturing && tab.webContentsId !== null) {
+      const wc = webContents.fromId(tab.webContentsId);
+      if (wc && !wc.isDestroyed())
+        yield* attempt({ operation: "frameCapture.wake", tabId: tab.tabId }, () => {
+          wc.beginFrameSubscription(true, () => {});
+          wc.endFrameSubscription();
+        }).pipe(Effect.ignore);
+    }
     yield* update(tab.tabId, { capturing: capture.capturing });
   });
   // Listening starts with the first tab of the desktop's own server, before the server hears of

@@ -4,6 +4,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { vaultServiceName } from "@t3tools/shared/browserPeer";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Keep credential bytes on private pipes outside ProcessRunner logging.
 import * as NodeChildProcess from "node:child_process";
@@ -28,10 +29,33 @@ export class ApiKeyVault extends Context.Service<
 
 export { vaultServiceName };
 
+/**
+ * Checks item metadata in macOS Keychain without reading secret bytes (`-w`).
+ * Exit code 44 is `errSecItemNotFound`; exit 0 means the item is still present,
+ * and any other status (locked keychain, permission denied, timeout) fails closed.
+ */
+const macKeychainItemConfirmedAbsent = (service: string, id: string): Promise<boolean> =>
+  new Promise((resolve) => {
+    NodeChildProcess.execFile(
+      "/usr/bin/security",
+      ["find-generic-password", "-s", service, "-a", id],
+      { encoding: "utf8", timeout: 10_000, maxBuffer: 128 * 1024 },
+      (error) => {
+        if (!error) {
+          resolve(false);
+          return;
+        }
+        const details = error as { code?: unknown; killed?: unknown; signal?: unknown };
+        resolve(details.code === 44 && !details.killed && details.signal === null);
+      },
+    );
+  });
+
 export const layer = Layer.effect(
   ApiKeyVault,
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
+    const platform = yield* HostProcess.Platform;
     const service = vaultServiceName(config.stateDir);
     // Native failures can contain library inputs. Keep causes out of logs and traces.
     const access = <A>(operation: () => Promise<A>) =>
@@ -67,8 +91,16 @@ export const layer = Layer.effect(
       remove: (id) =>
         access(async () => {
           const entry = new AsyncEntry(service, id);
+          if (await entry.deleteCredential()) return;
           // The library answers false both when there is no entry and when it could not delete it.
-          if (!(await entry.deleteCredential()) && (await entry.getPassword())) throw new Error();
+          // On macOS, a locked or denied Keychain also returns null from getPassword(), so verify
+          // absence via item metadata (exit code 44 = errSecItemNotFound) before treating it as gone.
+          if (platform === "darwin") {
+            if (!(await macKeychainItemConfirmedAbsent(service, id))) throw new Error();
+            return;
+          }
+          const remaining = await entry.getPassword();
+          if (remaining !== undefined && remaining !== null) throw new Error();
         }),
     });
   }),

@@ -18,7 +18,6 @@ import {
   type OrchestrationV2AppThread,
   type OrchestrationV2ProviderThread,
 } from "@t3tools/contracts";
-import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { MuseSettings } from "../settings.ts";
@@ -126,6 +125,8 @@ const makeFakeMuse = Effect.fnUntraced(function* (idPrefix = "native") {
           history: { items: history },
         };
       case "turn/start":
+      case "goal/set":
+      case "goal/resume":
         return { turnId: call.commandId };
       case "turn/steer":
         return { turnId: call.params.expectedTurnId };
@@ -172,7 +173,8 @@ const makeFakeMuse = Effect.fnUntraced(function* (idPrefix = "native") {
     observeProcessExit: (callback: MuseSdkHostOptions["onProcessExit"]) => {
       onProcessExit = callback;
     },
-    exitProcess: () => Effect.sync(() => onProcessExit?.({ code: 1, signal: null })),
+    exitProcess: (signal: NodeJS.Signals | null = null) =>
+      Effect.sync(() => onProcessExit?.({ code: signal ? null : 1, signal })),
     /** What the SDK reports for a line it cannot read. */
     unreadable: (line: string) =>
       Effect.sync(() => protocolError(new ProtocolError("Failed to parse frame as JSON", line))),
@@ -366,6 +368,19 @@ const startConversation = Effect.fnUntraced(function* (
     (event) => event.providerTurn.status === "running",
   );
   return { nativeId: call.commandId!, providerTurn: event.providerTurn };
+});
+
+/** What Muse reports once its model gets words sent into a running turn. */
+const steerRead = (turnId: string, commandId: string | undefined) => ({
+  item: {
+    itemId: `read-${commandId}`,
+    kind: "userMessage",
+    revision: 1,
+    status: "completed",
+    steered: true,
+    turnId,
+    commandId,
+  },
 });
 
 const approval = (turnId: string) => ({
@@ -796,6 +811,44 @@ describe("MuseAdapterV2", () => {
       const terminal = yield* harness.takeEvent("turn.terminal");
       assert.equal(terminal.failure?.class, "authentication_error");
       assert.equal(terminal.failure?.message, message);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("sends the first words and paragraph before the next stream flush", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      const harness = yield* makeHarness(fake);
+      const { nativeId } = yield* startConversation(harness, fake);
+      yield* fake.emit("item/started", {
+        turnId: nativeId,
+        item: {
+          itemId: "answer",
+          turnId: nativeId,
+          status: "inProgress",
+          revision: 1,
+          kind: "agentMessage",
+          text: "",
+        },
+      });
+      for (const delta of ["First", " words.", "\n", "\n", "Next."]) {
+        yield* fake.emit("item/delta", { turnId: nativeId, itemId: "answer", delta });
+      }
+      yield* fake.emit("turn/completed", { turnId: nativeId, terminal: "completed" });
+      yield* harness.takeEvent("turn.terminal");
+      assert.deepEqual(
+        harness.allEvents.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "assistant_message" &&
+          event.turnItem.text
+            ? [[event.turnItem.text, event.turnItem.streaming]]
+            : [],
+        ),
+        [
+          ["First", true],
+          ["First words.\n\n", true],
+          ["First words.\n\nNext.", false],
+        ],
+      );
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
@@ -1659,6 +1712,26 @@ describe("MuseAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.effect("finishes work started by a Muse report that joined a user turn", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      const harness = yield* makeHarness(fake);
+      const { nativeId } = yield* startConversation(harness, fake);
+      yield* fake.emit("turn/started", { turnId: "report" });
+      yield* fake.emit("item/started", workflow("report", "build", "inProgress"));
+      yield* fake.emit("turn/completed", { turnId: "report", terminal: "completed" });
+      yield* fake.emit("turn/completed", { turnId: nativeId, terminal: "completed" });
+      yield* harness.takeEvent("turn.terminal");
+      assert.isTrue(yield* harness.runtime.hasPendingBackgroundWork!);
+
+      const next = yield* startConversation(harness, fake, 2);
+      yield* fake.emit("item/completed", workflow("report", "build", "completed", 2));
+      yield* fake.emit("item/completed", agentMessage(next.nativeId, "Done"));
+      yield* harness.takeEvent("message.updated");
+      assert.isFalse(yield* harness.runtime.hasPendingBackgroundWork!);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("names only the work a report turn is about, not work an earlier run reported", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakeMuse();
@@ -1891,6 +1964,472 @@ describe("MuseAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  const steered = Effect.fnUntraced(function* () {
+    const fake = yield* makeFakeMuse();
+    const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
+    const harness = yield* makeHarness(
+      fake,
+      INSTANCE_ID,
+      undefined,
+      undefined,
+      undefined,
+      runtimePolicy,
+      { continuationRequests: { offer: (request) => Effect.sync(() => offers.push(request)) } },
+    );
+    const turn = yield* startConversation(harness, fake);
+    const input = yield* turnInput(harness.providerThread);
+    const messageId = MessageId.make("steer-1");
+    yield* harness.runtime.steerTurn!({
+      threadId: THREAD_ID,
+      runId: input.runId,
+      providerThread: harness.providerThread,
+      providerTurnId: turn.providerTurn.id,
+      message: { ...input.message, messageId, text: "Also tidy up" },
+    });
+    const { commandId } = yield* fake.takeCall("turn/steer");
+    assert.strictEqual((yield* harness.takeEvent("steer.updated")).status, "pending");
+    const stop = harness.runtime.interruptTurn({
+      providerThread: harness.providerThread,
+      providerTurnId: turn.providerTurn.id,
+    });
+    const read = (turnId: string) => fake.emit("item/completed", steerRead(turnId, commandId));
+    return { fake, harness, offers, turn, steerId: commandId!, stop, read };
+  });
+
+  it.effect("shows a message sent into a run as waiting until Muse reads it", () =>
+    Effect.gen(function* () {
+      const { fake, harness, turn, read } = yield* steered();
+      yield* read(turn.nativeId);
+      const event = yield* harness.takeEvent("steer.updated");
+      assert.deepStrictEqual(
+        [event.messageId, event.status, event.unconfirmed],
+        ["steer-1", "completed", undefined],
+      );
+      yield* fake.emit("turn/completed", { turnId: turn.nativeId, terminal: "completed" });
+      assert.strictEqual((yield* harness.takeEvent("turn.terminal")).status, "completed");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("answers a message that came after Muse's last model call in the same run", () =>
+    Effect.gen(function* () {
+      const { fake, harness, offers, turn, steerId, read } = yield* steered();
+      yield* fake.emit("turn/completed", { turnId: turn.nativeId, terminal: "completed" });
+      yield* fake.emit("turn/started", { turnId: steerId });
+      yield* read(steerId);
+      yield* fake.emit("item/completed", agentMessage(steerId, "Tidied up"));
+      yield* fake.emit("turn/completed", { turnId: steerId, terminal: "completed" });
+      assert.strictEqual((yield* harness.takeEvent("steer.updated")).status, "completed");
+      assert.strictEqual((yield* harness.takeEvent("message.updated")).message.text, "Tidied up");
+      assert.strictEqual((yield* harness.takeEvent("turn.terminal")).status, "completed");
+      assert.lengthOf(offers, 0);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("takes back at Stop what Muse has not read, so that it does not go on", () =>
+    Effect.gen(function* () {
+      const { fake, harness, turn, steerId, stop } = yield* steered();
+      const stopping = yield* stop.pipe(Effect.forkScoped);
+      assert.strictEqual((yield* fake.takeCall("turn/unqueue")).params.turnId, steerId);
+      yield* fake.takeCall("turn/interrupt");
+      yield* fake.emit("turn/completed", { turnId: turn.nativeId, terminal: "cancelled" });
+      yield* Fiber.join(stopping);
+      // The chat sends a cancelled message along with the next one.
+      assert.strictEqual((yield* harness.takeEvent("steer.updated")).status, "cancelled");
+      assert.strictEqual((yield* harness.takeEvent("turn.terminal")).status, "interrupted");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("stops a queued message that starts before Muse refuses to give it back", () =>
+    Effect.gen(function* () {
+      const { fake, harness, offers, turn, steerId, stop } = yield* steered();
+      const reclaim = pendingPromise<Record<string, unknown>>();
+      fake.queueResponse("turn/unqueue", reclaim.promise);
+      const stopping = yield* stop.pipe(Effect.forkScoped);
+      yield* fake.takeCall("turn/unqueue");
+      yield* fake.emit("turn/completed", { turnId: turn.nativeId, terminal: "cancelled" });
+      yield* harness.takeEvent("turn.terminal");
+      yield* fake.emit("turn/started", { turnId: steerId });
+      yield* fake.emit("session/contextUsage", { usedTokens: 42_000, windowTokens: 200_000 });
+      yield* harness.takeEvent(
+        "provider_thread.updated",
+        (event) => event.providerThread.contextUsage?.usedTokens === 42_000,
+      );
+      reclaim.reject(new Error("already launched"));
+      yield* Fiber.join(stopping);
+      assert.lengthOf(offers, 0);
+      assert.strictEqual((yield* fake.takeCall("turn/interrupt")).params.turnId, steerId);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect.each(["starts during Stop", "has not started"] as const)(
+    "Stop between turns skips the grace period when a refused steer %s",
+    (fate) =>
+      Effect.gen(function* () {
+        const { fake, harness, offers, turn, steerId, stop } = yield* steered();
+        yield* fake.emit("turn/completed", { turnId: turn.nativeId, terminal: "completed" });
+        // Confirm the first turn ended and the adapter is waiting for the next one.
+        yield* fake.emit("session/contextUsage", { usedTokens: 42_000, windowTokens: 200_000 });
+        yield* harness.takeEvent(
+          "provider_thread.updated",
+          (event) => event.providerThread.contextUsage?.usedTokens === 42_000,
+        );
+        const reclaim = pendingPromise<Record<string, unknown>>();
+        fake.queueResponse("turn/unqueue", reclaim.promise);
+        const requested = yield* DateTime.now;
+        const stopping = yield* stop.pipe(Effect.andThen(DateTime.now), Effect.forkScoped);
+        yield* fake.takeCall("turn/unqueue");
+        if (fate === "starts during Stop") {
+          yield* fake.emit("turn/started", { turnId: steerId });
+          assert.strictEqual((yield* fake.takeCall("turn/interrupt")).params.turnId, steerId);
+        }
+        reclaim.reject(new Error("refused"));
+        yield* TestClock.adjust("2 seconds");
+        assert.deepStrictEqual(yield* Fiber.join(stopping), requested);
+        const receipt = yield* harness.takeEvent("steer.updated");
+        assert.deepStrictEqual([receipt.status, receipt.unconfirmed], ["completed", true]);
+        assert.strictEqual((yield* harness.takeEvent("turn.terminal")).status, "interrupted");
+        if (fate === "has not started") {
+          // A delayed start after Stop returns must still be caught.
+          yield* fake.emit("turn/started", { turnId: steerId });
+          assert.strictEqual((yield* fake.takeCall("turn/interrupt")).params.turnId, steerId);
+        }
+        assert.lengthOf(offers, 0);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("stops the turn Muse makes of a message it would not give back", () =>
+    Effect.gen(function* () {
+      const { fake, harness, offers, turn, steerId, stop } = yield* steered();
+      fake.queueResponse("turn/unqueue", new Error("refused"));
+      const stopping = yield* stop.pipe(Effect.forkScoped);
+      yield* fake.takeCall("turn/interrupt");
+      yield* fake.emit("turn/completed", { turnId: turn.nativeId, terminal: "cancelled" });
+      yield* Fiber.join(stopping);
+      yield* fake.emit("turn/started", { turnId: steerId });
+      assert.strictEqual((yield* fake.takeCall("turn/interrupt")).params.turnId, steerId);
+      yield* fake.emit("turn/completed", { turnId: steerId, terminal: "cancelled" });
+      // The next message is a turn like any other, and nothing of the stopped one shows in it.
+      const next = yield* startConversation(harness, fake, 2);
+      yield* fake.emit("turn/completed", { turnId: next.nativeId, terminal: "completed" });
+      assert.strictEqual(
+        (yield* harness.takeEvent("turn.terminal", (event) => event.runOrdinal === 2)).status,
+        "completed",
+      );
+      assert.lengthOf(offers, 0);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  const goalHarness = Effect.fnUntraced(function* (
+    existing: Partial<OrchestrationV2ProviderThread> | undefined = undefined,
+  ) {
+    const fake = yield* makeFakeMuse();
+    const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
+    const harness = yield* makeHarness(
+      fake,
+      INSTANCE_ID,
+      undefined,
+      undefined,
+      existing && { ...(yield* preallocatedProviderThread()), ...existing },
+      runtimePolicy,
+      { continuationRequests: { offer: (request) => Effect.sync(() => offers.push(request)) } },
+    );
+    const send = Effect.fnUntraced(function* (text: string, ordinal = 1, messageId?: string) {
+      const input = yield* turnInput(harness.providerThread, ordinal);
+      yield* harness.runtime.startTurn({
+        ...input,
+        message: {
+          ...input.message,
+          text,
+          ...(messageId ? { messageId: MessageId.make(messageId) } : {}),
+        },
+      });
+    });
+    const goal = (status: string) =>
+      fake.emit("session/goalChanged", {
+        goal: { objective: "Make it fast", status, percentComplete: 0 },
+      });
+    const goalShown = (status: string) =>
+      goal(status).pipe(
+        Effect.andThen(
+          harness.takeEvent(
+            "provider_thread.updated",
+            (event) => event.providerThread.goal?.status === status,
+          ),
+        ),
+      );
+    const round = Effect.fnUntraced(function* (turnId: string, text: string) {
+      yield* fake.emit("turn/started", { turnId });
+      yield* fake.emit("item/completed", agentMessage(turnId, text));
+    });
+    const calls = () => fake.calls.map((call) => call.method);
+    const answer = () =>
+      harness.takeEvent("message.updated").pipe(Effect.map((event) => event.message.text));
+    return { fake, harness, offers, send, goal, goalShown, round, calls, answer };
+  });
+
+  it.effect("shows a goal and keeps all of its rounds in one run", () =>
+    Effect.gen(function* () {
+      const { fake, harness, offers, send, goal, round, calls } = yield* goalHarness();
+      yield* send("/goal Make it fast");
+      const set = yield* fake.takeCall("goal/set");
+      assert.strictEqual(set.params.objective, "Make it fast");
+      // A goal call takes no other words, so T3's own rules follow it.
+      const rules = yield* fake.takeCall("turn/steer");
+      assert.strictEqual(rules.params.expectedTurnId, set.commandId);
+      assert.include(JSON.stringify(rules.params.input), "<runtime_info>");
+      assert.notInclude(calls(), "turn/start");
+      yield* goal("active");
+      yield* fake.emit("item/completed", steerRead(set.commandId!, rules.commandId));
+      yield* round(set.commandId!, "First round");
+      yield* fake.emit("turn/completed", { turnId: set.commandId!, terminal: "completed" });
+      yield* round("round-2", "Second round");
+      yield* goal("complete");
+      yield* fake.emit("turn/completed", { turnId: "round-2", terminal: "completed" });
+      assert.strictEqual((yield* harness.takeEvent("turn.terminal")).status, "completed");
+      const shown = harness.allEvents.flatMap((event) =>
+        event.type === "message.updated" ? [[event.message.text, event.message.runId]] : [],
+      );
+      assert.deepStrictEqual(shown, [
+        ["First round", "run-1"],
+        ["Second round", "run-1"],
+      ]);
+      const goals = harness.allEvents.flatMap((event) =>
+        event.type === "provider_thread.updated" && event.providerThread.goal
+          ? [event.providerThread.goal]
+          : [],
+      );
+      assert.deepStrictEqual(
+        [...new Set(goals.map(({ objective, status }) => `${status}: ${objective}`))],
+        ["active: Make it fast", "complete: Make it fast"],
+      );
+      assert.lengthOf(offers, 0);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("ends the run of a goal that takes a break, and opens one when it goes on", () =>
+    Effect.gen(function* () {
+      const { fake, harness, offers, send, goal, calls, answer } = yield* goalHarness();
+      yield* send("/goal Make it fast");
+      const { commandId } = yield* fake.takeCall("goal/set");
+      yield* goal("active");
+      yield* fake.emit("turn/completed", { turnId: commandId!, terminal: "completed" });
+      yield* Effect.yieldNow;
+      assert.isFalse(harness.allEvents.some((event) => event.type === "turn.terminal"));
+      yield* TestClock.adjust("2 seconds");
+      assert.strictEqual((yield* harness.takeEvent("turn.terminal")).status, "completed");
+      // The program must stay: it goes on by itself.
+      assert.isTrue(yield* harness.runtime.hasPendingBackgroundWork!);
+      yield* fake.emit("turn/started", { turnId: "later-round" });
+      yield* Effect.yieldNow;
+      assert.strictEqual(offers[0]?.notification?.summary, "Goal continues");
+      // Muse works now, and a goal call would spoil its log.
+      for (const [index, command] of ["Something else", "pause", "clear"].entries()) {
+        yield* send(`/goal ${command}`, index + 2);
+        assert.strictEqual(
+          yield* answer(),
+          "Muse Code is still working. Send this again when it is done.",
+        );
+      }
+      assert.deepStrictEqual(
+        calls().filter((method) => method.startsWith("goal/")),
+        ["goal/set"],
+      );
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("stops a goal between two rounds", () =>
+    Effect.gen(function* () {
+      const { fake, harness, send, goal, calls } = yield* goalHarness();
+      yield* send("/goal Make it fast");
+      const { commandId } = yield* fake.takeCall("goal/set");
+      yield* goal("active");
+      yield* fake.emit("turn/completed", { turnId: commandId!, terminal: "completed" });
+      const running = yield* harness.takeEvent("provider_turn.updated");
+      const interrupt = yield* harness.runtime
+        .interruptTurn({
+          providerThread: harness.providerThread,
+          providerTurnId: running.providerTurn.id,
+        })
+        .pipe(Effect.forkScoped);
+      yield* fake.takeCall("goal/pause");
+      yield* goal("paused");
+      yield* Fiber.join(interrupt);
+      assert.strictEqual((yield* harness.takeEvent("turn.terminal")).status, "interrupted");
+      assert.notInclude(calls(), "turn/interrupt");
+      assert.isFalse(yield* harness.runtime.hasPendingBackgroundWork!);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("answers goal commands that start no work", () =>
+    Effect.gen(function* () {
+      const { fake, send, goalShown, calls, answer } = yield* goalHarness();
+      yield* send("/goal", 1);
+      assert.strictEqual(yield* answer(), "No goal is set.");
+      yield* send("/goal clear", 2);
+      assert.strictEqual(yield* answer(), "No goal is set.");
+      yield* goalShown("active");
+      yield* send("/goal pause", 3);
+      assert.strictEqual(yield* answer(), "Goal paused. Send /goal resume to continue.");
+      yield* goalShown("paused");
+      yield* send("/goal", 4);
+      assert.strictEqual(yield* answer(), "Goal paused: Make it fast");
+      // Muse says no to a goal that ended meanwhile, and it is gone all the same.
+      fake.queueResponse(
+        "goal/clear",
+        new MspError({ code: -32030, message: "missing_goal", data: { kind: "commandRejected" } }),
+      );
+      yield* send("/goal clear", 5);
+      assert.strictEqual(yield* answer(), "Goal cleared.");
+      yield* send("/goal", 6);
+      assert.strictEqual(yield* answer(), "No goal is set.");
+      assert.notInclude(calls(), "turn/start");
+      assert.notInclude(calls(), "goal/set");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  const rejectedGoal = (reason: string) =>
+    new MspError({
+      code: -32030,
+      message: "Command rejected",
+      data: { kind: "commandRejected", reason },
+    });
+
+  it.effect.each([
+    { command: "clear", reason: "missing_goal", shown: null },
+    { command: "pause", reason: "missing_goal", shown: null },
+    {
+      command: "pause",
+      reason: "invalid_goal_state",
+      shown: { objective: "Make it fast", status: "paused" },
+    },
+  ])(
+    "reconciles /goal $command after $reason without a goal change notification",
+    ({ command, reason, shown }) =>
+      Effect.gen(function* () {
+        const { fake, harness, send, goalShown, answer } = yield* goalHarness();
+        yield* goalShown("active");
+        fake.queueResponse(`goal/${command}`, rejectedGoal(reason));
+        yield* send(`/goal ${command}`);
+        assert.isFalse(yield* harness.runtime.hasPendingBackgroundWork!);
+        assert.deepStrictEqual(
+          (yield* harness.takeEvent("provider_thread.updated")).providerThread.goal,
+          shown,
+        );
+        if (command === "pause" && !shown) assert.strictEqual(yield* answer(), "No goal is set.");
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect.each([
+    { command: "clear", reason: "invalid_goal_state" },
+    { command: "pause", reason: "runtime_busy" },
+  ])("keeps the active goal when Muse refuses /goal $command with $reason", ({ command, reason }) =>
+    Effect.gen(function* () {
+      const { fake, harness, send, goalShown } = yield* goalHarness();
+      yield* goalShown("active");
+      fake.queueResponse(`goal/${command}`, rejectedGoal(reason));
+      const error = yield* send(`/goal ${command}`).pipe(Effect.flip);
+      assert.strictEqual(error._tag, "ProviderAdapterTurnStartError");
+      assert.isTrue(yield* harness.runtime.hasPendingBackgroundWork!);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  const activeGoal = { goal: { objective: "Make it fast", status: "active" as const } };
+
+  it.effect("pauses the goal if the Muse host exits between rounds", () =>
+    Effect.gen(function* () {
+      const { fake, harness, goalShown } = yield* goalHarness();
+      yield* goalShown("active");
+      yield* fake.disconnect();
+      yield* Deferred.await(harness.eventsEnded);
+      const update = harness.allEvents.findLast(
+        (event) => event.type === "provider_thread.updated",
+      );
+      assert.strictEqual(update?.providerThread.status, "error");
+      assert.deepStrictEqual(update?.providerThread.goal, {
+        objective: "Make it fast",
+        status: "paused",
+      });
+      assert.isTrue(update?.sessionScoped);
+      assert.isFalse(yield* harness.runtime.hasPendingBackgroundWork!);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("shows a goal as paused after a restart, and resumes it", () =>
+    Effect.gen(function* () {
+      const { fake, harness, send, calls } = yield* goalHarness({
+        ...activeGoal,
+        nativeThreadRef: { driver: MUSE_PROVIDER, nativeId: "saved", strength: "strong" },
+      });
+      assert.strictEqual(harness.providerThread.goal?.status, "paused");
+      yield* send("/goal resume");
+      yield* fake.takeCall("goal/resume");
+      assert.notInclude(calls(), "turn/start");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("does not start a goal in the folder that the chat has left", () =>
+    Effect.gen(function* () {
+      const { fake, send, answer, calls } = yield* goalHarness({
+        nativeThreadRef: { driver: MUSE_PROVIDER, nativeId: "saved", strength: "strong" },
+        nativeMetadata: { museFolder: "/folder/before" },
+      });
+      yield* send("/goal Make it fast");
+      assert.include(yield* answer(), "This chat works in another folder now.");
+      assert.notInclude(calls(), "goal/set");
+      // Any message brings Muse to the new folder.
+      yield* send("Hello", 2);
+      const { commandId } = yield* fake.takeCall("turn/start");
+      yield* fake.emit("turn/completed", { turnId: commandId!, terminal: "completed" });
+      yield* Effect.yieldNow;
+      yield* send("/goal Make it fast", 3);
+      yield* fake.takeCall("goal/set");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("takes up a goal that a failed turn blocked when SSHCode tries again", () =>
+    Effect.gen(function* () {
+      const { fake, harness, send, goal, calls } = yield* goalHarness();
+      yield* send("/goal Make it fast");
+      const { commandId } = yield* fake.takeCall("goal/set");
+      yield* goal("active");
+      yield* fake.emit("turn/completed", {
+        turnId: commandId!,
+        terminal: "failed",
+        error: { message: "Overloaded" },
+      });
+      yield* goal("blocked");
+      assert.strictEqual((yield* harness.takeEvent("turn.terminal")).status, "failed");
+      yield* fake.takeCall("turn/steer");
+      yield* send("Continue where you left off", 2, "provider-retry:run-1");
+      const resumed = yield* fake.takeCall("goal/resume");
+      const words = yield* fake.takeCall("turn/steer");
+      assert.strictEqual(words.params.expectedTurnId, resumed.commandId);
+      assert.include(JSON.stringify(words.params.input), "Continue where you left off");
+      assert.notInclude(calls(), "turn/start");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("says what to do about a Muse without goals", () =>
+    Effect.gen(function* () {
+      const { fake, harness, send } = yield* goalHarness();
+      fake.queueResponse(
+        "goal/set",
+        new MspError({
+          code: -32601,
+          message: "method not found",
+          data: { kind: "methodNotFound" },
+        }),
+      );
+      const error = yield* send("/goal Make it fast").pipe(Effect.flip);
+      const terminal = yield* harness.takeEvent("turn.terminal");
+      assert.strictEqual(
+        terminal.status === "failed" ? terminal.failure.message : undefined,
+        "This version of Muse Code has no goals. Update Muse Code.",
+      );
+      assert.strictEqual(error._tag, "ProviderAdapterTurnStartError");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("shows a subagent once, without its launch and result as tools", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakeMuse();
@@ -2000,7 +2539,15 @@ describe("MuseAdapterV2", () => {
     (parent) =>
       Effect.gen(function* () {
         const fake = yield* makeFakeMuse();
-        const harness = yield* makeHarness(fake);
+        const stopped = yield* Deferred.make<boolean>();
+        const harness = yield* makeHarness(fake).pipe(
+          Effect.provideService(AgentScope, {
+            ...AgentScope.defaultValue(),
+            wrap: ({ command, args }) =>
+              Effect.succeed({ command, args, unit: "t3code-muse-test.scope" }),
+            stop: (_, killed) => Deferred.succeed(stopped, killed === true).pipe(Effect.asVoid),
+          }),
+        );
         const turn = yield* startConversation(harness, fake);
         yield* fake.emit("item/started", {
           turnId: turn.nativeId,
@@ -2034,6 +2581,8 @@ describe("MuseAdapterV2", () => {
         );
         assert.isTrue(yield* harness.runtime.hasPendingBackgroundWork!);
         assert.deepEqual(yield* harness.runtime.backgroundJobs!, [{ startedAtMs: 0 }]);
+        const release = pendingPromise<void>();
+        fake.holdClose(release.promise);
         const stop = yield* harness.runtime
           .interruptTurn({
             providerThread: harness.providerThread,
@@ -2045,6 +2594,10 @@ describe("MuseAdapterV2", () => {
           assert.strictEqual((yield* fake.takeCall("turn/interrupt")).params.turnId, turn.nativeId);
           yield* fake.emit("turn/completed", { turnId: turn.nativeId, terminal: "cancelled" });
         }
+        yield* Effect.promise(() => fake.closing);
+        yield* fake.exitProcess("SIGKILL");
+        release.resolve();
+        assert.isFalse(yield* Deferred.await(stopped));
         yield* Fiber.join(stop);
         assert.isAbove(fake.closeCount(), 0);
         assert.isFalse(yield* harness.runtime.hasPendingBackgroundWork!);
@@ -2876,6 +3429,7 @@ describe("MuseAdapterV2", () => {
         });
         const steer = yield* fake.takeCall("turn/steer");
         assert.include(JSON.stringify(steer.params.input), "<runtime_info>");
+        yield* fake.emit("item/completed", steerRead(turn2.call.commandId!, steer.commandId));
         yield* complete(harness, fake, turn2.call);
         assert.isUndefined(record(lastThread(harness))?.compacted);
         assert.isFalse((yield* sendTurn(harness, fake, 3)).sent);

@@ -64,8 +64,11 @@ interface AttachedTab {
   relay: CdpRelayConnection | null;
   screenshotTurn: object | null;
   readonly waitingScreenshots: Array<() => void>;
-  /** Screenshots Chromium has not answered, a superseded one included. */
-  screenshotsInFlight: number;
+  /** Sent screenshots still awaiting a reply. Timed-out ones only keep their turn. */
+  awaitedScreenshots: number;
+  painting: boolean;
+  activity: { pending: number; timer?: Fiber.Fiber<void> } | null;
+  screencast: object | null;
   /** Where the server wants this tab's downloads; null keeps Electron's own handling. */
   downloadDirectory: string | null;
   /** The guid CDP gave the download that is about to start. */
@@ -115,8 +118,8 @@ export class DesktopBrowserHost extends Context.Service<
       item: Electron.DownloadItem,
     ) => "person" | "agent" | null;
     /**
-     * Whether a server tab has a screenshot in flight. The web app keeps such a
-     * guest composited behind the app, since an offscreen one sends no frame.
+     * Whether a server tab needs frames. The web app keeps such a guest
+     * composited behind the app, since an offscreen one can stop painting.
      */
     readonly captures: Stream.Stream<{
       readonly key: DesktopBrowserTabKey;
@@ -168,11 +171,16 @@ export const make = Effect.gen(function* () {
   ) =>
     new Promise<unknown>((resolve, reject) => {
       let settled = false;
+      let sent = false;
       let timeout: Fiber.Fiber<void> | undefined;
       const settle = (finish: () => void) => {
         if (settled) return;
         settled = true;
         timeout?.interruptUnsafe();
+        if (sent) {
+          tab.awaitedScreenshots--;
+          updatePainting(tab);
+        }
         finish();
       };
       const start = () => {
@@ -189,10 +197,11 @@ export const make = Effect.gen(function* () {
         }
         const turn = {};
         tab.screenshotTurn = turn;
-        if (tab.screenshotsInFlight++ === 0) publishCapturing(tab, true);
+        sent = true;
+        tab.awaitedScreenshots++;
+        updatePainting(tab);
         capture()
           .finally(() => {
-            if (--tab.screenshotsInFlight === 0) publishCapturing(tab, false);
             if (tab.screenshotTurn === turn) nextScreenshot(tab);
           })
           .then(
@@ -214,9 +223,57 @@ export const make = Effect.gen(function* () {
       else tab.waitingScreenshots.push(start);
     });
 
-  const publishCapturing = (tab: AttachedTab, capturing: boolean) => {
-    if (tabs.get(keyOf(tab.key)) !== tab) return;
+  const updatePainting = (tab: AttachedTab, detached = false) => {
+    const capturing =
+      !detached && (tab.awaitedScreenshots > 0 || tab.activity !== null || tab.screencast !== null);
+    if (tab.painting === capturing || tabs.get(keyOf(tab.key)) !== tab) return;
+    tab.painting = capturing;
     runFork(PubSub.publish(captures, { key: tab.key, capturing }));
+  };
+
+  // Calls overlap. Keep the guest painting through the last reply and briefly between calls.
+  // A script that never returns loses its hold at the server's evaluation deadline.
+  const whileActive = async (tab: AttachedTab, run: () => Promise<unknown>) => {
+    const activity: NonNullable<AttachedTab["activity"]> = tab.activity ?? { pending: 0 };
+    tab.activity = activity;
+    const restAfter = (seconds: number) => {
+      activity.timer?.interruptUnsafe();
+      activity.timer = runFork(
+        Effect.sleep(Duration.seconds(seconds)).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              if (tab.activity !== activity) return;
+              tab.activity = null;
+              updatePainting(tab);
+            }),
+          ),
+        ),
+      );
+    };
+    activity.pending++;
+    restAfter(15);
+    updatePainting(tab);
+    try {
+      return await run();
+    } finally {
+      if (tab.activity === activity && --activity.pending === 0) restAfter(5);
+    }
+  };
+
+  const releaseRelay = (tab: AttachedTab, detached = false) => {
+    tab.relay = null;
+    tab.activity?.timer?.interruptUnsafe();
+    tab.activity = null;
+    if (tab.screencast !== null) {
+      tab.screencast = null;
+      void sendPageCommand(
+        tab.debuggee.webContents,
+        tab.debuggee.debugger,
+        "Page.stopScreencast",
+        {},
+      ).catch(() => {});
+    }
+    updatePainting(tab, detached);
   };
 
   const relayFor = (tab: AttachedTab) => {
@@ -226,10 +283,32 @@ export const make = Effect.gen(function* () {
       sendPageCommand(webContents, debuggee, method, params, sessionId);
     const relay: CdpRelayConnection = createCdpRelayConnection(
       {
-        send: (method, params, sessionId) =>
-          method === "Page.captureScreenshot"
-            ? takeScreenshot(tab, relay, () => send(method, params, sessionId))
-            : send(method, params, sessionId),
+        send: (method, params, sessionId) => {
+          const run = () => send(method, params, sessionId);
+          if (method === "Page.captureScreenshot") return takeScreenshot(tab, relay, run);
+          if (method === "Page.startScreencast") {
+            const cast = {};
+            tab.screencast = cast;
+            updatePainting(tab);
+            return run().catch((cause: unknown) => {
+              if (tab.screencast === cast) tab.screencast = null;
+              updatePainting(tab);
+              throw cause;
+            });
+          }
+          if (method === "Page.stopScreencast") {
+            tab.screencast = null;
+            updatePainting(tab);
+          }
+          if (
+            method.startsWith("Input.") ||
+            method === "Page.navigate" ||
+            method === "Runtime.evaluate" ||
+            method === "Runtime.callFunctionOn"
+          )
+            return whileActive(tab, run);
+          return run();
+        },
         targetId: () =>
           debuggee
             .sendCommand("Target.getTargetInfo")
@@ -310,9 +389,8 @@ export const make = Effect.gen(function* () {
     const id = keyOf(key);
     const tab = tabs.get(id);
     if (!tab) return;
-    if (tab.screenshotsInFlight > 0) publishCapturing(tab, false);
+    releaseRelay(tab, true);
     tabs.delete(id);
-    tab.relay = null;
     // Electron would download on with nobody left to read the file.
     for (const item of tab.agentDownloads.values()) item.cancel();
     tab.debuggee.debugger.off("message", tab.onMessage);
@@ -330,7 +408,10 @@ export const make = Effect.gen(function* () {
       relay: null,
       screenshotTurn: null,
       waitingScreenshots: [],
-      screenshotsInFlight: 0,
+      awaitedScreenshots: 0,
+      painting: false,
+      activity: null,
+      screencast: null,
       downloadDirectory: null,
       pendingDownloadGuid: null,
       agentDownloads: new Map(),
@@ -371,7 +452,7 @@ export const make = Effect.gen(function* () {
       }
       if (command.value.type === "release") {
         // A new server connection starts with a fresh relay and fresh sessions.
-        tab.relay = null;
+        releaseRelay(tab);
         return;
       }
       if (AGENT_INPUT_COMMAND.test(command.value.message)) tab.agentInputAt = performance.now();
@@ -388,7 +469,7 @@ export const make = Effect.gen(function* () {
     Effect.forEach(
       [...tabs.values()],
       (tab) => {
-        tab.relay = null;
+        releaseRelay(tab);
         return PubSub.publish(outbox, { type: "attached", ...tab.key });
       },
       { discard: true },

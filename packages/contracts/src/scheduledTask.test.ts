@@ -7,6 +7,7 @@ import {
   ScheduledTaskUpsertInput,
   ScheduledTaskListResult,
   ScheduledTaskSchedule,
+  ScheduledTaskMcpUpsertSchedule,
   ScheduledTaskUpsertSchedule,
 } from "./scheduledTask.ts";
 
@@ -170,4 +171,48 @@ describe("webhook schedules", () => {
       );
     },
   );
+});
+
+it("round trips fixed-time catch-up as an optional boolean for the app and tools", () => {
+  const daily = { type: "fixed_time", timeOfDay: "09:00" };
+  const older = Schema.decodeUnknownSync(
+    Schema.Struct({ type: Schema.Literal("fixed_time"), timeOfDay: Schema.String }),
+  );
+  for (const decode of [
+    decodeSchedule,
+    decodeUpsertSchedule,
+    Schema.decodeUnknownSync(ScheduledTaskMcpUpsertSchedule),
+  ]) {
+    expect(decode(daily)).toEqual(daily);
+    for (const runMissed of [true, false]) {
+      const saved = decode({ ...daily, runMissed });
+      expect(saved).toEqual({ ...daily, runMissed });
+      expect(older(saved)).toEqual(daily);
+    }
+    expect(() => decode({ ...daily, runMissed: "true" })).toThrow();
+  }
+});
+
+it("reads interval days and hours and refuses invalid windows", () => {
+  const interval = { type: "interval", everyMs: 900_000 };
+  for (const decode of [
+    decodeSchedule,
+    decodeUpsertSchedule,
+    Schema.decodeUnknownSync(ScheduledTaskMcpUpsertSchedule),
+  ]) {
+    const night = { ...interval, weekdays: [0, 2], hours: "22:00-03:00" };
+    expect(decode(night)).toEqual(night);
+    expect(decode({ ...interval, hours: null })).toEqual({ ...interval, hours: null });
+    for (const hours of [
+      "",
+      "09:00",
+      "8:00-09:00",
+      "10:00-24:00",
+      "10:60-13:00",
+      "09:00-09:00",
+      "01:22-9:00-",
+    ])
+      expect(() => decode({ ...interval, hours })).toThrow();
+    expect(() => decode({ ...interval, weekdays: [7] })).toThrow();
+  }
 });

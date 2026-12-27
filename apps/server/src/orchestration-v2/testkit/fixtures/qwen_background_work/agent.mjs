@@ -5,7 +5,7 @@
 import * as NodeReadline from "node:readline";
 
 const sessionId = "qwen-background";
-const answerFile = process.argv[2];
+const [, , answerFile, end] = process.argv;
 const send = (body) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...body }) + "\n");
 const update = (body) => send({ method: "session/update", params: { sessionId, update: body } });
 const say = (text, _meta) =>
@@ -38,12 +38,22 @@ const tool = (toolCallId, toolName, kind, rawInput, text, rawOutput) => {
 };
 const shell = { taskId: "bg_1", status: "completed", kind: "shell", toolUseId: "call_shell" };
 const agent = { taskId: "agent_1", status: "completed", kind: "agent", toolUseId: "call_agent" };
+let waiting = false;
 
 for await (const line of NodeReadline.createInterface({ input: process.stdin })) {
   const { method, id } = JSON.parse(line);
   if (method === "initialize") send({ id, result: { protocolVersion: 1, agentCapabilities: {} } });
   else if (method === "session/new") send({ id, result: { sessionId } });
   else if (method === "session/prompt") {
+    if (waiting) {
+      say("Background work completed.", {
+        source: "background_task_completed",
+        backgroundTask: shell,
+      });
+      say("The build passed.");
+      send({ id, result: { stopReason: "end_turn" } });
+      continue;
+    }
     const command = "pnpm build";
     tool(
       "call_shell",
@@ -52,6 +62,12 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
       { command, is_background: true },
       "Background shell started.\nid: bg_1\npid: 1",
     );
+    if (answerFile === "two-chats") {
+      waiting = true;
+      say("Building.");
+      send({ id, result: { stopReason: "end_turn" } });
+      continue;
+    }
     tool(
       "call_agent",
       "agent",
@@ -71,7 +87,12 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
     });
   } else if (method === undefined && id === "own-turn") {
     say("Background work completed.", { source: "background_notification", backgroundTask: shell });
-    say("The build passed.", { source: "background_notification_response", backgroundTask: shell });
+    if (end === "fails") say("[notification error] 500 The server had an error");
+    else
+      say("The build passed.", {
+        source: "background_notification_response",
+        backgroundTask: shell,
+      });
     say("", { source: "background_notification_response", backgroundTask: shell });
     send({
       method: "_qwencode/end_turn",

@@ -262,3 +262,57 @@ async function render(element: ReactNode, _options?: { router: boolean }) {
   const rerender = (next: ReactNode) => act(() => root.render(next));
   return { rerender, unmount, [Symbol.asyncDispose]: unmount };
 }
+
+it("finds outside edits in an open tree and rests behind another window or chat", async () => {
+  const state = setup();
+  const show = (mode: "visible" | "hidden") => (
+    <Activity mode={mode}>
+      <state.Probe />
+    </Activity>
+  );
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const focused = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  try {
+    await using screen = await render(show("visible"));
+    await state.settle(0);
+    await act(async () => {
+      vi.advanceTimersByTime(15_000);
+    });
+    expect(state.calls).toHaveLength(2);
+    expect(state.view.isPending).toBe(false);
+    await act(async () => {
+      vi.advanceTimersByTime(60_000);
+    });
+    expect(state.calls).toHaveLength(2);
+    const entry = { path: "from-outside.txt", kind: "file" } as const;
+    await state.settle(1, [entry]);
+    expect(state.view.entries).toEqual([entry]);
+
+    focused.mockReturnValue(false);
+    window.dispatchEvent(new Event("blur"));
+    await act(async () => {
+      vi.advanceTimersByTime(60_000);
+    });
+    expect(state.calls).toHaveLength(2);
+    focused.mockReturnValue(true);
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(state.calls).toHaveLength(3);
+    await state.settle(2);
+    expect(state.view.entries).toEqual([]);
+    await screen.rerender(show("hidden"));
+    await act(async () => {
+      vi.advanceTimersByTime(60_000);
+    });
+    expect(state.calls).toHaveLength(3);
+    await screen.rerender(show("visible"));
+    expect(state.calls).toHaveLength(4);
+    expect(state.view.isPending).toBe(false);
+    await state.settle(3, [entry]);
+    expect(state.view.entries).toEqual([entry]);
+  } finally {
+    focused.mockRestore();
+    vi.useRealTimers();
+  }
+});

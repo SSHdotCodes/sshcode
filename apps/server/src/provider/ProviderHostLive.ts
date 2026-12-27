@@ -5,6 +5,7 @@
  * @module provider/ProviderHostLive
  */
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { ProviderCredentialError } from "@t3tools/provider-core/server/errors";
 import * as Clock from "effect/Clock";
 import * as Crypto from "effect/Crypto";
@@ -26,6 +27,7 @@ import * as ServerConfig from "../config.ts";
 import { harnessEnvironment } from "../secrets/ConnectedTools.ts";
 import * as ApiKeyStore from "../secrets/ApiKeyStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { makeInternetReachable } from "./internetReach.ts";
 import * as ProviderCredentialStore from "./ProviderCredentialStore.ts";
 
 /** The first agent check waits this long after a start, and each further one a little longer. */
@@ -106,6 +108,7 @@ export const layer = Layer.effect(
       : undefined;
     const withBackgroundProbePermit = makeBackgroundProbeLimiter();
     const nextPeriodicProbeOffsetFraction = makePeriodicProbeOffsetAssigner();
+    const internetReachable = makeInternetReachable(yield* HostProcess.Environment);
     return ProviderHost.ProviderHost.of({
       prepareChatEnvironment: (input) =>
         chatTemp.environment(input).pipe(
@@ -132,6 +135,7 @@ export const layer = Layer.effect(
       ...(initialProbeReady ? { initialProbeReady } : {}),
       withBackgroundProbePermit,
       nextPeriodicProbeOffsetFraction,
+      internetReachable,
       shouldRunBackgroundWork: backgroundPolicy.shouldRunScopeWork,
       savedApiKey: (name) =>
         apiKeys?.shared(name, { forProvider: true }).pipe(Effect.orElseSucceed(() => undefined)) ??

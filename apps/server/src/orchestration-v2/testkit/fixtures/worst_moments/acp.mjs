@@ -29,6 +29,7 @@ let turns = 0;
 
 const errors = {
   "signed-out": { code: -32000, message: "Authentication required" },
+  offline: { code: -32603, message: "Internal error: Connection error." },
   "disk-full": {
     code: -32603,
     message: "Internal error",
@@ -53,6 +54,7 @@ function prompt(id, text) {
       await update({ sessionUpdate: "tool_call_update", toolCallId, status, rawOutput });
   };
   return playTurn(text, {
+    session: sessionId,
     say: (words) =>
       update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: words } }),
     command: (title) => command(title, "in_progress"),

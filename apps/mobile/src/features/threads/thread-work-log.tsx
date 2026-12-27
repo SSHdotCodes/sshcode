@@ -4,6 +4,7 @@ import { TeamBoardNoteRow } from "./TeamBoardNoteRow";
 import { formatTranscriptTimestamp } from "../../lib/time";
 import { CreatedChatCard } from "./CreatedChatCard";
 import { noticeIsDivider } from "@t3tools/client-runtime/state/chat-dividers";
+import { providerErrorDetails } from "@t3tools/client-runtime/state/provider-error-presentation";
 import { automaticProviderRetryPresentation } from "@t3tools/shared/orchestrationV2ThreadError";
 import { SubagentStatusDot } from "./SubagentStatusDot";
 import { ThreadSubagentGroup } from "./thread-subagent-group";
@@ -876,7 +877,7 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
     );
     const warning = failureItem.failure.class === "usage_limit";
     const message = automatic?.detail ?? summary ?? failureItem.failure.message;
-    const errorDetail = summary ? failureItem.failure.message : undefined;
+    const errorDetail = providerErrorDetails(failureItem.failure);
     const verificationUrl = failureItem.failure.verificationUrl;
     const resetAt = failureItem.failure.resetAt;
     const resetTime = resetAt

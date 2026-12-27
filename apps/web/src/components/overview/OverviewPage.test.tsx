@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, type ReactNode } from "react";
+import { act, useEffect, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vite-plus/test";
 
@@ -9,6 +9,11 @@ const state = vi.hoisted(() => ({
   pending: true,
   environmentId: null as string | null,
   answer: "",
+  visit: "first",
+}));
+vi.mock("@tanstack/react-router", async (original) => ({
+  ...(await original<typeof import("@tanstack/react-router")>()),
+  useLocation: () => state.visit,
 }));
 vi.mock("../../state/environments", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../state/environments")>()),
@@ -44,7 +49,12 @@ vi.mock("../../hooks/useOverviewBriefing", () => ({
   useOverviewBriefing: () => ({ reading: false, failed: false, text: null, generatedAt: null }),
 }));
 vi.mock("../ChatMarkdown", () => ({ default: (props: { text: string }) => <p>{props.text}</p> }));
-vi.mock("./NeedsYouList", () => ({ NeedsYouList: () => null }));
+vi.mock("./NeedsYouList", () => ({
+  NeedsYouList: (props: { onRowsChange: (rows: never[], ready: boolean) => void }) => {
+    useEffect(() => props.onRowsChange([], true), [props.onRowsChange]);
+    return null;
+  },
+}));
 vi.mock("../OverviewComposer", () => ({
   OverviewComposer: (props: { onSend: (text: string) => void }) => (
     <button type="button" onClick={() => props.onSend("What is new?")}>
@@ -85,6 +95,27 @@ it("asks to connect a computer only when this app has none of its own", async ()
   state.pending = false;
   await act(async () => root.render(<OverviewPage key="hosted" />));
   expect(container.textContent).toContain("Connect to your Mac");
+});
+
+it("returns to the same spot on Back but starts a fresh visit at the top", async () => {
+  const OverviewPage = Route.options.component!;
+  Object.assign(state, { pending: false, environmentId: "here", visit: "first-look" });
+  const show = async () => {
+    await act(async () => root.render(<OverviewPage />));
+    return container.querySelector<HTMLElement>(".overflow-y-auto")!;
+  };
+  const list = await show();
+  list.scrollTop = 1230;
+  list.dispatchEvent(new Event("scroll"));
+  state.visit = "chat";
+  await show();
+  list.scrollTop = 1350;
+  await act(async () => root.render(null));
+  state.visit = "first-look";
+  expect((await show()).scrollTop).toBe(1230);
+  await act(async () => root.render(null));
+  state.visit = "fresh-look";
+  expect((await show()).scrollTop).toBe(0);
 });
 
 it("stops following an answer once its reader scrolls up without a wheel", async () => {

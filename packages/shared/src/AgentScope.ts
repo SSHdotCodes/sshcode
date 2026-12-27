@@ -1,13 +1,14 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import type * as Scope from "effect/Scope";
 
 /**
  * Isolates long-lived agent and terminal processes from the server on Linux.
  *
  * Each wrapped command runs with a high `oom_score_adj`, so the kernel OOM
  * killer picks it before the server. Under a systemd user manager it also runs
- * in its own transient scope, so systemd-oomd (which kills whole leaf cgroups)
- * kills one agent instead of the server and every other agent.
+ * in its own transient scope for CPU weighting and targeted cleanup. Scopes
+ * can share the server's agent memory group and its aggregate limit.
  *
  * On macOS agents (not terminals) start slightly less urgent instead, so their
  * work waits for the window and the server.
@@ -16,6 +17,8 @@ import * as Effect from "effect/Effect";
  * unchanged, which is also the behavior on Windows and in tests.
  */
 export interface AgentScopeShape {
+  /** Whether providers should use this server's scopes instead of a private cgroup lease. */
+  readonly sharesAgentMemory?: Effect.Effect<boolean>;
   /**
    * Wraps the command that starts an agent or terminal. `name` labels the
    * scope unit, for example "claude" or "terminal". `env` is the environment
@@ -29,9 +32,10 @@ export interface AgentScopeShape {
     readonly threadId?: string | undefined;
     readonly env?: NodeJS.ProcessEnv | undefined;
     /**
-     * Set for terminals, so a job the user detached (tmux, nohup) outlives a
-     * server restart. Agents leave it unset: the next server stops agents a
-     * killed server left running before it resumes their sessions.
+     * Set for terminals and durable jobs, so a job the user detached (tmux,
+     * nohup) or an agent's long job outlives a server restart. Agents leave it
+     * unset: the next server stops agents a killed server left running before
+     * it resumes their sessions.
      */
     readonly survivesRestart?: boolean | undefined;
   }) => Effect.Effect<AgentScopeCommand>;
@@ -43,9 +47,15 @@ export interface AgentScopeShape {
   readonly oomKilled: (threadId: string) => Effect.Effect<boolean>;
   /**
    * Reaps processes left after the owning agent exits, including setsid
-   * descendants outside its process group. Preserves systemd OOM diagnosis.
+   * descendants outside its process group. Pass true only for an unexpected
+   * SIGKILL of the agent itself. An intentional stop cannot establish an OOM.
    */
   readonly stop: (unit: string, exitedBySigkill?: boolean) => Effect.Effect<void>;
+  /**
+   * Kills everything still in the scope and waits until it is empty, for a Stop that must not
+   * leave a detached child working on. False when something could not be killed in time.
+   */
+  readonly end?: (unit: string) => Effect.Effect<boolean>;
   /**
    * Forgets the thread's scope. The session manager calls it before it opens
    * a provider session, so a scope only answers for the session that launched
@@ -58,6 +68,30 @@ export interface AgentScopeShape {
    * Fails closed (`true`) when the scope cannot be inspected safely.
    */
   readonly hasExtraLiveProcesses?: (threadId: string) => Effect.Effect<boolean>;
+  /** Remember stops until this session closes, including while it hands over its programs. */
+  readonly trackSession?: (
+    threadId: string,
+    instanceId: string,
+  ) => Effect.Effect<void, never, Scope.Scope>;
+  /**
+   * Called right before an idle agent closes. Records the programs it left running, such as a dev
+   * server, so they go on without it (`goesOn`) and stay with the chat until `endLeft`.
+   */
+  readonly handOver?: (input: {
+    readonly unit: string;
+    readonly threadId: string;
+    readonly instanceId: string;
+    /** Epoch ms. An agent whose chat was stopped or ended since leaves nothing (`endLeft`). */
+    readonly turnBeganAt: number;
+  }) => Effect.Effect<void>;
+  /** Whether a closing agent's scope holds programs that go on without it. */
+  readonly goesOn?: (unit: string) => Effect.Effect<boolean>;
+  /** The chats whose idle agents left something running. */
+  readonly left?: Effect.Effect<ReadonlyArray<{ readonly threadId: string }>>;
+  /** Ends what idle agents of a chat, or of accounts, left running. */
+  readonly endLeft?: (
+    owner: { readonly threadId: string } | { readonly instanceIds: ReadonlyArray<string> },
+  ) => Effect.Effect<void>;
 }
 
 /** Effect's Node spawner represents a signal exit as a PlatformError with this native cause. */

@@ -112,6 +112,7 @@ describe("sign-in recovery with a saved token", () => {
             Effect.succeed({
               runs: [{ id: stop.runId, providerThreadId: "provider-thread-signed-out" }],
               providerThreads: [{ id: "provider-thread-signed-out", providerSessionId: sessionId }],
+              turnItems: [],
             }),
         } as never),
         Effect.provideService(ThreadManagement.ThreadManagementService, {
@@ -241,6 +242,7 @@ describe("sign-in recovery revalidation", () => {
     "snooze",
     "settled",
     "pending request",
+    "stopped by an agent",
     "active",
     "archived",
     "deleted",
@@ -259,6 +261,7 @@ describe("sign-in recovery revalidation", () => {
       const entered = yield* Deferred.make<void>();
       const checked = yield* Deferred.make<void>();
       let deleted = false;
+      const turnItems: Array<unknown> = [];
       const thread = {
         id: threadId,
         lineage: { relationshipToParent: change === "delegated task" ? "subagent" : null },
@@ -278,6 +281,7 @@ describe("sign-in recovery revalidation", () => {
         Effect.provideService(ProjectionStore.ProjectionStoreV2, {
           getSignedOutStops: () => Effect.succeed([stop]),
           getThreadShell: () => Effect.sync(() => (deleted ? null : thread)),
+          getThreadRecords: () => Effect.sync(() => ({ turnItems })),
         } as never),
         Effect.provideService(ThreadManagement.ThreadManagementService, {
           dispatch: (command: unknown) => Effect.sync(() => void dispatched.push(command)),
@@ -343,6 +347,9 @@ describe("sign-in recovery revalidation", () => {
           break;
         case "pending request":
           thread.pendingRuntimeRequest = {};
+          break;
+        case "stopped by an agent":
+          turnItems.push({ type: "run_interrupt_request" });
           break;
         case "active":
           thread.status = "running";
@@ -414,6 +421,7 @@ describe("sign-in recovery of the other programs", () => {
               deletedAt: null,
               settledOverride: null,
             }),
+          getThreadRecords: () => Effect.succeed({ turnItems: [] }),
         } as never),
         Effect.provideService(ThreadManagement.ThreadManagementService, {
           dispatch: (command: { readonly commandId: string }) =>
@@ -480,6 +488,19 @@ describe("sign-in recovery of the other programs", () => {
       state.provider = ready;
       yield* minutes(1);
       expect(asked).toEqual(["grok-5"]);
+      expect(steps).toEqual(continued);
+    }),
+  );
+
+  it.effect("continues it too when the computer's clock was set back meanwhile", () =>
+    Effect.gen(function* () {
+      const { state, steps, minutes } = yield* setup({ answers: true });
+      yield* minutes(200);
+      // To before the chat stopped, too.
+      const earlier = DateTime.subtract(yield* DateTime.now, { hours: 5 });
+      yield* TestClock.setTime(DateTime.toEpochMillis(earlier));
+      state.provider = ready;
+      yield* minutes(1);
       expect(steps).toEqual(continued);
     }),
   );

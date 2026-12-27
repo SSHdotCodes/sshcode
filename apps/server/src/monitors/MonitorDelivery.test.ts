@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { type OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -325,6 +326,15 @@ it.effect("output nobody asked for wakes an idle chat less and less often", () =
       wokenAt.length = 0;
       yield* minutes(20, (at) => offer("asked", `epoch ${at}`, true));
       expect(wokenAt).toHaveLength(10);
+
+      // The clock set back three hours holds nothing for three hours.
+      yield* minutes(5, () => Effect.void);
+      wokenAt.length = 0;
+      const now = yield* Clock.currentTimeMillis;
+      yield* TestClock.setTime(now - 3 * 60 * 60 * 1_000);
+      yield* offer("asked", "after the clock changed", true);
+      yield* minutes(3, () => Effect.void);
+      expect(wokenAt).toHaveLength(1);
     }).pipe(
       Effect.provide(
         MonitorDelivery.layer.pipe(
@@ -507,6 +517,7 @@ it.effect("discards a failed monitor wake when Stop invalidates it during backof
           ),
           Layer.provide(
             Layer.mock(Orchestrator.OrchestratorV2)({
+              getThreadShell: () => Effect.succeed(null),
               dispatch: () =>
                 Queue.offer(attempts, undefined).pipe(
                   Effect.andThen(new Orchestrator.OrchestratorProjectionError({ threadId })),
@@ -560,6 +571,7 @@ it.effect("delivers a monitor exit when storage recovers after the first seven a
           ),
           Layer.provide(
             Layer.mock(Orchestrator.OrchestratorV2)({
+              getThreadShell: () => Effect.succeed(null),
               dispatch: (command) =>
                 Queue.offer(attempts, command.commandId).pipe(
                   Effect.andThen(() =>
@@ -840,6 +852,233 @@ it.effect("a retry cannot present older progress as the latest monitor state", (
                     return yield* new Orchestrator.OrchestratorProjectionError({ threadId });
                   }
                   if (command.type === "message.dispatch") delivered.push(command.text);
+                  return { sequence: 0, storedEvents: [] };
+                }),
+            }),
+          ),
+        ),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "nearby exits share a deadline, while failures, silence and Stop take effect at once",
+  () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("shared");
+      const events = yield* Queue.unbounded<MonitorService.MonitorEvent>();
+      const received: string[] = [];
+      const acknowledged: string[] = [];
+      let generation = 0;
+      let busy = false;
+      const end = (id: string, outcome: "completed" | "failed" | "updated" = "completed") =>
+        Queue.offer(events, {
+          monitorId: id,
+          threadId,
+          sequence: 1,
+          generation,
+          urgent: outcome === "updated",
+          text: id,
+          notification: { source: { kind: "monitor" }, outcome, summary: id },
+        });
+      const delivery = MonitorDelivery.layer.pipe(
+        Layer.provide(
+          Layer.mock(MonitorService.MonitorService)({
+            events: Stream.fromQueue(events),
+            recover: () => Effect.void,
+            canDeliver: (event) => event.generation === generation,
+            hasOpenWork: () => true,
+            ownsCwd: () => false,
+            acknowledge: (event) => Effect.sync(() => void acknowledged.push(event.monitorId)),
+          }),
+        ),
+        Layer.provide(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadShell: () =>
+              Effect.succeed({
+                activeRunId: busy ? "working" : null,
+                pendingBackgroundTasks: [{ kind: "monitor", taskId: "app-monitor:other" }],
+              } as unknown as OrchestrationV2ThreadShell),
+            streamDomainEvents: Stream.never,
+            dispatch: (command) =>
+              Effect.sync(() => {
+                if (command.type === "message.dispatch") received.push(command.text);
+                return { sequence: 0, storedEvents: [] };
+              }),
+          }),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        yield* end("first");
+        yield* TestClock.adjust("1 second");
+        yield* end("second");
+        yield* TestClock.adjust("999 millis");
+        expect(received).toEqual([]);
+        expect(acknowledged).toEqual([]);
+        yield* TestClock.adjust(1);
+        expect(received).toEqual(["first", "second"]);
+        for (const outcome of ["failed", "updated"] as const) {
+          yield* end("before " + outcome);
+          yield* TestClock.adjust("1 second");
+          yield* end(outcome, outcome);
+          yield* TestClock.adjust(0);
+          expect(received.slice(-2)).toEqual(["before " + outcome, outcome]);
+        }
+        yield* end("stopped");
+        yield* TestClock.adjust("1 second");
+        generation++;
+        yield* TestClock.adjust("1 second");
+        expect(received).not.toContain("stopped");
+        expect(acknowledged.at(-1)).toBe("stopped");
+        busy = true;
+        yield* end("busy");
+        yield* TestClock.adjust(0);
+        expect(received.at(-1)).toBe("busy");
+        expect(received).toHaveLength(7);
+      }).pipe(Effect.provide(delivery));
+    }).pipe(Effect.scoped),
+);
+
+it.live("stopping a monitor does not wake an idle chat or leave held progress behind", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("stop-silent");
+    const commands =
+      yield* Queue.unbounded<Parameters<Orchestrator.OrchestratorV2["Service"]["dispatch"]>[0]>();
+    const acknowledged = yield* Deferred.make<void>();
+    yield* Effect.gen(function* () {
+      const monitors = yield* MonitorService.MonitorService;
+      const { monitorId } = yield* monitors.start({
+        threadId,
+        command: "printf 'still working\\n'; sleep 600",
+        description: "Long build",
+        cwd: process.cwd(),
+        requestNamespace: "test",
+      });
+      expect(yield* monitors.stop(threadId, monitorId)).toBe(true);
+      yield* Deferred.await(acknowledged);
+      expect(yield* Queue.size(commands)).toBe(0);
+      expect(monitors.hasOpenWork(threadId)).toBe(false);
+    }).pipe(
+      Effect.provide(
+        MonitorDelivery.layer.pipe(
+          Layer.provideMerge(
+            Layer.effect(
+              MonitorService.MonitorService,
+              Effect.gen(function* () {
+                const service = yield* MonitorService.MonitorService;
+                return {
+                  ...service,
+                  acknowledge: (event) =>
+                    service
+                      .acknowledge(event)
+                      .pipe(
+                        Effect.tap(() =>
+                          event.notification.outcome === "cancelled"
+                            ? Deferred.succeed(acknowledged, undefined)
+                            : Effect.void,
+                        ),
+                      ),
+                };
+              }),
+            ).pipe(Layer.provide(MonitorService.layer)),
+          ),
+          Layer.provide(
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              dispatch: (command) =>
+                Queue.offer(commands, command).pipe(Effect.as({ sequence: 0, storedEvents: [] })),
+              streamDomainEvents: Stream.never,
+              getThreadShell: () =>
+                Effect.succeed({ activeRunId: null } as unknown as OrchestrationV2ThreadShell),
+            }),
+          ),
+        ),
+      ),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("a cancelled monitor drops held and retrying progress and acknowledges them", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("stop-drops-held");
+    const events = yield* Queue.unbounded<MonitorService.MonitorEvent>();
+    const attempted = yield* Queue.unbounded<number>();
+    const acknowledged = yield* Queue.unbounded<ReadonlyArray<number>>();
+    const dispatched: Array<string> = [];
+    const base: Omit<MonitorService.MonitorEvent, "sequence" | "text" | "notification"> = {
+      monitorId: "monitor:stopped",
+      threadId,
+      generation: 0,
+    };
+    yield* Effect.gen(function* () {
+      // First progress fails and enters retry backoff.
+      yield* Queue.offer(events, {
+        ...base,
+        sequence: 1,
+        text: "Build: output\nstep 1",
+        notification: {
+          source: { kind: "monitor" },
+          outcome: "updated",
+          summary: "Build: output",
+          detail: "step 1",
+        },
+      });
+      yield* TestClock.adjust("2 seconds");
+      expect(yield* Queue.take(attempted)).toBe(1);
+      // Second progress is held on the idle interval timer.
+      yield* Queue.offer(events, {
+        ...base,
+        sequence: 2,
+        text: "Build: output\nstep 2",
+        notification: {
+          source: { kind: "monitor" },
+          outcome: "updated",
+          summary: "Build: output",
+          detail: "step 2",
+        },
+      });
+      yield* TestClock.adjust("1 second");
+      // Explicit stop cancels everything without waking the chat.
+      yield* Queue.offer(events, {
+        ...base,
+        sequence: 3,
+        text: "Build: stopped",
+        notification: {
+          source: { kind: "monitor" },
+          outcome: "cancelled",
+          summary: "Build: stopped",
+        },
+      });
+      yield* TestClock.adjust("5 minutes");
+      expect(dispatched).toEqual([]);
+      expect(yield* Queue.clear(attempted)).toEqual([]);
+      const acked = (yield* Queue.takeAll(acknowledged)).flat().toSorted((a, b) => a - b);
+      expect(acked).toEqual([1, 2, 3]);
+    }).pipe(
+      Effect.provide(
+        MonitorDelivery.layer.pipe(
+          Layer.provide(
+            Layer.mock(MonitorService.MonitorService)({
+              events: Stream.fromQueue(events),
+              acknowledge: (event) =>
+                Queue.offer(acknowledged, event.sequences ?? [event.sequence]).pipe(Effect.asVoid),
+              canDeliver: () => true,
+              hasOpenWork: () => true,
+              ownsCwd: () => false,
+              recover: () => Effect.void,
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              getThreadShell: () =>
+                Effect.succeed({ activeRunId: null } as unknown as OrchestrationV2ThreadShell),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type !== "message.dispatch") return { sequence: 0, storedEvents: [] };
+                  yield* Queue.offer(attempted, 1);
+                  if (command.notification?.outcome === "updated")
+                    return yield* new Orchestrator.OrchestratorProjectionError({ threadId });
+                  dispatched.push(command.text);
                   return { sequence: 0, storedEvents: [] };
                 }),
             }),

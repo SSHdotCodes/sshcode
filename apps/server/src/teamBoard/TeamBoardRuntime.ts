@@ -13,7 +13,9 @@ import * as Clock from "effect/Clock";
 import { currentAgentToolPolicyState } from "../mcp/AgentToolPolicy.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import * as Semaphore from "effect/Semaphore";
@@ -64,6 +66,8 @@ export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
     const board = yield* TeamBoard.TeamBoard;
     const git = yield* TeamBoardGit.TeamBoardGit;
+    const path = yield* Path.Path;
+    const fs = yield* FileSystem.FileSystem;
     const events = yield* EventSink.EventSinkV2;
     const projection = yield* ProjectionStore.ProjectionStoreV2;
     const projects = yield* ProjectStore.ProjectStoreV2;
@@ -76,28 +80,26 @@ export const layer = Layer.effectDiscard(
     const leads = new Map<ThreadId, Map<ThreadId, OrchestrationV2Subagent>>();
     const knownRepos = new Map<ThreadId, Set<string>>();
     const checkouts = new Map<string, { readonly id: string; readonly name: string }>();
-    const projectRoots = new Map<string, string>();
     const watched = new Map<ThreadId, BoardMember>();
     const inspectCache = new Map<ThreadId, EditState>();
     const mergeCache = new Map<string, ReadonlySet<string>>();
     const chatBaseline = new Map<
       ThreadId,
-      { runId: RunId; base: string; ignored?: ReadonlySet<string> }
+      { runId: RunId; cwd: string; base: string; ignored?: ReadonlySet<string> }
     >();
     const lastRefresh = new Map<ThreadId, number>();
     const trailingRefresh = new Map<ThreadId, number>();
     const crossChatSeen = new Set<string>();
 
+    // A project can change folders at any time. Only share lookups within a scan.
     const locate = Effect.fnUntraced(function* (
       thread: Pick<OrchestrationV2ThreadShell, "projectId" | "worktreePath">,
+      projectRoots?: Map<string, string>,
     ) {
-      let workspace = thread.worktreePath ?? projectRoots.get(thread.projectId);
+      let workspace = thread.worktreePath ?? projectRoots?.get(thread.projectId);
       if (workspace === undefined) {
         workspace = Option.getOrUndefined(yield* projects.get(thread.projectId))?.workspaceRoot;
-        if (workspace !== undefined) {
-          if (projectRoots.size >= 128) projectRoots.clear();
-          projectRoots.set(thread.projectId, workspace);
-        }
+        if (workspace !== undefined) projectRoots?.set(thread.projectId, workspace);
       }
       if (workspace === undefined) return undefined;
       const repo = checkouts.get(workspace) ?? (yield* git.repository(workspace));
@@ -156,6 +158,7 @@ export const layer = Layer.effectDiscard(
       task: OrchestrationV2Subagent & { childThreadId: ThreadId },
       child: RosterChild | undefined,
       sharedPaths: ReadonlySet<string>,
+      projectRoots: Map<string, string>,
     ) {
       if (child === undefined) return undefined;
       // Remove independent tasks from pending membership too. A saved board
@@ -163,7 +166,7 @@ export const layer = Layer.effectDiscard(
       if (!participatesInTeamBoard(child)) return { excluded: task.id };
       // Worktree creation is part of preparation. Wait for its actual path before comparing it.
       if (child.runId === null) return undefined;
-      const checkout = yield* locate(child);
+      const checkout = yield* locate(child, projectRoots);
       if (checkout === undefined) return undefined;
       const existing = watched.get(task.childThreadId);
       const baseRef = child.worktreeBaseRef;
@@ -171,7 +174,7 @@ export const layer = Layer.effectDiscard(
         baseRef !== null && /^[a-f0-9]{40,64}$/u.test(baseRef) ? baseRef : undefined;
       const base =
         configuredBase ??
-        existing?.base ??
+        (existing?.cwd === checkout.cwd ? existing.base : undefined) ??
         (child.worktreePath === null
           ? undefined
           : ((yield* git.worktreeBase(checkout.cwd)) ?? (yield* git.head(checkout.cwd))));
@@ -227,10 +230,13 @@ export const layer = Layer.effectDiscard(
             .pipe(Effect.orElseSucceed(() => null));
           if (lead !== null && lead.worktreePath !== null) sharedPaths.add(lead.worktreePath);
         }
+        const projectRoots = new Map<string, string>();
         const resolved = yield* Effect.forEach(
           local,
           (task) =>
-            readMember(task, children.get(task.childThreadId), sharedPaths).pipe(Effect.option),
+            readMember(task, children.get(task.childThreadId), sharedPaths, projectRoots).pipe(
+              Effect.option,
+            ),
           { concurrency: 4 },
         );
         for (const entry of resolved) {
@@ -452,6 +458,60 @@ export const layer = Layer.effectDiscard(
       ).pipe(Effect.asVoid),
     );
     yield* Effect.addFinalizer(() => Effect.sync(() => board.registerFinalScan(() => Effect.void)));
+    // The first scan may be a minute into the run. In a shared checkout, only count
+    // pre-existing changes when this run already recorded an edit to that file.
+    const initialIgnored = Effect.fnUntraced(function* (
+      threadId: ThreadId,
+      runId: RunId,
+      cwd: string,
+    ) {
+      const dirty = yield* git.dirty(cwd);
+      if (!dirty?.size) return dirty;
+      const records = yield* projection
+        .getThreadRecords(threadId, ["turnItems"], {
+          turnItemRunId: runId,
+          turnItemTypes: ["file_change"],
+          turnItemStatuses: ["completed"],
+        })
+        .pipe(Effect.option);
+      if (Option.isNone(records)) return undefined;
+      if (records.value.turnItems.length === 0) return dirty;
+      const root = yield* git.rootOf(cwd);
+      if (root === undefined) return undefined;
+      // Git uses physical paths. Resolve the project once, since the file itself
+      // can have been removed or be a symlink that Git tracks as a link.
+      const physical = (dir: string) => fs.realPath(dir).pipe(Effect.orElseSucceed(() => dir));
+      // Beside a project that is one folder of its repository, an agent can still name a file
+      // by the link it came through. The file's own folder may be gone already.
+      const physicalFile = Effect.fnUntraced(function* (file: string) {
+        for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
+          const real = yield* fs.realPath(dir).pipe(Effect.option);
+          if (Option.isSome(real)) return path.join(real.value, path.relative(dir, file));
+          if (dir === path.dirname(dir)) return file;
+        }
+      });
+      const realRoot = yield* physical(root);
+      const realCwd = cwd === root ? realRoot : yield* physical(cwd);
+      const prefix = path.resolve(cwd) + path.sep;
+      const ignored = new Set(dirty);
+      for (const item of records.value.turnItems) {
+        if (item.type !== "file_change") continue;
+        const paths = item.changes?.length
+          ? item.changes.map((change) => change.path)
+          : [item.fileName];
+        for (const name of paths) {
+          const file = path.resolve(
+            realCwd,
+            name.startsWith(prefix) ? name.slice(prefix.length) : name,
+          );
+          let relative = path.relative(realRoot, file);
+          if (relative.startsWith(".."))
+            relative = path.relative(realRoot, yield* physicalFile(file));
+          ignored.delete(relative.split(path.sep).join("/"));
+        }
+      }
+      return ignored;
+    });
     const crossChat = Effect.fnUntraced(function* (teams: ReadonlyArray<BoardTeam>) {
       const snapshot = yield* projection.getShellSnapshot({
         location: "active",
@@ -467,10 +527,11 @@ export const layer = Layer.effectDiscard(
           ),
         ),
       );
+      const projectRoots = new Map<string, string>();
       for (const thread of live) {
         if (!participatesInTeamBoard(thread)) continue;
         const runId = thread.activeRunId!;
-        const checkout = yield* locate(thread);
+        const checkout = yield* locate(thread, projectRoots);
         if (checkout === undefined || !teams.some((team) => team.repo === checkout.repo)) continue;
         const tracked = known.get(thread.id);
         // Its helper, say. Git cannot tell the two apart, and the subagent's own scan has it all.
@@ -484,15 +545,22 @@ export const layer = Layer.effectDiscard(
         let edit = inspectCache.get(thread.id);
         if (tracked === undefined) {
           let baseline = chatBaseline.get(thread.id);
-          if (baseline?.runId !== runId) {
+          if (baseline?.runId !== runId || baseline.cwd !== checkout.cwd) {
             const base =
               (thread.worktreePath === null ? undefined : yield* git.worktreeBase(checkout.cwd)) ??
               (yield* git.head(checkout.cwd));
             if (base === undefined) continue;
             const ignored =
-              thread.worktreePath === null ? yield* git.dirty(checkout.cwd) : undefined;
+              thread.worktreePath === null
+                ? yield* initialIgnored(thread.id, runId, checkout.cwd)
+                : undefined;
             if (thread.worktreePath === null && ignored === undefined) continue;
-            baseline = { runId, base, ...(ignored === undefined ? {} : { ignored }) };
+            baseline = {
+              runId,
+              cwd: checkout.cwd,
+              base,
+              ...(ignored === undefined ? {} : { ignored }),
+            };
             chatBaseline.set(thread.id, baseline);
             inspectCache.delete(thread.id);
             lastRefresh.delete(thread.id);

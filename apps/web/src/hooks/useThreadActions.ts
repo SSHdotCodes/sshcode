@@ -1,3 +1,4 @@
+import { isChatOnSettledShelf } from "@t3tools/client-runtime/state/chat-order";
 import {
   parseScopedThreadKey,
   scopeProjectRef,
@@ -37,7 +38,6 @@ import { useComposerDraftStore } from "../composerDraftStore";
 import { forgetUnsentTextsOfChat } from "../lib/forgetUnsentTexts";
 import { markChatDeletedHere } from "../lib/vanishedChat";
 import { environmentSession, readEnvironmentScope, readOperateRefusal } from "../state/session";
-import { terminalEnvironment } from "../state/terminal";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentServerConfigsAtom } from "../state/server";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
@@ -82,6 +82,9 @@ const WORKTREE_STATUS_WAIT_MS = 3_000;
 const SUBAGENT_DELETION_WAIT_MS = 30_000;
 /** Chats on their way to the archive. A second press meanwhile would fail there, and take the first one's Undo. */
 const archivingThreadKeys = new Set<string>();
+// The header and sidebar have separate hook instances. Share the whole deletion,
+// including the worktree choice and cleanup, until it succeeds or fails.
+const deletingThreads = new Map<string, Promise<AtomCommandResult<unknown, unknown>>>();
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { usePrivacyLabel } from "./usePrivacyMode";
 import { useClientSettings } from "./useSettings";
@@ -233,6 +236,8 @@ function useMarkThreadUnread() {
   const markThreadUnreadLocal = useUiStateStore((state) => state.markThreadUnread);
   return useCallback(
     (target: ScopedThreadRef) => {
+      const thread = readThreadShell(target);
+      if (!thread || isChatOnSettledShelf(thread)) return;
       if (readEnvironmentSupportsVisitedTracking(target.environmentId)) {
         void markThreadUnreadMutation({
           environmentId: target.environmentId,
@@ -250,8 +255,7 @@ function useMarkThreadUnread() {
         });
         return;
       }
-      const thread = readThreadShell(target);
-      markThreadUnreadLocal(scopedThreadKey(target), thread?.latestRun?.completedAt);
+      markThreadUnreadLocal(scopedThreadKey(target), thread.latestRun?.completedAt);
     },
     [markThreadUnreadLocal, markThreadUnreadMutation],
   );
@@ -652,6 +656,7 @@ export function useThreadActions() {
           sessionGrantsScope(sessionResult.value, AuthSourceControlWriteScope);
       }
       let shouldDeleteWorktree = false;
+      let discardWorktreeChanges = false;
       const environmentSettings = environmentConfig?.settings;
       const automaticWorktreeCleanup = environmentSettings
         ? resolveWorktreeCleanup(environmentSettings, thread.projectId).worktreeOnDelete
@@ -706,6 +711,9 @@ export function useThreadActions() {
           return AsyncResult.failure(Cause.interrupt());
         }
         shouldDeleteWorktree = choiceResult.value === "delete";
+        // An agent can write while the question is open. Leave Git's final
+        // check in place unless the person agreed to discard uncommitted work.
+        discardWorktreeChanges = uncommitted !== null && uncommitted > 0;
       }
 
       if (thread.runtime !== null) {
@@ -715,7 +723,11 @@ export function useThreadActions() {
         });
       }
 
-      const deletedThreadIds = new Set([...deletedIds, ...idsHere(opts.leavingThreadKeys)]);
+      const deletedThreadIds = new Set([
+        ...leaving,
+        ...deletedIds,
+        ...idsHere(opts.leavingThreadKeys),
+      ]);
       const currentRouteThreadRef = getCurrentRouteThreadRef();
       const shouldNavigateToFallback =
         currentRouteThreadRef?.threadId === threadRef.threadId &&
@@ -725,6 +737,7 @@ export function useThreadActions() {
         deletedThreadId: threadRef.threadId,
         deletedThreadIds,
         sortOrder: sidebarThreadSortOrder,
+        now: new Date().toISOString(),
       });
       const besideRef = splitNeighbor(useSplitChatStore.getState().split, threadRef);
       const notDeletedHere = markChatDeletedHere(threadRef);
@@ -752,8 +765,12 @@ export function useThreadActions() {
         shouldNavigateToFallback &&
         (isStillOpen(threadRef) || router.state.location.pathname === "/")
       ) {
+        // A subagent beside its parent can still be in the list when the delete returns.
         const besideThread =
-          besideRef && !deletedThreadIds.has(besideRef.threadId)
+          besideRef &&
+          !opts.leavingThreadKeys?.has(scopedThreadKey(besideRef)) &&
+          !opts.deletedThreadKeys?.has(scopedThreadKey(besideRef)) &&
+          !(besideRef.environmentId === threadRef.environmentId && leaving.has(besideRef.threadId))
             ? readThreadShell(besideRef)
             : null;
         // Nothing is left to show in a chat's own window; going to the start page closes it.
@@ -820,7 +837,7 @@ export function useThreadActions() {
             input: {
               cwd: threadProject.workspaceRoot,
               path: orphanedWorktreePath,
-              force: true,
+              force: discardWorktreeChanges,
             },
           })
         : AsyncResult.failure(
@@ -888,7 +905,11 @@ export function useThreadActions() {
   );
 
   const unsettleThread = useCallback(
-    async (target: ScopedThreadRef) => {
+    async (
+      target: ScopedThreadRef,
+      /** Only for Undo of a settle, which puts the chat back with the time it had. */
+      restored?: { readonly unsettledAt: string | null },
+    ) => {
       if (!readEnvironmentSupportsSettlement(target.environmentId)) {
         return AsyncResult.failure(
           Cause.fail(
@@ -904,7 +925,7 @@ export function useThreadActions() {
       // inactivity) stays suppressed until real activity clears the pin.
       return unsettleThreadMutation({
         environmentId: target.environmentId,
-        input: { threadId: target.threadId, reason: "user" },
+        input: { threadId: target.threadId, reason: "user", ...restored },
       });
     },
     [unsettleThreadMutation],
@@ -1036,6 +1057,7 @@ export function useThreadActions() {
       const pinOrderKey = resolved?.thread.pinnedAt != null ? resolved.thread.pinOrderKey : null;
       const wasPinned = resolved?.thread.pinnedAt != null;
       const activeOrderKey = resolved?.thread.activeOrderKey ?? null;
+      const before = resolved ? { unsettledAt: resolved.thread.unsettledAt ?? null } : undefined;
       const snoozedUntil = resolved?.thread.snoozedUntil ?? null;
       const pullRequests = resolved?.thread.pullRequests ?? [];
       const recovery = resolved?.thread.limitRecovery ?? null;
@@ -1059,7 +1081,7 @@ export function useThreadActions() {
         action: "Settled",
         claim: action,
         undo: async () => {
-          const unsettled = await unsettleThread(target);
+          const unsettled = await unsettleThread(target, before);
           if (unsettled._tag !== "Success") return unsettled;
           // The place it was dragged to; the server takes one only while a chat is not pinned.
           if (
@@ -1262,8 +1284,16 @@ export function useThreadActions() {
   );
 
   const deleteThread = useCallback(
-    (...args: Parameters<typeof deleteThreadNow>) =>
-      finishBeforeClosing(() => deleteThreadNow(...args)),
+    (...args: Parameters<typeof deleteThreadNow>) => {
+      const key = scopedThreadKey(args[0]);
+      const pending = deletingThreads.get(key);
+      if (pending) return pending;
+      const deletion = finishBeforeClosing(() => deleteThreadNow(...args)).finally(() => {
+        deletingThreads.delete(key);
+      });
+      deletingThreads.set(key, deletion);
+      return deletion;
+    },
     [deleteThreadNow],
   );
 

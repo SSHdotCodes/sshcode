@@ -223,8 +223,12 @@ describe("AssetAccess", () => {
         cwd: "/repo",
         expiresAt: Number.MAX_SAFE_INTEGER,
       };
-      expect((yield* githubMediaResponse(asset, {})).status).toBe(404);
-      expect((yield* githubMediaResponse(asset, {})).status).toBe(200);
+      const missing = yield* githubMediaResponse(asset, {});
+      expect(missing.status).toBe(404);
+      expect(missing.headers["cache-control"]).toContain("no-store");
+      const loaded = yield* githubMediaResponse(asset, {});
+      expect(loaded.status).toBe(200);
+      expect(loaded.headers["cache-control"]).toContain("private, max-age=");
       expect((yield* githubMediaResponse(asset, {})).status).toBe(200);
       // Caching the token is GitHubCredentials' job; this asks it every time.
       expect(lookups).toBe(3);
@@ -1536,6 +1540,56 @@ describe("AssetAccess", () => {
         const result = yield* issueAssetUrl({ ...input, workspaceRoot: root });
         yield* decodeCreateUrlResult(result);
       }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("gives an HTML page a new revision only when a file it uses changed", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-asset-page-" });
+      const file = (name: string) => path.join(root, name);
+      yield* fs.writeFileString(file("page.html"), "<link rel=stylesheet href=page.css>");
+      yield* fs.writeFileString(file("page.css"), "p { color: red }");
+      yield* fs.writeFileString(file("notes.html"), "not part of the page");
+      const issue = issueAssetUrl({
+        resource: {
+          _tag: "workspace-file",
+          threadId: ThreadId.make("thread-1"),
+          path: file("page.html"),
+        },
+        workspaceRoot: root,
+      });
+      const revision = Effect.map(issue, (asset) => asset.fileRevision);
+      /** What a browser asks for when it opens the page. */
+      const open = Effect.gen(function* () {
+        const { relativeUrl } = yield* issue;
+        const token = relativeUrl.slice(`${ASSET_ROUTE_PREFIX}/`.length).split("/", 1)[0]!;
+        yield* resolveAsset(token, "page.html");
+        yield* resolveAsset(token, "page.css");
+        yield* resolveAsset(token, "later.js");
+        return yield* revision;
+      });
+
+      const first = yield* open;
+      expect(first).toEqual(expect.any(String));
+      yield* fs.writeFileString(file("notes.html"), "changed by the agent");
+      expect(yield* revision).toBe(first);
+
+      yield* fs.writeFileString(file("page.css"), "p { color: blue }");
+      const styled = yield* revision;
+      expect(styled).not.toBe(first);
+      expect(yield* open).toBe(styled);
+      expect(yield* revision).toBe(styled);
+
+      // A script the page asked for before it was there.
+      yield* fs.writeFileString(file("later.js"), "alert(1)");
+      const scripted = yield* revision;
+      expect(scripted).not.toBe(styled);
+      expect(yield* open).toBe(scripted);
+
+      yield* fs.writeFileString(file("page.html"), "<p>new</p>");
+      expect(yield* revision).not.toBe(scripted);
+    }).pipe(Effect.provide(layerTest)),
   );
 
   it.effect("issues exact workspace URLs for image previews", () =>

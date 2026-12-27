@@ -18,6 +18,7 @@ import {
   singleAppearanceOf,
   getThemeModes,
   removeCustomThemes,
+  storedThemesMatch,
   serializeThemeFile,
   type ThemeAppearance,
   type ThemeDefinition,
@@ -586,6 +587,23 @@ export function ThemeLibrary({
     if (!themeRemovalTarget) return;
     const removedIds = new Set(themeIdsToRemove);
     if (removedIds.size === 0) return;
+    const selected = themeRemovalTarget.collectionThemes.filter((item) => removedIds.has(item.id));
+    try {
+      if (!storedThemesMatch(selected)) {
+        setIsThemeRemovalOpen(false);
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: "Themes changed in another window",
+            description: "Nothing was removed. Check your selection and try again.",
+          }),
+        );
+        return;
+      }
+    } catch {
+      notifyThemeRemovalFailure();
+      return;
+    }
     const removesBase = removedIds.has(getThemeDefinition(theme)?.id ?? "");
     // Captured raw before persistTheme clears the mix: a half naming a
     // published theme whose set has not streamed in yet is pruned from the

@@ -10,7 +10,7 @@ import { ManagedRelay } from "@t3tools/client-runtime/relay";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
 import { executeAtomQuery, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { AssetResource, EnvironmentId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 import { toastManager } from "../components/ui/toast";
@@ -46,31 +46,21 @@ const PROGRESS_MS = 250;
 const ANSWER_MS = 10_000;
 
 /** The answer, or a lost connection when none comes: a computer that is away gives none at all. */
-const answered = <A>(work: Promise<A>) =>
+export const answered = <A>(work: Promise<A>) =>
   new Promise<A>((resolve, reject) => {
     const timer = setTimeout(() => reject(new FileSaveError("connection")), ANSWER_MS);
     void work.then(resolve, reject).finally(() => clearTimeout(timer));
   });
 
-/** A new ticket for the file, or the computer's reason for not giving one. */
-async function signFile(file: LinkedFile) {
+/** A new address for something on a computer, or its reason for not giving one. */
+export async function signAsset(environmentId: EnvironmentId, resource: AssetResource) {
   const result = await executeAtomQuery(
     appAtomRegistry,
-    assetEnvironment.createUrl({
-      environmentId: file.environmentId,
-      input: {
-        resource: {
-          _tag: "media-file",
-          threadId: file.threadId,
-          path: file.absolutePath,
-          save: true,
-        },
-      },
-    }),
+    assetEnvironment.createUrl({ environmentId, input: { resource } }),
     { refresh: true, reportFailure: false },
   );
   if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-  const base = readPreparedConnection(file.environmentId)?.httpBaseUrl;
+  const base = readPreparedConnection(environmentId)?.httpBaseUrl;
   if (!base) throw new FileSaveError("connection");
   const url = resolveAssetUrl(base, result.value.relativeUrl);
   // The file comes from its own computer, over the connection this app has to it.
@@ -79,15 +69,26 @@ async function signFile(file: LinkedFile) {
   return { url, revision: result.value.fileRevision };
 }
 
+/** A new ticket for the file. Only its owner gets one. */
+export const signFile = (file: LinkedFile) =>
+  signAsset(file.environmentId, {
+    _tag: "media-file",
+    threadId: file.threadId,
+    path: file.absolutePath,
+    save: true,
+  });
+
 const pickerOf = (): SaveFilePicker | undefined =>
   "showSaveFilePicker" in window && typeof window.showSaveFilePicker === "function"
     ? (window.showSaveFilePicker.bind(window) as SaveFilePicker)
     : undefined;
 
 /** Where the bytes go. `finish` makes the copy whole, `discard` leaves nothing behind. */
-interface Destination {
+export interface Destination {
   readonly name: string;
   readonly maxBytes?: number;
+  /** Aborts when nobody wants the copy any more. It then ends without a word. */
+  readonly signal?: AbortSignal;
   readonly write: (bytes: Uint8Array) => Promise<void>;
   readonly finish: () => Promise<void>;
   readonly discard: () => Promise<void>;
@@ -102,7 +103,15 @@ async function pickDestination(
   try {
     picked = await pick({ suggestedName });
   } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") return null;
+    if (error instanceof DOMException && error.name === "AbortError") {
+      // Chromium uses AbortError for both Cancel and a failed write after Save.
+      if (error.message.includes("Failed to create or truncate file")) {
+        throw new Error("Could not write to that location. Choose another folder or file name.", {
+          cause: error,
+        });
+      }
+      return null;
+    }
     // A browser opens the dialog only right after a click, and only one at a time.
     throw new Error("The save dialog did not open. Press Save file again.", { cause: error });
   }
@@ -143,23 +152,40 @@ function memoryDestination(name: string): Destination {
   };
 }
 
+/** What the person reads about a transfer. */
+export interface TransferWords {
+  readonly running: string;
+  readonly done: string;
+  readonly doneDetail?: string;
+  readonly failed: string;
+  readonly reason?: (error: unknown) => string;
+}
+
+const reasonOf = (error: unknown) => (error instanceof Error ? error.message : "Please try again.");
+
+/** Says that it failed, in `toast` if that is still there. */
+export function showTransferFailure(
+  words: Pick<TransferWords, "failed" | "reason">,
+  error: unknown,
+  toast?: string,
+) {
+  const options = {
+    type: "error",
+    title: words.failed,
+    description: (words.reason ?? reasonOf)(error),
+    actionProps: undefined,
+  } as const;
+  if (toast === undefined) toastManager.add(options);
+  else toastManager.update(toast, options);
+}
+
 /**
  * Saves a copy of a file a chat links, from whichever computer it is on. Shows its own progress,
  * with a way to stop, and says why when it fails; it goes on when the panel closes.
  */
 export async function saveLinkedFile(file: LinkedFile): Promise<void> {
   const suggestedName = savedName(file.absolutePath);
-  const fail = (error: unknown, toast?: string) => {
-    const options = {
-      type: "error",
-      title: `Could not save ${suggestedName}`,
-      description: error instanceof Error ? error.message : "Please try again.",
-      actionProps: undefined,
-    } as const;
-    if (toast === undefined) toastManager.add(options);
-    else toastManager.update(toast, options);
-  };
-
+  const failed = `Could not save ${suggestedName}`;
   let destination: Destination | null;
   try {
     // Asked before the dialog: a file that can't be saved needs no place to go.
@@ -169,18 +195,33 @@ export async function saveLinkedFile(file: LinkedFile): Promise<void> {
       ? await pickDestination(pick, suggestedName)
       : memoryDestination(suggestedName);
   } catch (error) {
-    return fail(error);
+    return showTransferFailure({ failed }, error);
   }
   if (destination === null) return;
+  const { name } = destination;
+  await transferLinkedFile(file, destination, {
+    running: `Saving ${name}…`,
+    done: `Saved ${name}`,
+    failed,
+  });
+}
 
-  const { name, maxBytes } = destination;
+/** Brings the file to `destination`, with the progress and the outcome in one toast. */
+export async function transferLinkedFile(
+  file: LinkedFile,
+  destination: Destination,
+  words: TransferWords,
+): Promise<void> {
+  const { maxBytes } = destination;
   const stop = new AbortController();
+  const unwanted = () => stop.abort();
+  destination.signal?.addEventListener("abort", unwanted, { once: true });
   const onPageHide = () => stop.abort();
   window.addEventListener?.("pagehide", onPageHide, { once: true });
   let open = true;
   const toast = toastManager.add({
     type: "loading",
-    title: `Saving ${name}…`,
+    title: words.running,
     actionProps: { children: "Stop", onClick: () => stop.abort() },
     onClose: () => {
       open = false;
@@ -225,17 +266,18 @@ export async function saveLinkedFile(file: LinkedFile): Promise<void> {
       },
     });
     await destination.finish();
+    destination.signal?.throwIfAborted();
   } catch (error) {
     await destination.discard();
     if (stop.signal.aborted) return toastManager.close(toast);
-    return fail(error, open ? toast : undefined);
+    return showTransferFailure(words, error, open ? toast : undefined);
   } finally {
     window.removeEventListener?.("pagehide", onPageHide);
   }
   const saved = {
     type: "success",
-    title: `Saved ${name}`,
-    description: undefined,
+    title: words.done,
+    description: words.doneDetail,
     actionProps: undefined,
   } as const;
   if (open) toastManager.update(toast, saved);

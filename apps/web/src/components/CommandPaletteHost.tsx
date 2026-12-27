@@ -8,6 +8,7 @@ import { type ReactNode, useCallback, useEffect, useReducer, useRef, useState } 
 import { isChatWindow } from "../chatWindow/chatWindowRole";
 import { onOpenCommandPalette } from "../commandPaletteBus";
 import { ComposerHandleContext } from "../composerHandleContext";
+import { readConfirmDialogState } from "../confirmDialog";
 import { useTheme } from "../hooks/useTheme";
 import { resolveShortcutCommand } from "../keybindings";
 import { whenIdle } from "../lib/idleWork";
@@ -60,19 +61,23 @@ export function notifyThemeSaveFailure(): void {
 
 export function CommandPalette({ children }: { children: ReactNode }) {
   const navigate = useNavigate();
-  const [state, dispatch] = useReducer(reduceCommandPaletteUiState, {
+  const [state, change] = useReducer(reduceCommandPaletteUiState, {
     open: false,
     mode: "command",
     openIntent: null,
   });
-  const setOpen = useCallback((open: boolean) => dispatch({ _tag: "SetOpen", open }), []);
+  const setOpen = useCallback((open: boolean) => change({ _tag: "SetOpen", open }), []);
+  /** Opens something. A question that waits for its answer lies above it, so that comes first. */
+  const dispatch = useCallback((action: Parameters<typeof change>[0]) => {
+    if (readConfirmDialogState().status !== "confirming") change(action);
+  }, []);
   const toggleMode = useCallback(
     (mode: SearchOverlayMode) => dispatch({ _tag: "ToggleMode", mode }),
-    [],
+    [dispatch],
   );
-  const openAddProject = useCallback(() => dispatch({ _tag: "OpenAddProject" }), []);
-  const openNewThreadIn = useCallback(() => dispatch({ _tag: "OpenNewThreadIn" }), []);
-  const clearOpenIntent = useCallback(() => dispatch({ _tag: "ClearOpenIntent" }), []);
+  const openAddProject = useCallback(() => dispatch({ _tag: "OpenAddProject" }), [dispatch]);
+  const openNewThreadIn = useCallback(() => dispatch({ _tag: "OpenNewThreadIn" }), [dispatch]);
+  const clearOpenIntent = useCallback(() => change({ _tag: "ClearOpenIntent" }), []);
   // The app goes inert while the palette is open, which drops its focus. Note
   // what had focus as the palette opens, ahead of the inert commit.
   const [returnFocusTarget, setReturnFocusTarget] = useState<Element | null>(null);
@@ -82,7 +87,9 @@ export function CommandPalette({ children }: { children: ReactNode }) {
   if (state.open !== wasOpen) {
     setWasOpen(state.open);
     if (state.open) {
-      setReturnFocusTarget(document.activeElement);
+      // Reopening mid-fade replaces the old search input. Keep its original opener.
+      const target = document.activeElement;
+      if (!target?.closest("[data-command-palette]")) setReturnFocusTarget(target);
       setOpening(opening + 1);
     }
   }
@@ -147,7 +154,7 @@ export function CommandPalette({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!state.open || state.mode === "command") return;
     const onEscapeKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.isComposing || event.key !== "Escape") return;
+      if (event.isComposing || event.keyCode === 229 || event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
       toggleMode("command");
@@ -173,6 +180,7 @@ export function CommandPalette({ children }: { children: ReactNode }) {
       if (
         command === null &&
         !event.isComposing &&
+        event.keyCode !== 229 &&
         isKeyboardShortcutsHelpEvent(event, navigator.platform) &&
         !isTerminalFocused()
       ) {
@@ -242,6 +250,7 @@ export function CommandPalette({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     appearanceMode,
+    dispatch,
     keybindings,
     navigate,
     previewOpen,
@@ -271,10 +280,10 @@ export function CommandPalette({ children }: { children: ReactNode }) {
             ...(detail.linkedThreads ? { linkedThreads: detail.linkedThreads } : {}),
           });
         } else {
-          setOpen(true);
+          dispatch({ _tag: "SetOpen", open: true });
         }
       }),
-    [openAddProject, openNewThreadIn, setOpen],
+    [dispatch, openAddProject, openNewThreadIn],
   );
 
   return (

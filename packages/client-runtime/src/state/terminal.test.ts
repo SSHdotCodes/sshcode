@@ -128,3 +128,40 @@ it.effect("the list of terminals has no value until the computer has said which 
     expect(values).toEqual([[other]]);
   }),
 );
+
+it.effect("releases a writable attach as soon as the last surface closes", () =>
+  Effect.gen(function* () {
+    let viewers = 0;
+    const terminal = createTerminalEnvironmentAtoms(
+      Atom.runtime(
+        Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
+          followStream: () =>
+            Stream.suspend(() => {
+              viewers++;
+              return Stream.never.pipe(
+                Stream.ensuring(
+                  Effect.sync(() => {
+                    viewers--;
+                  }),
+                ),
+              );
+            }),
+        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+      ),
+    );
+    const registry = AtomRegistry.make();
+    yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+    const session = terminal.attach({
+      environmentId,
+      input: { threadId: "chat", terminalId: "term-1" },
+    });
+    const first = registry.mount(session);
+    const second = registry.mount(session);
+    first();
+    yield* Effect.yieldNow;
+    expect(viewers).toBe(1);
+    second();
+    yield* Effect.yieldNow;
+    expect(viewers).toBe(0);
+  }),
+);

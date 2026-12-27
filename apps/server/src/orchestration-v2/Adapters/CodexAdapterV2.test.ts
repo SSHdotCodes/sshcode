@@ -1,5 +1,6 @@
 import * as NodeOS from "node:os";
 
+import { parseGoalCommand } from "@t3tools/provider-core/server/goalCommand";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
 import { registerAgentBehavior } from "@t3tools/provider-core/server/orchestrationInstructions";
 import {
@@ -71,6 +72,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import packageJson from "../../../package.json" with { type: "json" };
 import * as ServerConfig from "../../config.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import type { McpProviderSessionConfig } from "@t3tools/provider-core/server/mcpSession";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
@@ -917,6 +919,97 @@ describe("CodexAdapterV2 process spawning", () => {
       registerAgentBehavior(() => DEFAULT_AGENT_BEHAVIOR);
     }
   });
+
+  it("gives browser and screen servers a start limit of their own instead of the chat's id", () => {
+    const servers = {
+      playwright: {
+        command: "npx",
+        args: ["-y", "@playwright/mcp@latest"],
+        startup_timeout_sec: 60,
+      },
+      devtools: { command: "C:\\nodejs\\npx.cmd", args: ["chrome-devtools-mcp@latest"] },
+      screen: { command: "/Applications/Codex.app/MacOS/SkyComputerUseClient", args: ["mcp"] },
+      // One that only gets a browser server's package as an argument is another server.
+      gateway: { command: "node", args: ["./gateway.mjs", "--package", "@playwright/mcp@latest"] },
+      wrapped: { command: "npx", args: ["-p", "@playwright/mcp", "gateway"] },
+    };
+    const configFor = (chat: string) =>
+      CodexAdapterV2.codexThreadRuntimeParams({
+        chatId: ThreadId.make(chat),
+        mcpSession: undefined,
+        stdioMcpServers: CodexAdapterV2.codexStdioMcpServerNames(servers),
+        screenMcpServers: CodexAdapterV2.codexScreenMcpServers(servers),
+      }).config;
+    const config = configFor("chat-screen-one");
+    for (const name of ["gateway", "wrapped"]) {
+      assert.equal(config[`mcp_servers.${name}.env.T3CODE_THREAD_ID`], "chat-screen-one");
+      assert.notProperty(config, `mcp_servers.${name}.startup_timeout_sec`);
+    }
+    for (const [name, seconds] of [
+      ["playwright", 60],
+      ["devtools", 30],
+      ["screen", 30],
+    ] as const) {
+      // The id would hide the tools Codex saved from every other chat.
+      assert.notProperty(config, `mcp_servers.${name}.env.T3CODE_THREAD_ID`);
+      const limit = Number(config[`mcp_servers.${name}.startup_timeout_sec`]);
+      assert.isTrue(limit > seconds && limit < seconds + 1);
+      // Codex may share a server between chats with equal settings for it.
+      const other = configFor("chat-screen-two")[`mcp_servers.${name}.startup_timeout_sec`];
+      assert.notEqual(other, limit);
+      assert.equal(configFor("chat-screen-one")[`mcp_servers.${name}.startup_timeout_sec`], limit);
+    }
+  });
+
+  it.effect("puts command servers behind addresses only where Codex has no rule for them", () =>
+    Effect.gen(function* () {
+      const environments: Array<NodeJS.ProcessEnv> = [];
+      const command = { type: "stdio" as const, command: "node", args: [], env: [] };
+      const session: McpProviderSessionConfig = {
+        environmentId: EnvironmentId.make("environment-codex-relay"),
+        threadId: ThreadId.make("thread-codex-relay"),
+        providerSessionId: "session",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        endpoint: "http://127.0.0.1:1/mcp",
+        authorizationHeader: "Bearer token",
+        browserToolsAvailable: false,
+        tools: {
+          servers: [
+            { name: "files", transport: command },
+            { name: "same", transport: command },
+          ],
+          disabledSkills: [],
+          fingerprint: "a",
+        },
+        relayCommands: (given, host) => {
+          environments.push(host.environment);
+          return Effect.succeed({
+            ...given,
+            tools: {
+              ...given.tools!,
+              servers: given.tools!.servers.map(({ name }) => ({
+                name,
+                transport: { type: "http" as const, url: `http://relay/${name}`, headers: [] },
+              })),
+            },
+          });
+        },
+      };
+      const typesWith = Effect.fnUntraced(function* (requirements: object | null) {
+        const relay = yield* CodexAdapterV2.codexCommandRelay(
+          (() => Effect.succeed({ requirements })) as never,
+          { PATH: "/bin", OPENAI_API_KEY: "key" },
+        );
+        const relayed = yield* relay(session, "/work", ["same"]);
+        return relayed?.tools?.servers.map(({ transport }) => transport.type);
+      });
+      // Codex refuses a command and a URL merged under one name.
+      assert.deepEqual(yield* typesWith(null), ["http", "stdio"]);
+      // Codex gives its servers a few variables only.
+      assert.deepEqual(environments, [{ PATH: "/bin" }]);
+      assert.deepEqual(yield* typesWith({ mcpServers: {} }), ["stdio", "stdio"]);
+    }),
+  );
 
   it("adds the CLI launcher path to the Codex shell environment policy", () => {
     const params = CodexAdapterV2.codexThreadRuntimeParams({
@@ -6413,6 +6506,27 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               { decision: "acceptForSession" },
             ),
             ...request(
+              109,
+              "item/commandExecution/requestApproval",
+              "newer-kind",
+              { command: "echo newer", kind: "somethingNewer" },
+              { decision: "accept" },
+            ),
+            ...request(
+              111,
+              "item/commandExecution/requestApproval",
+              "newer-kind-always",
+              { command: "echo another", kind: "somethingNewer" },
+              { decision: "accept" },
+            ),
+            ...request(
+              110,
+              "item/commandExecution/requestApproval",
+              "newer-kind-two",
+              { command: "echo newer again", kind: "somethingNewer" },
+              { decision: "decline" },
+            ),
+            ...request(
               106,
               "item/commandExecution/requestApproval",
               "network-two",
@@ -6503,6 +6617,20 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           requestId: network.requestId,
           decision: "acceptForSession",
         });
+        // A kind of command this version does not know asks every time.
+        for (const [prompt, decision] of [
+          ["echo newer", "acceptForSession"],
+          ["echo another", "acceptAlways"],
+          ["echo newer again", "decline"],
+        ] as const) {
+          const newer = yield* nextApproval;
+          assert.include(newer.item.prompt ?? "", prompt);
+          assert.deepEqual(
+            newer.item.options?.map((option) => option.decision),
+            ["accept", "decline"],
+          );
+          yield* harness.runtime.respondToRuntimeRequest({ requestId: newer.requestId, decision });
+        }
         const otherNetwork = yield* nextApproval;
         assert.include(otherNetwork.item.prompt ?? "", '"host": "other.test"');
         yield* harness.runtime.respondToRuntimeRequest({
@@ -8880,20 +9008,25 @@ describe("CodexAdapterV2 post-settle continuation", () => {
   );
 
   it.effect.each(
-    (["serverOverloaded", "flexUnavailable", null] as const).flatMap((code) =>
-      [false, true].flatMap((notification) =>
-        (["none", "output", "tool", "file-change"] as const).map((activity) => ({
-          code,
-          notification,
-          activity,
-        })),
-      ),
+    (["serverOverloaded", "flexUnavailable", "policyCapacityUnavailable", null] as const).flatMap(
+      (code) =>
+        [false, true].flatMap((notification) =>
+          (["none", "output", "tool", "file-change"] as const).map((activity) => ({
+            code,
+            notification,
+            activity,
+          })),
+        ),
     ),
   )(
     "reports $code as retryable without replay or history changes (notification=$notification, activity=$activity)",
     ({ code, notification, activity }) =>
       Effect.gen(function* () {
         const scenario = `capacity-${code}-${notification}-${activity}`;
+        const message =
+          code === "policyCapacityUnavailable"
+            ? "Policy-restricted capacity is unavailable. Please try again later."
+            : "Selected model is at capacity. Please try a different model";
         const nativeThreadId = `${scenario}-thread`;
         const nativeTurnId = `${scenario}-turn`;
         const prompt = "Review the code.";
@@ -8951,7 +9084,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                 turnId: nativeTurnId,
                 willRetry: false,
                 error: {
-                  message: "Selected model is at capacity. Please try a different model",
+                  message,
                   codexErrorInfo: code,
                   additionalDetails: `Capacity is temporarily unavailable. ${activity === "none" ? "x".repeat(5_000) : ""}`,
                 },
@@ -8968,7 +9101,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               turn: {
                 ...makeCodexReplayTurn({ id: nativeTurnId, status: "failed" }),
                 error: {
-                  message: "Selected model is at capacity. Please try a different model",
+                  message,
                   codexErrorInfo: code,
                 },
               },
@@ -9000,7 +9133,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.include(terminal.failure?.message ?? "", "retry it or choose another current model");
         assert.include(
           terminal.failure?.message ?? "",
-          notification ? "Capacity is temporarily unavailable." : "Selected model is at capacity",
+          notification ? "Capacity is temporarily unavailable." : message,
         );
         yield* TestClock.adjust("10 minutes");
         assert.equal(harness.terminalEvents().length, 1);
@@ -13522,7 +13655,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     entries,
   });
   const configProblem =
-    "Codex is ignoring 1 unrecognized configuration setting. Check for typos or deprecated settings.\n  user (/tmp/codex-home/config.toml): `features.old_flag` is ignored.";
+    "Error parsing rules; custom rules not applied.\n  /tmp/codex-home/rules/default.rules";
+  const skippedSettings = [
+    "Codex is ignoring 1 unrecognized configuration setting. Check for typos or deprecated settings.\n  user (/tmp/codex-home/config.toml): `features.old_flag` is ignored.",
+    "Codex is ignoring 2 unrecognized configuration settings. Check for typos or deprecated settings.\n  project (/tmp/.codex/config.toml): `features.old_flag` is ignored.\n  user (/tmp/codex-home/config.toml): `features.old_flag` is ignored.",
+    "Ignored unsupported project-local config keys in /tmp/.codex/config.toml: notify. If you want these settings to apply, manually set them in your user-level config.toml.",
+  ];
   it.effect.each([
     {
       name: "a warning sent while the thread loads, once",
@@ -13682,17 +13820,26 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       before: [],
       during: [
         { method: "autoApprovalReview/strictReviewRequired", params: { startedAtMs: 1 } },
+        ...[true, true, false].map((showBufferingUi) => ({
+          method: "model/safetyBuffering/updated",
+          params: { model: "gpt-6.3-astra", reasons: [], useCases: [], showBufferingUi },
+        })),
         { method: "model/verification", params: { verifications: ["trustedAccessForCyber"] } },
         { method: "model/verification", params: { verifications: ["trustedAccessForCyber"] } },
       ],
       expected: [
         "OpenAI asked for extra safety checks on this request, so some steps may take longer.",
+        "OpenAI holds this answer back while it runs extra safety checks, so it may take longer to appear.",
         "OpenAI flagged this account’s chats as possible cybersecurity risk, so replies may take longer while it runs extra safety checks. For security work, apply at https://chatgpt.com/cyber.",
       ],
     },
     {
       name: "nothing for lines a chat's user cannot act on",
       before: [
+        ...skippedSettings.flatMap((message) => [
+          { method: "configWarning", params: { summary: message, details: null } },
+          { method: "warning", params: { message } },
+        ]),
         {
           method: "warning",
           params: {
@@ -14344,6 +14491,31 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       expectedClass: "validation_error",
     },
     {
+      name: "biology-policy",
+      code: "bioPolicy",
+      notification: true,
+      message: "This content was flagged for possible biological risk.",
+      expectedClass: "validation_error",
+    },
+    {
+      name: "workspace-hook",
+      code: "inferenceHookDenied",
+      notification: true,
+      message: "Your workspace inference hook blocked this request.",
+      expectedClass: "validation_error",
+      expectedMessage:
+        "A rule of your ChatGPT workspace blocked this request. Ask its admin what it allows, or change the request.",
+    },
+    {
+      name: "precaution",
+      code: "misalignmentPolicyViolation",
+      notification: false,
+      message: "The response was stopped.",
+      expectedClass: "validation_error",
+      expectedMessage:
+        "Codex stopped this chat as a precaution, because it could not confirm that the agent was acting safely and following your instructions. Start a new chat to continue.",
+    },
+    {
       name: "notification",
       code: "usageLimitExceeded",
       notification: true,
@@ -14555,12 +14727,14 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         if (terminal?.status !== "failed") return;
         assert.equal(terminal.failure.class, scenario.expectedClass);
         assert.equal(terminal.threadDisposition, "reusable");
-        if (scenario.code === "cyberPolicy") {
-          assert.equal(terminal.failure.code, "cyberPolicy");
+        if (scenario.expectedClass === "validation_error" && scenario.name !== "ordinary") {
+          assert.equal(terminal.failure.code, scenario.code);
           assert.equal(terminal.failure.retryable, false);
           assert.equal(
             terminal.failure.message,
-            "Codex stopped this request under its safety policy.",
+            "expectedMessage" in scenario
+              ? scenario.expectedMessage
+              : "Codex stopped this request under its safety policy.",
           );
         }
         if (scenario.name === "known-reset" || scenario.name === "deferred-reset")
@@ -14594,6 +14768,88 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         ),
       ),
     ),
+  );
+
+  // Recorded from Codex 0.180.0, which calls such a turn interrupted and gives no error with it.
+  it.effect.each([
+    { name: "a warning", warning: true, codexErrorInfo: null, status: "failed" },
+    { name: "an error code", warning: false, codexErrorInfo: "tooManyDenials", status: "failed" },
+    { name: "neither", warning: false, codexErrorInfo: null, status: "interrupted" },
+  ] as const)(
+    "says that the reviewer stopped the turn when Codex tells it with $name",
+    ({ name, warning, codexErrorInfo, status }) =>
+      Effect.gen(function* () {
+        const scenario = `reviewer-stop-${name.replaceAll(" ", "-")}`;
+        const nativeThreadId = `${scenario}-thread`;
+        const nativeTurnId = `${scenario}-turn`;
+        const message =
+          "Automatic approval review rejected too many approval requests for this turn (3 consecutive, 3 in the last 50 reviews); interrupting the turn.";
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario,
+            entries: [
+              ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "clean up" }),
+              ...(warning
+                ? [
+                    {
+                      type: "emit_inbound" as const,
+                      label: "guardianWarning",
+                      frame: {
+                        method: "guardianWarning",
+                        params: { threadId: nativeThreadId, message },
+                      },
+                    },
+                  ]
+                : []),
+              {
+                type: "emit_inbound",
+                label: "turn/completed",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: {
+                      ...makeCodexReplayTurn({ id: nativeTurnId, status: "interrupted" }),
+                      ...(codexErrorInfo === null ? {} : { error: { message, codexErrorInfo } }),
+                    },
+                  },
+                },
+              },
+            ],
+          }),
+        );
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            text: "clean up",
+            attemptId: RunAttemptId.make(`attempt-${scenario}`),
+          }),
+        );
+        yield* harness.firstTerminal;
+        const terminal = harness.terminalEvents()[0];
+        assert.equal(terminal?.status, status);
+        if (terminal?.status !== "failed") return;
+        assert.equal(terminal.failure.class, "validation_error");
+        assert.equal(terminal.failure.retryable, false);
+        assert.equal(
+          terminal.failure.message,
+          "Codex’s reviewer refused too many steps, so Codex stopped. Tell it what it may do, or choose Supervised to decide each step yourself.",
+        );
+        // The warning says the same, so the chat shows it once.
+        assert.isFalse(
+          harness.events.some(
+            (event) =>
+              event.type === "turn_item.updated" && event.turnItem.type === "system_notice",
+          ),
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+        ),
+      ),
   );
 
   it.effect("ends the turn when its last answer has something Codex added later", () =>
@@ -15577,7 +15833,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
-  it.effect("keeps tracking an existing child resumed on a fresh adapter session", () =>
+  const replayResumedChild = (via: "activity" | "resumeAgent") =>
     Effect.scoped(
       Effect.gen(function* () {
         const scenario = "codex-existing-child-after-restart";
@@ -15626,24 +15882,52 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                 nativeTurnId: RESUME_NATIVE_TURN,
                 prompt: RESUME_PROMPT,
               }),
-              {
-                type: "emit_inbound",
-                frame: {
-                  method: "item/completed",
-                  params: {
-                    item: {
-                      type: "subAgentActivity",
-                      id: "call-codex-followup-after-restart",
-                      kind: "interacted",
-                      agentThreadId: RESUME_CHILD_THREAD,
-                      agentPath: "/root/resume_agent",
+              ...(via === "activity"
+                ? [
+                    {
+                      type: "emit_inbound" as const,
+                      frame: {
+                        method: "item/completed",
+                        params: {
+                          item: {
+                            type: "subAgentActivity",
+                            id: "call-codex-followup-after-restart",
+                            kind: "interacted",
+                            agentThreadId: RESUME_CHILD_THREAD,
+                            agentPath: "/root/resume_agent",
+                          },
+                          threadId: RESUME_NATIVE_THREAD,
+                          turnId: RESUME_NATIVE_TURN,
+                          completedAtMs: 1782622460000,
+                        },
+                      },
                     },
-                    threadId: RESUME_NATIVE_THREAD,
-                    turnId: RESUME_NATIVE_TURN,
-                    completedAtMs: 1782622460000,
-                  },
-                },
-              },
+                  ]
+                : ["resumeAgent", "sendInput"].map((tool) => ({
+                    type: "emit_inbound" as const,
+                    frame: {
+                      method: "item/completed",
+                      params: {
+                        threadId: RESUME_NATIVE_THREAD,
+                        turnId: RESUME_NATIVE_TURN,
+                        completedAtMs: 1782622460000,
+                        item: {
+                          type: "collabAgentToolCall",
+                          tool,
+                          id: "call-" + tool,
+                          status: "completed",
+                          senderThreadId: RESUME_NATIVE_THREAD,
+                          receiverThreadIds: [RESUME_CHILD_THREAD],
+                          prompt: tool === "sendInput" ? "More work" : null,
+                          model: null,
+                          reasoningEffort: null,
+                          agentsStates: {
+                            [RESUME_CHILD_THREAD]: { status: "completed", message: "First answer" },
+                          },
+                        },
+                      },
+                    },
+                  }))),
               childTurnStarted(RESUME_CHILD_TURN_2),
               childAgentMessage({
                 id: "child-answer-after-restart",
@@ -15695,6 +15979,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ),
           [2, 2],
         );
+        assert.equal(harness.subagentUpdates().at(-1)?.subagent.result, "CODEX_AFTER_RESTART");
         // The existing child thread keeps its stored title.
         assert.isTrue(
           harness.events.some(
@@ -15718,7 +16003,14 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
         ),
       ),
-    ),
+    );
+
+  it.effect("keeps tracking an existing child resumed on a fresh adapter session", () =>
+    replayResumedChild("activity"),
+  );
+  it.effect(
+    "keeps tracking a child Codex resumed after restart with only resumeAgent and sendInput",
+    () => replayResumedChild("resumeAgent"),
   );
 
   it.effect("wakes a settled parent when its native child completes", () =>
@@ -16076,6 +16368,97 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
+  it.effect.each(["completed", "failed"] as const)(
+    "a subagent whose model is busy says so on its card until it is %s",
+    (end) =>
+      Effect.gen(function* () {
+        const { entries } = resumeSubagentTranscript;
+        const rootEnd = entries.findIndex(
+          (entry) => entry.type === "emit_inbound" && entry.label === "turn/completed/root",
+        );
+        const inbound = (method: string, params: object) => ({
+          type: "emit_inbound" as const,
+          label: `child/${method}`,
+          frame: { method, params: { threadId: RESUME_CHILD_THREAD, ...params } },
+        });
+        const error = {
+          message: "Reconnecting... 1/5",
+          codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 503 } },
+          additionalDetails: "The model is busy",
+        };
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: "codex-subagent-busy",
+            entries: [
+              ...entries.filter(
+                (entry, index) =>
+                  index <= rootEnd &&
+                  (entry.type !== "emit_inbound" ||
+                    (!entry.label?.includes(RESUME_CHILD_TURN_1) &&
+                      !JSON.stringify(entry.frame).includes("child-first-answer"))),
+              ),
+              childTurnStarted(RESUME_CHILD_TURN_1),
+              ...[1, 2].map((attempt) =>
+                inbound("error", {
+                  turnId: RESUME_CHILD_TURN_1,
+                  willRetry: true,
+                  error: { ...error, message: `Reconnecting... ${attempt}/5` },
+                }),
+              ),
+              ...(end === "completed"
+                ? [
+                    inbound("item/agentMessage/delta", {
+                      turnId: RESUME_CHILD_TURN_1,
+                      itemId: "child-answer",
+                      delta: "Here it is.",
+                    }),
+                  ]
+                : []),
+              inbound("turn/completed", {
+                turn: {
+                  ...makeCodexReplayTurn({ id: RESUME_CHILD_TURN_1, status: end }),
+                  ...(end === "failed" ? { error } : {}),
+                  completedAt: 1782622443,
+                },
+              }),
+            ],
+          }),
+        );
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-codex-subagent-busy"),
+            text: RESUME_PROMPT,
+          }),
+        );
+        const card = () => harness.subagentUpdates().map((event) => event.subagent);
+        yield* awaitUntil(() => card().at(-1)?.status === end, "the subagent ended");
+        assert.deepEqual(
+          [...new Set(card().flatMap(({ progress }) => progress ?? []))],
+          ["The model is busy. Retrying (1/5).", "The model is busy. Retrying (2/5)."],
+        );
+        assert.isUndefined(card().at(-1)?.progress);
+        if (end === "completed")
+          assert.isTrue(
+            card().some(
+              ({ status, progress }, index) =>
+                index > 0 &&
+                status === "running" &&
+                progress === undefined &&
+                card()[index - 1]?.progress !== undefined,
+            ),
+            "the card goes on before the subagent ends",
+          );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+        ),
+      ),
+  );
+
   it.effect("shows a subagent that its lead interrupted with new work as done, not stopped", () =>
     Effect.gen(function* () {
       const { entries } = resumeSubagentTranscript;
@@ -16157,6 +16540,126 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
       ),
     ),
+  );
+
+  it.effect.each(["started", "resumed after a restart"] as const)(
+    "says which subagents of a chat Codex still has loaded, when they were %s",
+    (how) =>
+      Effect.gen(function* () {
+        const rootEnd = resumeSubagentTranscript.entries.findIndex(
+          (entry) => entry.type === "emit_inbound" && entry.label === "turn/completed/root",
+        );
+        // As Codex 0.180 reports it: nothing else tells of the subagent in this process.
+        const resumed = {
+          type: "emit_inbound" as const,
+          frame: {
+            method: "item/completed",
+            params: {
+              item: {
+                type: "collabAgentToolCall",
+                id: "call-codex-resume-agent",
+                tool: "resumeAgent",
+                status: "completed",
+                senderThreadId: RESUME_NATIVE_THREAD,
+                receiverThreadIds: [RESUME_CHILD_THREAD],
+                prompt: null,
+                model: null,
+                reasoningEffort: null,
+                agentsStates: { [RESUME_CHILD_THREAD]: { status: "pendingInit", message: null } },
+              },
+              threadId: RESUME_NATIVE_THREAD,
+              turnId: RESUME_NATIVE_TURN,
+              completedAtMs: 1782622441000,
+            },
+          },
+        };
+        const entries =
+          how === "started"
+            ? resumeSubagentTranscript.entries.slice(0, rootEnd + 1)
+            : [
+                ...codexReplayPreamble({
+                  nativeThreadId: RESUME_NATIVE_THREAD,
+                  nativeTurnId: RESUME_NATIVE_TURN,
+                  prompt: RESUME_PROMPT,
+                }),
+                resumed,
+                resumeSubagentTranscript.entries[rootEnd]!,
+              ];
+        const nextId =
+          1 +
+          Math.max(
+            ...entries.map((entry) =>
+              entry.type === "expect_outbound"
+                ? Number((entry.frame as { id?: number }).id ?? 0)
+                : 0,
+            ),
+          );
+        const page = (
+          index: number,
+          cursor: string | null,
+          data: string[],
+          next: string | null,
+        ) => [
+          {
+            type: "expect_outbound" as const,
+            label: "thread/loaded/list",
+            frame: {
+              id: nextId + index,
+              method: "thread/loaded/list",
+              params: cursor === null ? {} : { cursor },
+            },
+          },
+          {
+            type: "emit_inbound" as const,
+            label: "thread/loaded/list",
+            frame: { id: nextId + index, result: { data, nextCursor: next } },
+          },
+        ];
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: "codex-loaded-subagents",
+            entries: [
+              ...entries,
+              ...page(0, null, [RESUME_NATIVE_THREAD], "next"),
+              ...page(1, "next", [RESUME_CHILD_THREAD], null),
+              ...page(2, null, [RESUME_NATIVE_THREAD], null),
+            ],
+          }),
+        );
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-codex-loaded-subagents"),
+            text: RESUME_PROMPT,
+          }),
+        );
+        if (how === "started")
+          yield* awaitUntil(
+            () =>
+              harness
+                .subagentUpdates()
+                .some((event) => event.subagent.result === "CODEX_FIRST_DONE"),
+            "subagent result",
+          );
+        yield* TestClock.adjust("100 millis");
+        yield* awaitUntil(() => harness.terminalEvents().length === 1, "root turn terminal");
+        const loaded = (threadId: ThreadId) =>
+          harness.runtime.loadedSubagents!(threadId).pipe(
+            Effect.map((threads) => threads.map((thread) => thread.nativeThreadRef?.nativeId)),
+          );
+        assert.deepEqual(yield* loaded(harness.threadId), [RESUME_CHILD_THREAD]);
+        assert.deepEqual(yield* loaded(harness.threadId), []);
+        if (how !== "started") assert.lengthOf(harness.subagentUpdates(), 0);
+        // A chat without subagents asks nothing.
+        assert.deepEqual(yield* loaded(ThreadId.make("thread-without-subagents")), []);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+        ),
+      ),
   );
 
   it.effect("says why a subagent failed on its card, in its chat and to its lead", () =>
@@ -17938,16 +18441,16 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       );
 
     it("parses /goal like the Codex TUI", () => {
-      assert.deepEqual(CodexAdapterV2.parseCodexGoalCommand("/goal"), { type: "show" });
-      assert.deepEqual(CodexAdapterV2.parseCodexGoalCommand(" /goal Pause "), { type: "pause" });
-      assert.deepEqual(CodexAdapterV2.parseCodexGoalCommand("/goal resume"), { type: "resume" });
-      assert.deepEqual(CodexAdapterV2.parseCodexGoalCommand("/goal clear"), { type: "clear" });
-      assert.deepEqual(CodexAdapterV2.parseCodexGoalCommand("/goal fix the\nflaky tests"), {
+      assert.deepEqual(parseGoalCommand("/goal"), { type: "show" });
+      assert.deepEqual(parseGoalCommand(" /goal Pause "), { type: "pause" });
+      assert.deepEqual(parseGoalCommand("/goal resume"), { type: "resume" });
+      assert.deepEqual(parseGoalCommand("/goal clear"), { type: "clear" });
+      assert.deepEqual(parseGoalCommand("/goal fix the\nflaky tests"), {
         type: "set",
         objective: "fix the\nflaky tests",
       });
-      assert.isNull(CodexAdapterV2.parseCodexGoalCommand("/goals"));
-      assert.isNull(CodexAdapterV2.parseCodexGoalCommand("set a /goal"));
+      assert.isNull(parseGoalCommand("/goals"));
+      assert.isNull(parseGoalCommand("set a /goal"));
     });
 
     it.effect("keeps a /goal run open across the turns Codex continues on its own", () =>

@@ -52,6 +52,7 @@ import {
   MENU_ACTION_CHANNEL,
   SNAP_SHOT_EVENT_CHANNEL,
   TRACKPAD_SCROLL_END_CHANNEL,
+  WINDOW_FOCUS_CHANNEL,
   WINDOW_FULLSCREEN_STATE_CHANNEL,
 } from "../ipc/channels.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
@@ -95,6 +96,7 @@ function makeFakeBrowserWindow() {
     reloadIgnoringCache: vi.fn(),
     replaceMisspelling: vi.fn(),
     send: vi.fn(),
+    getBackgroundThrottling: vi.fn(() => true),
     setBackgroundThrottling: vi.fn(),
     setWindowOpenHandler: vi.fn(),
     toggleDevTools: vi.fn(),
@@ -107,6 +109,7 @@ function makeFakeBrowserWindow() {
     getNormalBounds: vi.fn(() => ({ x: 0, y: 0, width: 1100, height: 780 })),
     hide: vi.fn(),
     isDestroyed: vi.fn(() => false),
+    isFocused: vi.fn(() => true),
     isFullScreen: vi.fn(() => false),
     isMaximized: vi.fn(() => false),
     isMinimized: vi.fn(() => false),
@@ -140,6 +143,8 @@ function makeFakeBrowserWindow() {
     isFullScreen: window.isFullScreen,
     isMaximized: window.isMaximized,
     isMinimized: window.isMinimized,
+    isVisible: window.isVisible,
+    getBackgroundThrottling: webContents.getBackgroundThrottling,
     loadURL: window.loadURL,
     maximize: window.maximize,
     openDevTools: webContents.openDevTools,
@@ -1178,6 +1183,36 @@ describe("DesktopWindow", () => {
     }),
   );
 
+  it.effect("refreshes a hidden Mac window without interrupting a capture or a quick reopen", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeBrowserWindow();
+      const layer = layerTest({
+        window: fake.window,
+        createCount: yield* Ref.make(0),
+        mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+      });
+      yield* Effect.gen(function* () {
+        const desktop = yield* DesktopWindow.DesktopWindow;
+        yield* desktop.handleBackendReady(new URL("http://127.0.0.1:18743"));
+        const hide = () => fake.windowListeners.get("hide")?.();
+        const nextTurn = Effect.promise(() => new Promise<void>((done) => setImmediate(done)));
+        hide();
+        fake.isVisible.mockReturnValue(false);
+        yield* nextTurn;
+        assert.deepEqual(fake.setBackgroundThrottling.mock.calls, [[false], [true]]);
+        fake.setBackgroundThrottling.mockClear();
+        hide();
+        fake.getBackgroundThrottling.mockReturnValue(false);
+        yield* nextTurn;
+        fake.getBackgroundThrottling.mockReturnValue(true);
+        hide();
+        fake.isVisible.mockReturnValue(true);
+        yield* nextTurn;
+        assert.equal(fake.setBackgroundThrottling.mock.calls.length, 0);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
   it.effect("debounces move and resize bounds updates", () =>
     Effect.gen(function* () {
       const fakeWindow = makeFakeBrowserWindow();
@@ -1604,6 +1639,29 @@ describe("DesktopWindow", () => {
             width: 1410,
             height: 930,
           },
+        ]);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("reports main window focus after a reload and when switching away from a webview", () =>
+    Effect.gen(function* () {
+      const host = makeFakeBrowserWindow();
+      const layer = layerTest({
+        window: host.window,
+        createCount: yield* Ref.make(0),
+        mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+      });
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* desktopWindow.createMain;
+        host.webContentsListeners.get("did-finish-load")!();
+        host.windowListeners.get("blur")!();
+        host.windowListeners.get("focus")!();
+        assert.deepEqual(host.send.mock.calls, [
+          [WINDOW_FOCUS_CHANNEL, true],
+          [WINDOW_FOCUS_CHANNEL, false],
+          [WINDOW_FOCUS_CHANNEL, true],
         ]);
       }).pipe(Effect.provide(layer));
     }),

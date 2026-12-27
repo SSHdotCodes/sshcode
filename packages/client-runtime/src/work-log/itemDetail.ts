@@ -196,6 +196,58 @@ function commandOutputText(output: string): string {
     .join("\n");
 }
 
+const MAX_FILE_READ_OUTPUT_LINES = 100_000;
+
+function splitFileReadLines(text: string, expectedCount?: number): Array<string> | null {
+  const lines = text.split(/\r?\n/, MAX_FILE_READ_OUTPUT_LINES + 2);
+  if (lines.at(-1) === "" && lines.length !== expectedCount) lines.pop();
+  if (
+    lines.length > MAX_FILE_READ_OUTPUT_LINES ||
+    (expectedCount !== undefined && lines.length !== expectedCount)
+  ) {
+    return null;
+  }
+  return lines;
+}
+
+/** Extracts plain file text from structured provider file-read outputs that would otherwise print as JSON. */
+function structuredFileReadOutputText(output: unknown): string | null | undefined {
+  if (!isRecord(output)) return undefined;
+  const file = isRecord(output.file) ? output.file : undefined;
+  if (
+    file &&
+    typeof file.absolute_path === "string" &&
+    file.absolute_path.length > 0 &&
+    typeof file.raw_output === "string"
+  ) {
+    const lines = splitFileReadLines(file.raw_output);
+    return lines ? lines.join("\n") || null : undefined;
+  }
+  if (
+    output.type === "text" &&
+    file &&
+    typeof file.filePath === "string" &&
+    file.filePath.length > 0 &&
+    typeof file.content === "string"
+  ) {
+    const count = typeof file.numLines === "number" ? file.numLines : undefined;
+    const lines = splitFileReadLines(file.content, count);
+    return lines ? lines.join("\n") || null : undefined;
+  }
+  if (
+    typeof output.content === "string" &&
+    ((typeof output.totalLines === "number" && typeof output.fileSize === "number") ||
+      (typeof output.filePath === "string" &&
+        output.filePath.length > 0 &&
+        typeof output.numLines === "number"))
+  ) {
+    const count = typeof output.numLines === "number" ? output.numLines : undefined;
+    const lines = splitFileReadLines(output.content, count);
+    return lines ? lines.join("\n") || null : undefined;
+  }
+  return undefined;
+}
+
 /** The tool output carried by a fetched item, formatted for display. */
 export function turnItemOutputText(item: OrchestrationV2TurnItem): string | null {
   switch (item.type) {
@@ -204,9 +256,12 @@ export function turnItemOutputText(item: OrchestrationV2TurnItem): string | null
     case "file_change":
       return item.diffStr?.trim() ? item.diffStr : null;
     case "dynamic_tool":
-      return item.outputOmitted === true
-        ? null
-        : formatToolValue(item.output, item.viewedImagePath !== undefined);
+      if (item.outputOmitted === true) return null;
+      if (textFromBlocks(item.output, 0) === null) {
+        const fileText = structuredFileReadOutputText(item.output);
+        if (fileText !== undefined) return fileText;
+      }
+      return formatToolValue(item.output, item.viewedImagePath !== undefined);
     case "file_search":
       return item.results?.length
         ? item.results

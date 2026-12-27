@@ -1,6 +1,7 @@
 import type { AssetResource, EnvironmentId } from "@t3tools/contracts";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useAssetUrlRefresh, useAssetUrlState } from "~/assets/assetUrls";
+import { useForegroundRefresh } from "~/hooks/useForegroundRefresh";
 import { useWorkspaceMutationRefresh } from "~/hooks/useWorkspaceMutationRefresh";
 
 export function useWorkspaceMedia(
@@ -17,8 +18,21 @@ export function useWorkspaceMedia(
   const [retry, setRetry] = useState<{ id: number; version?: string | null }>({
     id: refreshRevision,
   });
+  const canRefresh = asset._tag !== "Failure" || asset.reason !== "missing-file-access";
+  // Renew the address to check the revision. The player or page keeps its place if it is the same.
+  const checking = useRef(false);
+  const checkRevision = fileRevision !== undefined || (asset._tag === "Failure" && canRefresh);
+  useForegroundRefresh(checkRevision ? 15_000 : null, () => {
+    if (checking.current) return;
+    checking.current = true;
+    void refresh()
+      .catch(() => undefined)
+      .finally(() => {
+        checking.current = false;
+      });
+  });
   useWorkspaceMutationRefresh({
-    enabled: asset._tag !== "Failure" || asset.reason !== "missing-file-access",
+    enabled: canRefresh,
     mutationId: refreshRevision ? JSON.stringify([mutationId, refreshRevision]) : mutationId,
     resourceKey: JSON.stringify([environmentId, resource]),
     refresh: () => {
@@ -48,5 +62,7 @@ export function useWorkspaceMedia(
     url === null || revision === null
       ? url
       : `${url}${url.includes("?") ? "&" : "?"}${fileRevision === undefined ? "workspace" : "file"}-revision=${encodeURIComponent(revision)}`;
-  return { src, revision, failed: asset._tag === "Failure", refresh, again };
+  // On an older host even a clean workspace has a stable version until the first mutation.
+  // The asset service renews links independently of the checks above.
+  return { src, revision: revision ?? "", failed: asset._tag === "Failure", refresh, again };
 }

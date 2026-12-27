@@ -1,16 +1,18 @@
 /**
  * What a person sees, and what a waiting lead is told, when the program behind an agent has its
  * worst moment. One table for all programs: each driver starts a fake of its program that dies,
- * goes quiet or writes garbage (`testkit/worstMoments`), and nobody gets a worse answer.
+ * goes quiet or writes garbage (`testkit/worstMoments`), and nobody gets a worse answer. The
+ * same programs lose the internet, wait for it and go on.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it } from "@effect/vitest";
+import { assert, it as one } from "@effect/vitest";
 import { providerQuietFailure, UNREADABLE_OUTPUT } from "@t3tools/provider-core/server/failure";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { vi } from "vite-plus/test";
 
+import * as InternetReach from "../provider/internetReach.ts";
 import {
   layerWorstMoments,
   makeSkippingClock,
@@ -18,9 +20,16 @@ import {
   MOMENTS,
   type Outcome,
   playMoment,
+  playOutage,
   PROGRAMS,
   startWorstMoments,
 } from "./testkit/worstMoments.ts";
+import { sideBySide } from "../testUtils/sideBySide.ts";
+
+const it = sideBySide(one);
+
+// Side by side one takes up to 30 s, and 100 s on a very busy computer.
+const HANGS_AFTER_MS = 300_000;
 
 vi.mock("../../../../packages/provider-cursor/src/server/sdk.ts", () =>
   vi.importActual("./testkit/fixtures/worst_moments/cursor.mjs"),
@@ -168,7 +177,7 @@ const play = (programs: ReadonlyArray<string>, moments: ReadonlyArray<Moment>) =
 it.live.each(ADAPTERS)(
   "%s: every bad moment ends in words, and the chat goes on",
   (program) => play([program], program === "Cursor" ? WITHOUT_PROGRAM : MOMENTS),
-  120_000,
+  HANGS_AFTER_MS,
 );
 
 it.live(
@@ -178,5 +187,50 @@ it.live(
       Object.keys(PROGRAMS).filter((program) => !ADAPTERS.includes(program)),
       ["killed-answering"],
     ),
-  120_000,
+  HANGS_AFTER_MS,
+);
+
+it.live.each(ADAPTERS)(
+  "%s: waits while the internet is gone and then goes on by itself",
+  (program) =>
+    Effect.gen(function* () {
+      const folder = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+        prefix: "outage-",
+      });
+      const { clock, skip } = makeSkippingClock();
+      const network = { up: true };
+      const { chats, failure, open, heard, lead } = yield* startWorstMoments.pipe(
+        Effect.andThen(playOutage(folder, program, network, skip)),
+        Effect.scoped,
+        Effect.provide(layerWorstMoments(folder, [program], ["offline"])),
+        Effect.provideService(InternetReach.PlayedNetwork, () => Effect.sync(() => network.up)),
+        Effect.provideService(Clock.Clock, clock),
+      );
+      const recovered = {
+        waiting: ["failed scheduled"],
+        after: ["failed started", "completed started All good."],
+      };
+      assert.deepEqual(chats, {
+        atOnce: recovered,
+        midway: {
+          waiting: ["failed scheduled Part one."],
+          after: ["failed started Part one.", "completed started All good."],
+        },
+        // The person pressed Stop while it waited, so it stays where it was.
+        stopped: { waiting: ["failed cancelled"], after: ["failed cancelled"] },
+        subagent: recovered,
+      });
+      assert.match(failure ?? "", /connect|fetch failed|error sending request/iu);
+      assert.deepEqual(open, []);
+      // Without a network each message is tried once. After it, only the three that still wait
+      // go on, in the conversation that has the message already.
+      const before = heard.filter(({ offline }) => offline);
+      assert.lengthOf(before, 4);
+      assert.sameMembers(
+        heard.flatMap((prompt) => (prompt.offline ? [] : [prompt.session])),
+        before.flatMap(({ text, session }) => (text.includes("(stopped)") ? [] : [session])),
+      );
+      assert.equal(lead.trim(), "completed: All good.");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  60_000,
 );

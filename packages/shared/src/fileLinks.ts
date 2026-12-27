@@ -61,12 +61,53 @@ function isWindowsPathStyle(value: string): boolean {
   return isWindowsAbsolutePath(value) || /[A-Za-z]:\\/.test(value);
 }
 
+const DOT_SEGMENT_PATTERN = /(?:^|[\\/])\.\.?(?:$|[\\/])/;
+
+function normalizeDotSegments(path: string, separator: "/" | "\\"): string {
+  if (!DOT_SEGMENT_PATTERN.test(path)) return path;
+
+  let root = "";
+  let rest = path;
+  const uncMatch = /^(\\\\[^\\/]+\\[^\\/]+)(?:[\\/](.*))?$/.exec(path);
+  const driveMatch = /^([A-Za-z]:)[\\/](.*)$/.exec(path);
+  if (uncMatch) {
+    root = `${uncMatch[1]}\\`;
+    rest = uncMatch[2] ?? "";
+  } else if (driveMatch) {
+    root = `${driveMatch[1]}${separator}`;
+    rest = driveMatch[2] ?? "";
+  } else if (path.startsWith("/") || path.startsWith("\\")) {
+    root = separator;
+    rest = path.replace(/^[\\/]+/, "");
+  }
+
+  const stack: string[] = [];
+  for (const segment of rest.split(/[\\/]+/)) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      if (stack.length > 0 && stack[stack.length - 1] !== "..") {
+        stack.pop();
+      } else if (root === "") {
+        stack.push("..");
+      }
+      continue;
+    }
+    stack.push(segment);
+  }
+
+  if (stack.length === 0) {
+    return root || ".";
+  }
+  return `${root}${stack.join(separator)}`;
+}
+
 function joinPath(base: string, next: string, separator: "/" | "\\"): string {
   const cleanBase = base.replace(/[\\/]+$/, "");
-  if (separator === "\\") {
-    return `${cleanBase}\\${next.replaceAll("/", "\\")}`;
-  }
-  return `${cleanBase}/${next.replace(/^\/+/, "")}`;
+  const joined =
+    separator === "\\"
+      ? `${cleanBase}\\${next.replaceAll("/", "\\")}`
+      : `${cleanBase}/${next.replace(/^\/+/, "")}`;
+  return normalizeDotSegments(joined, separator);
 }
 
 function inferHomeFromCwd(cwd: string): string | undefined {
@@ -102,6 +143,9 @@ export function resolvePathLinkTarget(rawPath: string, cwd: string): string {
   } else if (!isAbsolutePath(path)) {
     const separator: "/" | "\\" = isWindowsPathStyle(cwd) ? "\\" : "/";
     resolvedPath = joinPath(cwd, path, separator);
+  } else if (DOT_SEGMENT_PATTERN.test(path)) {
+    const separator: "/" | "\\" = path.includes("\\") ? "\\" : "/";
+    resolvedPath = normalizeDotSegments(path, separator);
   }
 
   return formatFilePathPosition({ ...position, path: resolvedPath });

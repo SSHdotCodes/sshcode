@@ -172,6 +172,16 @@ export function isAbsolutePath(value: string): boolean {
   return value.startsWith("/") || isWindowsAbsolutePath(value);
 }
 
+/** A folder nothing may be put into: `/`, `D:\`. */
+export function isRootFolder(value: string): boolean {
+  return /^([/\\]+|[a-zA-Z]:[/\\]*)$/.test(value);
+}
+
+/** Whether the server finds the same place for it wherever it was started: `/…`, `~/…`, `D:\…`. */
+export function isFullPath(value: string): boolean {
+  return isAbsolutePath(value) || value === "~" || /^~[/\\]/.test(value);
+}
+
 /** Resolve a literal filesystem path without interpreting file-link positions.
  * Home-relative paths stay intact for the server to expand. */
 export function resolveWorkspaceFilePath(path: string, workspaceRoot: string): string {

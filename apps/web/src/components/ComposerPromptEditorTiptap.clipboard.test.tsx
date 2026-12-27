@@ -121,3 +121,106 @@ it.each(["hello", "one\ntwo"])("puts brackets around all of %j without new lines
   await act(async () => void editor.commands.insertContent("x"));
   expect(serializeEditorDoc(editor.state.doc).value).toBe("(x)");
 });
+
+it("keeps pasted text inside an inline code span, flattening newlines to spaces", async () => {
+  const editor = await mount("run `alpha` now");
+  let codeStart = 0;
+  editor.state.doc.descendants((node, pos) => {
+    if (node.isText && node.marks.some((mark) => mark.type.name === "code")) {
+      codeStart = pos;
+    }
+  });
+  expect(codeStart).toBeGreaterThan(0);
+
+  // Caret inside inline code: pasting markdown and newlines stays inside the code span.
+  await act(async () => {
+    editor.view.dispatch(
+      editor.state.tr.setSelection(TextSelection.create(editor.state.doc, codeStart + 2)),
+    );
+  });
+  const code = editor.view.dom.querySelector("code")!;
+  await clipboard(code, "paste", [], "**x**\ny");
+  expect(serializeEditorDoc(editor.state.doc).value).toBe("run `al**x** ypha` now");
+
+  // Replacing the entire inline code span's text keeps the code mark intact.
+  let spanFrom = 0;
+  let spanTo = 0;
+  editor.state.doc.descendants((node, pos) => {
+    if (node.isText && node.marks.some((mark) => mark.type.name === "code")) {
+      spanFrom = pos;
+      spanTo = pos + node.nodeSize;
+    }
+  });
+  await act(async () => {
+    editor.view.dispatch(
+      editor.state.tr.setSelection(TextSelection.create(editor.state.doc, spanFrom, spanTo)),
+    );
+  });
+  await clipboard(editor.view.dom.querySelector("code")!, "paste", [], "foo\r\nbar");
+  expect(serializeEditorDoc(editor.state.doc).value).toBe("run `foo bar` now");
+});
+
+it("uses plain text instead of rich HTML when clipboard files are declined, and respects prevented pastes", async () => {
+  const editor = await mount("");
+  const html = "<p><strong>Bold</strong> and <em>Italic</em></p>";
+  const file = new File(["x"], "image.png", { type: "image/png" });
+  const dispatchMixedPaste = async (prevent: boolean) => {
+    onPaste.mockImplementationOnce((event: React.ClipboardEvent) => {
+      if (prevent) event.preventDefault();
+    });
+    const data = new Map([
+      ["text/plain", "Name\tScore\r\nAlice\t42"],
+      ["text/html", html],
+    ]);
+    const event = new Event("paste", { bubbles: true, cancelable: true });
+    Object.assign(event, {
+      clipboardData: {
+        files: [file],
+        types: [...data.keys(), "Files"],
+        getData: (format: string) => data.get(format) ?? "",
+        setData: () => {},
+        clearData: () => {},
+      },
+    });
+    await act(async () => void editor.view.dom.querySelector("p")!.dispatchEvent(event));
+  };
+
+  // Prevented by parent attachment handler: editor must not also insert text.
+  await dispatchMixedPaste(true);
+  expect(serializeEditorDoc(editor.state.doc).value).toBe("");
+
+  // Declined by parent (Paste as Text or synthetic RTF): editor inserts plain text, not HTML.
+  await dispatchMixedPaste(false);
+  expect(serializeEditorDoc(editor.state.doc).value).toBe("Name\tScore\nAlice\t42");
+  expect(editor.view.dom.querySelector("strong")).toBeNull();
+});
+
+it("strips terminal ANSI color codes, BOM, and Unicode line separators on paste", async () => {
+  const editor = await mount("");
+  await clipboard(
+    editor.view.dom.querySelector("p")!,
+    "paste",
+    [],
+    "\uFEFF\u001B[31mERROR\u001B[0m: line1\u2028\u001B]8;;https://example.com\u0007link\u001B]8;;\u0007\u2029literal \\x1b[31m",
+  );
+  expect(serializeEditorDoc(editor.state.doc).value).toBe("ERROR: line1\nlink\nliteral \\x1b[31m");
+});
+
+it.each([
+  ["a code block", "```json\n\n```", "pre", 0, "```json\nTEXT\n```"],
+  ["inline code", "run `x` now", "code", 1, "run `TEXT` now"],
+])("pastes the characters into %s as they were", async (_name, draft, selector, length, result) => {
+  const editor = await mount(draft);
+  const code = editor.view.dom.querySelector(selector)!;
+  const position = selector === "pre" ? 1 : editor.view.posAtDOM(code, 0);
+  await act(async () => {
+    editor.view.dispatch(
+      editor.state.tr.setSelection(
+        TextSelection.create(editor.state.doc, position, position + length),
+      ),
+    );
+  });
+  const text = '\uFEFF{"s":"a\u2028b\u2029c\u001B[31m"}';
+  await clipboard(code, "paste", [], text);
+  expect(serializeEditorDoc(editor.state.doc).value).toBe(result.replace("TEXT", text));
+});

@@ -30,6 +30,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -288,6 +289,37 @@ describe("resolveAutoSettlementAt", () => {
         pullRequest: { state: "merged", mergedAt: DateTime.formatIso(at(-1)) },
       }),
     ).toEqual(at(-4 * DAY_MS));
+  });
+
+  it("lets a chat go whose linked pull request could never be read", () => {
+    const input = (linkedAt: DateTime.Utc) => ({
+      thread: shell({
+        latestUserMessageAt: at(-4 * DAY_MS),
+        pullRequests: [
+          {
+            host: "example.test",
+            repository: "owner/deleted",
+            number: 1,
+            url: "https://example.test/owner/deleted/pull/1",
+            source: "agent",
+            linkedAt: DateTime.formatIso(linkedAt),
+            snapshot: null,
+            stack: null,
+          },
+        ],
+      }),
+      pullRequest: null,
+      nowMs: NOW_MS,
+      autoSettleAfterDays: 3,
+      autoSettleOnMerge: true,
+    });
+    const settledAt = ThreadSettlementService.resolveAutoSettlementAt;
+    expect(settledAt(input(at(-4 * DAY_MS)))).toEqual(at(-4 * DAY_MS));
+    // Its first read may still come, also when the clock was set back since.
+    expect(settledAt(input(at(-60_000)))).toBeNull();
+    expect(settledAt(input(at(DAY_MS)))).toBeNull();
+    // It still is a chat with a pull request.
+    expect(settledAt({ ...input(at(-4 * DAY_MS)), autoSettleKeepPullRequests: true })).toBeNull();
   });
 
   it("uses the latest activity time when the inactivity window elapses", () => {
@@ -555,6 +587,8 @@ interface HarnessOptions {
   readonly onCloseIdle?: () => Effect.Effect<void>;
   /** Threads `getThread` returns when a `thread.settled` event is handled. */
   readonly currentThreads?: ReadonlyArray<OrchestrationV2AppThread>;
+  /** Still on the list of worktrees, and gone when looked up. */
+  readonly deletedThreads?: ReadonlyArray<OrchestrationV2AppThread>;
 }
 
 const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options: HarnessOptions) {
@@ -665,10 +699,18 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
               : snapshot.threads.filter((thread) => thread.id === threadId),
           ),
         ),
+      getThreadWorktreePaths: () =>
+        Effect.sync(() =>
+          [...(options.deletedThreads ?? []), ...(options.currentThreads ?? [])].flatMap(
+            ({ id, worktreePath }) =>
+              worktreePath === null ? [] : [{ threadId: id, worktreePath }],
+          ),
+        ),
       getThread: (threadId) => {
         const thread = options.currentThreads?.find((candidate) => candidate.id === threadId);
-        return thread
-          ? Effect.succeed(thread)
+        if (thread) return Effect.succeed(thread);
+        return options.deletedThreads?.some(({ id }) => id === threadId)
+          ? Effect.fail(new ProjectionStore.ProjectionStoreThreadNotFoundError({ threadId }))
           : Effect.die(new Error(`Unexpected thread read: ${threadId}`));
       },
     }),
@@ -697,6 +739,7 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
         Effect.map((subscription) => Stream.fromSubscription(subscription)),
       ),
     }),
+    Path.layer,
     Layer.succeed(ServerSettings.ServerSettingsService, serverSettings),
     Layer.succeed(ServerActivation.ServerActivation, Deferred.await(activation)),
     Layer.succeed(Crypto.Crypto, testCrypto),
@@ -743,6 +786,38 @@ const startHarness = Effect.fn("startThreadSettlementHarness")(function* (
 });
 
 describe("ThreadSettlementServiceV2 worker", () => {
+  it.effect("lets other requests run between settlements in a large sweep", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const threads = Array.from({ length: 128 }, (_, index) => makeThread(`old-${index}`));
+        let dispatched = 0;
+        let answeredAfter = 0;
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot(threads),
+          settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 2 },
+          onDispatch: () =>
+            Effect.sync(() => {
+              if (++dispatched === 1)
+                setImmediate(() => {
+                  answeredAfter = dispatched;
+                });
+            }),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          assert.isAbove(answeredAfter, 0);
+          assert.isBelow(answeredAfter, threads.length);
+          assert.sameMembers(
+            (yield* Ref.get(fixture.commands)).map((command) => command.threadId),
+            threads.map((thread) => thread.id),
+          );
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
   it.effect("skips settings and PR decisions for recent branchless threads", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -966,6 +1041,76 @@ describe("ThreadSettlementServiceV2 worker", () => {
           );
           yield* Deferred.succeed(releasePeriodicLookup, undefined);
           yield* reactor.drain;
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
+  it.effect("background sweeps skip only unvisited subagents with no PR to follow", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const child = makeThread("child", {
+          branch: "child",
+          createdBy: "agent",
+          creationSource: "mcp",
+          lineage: {
+            rootThreadId: ThreadId.make("lead"),
+            parentThreadId: ThreadId.make("lead"),
+            relationshipToParent: "subagent",
+          },
+          latestUserMessageAt: DateTime.makeUnsafe(Date.parse(NOW) - DAY_MS),
+        });
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([
+            child,
+            {
+              ...child,
+              id: ThreadId.make("visited"),
+              branch: "visited",
+              lastVisitedAt: DateTime.makeUnsafe(NOW),
+            },
+            {
+              ...child,
+              id: ThreadId.make("linked"),
+              linkedPullRequest: {
+                projectId: PROJECT_ID,
+                repository: "owner/repository",
+                number: 42,
+                url: "https://example.test/owner/repository/pull/42",
+              },
+            },
+            { ...child, id: ThreadId.make("old"), branch: "old", latestUserMessageAt: at(0) },
+          ]),
+          settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 2 },
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          expect((yield* Ref.get(fixture.branchCalls)).map((call) => call.branch)).toEqual([
+            "visited",
+          ]);
+          expect(yield* Ref.get(fixture.summaryCalls)).toHaveLength(1);
+          expect((yield* Ref.get(fixture.commands)).map((command) => command.threadId)).toEqual([
+            "old",
+          ]);
+
+          yield* fixture.publishEvent({
+            type: "provider-session.detached",
+            id: EventId.make("event:detached"),
+            threadId: child.id,
+            occurredAt: DateTime.makeUnsafe(NOW),
+            payload: {
+              providerSessionId: ProviderSessionId.make("provider-session:finished"),
+              detachedAt: DateTime.makeUnsafe(NOW),
+            },
+          });
+          yield* Queue.take(fixture.snapshotReads);
+          yield* service.drain;
+          expect((yield* Ref.get(fixture.branchCalls)).map((call) => call.branch)).toEqual([
+            "visited",
+            "child",
+          ]);
         }).pipe(Effect.provide(fixture.layer));
       }),
     ),
@@ -1345,6 +1490,113 @@ describe("ThreadSettlementServiceV2 terminals", () => {
         assert.strictEqual((yield* Queue.take(fixture.scriptRuns)).threadId, own.id);
       }).pipe(Effect.provide(fixture.layer));
     }),
+  );
+
+  it.effect("runs the settle script once the last chat in a worktree settles", () =>
+    Effect.gen(function* () {
+      const folder = "/worktrees/shared";
+      const first = appThread("first", "settled", folder);
+      const child = (id: string, relationshipToParent: "fork" | "subagent") => ({
+        ...appThread(id, null, `${folder}/`),
+        lineage: { parentThreadId: first.id, relationshipToParent, rootThreadId: first.id },
+      });
+      const fork = child("fork", "fork");
+      const marker = appThread("marker", "settled", "/worktrees/marker");
+      const currentThreads = [first, fork, child("subagent", "subagent"), marker];
+      const fixture = yield* makeHarness({
+        snapshot: makeSnapshot([]),
+        currentThreads,
+        existingWorktreePaths: [folder, `${folder}/`, "/worktrees/marker"],
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+        yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+        // The fork is still at work there.
+        yield* fixture.publishEvent(settledEvent(first));
+        yield* fixture.publishEvent(settledEvent(marker));
+        assert.strictEqual((yield* Queue.take(fixture.scriptRuns)).threadId, marker.id);
+
+        currentThreads[1] = { ...fork, settledOverride: "settled", settledAt: first.settledAt };
+        yield* fixture.publishEvent(settledEvent(currentThreads[1]));
+        assert.strictEqual((yield* Queue.take(fixture.scriptRuns)).threadId, fork.id);
+      }).pipe(Effect.provide(fixture.layer));
+    }),
+  );
+
+  it.effect.each([
+    { when: "after a restart", parentSettled: "2026-05-02T00:00:00.000Z", runs: true },
+    { when: "not when its source was done first", parentSettled: "2026-04-01T00:00:00.000Z" },
+  ])("runs the settle script for a fork its source waited for, $when", ({ parentSettled, runs }) =>
+    Effect.gen(function* () {
+      const folder = "/worktrees/shared";
+      const source = {
+        ...appThread("source", "settled", folder),
+        settledAt: DateTime.makeUnsafe(parentSettled),
+      };
+      const fork = {
+        ...appThread("fork", "settled", `${folder}/`),
+        createdAt: DateTime.makeUnsafe("2026-05-01T00:00:00.000Z"),
+        settledAt: DateTime.makeUnsafe("2026-05-03T00:00:00.000Z"),
+        lineage: {
+          parentThreadId: source.id,
+          relationshipToParent: "fork" as const,
+          rootThreadId: source.id,
+        },
+      };
+      const marker = appThread("marker", "settled", "/worktrees/marker");
+      const fixture = yield* makeHarness({
+        snapshot: makeSnapshot([]),
+        currentThreads: [source, fork, marker],
+        // Deleted between the list of worktrees and the look at the chat.
+        deletedThreads: [appThread("deleted", null, folder)],
+        existingWorktreePaths: [folder, `${folder}/`, "/worktrees/marker"],
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+        yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+        yield* fixture.publishEvent(settledEvent(fork));
+        yield* fixture.publishEvent(settledEvent(marker));
+        if (runs) assert.strictEqual((yield* Queue.take(fixture.scriptRuns)).threadId, fork.id);
+        assert.strictEqual((yield* Queue.take(fixture.scriptRuns)).threadId, marker.id);
+      }).pipe(Effect.provide(fixture.layer));
+    }),
+  );
+
+  it.effect.each(["fork", "source"] as const)(
+    "runs the settle script once when one sweep settles a chat and its fork, %s first",
+    (first) =>
+      Effect.gen(function* () {
+        const folder = "/worktrees/shared";
+        const source = appThread("source", "settled", folder);
+        const fork = {
+          ...appThread("fork", "settled", folder),
+          lineage: {
+            parentThreadId: source.id,
+            relationshipToParent: "fork" as const,
+            rootThreadId: source.id,
+          },
+        };
+        const marker = appThread("marker", "settled", "/worktrees/marker");
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([]),
+          currentThreads: [source, fork, marker],
+          existingWorktreePaths: [folder, "/worktrees/marker"],
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          const events = [settledEvent(source), settledEvent(fork)];
+          for (const event of first === "fork" ? events.toReversed() : events)
+            yield* fixture.publishEvent(event);
+          yield* fixture.publishEvent(settledEvent(marker));
+          const ran = (yield* Queue.take(fixture.scriptRuns)).threadId;
+          assert.include([source.id, fork.id], ran);
+          assert.strictEqual((yield* Queue.take(fixture.scriptRuns)).threadId, marker.id);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
   );
 
   it.effect("runs the settle script once when a settlement is re-emitted", () =>

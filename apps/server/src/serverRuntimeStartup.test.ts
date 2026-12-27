@@ -4,7 +4,9 @@ import {
   DEFAULT_SERVER_SETTINGS,
   DEFAULT_MODEL,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  type ServerProvider,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -23,6 +25,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "./config.ts";
 import * as ProjectService from "./project/ProjectService.ts";
+import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 
@@ -326,6 +329,105 @@ it.effect("starts without a first chat when the start folder's provider is switc
     Effect.provide(
       Layer.mergeAll(
         ServerConfig.layerTest(process.cwd(), { prefix: "t3-start-folder-" }).pipe(
+          Layer.provide(NodeServices.layer),
+        ),
+        NodeServices.layer,
+      ),
+    ),
+  ),
+);
+
+it.effect.each(["saved", "built-in", "all"])("skips hidden startup models (%s)", (kind) =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("start-folder-hidden");
+    const instanceId = ProviderInstanceId.make("codex");
+    const now = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
+    const config = yield* ServerConfig.ServerConfig;
+    const launched: Array<ThreadLaunch.ThreadLaunchInput["modelSelection"]> = [];
+    const hidden = kind === "saved" ? "hidden" : DEFAULT_MODEL;
+    const provider: ServerProvider = {
+      instanceId,
+      driver: ProviderDriverKind.make("codex"),
+      enabled: true,
+      installed: true,
+      status: "ready",
+      version: null,
+      auth: { status: "authenticated" },
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      models: [hidden, "shown"].map((slug) => ({
+        slug,
+        name: slug,
+        isCustom: false,
+        capabilities: null,
+      })),
+      slashCommands: [],
+      skills: [],
+    };
+    const targets = yield* ServerRuntimeStartup.resolveAutoBootstrapWelcomeTargets.pipe(
+      Effect.provideService(ServerConfig.ServerConfig, {
+        ...config,
+        autoBootstrapProjectFromCwd: true,
+      }),
+      Effect.provide(
+        Layer.mergeAll(
+          SqlitePersistenceMemory,
+          ServerSettings.layerTest({
+            defaultModelSelection: kind === "built-in" ? null : { instanceId, model: hidden },
+            providerModelPreferences: {
+              [instanceId]: {
+                hiddenModels: kind === "all" ? [hidden, "shown"] : [hidden],
+                modelOrder: [],
+              },
+            },
+          }),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([provider]),
+          }),
+          Layer.mock(ProjectService.ProjectService)({
+            bootstrap: (input) =>
+              Effect.succeed({
+                project: {
+                  id: projectId,
+                  title: input.title,
+                  workspaceRoot: input.workspaceRoot,
+                  repositoryIdentity: null,
+                  defaultModelSelection: null,
+                  scripts: [],
+                  createdAt: DateTime.formatIso(now),
+                  updatedAt: DateTime.formatIso(now),
+                  deletedAt: null,
+                },
+                created: true,
+              } as never),
+          }),
+          Layer.mock(ThreadLaunch.ThreadLaunchService)({
+            launch: (input) =>
+              Effect.sync(() => {
+                launched.push(input.modelSelection);
+              }).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new ThreadManagementProviderInstanceDisabledError({
+                      projectId,
+                      instanceId,
+                    }),
+                  ),
+                ),
+              ),
+          }),
+        ),
+      ),
+    );
+    if (kind === "all") {
+      assert.isEmpty(launched);
+      assert.deepEqual(targets, { bootstrapProjectId: projectId });
+    } else {
+      assert.deepEqual(launched, [{ instanceId, model: "shown" }]);
+    }
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-start-folder-hidden-" }).pipe(
           Layer.provide(NodeServices.layer),
         ),
         NodeServices.layer,

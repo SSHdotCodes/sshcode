@@ -337,7 +337,9 @@ export function presentThreadShell(
       thread.pendingRuntimeRequest.kind !== "auth_refresh",
     hasPendingUserInput: thread.pendingRuntimeRequest?.kind === "user_input",
     pendingSubagentRequest,
-    hasActionableProposedPlan: thread.hasActionableProposedPlan,
+    // An active plan can outlive Plan mode. Only offer it while the chat does.
+    hasActionableProposedPlan:
+      thread.interactionMode === "plan" && thread.hasActionableProposedPlan,
     pendingBackgroundTasks: thread.pendingBackgroundTasks ?? [],
     ...(thread.backgroundWaitStartedAt
       ? { backgroundWaitStartedAt: thread.backgroundWaitStartedAt }

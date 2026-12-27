@@ -17,6 +17,8 @@ import {
 import { verifyStartup } from "./HarnessHandshake.ts";
 import type { ProviderInstallation } from "@t3tools/provider-core/server/maintenance";
 
+vi.mock("node:fs/promises", async (original) => ({ ...(await original<typeof NodeFSP>()) }));
+
 const versionOne = "2.0.0",
   versionTwo = "2.0.1";
 const signal = () => AbortSignal.timeout(12000);
@@ -27,8 +29,8 @@ if [ "$1" = --version ];then echo ${version};exit;fi
 if [ "$1" = wait ];then echo ready;read -r _;echo ${version};exit;fi
 while read -r msg;do
 case "$msg" in
- *initialize*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}';;
- *session/new*) echo '${opened}';;
+ *'"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"userAgent":"test"}}';;
+ *session/new*|*thread/start*) echo '${opened}';;
 esac
 done
 `;
@@ -197,6 +199,66 @@ it.runIf(NodePath.sep === "/")(
   },
 );
 
+it
+  .runIf(NodePath.sep === "/")
+  .each([
+    "missing backup",
+    "changed backup",
+    "missing target",
+    "empty target",
+    "replaced target",
+    "link loop",
+    "not a directory",
+  ])(
+  "Undo with a damaged backup (%s) keeps the working version and allows the next update",
+  async (damage) => {
+    await installed(async (inst) => {
+      const done = await installRelease(inst, versionOne, versionTwo, unexpected, signal());
+      const backup = NodePath.join(inst.root, done.id + ".previous");
+      const original = NodePath.join(NodePath.dirname(inst.entry), "old");
+      if (damage === "missing backup") await NodeFSP.unlink(backup);
+      if (damage === "changed backup") {
+        await NodeFSP.unlink(backup);
+        await NodeFSP.symlink("different", backup);
+      }
+      if (damage === "missing target") await NodeFSP.unlink(original);
+      if (damage === "link loop" || damage === "not a directory") {
+        await NodeFSP.unlink(original);
+        await NodeFSP.symlink(damage === "link loop" ? "old" : "tool/missing", original);
+      }
+      if (damage === "empty target") await NodeFSP.truncate(original);
+      if (damage === "replaced target") await NodeFSP.writeFile(original, mockHarness("1.0.0"));
+      await expect(undoUpdate(inst, done.id)).rejects.toThrow();
+      await inst.check(inst.entry, versionTwo, signal());
+      expect(await lastUpdate(inst)).toBeUndefined();
+      // A server that stopped just after recording Undo left the same broken backup.
+      await NodeFSP.writeFile(
+        NodePath.join(inst.root, "demo.json"),
+        JSON.stringify({ ...done, phase: "checking", undo: true }),
+      );
+      expect(await recoverUpdate(inst)).toBeUndefined();
+      await inst.check(inst.entry, versionTwo, signal());
+      const next = await installRelease(inst, versionTwo, "2.0.2", unexpected, signal());
+      expect(next.phase).toBe("updated");
+      expect((await undoUpdate(inst, next.id)).phase).toBe("undone");
+    });
+  },
+);
+
+it.runIf(NodePath.sep === "/")(
+  "a same-version reinstall by hand has no old Undo or verification record",
+  async () => {
+    await installed(async (inst) => {
+      const done = await installRelease(inst, versionOne, versionTwo, unexpected, signal());
+      await NodeFSP.unlink(inst.entry);
+      await NodeFSP.writeFile(inst.entry, mockHarness(versionTwo), { mode: 0o700 });
+      expect(await lastUpdate(inst)).toBeUndefined();
+      await expect(undoUpdate(inst, done.id)).rejects.toThrow();
+      await inst.check(inst.entry, versionTwo, signal());
+    });
+  },
+);
+
 it.runIf(NodePath.sep === "/")(
   "settles an update that could be neither kept nor put back once the program works again",
   async () => {
@@ -283,6 +345,169 @@ it.runIf(NodePath.sep === "/")(
       }
       await inst.check(inst.entry, versionTwo, signal());
       expect((await recoverUpdate(inst))?.phase).toBe("updated");
+    });
+  },
+);
+
+it.runIf(NodePath.sep === "/").each(["before", "after", "recovery"])(
+  "a full disk during the %s check does not reject that release for good",
+  async (step) => {
+    await installed(async (inst) => {
+      const full: ProviderInstallation = {
+        ...inst,
+        check: async (file, version, abort) => {
+          if (version === versionTwo && (file === inst.entry) === (step !== "before"))
+            throw Object.assign(new Error("ENOSPC creating probe folder"), { code: "ENOSPC" });
+          return inst.check(file, version, abort);
+        },
+      };
+      const receipt = await installRelease(
+        step === "recovery" ? inst : full,
+        versionOne,
+        versionTwo,
+        unexpected,
+        signal(),
+      );
+      if (step === "recovery") {
+        await NodeFSP.writeFile(
+          NodePath.join(inst.root, "demo.json"),
+          JSON.stringify({ ...receipt, phase: "checking" }),
+        );
+        await recoverUpdate(full);
+      }
+      await inst.check(inst.entry, versionOne, signal());
+      const failed = (await lastUpdate(inst))!;
+      const at = DateTime.makeUnsafe(failed.at).epochMilliseconds;
+      expect(skipRelease(failed, versionTwo, at + 30 * 60_000)).toBe(false);
+      expect(failed.reason).toContain("disk");
+      expect((await installRelease(inst, versionOne, versionTwo, unexpected, signal())).phase).toBe(
+        "updated",
+      );
+    });
+  },
+);
+
+it.runIf(NodePath.sep === "/")(
+  "a full disk that prevents both the switch and the failure record leaves proof nothing switched",
+  async () => {
+    await installed(async (inst) => {
+      const rename = NodeFSP.rename;
+      let full = false;
+      using _rename = vi.spyOn(NodeFSP, "rename").mockImplementation(async (from, to) => {
+        if (to === inst.entry) full = true;
+        if (full) throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+        return rename(from, to);
+      });
+      await expect(
+        installRelease(inst, versionOne, versionTwo, unexpected, signal()),
+      ).rejects.toThrow("disk full");
+      full = false;
+      expect((await lastUpdate(inst))?.phase).toBe("checking");
+      await inst.check(inst.entry, versionOne, signal());
+      expect(await recoverUpdate(inst)).toMatchObject({ phase: "failed", retryFetch: true });
+    });
+  },
+);
+
+it.runIf(NodePath.sep === "/").each(["link", "regular file", "cut during recovery"])(
+  "retries a direct update when a full disk loses the post-switch check (%s)",
+  async (scenario) => {
+    await installed(async (inst) => {
+      const { stage: _stage, ...direct } = inst;
+      if (scenario !== "link")
+        await NodeFSP.rename(NodePath.join(NodePath.dirname(inst.entry), "old"), inst.entry);
+      const switchVersion = async () => {
+        const next = NodePath.join(inst.root, "candidate");
+        await NodeFSP.writeFile(next, mockHarness(versionTwo), { mode: 0o700 });
+        await NodeFSP.rename(next, inst.entry);
+      };
+      const full = Object.assign(new Error("disk full"), { code: "ENOSPC" });
+      {
+        // The check and both attempts to save its result run out of space.
+        using rename = vi.spyOn(NodeFSP, "rename");
+        const failCheck = async () => {
+          rename.mockRejectedValue(full);
+          throw full;
+        };
+        await expect(
+          installRelease(
+            { ...direct, check: failCheck },
+            versionOne,
+            versionTwo,
+            switchVersion,
+            signal(),
+          ),
+        ).rejects.toThrow("disk full");
+      }
+      expect(await lastUpdate(direct)).toMatchObject({ phase: "checking", after: "" });
+      await inst.check(inst.entry, versionTwo, signal());
+      if (scenario === "cut during recovery")
+        await expect(
+          recoverUpdate({
+            ...direct,
+            check: async () => {
+              throw full;
+            },
+          }),
+        ).rejects.toThrow("disk full");
+      const recovered = await recoverUpdate(direct);
+      await inst.check(inst.entry, versionOne, signal());
+      expect(recovered).toMatchObject({ phase: "failed", retryFetch: true });
+      const at = DateTime.makeUnsafe(recovered!.at).epochMilliseconds;
+      expect(skipRelease(recovered, versionTwo, at)).toBe(true);
+      expect(skipRelease(await recoverUpdate(direct), versionTwo, at + 30 * 60_000)).toBe(false);
+      const done = await installRelease(direct, versionOne, versionTwo, switchVersion, signal());
+      expect(done.phase).toBe("updated");
+    });
+  },
+);
+
+it.runIf(NodePath.sep === "/").each([false, true])(
+  "retries a release if its startup check times out during recovery (interrupted restore: %s)",
+  async (interrupt) => {
+    await installed(async (inst) => {
+      const done = await installRelease(inst, versionOne, versionTwo, unexpected, signal());
+      const record = NodePath.join(inst.root, "demo.json");
+      await NodeFSP.writeFile(record, JSON.stringify({ ...done, phase: "checking" }));
+      const stop = new AbortController();
+      const recovering = recoverUpdate(
+        {
+          ...inst,
+          check: async (file, version, abort) => {
+            if (version === versionTwo) throw new HarnessTimeoutError();
+            if (interrupt) stop.abort();
+            abort.throwIfAborted();
+            await inst.check(file, version, abort);
+          },
+        },
+        stop.signal,
+      );
+      if (interrupt) await expect(recovering).rejects.toThrow();
+      const slow = await (interrupt ? recoverUpdate(inst) : recovering);
+      await inst.check(inst.entry, versionOne, signal());
+      const at = DateTime.makeUnsafe(slow!.at).epochMilliseconds;
+      expect(skipRelease(slow, versionTwo, at)).toBe(true);
+      expect(skipRelease(await lastUpdate(inst), versionTwo, at + 30 * 60_000)).toBe(false);
+    });
+  },
+);
+
+it.runIf(NodePath.sep === "/")(
+  "keeps a verified release and its backup if recovery cannot save its result",
+  async () => {
+    await installed(async (inst) => {
+      const done = await installRelease(inst, versionOne, versionTwo, unexpected, signal());
+      const record = NodePath.join(inst.root, "demo.json");
+      await NodeFSP.writeFile(record, JSON.stringify({ ...done, phase: "checking" }));
+      const before = (await NodeFSP.readdir(inst.root)).toSorted();
+      const full = Object.assign(new Error("disk full"), { code: "ENOSPC" });
+      using _rename = vi.spyOn(NodeFSP, "rename").mockRejectedValueOnce(full);
+      await expect(recoverUpdate(inst)).rejects.toThrow("disk full");
+      expect((await lastUpdate(inst))?.phase).toBe("checking");
+      expect((await NodeFSP.readdir(inst.root)).toSorted()).toEqual(before);
+      await inst.check(inst.entry, versionTwo, signal());
+      expect((await recoverUpdate(inst))?.phase).toBe("updated");
+      expect((await undoUpdate(inst, done.id)).phase).toBe("undone");
     });
   },
 );
@@ -496,6 +721,50 @@ it.runIf(NodePath.sep === "/")(
       expect(second).toMatchObject({ phase: "failed", retryFetch: true, again: true });
       expect(skipRelease(second, versionTwo, at + 60 * 60_000)).toBe(true);
       expect(skipRelease(second, versionTwo, at + 25 * 60 * 60_000)).toBe(false);
+    });
+  },
+);
+
+it.runIf(NodePath.sep === "/").each([
+  ["devin", { result: { sessionId: "" } }],
+  ["@openai/codex", { result: { thread: {} } }],
+  ["@openai/codex", { error: { code: -32000, message: "Could not load database" } }],
+] as const)("keeps the working %s when opening a chat returns %j", async (tool, answer) => {
+  await installed(async (inst) => {
+    const update: ProviderInstallation = {
+      ...inst,
+      stage: async (folder, to) => {
+        const file = NodePath.join(folder, "tool");
+        await NodeFSP.writeFile(file, mockHarness(to, JSON.stringify({ id: 2, ...answer })), {
+          mode: 0o700,
+        });
+        return file;
+      },
+      check: async (file, _version, abort) => verifyStartup(tool, file, abort),
+    };
+    const failed = await installRelease(update, versionOne, versionTwo, unexpected, signal());
+    expect(failed.phase).toBe("failed");
+    expect(failed.reason).toContain("open a chat");
+    await inst.check(inst.entry, versionOne, signal());
+  });
+});
+
+it.runIf(NodePath.sep === "/")(
+  "accepts an opened Codex thread or an explicit request to sign in",
+  async () => {
+    await installed(async (inst) => {
+      const file = NodePath.join(NodePath.dirname(inst.entry), "codex-test");
+      for (const answer of [
+        { result: { thread: { id: "new" } } },
+        { error: { code: -32000, message: "Please sign in" } },
+      ]) {
+        await NodeFSP.writeFile(
+          file,
+          mockHarness(versionTwo, JSON.stringify({ id: 2, ...answer })),
+          { mode: 0o700 },
+        );
+        await verifyStartup("@openai/codex", file, signal());
+      }
     });
   },
 );

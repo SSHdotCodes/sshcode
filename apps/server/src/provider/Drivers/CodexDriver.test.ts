@@ -315,6 +315,45 @@ it.layer(layerTest)("CodexDriver", (it) => {
       ),
   );
 
+  it.effect("retries a reset on the login named by CODEX_HOME, independently of other logins", () =>
+    Effect.gen(function* () {
+      const { redeem } = yield* ResetCreditCoordinator.ResetCreditCoordinator;
+      const attempts: string[] = [];
+      const retry = Effect.fnUntraced(function* (id: string, folder: string, homePath = "") {
+        const instance = yield* CodexDriver.create({
+          instanceId: ProviderInstanceId.make(id),
+          displayName: "Codex test",
+          enabled: false,
+          environment: [{ name: "CODEX_HOME", value: folder, sensitive: false }],
+          config: { ...CodexDriver.defaultConfig(), homePath },
+        }).pipe(
+          Effect.provideService(ResetCreditCoordinator.ResetCreditCoordinator, {
+            redeem: (account) =>
+              redeem(account, (key) => {
+                attempts.push(key);
+                return Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "TimedOut",
+                    module: "ChildProcessSpawner",
+                    method: "spawn",
+                  }),
+                );
+              }),
+          }),
+        );
+        yield* instance.consumeResetCredit!().pipe(Effect.ignore);
+      });
+      const first = NodePath.join(NodeOS.tmpdir(), "account-one");
+      const second = NodePath.join(NodeOS.tmpdir(), "account-two");
+      yield* retry("codex_one", first);
+      yield* retry("codex_two", second);
+      yield* retry("codex_again", second, first);
+      expect(attempts).toHaveLength(3);
+      expect(attempts[1]).not.toBe(attempts[0]);
+      expect(attempts[2]).toBe(attempts[0]);
+    }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn), Effect.scoped),
+  );
+
   it.effect("writes the same texts when signed in through SSHCode", () =>
     Effect.gen(function* () {
       const [existing, managed] = yield* Effect.forEach(
@@ -538,6 +577,8 @@ it.layer(layerTest)("CodexDriver", (it) => {
         yield* fs.makeDirectory(npmBin, { recursive: true });
         yield* fs.symlink(misePath, NodePath.join(shimDir, fixture.commandName));
         yield* fs.symlink(npmEntry, NodePath.join(npmBin, fixture.commandName));
+        // An update is only offered where npm itself can be started.
+        yield* fs.writeFileString(NodePath.join(npmBin, "npm"), "#!/bin/sh\n", { mode: 0o755 });
         const lookupPath = [
           ...(fixture.nodeFirst ? [npmBin, shimDir] : [shimDir, npmBin]),
           NodePath.dirname(brewPath),

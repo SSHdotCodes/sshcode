@@ -27,7 +27,6 @@ import {
   type GitRunStackedActionResult,
   type VcsStatusInput,
   type VcsStatusLocalResult,
-  type VcsStatusRemoteResult,
   type VcsStatusResult,
 } from "@t3tools/contracts";
 
@@ -64,11 +63,14 @@ export class GitWorkflowService extends Context.Service<
     readonly remoteStatus: (
       input: VcsStatusInput,
       options?: GitManager.GitRemoteStatusOptions,
-    ) => Effect.Effect<VcsStatusRemoteResult | null, GitManagerServiceError>;
+    ) => Effect.Effect<GitManager.GitRemoteStatus | null, GitManagerServiceError>;
     readonly invalidateLocalStatus: (cwd: string) => Effect.Effect<void, never>;
     readonly invalidateRemoteStatus: (cwd: string) => Effect.Effect<void, never>;
     readonly invalidateStatus: (cwd: string) => Effect.Effect<void, never>;
-    readonly pullCurrentBranch: (cwd: string) => Effect.Effect<VcsPullResult, GitCommandError>;
+    readonly pullCurrentBranch: (
+      cwd: string,
+      expectedBranch?: string,
+    ) => Effect.Effect<VcsPullResult, GitCommandError>;
     readonly runStackedAction: (
       input: GitRunStackedActionInput,
       options?: GitManager.GitRunStackedActionOptions,
@@ -384,9 +386,9 @@ export const make = Effect.gen(function* () {
     invalidateLocalStatus: gitManager.invalidateLocalStatus,
     invalidateRemoteStatus: gitManager.invalidateRemoteStatus,
     invalidateStatus: gitManager.invalidateStatus,
-    pullCurrentBranch: (cwd) =>
+    pullCurrentBranch: (cwd, expectedBranch) =>
       ensureGitCommand("GitWorkflowService.pullCurrentBranch", cwd).pipe(
-        Effect.andThen(git.pullCurrentBranch(cwd)),
+        Effect.andThen(git.pullCurrentBranch(cwd, expectedBranch)),
       ),
     runStackedAction: (input, options) =>
       ensureGit("GitWorkflowService.runStackedAction", input.cwd).pipe(
@@ -455,7 +457,9 @@ export const make = Effect.gen(function* () {
           withCheckoutLease(
             path.resolve(input.cwd, input.path),
             Effect.gen(function* () {
-              if (input.force && !options?.abandon && Option.isSome(warm)) {
+              // Git checks for edits on an ordinary removal, but only the app
+              // knows whether another chat has started using the checkout.
+              if (!options?.abandon && Option.isSome(warm)) {
                 const outcome = yield* warm.value.recycle({
                   ...input,
                   path: path.resolve(input.cwd, input.path),

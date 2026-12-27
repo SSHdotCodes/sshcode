@@ -41,7 +41,6 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
 import { ownerMediaRoute, canUseOwnerBrowser } from "../preview/OwnerMediaRoute.ts";
-import { httpRequestProvenance, isDirectOwnerProof } from "../requestProvenance.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as PersistenceErrors from "../persistence/Errors.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";

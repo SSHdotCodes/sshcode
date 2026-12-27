@@ -1,16 +1,116 @@
 // @vitest-environment jsdom
 import { RegistryContext } from "@effect/atom-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { RunId, ThreadId } from "@t3tools/contracts";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 
 import { makeThreadFixture } from "../test-fixtures";
-import { useThreadBootstrap, useThreadShellPart } from "./entities";
+import {
+  useAttentionThreadShells,
+  useSidebarRowThread,
+  useThreadBootstrap,
+  useThreadShellPart,
+} from "./entities";
 import { environmentThreadShells } from "./threads";
 
 const checkout = (thread: EnvironmentThreadShell) => ({ id: thread.id, branch: thread.branch });
+
+it("updates a working row's preview independently and rebuilds the list for a question or rename", () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const runId = RunId.make("active");
+  const base = makeThreadFixture();
+  const thread = makeThreadFixture({
+    runtime: {
+      status: "running",
+      activeRunId: runId,
+      providerInstanceId: base.providerInstanceId,
+      providerName: null,
+      lastError: null,
+      updatedAt: base.createdAt,
+    },
+    latestRun: {
+      status: "running",
+      runId,
+      requestedAt: base.createdAt,
+      startedAt: base.createdAt,
+      completedAt: null,
+      assistantMessageId: null,
+    },
+  });
+  const row = Atom.make<EnvironmentThreadShell>(thread);
+  const other = makeThreadFixture({
+    id: ThreadId.make("other"),
+    runtime: thread.runtime,
+    latestRun: thread.latestRun,
+  });
+  const otherRow = Atom.make<EnvironmentThreadShell>(other);
+  const list = Atom.make((get) => [get(row), get(otherRow)]);
+  using _row = vi.spyOn(environmentThreadShells, "threadShellAtom").mockReturnValue(row);
+  const { attentionThreadShellsAtom } = environmentThreadShells;
+  const registry = AtomRegistry.make();
+  const node = document.createElement("div");
+  const root = createRoot(node);
+  let draws = 0;
+  function Row({ listed }: { listed: EnvironmentThreadShell }) {
+    return useSidebarRowThread(listed, true).source.replyPreview ?? "";
+  }
+  function List() {
+    draws++;
+    const [first] = useAttentionThreadShells(true);
+    return first ? (
+      <>
+        {first.title}
+        {first.hasPendingUserInput ? "?" : ""}
+        <Row listed={first} />
+      </>
+    ) : null;
+  }
+  try {
+    Object.assign(environmentThreadShells, { attentionThreadShellsAtom: list });
+    act(() =>
+      root.render(
+        <RegistryContext value={registry}>
+          <List />
+        </RegistryContext>,
+      ),
+    );
+    const before = draws;
+    // The list keeps its original rows, but the next step in a different chat should
+    // not have to inspect this one again just because both chats have made progress.
+    const readTitle = vi.fn(() => other.title);
+    act(() =>
+      registry.set(otherRow, {
+        ...other,
+        get title() {
+          return readTitle();
+        },
+        source: { ...other.source, replyPreview: "Thinking" },
+      }),
+    );
+    readTitle.mockClear();
+    const progress = {
+      ...thread,
+      visibleItemCount: 4,
+      source: { ...thread.source, replyPreview: "Reading", visibleItemCount: 4 },
+    };
+    act(() => registry.set(row, progress));
+    expect(readTitle).not.toHaveBeenCalled();
+    expect(node.textContent).toBe(thread.title + "Reading");
+    expect(draws).toBe(before);
+    act(() => registry.set(row, { ...progress, hasPendingUserInput: true }));
+    expect(node.textContent).toBe(thread.title + "?Reading");
+    act(() => registry.set(row, { ...progress, title: "Renamed" }));
+    expect(node.textContent).toBe("RenamedReading");
+  } finally {
+    act(() => root.unmount());
+    registry.dispose();
+    Object.assign(environmentThreadShells, { attentionThreadShellsAtom });
+    vi.unstubAllGlobals();
+  }
+});
 
 it("redraws the reader of a chat's branch for a new branch, not for the chat's progress", () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);

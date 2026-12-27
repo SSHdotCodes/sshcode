@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { ExecutionEnvironmentPlatformOs, FileManagerRevealKind } from "@t3tools/contracts";
 import {
   revealInFileExplorerLabel,
   revealInFileExplorerLabelForKind,

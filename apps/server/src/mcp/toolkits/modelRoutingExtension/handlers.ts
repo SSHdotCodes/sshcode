@@ -5,6 +5,7 @@ import * as Option from "effect/Option";
 import * as ModelRoutingHook from "../../../modelRouting/ModelRoutingHook.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import { readCaller, refuseRestrictedCaller } from "../../threadAccess.ts";
 import type { makeToolkit } from "./tools.ts";
 
 /** Saves a preference the owner stated in a T3 chat. Outside MCP clients cannot. */
@@ -23,6 +24,12 @@ export const layer = (toolkit: ReturnType<typeof makeToolkit>, toolName: string)
                 message: "This credential cannot record model preferences.",
               });
             }
+            const { caller, threads } = yield* readCaller();
+            yield* refuseRestrictedCaller(
+              threads,
+              caller,
+              "Model preferences are not available in a linked chat.",
+            );
             if (Option.isNone(hook) || hook.value.recordPreference === undefined) {
               return yield* new OrchestratorMcpFailure({
                 code: "orchestration_error",

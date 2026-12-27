@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -14,11 +15,73 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as AcpClient from "effect-acp/client";
 import { vi } from "vite-plus/test";
-import type * as EffectAcpErrors from "effect-acp/errors";
+import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as AcpSessionRuntime from "./AcpSessionRuntime.ts";
 
 describe("ACP raw process exit", () => {
+  it.effect.each([true, false])(
+    "distinguishes SIGKILL from ACP teardown (requested=%s)",
+    (requested) =>
+      Effect.gen(function* () {
+        const exited = yield* Deferred.make<
+          ChildProcessSpawner.ExitCode,
+          PlatformError.PlatformError
+        >();
+        const stopped = yield* Deferred.make<boolean>();
+        const stderr = yield* Queue.unbounded<Uint8Array>();
+        const kill = Deferred.fail(
+          exited,
+          PlatformError.systemError({
+            _tag: "Unknown",
+            module: "ChildProcess",
+            method: "exitCode",
+            cause: new Error("Process interrupted due to receipt of signal: 'SIGKILL'"),
+          }),
+        ).pipe(Effect.asVoid);
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(999_999_999),
+              exitCode: Deferred.await(exited),
+              isRunning: Deferred.isDone(exited).pipe(Effect.map((done) => !done)),
+              kill: () => kill,
+              unref: Effect.succeed(Effect.void),
+              stdin: Sink.drain,
+              stdout: Stream.never,
+              stderr: Stream.fromQueue(stderr),
+              all: Stream.empty,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+            }),
+          ),
+        );
+        yield* AcpSessionRuntime.make({
+          spawn: { command: "fake-acp", args: [], shell: false },
+          cwd: "/tmp",
+          clientInfo: { name: "test", version: "0.0.0" },
+          onStderr: () =>
+            Effect.fail(
+              new EffectAcpErrors.AcpTransportError({
+                detail: "Close the broken transport",
+                cause: undefined,
+              }),
+            ),
+        }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provideService(AgentScope, {
+            ...AgentScope.defaultValue(),
+            wrap: ({ command, args }) =>
+              Effect.succeed({ command, args, unit: "t3code-acp-test.scope" }),
+            stop: (_, killed) => Deferred.succeed(stopped, killed === true).pipe(Effect.asVoid),
+          }),
+        );
+        if (requested) yield* Queue.offer(stderr, new TextEncoder().encode("close"));
+        else yield* kill;
+        assert.equal(yield* Deferred.await(stopped), !requested);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   const exitWhileOpen = (phase: "request" | "initialize") =>
     Effect.gen(function* () {
       const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
@@ -71,6 +134,15 @@ describe("ACP raw process exit", () => {
         clientInfo: { name: "test", version: "0.0.0" },
         onTermination: (error) => Deferred.succeed(terminated, error).pipe(Effect.asVoid),
       }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+      const watching = yield* Deferred.make<void>();
+      const stopped = yield* Deferred.make<void>();
+      yield* runtime.forkInRuntime(
+        Deferred.succeed(watching, undefined).pipe(
+          Effect.andThen(Effect.never),
+          Effect.ensuring(Deferred.succeed(stopped, undefined)),
+        ),
+      );
+      yield* Deferred.await(watching);
       const request =
         phase === "initialize"
           ? Effect.asVoid(runtime.initialize())
@@ -87,6 +159,7 @@ describe("ACP raw process exit", () => {
       yield* Deferred.succeed(proceed, undefined);
       yield* TestClock.adjust("1 second");
       assert.isDefined(pending.pollUnsafe(), "pending requests must fail on raw exit");
+      assert.isTrue(yield* Deferred.isDone(stopped), "raw exit must stop extension workers");
       const response = yield* Fiber.join(pending);
       assert.equal(response._tag, "Failure");
       if (response._tag === "Failure") assert.equal(response.failure._tag, "AcpProcessExitedError");
@@ -199,6 +272,167 @@ const onDarwinWithoutScope = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     }),
     Effect.provide(NodeServices.layer),
   );
+
+it.effect.each([true, false])("keeps the private Linux lease as a fallback (shared=%s)", (shared) =>
+  Effect.gen(function* () {
+    const cleanup: Array<string> = [];
+    let leased = false;
+    const create = () => {
+      leased = true;
+      return {
+        path: "/sys/fs/cgroup/fake-lease",
+        relativePath: "/fake-lease",
+        contains: () => true,
+        exists: () => leased,
+        populated: () => false,
+        kill: () => cleanup.push("private"),
+        remove: () => {
+          leased = false;
+        },
+      };
+    };
+    yield* makeScriptedRuntime(() => {}, {
+      spawn: { command: "/fake-acp", args: [], shell: false },
+      ownDescendantProcessGroups: true,
+      processGroupPlatform: "linux",
+      linuxCgroupController: { create },
+      posixProcessTreeController: {
+        childPidsOf: () => [],
+        childrenOf: () => [],
+        identity: (pid) => ({
+          pid,
+          ppid: 2,
+          pgid: pid,
+          sid: pid,
+          executable: "fake-acp",
+          startTime: "1",
+        }),
+        snapshot: () => [],
+        signalProcess: () => assert.fail("Unexpected signal"),
+      },
+    }).pipe(
+      Effect.provideService(AgentScope, {
+        ...AgentScope.defaultValue(),
+        sharesAgentMemory: Effect.succeed(shared),
+        wrap: ({ command, args }) =>
+          Effect.succeed({ command, args, unit: "t3code-acp-test.scope" }),
+        stop: (unit) =>
+          Effect.sync(() => {
+            cleanup.push(unit);
+          }),
+      }),
+      Effect.scoped,
+    );
+    assert.deepStrictEqual(cleanup, [shared ? "t3code-acp-test.scope" : "private"]);
+    assert.isFalse(leased);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([true, false])(
+  "a requested stop ends when the agent's scope is empty (emptied=%s)",
+  (emptied) =>
+    Effect.gen(function* () {
+      const order: Array<string> = [];
+      let alive = true;
+      const { runtime } = yield* makeScriptedRuntime(() => {}, {
+        spawn: { command: "/fake-acp", args: [], shell: false },
+        ownDetachedProcessGroup: true,
+        ownDescendantProcessGroups: true,
+        processGroupPlatform: "linux",
+        processGroupTerminationGrace: 0,
+        linuxCgroupController: { create: () => assert.fail("Unexpected private cgroup") },
+        // The tree shows nothing: the detached child was too quick for it.
+        posixProcessTreeController: {
+          childPidsOf: () => [],
+          childrenOf: () => [],
+          identity: (pid) =>
+            alive
+              ? {
+                  pid,
+                  ppid: 2,
+                  pgid: pid,
+                  sid: pid,
+                  executable: "fake-acp",
+                  startTime: "1",
+                }
+              : undefined,
+          snapshot: () => [],
+          signalProcess: () => {
+            alive = false;
+            return true;
+          },
+        },
+      }).pipe(
+        Effect.provideService(AgentScope, {
+          ...AgentScope.defaultValue(),
+          sharesAgentMemory: Effect.succeed(true),
+          wrap: ({ command, args }) =>
+            Effect.succeed({ command, args, unit: "t3code-acp-test.scope" }),
+          end: (unit) =>
+            Effect.yieldNow.pipe(
+              Effect.andThen(
+                Effect.sync(() => {
+                  order.push(`emptied ${unit}`);
+                  return emptied;
+                }),
+              ),
+            ),
+        }),
+      );
+      const stopped = yield* runtime.terminateProcessGroup!.pipe(Effect.exit);
+      order.push("stopped");
+      assert.deepStrictEqual(order, ["emptied t3code-acp-test.scope", "stopped"]);
+      assert.equal(stopped._tag, emptied ? "Success" : "Failure");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("an idle agent's close leaves its scope to the programs that go on", () =>
+  Effect.gen(function* () {
+    const signals: Array<unknown> = [];
+    const kill = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      signals.push([pid, signal]);
+      return true;
+    });
+    yield* Effect.addFinalizer(() => Effect.sync(() => kill.mockRestore()));
+    const { runtime } = yield* makeScriptedRuntime(() => {}, {
+      spawn: { command: "/fake-acp", args: [], shell: false },
+      ownDetachedProcessGroup: true,
+      ownDescendantProcessGroups: true,
+      processGroupPlatform: "linux",
+      processGroupTerminationGrace: 0,
+      linuxCgroupController: { create: () => assert.fail("Unexpected private cgroup") },
+      posixProcessTreeController: {
+        childPidsOf: () => [],
+        childrenOf: () => [],
+        identity: (pid) => ({
+          pid,
+          ppid: 2,
+          pgid: pid,
+          sid: pid,
+          executable: "fake-acp",
+          startTime: "1",
+        }),
+        snapshot: () => [],
+        signalProcess: () => assert.fail("Unexpected signal"),
+      },
+    }).pipe(
+      Effect.provideService(AgentScope, {
+        ...AgentScope.defaultValue(),
+        sharesAgentMemory: Effect.succeed(true),
+        wrap: ({ command, args }) =>
+          Effect.succeed({ command, args, unit: "t3code-acp-test.scope" }),
+        goesOn: (unit) => Effect.succeed(unit === "t3code-acp-test.scope"),
+        end: () => Effect.sync(() => assert.fail("Unexpected end of the scope")),
+      }),
+    );
+    assert.equal(runtime.scopeUnit, "t3code-acp-test.scope");
+    yield* runtime.terminateProcessGroup!;
+    assert.deepStrictEqual(signals, [
+      [-999_999_999, "SIGTERM"],
+      [-999_999_999, "SIGKILL"],
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
 
 describe("ACP saved session", () => {
   it.effect.each([

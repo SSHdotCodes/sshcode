@@ -5,6 +5,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   type ChatOrderInput,
   CHAT_FINISHED_SETTLE_MS,
+  chatIsUnread,
   chatNeedsYou,
   chatPlace,
   chatSettlesAt,
@@ -54,6 +55,21 @@ const finished = (
   assistantMessageId: null,
 });
 const tier = (thread: ChatOrderInput, nowMs: number) => chatPlace(thread, { nowMs }).tier;
+
+it("checks the shelf and snooze before reusing an unread completion", () => {
+  const done = chat("done", { latestRun: finished(at(1_000)) });
+  const sleeping = { ...done, snoozedUntil: at(2_000) };
+  const settled = { ...done, settledOverride: "settled" as const };
+  for (const messages of [false, true]) {
+    expect(chatIsUnread(sleeping, undefined, NOW + 1_500, messages)).toBe(false);
+    expect(chatIsUnread(sleeping, undefined, NOW + 2_000, messages)).toBe(true);
+    expect(chatIsUnread(sleeping, undefined, NOW + 1_500, messages)).toBe(false);
+    expect(chatIsUnread(settled, undefined, NOW + 2_000, messages)).toBe(false);
+    expect(
+      chatIsUnread({ ...settled, hasPendingApprovals: true }, undefined, NOW + 2_000, messages),
+    ).toBe(true);
+  }
+});
 
 describe("where a chat belongs in the list", () => {
   it("keeps a chat its subagents will wake with the working ones", () => {
@@ -119,6 +135,8 @@ describe("where a chat belongs in the list", () => {
       latestRun: finished(at(1_000), "failed"),
     });
     expect(resolveChatStatus(retrying)).toBe("working");
+    expect(hasUnseenCompletion(retrying)).toBe(false);
+    expect(hasUnseenCompletion({ ...retrying, runtime: runtime("failed") })).toBe(true);
     expect(tier(retrying, NOW + 2_000)).toBe(1);
     expect(resolveChatStatus({ ...retrying, hasPendingUserInput: true })).toBe("input");
   });

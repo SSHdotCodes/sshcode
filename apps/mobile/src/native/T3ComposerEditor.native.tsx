@@ -16,7 +16,7 @@ import {
   type Ref,
 } from "react";
 import type { NativeSyntheticEvent, ViewProps } from "react-native";
-import { Image, Platform, StyleSheet } from "react-native";
+import { Platform, StyleSheet } from "react-native";
 
 import { markdownFileIconSource, markdownIconAssetUri } from "../lib/markdownFileIcons";
 import { composerChipSizeSuffix, contextChipPresentation } from "../lib/composerChipPresentation";

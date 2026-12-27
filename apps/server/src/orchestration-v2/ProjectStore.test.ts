@@ -68,5 +68,60 @@ it.layer(ProjectStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemor
         assert.deepStrictEqual(listed[0]?.scripts, [{ ...script, icon: "play" }]);
       }),
     );
+
+    it.effect("returns soft-deleted project shells only when includeDeleted is true", () =>
+      Effect.gen(function* () {
+        const projects = yield* ProjectStore.ProjectStoreV2;
+        const projectId = ProjectId.make("project-deleted-shell");
+        yield* projects.apply({
+          sequence: 2,
+          eventId: EventId.make("event-deleted-shell-create"),
+          aggregateKind: "project",
+          aggregateId: projectId,
+          occurredAt: "2026-03-24T00:01:00.000Z",
+          commandId: null,
+          causationEventId: null,
+          correlationId: null,
+          metadata: {},
+          type: "project.created",
+          payload: {
+            projectId,
+            title: "Deleted archived project",
+            workspaceRoot: "/tmp/project-deleted-shell",
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt: "2026-03-24T00:01:00.000Z",
+            updatedAt: "2026-03-24T00:01:00.000Z",
+          },
+        });
+        yield* projects.apply({
+          sequence: 3,
+          eventId: EventId.make("event-deleted-shell-delete"),
+          aggregateKind: "project",
+          aggregateId: projectId,
+          occurredAt: "2026-03-24T00:02:00.000Z",
+          commandId: null,
+          causationEventId: null,
+          correlationId: null,
+          metadata: {},
+          type: "project.deleted",
+          payload: {
+            projectId,
+            deletedAt: "2026-03-24T00:02:00.000Z",
+          },
+        });
+
+        const activeOnly = yield* projects.listShells({ projectIds: [projectId] });
+        assert.deepStrictEqual(activeOnly, []);
+
+        const withDeleted = yield* projects.listShells({
+          projectIds: [projectId],
+          includeDeleted: true,
+        });
+        assert.strictEqual(withDeleted.length, 1);
+        assert.strictEqual(withDeleted[0]?.id, projectId);
+        assert.strictEqual(withDeleted[0]?.title, "Deleted archived project");
+      }),
+    );
   },
 );

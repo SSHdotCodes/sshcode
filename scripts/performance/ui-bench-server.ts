@@ -3,7 +3,8 @@
 // Runs the real server on a home made by seed-ui-home.ts, with the scripted agent as its only
 // model, no credentials and no way out to the network. Ctrl-C stops it.
 //
-//   node scripts/performance/ui-bench-server.ts <seeded-folder> <port>
+//   node scripts/performance/ui-bench-server.ts <seeded-folder> <port> [--mac]
+//   --mac also exposes the Mac settings. Leave the next two ports unused.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";

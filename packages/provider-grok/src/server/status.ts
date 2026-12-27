@@ -55,7 +55,7 @@ import { grokProbeEnvironment, runGrokCliCommand } from "./probeEnvironment.ts";
 const GROK_PRESENTATION = {
   displayName: "Grok",
   supportsConversationRollback: false,
-  showInteractionModeToggle: false,
+  showInteractionModeToggle: true,
   supportedRuntimeModes: GROK_SUPPORTED_RUNTIME_MODES,
 } as const;
 const EMPTY_CAPABILITIES: ModelCapabilities = createModelCapabilities({
@@ -369,13 +369,38 @@ const decodeAvailableCommand = Schema.decodeUnknownOption(
   }),
 );
 
+/** Grok 2 names these only once a chat is open. */
+const GROK_BUILD_2_CHAT_COMMANDS: ReadonlyArray<ServerProviderSlashCommand> = [
+  {
+    name: "goal",
+    description: "Set a goal that Grok works on until it is met",
+    input: { hint: "<objective> | status | pause | resume" },
+  },
+  {
+    name: "deep-research",
+    description:
+      "Research with bounded parallel agents, cross-check evidence, and write a cited report",
+    input: { hint: "<query>" },
+  },
+  {
+    name: "workflow",
+    description: "Launch a saved workflow, list runs, or manage a run",
+    input: { hint: "<name> [args] | runs | resume|stop [name]" },
+  },
+];
+
 export function grokSlashCommandsFromInitialize(
   initialized: EffectAcpSchema.InitializeResponse,
 ): ReadonlyArray<ServerProviderSlashCommand> {
   const commands = decodeAvailableCommands(initialized._meta?.availableCommands);
-  const byName = new Map<string, ServerProviderSlashCommand>([
-    [COMPACT_SLASH_COMMAND.name, COMPACT_SLASH_COMMAND],
-  ]);
+  const version = initialized._meta?.agentVersion;
+  const isGrok2 = typeof version === "string" && parseInt(version, 10) >= 2;
+  const byName = new Map<string, ServerProviderSlashCommand>(
+    [COMPACT_SLASH_COMMAND, ...(isGrok2 ? GROK_BUILD_2_CHAT_COMMANDS : [])].map((command) => [
+      command.name,
+      command,
+    ]),
+  );
   for (const entry of Option.getOrElse(commands, () => [])) {
     const decoded = decodeAvailableCommand(entry);
     if (Option.isNone(decoded)) continue;

@@ -11,6 +11,7 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import { useCallback } from "react";
+import { appWindowHasFocus } from "../appAttention";
 
 import { resolvePendingUserInputAnswer } from "../pendingUserInput";
 import { randomUUID } from "../lib/utils";
@@ -21,10 +22,19 @@ import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { getClientSettings } from "./useSettings";
 import { hasDesktopNotifications } from "../threadNotifications";
 
+// Give a slow computer a chance to send the buttons without holding up the alert indefinitely.
+const REQUEST_DETAILS_WAIT_MS = 6_000;
+
 export interface ThreadNotificationHandle {
   readonly tag: string;
   readonly close: () => void;
 }
+
+export type RegisterThreadNotification = (
+  environmentId: EnvironmentId,
+  notification: ThreadNotificationHandle,
+  targetTag: string,
+) => { show: () => void; remove: () => void };
 
 /** What an alert says and offers. macOS keeps it in its list and on the locked screen, so no key or password. */
 export function notificationRequest(
@@ -83,21 +93,22 @@ export function useThreadNativeNotification() {
     ({
       environmentId,
       threadId,
+      targetTag,
       requestId,
       title,
       body,
       onNotification,
+      playSound,
       openChat,
     }: {
       environmentId: EnvironmentId;
       threadId: ThreadId;
+      targetTag: string;
       requestId: RuntimeRequestId | undefined;
       title: string;
       body: string;
-      onNotification: (
-        environmentId: EnvironmentId,
-        notification: ThreadNotificationHandle,
-      ) => () => void;
+      onNotification: RegisterThreadNotification;
+      playSound: () => void;
       openChat: () => void;
     }) => {
       const bridge = window.desktopBridge;
@@ -114,21 +125,25 @@ export function useThreadNativeNotification() {
       let closed = false;
       let fallback: Notification | undefined;
       let unsubscribe: (() => void) | undefined;
-      let remove: (() => void) | undefined;
       const close = () => {
         if (closed) return;
         closed = true;
         unsubscribe?.();
         fallback?.close();
         void bridge.closeNotification!(id).catch(() => undefined);
-        remove?.();
+        registration.remove();
       };
-      remove = onNotification(environmentId, { tag, close });
+      const registration = onNotification(environmentId, { tag, close }, targetTag);
 
       const fetchRequest = async () => {
         if (!requestId) return null;
         const result = await loadProjection({ environmentId, input: { threadId } });
-        return result._tag === "Success" ? notificationRequest(result.value, requestId) : null;
+        if (result._tag !== "Success") return null;
+        // A fresh snapshot can beat the shell update from an answer on another device.
+        // Missing details for a still-pending request only mean we cannot offer buttons.
+        if (!result.value.runtimeRequests.some((r) => r.id === requestId && r.status === "pending"))
+          return "resolved" as const;
+        return notificationRequest(result.value, requestId);
       };
       const respond = async (
         response: DesktopNotificationResponse,
@@ -151,7 +166,13 @@ export function useThreadNativeNotification() {
             return;
           }
           const current = await fetchRequest();
-          if (!current || !original || !requestId || current.type !== original.type) {
+          if (
+            !current ||
+            current === "resolved" ||
+            !original ||
+            !requestId ||
+            current.type !== original.type
+          ) {
             open();
             return;
           }
@@ -220,12 +241,29 @@ export function useThreadNativeNotification() {
       };
       const show = async () => {
         let request: ReturnType<typeof notificationRequest> = null;
-        try {
-          request = await fetchRequest();
-        } catch {
-          // A plain alert can still open the chat when its details cannot be loaded.
+        if (requestId) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            const details = await Promise.race([
+              fetchRequest(),
+              new Promise<null>((resolve) => {
+                timer = setTimeout(() => resolve(null), REQUEST_DETAILS_WAIT_MS);
+              }),
+            ]);
+            if (details === "resolved") {
+              close();
+              return;
+            }
+            request = details;
+          } catch {
+            // A plain alert can still open the chat when its details cannot be loaded.
+          } finally {
+            clearTimeout(timer);
+          }
         }
         if (closed) return;
+        registration.show();
+        playSound();
         unsubscribe = bridge.onNotificationResponse!((response) => {
           if (response.id !== id || closed) return;
           close();
@@ -235,7 +273,8 @@ export function useThreadNativeNotification() {
         try {
           shown = await bridge.showNotification!({
             id,
-            tag,
+            // Electron checks this chat's own window before raising the main one.
+            tag: targetTag,
             title,
             ...(request === null ? {} : { subtitle: body }),
             body: request?.body ?? body,
@@ -250,7 +289,7 @@ export function useThreadNativeNotification() {
         unsubscribe = undefined;
         if (
           !hasDesktopNotifications(getClientSettings().notificationMode) ||
-          (document.visibilityState === "visible" && document.hasFocus()) ||
+          appWindowHasFocus() ||
           typeof Notification === "undefined" ||
           Notification.permission !== "granted"
         ) {

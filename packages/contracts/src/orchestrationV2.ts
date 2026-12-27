@@ -481,6 +481,11 @@ export type ThreadAutoModel = typeof ThreadAutoModel.Type;
 
 const SettledOverride = Schema.NullOr(Schema.Literals(["settled", "active"]));
 
+const TitleRegenerationFailure = Schema.Struct({
+  requestId: CommandId,
+  message: TrimmedNonEmptyString,
+});
+
 export const OrchestrationV2AppThread = Schema.Struct({
   appearance: Schema.optional(ThreadAppearance),
   detectedPicture: Schema.optional(Schema.NullOr(DetectedThreadPicture)),
@@ -593,6 +598,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   lastVisitedAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  titleRegenerationFailure: Schema.optional(TitleRegenerationFailure),
   /** In-flight title regeneration marker; cleared when a new title lands. */
   titleRegeneration: Schema.optional(
     Schema.NullOr(
@@ -825,6 +831,8 @@ export const OrchestrationV2Run = Schema.Struct({
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
   checkpointId: Schema.NullOr(CheckpointId),
   contextHandoffId: Schema.NullOr(ContextHandoffId),
+  /** Auto-resume was on when this run hit its limit, even if the server missed the reset. */
+  autoResumeAtLimit: Schema.optionalKey(Schema.Literal(true)),
   automaticProviderRetry: Schema.optional(OrchestrationV2AutomaticProviderRetry),
   providerRetryContinuationOfRunId: Schema.optional(RunId),
   delegatedLimitContinuationOfRunId: Schema.optional(RunId),
@@ -832,6 +840,8 @@ export const OrchestrationV2Run = Schema.Struct({
   restartContinuationOfRunId: Schema.optional(RunId),
   /** A manual Resume that re-sends a previously dropped user prompt. */
   promptRecoveryOfRunId: Schema.optional(RunId),
+  /** An automatic retry whose own prompt repeats what that earlier run asked. */
+  carriesRequestOfRunId: Schema.optional(RunId),
   /** A user-requested account continuation, including a move back to the original instance. */
   accountMoveContinuation: Schema.optional(Schema.Literal(true)),
   /** The delegated task this run answers, including a follow-up in an existing child thread. */
@@ -1345,6 +1355,8 @@ export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
       deliveredAt: Schema.optional(IsoDateTime),
     }),
   ),
+  /** The folder a Muse session's last prompt named, where a goal goes on working. */
+  museFolder: Schema.optional(Schema.String),
 });
 export type OrchestrationV2ProviderThreadNativeMetadata =
   typeof OrchestrationV2ProviderThreadNativeMetadata.Type;
@@ -1360,18 +1372,19 @@ export const OrchestrationV2ProviderGoalStatus = Schema.Literals([
 export type OrchestrationV2ProviderGoalStatus = typeof OrchestrationV2ProviderGoalStatus.Type;
 
 /**
- * A provider-native goal set with `/goal` (Codex and Claude). The provider
- * keeps working until it judges the objective met and owns this state; T3
- * mirrors the latest native report. Usage fields are provider-specific.
+ * A provider-native goal set with `/goal` (Codex, Claude, Grok, OpenCode 2, Step
+ * Code, Muse and Qwen Code). The provider keeps working until it judges the objective met and
+ * owns this state; T3 mirrors the latest native report. Usage fields are
+ * provider-specific.
  */
 export const OrchestrationV2ProviderGoal = Schema.Struct({
   objective: TrimmedNonEmptyString,
   status: OrchestrationV2ProviderGoalStatus,
-  /** Codex accounting for the goal across its turns. */
+  /** Codex, Grok, Step Code and Qwen Code accounting for the goal across its turns. */
   tokensUsed: Schema.optional(NonNegativeInt),
   tokenBudget: Schema.optional(Schema.NullOr(NonNegativeInt)),
   timeUsedSeconds: Schema.optional(NonNegativeInt),
-  /** Claude: evaluator checks that found the goal unmet, and the latest reason. */
+  /** Claude and OpenCode: evaluator checks that found the goal unmet, and the latest reason. */
   checks: Schema.optional(NonNegativeInt),
   lastCheck: Schema.optional(Schema.String),
 });
@@ -1448,6 +1461,8 @@ export type OrchestrationV2HandoffBriefSource = typeof OrchestrationV2HandoffBri
 export const OrchestrationV2ContextHandoff = Schema.Struct({
   id: ContextHandoffId,
   transferId: Schema.optional(Schema.NullOr(ContextTransferId)),
+  /** The task that produced this result. Follow-ups can answer with identical text. */
+  subagentTaskId: Schema.optionalKey(NodeId),
   threadId: ThreadId,
   targetRunId: RunId,
   fromProviderThreadIds: Schema.Array(ProviderThreadId),
@@ -2216,6 +2231,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     ...OrchestrationV2TurnItemBaseFields,
     type: Schema.Literal("notification"),
     ...OrchestrationV2Notification.fields,
+    emptyWake: Schema.optional(Schema.Literal(true)),
     /** The model or effort change this wake's run brought; see the `user_message` field. */
     modelSwitch: Schema.optional(OrchestrationV2ModelSwitch),
     /** In a moved chat, whose runs stayed behind: when the run this notice started began. */
@@ -2965,6 +2981,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   /** MCP servers and skills this thread switches on or off. Absent: tools follow settings. */
   toolOverrides: Schema.optional(ThreadToolOverrides),
   lastVisitedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
+  titleRegenerationFailure: Schema.optional(TitleRegenerationFailure),
   /** In-flight title regeneration marker; null/absent when no request is pending. */
   titleRegeneration: Schema.optional(
     Schema.NullOr(
@@ -3273,6 +3290,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     ...OrchestrationV2TurnItemJsonBaseFields,
     type: Schema.Literal("notification"),
     ...OrchestrationV2Notification.fields,
+    emptyWake: Schema.optional(Schema.Literal(true)),
     /** The model or effort change this wake's run brought; see the `user_message` field. */
     modelSwitch: Schema.optional(OrchestrationV2ModelSwitch),
     wokeAt: Schema.optional(Schema.DateTimeUtcFromString),
@@ -3901,6 +3919,8 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     reason: Schema.Literal("user"),
+    /** Undo of a settle: the value from before it, so the chat keeps its place and time. */
+    unsettledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.snooze"),
@@ -4353,6 +4373,12 @@ const OrchestrationV2InternalCommand = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     task: OrchestrationV2Subagent,
+    /** The owning service delivers this terminal result to the parent independently. */
+    completionNotifiedSeparately: Schema.optionalKey(Schema.Boolean),
+    /** The server's workflow started it, not the lead's turn, so a Stop of that turn leaves it. */
+    workflowStep: Schema.optionalKey(Schema.Boolean),
+    /** The parent's live run that is being answered with this terminal result: no wake repeats it. */
+    observedByRunId: Schema.optionalKey(RunId),
   }),
   /** Cancels a recovery that can no longer reach its selected provider. */
   Schema.Struct({
@@ -4432,6 +4458,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     reason: Schema.optional(Schema.String),
+    /** A delayed workflow stop is valid only for the original turn and its queue. */
+    stopRunIds: Schema.optionalKey(Schema.Array(RunId)),
     /** False when the caller already walks the child tasks under its dispatch limit. */
     stopDelegatedTasks: Schema.optional(Schema.Boolean),
   }),
@@ -4498,14 +4526,23 @@ export type OrchestrationV2ServerCommand =
           | "delegated_task.request"
           | "message.dispatch"
           | "runtime-request.respond"
+          | "thread.archive"
           | "thread.create"
-          | "thread.metadata.update";
+          | "thread.metadata.update"
+          | "thread.title.regeneration.complete";
       }
     >
+  | (Extract<OrchestrationV2Command, { readonly type: "thread.title.regeneration.complete" }> & {
+      readonly failure?: string;
+    })
   | (Extract<OrchestrationV2Command, { readonly type: "thread.create" }> & {
       readonly worktreePending?: true;
       /** Recorded by the launch that resolved Auto. Never accepted from a client. */
       readonly autoModel?: ThreadAutoModel | undefined;
+    })
+  // An agent can archive a chat only while it is idle, checked under the thread lock.
+  | (Extract<OrchestrationV2Command, { readonly type: "thread.archive" }> & {
+      readonly creationSource?: "mcp";
     })
   // Only authenticated MCP intake can request a next-turn-only change and supply its notice.
   | (Extract<OrchestrationV2Command, { readonly type: "thread.model-selection.set" }> & {
@@ -4544,7 +4581,11 @@ export type OrchestrationV2ServerCommand =
       readonly midTurnReplay?: {
         readonly prompt: string;
         readonly messages: ReadonlyArray<OrchestrationV2ConversationMessage>;
+        /** What `prompt` asks again: its files and context stay whatever became of the messages. */
+        readonly request?: Pick<OrchestrationV2ConversationMessage, "attachments" | "context">;
       };
+      /** The run whose request this automatic retry repeats in its own text. */
+      readonly carriesRequestOfRunId?: RunId;
       /** The provider queued but never read this steer. Restore its position on the server. */
       readonly unreadSteer?: {
         readonly runId: RunId;
@@ -5343,6 +5384,11 @@ export const OrchestrationV2SearchThreadInput = Schema.Struct({
   start: Schema.optionalKey(
     Schema.Struct({ entryId: TrimmedNonEmptyString, occurrence: NonNegativeInt }),
   ),
+  /**
+   * Also search the names and results on subagents' cards. Their matches carry the id of the
+   * card's item, which a client that does not ask for them could not place.
+   */
+  subagents: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationV2SearchThreadInput = typeof OrchestrationV2SearchThreadInput.Type;
 

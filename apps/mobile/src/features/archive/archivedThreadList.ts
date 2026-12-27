@@ -7,7 +7,7 @@ import {
   type EnvironmentProject,
   type EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId } from "@t3tools/contracts";
+import { ProjectId, type EnvironmentId } from "@t3tools/contracts";
 import * as Arr from "effect/Array";
 import * as Order from "effect/Order";
 
@@ -19,6 +19,22 @@ export interface ArchivedThreadGroup {
   readonly key: string;
   readonly project: EnvironmentProject;
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
+}
+
+const REMOVED_PROJECT_ID = ProjectId.make("__removed_project__");
+
+/** Keeps archived chats in sight after their project is gone, to open, bring back or delete. */
+function removedProject(environmentId: EnvironmentId): EnvironmentProject {
+  return {
+    environmentId,
+    id: REMOVED_PROJECT_ID,
+    title: "Removed project",
+    workspaceRoot: "",
+    defaultModelSelection: null,
+    scripts: [],
+    createdAt: "",
+    updatedAt: "",
+  };
 }
 
 function archiveTimestamp(thread: EnvironmentThreadShell): number {
@@ -50,18 +66,24 @@ export function buildArchivedThreadGroups(input: {
     }
 
     const environmentLabel = input.environmentLabels[entry.environmentId] ?? null;
-    const threadsByProjectId = new Map<string, EnvironmentThreadShell[]>();
+    const knownProjectIds = new Set(entry.snapshot.projects.map((project) => project.id));
+    const threadsByProjectId = new Map<ProjectId, EnvironmentThreadShell[]>();
     for (const thread of entry.snapshot.threads) {
       if (thread.archivedAt === null) {
         continue;
       }
-      const threads = threadsByProjectId.get(thread.projectId) ?? [];
+      const projectId = knownProjectIds.has(thread.projectId)
+        ? thread.projectId
+        : REMOVED_PROJECT_ID;
+      const threads = threadsByProjectId.get(projectId) ?? [];
       threads.push(scopeThreadShell(entry.environmentId, thread));
-      threadsByProjectId.set(thread.projectId, threads);
+      threadsByProjectId.set(projectId, threads);
     }
 
-    for (const rawProject of entry.snapshot.projects) {
-      const project = scopeProject(entry.environmentId, rawProject);
+    const projects = entry.snapshot.projects.map((project) =>
+      scopeProject(entry.environmentId, project),
+    );
+    for (const project of [...projects, removedProject(entry.environmentId)]) {
       const projectThreads = threadsByProjectId.get(project.id) ?? [];
       const groupMatches = matchesTerms(
         [project.title, project.workspaceRoot, environmentLabel],

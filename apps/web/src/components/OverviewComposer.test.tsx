@@ -234,3 +234,19 @@ it("gives a question that could not be sent back, but not over a new one", async
   await act(async () => returnOverviewQuestion(env, text, context));
   expect(question()).toBe("Something new");
 });
+
+it("keeps an unfinished question in Overview while dictating", async () => {
+  const send = vi.fn();
+  await showOverview(send);
+  await type("What is");
+  const submit = () => act(async () => container.querySelector("form")!.requestSubmit());
+  editor().view.dom.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+  await submit();
+  expect(send).not.toHaveBeenCalled();
+  expect(question()).toBe("What is");
+  await type(" next?");
+  editor().view.dom.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+  await submit();
+  expect(send).toHaveBeenCalledOnce();
+  expect(send.mock.calls[0]?.[0]).toBe("What is next?");
+});

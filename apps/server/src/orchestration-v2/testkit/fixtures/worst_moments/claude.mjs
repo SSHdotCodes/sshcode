@@ -4,10 +4,9 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeReadline from "node:readline";
 import { playTurn } from "./moments.mjs";
 
-const option = (name) => {
-  const at = process.argv.indexOf(name);
-  return at === -1 ? undefined : process.argv[at + 1];
-};
+/** The SDK writes `--resume=<id>`. */
+const option = (name) =>
+  process.argv.find((argument) => argument.startsWith(`${name}=`))?.slice(name.length + 1);
 const session_id = option("--resume") ?? option("--session-id") ?? NodeCrypto.randomUUID();
 const model = "claude-sonnet-5-6";
 const write = (text) => new Promise((resolve) => process.stdout.write(text, () => resolve()));
@@ -67,6 +66,15 @@ const errors = {
     await assistant({ type: "text", text }, { error: "authentication_failed" }, "<synthetic>");
     await result({ is_error: true, api_error_status: 401, result: text });
   },
+  offline: async () => {
+    const text = "API Error: Unable to connect to API (ENOTFOUND)";
+    await assistant(
+      { type: "text", text },
+      { error: "server_error", is_api_error_message: true },
+      "<synthetic>",
+    );
+    await result({ is_error: true, terminal_reason: "api_error", result: text });
+  },
   "disk-full": () =>
     result({
       subtype: "error_during_execution",
@@ -99,6 +107,7 @@ function run(text) {
     return id;
   };
   return playTurn(text, {
+    session: session_id,
     say: (words) => {
       said = words;
       return assistant({ type: "text", text: words });

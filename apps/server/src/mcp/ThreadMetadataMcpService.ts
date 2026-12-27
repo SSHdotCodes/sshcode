@@ -21,6 +21,7 @@ import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import { OrchestratorMcpService } from "./OrchestratorMcpService.ts";
 import {
   dispatchFailure,
+  missingChat,
   refuseLinkedSubagentPeer,
   refuseOutsideLinkedTree,
   resolveTaskThreadReference,
@@ -48,7 +49,7 @@ function threadLookupFailure(
   error: ThreadManagementService.ThreadManagementError,
 ): OrchestratorMcpFailure {
   return error._tag === "ThreadManagementThreadNotFoundError"
-    ? failure("thread_not_found", error.message)
+    ? missingChat(error.threadId)
     : failure("orchestration_error", error.message);
 }
 
@@ -235,11 +236,14 @@ const make = Effect.gen(function* () {
       yield* refuseOutsideLinkedTree(threadManagement, caller, threadId, shell);
     }
     if (shell === null || shell.deletedAt !== null) {
-      return yield* failure("thread_not_found", `Thread ${threadId} was not found.`);
+      return yield* missingChat(threadId);
     }
-    const target = yield* threadManagement
-      .getProjectThreadRecords({ projectId: shell.projectId, threadId }, [])
-      .pipe(Effect.mapError(threadLookupFailure));
+    const readThread = () =>
+      threadManagement.getProjectThreadRecords({ projectId: shell.projectId, threadId }, []).pipe(
+        Effect.map(({ thread }) => thread),
+        Effect.mapError(threadLookupFailure),
+      );
+    const target = yield* readThread();
     const requestKey =
       input.clientRequestId === undefined
         ? yield* crypto.randomUUIDv4().pipe(Effect.orDie)
@@ -259,14 +263,11 @@ const make = Effect.gen(function* () {
         })
         .pipe(Effect.mapError(dispatchFailure));
       if ("settlesWhenTurnEnds" in settled) return settled;
-      const thread = (yield* threadManagement
-        .getProjectThreadRecords({ projectId: shell.projectId, threadId }, [])
-        .pipe(Effect.mapError(threadLookupFailure))).thread;
       return resultFromThread({
         action: input.action,
         commandId: updateCommandId,
         sequence: settled.sequence,
-        thread,
+        thread: yield* readThread(),
       });
     }
     const dispatched = yield* threadManagement
@@ -274,7 +275,7 @@ const make = Effect.gen(function* () {
         updateCommand({
           commandId: updateCommandId,
           threadId,
-          projectId: target.thread.projectId,
+          projectId: target.projectId,
           update: input,
         }),
       )
@@ -289,29 +290,41 @@ const make = Effect.gen(function* () {
     const resultEvent = dispatched.storedEvents.find((stored) =>
       RESULT_EVENT_TYPES.has(stored.event.type),
     )?.event;
-    let thread =
+    const committed =
       resultEvent?.type === "thread.metadata-updated" ||
       resultEvent?.type === "thread.settled" ||
       resultEvent?.type === "thread.unsettled"
         ? resultEvent.payload
         : undefined;
     // Unsettling an active thread changes nothing and emits no event.
-    if (thread === undefined && input.action === "unsettle") {
-      thread = (yield* threadManagement
-        .getProjectThreadRecords({ projectId: shell.projectId, threadId }, [])
-        .pipe(Effect.mapError(threadLookupFailure))).thread;
-    }
-    if (thread === undefined) {
+    if (committed === undefined && input.action !== "unsettle") {
       return yield* failure(
         "orchestration_error",
         `Thread ${threadId} metadata update completed without a resultant state.`,
       );
     }
+    // A replay returns the original event, which can predate someone else's edit.
+    const link = input.pullRequest;
+    if (
+      input.clientRequestId !== undefined &&
+      ((input.action === "rename" && committed?.title !== input.title) ||
+        (link !== undefined &&
+          (committed?.linkedPullRequest?.repository !== link.repository ||
+            committed.linkedPullRequest.number !== link.number ||
+            committed.linkedPullRequest.url !== link.url)))
+    )
+      return yield* failure(
+        "invalid_request",
+        "clientRequestId already used. Use a new key for a different edit.",
+      );
     return resultFromThread({
       action: input.action,
       commandId: updateCommandId,
       sequence: dispatched.sequence,
-      thread,
+      thread:
+        input.clientRequestId === undefined && committed !== undefined
+          ? committed
+          : yield* readThread(),
     });
   });
 

@@ -311,9 +311,10 @@ describe("EncryptedDevicesSection (web)", () => {
     render(false);
     expect(host.innerHTML).toBe("");
 
-    state.queryError = "Use a direct owner connection for this action.";
+    state.queryError =
+      "This only works in SSHCode on the computer itself, or on a phone you added.";
     state.queryFailure = new EnvironmentAuthorizationError({
-      message: "Use a direct owner connection for this action.",
+      message: "This only works in SSHCode on the computer itself, or on a phone you added.",
       requiredScope: AuthAccessReadScope,
     });
     render(true);

@@ -1168,7 +1168,8 @@ export const PullRequestUpdateInput = Schema.Struct({
   ...PullRequestRef.fields,
   title: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(1024))),
   body: Schema.optional(Schema.String.check(Schema.isMaxLength(65_536))),
-  /** The description the edit started from. A host that holds another one by now is left alone. */
+  /** The text the edit started from. A host that holds another version by now is left alone. */
+  expectedTitle: Schema.optional(Schema.String),
   expectedBody: Schema.optional(Schema.String),
 });
 export type PullRequestUpdateInput = typeof PullRequestUpdateInput.Type;

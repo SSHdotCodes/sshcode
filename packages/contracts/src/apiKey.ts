@@ -229,7 +229,7 @@ export class ApiKeyError extends Schema.TaggedError<ApiKeyError>()("ApiKeyError"
       case "invalid_connection":
         return "Propose the exact HTTPS base or executable and public arguments with prepare_api_key, then ask the owner to review it in Settings › API keys. Claude and Codex keep their plan sign-ins.";
       case "owner_required":
-        return "Open SSHCode on your computer or use a direct owner connection to manage API keys.";
+        return "Manage API keys in SSHCode on the computer itself, or on a phone you added.";
       case "storage":
         return "SSHCode could not open the saved API keys on this computer. Unlock its keychain, or save the key again in Settings › API keys.";
       case "unavailable":

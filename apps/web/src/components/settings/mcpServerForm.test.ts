@@ -10,6 +10,12 @@ it("round-trips a registered OAuth client with a saved key reference", () => {
   expect(JSON.parse(mcpFormText(config.transport))).toEqual(source);
   expect(config.enabled).toBe(false);
 });
+it("keeps a command server's choice to start with every chat", () => {
+  const source = { command: "watcher", args: [], env: {}, eager: true };
+  const { transport } = readMcpForm("example", JSON.stringify(source), true);
+  expect(JSON.parse(mcpFormText(transport))).toEqual(source);
+  expect(() => readMcpForm("example", '{"command":"watcher","eager":"yes"}', true)).toThrow();
+});
 it("says how long a name may be", () => {
   expect(() => readMcpForm("n".repeat(49), '{"command":"fake"}', true)).toThrow(/48 characters/);
   expect(readMcpForm("n".repeat(48), '{"command":"fake"}', true).enabled).toBe(true);

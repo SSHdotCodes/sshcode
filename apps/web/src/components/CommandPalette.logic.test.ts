@@ -46,6 +46,12 @@ describe("fuzzy chat title search", () => {
       threadSearchItems: items,
     }).flatMap((group) => group.items);
 
+  it("puts the whole title first even before the message search answers", () => {
+    const recent = { ...item("recent", "Garden planner notes", 2), activityAt: "2026-11-20" };
+    const exact = { ...item("exact", "Garden planner", 1), activityAt: "2026-10-20" };
+    expect(search([recent, exact], "planner garden")[0]?.value).toBe("exact");
+  });
+
   it("ranks literal titles, fuzzy titles and partial project context in that order", () => {
     const items = [
       item("context", "Fix spacing", 100, "kbnav project"),
@@ -228,7 +234,7 @@ it("ranks archived message hits above workspace and meaning matches in chat resu
       {
         ...base,
         value: "message",
-        title: "Build Prompt Based Image Redaction App",
+        title: "Build Prompt Based Image Cropping App",
         threadContentMatch: {
           source: "assistant",
           snippet: "Published at blur.example.dev",

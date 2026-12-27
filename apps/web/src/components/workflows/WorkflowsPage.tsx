@@ -422,7 +422,7 @@ function WorkflowCard({
           ) : (
             <button
               type="button"
-              className="min-w-0 flex-1 truncate text-left text-sm font-medium outline-none"
+              className="-mx-1 min-w-0 flex-1 truncate rounded-sm px-1 py-0.5 text-left text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
               onClick={onOpen}
             >
               {workflow.name}

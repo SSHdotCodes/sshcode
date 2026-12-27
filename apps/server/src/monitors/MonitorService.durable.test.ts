@@ -6,7 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it as one } from "@effect/vitest";
 import { ThreadId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { processEnds } from "@t3tools/shared/testing/processEnds";
@@ -23,6 +23,9 @@ import * as Stream from "effect/Stream";
 import * as ServerConfig from "../config.ts";
 import * as DurableJobProcess from "./DurableJobProcess.ts";
 import * as MonitorService from "./MonitorService.ts";
+import { sideBySide } from "../testUtils/sideBySide.ts";
+
+const it = sideBySide(one);
 
 const threadId = ThreadId.make("thread:durable-test");
 const input = {

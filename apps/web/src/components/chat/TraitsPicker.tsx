@@ -165,9 +165,10 @@ function getSelectedTraits(
     const isSpeed = acpSpeedChoices(descriptor) !== null;
     if ((acpSection === "speed" && !isSpeed) || (acpSection === "traits" && isSpeed)) return [];
     if (approvalModes && descriptor === approvalModes.descriptor) {
-      return approvalModes.workModes.length > 1
-        ? [acpWorkModeDescriptor(approvalModes, acpMode!.interactionMode)]
-        : [];
+      const workMode = acpWorkModeDescriptor(approvalModes, acpMode!.interactionMode, {
+        planModeEnabled,
+      });
+      return workMode.options.length > 1 ? [workMode] : [];
     }
     return [descriptor];
   });

@@ -404,6 +404,8 @@ describe("Kimi Code steering stage", () => {
     for (const call of calls.filter((entry) => entry.program !== "download")) {
       expect(call.cwd.startsWith(fixture.folder + "/")).toBe(true);
       expect(call.env.HOME).toBe(NodePath.join(fixture.folder, "home"));
+      // Git 3 would start the clone in a format that takes none of the publisher's commits.
+      expect(call.env).toMatchObject({ GIT_DEFAULT_HASH: "sha1", GIT_DEFAULT_REF_FORMAT: "files" });
     }
     expect(NodeFS.readdirSync(fixture.live)).toEqual(["README.md"]);
     const firstBuild = calls.findIndex((call) => call.program === "pnpm");

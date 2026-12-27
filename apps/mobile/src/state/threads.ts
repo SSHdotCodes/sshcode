@@ -15,7 +15,7 @@ import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { useEffect } from "react";
-import { AppState, Platform } from "react-native";
+import { Alert, AppState, Platform } from "react-native";
 
 import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
@@ -32,6 +32,7 @@ export const threadMediaPageCommand =
 export const threadEnvironment = createThreadEnvironmentAtoms(
   connectionAtomRuntime,
   threadFamilies.snapshotAtom,
+  (message) => Alert.alert("Could not regenerate title", message),
 );
 // Publish bursts of chat updates together (at most 16 ms or 64 events), as the Mac does, so a
 // burst of tool rows costs one render pass instead of one per event.

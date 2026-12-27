@@ -64,6 +64,7 @@ import {
   newWhenCondition,
   isKnownWhenVariable,
   keybindingConflictLabels,
+  keybindingForOtherComputer,
   keybindingFromKeyboardEvent,
   parseWhenExpressionDraft,
   groupKeybindingRows,
@@ -77,7 +78,12 @@ import {
   whenNodeRemoveLabel,
 } from "./KeybindingsSettings.logic";
 import { SettingsGroup } from "./SettingsGroup";
-import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
+import {
+  SettingsPageContainer,
+  SettingsRow,
+  SettingsSearchTarget,
+  SettingsSection,
+} from "./settingsLayout";
 import { keybindingSearchAnchorId, searchableSetting } from "./settingsSearch";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -699,7 +705,13 @@ function rowKeybindingTarget(row: KeybindingRow): ServerRemoveKeybindingInput {
  */
 function useEscapeDropsDraft(hasDraft: boolean, drop: () => void) {
   const onEscape = useEffectEvent((event: globalThis.KeyboardEvent) => {
-    if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+    if (
+      event.key !== "Escape" ||
+      event.defaultPrevented ||
+      event.isComposing ||
+      event.keyCode === 229
+    )
+      return;
     const target = event.target;
     if (target instanceof Element && target.closest('[role="dialog"], [data-slot$="popup"]'))
       return;
@@ -794,12 +806,10 @@ function KeybindingKeyControl({
   row,
   editor,
   isSaving,
-  pillClassName,
 }: {
   row: KeybindingRow;
   editor: KeybindingRowEditor;
   isSaving: boolean;
-  pillClassName?: string | undefined;
 }) {
   const { keyDraft, isRecording, isDirty, isWhenDraftValid, setDraft, save, captureKeybinding } =
     editor;
@@ -828,10 +838,7 @@ function KeybindingKeyControl({
           type="button"
           onClick={() => setDraft({ isRecording: true })}
           aria-label={`Edit shortcut for ${commandLabel(row.command)}: ${formatShortcutLabel(row.binding.shortcut)}`}
-          className={cn(
-            "inline-flex h-8 cursor-pointer items-center rounded-md border border-transparent px-1.5 sm:h-7 outline-none transition-colors hover:border-border/70 hover:bg-accent focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-inset focus-visible:ring-ring/24",
-            pillClassName,
-          )}
+          className="-mr-1.5 inline-flex h-8 cursor-pointer items-center rounded-md border border-transparent px-1.5 sm:h-7 outline-none transition-colors hover:border-border/70 hover:bg-accent focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-inset focus-visible:ring-ring/24"
         >
           <KeybindingPill shortcut={row.binding.shortcut} />
         </button>
@@ -883,13 +890,15 @@ function WhenClauseControl({
         render={
           <Button
             variant={expression ? "ghost" : "ghost-muted"}
-            size="micro"
+            size="sm-multiline"
             className="min-w-0 shrink"
           />
         }
         aria-label={`Edit when clause for ${label}`}
       >
-        <span className="truncate font-mono">{expression || "Always"}</span>
+        <span className="min-w-0 text-left font-mono text-2xs wrap-anywhere">
+          {expression || "Always"}
+        </span>
         <ChevronDownIcon className="size-3.5 shrink-0 opacity-60" />
       </PopoverTrigger>
       <PopoverContent align="start" sideOffset={6}>
@@ -962,7 +971,7 @@ function KeybindingSourceBadge({ source }: { source: KeybindingRow["source"] }) 
 function KeybindingRowTitle({ row }: { row: KeybindingRow }) {
   return (
     <Tooltip>
-      <TooltipTrigger render={<span className="flex items-center gap-2" />}>
+      <TooltipTrigger render={<span className="flex flex-wrap items-center gap-x-2 gap-y-0.5" />}>
         {commandLabel(row.command)}
         <KeybindingSourceBadge source={row.source} />
       </TooltipTrigger>
@@ -981,7 +990,7 @@ function KeybindingRowWhen({
   variables: ReadonlyArray<WhenVariableOption>;
 }) {
   return (
-    <span className="flex h-6 items-center gap-1.5">
+    <span className="col-span-full flex min-w-0 items-center @2xl/bindings:col-span-1">
       <span className="text-xs leading-none text-muted-foreground">When</span>
       <WhenClauseControl
         label={commandLabel(row.command)}
@@ -1003,44 +1012,45 @@ function KeybindingHoverRowMenu(props: {
   onRemove: (row: KeybindingRow) => void;
 }) {
   return (
-    <span className="flex items-center opacity-0 transition-opacity @max-[32rem]/settings-row:order-last group-focus-within/row:opacity-100 group-hover/row:opacity-100 has-data-popup-open:opacity-100 pointer-coarse:opacity-100">
+    <span className="flex items-center opacity-0 transition-opacity group-focus-within/row:opacity-100 group-hover/row:opacity-100 has-data-popup-open:opacity-100 pointer-coarse:opacity-100 motion-reduce:transition-none">
       <KeybindingRowMenu {...props} />
     </span>
   );
 }
 
-/**
- * One binding as a settings row: pills flush right, actions fading in beside them on hover. A
- * narrow row stacks, with the pills flush left under the name.
- */
+/** In a narrow pane the condition gets a full line, as does an open shortcut editor. */
 function KeybindingSettingsRow(props: KeybindingRowProps) {
   const { row, isSaving, anchorId, allRows, variables, onSave, onReset, onRemove } = props;
   const editor = useKeybindingRowEditor({ row, allRows, onSave });
 
   return (
-    <SettingsRow
+    <SettingsSearchTarget
       id={anchorId}
-      className="group/row rounded-none"
-      title={<KeybindingRowTitle row={row} />}
-      description={<KeybindingRowWhen row={row} editor={editor} variables={variables} />}
-      control={
-        <div className="flex flex-wrap items-center justify-end gap-1.5">
-          <KeybindingConflictWarning labels={editor.conflictLabels} />
-          <KeybindingHoverRowMenu
-            row={row}
-            isSaving={isSaving}
-            onReset={onReset}
-            onRemove={onRemove}
-          />
-          <KeybindingKeyControl
-            row={row}
-            editor={editor}
-            isSaving={isSaving}
-            pillClassName="-mr-1.5 @max-[32rem]/settings-row:-ml-1.5"
-          />
-        </div>
-      }
-    />
+      data-slot="settings-row"
+      className="group/row grid min-h-11 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 px-3 py-1.5 hover:bg-accent/40 focus-within:bg-accent/40 sm:px-4 @2xl/bindings:grid-cols-[36%_minmax(0,1fr)_auto]"
+    >
+      <h3 className="min-w-0 text-sm font-medium wrap-anywhere">
+        <KeybindingRowTitle row={row} />
+      </h3>
+      <KeybindingRowWhen row={row} editor={editor} variables={variables} />
+      <div
+        className={cn(
+          "flex min-w-0 flex-wrap items-center justify-end gap-1.5",
+          editor.isRecording || editor.isDirty || !row.key
+            ? "@max-2xl/bindings:col-span-full"
+            : "col-start-2 row-start-1 @2xl/bindings:col-start-3",
+        )}
+      >
+        <KeybindingConflictWarning labels={editor.conflictLabels} />
+        <KeybindingHoverRowMenu
+          row={row}
+          isSaving={isSaving}
+          onReset={onReset}
+          onRemove={onRemove}
+        />
+        <KeybindingKeyControl row={row} editor={editor} isSaving={isSaving} />
+      </div>
+    </SettingsSearchTarget>
   );
 }
 
@@ -1135,7 +1145,9 @@ function NewKeybindingCommandSelect({
       onValueChange={(value) => draft.setCommandDraft(value as KeybindingCommand)}
     >
       <SelectTrigger autoFocus aria-label="Command" size="sm" className={className}>
-        <SelectValue placeholder="Command" />
+        <SelectValue placeholder="Command">
+          {draft.commandDraft ? draft.commandLabelText : undefined}
+        </SelectValue>
       </SelectTrigger>
       <SelectContent alignItemWithTrigger={false} matchTriggerWidth={false} className="max-h-72">
         {commandOptions.map((command) => (
@@ -1234,7 +1246,7 @@ function NewKeybindingSettingsRow(props: NewKeybindingProps) {
       wideControl
       title="New keybinding"
       description={
-        <span className="flex h-6 items-center gap-1.5">
+        <span className="flex min-w-0 items-center">
           <span className="text-xs leading-none text-muted-foreground">When</span>
           <NewKeybindingWhen draft={draft} variables={variables} />
         </span>
@@ -1418,7 +1430,13 @@ export function KeybindingsSettingsPanel() {
       void (async () => {
         const results = await Promise.all(
           connectedEnvironments.map((target) =>
-            upsertKeybinding({ environmentId: target.environmentId, input: payload }),
+            upsertKeybinding({
+              environmentId: target.environmentId,
+              input:
+                target.environmentId === primaryEnvironment.environmentId || !target.serverConfig
+                  ? payload
+                  : keybindingForOtherComputer(payload, target.serverConfig.keybindings),
+            }),
           ),
         );
         setSavingCommand(null);
@@ -1546,7 +1564,7 @@ export function KeybindingsSettingsPanel() {
             : "This connection can view keybindings but cannot change them."}
         </p>
       ) : null}
-      <div inert={!canWriteSettings} className="flex flex-col gap-8">
+      <div inert={!canWriteSettings} className="@container/bindings flex flex-col gap-5">
         {isAddingBinding ? (
           <SettingsGroup>
             <NewKeybindingSettingsRow

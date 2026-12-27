@@ -384,6 +384,19 @@ describe("runProcess", () => {
     }),
   );
 
+  // Node drops the input of a program that ends at that moment and reports neither end nor error.
+  it.effect("does not wait for input that a program which has ended never took", () =>
+    Effect.gen(function* () {
+      const never = Sink.forEach(() => Effect.never);
+      const spawner = makeSpawner(() =>
+        Effect.succeed(makeHandle({ stderr: "refused", code: 128, stdin: never })),
+      );
+      const result = yield* runWith(spawner)({ command: "git", args: [], stdin: "commit\n" });
+      expect(result.code).toBe(128);
+      expect(result.stderr).toBe("refused");
+    }),
+  );
+
   // More input than a pipe holds, so writing it fails once the program is gone.
   it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     "says why a program ended that did not read all its input",

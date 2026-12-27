@@ -13,6 +13,7 @@ import type {
   WorktreeCleanupRules,
   ExecutionEnvironmentPlatformOs,
 } from "@t3tools/contracts";
+import { isFullPath, isRootFolder } from "@t3tools/shared/path";
 import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
 import { Fragment, useMemo, useState } from "react";
 import { useAtomValue } from "@effect/atom-react";
@@ -29,6 +30,7 @@ import { formatRelativeTimeLabel } from "../../timestampFormat";
 import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
 
+import { useRefusedText } from "./refusedSettings";
 import { DraftInput } from "../ui/draft-input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
@@ -45,6 +47,7 @@ import {
   SettingsRow,
   SettingsSection,
 } from "./settingsLayout";
+import { DataFolderSettings } from "./DataFolderSettings";
 import { SettingsScopeNotice } from "./SettingsScopeNotice";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
 import { SettingsGroup } from "./SettingsGroup";
@@ -62,24 +65,34 @@ import {
  * The setting is a path on each server it applies to, so its example follows their OS: a drive
  * letter only for Windows.
  */
-export function worktreesLocationDescription(
+function worktreesLocationExample(
   oses: ReadonlyArray<ExecutionEnvironmentPlatformOs | undefined>,
 ): string {
   const windows = oses.filter((os) => os === "windows").length;
-  const example =
-    windows === 0
-      ? "such as ~/worktrees"
-      : windows === oses.length
-        ? "on any drive, such as D:\\worktrees"
-        : "such as ~/worktrees, or D:\\worktrees on Windows";
-  return `Folder where new worktrees are created, ${example}. Existing worktrees stay where they are. Leave it empty to use SSHCode's own folder.`;
+  return windows === 0
+    ? "such as ~/worktrees"
+    : windows === oses.length
+      ? "on any drive, such as D:\\worktrees"
+      : "such as ~/worktrees, or D:\\worktrees on Windows";
+}
+
+export function worktreesLocationDescription(
+  oses: ReadonlyArray<ExecutionEnvironmentPlatformOs | undefined>,
+): string {
+  return `Folder where new worktrees are created, ${worktreesLocationExample(oses)}. Existing worktrees stay where they are. Leave it empty to use SSHCode's own folder.`;
 }
 
 function WorktreesDirectoryRow() {
-  const { connectedEnvironments } = useSettingsScope();
+  const { scope, environments, connectedEnvironments } = useSettingsScope();
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
   const mixed = useScopedSettingsMixed(["worktreesDirectory"]);
+  const fieldKey = JSON.stringify([
+    "worktreesDirectory",
+    scope.kind,
+    environments.map((entry) => entry.environmentId).sort(),
+  ]);
+  const [refusedText, setRefusedText] = useRefusedText(fieldKey);
   if (
     connectedEnvironments.some(
       (environment) =>
@@ -88,33 +101,49 @@ function WorktreesDirectoryRow() {
   )
     return null;
 
+  const oses = connectedEnvironments.map(
+    (environment) => environment.serverConfig?.environment.platform.os,
+  );
   return (
     <SettingsRow
       {...searchableSetting("storage-worktrees-location")}
-      description={worktreesLocationDescription(
-        connectedEnvironments.map(
-          (environment) => environment.serverConfig?.environment.platform.os,
-        ),
-      )}
+      description={worktreesLocationDescription(oses)}
+      status={
+        refusedText !== null ? (
+          <span role="alert" className="text-destructive">
+            Not saved. Enter the full path of a folder, {worktreesLocationExample(oses)}.
+          </span>
+        ) : undefined
+      }
       serverScoped
       settingKeys={["worktreesDirectory"]}
       resetAction={
         mixed || settings.worktreesDirectory !== "" ? (
           <SettingResetButton
             label="worktree location"
-            onClick={() => updateSettings({ worktreesDirectory: "" })}
+            onClick={() => {
+              setRefusedText(null);
+              updateSettings({ worktreesDirectory: "" });
+            }}
           />
         ) : null
       }
       control={
         <DraftInput
+          key={fieldKey}
           size="sm"
           aria-label="Worktree location"
           autoCapitalize="none"
           spellCheck={false}
           placeholder={mixed ? "Mixed" : "Default"}
-          value={mixed ? "" : settings.worktreesDirectory}
-          onCommit={(next) => updateSettings({ worktreesDirectory: next.trim() })}
+          aria-invalid={refusedText !== null || undefined}
+          value={refusedText ?? (mixed ? "" : settings.worktreesDirectory)}
+          onCommit={(next) => {
+            const folder = next.trim();
+            const refused = folder !== "" && (!isFullPath(folder) || isRootFolder(folder));
+            setRefusedText(refused ? next : null);
+            if (!refused) updateSettings({ worktreesDirectory: folder });
+          }}
         />
       }
     />
@@ -123,11 +152,15 @@ function WorktreesDirectoryRow() {
 
 function RetentionControl({
   label,
+  enabled,
+  mixed,
   value,
   onChange,
   minimum = 1,
 }: {
   label: string;
+  enabled: boolean;
+  mixed: boolean;
   value: number | null;
   onChange: (value: number | null) => void;
   minimum?: number;
@@ -141,7 +174,7 @@ function RetentionControl({
 
   return (
     <div className="flex items-center gap-3">
-      {value !== null ? (
+      {enabled ? (
         <NumberField
           value={draft}
           min={minimum}
@@ -160,16 +193,23 @@ function RetentionControl({
           }}
         >
           <NumberFieldGroup>
-            <NumberFieldDecrement aria-label={`Decrease ${label}`} />
+            <NumberFieldDecrement
+              disabled={value === null && draft === null}
+              aria-label={`Decrease ${label}`}
+            />
             <NumberFieldInput
               aria-label={`${label} in days`}
-              size={new Intl.NumberFormat().format(draft ?? value).length}
+              placeholder={value === null ? "Mixed" : undefined}
+              size={draft === null ? 5 : new Intl.NumberFormat().format(draft).length}
               className="field-sizing-content w-auto min-w-[1ch] grow-0 text-right"
             />
             <span aria-hidden="true" className="self-center pr-2 text-xs">
               days
             </span>
-            <NumberFieldIncrement aria-label={`Increase ${label}`} />
+            <NumberFieldIncrement
+              disabled={value === null && draft === null}
+              aria-label={`Increase ${label}`}
+            />
           </NumberFieldGroup>
         </NumberField>
       ) : (
@@ -177,8 +217,9 @@ function RetentionControl({
       )}
       <Switch
         aria-label={label}
-        checked={value !== null}
-        onCheckedChange={(enabled) => onChange(enabled ? 8 : null)}
+        checked={enabled}
+        mixed={mixed}
+        onCheckedChange={(next) => onChange(next ? 8 : null)}
       />
     </div>
   );
@@ -605,15 +646,33 @@ export function StorageSettingsPanel() {
   const mixedModes = targets.some((entry) => projectMode(entry) !== mode);
   const updateSettings = useUpdateScopedSettings();
   const clearSettings = useClearScopedSettings();
+  const rules = targets.map(({ settings }) => ({
+    ...settings.storageCleanup,
+    ...resolveWorktreeCleanup(settings, null),
+  }));
+  const isMixed = (key: keyof StorageCleanupSettings) =>
+    rules.some((rule) => rule[key] !== settings[key]);
   const ruleStatus = (key: keyof StorageCleanupSettings) =>
-    targets.some(
-      (target) =>
-        ({ ...target.settings.storageCleanup, ...resolveWorktreeCleanup(target.settings, null) })[
-          key
-        ] !== settings[key],
-    )
-      ? "Mixed across selected computers"
-      : undefined;
+    isMixed(key) ? "Mixed across selected computers" : undefined;
+  // A click on a mixed deletion rule turns it off everywhere, whichever computer comes first.
+  const cleanupSwitch = (key: "worktreeOnDelete" | "worktreeOnMerge" | "worktreeUnchanged") => ({
+    mixed: isMixed(key),
+    checked: settings[key] || isMixed(key),
+  });
+  const retention = (
+    key:
+      | "worktreeAfterDays"
+      | "worktreeSettledAfterDays"
+      | "browserArtifactsAfterDays"
+      | "logsAfterDays",
+  ) => {
+    const enabled = settings[key] !== null || rules.some((rule) => rule[key] !== null);
+    return {
+      enabled,
+      mixed: enabled && rules.some((rule) => rule[key] === null),
+      value: isMixed(key) ? null : settings[key],
+    };
+  };
   const update = (patch: Partial<StorageCleanupSettings>) =>
     updateSettings({ storageCleanup: patch });
   const updateWorktree = (patch: Partial<WorktreeCleanupRules>) =>
@@ -658,6 +717,7 @@ export function StorageSettingsPanel() {
 
   return (
     <SettingsPageContainer>
+      {!isProjectScope && <DataFolderSettings />}
       {!isProjectScope && <SearchIndexSettings />}
       <SettingsSection id="storage-worktrees" title="Worktrees">
         {!isProjectScope && <WorktreesDirectoryRow />}
@@ -709,12 +769,12 @@ export function StorageSettingsPanel() {
             <SettingsRow
               title="Delete worktrees with deleted chats"
               status={ruleStatus("worktreeOnDelete")}
-              description="Remove unused worktrees when active or archived chats are deleted. Worktrees with local changes are kept."
+              description="Remove unused worktrees when active or archived chats are deleted. The local file rule decides which changes keep a worktree."
               serverScoped={!isProjectScope}
               control={
                 <Switch
                   aria-label="Delete worktrees with deleted chats"
-                  checked={settings.worktreeOnDelete}
+                  {...cleanupSwitch("worktreeOnDelete")}
                   onCheckedChange={(worktreeOnDelete) => updateWorktree({ worktreeOnDelete })}
                 />
               }
@@ -727,7 +787,7 @@ export function StorageSettingsPanel() {
               control={
                 <RetentionControl
                   label="Delete inactive worktrees"
-                  value={settings.worktreeAfterDays}
+                  {...retention("worktreeAfterDays")}
                   onChange={(worktreeAfterDays) => updateWorktree({ worktreeAfterDays })}
                 />
               }
@@ -753,7 +813,7 @@ export function StorageSettingsPanel() {
                   control={
                     <RetentionControl
                       label="Delete settled worktrees"
-                      value={settings.worktreeSettledAfterDays}
+                      {...retention("worktreeSettledAfterDays")}
                       minimum={0}
                       onChange={(worktreeSettledAfterDays) =>
                         updateWorktree({ worktreeSettledAfterDays })
@@ -770,7 +830,7 @@ export function StorageSettingsPanel() {
               control={
                 <Switch
                   aria-label="Delete merged worktrees"
-                  checked={settings.worktreeOnMerge}
+                  {...cleanupSwitch("worktreeOnMerge")}
                   onCheckedChange={(worktreeOnMerge) => updateWorktree({ worktreeOnMerge })}
                 />
               }
@@ -783,7 +843,7 @@ export function StorageSettingsPanel() {
               control={
                 <Switch
                   aria-label="Delete unchanged worktrees"
-                  checked={settings.worktreeUnchanged}
+                  {...cleanupSwitch("worktreeUnchanged")}
                   onCheckedChange={(worktreeUnchanged) => updateWorktree({ worktreeUnchanged })}
                 />
               }
@@ -796,11 +856,13 @@ export function StorageSettingsPanel() {
                 {...searchableSetting("storage-worktree-keep-when")}
                 status={ruleStatus("worktreeKeepWhen")}
                 description={
-                  settings.worktreeKeepWhen === "any-local-files"
-                    ? "Includes ignored files, except node_modules."
-                    : settings.worktreeKeepWhen === "tracked-changes"
-                      ? "Deletes untracked and ignored files, including .env."
-                      : "Keeps edits and untracked files. Deletes ignored files, including .env."
+                  isMixed("worktreeKeepWhen")
+                    ? "Some computers can delete ignored files such as .env. Check each computer’s rule."
+                    : settings.worktreeKeepWhen === "any-local-files"
+                      ? "Includes ignored files, except node_modules."
+                      : settings.worktreeKeepWhen === "tracked-changes"
+                        ? "Deletes untracked and ignored files, including .env."
+                        : "Keeps edits and untracked files. Deletes ignored files, including .env."
                 }
                 serverScoped={!isProjectScope}
                 control={
@@ -845,7 +907,7 @@ export function StorageSettingsPanel() {
             control={
               <RetentionControl
                 label="Delete old browser artifacts"
-                value={settings.browserArtifactsAfterDays}
+                {...retention("browserArtifactsAfterDays")}
                 onChange={(browserArtifactsAfterDays) => update({ browserArtifactsAfterDays })}
               />
             }
@@ -858,7 +920,7 @@ export function StorageSettingsPanel() {
             control={
               <RetentionControl
                 label="Delete old rotated logs"
-                value={settings.logsAfterDays}
+                {...retention("logsAfterDays")}
                 onChange={(logsAfterDays) => update({ logsAfterDays })}
               />
             }

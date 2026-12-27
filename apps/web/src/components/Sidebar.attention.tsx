@@ -65,8 +65,18 @@ export const sidebarAttentionCountsAtom = Atom.make((get): SidebarAttentionCount
   Atom.keepAlive,
 );
 
+const unreadLabel = (n: number) => `${n} unread ${n === 1 ? "chat" : "chats"}`;
+const needsYouLabel = (n: number) => `${n} ${n === 1 ? "chat needs" : "chats need"} you`;
+
 export function sidebarAttentionDescription(counts: SidebarAttentionCounts): string {
-  return `${counts.unread} unread ${counts.unread === 1 ? "chat" : "chats"}, ${counts.needsYou} ${counts.needsYou === 1 ? "chat needs" : "chats need"} you`;
+  return `${unreadLabel(counts.unread)}, ${needsYouLabel(counts.needsYou)}`;
+}
+
+export function sidebarToggleLabel(counts: SidebarAttentionCounts | null): string {
+  const parts = ["Toggle main sidebar"];
+  if (counts?.unread) parts.push(unreadLabel(counts.unread));
+  if (counts?.needsYou) parts.push(needsYouLabel(counts.needsYou));
+  return parts.join(", ");
 }
 
 export function SidebarAttentionBadge({ counts }: { counts: SidebarAttentionCounts }) {

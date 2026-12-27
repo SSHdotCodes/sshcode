@@ -130,6 +130,42 @@ describe("toolActivity", () => {
     ).toEqual({});
   });
 
+  it.each([
+    ["ToolSearch", { query: "select:WebFetch,Monitor" }, "Looked up tools: WebFetch, Monitor"],
+    ["ToolSearch", { query: "+slack send" }, "Looked up tools: +slack send"],
+    [
+      "ScheduleWakeup",
+      { delaySeconds: 1200, reason: "Waiting for\nthe tests" },
+      "Wakes up in 20 min: Waiting for the tests",
+    ],
+    ["ScheduleWakeup", { delaySeconds: 60 }, "Wakes up in 60 s"],
+    ["ScheduleWakeup", { stop: true }, "Stopped waking up again"],
+    ["ReportFindings", { findings: [{ file: "a.ts" }] }, "Reported 1 finding"],
+    ["ReportFindings", { findings: [] }, "Reported no findings"],
+    ["EnterWorktree", { path: "/tmp/fix" }, "Moved to a worktree: /tmp/fix"],
+    ["EnterWorktree", {}, "Moved to a new worktree"],
+    ["SendMessage", { to: "a1", summary: "Rerun the tests" }, "Sent a message: Rerun the tests"],
+    ["SubagentHandback", { message: "The whole report" }, "Handed over its report"],
+    ["CronCreate", { prompt: "x".repeat(300) }, `Scheduled a prompt: ${"x".repeat(119)}…`],
+    ["TaskStop", undefined, "Stopped background work"],
+    ["ExitPlanMode", {}, "Handed in its plan"],
+    ["toString", {}, undefined],
+    ["Workflow", {}, undefined],
+  ])("says what Claude's %s did with %o", (toolName, input, expected) => {
+    expect(dynamicToolTitle(toolName, input)).toBe(expected);
+  });
+
+  it("replaces raw tool names in lists without inputs", () => {
+    expect(dynamicToolTitle("ExitPlanMode", undefined, "ExitPlanMode")).toBe("Handed in its plan");
+    expect(dynamicToolTitle("ToolSearch", null, " toolsearch ")).toBe("Looked up tools");
+  });
+
+  it("keeps the title made from an input that a list leaves out", () => {
+    expect(dynamicToolTitle("ToolSearch", undefined, "Looked up tools: Monitor")).toBe(
+      "Looked up tools: Monitor",
+    );
+  });
+
   it.each(["cua_repl.js", "node_repl.js", "js"])("uses the action title for %s", (toolName) => {
     expect(dynamicToolTitle(toolName, { title: " Read the current T3 desktop window " })).toBe(
       "Read the current T3 desktop window",

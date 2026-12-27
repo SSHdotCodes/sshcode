@@ -33,7 +33,7 @@ export const GrokSettings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "GROK_HOME path",
         description: "Custom Grok home and config directory. Keeps its login separate.",
-        providerSettingsForm: { placeholder: "~/.grok", clearWhenEmpty: "omit" },
+        providerSettingsForm: { placeholder: "~/.grok", clearWhenEmpty: "omit", folder: true },
       }),
     ),
     shareMainFolder: Schema.Boolean.pipe(

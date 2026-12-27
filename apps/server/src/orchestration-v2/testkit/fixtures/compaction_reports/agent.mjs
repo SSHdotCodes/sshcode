@@ -129,8 +129,12 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
     if (params.prompt.some((block) => block.text === `/${command}`)) asked(id);
     else {
       reply("msg_1", "Before.");
+      if (agent !== "mistral-vibe")
+        update({ sessionUpdate: "usage_update", used: 190020, size: 200000 });
       byItself();
       reply("msg_2", "After.");
+      if (process.argv[3] === "usage-after")
+        update({ sessionUpdate: "usage_update", used: 26400, size: 200000 });
       end(id);
     }
   } else if (method !== undefined && id !== undefined) send({ id, result: {} });

@@ -10,6 +10,7 @@ import {
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
+import { replaceHiddenModel, selectionMayBeHidden } from "@t3tools/shared/listedModels";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Cause from "effect/Cause";
@@ -26,11 +27,15 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import packageJson from "../package.json" with { type: "json" };
 import * as ServerConfig from "./config.ts";
 import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
+import { BOOT_SERVICE_LOG_FILE, trimServiceLog } from "./cloud/serviceLog.ts";
+import { pruneServiceVersions } from "./cloud/serviceVersions.ts";
 import { flushCompileCache } from "./compileCache.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
@@ -43,6 +48,7 @@ import * as ThreadLaunch from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
 import * as AuthSessions from "./persistence/AuthSessions.ts";
 import * as ProjectService from "./project/ProjectService.ts";
+import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
@@ -248,7 +254,7 @@ export const autoPullProjects = Effect.fn("autoPullProjects")(function* (
 
         if (status.behindCount <= 0) return;
 
-        const result = yield* git.pullCurrentBranch(cwd);
+        const result = yield* git.pullCurrentBranch(cwd, status.branch);
         yield* Effect.logDebug("Automatic project pull completed", {
           cwd,
           status: result.status,
@@ -313,7 +319,6 @@ export const resolveAutoBootstrapWelcomeTargets = Effect.gen(function* () {
   if (serverConfig.autoBootstrapProjectFromCwd) {
     // Project creation has no user model choice; only the bootstrap thread
     // gets an automatic selection, and an explicit project default wins.
-    const threadModelSelection = getAutoBootstrapThreadModelSelection();
     const { project } = yield* projects.bootstrap({
       commandId: CommandId.make(yield* randomUUID),
       projectId: ProjectId.make(yield* randomUUID),
@@ -324,16 +329,27 @@ export const resolveAutoBootstrapWelcomeTargets = Effect.gen(function* () {
     if (existingThreadId === undefined) {
       const serverSettings = yield* ServerSettings.ServerSettingsService;
       const settings = yield* serverSettings.getSettings;
+      const projectSettings = resolveProjectSettings(settings, project.id, project).settings;
+      const preferred =
+        projectSettings.defaultModelSelection ?? getAutoBootstrapThreadModelSelection();
+      const modelSelection = selectionMayBeHidden(settings, preferred)
+        ? yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry).pipe(
+            Effect.flatMap((registry) =>
+              Option.isSome(registry) ? registry.value.getProviders : Effect.succeed([]),
+            ),
+            Effect.map((providers) =>
+              replaceHiddenModel({ settings, providers }, project.id, preferred),
+            ),
+          )
+        : preferred;
+      if (modelSelection === null) return { bootstrapProjectId: project.id };
       const launched = yield* threadLaunch.launch({
         commandId: CommandId.make(yield* randomUUID),
         projectId: project.id,
         title: "New thread",
-        modelSelection:
-          resolveProjectSettings(settings, project.id, project).settings.defaultModelSelection ??
-          threadModelSelection,
+        modelSelection,
         interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: resolveProjectSettings(settings, project.id, project).settings
-          .defaultRuntimeMode,
+        runtimeMode: projectSettings.defaultRuntimeMode,
         workspaceStrategy: { type: "root" },
         createdBy: "system",
         creationSource: "server",
@@ -609,6 +625,30 @@ const make = (options?: StartupOptions) =>
           pruneLocalManagedTools(serverConfig.baseDir),
         ),
       ).pipe(forkParkedChore);
+      if (launcher.managed) {
+        const path = yield* Path.Path;
+        yield* runStartupPhase(
+          "service-versions.prune",
+          pruneServiceVersions({
+            baseDir: serverConfig.baseDir,
+            currentVersion: packageJson.version,
+          }),
+        ).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("Could not remove old versions of the server", { cause }),
+          ),
+          forkParkedChore,
+        );
+        yield* Effect.tryPromise(() =>
+          trimServiceLog(path.join(serverConfig.logsDir, BOOT_SERVICE_LOG_FILE)),
+        ).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("Could not shorten the service log", { cause }),
+          ),
+          Effect.repeat(Schedule.spaced("1 day")),
+          forkParkedChore,
+        );
+      }
       yield* runStartupPhase("sign-ins.prune", AuthSessions.pruneExpiredRenewals).pipe(
         Effect.catch((cause) =>
           Effect.logWarning("Could not remove old expired sign-ins", { cause }),
@@ -641,7 +681,8 @@ const make = (options?: StartupOptions) =>
       yield* (
         legacyMigrationThreadCount > 0
           ? importPendingTranscripts.pipe(
-              Effect.tap(() =>
+              // Also after a failure, which the next start tries again: nothing is under way.
+              Effect.ensuring(
                 lifecycleEvents.publish({
                   version: 1,
                   type: "legacyThreadMigration",

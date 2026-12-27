@@ -246,7 +246,7 @@ export const make = Effect.gen(function* () {
       stored: ProjectionStore.ProjectionRuntimeRecoveryState,
       trigger: "startup" | "shutdown",
       queueContinuation: boolean,
-      continuationSessions: ProjectionStore.ProjectionRuntimeRecoveryState["providerSessions"],
+      sharedStops: Map<ProviderSessionId, OrchestrationV2DomainEvent>,
     ) {
       const now = yield* DateTime.now;
       const finished = finishedRunIds(stored);
@@ -873,10 +873,15 @@ export const make = Effect.gen(function* () {
           },
         });
       }
-      for (const session of projection.providerSessions.filter(
-        (candidate) => candidate.status !== "stopped" && candidate.status !== "error",
-      )) {
-        events.push({
+      let stoppedSessions = 0;
+      for (const session of projection.providerSessions) {
+        if (
+          session.status === "stopped" ||
+          session.status === "error" ||
+          sharedStops.has(session.id)
+        )
+          continue;
+        const stop: OrchestrationV2DomainEvent = {
           id: yield* allocateEventId(),
           type: "provider-session.updated",
           threadId: projection.thread.id,
@@ -884,7 +889,13 @@ export const make = Effect.gen(function* () {
           providerInstanceId: session.providerInstanceId,
           occurredAt: now,
           payload: { ...session, status: "stopped", updatedAt: now, lastError: null },
-        });
+        };
+        if (projection.sharedSessionIds?.has(session.id))
+          sharedStops.set(session.id, { ...stop, cleanup: true });
+        else {
+          events.push(stop);
+          stoppedSessions++;
+        }
       }
       for (const [providerThreadId, work] of cancelledBackgroundWork) {
         const noteRun = latestStartedRun(projection.runs, providerThreadId);
@@ -944,10 +955,7 @@ export const make = Effect.gen(function* () {
           for (const event of movedQueue) events.push({ ...event, id: yield* allocateEventId() });
         }
       }
-      const cut = restartContinuationRun(
-        { ...projection, providerSessions: continuationSessions },
-        now,
-      );
+      const cut = restartContinuationRun(projection, now);
       // A steer is recorded as read when it is sent. One the provider was never handed goes
       // back to unread for the continuation to repeat, or text the turn wrote meanwhile would
       // count as its answer. Without a continuation, the effect worker sends it by itself.
@@ -983,6 +991,9 @@ export const make = Effect.gen(function* () {
           if (
             item.type !== "user_message" ||
             item.status !== "completed" ||
+            // A late steer can already be the first message of a new turn while its
+            // original effect still waits to be retired. That turn resumes it itself.
+            (item.inputIntent !== "steer" && item.inputIntent !== "promoted_queued_to_steer") ||
             item.steerDeliveryRunId !== undefined
           )
             continue;
@@ -1073,9 +1084,6 @@ export const make = Effect.gen(function* () {
               : {}),
           },
         });
-      const stoppedSessions = projection.providerSessions.filter(
-        (candidate) => candidate.status !== "stopped" && candidate.status !== "error",
-      ).length;
       let retiredEffects: number;
       if (events.length === 0) {
         const retiredEffectIds = yield* outbox
@@ -1094,7 +1102,7 @@ export const make = Effect.gen(function* () {
                 }),
             ),
           );
-        yield* outbox.signalCancellations(retiredEffectIds);
+        yield* outbox.signalCancellations(retiredEffectIds, projection.thread.id);
         retiredEffects = retiredEffectIds.length;
       } else {
         const result = yield* eventSink
@@ -1146,12 +1154,10 @@ export const make = Effect.gen(function* () {
       let closedRequests = 0;
       let retiredEffects = 0;
       let recoveredSteers = 0;
-      // Reconciliation stops shared sessions while visiting their first thread.
-      // That write must not make later bound threads ineligible to continue.
-      const sessionsBeforeReconciliation = new Map<
-        ProviderSessionId,
-        ProjectionStore.ProjectionRuntimeRecoveryState["providerSessions"][number]
-      >();
+      // A stopped session rules out a continuation. Leave shared sessions live on disk
+      // until all their chats have committed their own continuation or cancellation.
+      // If recovery itself is cut, the next startup can still decide for the remaining chats.
+      const sharedStops = new Map<ProviderSessionId, OrchestrationV2DomainEvent>();
       const reconcileThread = Effect.fnUntraced(function* (threadId: ThreadId) {
         const projection = yield* readRecoveryState(threadId).pipe(
           Effect.mapError(
@@ -1215,23 +1221,12 @@ export const make = Effect.gen(function* () {
               );
           }
         }
-        const continuationSessions = new Map(
-          projection.providerSessions.map((session) => {
-            const original = sessionsBeforeReconciliation.get(session.id) ?? session;
-            sessionsBeforeReconciliation.set(session.id, original);
-            return [session.id, original] as const;
-          }),
+        const result = yield* reconcileProjection(
+          projection,
+          trigger,
+          queueContinuation,
+          sharedStops,
         );
-        // A settled turn waiting on background work omits stopped sessions
-        // from its recovery projection. Restore only sessions this pass saw.
-        for (const providerThread of projection.providerThreads) {
-          if (providerThread.providerSessionId === null) continue;
-          const original = sessionsBeforeReconciliation.get(providerThread.providerSessionId);
-          if (original !== undefined) continuationSessions.set(original.id, original);
-        }
-        const result = yield* reconcileProjection(projection, trigger, queueContinuation, [
-          ...continuationSessions.values(),
-        ]);
         terminalizedRuns += result.terminalizedRuns;
         stoppedSessions += result.stoppedSessions;
         closedRequests += result.closedRequests;
@@ -1252,6 +1247,16 @@ export const make = Effect.gen(function* () {
               }),
           ),
         );
+      }
+      if (sharedStops.size > 0) {
+        yield* eventSink
+          .write({ events: [...sharedStops.values()] })
+          .pipe(
+            Effect.mapError(
+              (cause) => new ProviderRuntimeRecoveryError({ operation: "reconcile", cause }),
+            ),
+          );
+        stoppedSessions += sharedStops.size;
       }
       const outboxReconciliation = yield* outbox.reconcileAfterProcessLoss.pipe(
         Effect.mapError(

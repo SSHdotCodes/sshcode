@@ -45,6 +45,10 @@ const errors = {
     type: "provider.auth",
     message: "401 Unauthorized: Invalid API key provided",
   },
+  offline: {
+    type: "provider.transport",
+    message: "Unable to connect. Is the computer able to access the url?",
+  },
   "disk-full": { type: "unknown", message: "ENOSPC: no space left on device, write" },
 };
 
@@ -73,6 +77,7 @@ async function run(sessionID, inboxID, text) {
   await emit("session.inbox.delivered", { inboxID });
   await emit("session.step.started", { ...step, agent: "build", model, started: 1790656585925 });
   return playTurn(text, {
+    session: sessionID,
     say: async (delta) => {
       const part = { ...step, ordinal: words++ };
       await emit("session.text.started", part);

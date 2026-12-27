@@ -20,6 +20,7 @@ import { AsyncResult } from "effect/reactivity";
 import { useCallback, useMemo, useRef, useState, type ReactElement } from "react";
 
 import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";
+import { canCopyFile, copyKeptFile } from "../../lib/copyFile";
 import { readLocalApi } from "../../localApi";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { assetEnvironment } from "../../state/assets";
@@ -28,7 +29,7 @@ import { environmentSession, readPreparedConnection } from "../../state/session"
 import { useAtomQueryRunner } from "../../state/use-atom-query-runner";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import { downloadMedia, readMediaPng } from "./mediaContent";
+import { downloadMedia, readMediaResponse, readMediaPng } from "./mediaContent";
 
 export interface MediaActionSource {
   readonly kind: "image" | "video" | "audio";
@@ -36,6 +37,8 @@ export interface MediaActionSource {
   readonly src: string | null;
   readonly reference?: MediaReference;
   readonly asset?: { readonly environmentId: EnvironmentId; readonly resource: AssetResource };
+  /** The computer whose chat shows this, for a source without an `asset` of its own. */
+  readonly environmentId?: EnvironmentId;
   readonly original?: ChatImageOriginal & {
     readonly src: string | null;
     readonly asset?: { readonly environmentId: EnvironmentId; readonly resource: AssetResource };
@@ -63,7 +66,7 @@ function mediaDecodableSource(source: MediaActionSource): MediaActionSource {
   return sent;
 }
 
-function mediaFileName(source: MediaActionSource): string {
+export function mediaFileName(source: MediaActionSource): string {
   return (
     (source.reference && mediaReferenceFileName(source.reference)) || source.name || source.kind
   );
@@ -132,6 +135,10 @@ export function useMediaActions(source: MediaActionSource) {
   const save = useCallback(async () => {
     await downloadMedia(await actionUrl(), mediaFileName(byteSource));
   }, [actionUrl, byteSource]);
+  const copyFile = useCallback(
+    () => copyKeptFile(mediaFileName(byteSource), async () => readMediaResponse(await actionUrl())),
+    [actionUrl, byteSource],
+  );
   const copyImage = useCallback(async () => {
     assertCanReadMedia();
     if (!navigator.clipboard?.write || typeof ClipboardItem === "undefined") {
@@ -144,7 +151,7 @@ export function useMediaActions(source: MediaActionSource) {
       new ClipboardItem({ "image/png": decodableUrl().then(readMediaPng) }),
     ]);
   }, [decodableUrl, assertCanReadMedia]);
-  return { save, copyImage, canReadMedia, assertCanReadMedia, actionUrl, decodableUrl };
+  return { save, copyFile, copyImage, canReadMedia, assertCanReadMedia, actionUrl, decodableUrl };
 }
 
 type MediaByteAction = "save" | "copy-image";
@@ -169,9 +176,11 @@ function mediaByteActionSuccessToast(action: MediaByteAction) {
  */
 export function MediaActionButtons({
   source,
+  onSuccess,
   renderButton,
 }: {
   source: MediaActionSource;
+  onSuccess?: () => void;
   /** Renders one control; the caller owns its look. */
   renderButton: (input: {
     readonly action: MediaByteAction;
@@ -192,6 +201,7 @@ export function MediaActionButtons({
     const progressToast = toastManager.add(mediaByteActionProgressToast(action, noun));
     try {
       await (action === "save" ? save() : copyImage());
+      onSuccess?.();
       toastManager.update(progressToast, mediaByteActionSuccessToast(action));
     } catch (error) {
       toastManager.update(
@@ -232,7 +242,7 @@ export function MediaActions({
   source: MediaActionSource;
   children: ReactElement;
 }) {
-  const { save, copyImage, canReadMedia, assertCanReadMedia } = useMediaActions(source);
+  const { save, copyFile, copyImage, canReadMedia, assertCanReadMedia } = useMediaActions(source);
   const [tooltipOpen, setTooltipOpen] = useState(false);
   const menuOpen = useRef(false);
   const reference = source.reference;
@@ -252,7 +262,7 @@ export function MediaActions({
         typeof navigator !== "undefined" &&
         Boolean(navigator.clipboard?.write) &&
         typeof ClipboardItem !== "undefined";
-      const items: ContextMenuItem<MediaActionId>[] = [];
+      const items: ContextMenuItem<MediaActionId | "copy-file">[] = [];
       if (reference?.kind === "file") {
         items.push({ id: "copy-full-path", label: "Copy full path" });
         if (reference.relativePath)
@@ -270,6 +280,8 @@ export function MediaActions({
           disabled: unavailable || !canCopyImage,
         });
       }
+      if (canCopyFile(source.asset?.environmentId ?? source.environmentId))
+        items.push({ id: "copy-file", label: "Copy file", disabled: unavailable });
 
       const action = await api.contextMenu.show(items, position);
       if (!action) return;
@@ -291,6 +303,8 @@ export function MediaActions({
       } else if (action === "open-file") {
         assertCanReadMedia();
         source.onOpenFile?.();
+      } else if (action === "copy-file") {
+        void copyFile();
       } else if (action === "save" || action === "copy-image") {
         progressToast = toastManager.add(mediaByteActionProgressToast(action, noun));
         await (action === "save" ? save() : copyImage());

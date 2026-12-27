@@ -35,7 +35,7 @@ const WRITING_STYLE_LABELS: Record<string, string> = {
 };
 
 /** Human labels for the values the chain can show; falls back to a type summary. */
-function formatValue(key: keyof ServerSettings, value: unknown): string {
+function formatValue(key: keyof ServerSettings, value: unknown, rowId?: string): string {
   if (value === null || value === undefined) {
     return key === "pullRequestMergeMethod"
       ? "Last selected"
@@ -73,6 +73,10 @@ function formatValue(key: keyof ServerSettings, value: unknown): string {
   }
   if (Array.isArray(value)) return `${value.length} ${value.length === 1 ? "item" : "items"}`;
   if (typeof value === "object") {
+    // Writing style and templates share a project override but show different values.
+    if (rowId === "follow-change-request-templates" && "followChangeRequestTemplates" in value) {
+      return value.followChangeRequestTemplates ? "On" : "Off";
+    }
     if ("model" in value && typeof value.model === "string") return value.model;
     if ("mode" in value && typeof value.mode === "string") {
       return WRITING_STYLE_LABELS[value.mode] ?? value.mode;
@@ -91,6 +95,7 @@ export function settingInheritanceLayers(
   target: ScopedSettingsTarget,
   environmentSettings: ServerSettings,
   key: keyof ServerSettings,
+  rowId?: string,
 ): readonly InheritanceLayer[] {
   const environmentValue = environmentSettings[key];
   const source = isProjectScopedSettingKey(key) ? target.sources[key] : "environment";
@@ -101,7 +106,7 @@ export function settingInheritanceLayers(
     layers.push({
       key: "project",
       label: "Project",
-      value: source === "project" ? formatValue(key, target.settings[key]) : "Inherits",
+      value: source === "project" ? formatValue(key, target.settings[key], rowId) : "Inherits",
       effective: source === "project",
       set: source === "project",
     });
@@ -109,7 +114,7 @@ export function settingInheritanceLayers(
   layers.push({
     key: "environment",
     label: target.label,
-    value: environmentSet ? formatValue(key, environmentValue) : "Inherits",
+    value: environmentSet ? formatValue(key, environmentValue, rowId) : "Inherits",
     effective: source === "environment" && environmentSet,
     set: environmentSet,
   });
@@ -117,7 +122,7 @@ export function settingInheritanceLayers(
     layers.push({
       key: "t3.json",
       label: "t3.json",
-      value: source === "t3.json" ? formatValue(key, target.settings[key]) : "Inherits",
+      value: source === "t3.json" ? formatValue(key, target.settings[key], rowId) : "Inherits",
       effective: source === "t3.json",
       set: source === "t3.json",
     });
@@ -130,7 +135,7 @@ export function settingInheritanceLayers(
   layers.push({
     key: "built-in",
     label: "Default",
-    value: formatValue(key, builtIn),
+    value: formatValue(key, builtIn, rowId),
     effective: source === "environment" && !environmentSet,
     set: true,
   });
@@ -167,6 +172,7 @@ export function SettingInheritance({
   targets,
   environments,
   keys,
+  rowId,
   overridingProjects = [],
   onClearOverrides,
 }: {
@@ -175,6 +181,7 @@ export function SettingInheritance({
   targets: readonly ScopedSettingsTarget[];
   environments: readonly Pick<EnvironmentPresentation, "environmentId" | "serverConfig">[];
   keys: readonly (keyof ServerSettings)[];
+  rowId?: string | undefined;
   /** At environment scope: projects whose own value hides the environment's. */
   overridingProjects?: readonly SettingOverridingProject[];
   onClearOverrides?: (entries: readonly ProjectOverrideEntry[]) => void;
@@ -195,7 +202,7 @@ export function SettingInheritance({
         target,
         environment: { ...environment, serverConfig: environment.serverConfig },
         machine: resolveEnvironmentMachineKind(environment.serverConfig),
-        layers: settingInheritanceLayers(target, environment.serverConfig.settings, key),
+        layers: settingInheritanceLayers(target, environment.serverConfig.settings, key, rowId),
       },
     ];
   });
@@ -300,7 +307,7 @@ export function SettingInheritance({
                           </InlineButton>
                           <span className="max-w-32 truncate text-muted-foreground tabular-nums">
                             {isProjectScopedSettingKey(key)
-                              ? formatValue(key, overrides[project.projectId]?.[key])
+                              ? formatValue(key, overrides[project.projectId]?.[key], rowId)
                               : null}
                           </span>
                         </li>

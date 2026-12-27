@@ -8,7 +8,6 @@ import {
   type AssetCreateUrlInput,
   type AssetCreateUrlResult,
   type ChatFileAttachment,
-  type CommandId,
   type EnvironmentId,
   isProviderDriverKind,
   ProjectId,
@@ -46,6 +45,7 @@ import {
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
 import { isUnanswered } from "@t3tools/client-runtime/state/send-once";
+import { rewindEnd, type RewindBackup } from "./chat/rewindBackup";
 import { videoMimeType } from "@t3tools/shared/video";
 import {
   appendCodexArtifactTemplateUsePrompt,
@@ -780,15 +780,17 @@ export function composerProviderCandidates(input: {
 export function resolveComposerProviderSelection(input: {
   entries: ReadonlyArray<ProviderInstanceEntry>;
   candidateInstanceIds: ReadonlyArray<ProviderInstanceId | null | undefined>;
+  savedInstanceId?: ProviderInstanceId | null | undefined;
   lockedProvider: ProviderDriverKind | null;
   lockedInstanceId: ProviderInstanceId | null | undefined;
 }) {
   const requestedInstanceId = input.candidateInstanceIds.find(
     (candidate) => candidate != null && candidate !== NO_PROVIDER_MODEL_SELECTION.instanceId,
   );
+  const requestedEntry = input.entries.find((entry) => entry.instanceId === requestedInstanceId);
   const requestedDriverKind =
     input.lockedProvider ??
-    input.entries.find((entry) => entry.instanceId === requestedInstanceId)?.driverKind ??
+    requestedEntry?.driverKind ??
     input.entries[0]?.driverKind ??
     ProviderDriverKind.make("unconfigured");
   const lockedContinuationGroupKey = input.lockedProvider
@@ -800,8 +802,16 @@ export function resolveComposerProviderSelection(input: {
     input.lockedProvider === "antigravity" &&
     input.lockedInstanceId != null &&
     lockedContinuationGroupKey === null;
+  // Send uses the saved chat's account until a new pick reaches the server. A draft can
+  // fall back on its own, but showing a fallback in that chat promises a send that fails.
+  const pinned =
+    requestedInstanceId &&
+    !input.lockedProvider &&
+    requestedInstanceId === input.savedInstanceId &&
+    !(requestedEntry?.enabled && requestedEntry.isAvailable);
   const compatibleEntries = input.entries.filter(
     (entry) =>
+      (!pinned || entry.instanceId === requestedInstanceId) &&
       (!input.lockedProvider || entry.driverKind === input.lockedProvider) &&
       (!lockedContinuationGroupKey || entry.continuationGroupKey === lockedContinuationGroupKey) &&
       (!requiresExactInstance || entry.instanceId === input.lockedInstanceId),
@@ -830,7 +840,12 @@ export function resolveComposerProviderSelection(input: {
     requestedDriverKind,
     lockedContinuationGroupKey,
     unavailableProviderInstanceId,
-    canReplaceMissingRoute: false,
+    // Let the user pick a replacement when this chat can switch.
+    canReplaceMissingRoute:
+      !!pinned &&
+      !selectedProviderEntry &&
+      !input.lockedProvider &&
+      input.entries.some((entry) => entry.enabled && entry.isAvailable && entry.models.length > 0),
   };
 }
 
@@ -1370,20 +1385,18 @@ export const isRewindUnheard = (threadRef: ScopedThreadRef): boolean =>
  */
 export async function waitForRevertedMessage(
   threadRef: ScopedThreadRef,
-  messageId: MessageId,
-  turnCount: number,
-  requestId: CommandId,
+  rewind: RewindBackup,
   revert: () => Promise<AtomCommandResult<unknown, unknown>>,
   onLate: () => void,
   timeoutMs = 120_000,
 ): Promise<void> {
   const threadAtom = environmentThreadDetails.stateAtom(threadRef);
   const readProjection = () => Option.getOrNull(appAtomRegistry.get(threadAtom).data);
-  const initial = readProjection();
-  if (!initial?.messages.some((message) => message.id === messageId)) {
+  const { requestId, message, afterOrdinal: turnCount } = rewind;
+  const messageId = message.id;
+  if (!readProjection()?.messages.some((candidate) => candidate.id === messageId)) {
     throw new Error("The message to rewind is no longer available.");
   }
-  const messageRunId = initial.messages.find((message) => message.id === messageId)?.runId;
   const threadKey = scopedThreadKey(threadRef);
   const earlier = unheardRewinds.get(threadKey);
   earlier?.forget();
@@ -1410,6 +1423,9 @@ export async function waitForRevertedMessage(
       else resolve();
     };
     const inspect = () => {
+      // The retried receipt can arrive after a snapshot already returned the prompt,
+      // or after another try took over the watch.
+      if (settled && unheardRewinds.get(threadKey)?.forget !== forget) return;
       const thread = readProjection();
       if (!thread) return;
       const failure = thread.thread.rollbackFailure;
@@ -1419,12 +1435,12 @@ export async function waitForRevertedMessage(
         else finish(new Error(failure.message));
         return;
       }
+      // A reconnect can replace the event stream with a snapshot that omits undone runs.
+      const own = thread.runs.find((run) => run.id === message.runId);
       if (
-        accepted &&
-        thread.runs.some(
-          (run) =>
-            run.id === messageRunId && run.ordinal > turnCount && run.status === "rolled_back",
-        )
+        own
+          ? accepted && own.ordinal > turnCount && own.status === "rolled_back"
+          : rewindEnd(thread, rewind) === "gone"
       ) {
         if (settled) {
           forget();
@@ -1915,10 +1931,13 @@ export function createChatKeepers() {
 /** Which state its quiet line after the last message names: the one that hides the chat most. */
 export function threadStatusLineKind(thread: {
   readonly archivedAt: string | null;
+  readonly movedAway: boolean;
   readonly snoozed: boolean;
   readonly settled: boolean;
   readonly wokeVisible: boolean;
 }): "archived" | "snoozed" | "settled" | "woke" | null {
+  // A moved original is sealed. Its destination link is the only way to continue.
+  if (thread.movedAway) return null;
   if (thread.archivedAt !== null) return "archived";
   if (thread.snoozed) return "snoozed";
   if (thread.settled) return "settled";

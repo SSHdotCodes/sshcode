@@ -603,6 +603,20 @@ describe("happening now", () => {
       connectionPhase: (id) => (id === away ? "offline" : "connected"),
     });
 
+  it("reuses unchanged dashboard boxes across text-only menu bar updates", () => {
+    const threads = [shell("working", { runtime: running })];
+    const menu = () =>
+      selectHappeningNow(threads, {
+        now,
+        connectionPhase: () => "connected",
+        assignFaces: false,
+      }).entries[0]!.box;
+    const dashboard = select(threads).entries[0]!.box;
+    const text = menu();
+    expect(select(threads).entries[0]!.box).toBe(dashboard);
+    expect(menu()).toBe(text);
+  });
+
   it("lists what waits on the user before what is working, and nothing else", () => {
     const result = select([
       shell("idle"),

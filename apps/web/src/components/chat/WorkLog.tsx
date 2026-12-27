@@ -45,10 +45,23 @@ export function WorkLogBlock({
  * Expanded members nest under their group header on a quiet hairline rail. The
  * rail runs under the header's icon and member icons start where its label does.
  */
-export function WorkLogList({ children }: { children: ReactNode }) {
+export function WorkLogList({
+  children,
+  virtualized = false,
+}: {
+  children: ReactNode;
+  virtualized?: boolean;
+}) {
   return (
     <GroupedRows value>
-      <div className="work-log-reveal ms-3.75 mt-0.5 flex min-w-0 flex-col border-l border-border/55 ps-2.5">
+      {/* A virtual list remounts in the middle of a scroll. Fading in from transparent
+          leaves the space under its header blank on both expansion and return. */}
+      <div
+        className={cn(
+          "ms-3.75 mt-0.5 flex min-w-0 flex-col border-l border-border/55 ps-2.5",
+          !virtualized && "work-log-reveal",
+        )}
+      >
         {children}
       </div>
     </GroupedRows>

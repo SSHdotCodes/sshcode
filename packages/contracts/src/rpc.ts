@@ -460,6 +460,7 @@ import {
   UsageSummary,
   UsageSummaryInput,
 } from "./usage.ts";
+import { WrappedReadError, WrappedReadInput, WrappedYear } from "./wrapped.ts";
 import {
   StorageCleanupReport,
   StorageCleanupInput,
@@ -501,6 +502,7 @@ import {
 import {
   SourceControlCloneRepositoryInput,
   SourceControlCloneRepositoryResult,
+  SourceControlDiscoveryInput,
   SourceControlDiscoveryResult,
   SourceControlPublishRepositoryInput,
   SourceControlPublishRepositoryResult,
@@ -727,6 +729,7 @@ export const WS_METHODS = {
   serverGetThreadUsage: "server.getThreadUsage",
   serverGetAgentTokenCost: "server.getAgentTokenCost",
   serverRefreshUsageRates: "server.refreshUsageRates",
+  wrappedRead: "wrapped.read",
 
   // Scheduled tasks
   scheduledTasksList: "scheduledTasks.list",
@@ -1142,7 +1145,7 @@ const WsServerUpdateSettingsRpc = Rpc.make(WS_METHODS.serverUpdateSettings, {
 });
 
 const WsServerDiscoverSourceControlRpc = Rpc.make(WS_METHODS.serverDiscoverSourceControl, {
-  payload: Schema.Struct({}),
+  payload: SourceControlDiscoveryInput,
   success: SourceControlDiscoveryResult,
   error: EnvironmentAuthorizationError,
 });
@@ -1296,6 +1299,12 @@ const WsServerRefreshUsageRatesRpc = Rpc.make(WS_METHODS.serverRefreshUsageRates
   payload: Schema.Struct({}),
   success: UsagePricing,
   error: EnvironmentAuthorizationError,
+});
+
+const WsWrappedReadRpc = Rpc.make(WS_METHODS.wrappedRead, {
+  payload: WrappedReadInput,
+  success: WrappedYear,
+  error: Schema.Union([EnvironmentAuthorizationError, WrappedReadError]),
 });
 
 const WsServerSignalProcessRpc = Rpc.make(WS_METHODS.serverSignalProcess, {
@@ -1847,7 +1856,7 @@ const WsComposerPersonalWordsRpc = Rpc.make(WS_METHODS.composerPersonalWords, {
 const WsNotesSubscribeRpc = Rpc.make(WS_METHODS.notesSubscribe, {
   payload: Schema.Struct({}),
   success: NotesState,
-  error: EnvironmentAuthorizationError,
+  error: Schema.Union([NotesError, EnvironmentAuthorizationError]),
   stream: true,
 });
 
@@ -2794,6 +2803,7 @@ const WsServerOperationsRpcGroup = RpcGroup.make(
   WsServerGetThreadUsageRpc,
   WsServerGetAgentTokenCostRpc,
   WsServerRefreshUsageRatesRpc,
+  WsWrappedReadRpc,
   WsServerSignalProcessRpc,
   WsScheduledTasksListRpc,
   WsScheduledTasksListRunsRpc,

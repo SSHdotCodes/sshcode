@@ -6093,3 +6093,108 @@ it.effect("OpenCode v1 steerTurn preserves system prompt and plan agent", () =>
     assert.strictEqual(prompts[1]?.agent, "plan");
   }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)), Effect.scoped),
 );
+
+it.effect("publishes a text part only once it holds more than whitespace", () =>
+  Effect.gen(function* () {
+    const nativeEvents = asyncEventStream();
+    const push = (event: unknown) => Effect.promise(() => nativeEvents.push(event));
+    const nativeSessionId = "ses_whitespace_text";
+    let promptId = "";
+    const harness = yield* makeOpenCodeRuntimeHarness("whitespace-text", nativeSessionId, {
+      event: { subscribe: async () => ({ stream: nativeEvents.stream }) },
+      session: {
+        create: async () => ({
+          data: { id: nativeSessionId, time: { created: 1, updated: 1 } },
+        }),
+        promptAsync: async (input: { readonly messageID?: string }) => {
+          promptId = input.messageID ?? "";
+          return { data: true };
+        },
+        status: async () => ({ data: { [nativeSessionId]: { type: "idle" as const } } }),
+        messages: async () => ({ data: [] }),
+        abort: async () => ({ data: true }),
+        children: async () => ({ data: [] }),
+      },
+    });
+    yield* harness.startTurn();
+    const received = yield* harness.runtime.events.pipe(
+      Stream.takeUntil((event) => event.type === "turn.terminal"),
+      Stream.runCollect,
+      Effect.forkScoped,
+    );
+    yield* push({
+      type: "message.updated",
+      properties: {
+        sessionID: nativeSessionId,
+        info: {
+          id: promptId,
+          role: "user",
+          time: { created: 1 },
+        },
+      },
+    });
+    yield* push({
+      type: "message.updated",
+      properties: {
+        sessionID: nativeSessionId,
+        info: {
+          id: "msg-assistant",
+          role: "assistant",
+          time: { created: 1 },
+          parentID: promptId,
+        },
+      },
+    });
+    const textPart = (id: string, text: string, end?: number) =>
+      push({
+        type: "message.part.updated",
+        properties: {
+          part: {
+            id,
+            sessionID: nativeSessionId,
+            messageID: "msg-assistant",
+            type: "text",
+            text,
+            time: { start: 1, ...(end === undefined ? {} : { end }) },
+          },
+        },
+      });
+    yield* textPart("part-blank", "\n\n");
+    yield* textPart("part-blank", "\n\n", 2);
+    yield* textPart("part-real", "\n\n");
+    yield* textPart("part-real", "\n\nHello");
+    yield* textPart("part-real", "\n\nHello", 3);
+    yield* textPart("part-shown", "Draft");
+    yield* textPart("part-shown", " ", 4);
+    yield* push({
+      type: "session.status",
+      properties: { sessionID: nativeSessionId, status: { type: "idle" } },
+    });
+    const events = Array.from(yield* Fiber.join(received));
+    const texts = (id: string) =>
+      events.flatMap((event) =>
+        event.type === "turn_item.updated" &&
+        event.turnItem.type === "assistant_message" &&
+        event.turnItem.nativeItemRef?.nativeId === id
+          ? [[event.turnItem.text, event.turnItem.status]]
+          : [],
+      );
+    assert.deepEqual(texts("part-blank"), []);
+    assert.deepEqual(texts("part-real")[0], ["\n\nHello", "running"]);
+    assert.deepEqual(texts("part-real").at(-1), ["\n\nHello", "completed"]);
+    assert.deepEqual(texts("part-shown")[0], ["Draft", "running"]);
+    assert.deepEqual(texts("part-shown").at(-1), [" ", "completed"]);
+    const nodeIds = events.flatMap((event) =>
+      event.type === "node.updated" && event.node.kind === "assistant_message"
+        ? [event.node.nativeItemRef?.nativeId]
+        : [],
+    );
+    assert.deepEqual([...new Set(nodeIds)], ["part-real", "part-shown"]);
+    const messages = events.flatMap((event) =>
+      event.type === "message.updated" && event.message.role === "assistant"
+        ? [event.message.text]
+        : [],
+    );
+    assert.notInclude(messages, "\n\n");
+  }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)), Effect.scoped),
+);

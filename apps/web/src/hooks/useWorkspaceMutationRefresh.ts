@@ -43,8 +43,10 @@ export function useWorkspaceMutationRefresh(input: {
     const opening = openedResourceRef.current !== resourceKey;
     openedResourceRef.current = resourceKey;
     const token = workspaceMutationRefreshToken(resourceKey, mutationId);
-    if (token === null || token === handledTokenRef.current) return;
-    if (opening && firstLoad) {
+    if (token === handledTokenRef.current) return;
+    // Starting clean needs no refresh. Returning to clean does: an open file
+    // may have been restored or removed since the previous read.
+    if (opening && (firstLoad || token === null)) {
       handledTokenRef.current = token;
       return;
     }

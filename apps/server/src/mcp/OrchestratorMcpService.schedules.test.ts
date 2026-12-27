@@ -4,14 +4,20 @@ import { expect, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
+  type OrchestratorMcpScheduleTaskInput,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  type ScheduledTaskId,
   ThreadId,
   type OrchestrationV2ThreadShell,
+  type ServerProvider,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as TestClock from "effect/testing/TestClock";
+import * as SqlClient from "effect/sql/SqlClient";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
 
 import * as E2eDeviceStore from "../e2e/E2eDeviceStore.ts";
@@ -42,7 +48,10 @@ const dependencies = Layer.mergeAll(
   Layer.mock(Projects.ProjectService)({}),
   Layer.mock(Providers.ProviderRegistry)({}),
   Layer.mock(ProviderAdapters.ProviderAdapterRegistryV2)({}),
-  Layer.mock(Threads.ThreadManagementService)({}),
+  Layer.mock(Threads.ThreadManagementService)({
+    // Saving a schedule checks that its chat is in its project.
+    getProjectThreadRecords: () => Effect.succeed({} as never),
+  }),
   Layer.mock(Launch.ThreadLaunchService)({ isNonGitProject: () => Effect.succeed(true) }),
   Layer.mock(Git.GitVcsDriver)({}),
   Layer.mock(Secrets.SecretRequests)({}),
@@ -115,7 +124,7 @@ it.effect("editing the prompt keeps the provider account the user pinned", () =>
 it.effect("a second schedule under a used clientRequestId says it was not saved", () =>
   Effect.gen(function* () {
     const schedules = yield* Schedules.ScheduledTaskService;
-    const schedule = (prompt: string) =>
+    const schedule = (prompt: string, changes: Partial<OrchestratorMcpScheduleTaskInput> = {}) =>
       Mcp.OrchestratorMcpService.pipe(
         Effect.flatMap((mcp) =>
           mcp.scheduleTask(client, {
@@ -123,6 +132,7 @@ it.effect("a second schedule under a used clientRequestId says it was not saved"
             prompt,
             schedule: { type: "interval", everyMs: 60_000 },
             clientRequestId: "nightly",
+            ...changes,
           }),
         ),
         Effect.provide(Mcp.layer),
@@ -139,13 +149,43 @@ it.effect("a second schedule under a used clientRequestId says it was not saved"
             ),
         } as never),
       );
-    const { scheduledTaskId } = yield* schedule("Review");
+    const created = yield* schedule("Review");
+    expect(created).not.toHaveProperty("editMark");
+    const { scheduledTaskId } = created;
     expect((yield* schedule("Review")).scheduledTaskId).toBe(scheduledTaskId);
     const refused = yield* schedule("Clean up").pipe(Effect.flip);
     expect(refused.message).toBe(
       `clientRequestId already scheduled ${scheduledTaskId} with another prompt, so nothing was scheduled. Use a new one.`,
     );
+    for (const changes of [
+      { schedule: { type: "interval", everyMs: 120_000 } },
+      { enabled: false },
+      { projectId: ProjectId.make("elsewhere") },
+      { title: "Daytime" },
+    ] as const) {
+      const error = yield* schedule("Review", changes).pipe(Effect.flip);
+      expect(error.code).toBe("invalid_request");
+      expect(error.message).toContain(scheduledTaskId);
+    }
     expect((yield* schedules.list()).tasks.map((task) => task.prompt)).toEqual(["Review"]);
+    const daily = { type: "fixed_time", timeOfDay: "9:00", weekdays: [1, 2] } as const;
+    const book = (scheduleInput: OrchestratorMcpScheduleTaskInput["schedule"]) =>
+      schedule("Plan", { clientRequestId: "daily", schedule: scheduleInput });
+    const first = yield* book(daily);
+    const same = yield* book({ ...daily, timeOfDay: "09:00", weekdays: [2, 1] });
+    expect(same.scheduledTaskId).toBe(first.scheduledTaskId);
+    expect((yield* book({ ...daily, runMissed: true }).pipe(Effect.flip)).code).toBe(
+      "invalid_request",
+    );
+    const webhook = { type: "webhook", maxDeliveryAgeMinutes: 10 } as const;
+    const hook = (age: number) =>
+      schedule("Notify", {
+        clientRequestId: "hook",
+        schedule: { ...webhook, maxDeliveryAgeMinutes: age },
+      });
+    const saved = yield* hook(10);
+    expect((yield* hook(10)).scheduledTaskId).toBe(saved.scheduledTaskId);
+    expect((yield* hook(20).pipe(Effect.flip)).code).toBe("invalid_request");
   }).pipe(Effect.provide(layer)),
 );
 
@@ -168,6 +208,63 @@ it.effect("an edit that names another project is refused, not half done", () =>
     expect(refused.message).toBe("A scheduled task can't change projects. Create one there.");
     expect((yield* schedules.list()).tasks[0]?.prompt).toBe("For project");
   }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "leaves out one-time tasks that were over a day ago, says so and adds them on request",
+  () =>
+    Effect.gen(function* () {
+      const schedules = yield* Schedules.ScheduledTaskService;
+      const sql = yield* SqlClient.SqlClient;
+      const projectId = ProjectId.make("project-finished");
+      const save = (title: string, runAt: string | null, enabled = true) =>
+        schedules
+          .upsert({
+            title,
+            prompt: title,
+            projectId,
+            schedule:
+              runAt === null
+                ? { type: "interval", everyMs: 60_000 }
+                : { type: "once", runAt, prepareWorkspace: false },
+            enabled,
+            workspaceStrategy: { type: "root" },
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          })
+          .pipe(Effect.map(({ task }) => task.id));
+      const old = yield* save("old", "1970-01-01T01:00:00.000Z");
+      const recent = yield* save("recent", "1970-01-02T12:00:00.000Z");
+      yield* save("missed", "1970-01-01T02:00:00.000Z");
+      yield* save("later", "1970-02-01T00:00:00.000Z", false);
+      // The computer was off at its time, so it ran late.
+      const late = yield* save("late", "1970-01-01T03:00:00.000Z");
+      yield* save("repeating", null);
+      yield* sql`
+      UPDATE scheduled_tasks SET next_run_at = NULL, last_run_status = 'succeeded'
+      WHERE task_id IN ${sql.in([old, recent, late])}
+    `;
+      yield* sql`
+      UPDATE scheduled_tasks SET last_run_at = '1970-01-02T20:00:00.000Z' WHERE task_id = ${late}
+    `;
+      yield* TestClock.adjust("2 days");
+      const list = (input: { finished?: boolean; scheduledTaskId?: ScheduledTaskId }) =>
+        Mcp.OrchestratorMcpService.pipe(
+          Effect.flatMap((mcp) => mcp.listScheduledTasks(client, { projectId, ...input })),
+          Effect.map(({ tasks, note }) => ({
+            titles: tasks.map((t) => t.title).toSorted(),
+            note,
+          })),
+          Effect.provide(Mcp.layer),
+        );
+      expect(yield* list({})).toEqual({
+        titles: ["late", "later", "missed", "recent", "repeating"],
+        note: "1 older finished one-time tasks left out; finished=true adds them.",
+      });
+      expect((yield* list({ finished: true })).titles).toContain("old");
+      expect(yield* list({ scheduledTaskId: old })).toEqual({ titles: ["old"] });
+    }).pipe(Effect.provide(layer)),
 );
 
 it.effect(
@@ -299,6 +396,7 @@ it.effect(
         Effect.provide(Mcp.layer.pipe(Layer.provide(threads))),
       );
 
+      for (const task of result.tasks) expect(task).not.toHaveProperty("editMark");
       expect(result.tasks.map((t) => t.scheduledTaskId).toSorted()).toEqual(
         [ownId, childTaskId, grandTaskId].toSorted(),
       );
@@ -306,4 +404,79 @@ it.effect(
       expect(shellReads).toBe(0);
       expect(snapshotReads).toBe(1);
     }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each(["ready", "error"] as const)("scheduleTask skips a hidden default (%s)", (status) =>
+  Effect.gen(function* () {
+    const schedules = yield* Schedules.ScheduledTaskService;
+    const instanceId = ProviderInstanceId.make("claudeAgent");
+    const projectId = ProjectId.make("project-hidden-default");
+    const provider: ServerProvider = {
+      instanceId,
+      driver: ProviderDriverKind.make("claudeAgent"),
+      enabled: true,
+      installed: true,
+      status,
+      version: null,
+      auth: { status: "authenticated" },
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      models: ["claude-opus", "claude-sonnet"].map((slug) => ({
+        slug,
+        name: slug,
+        isCustom: false,
+        capabilities: null,
+      })),
+      slashCommands: [],
+      skills: [],
+    };
+    const fallback: ServerProvider = {
+      ...provider,
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: ProviderDriverKind.make("codex"),
+      status: "ready",
+      models: [{ slug: "gpt", name: "GPT", isCustom: false, capabilities: null }],
+    };
+    yield* Mcp.OrchestratorMcpService.pipe(
+      Effect.flatMap((mcp) =>
+        mcp.scheduleTask(client, {
+          projectId,
+          prompt: "Check the build",
+          schedule: { type: "interval", everyMs: 60_000 },
+        }),
+      ),
+      Effect.provide(
+        Mcp.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest({
+                defaultModelSelection: { instanceId, model: "claude-opus" },
+                providerModelPreferences: {
+                  [instanceId]: { hiddenModels: ["claude-opus"], modelOrder: [] },
+                },
+              }),
+              Layer.mock(Providers.ProviderRegistry)({
+                getProviders: Effect.succeed(
+                  status === "ready" ? [provider] : [provider, fallback],
+                ),
+              }),
+              Layer.mock(Projects.ProjectService)({
+                getById: (id) =>
+                  Effect.succeed(
+                    Option.some({
+                      id,
+                      defaultModelSelection: null,
+                    } as never),
+                  ),
+              }),
+            ),
+          ),
+        ),
+      ),
+    );
+    expect((yield* schedules.list()).tasks[0]?.modelSelection).toEqual(
+      status === "ready"
+        ? { instanceId, model: "claude-sonnet" }
+        : { instanceId: fallback.instanceId, model: "gpt" },
+    );
+  }).pipe(Effect.provide(layer)),
 );

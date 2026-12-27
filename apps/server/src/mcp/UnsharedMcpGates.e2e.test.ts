@@ -459,7 +459,7 @@ describe("SEC-14 end-to-end: ordinary unshared chats keep every gated MCP tool w
                     environmentId: envId,
                     label: "Test Env",
                     serverVersion: "0.0.0",
-                    platform: "darwin",
+                    platform: { os: "darwin", arch: "arm64" },
                   } as never),
                 }),
               ),
@@ -978,7 +978,7 @@ describe("SEC-14 end-to-end: ordinary unshared chats keep every gated MCP tool w
                   }),
                 )?.message,
                 `positive control list_thread_pull_requests on ${restrictedId}`,
-              ).toContain("linked");
+              ).toContain("linked chat");
               expect(
                 declaredFailure(
                   yield* invoke(restrictedId, "message_bot", {
@@ -988,6 +988,14 @@ describe("SEC-14 end-to-end: ordinary unshared chats keep every gated MCP tool w
                 )?.message,
                 `positive control message_bot on ${restrictedId}`,
               ).toMatch(/linked|isn't available in this chat/);
+              expect(
+                declaredFailure(yield* invoke(restrictedId, "usage_limits", {}))?.message,
+                `positive control usage_limits on ${restrictedId}`,
+              ).toContain("linked chat");
+              expect(
+                declaredFailure(yield* invoke(restrictedId, "t3_environment_read", {}))?.message,
+                `positive control t3_environment_read on ${restrictedId}`,
+              ).toContain("linked chat");
             }
 
             // 4. Prove EVERY ordinary unshared caller kind keeps EVERY SEC-14-gated MCP tool.
@@ -1147,6 +1155,9 @@ describe("SEC-14 end-to-end: ordinary unshared chats keep every gated MCP tool w
               ).toBeUndefined();
 
               // Projects & Environment
+              const envRead = yield* invoke(id, "t3_environment_read", {});
+              expect(declaredFailure(envRead), `${label}: t3_environment_read`).toBeUndefined();
+
               const projList = yield* invoke(id, "t3_project_list", {});
               expect(declaredFailure(projList), `${label}: t3_project_list`).toBeUndefined();
               expect(

@@ -33,7 +33,12 @@ const state = vi.hoisted(() => ({
     session: { status: "ready" | "stopped" } | null;
     latestTurn: null;
   }[],
-  requests: [] as { action: string; environmentId: string; input: { threadId?: string } }[],
+  requests: [] as {
+    action: string;
+    environmentId: string;
+    input: { threadId?: string; force?: boolean };
+  }[],
+  uncommitted: 2 as number | null,
   localEffects: [] as string[],
   clearedDrafts: [] as string[],
   confirm: vi.fn<(message: string) => Promise<boolean>>(),
@@ -90,8 +95,12 @@ vi.mock("../state/use-atom-command", () => ({
         return AsyncResult.failure(Cause.fail(new Error("Server denied the request")));
       }
       state.afterRequest?.(action);
+      if (action === "refreshStatus" && state.uncommitted === null)
+        return AsyncResult.failure(Cause.fail(new Error("Status unavailable")));
       return AsyncResult.success(
-        action === "refreshStatus" ? { workingTree: { files: [{}, {}] } } : undefined,
+        action === "refreshStatus"
+          ? { workingTree: { files: Array.from({ length: state.uncommitted ?? 0 }, () => ({})) } }
+          : undefined,
       );
     },
 }));
@@ -294,6 +303,7 @@ beforeEach(() => {
     },
   ];
   state.requests = [];
+  state.uncommitted = 2;
   state.localEffects = [];
   state.clearedDrafts = [];
   state.confirm.mockReset().mockResolvedValue(true);
@@ -341,6 +351,36 @@ describe("where deleting the open chat leads", () => {
     state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
     state.threads.push({ ...state.threads[0]!, id: beside.threadId });
     open(target);
+  });
+
+  it("deletes once across two menus and runs the local cleanup once", async () => {
+    const sidebar = useThreadActions();
+    const header = useThreadActions();
+    const results = await Promise.all([sidebar.deleteThread(target), header.deleteThread(target)]);
+    expect(results.map((result) => result._tag)).toEqual(["Success", "Success"]);
+    expect(state.requests.filter(({ action }) => action === "delete")).toHaveLength(1);
+    expect(state.clearedDrafts).toEqual([target.threadId]);
+    expect(state.navigations).toHaveLength(1);
+  });
+
+  it("allows a new delete after a refusal", async () => {
+    const actions = useThreadActions();
+    state.scopes.get(secondary)!.clear();
+    expect((await actions.deleteThread(target))._tag).toBe("Failure");
+    state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
+    expect((await actions.deleteThread(target))._tag).toBe("Success");
+    expect(state.clearedDrafts).toEqual([target.threadId]);
+  });
+
+  it("does not switch to a subagent beside the chat when both are being deleted", async () => {
+    state.threads[1]!.lineage = {
+      parentThreadId: target.threadId,
+      relationshipToParent: "subagent",
+    };
+    state.occupants = () => ({ threadIds: [], subagentParents: {} });
+    useSplitChatStore.getState().openBeside(target, beside);
+    await useThreadActions().deleteThread(target);
+    expect(state.navigations).toEqual([{ to: "/", replace: true }]);
   });
 
   it("leads to the chat beside it in split view", async () => {
@@ -552,6 +592,28 @@ describe("thread action permissions", () => {
 });
 
 describe("deleting a thread's worktree", () => {
+  it.each([0, null, 2])(
+    "only discards changes the question warned about (reported files: %s)",
+    async (count) => {
+      state.scopes
+        .get(secondary)!
+        .add(AuthOrchestrationOperateScope)
+        .add(AuthSourceControlWriteScope);
+      state.threads[0]!.worktreePath = "/worktrees/thread";
+      state.uncommitted = count;
+      state.choose.mockImplementation(async () => {
+        // A new draft arrives after the question opened. Git must have its
+        // usual chance to refuse if the user did not agree to discard work.
+        state.uncommitted = 1;
+        return "delete";
+      });
+      await useThreadActions().deleteThread(target);
+      expect(state.requests.find(({ action }) => action === "removeWorktree")?.input.force).toBe(
+        count === 2,
+      );
+    },
+  );
+
   it("says which commits go with the worktree because they are on no branch", async () => {
     state.scopes
       .get(secondary)!

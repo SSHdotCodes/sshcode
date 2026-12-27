@@ -45,6 +45,7 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
     Scope.close(scope, Exit.void),
   );
   const mutex = yield* Semaphore.make(1);
+  let closed = false;
   const state: OpenCodeServerOwnerState = {
     server: null,
     serverScope: null,
@@ -103,6 +104,12 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
 
   const acquireServer = mutex.withPermit(
     Effect.gen(function* () {
+      if (closed) {
+        return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
+          operation: "acquireServer",
+          detail: "This OpenCode account changed. Try again with the current settings.",
+        });
+      }
       yield* cancelIdleClose();
       if (state.server !== null) {
         if (yield* state.server.isRunning) {
@@ -179,17 +186,6 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
       }),
     );
 
-  yield* Effect.addFinalizer(() =>
-    mutex.withPermit(
-      Effect.gen(function* () {
-        yield* cancelIdleClose();
-        state.borrowers = 0;
-        yield* closeServer();
-        for (const server of retired.keys()) yield* closeRetired(server);
-      }),
-    ),
-  );
-
   const retire = mutex.withPermit(
     Effect.gen(function* () {
       yield* cancelIdleClose();
@@ -205,6 +201,13 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
       state.borrowers = 0;
     }),
   );
+
+  // Settings replace the instance scope while chat scopes can still own this server
+  // or an earlier one. Each last borrower closes its server through releaseServer.
+  yield* Effect.addFinalizer(() => {
+    closed = true;
+    return retire;
+  });
 
   return OpenCodeServerOwner.of({
     retire,

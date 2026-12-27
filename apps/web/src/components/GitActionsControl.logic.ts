@@ -7,8 +7,6 @@ import {
 import { isTemporaryWorktreeBranch } from "@t3tools/shared/git";
 import * as Schema from "effect/Schema";
 import { gitFailureDescription } from "@t3tools/client-runtime/state/vcs";
-import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
-import type { ChangeRequestTerminology } from "@t3tools/client-runtime/source-control-clients";
 import * as GitActions from "@t3tools/client-runtime/state/vcs";
 
 export interface GitActionMenuItem extends GitActions.GitActionMenuItem {

@@ -1075,6 +1075,94 @@ describe("resolveInitialServerAuthGateState", () => {
     expect(testApi.calls.browserSession).toEqual([{ credential: "verified-desktop-token" }]);
   });
 
+  it("signs the desktop app in again when another device signed it out", async () => {
+    let session = authenticatedSession(DESKTOP_AUTH);
+    const testApi = await installAuthApi({ session: () => session });
+    let held = "first-token";
+    const getLocalEnvironmentBearerToken = vi.fn(async (refused?: string) => {
+      if (refused === held) held = "second-token";
+      return held;
+    });
+    installTestBrowser("http://127.0.0.1:3773/").desktopBridge = {
+      getLocalEnvironmentBearerToken,
+    } as unknown as DesktopBridge;
+    const { desktopTokenToConnect } = await import("./environments/primary/auth");
+
+    expect(await desktopTokenToConnect()).toBe("first-token");
+    expect(testApi.calls.session).toBe(0);
+    expect(await desktopTokenToConnect()).toBe("first-token");
+    expect(testApi.calls.session).toBe(1);
+
+    session = unauthenticatedSession(DESKTOP_AUTH);
+    expect(await desktopTokenToConnect()).toBe("second-token");
+    expect(getLocalEnvironmentBearerToken).toHaveBeenLastCalledWith("first-token");
+
+    session = authenticatedSession(DESKTOP_AUTH);
+    expect(await desktopTokenToConnect()).toBe("second-token");
+  });
+
+  it("connects with the token it has while the server does not answer", async () => {
+    const testApi = await installAuthApi({
+      session: () => {
+        throw new Error("server is down");
+      },
+    });
+    const getLocalEnvironmentBearerToken = vi.fn(async () => "first-token");
+    installTestBrowser("http://127.0.0.1:3773/").desktopBridge = {
+      getLocalEnvironmentBearerToken,
+    } as unknown as DesktopBridge;
+    const { desktopTokenToConnect } = await import("./environments/primary/auth");
+    await desktopTokenToConnect();
+    expect(await desktopTokenToConnect()).toBe("first-token");
+    expect(testApi.calls.session).toBe(1);
+    expect(getLocalEnvironmentBearerToken).not.toHaveBeenCalledWith("first-token");
+  });
+
+  it("never signs in or checks session when the local server is turned off", async () => {
+    const testApi = await installAuthApi({
+      session: () => unauthenticatedSession(DESKTOP_AUTH),
+    });
+    const getLocalEnvironmentBearerToken = vi.fn(async () => "first-token");
+    installTestBrowser("http://127.0.0.1:3773/").desktopBridge = {
+      getLocalEnvironmentEnabled: () => false,
+      getLocalEnvironmentBootstraps: () => [],
+      getLocalEnvironmentBearerToken,
+    } as unknown as DesktopBridge;
+    const { desktopTokenToConnect } = await import("./environments/primary/auth");
+
+    expect(await desktopTokenToConnect()).toBeNull();
+    expect(getLocalEnvironmentBearerToken).not.toHaveBeenCalled();
+    expect(testApi.calls.session).toBe(0);
+  });
+
+  it("never uses or refreshes a local desktop token when primary is not desktop-managed", async () => {
+    const testApi = await installAuthApi({
+      session: () => unauthenticatedSession(DESKTOP_AUTH),
+    });
+    const getLocalEnvironmentBearerToken = vi.fn(async () => "first-token");
+    installTestBrowser("https://remote.example/").desktopBridge = {
+      getLocalEnvironmentEnabled: () => true,
+      getLocalEnvironmentBootstraps: () => [],
+      getLocalEnvironmentBearerToken,
+    } as unknown as DesktopBridge;
+    const { desktopTokenToConnect } = await import("./environments/primary/auth");
+
+    expect(await desktopTokenToConnect()).toBeNull();
+    expect(getLocalEnvironmentBearerToken).not.toHaveBeenCalled();
+    expect(testApi.calls.session).toBe(0);
+  });
+
+  it("never re-signs in a non-desktop browser after sign-out", async () => {
+    const testApi = await installAuthApi({
+      session: () => unauthenticatedSession(DESKTOP_AUTH),
+    });
+    installTestBrowser("https://remote.example/");
+    const { desktopTokenToConnect } = await import("./environments/primary/auth");
+
+    expect(await desktopTokenToConnect()).toBeNull();
+    expect(testApi.calls.session).toBe(0);
+  });
+
   it("creates a pairing credential from the authenticated auth endpoint", async () => {
     const testApi = await installAuthApi({
       pairingCredential: (payload) =>

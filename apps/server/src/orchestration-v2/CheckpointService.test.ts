@@ -701,6 +701,44 @@ it.effect("reverting files keeps a copy of what was there, the user's own edits 
   }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
 );
 
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "a long project name still lets a failed rewind put back the user's edits",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const vcsProcess = yield* VcsProcess.VcsProcess;
+      const checkpoints = yield* CheckpointService.CheckpointServiceV2;
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-long-name-" });
+      const cwd = path.join(root, "a".repeat(250));
+      yield* fileSystem.makeDirectory(cwd);
+      yield* vcsProcess.run({
+        operation: "test.git",
+        command: "git",
+        cwd,
+        args: ["init"],
+        timeoutMs: 10_000,
+      });
+      const file = path.join(cwd, "notes.txt");
+      yield* fileSystem.writeFileString(file, "start");
+      const scope = baselineScope("long-name", cwd);
+      const checkpoint = yield* checkpoints.capture({
+        scope,
+        ordinalWithinScope: 1,
+        runId: scope.runId!,
+        nodeId: scope.nodeId!,
+        appRunOrdinal: 1,
+        capturedAt: scope.createdAt,
+      });
+      yield* fileSystem.writeFileString(file, "written by hand");
+      const putBack = yield* checkpoints.restore({ scope, checkpoint });
+      assert.equal(yield* fileSystem.readFileString(file), "start");
+      assert.isNotNull(putBack);
+      yield* putBack!;
+      assert.equal(yield* fileSystem.readFileString(file), "written by hand");
+    }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+);
+
 it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getuid?.() === 0)(
   "a file nobody can read does not cost the copy of the other files",
   () =>

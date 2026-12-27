@@ -58,10 +58,10 @@ function Probe(_props: { readonly view: PullRequestFilesViewedView }) {
   return null;
 }
 
-function Surface() {
+function Surface({ target = reference }: { target?: PullRequestRef }) {
   const view = usePullRequestFilesViewed({
     environmentId,
-    reference,
+    reference: target,
     enabled: true,
     paths,
     headSha,
@@ -111,6 +111,24 @@ afterEach(async () => {
   renderer = null;
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+it("sends a waiting tick to its own host when another host has the same repository and number", async () => {
+  const other = { ...reference, host: "other.example" };
+  act(() => view().setViewed("a.ts", true));
+  await act(async () =>
+    renderer!.update(
+      <StrictMode>
+        <Surface target={other} />
+      </StrictMode>,
+    ),
+  );
+  await act(async () => vi.advanceTimersByTimeAsync(500));
+  expect(setFilesViewed).toHaveBeenCalledExactlyOnceWith({
+    environmentId,
+    input: { ...reference, files: [{ path: "a.ts", viewed: true }] },
+  });
+  expect(view().viewedCount).toBe(0);
 });
 
 describe("a mark whose file was pushed to before the read that followed it", () => {

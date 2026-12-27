@@ -68,7 +68,6 @@ export const CARD_LIMITS = {
   imageAlt: 120,
   maxActions: 4,
   actionLabel: 24,
-  actionReply: 300,
   maxInputs: 6,
   inputId: 24,
   inputLabel: 40,
@@ -558,7 +557,7 @@ export function validateAndNormalizeCardInput(raw: unknown): CardValidationResul
       }
       actions.push({
         label: trimCardText(action.label, CARD_LIMITS.actionLabel),
-        reply: trimCardText(action.reply, CARD_LIMITS.actionReply),
+        reply: action.reply.trim(),
         style,
       });
     }
@@ -1012,12 +1011,16 @@ export function buildCardReplyContext(meta: CardReplyMetadata): OrchestrationMes
   const basePayload: Record<string, unknown> = {
     itemId: meta.itemId,
     kind: meta.kind,
-    ...(cleanLabel !== undefined ? { label: cleanLabel } : {}),
     ...(actionIndex !== undefined ? { actionIndex } : {}),
-    ...(meta.reply !== undefined ? { reply: meta.reply } : {}),
   };
-  const payload: Record<string, unknown> =
-    cleanValues !== undefined ? { ...basePayload, values: cleanValues } : basePayload;
+  // The reply itself travels as message text. If its copy won't fit in context, omit
+  // the button label too so an edit in the queue still shows the actual words sent.
+  const payload = {
+    ...basePayload,
+    ...(cleanLabel !== undefined ? { label: cleanLabel } : {}),
+    ...(meta.reply !== undefined ? { reply: meta.reply } : {}),
+    ...(cleanValues !== undefined ? { values: cleanValues } : {}),
+  };
   const safePayload =
     JSON.stringify(payload).length <= CARD_REPLY_PAYLOAD_MAX_BYTES ? payload : basePayload;
   const record: UnknownContextRecord = {

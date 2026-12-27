@@ -8,7 +8,7 @@ import {
 import { harnessMascotIdentity } from "@t3tools/shared/harnessThemes";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { harnessMascotAgentId } from "@t3tools/shared/harnessMascots";
-import { chatNeedsYou } from "@t3tools/client-runtime/state/chat-order";
+import { chatIsUnread, chatNeedsYou } from "@t3tools/client-runtime/state/chat-order";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { createFileRoute, useRouter } from "@tanstack/react-router";
@@ -18,8 +18,6 @@ import { useMemo, useState } from "react";
 import {
   belongsInSidebarSettledShelf,
   filterSidebarV2VisibleThreads,
-  hasUnseenCompletion,
-  resolveThreadLastVisitedAt,
 } from "../components/Sidebar.logic";
 import { NewChatBackdrop } from "../components/chat/NewChatDashboard";
 import { ThreadMutedMark } from "../components/ThreadMutedMark";
@@ -30,7 +28,8 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../components/ui/tooltip"
 import { SidebarInset } from "../components/ui/sidebar";
 import { WorkspacePageHeader } from "../components/WorkspacePageHeader";
 import { isElectron } from "../env";
-import { useNowMinute } from "../hooks/useNowMinute";
+import { useChatAttentionNow } from "../hooks/useChatAttentionNow";
+import { useUiMode } from "../hooks/useTheme";
 import { usePrivacyLabel } from "../hooks/usePrivacyMode";
 import { useClientSettings } from "../hooks/useSettings";
 import {
@@ -69,8 +68,9 @@ interface BoardEntry {
  */
 function BoardPage() {
   const router = useRouter();
-  const nowMinute = useNowMinute();
   const allThreads = useThreadShells();
+  const now = useChatAttentionNow(allThreads);
+  const [uiMode] = useUiMode();
   // Until every computer's chats have arrived, an empty board means "not loaded yet".
   const chatsLoaded = useAllEnvironmentShellsBootstrapped();
   const privateLabel = usePrivacyLabel();
@@ -88,7 +88,6 @@ function BoardPage() {
     [environments],
   );
   const { groups, hasSnoozed } = useMemo(() => {
-    const now = Date.parse(`${nowMinute}:00.000Z`);
     const preciseNow = new Date(now).toISOString();
     const visible = filterSidebarV2VisibleThreads(
       withoutWorkflowRunChats(allThreads, hiddenWorkflowChats),
@@ -110,12 +109,11 @@ function BoardPage() {
         continue;
       }
       const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
-      const lastVisitedAt = resolveThreadLastVisitedAt(thread.lastVisitedAt, lastVisitedById[key]);
       const box = presentSessionBoxCached(thread, {
         now,
         siblingShare,
         face: faces.get(thread.id),
-        unseen: hasUnseenCompletion({ ...thread, lastVisitedAt }),
+        unseen: chatIsUnread(thread, lastVisitedById[key], now, uiMode === "discord"),
       });
       const group: BoardGroup = belongsInSidebarSettledShelf(
         thread,
@@ -131,7 +129,7 @@ function BoardPage() {
     }
     for (const entries of Object.values(result)) entries.sort(compareSessionBoxes);
     return { groups: result, hasSnoozed };
-  }, [allThreads, hiddenWorkflowChats, lastVisitedById, nowMinute, serverConfigs]);
+  }, [allThreads, hiddenWorkflowChats, lastVisitedById, now, serverConfigs, uiMode]);
 
   const providerFor = (thread: EnvironmentThreadShell) => {
     const instanceId = thread.runtime?.providerInstanceId ?? thread.modelSelection.instanceId;

@@ -19,7 +19,7 @@ const mocks = vi.hoisted(() => ({
   readEnvironmentScope: vi.fn(() => true),
   setAnnotationSendEnabled: vi.fn(async (): Promise<void> => undefined),
   cancelPickElement: vi.fn(async () => undefined),
-  submittedUrl: null as ((url: string) => void) | null,
+  submittedUrl: null as ((url: string) => boolean) | null,
   openExternal: vi.fn(async (_url: string): Promise<void> => undefined),
   openInBrowser: null as (() => void) | null,
   openDownload: null as (() => void) | null,
@@ -286,7 +286,7 @@ vi.mock("./previewBridge", () => ({
 
 vi.mock("./PreviewChromeRow", () => ({
   PreviewChromeRow: (props: {
-    onSubmit: (url: string) => void;
+    onSubmit: (url: string) => boolean;
     onOpenInBrowser?: () => void;
     onPickElement?: () => void;
     pickActive?: boolean;
@@ -544,6 +544,24 @@ describe("PreviewView navigation", () => {
         threadId: "thread-1",
       },
       expected,
+    );
+  });
+
+  it("reports an invalid address without navigating or closing the edit", () => {
+    renderToStaticMarkup(
+      <PreviewView
+        threadRef={{
+          environmentId: EnvironmentId.make("environment-1"),
+          threadId: ThreadId.make("thread-1"),
+        }}
+        tabId="tab-1"
+        visible
+      />,
+    );
+    expect(mocks.submittedUrl?.("htps://river.example/data")).toBe(false);
+    expect(mocks.navigate).not.toHaveBeenCalled();
+    expect(toastManager.add).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "error", description: expect.stringContaining("htps:") }),
     );
   });
 

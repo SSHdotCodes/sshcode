@@ -9,7 +9,6 @@ import { vi } from "vite-plus/test";
 
 import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
 import type { MuseSdkHost } from "./sdk.ts";
-import { COMPACT_SLASH_COMMAND } from "@t3tools/provider-core/server/snapshotProbe";
 import { checkMuseProviderStatus } from "./status.ts";
 
 const settings = Schema.decodeSync(MuseSettings);
@@ -111,7 +110,7 @@ it.layer(NodeServices.layer)("Muse status", (it) => {
         );
         expect(snapshot.status).toBe("ready");
         expect(snapshot.message).toBeUndefined();
-        expect(snapshot.slashCommands).toEqual([COMPACT_SLASH_COMMAND]);
+        expect(snapshot.slashCommands.map((command) => command.name)).toEqual(["compact", "goal"]);
         expect(snapshot.auth).toEqual({ status: "unknown" });
         expect(snapshot.version).toBe("1.0.3-R2198.1");
         expect(snapshot.models.map((model) => model.slug)).toEqual([

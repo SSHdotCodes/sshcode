@@ -1376,6 +1376,144 @@ describe("EnvironmentThreads", () => {
       }),
   );
 
+  it.effect("stops a missing jump at the preview and keeps the cursor for ordinary scrolling", () =>
+    Effect.gen(function* () {
+      const requests: Array<string | null> = [];
+      const harness = yield* makeHarness({
+        historyHttpClient: HttpClient.make((request, url) => {
+          const target = url.searchParams.get("throughEntryId");
+          requests.push(url.searchParams.get("view"));
+          expect(url.searchParams.get("cursor")).toBe("prior");
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              target === "gone"
+                ? Response.json(
+                    {
+                      _tag: "EnvironmentResourceNotFoundError",
+                      code: "not_found",
+                      reason: "history_target_not_found",
+                      traceId: "deleted",
+                    },
+                    { status: 404 },
+                  )
+                : Response.json({
+                    snapshotSequence: 14,
+                    items: [],
+                    nextCursor: null,
+                    hasMoreHistory: false,
+                  }),
+            ),
+          );
+        }),
+      });
+      yield* Queue.offer(harness.inputs, {
+        ...snapshot(BASE_PROJECTION, 14),
+        historyCursor: "prior",
+        hasMoreHistory: true,
+        latestLocalTurnOrdinal: 47,
+      });
+      yield* awaitThreadState(harness.observed, (state) => state.history.historyCursor === "prior");
+      expect(yield* harness.loadEarlier("gone")).toEqual({
+        _tag: "error",
+        message: "That message is no longer here",
+      });
+      expect(requests).toEqual(["conversation"]);
+      expect((yield* SubscriptionRef.get(harness.threadState)).history).toMatchObject({
+        historyCursor: "prior",
+        hasMoreHistory: true,
+        loading: false,
+        error: null,
+        unavailableEntryId: "gone",
+      });
+      expect(yield* harness.loadEarlier()).toEqual({ _tag: "loaded" });
+      expect(requests).toEqual(["conversation", null]);
+      expect((yield* SubscriptionRef.get(harness.threadState)).history.hasMoreHistory).toBe(false);
+    }),
+  );
+
+  it.effect(
+    "skips merging the intermediate conversation preview when a targeted jump has not reached its target yet",
+    () =>
+      Effect.gen(function* () {
+        const common = {
+          threadId: THREAD_ID,
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          status: "completed",
+          title: null,
+          startedAt: "2026-06-20T00:00:00.000Z",
+          completedAt: "2026-06-20T00:00:00.000Z",
+          updatedAt: "2026-06-20T00:00:00.000Z",
+        };
+        const intermediateMessage = {
+          ...common,
+          id: "item:mid-message",
+          ordinal: 10,
+          type: "assistant_message",
+          messageId: "message:mid",
+          text: "Intermediate page",
+          streaming: false,
+        };
+        const projected = {
+          position: 0,
+          visibility: "local",
+          sourceThreadId: THREAD_ID,
+          sourceItemId: intermediateMessage.id,
+          item: intermediateMessage,
+        };
+        const fullStarted = yield* Deferred.make<void>();
+        const releaseFull = yield* Deferred.make<void>();
+        const harness = yield* makeHarness({
+          historyHttpClient: HttpClient.make((request, url) =>
+            Effect.gen(function* () {
+              const conversationOnly = url.searchParams.get("view") === "conversation";
+              if (!conversationOnly) {
+                yield* Deferred.succeed(fullStarted, undefined);
+                yield* Deferred.await(releaseFull);
+              }
+              return HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  snapshotSequence: 14,
+                  items: [projected],
+                  nextCursor: "earlier-cursor",
+                  hasMoreHistory: true,
+                }),
+              );
+            }),
+          ),
+        });
+        yield* Queue.offer(harness.inputs, {
+          ...snapshot(BASE_PROJECTION, 14),
+          historyCursor: "start-cursor",
+          hasMoreHistory: true,
+          latestLocalTurnOrdinal: 47,
+        });
+        yield* awaitThreadState(
+          harness.observed,
+          (state) => state.history.historyCursor === "start-cursor",
+        );
+        const loading = yield* harness.loadEarlier("message:much-older").pipe(Effect.forkScoped);
+        yield* Deferred.await(fullStarted);
+        const duringLoad = yield* SubscriptionRef.get(harness.threadState);
+        // Since the target message is not in this intermediate page, do not pay for an extra merge.
+        expect(Option.getOrThrow(duringLoad.data).visibleTurnItems).toEqual(
+          BASE_PROJECTION.visibleTurnItems,
+        );
+        yield* Deferred.succeed(releaseFull, undefined);
+        expect(yield* Fiber.join(loading)).toEqual({ _tag: "loaded" });
+        const afterLoad = yield* SubscriptionRef.get(harness.threadState);
+        expect(
+          Option.getOrThrow(afterLoad.data).visibleTurnItems.map((row) => row.sourceItemId),
+        ).toEqual([intermediateMessage.id]);
+      }),
+  );
+
   it.effect("keeps what an older row became while its page was still loading", () =>
     Effect.gen(function* () {
       const at = "2026-06-20T00:00:00.000Z";

@@ -114,6 +114,17 @@ it.live("removes the snapshots of chats deleted a week ago and nobody else's", (
   }).pipe(Effect.scoped, Effect.provide(layerTest)),
 );
 
+it.live("pruning a symbolic checkpoint never deletes another chat's snapshot", () =>
+  Effect.gen(function* () {
+    const { run, chat, checkpoints } = yield* repository;
+    const expired = yield* chat("gone", { deletedDaysAgo: 8 });
+    const live = yield* chat("live");
+    yield* run(["symbolic-ref", expired[0]!, live[0]!]);
+    yield* cleanGitLeftovers;
+    expect(yield* checkpoints).toEqual(new Set(live));
+  }).pipe(Effect.scoped, Effect.provide(layerTest)),
+);
+
 it.live("removes old copies from before a rewind and old checked merges", () =>
   Effect.gen(function* () {
     const { run, checkpoints } = yield* repository;

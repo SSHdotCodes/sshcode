@@ -6,14 +6,12 @@ import * as Crypto from "effect/Crypto";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/http/HttpClient";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { museUsageReader } from "./usage.ts";
 import { makeMuseTextGeneration } from "./textGeneration.ts";

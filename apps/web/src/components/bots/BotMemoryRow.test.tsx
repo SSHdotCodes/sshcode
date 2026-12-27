@@ -37,6 +37,25 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("saving an untouched note after a remote edit shows the newer note", async () => {
+  await act(async () => host.querySelector<HTMLButtonElement>("[aria-label^=Edit]")!.click());
+  await act(async () =>
+    root.render(
+      <BotMemoryRow
+        environmentId={EnvironmentId.make("local")}
+        bot={{ id: "bot", name: "Bot" } as Bot}
+        entry={{ id: "note", at: "2026-12-25", text: "Newer note" }}
+        canEdit
+      />,
+    ),
+  );
+  await act(async () =>
+    [...host.querySelectorAll("button")].find((button) => button.textContent === "Save")!.click(),
+  );
+  expect(run).not.toHaveBeenCalled();
+  expect(host.textContent).toContain("Newer note");
+});
+
 it("saves or drops a note only on a key that is not part of composing a word", async () => {
   await act(async () => host.querySelector<HTMLButtonElement>("[aria-label^=Edit]")!.click());
   const box = () => host.querySelector("textarea");

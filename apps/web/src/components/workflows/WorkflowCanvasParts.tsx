@@ -164,9 +164,8 @@ export function AgentBadges({ node }: { readonly node: WorkflowAgentNode }) {
   );
 }
 
-/** Classes that stop React Flow dragging, panning or zooming from inside a node. */
+/** Classes that stop React Flow panning or zooming from inside a node. */
 export const FLOW_CLASS_HOOKS = {
-  noDragClassName: styles.noDrag ?? "nodrag",
   noPanClassName: styles.noPan ?? "nopan",
   noWheelClassName: styles.noWheel ?? "nowheel",
 } as const;

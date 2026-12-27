@@ -166,6 +166,41 @@ describe("tool text output formatting", () => {
       expect(turnItemOutputText(textItem(text))).toBe(JSON.stringify(JSON.parse(text), null, 2));
     },
   );
+
+  it("shows the lines of a structured Claude file read, including past 2,000 lines, not its JSON", () => {
+    const filePath = "/repo/src/main.ts";
+    const content = Array.from({ length: 2_001 }, (_, index) => `line ${index + 1}`).join("\n");
+    const item = {
+      ...screenshot,
+      toolName: "Read",
+      input: { file_path: filePath },
+      output: { type: "text", file: { filePath, content, startLine: 1, numLines: 2_001 } },
+    };
+    expect(turnItemOutputText(item)).toBe(content);
+  });
+
+  it("shows the content of Grok and flat structured file reads instead of raw JSON", () => {
+    const grokItem = {
+      ...screenshot,
+      toolName: "read_file",
+      output: { file: { absolute_path: "/repo/a.ts", raw_output: "const x = 1;\n", offset: 1 } },
+    };
+    expect(turnItemOutputText(grokItem)).toBe("const x = 1;");
+
+    const cursorItem = {
+      ...screenshot,
+      toolName: "read_file",
+      output: { content: "alpha\nbeta\n", totalLines: 2, fileSize: 11 },
+    };
+    expect(turnItemOutputText(cursorItem)).toBe("alpha\nbeta");
+
+    const emptyClaudeItem = {
+      ...screenshot,
+      toolName: "Read",
+      output: { type: "text", file: { filePath: "/repo/empty.ts", content: "", numLines: 0 } },
+    };
+    expect(turnItemOutputText(emptyClaudeItem)).toBeNull();
+  });
 });
 
 describe("ACP tool call content output", () => {

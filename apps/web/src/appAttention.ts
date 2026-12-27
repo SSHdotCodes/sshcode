@@ -40,6 +40,14 @@ function watchInput(): () => void {
   };
 }
 
+/** A webview stays the active element when a different window comes to the front. */
+export function appWindowHasFocus(): boolean {
+  return (
+    document.visibilityState === "visible" &&
+    (window.desktopBridge?.windowFocus?.get() ?? document.hasFocus())
+  );
+}
+
 /**
  * Whether anyone can be watching the window. Decorative motion (working shimmers, badge
  * dabs, mascot sprites) runs only while it is visible, focused and used now and then: an
@@ -50,7 +58,10 @@ export function appHasAttention(): boolean {
   if (document.hidden) return false;
   if (document.hasFocus()) return !leftAlone;
   // The in-app browser's <webview> takes focus from this document; it is still our window.
-  return document.activeElement?.tagName === "WEBVIEW";
+  return (
+    document.activeElement?.tagName === "WEBVIEW" &&
+    (window.desktopBridge?.windowFocus?.get() ?? true)
+  );
 }
 
 export function subscribeAppAttention(listener: () => void): () => void {
@@ -58,7 +69,10 @@ export function subscribeAppAttention(listener: () => void): () => void {
   window.addEventListener("blur", listener);
   document.addEventListener("visibilitychange", listener);
   aloneListeners.add(listener);
+  // While the browser panel has the focus, only the app's own window tells that it left the front.
+  const stopNative = window.desktopBridge?.windowFocus?.subscribe(listener);
   return () => {
+    stopNative?.();
     window.removeEventListener("focus", listener);
     window.removeEventListener("blur", listener);
     document.removeEventListener("visibilitychange", listener);

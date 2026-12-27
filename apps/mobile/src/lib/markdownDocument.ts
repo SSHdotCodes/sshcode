@@ -413,6 +413,11 @@ export function markdownWithMermaidDiagrams<Diagram>(
   return { markdown, diagrams };
 }
 
+/** Positions refer to the original text, before any HTML is rewritten. */
+export function parseMarkdownSource(markdown: string): Root {
+  return parser.parse(markdown);
+}
+
 export function parseMarkdownDocument(markdown: string): Root {
-  return parser.parse(markdownWithHtml(markdown));
+  return parseMarkdownSource(markdownWithHtml(markdown));
 }

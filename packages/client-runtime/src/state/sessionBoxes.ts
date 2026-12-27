@@ -579,8 +579,9 @@ export function sessionBoxFacesFor(
   return lastFaces.faces;
 }
 
-// One cache per size: the sidebar's small boxes and the Board's big ones show at once.
-const presented = {
+// The sidebar and Board show both sizes at once. Text-only menus and headers that
+// skip face assignment must not evict the corresponding boxes with assigned faces.
+const presentationCaches = () => ({
   compact: new WeakMap<
     EnvironmentThreadShell,
     { readonly context: SessionBoxContext; readonly box: SessionBoxPresentation }
@@ -589,7 +590,9 @@ const presented = {
     EnvironmentThreadShell,
     { readonly context: SessionBoxContext; readonly box: SessionBoxPresentation }
   >(),
-};
+});
+const withAssignedFace = presentationCaches();
+const withoutAssignedFace = presentationCaches();
 
 /**
  * `presentSessionBox`, returning the same object while the thread and its context are
@@ -599,6 +602,7 @@ export function presentSessionBoxCached(
   thread: EnvironmentThreadShell,
   context: SessionBoxContext,
 ): SessionBoxPresentation {
+  const presented = context.face === undefined ? withoutAssignedFace : withAssignedFace;
   const cache = context.compact ? presented.compact : presented.full;
   const cached = cache.get(thread);
   if (

@@ -9,6 +9,69 @@ export function parseTimeOfDay(value: string): { hour: number; minute: number } 
   return { hour: Number(match[1]), minute: Number(match[2]) };
 }
 
+type Interval = Extract<ScheduledTaskSchedule, { type: "interval" }>;
+
+/** An overnight window belongs to the weekday it opens on, even after midnight. */
+export function allowsIntervalRun(schedule: Interval, at: DateTime.DateTime): boolean {
+  if (!schedule.hours && !schedule.weekdays?.length) return true;
+  const { hour, minute, weekDay } = DateTime.toParts(at);
+  let day = weekDay;
+  if (schedule.hours) {
+    // The wire format pads both hours, so wall times compare in order.
+    const time = `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+    const start = schedule.hours.slice(0, 5);
+    const end = schedule.hours.slice(6);
+    if (start < end) {
+      if (time < start || time >= end) return false;
+    } else if (time < end) {
+      day = (day + 6) % 7;
+    } else if (time < start) return false;
+  }
+  return !schedule.weekdays?.length || schedule.weekdays.includes(day);
+}
+
+/** The first minute on the new clock, when the offset changes before the next opening. */
+function clockChange(from: DateTime.Zoned, until: DateTime.Zoned) {
+  const offset = DateTime.zonedOffset(from);
+  let low = Math.floor(DateTime.toEpochMillis(from) / MINUTE_MS);
+  let high = Math.floor(DateTime.toEpochMillis(until) / MINUTE_MS);
+  const at = (minute: number) =>
+    DateTime.makeZonedUnsafe(minute * MINUTE_MS, { timeZone: from.zone });
+  while (high - low > 1) {
+    const mid = Math.floor((low + high) / 2);
+    if (DateTime.zonedOffset(at(mid)) === offset) low = mid;
+    else high = mid;
+  }
+  return at(high);
+}
+
+function nextAllowedInterval(
+  schedule: Interval,
+  slot: DateTime.DateTime,
+): DateTime.DateTime | null {
+  if (allowsIntervalRun(schedule, slot)) return slot;
+  const start = parseTimeOfDay(schedule.hours?.slice(0, 5) ?? "00:00");
+  if (!start) return null;
+  // Search at the current offset so a repeated hour stays on the correct side of the change.
+  const local = DateTime.isZoned(slot)
+    ? DateTime.setZoneOffset(slot, DateTime.zonedOffset(slot))
+    : slot;
+  for (let offset = 0; offset <= 7; offset++) {
+    const opening = DateTime.setParts(DateTime.add(local, { days: offset }), {
+      ...start,
+      second: 0,
+      millisecond: 0,
+    });
+    if (!DateTime.isGreaterThan(opening, slot) || !allowsIntervalRun(schedule, opening)) continue;
+    if (!DateTime.isZoned(slot)) return opening;
+    const actual = DateTime.setZone(opening, slot.zone);
+    if (DateTime.zonedOffset(actual) === DateTime.zonedOffset(slot)) return actual;
+    // A jump can land inside a window, skip it completely or reopen one that just closed.
+    return nextAllowedInterval(schedule, clockChange(slot, actual));
+  }
+  return null;
+}
+
 export function nextScheduledRunAt(
   schedule: ScheduledTaskSchedule,
   from: DateTime.DateTime,
@@ -20,13 +83,14 @@ export function nextScheduledRunAt(
     // Persisted rows created before the one-minute floor remain readable, but
     // they must not retain their old high-frequency execution rate.
     const interval = Math.max(schedule.everyMs, MIN_SCHEDULED_TASK_INTERVAL_MS);
-    if (intervalDueAt === undefined) return DateTime.add(from, { milliseconds: interval });
-    // Skip elapsed slots after a late poll or restart, keeping the original cadence.
-    const elapsed = DateTime.toEpochMillis(from) - DateTime.toEpochMillis(intervalDueAt);
-    // A slot further off than one interval was set before the computer's clock went back.
-    if (elapsed < -interval) return DateTime.add(from, { milliseconds: interval });
-    if (elapsed < 0) return intervalDueAt;
-    return DateTime.add(from, { milliseconds: interval - (elapsed % interval) });
+    // Keep the cadence through late polls. A more distant slot predates
+    // a clock correction or lies across a closed window.
+    const elapsed = intervalDueAt
+      ? DateTime.toEpochMillis(from) - DateTime.toEpochMillis(intervalDueAt)
+      : 0;
+    const delay =
+      elapsed < -interval ? interval : elapsed < 0 ? -elapsed : interval - (elapsed % interval);
+    return nextAllowedInterval(schedule, DateTime.add(from, { milliseconds: delay }));
   }
 
   const time = parseTimeOfDay(schedule.timeOfDay);
@@ -74,6 +138,10 @@ export function runAtAfterZoneChange(
   dueAt: DateTime.DateTime,
   now: DateTime.Zoned,
 ): DateTime.DateTime | null {
+  if (schedule.type === "interval" && DateTime.isGreaterThan(dueAt, now)) {
+    const here = DateTime.setZone(dueAt, now.zone);
+    return allowsIntervalRun(schedule, here) ? null : nextAllowedInterval(schedule, here);
+  }
   if (schedule.type !== "fixed_time") return null;
   const here = DateTime.setZone(dueAt, now.zone);
   let next = nextScheduledRunAt(schedule, DateTime.subtract(here, { hours: 12 }));
@@ -102,7 +170,12 @@ export function isSameSchedule(a: ScheduledTaskSchedule, b: ScheduledTaskSchedul
     return b.type === "once" && Date.parse(a.runAt) === Date.parse(b.runAt);
   }
   if (a.type === "interval") {
-    return b.type === "interval" && a.everyMs === b.everyMs;
+    return (
+      b.type === "interval" &&
+      a.everyMs === b.everyMs &&
+      (a.hours ?? null) === (b.hours ?? null) &&
+      weekdayKey(a.weekdays) === weekdayKey(b.weekdays)
+    );
   }
   // Webhook tasks never have a next run, whatever their signature settings.
   if (a.type === "webhook") return b.type === "webhook";
@@ -131,7 +204,7 @@ export function repeatsWithinADay(schedule: ScheduledTaskSchedule): boolean {
  * jitter and short sleeps, while a server booted hours after the slot skips
  * to the next occurrence instead of firing stale work at a random time.
  */
-const MISSED_FIXED_TIME_GRACE_MS = 10 * MINUTE_MS;
+export const MISSED_FIXED_TIME_GRACE_MS = 10 * MINUTE_MS;
 
 /**
  * True when a due fixed-time run was missed by more than the grace window and
@@ -144,27 +217,7 @@ export function isMissedFixedTimeRun(
   dueAt: DateTime.DateTime,
   now: DateTime.DateTime,
 ): boolean {
-  if (schedule.type !== "fixed_time") return false;
+  // A single stored due time names the catch-up. Its successor is calculated from now.
+  if (schedule.type !== "fixed_time" || schedule.runMissed) return false;
   return DateTime.toEpochMillis(now) - DateTime.toEpochMillis(dueAt) > MISSED_FIXED_TIME_GRACE_MS;
-}
-
-function describeSchedule(schedule: ScheduledTaskSchedule): string {
-  if (schedule.type === "webhook") return "On webhook";
-  if (schedule.type === "once") return `Once at ${schedule.runAt}`;
-  if (schedule.type === "interval") {
-    const minutes = schedule.everyMs / MINUTE_MS;
-    if (Number.isInteger(minutes)) {
-      return `Every ${minutes === 1 ? "minute" : `${minutes} minutes`}`;
-    }
-    return `Every ${Math.round(schedule.everyMs / 1000)} seconds`;
-  }
-
-  const weekdayCount = schedule.weekdays?.length ?? 0;
-  const days =
-    weekdayCount === 0
-      ? "day"
-      : weekdayCount === 5 && schedule.weekdays?.every((day) => day >= 1 && day <= 5)
-        ? "weekday"
-        : "selected day";
-  return `At ${schedule.timeOfDay} every ${days}`;
 }

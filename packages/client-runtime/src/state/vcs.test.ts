@@ -824,7 +824,16 @@ describe("shared VCS status streams", () => {
           expect(
             yield* waitForStatus(localAtom, (value) => value.refName === "feature/full"),
           ).toMatchObject({ refName: "feature/full", aheadCount: 3 });
-          expect(subscriptions).toEqual([{ cwd: "/repo", includeRemote: false }, { cwd: "/repo" }]);
+          const changes = vcsGitChangesAtom({ environmentId: TARGET.environmentId, cwd: "/repo" });
+          const beforeSave = registry.get(fullAtom);
+          yield* Queue.offer(fullEvents, { _tag: "filesSaved" });
+          yield* settle;
+          expect(registry.get(changes)).toBe(1);
+          expect(registry.get(fullAtom)).toBe(beforeSave);
+          expect(subscriptions).toEqual([
+            { cwd: "/repo", includeRemote: false },
+            { cwd: "/repo", includeFileSaves: true },
+          ]);
           expect(liveStreams).toBe(1);
           expect(maxLiveStreams).toBe(1);
 
@@ -852,7 +861,7 @@ describe("shared VCS status streams", () => {
           ).toMatchObject({ refName: "feature/local-only", aheadCount: 0 });
           expect(subscriptions).toEqual([
             { cwd: "/repo", includeRemote: false },
-            { cwd: "/repo" },
+            { cwd: "/repo", includeFileSaves: true },
             { cwd: "/repo", includeRemote: false },
           ]);
           expect(liveStreams).toBe(1);
@@ -877,9 +886,9 @@ describe("shared VCS status streams", () => {
           );
           expect(subscriptions).toEqual([
             { cwd: "/repo", includeRemote: false },
-            { cwd: "/repo" },
+            { cwd: "/repo", includeFileSaves: true },
             { cwd: "/repo", includeRemote: false },
-            { cwd: "/repo" },
+            { cwd: "/repo", includeFileSaves: true },
           ]);
           expect(liveStreams).toBe(1);
           expect(maxLiveStreams).toBe(1);

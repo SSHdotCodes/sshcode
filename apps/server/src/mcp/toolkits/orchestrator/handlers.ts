@@ -18,7 +18,6 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { routerActive } from "@t3tools/provider-core/server/orchestrationInstructions";
-import { autoUnlessNamed } from "../../../modelRouting/AutoModel.ts";
 import * as RemoteLinkService from "../../../orchestration-v2/RemoteLinkService.ts";
 import {
   formatLinkFileResult,
@@ -336,18 +335,18 @@ const handlers = {
         : agentUsageLimits(result);
     }),
   ),
-  delegate_task: McpToolAccess.actsAsCaller(({ grades, ...input }) =>
+  delegate_task: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      const objection = routerActive() ? yield* service.autoObjection(scope, input) : undefined;
-      if (objection !== undefined)
-        return yield* new OrchestratorMcpFailure({ code: "invalid_request", message: objection });
-      const feedback = yield* service.gradeTasks(scope, grades);
-      const started = yield* service.delegateTask(scope, autoUnlessNamed(routerActive(), input));
-      if (routerActive()) yield* service.noteOverruledAuto(scope, input, started.taskId);
+      const { started, feedback } = yield* OrchestratorMcpService.delegateAsLead(
+        service,
+        scope,
+        input,
+        routerActive(),
+      );
       const result = yield* withBoardCompletion(scope, compactDelegateTaskResult(started));
-      return feedback.skipped.length ? { ...result, grades: feedback } : result;
+      return feedback?.skipped.length ? { ...result, grades: feedback } : result;
     }),
   ),
   council: McpToolAccess.actsAsCaller((input) =>

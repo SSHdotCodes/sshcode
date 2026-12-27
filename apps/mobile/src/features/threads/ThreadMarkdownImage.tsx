@@ -12,7 +12,7 @@ import {
 } from "react";
 import { environmentFetch } from "../../lib/environmentFetch";
 import { parse, SvgAst, type JsxAST } from "react-native-svg";
-import { ActivityIndicator, Pressable, StyleSheet, View, type ViewStyle } from "react-native";
+import { Pressable, StyleSheet, View, type ViewStyle } from "react-native";
 
 import { AppActivityIndicator } from "../../components/AppActivityIndicator";
 import { useFilePreviewGallery } from "../../components/FilePreviewGallery";

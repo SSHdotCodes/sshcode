@@ -780,16 +780,19 @@ export const make = Effect.gen(function* () {
           // WSL child gets hard-killed by the OS instead of receiving
           // SIGTERM + grace. Stops run concurrently within one budget.
           const instances = yield* pool.list;
+          // Project file saves still need the local server.
+          const saveWindows = flushWindowStorage.pipe(
+            Effect.provideService(ElectronWindow.ElectronWindow, electronWindow),
+          );
+          if (instances.length > 0) yield* saveWindows;
           yield* Effect.forEach(
             instances,
             (instance) => instance.stop({ timeout: DesktopBackendManager.BACKEND_STOP_TIMEOUT }),
             { concurrency: "unbounded" },
           );
           yield* desktopWindow.flushMainWindowBounds;
-          // The updater's own quit on Windows and Linux closes the windows without asking them.
-          yield* flushWindowStorage.pipe(
-            Effect.provideService(ElectronWindow.ElectronWindow, electronWindow),
-          );
+          // A draft can change while the servers stop. The updater may close windows without asking.
+          yield* saveWindows;
           yield* electronUpdater.quitAndInstall({
             isSilent: true,
             isForceRunAfter: true,

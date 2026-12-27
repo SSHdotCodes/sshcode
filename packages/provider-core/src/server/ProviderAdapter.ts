@@ -210,6 +210,8 @@ export const ProviderAdapterV2Event = Schema.Union([
      * (Antigravity after a backgrounded command): another run may follow on its own.
      */
     continuationExpected: Schema.optional(Schema.Literal(true)),
+    /** The wake did no work. Withdraw only its placeholder in the chat. */
+    emptyWakeMessageId: Schema.optional(MessageId),
     failure: Schema.Null,
     threadDisposition: Schema.Literals(["reusable", "broken"]),
     retainedRuntimeRequestIds: Schema.optional(Schema.Array(RuntimeRequestId)),
@@ -801,6 +803,11 @@ export interface ProviderAdapterV2SessionRuntime {
    * here so the session manager defers idle release while it is pending.
    */
   readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
+  /**
+   * Whether the process holds hooks of a skill, which a resume does not restore. Only idle
+   * release waits for them: they are not work, so a thread can still settle or detach.
+   */
+  readonly holdsSkillHooks?: Effect.Effect<boolean>;
   /** An idle-only hold; never consulted by model changes or root-run stop gates. */
   readonly keepWarmHoldUntil?: Effect.Effect<number | null>;
   readonly cancelKeepWarm?: Effect.Effect<void>;
@@ -823,6 +830,14 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly hasPendingBackgroundWorkForThread?: (
     providerThread: OrchestrationV2ProviderThread,
   ) => Effect.Effect<boolean>;
+  /**
+   * The subagents of a chat a shared program still has loaded, with the tools they started with:
+   * it keeps them for a later turn to ask again, also after the chat's own thread is unloaded.
+   * Absent when they end with that thread.
+   */
+  readonly loadedSubagents?: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<OrchestrationV2ProviderThread>, ProviderAdapterV2Error>;
   /**
    * Set when the session's background tasks and tool calls end with its process.
    * Releasing the session clears its roster and interrupts open calls.
@@ -878,6 +893,18 @@ export interface ProviderAdapterV2SessionRuntime {
     /** While another program holds the session, go on in a full copy of it, under a new id. */
     readonly copyWhenHeld?: boolean;
   }) => Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapterV2Error>;
+  /**
+   * How a native subagent's first run since `startedAt` ended, waiting for it if it still runs.
+   * Undefined if the session itself tracks the subagent, is already asked, unloads `providerThread`,
+   * or gets only errors for minutes.
+   */
+  readonly subagentOutcome?: (input: {
+    /** The loaded parent thread. */
+    readonly providerThread: OrchestrationV2ProviderThread;
+    readonly subagentId: OrchestrationV2Subagent["id"];
+    readonly nativeThreadId: string;
+    readonly startedAt: NonNullable<OrchestrationV2Subagent["startedAt"]>;
+  }) => Effect.Effect<ProviderAdapterV2SubagentOutcome | undefined, ProviderAdapterV2Error>;
   /** Lowercase slash command names advertised for this native session. */
   readonly advertisedCommandNames?: (nativeThreadId: string) => ReadonlySet<string> | undefined;
   /** False means the native protocol explicitly does not support history injection. */
@@ -975,6 +1002,8 @@ export interface ProviderAdapterV2SessionRuntime {
    * full native context.
    */
   readonly canResumeAfterRelease?: boolean;
+  /** The scope this session's own agent process runs in now (`AgentScope.wrap`). */
+  readonly scopeUnit?: Effect.Effect<string | undefined>;
   readonly respondToRuntimeRequest: (
     input: ProviderAdapterV2RuntimeRequestResponseInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;

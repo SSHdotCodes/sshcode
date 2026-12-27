@@ -85,6 +85,8 @@ const WAYLAND_COLOR_MANAGER_FEATURE = "WaylandWpColorManagerV1";
 // Electron 44 leaves the signal behind a WebAssembly trap unhandled on Linux, which kills the page
 // (electron/electron#56025, fixed in 46). Without this feature V8 checks bounds in code instead.
 const WASM_TRAP_HANDLER_FEATURE = "WebAssemblyTrapHandler";
+// Voice input would otherwise lower the system microphone volume and leave it lowered.
+const INPUT_VOLUME_FEATURE = "WebRtcAllowInputVolumeAdjustment";
 
 // Chromium feature entries look like `*Name<Trial.Group:param/value`.
 const featureListNames = (value: string | null): ReadonlyArray<string> =>
@@ -137,11 +139,13 @@ const hasBrokenColorManager = (readHyprctlVersionJson: () => string): boolean =>
  * or null to leave the command line alone. `ozonePlatform` is the resolved
  * `--ozone-platform` value; Electron fills it in before app code runs.
  *
- * The WebAssembly trap handler is always off. Color management stays on unless
- * `hyprctl version -j` identifies a stock Hyprland release known to kill the native
- * Wayland connection right after the first window opens.
+ * WebRTC input volume adjustment is always off so voice input does not lower the
+ * system microphone level. On Linux, the WebAssembly trap handler is also off, and
+ * color management stays on unless `hyprctl version -j` identifies a stock Hyprland
+ * release known to kill the native Wayland connection right after the first window opens.
  */
-export function resolveLinuxDisableFeaturesSwitch(input: {
+export function resolveDisableFeaturesSwitch(input: {
+  readonly platform: NodeJS.Platform;
   readonly env: NodeJS.ProcessEnv;
   readonly ozonePlatform: string | null;
   readonly enableFeatures: string | null;
@@ -154,14 +158,17 @@ export function resolveLinuxDisableFeaturesSwitch(input: {
     ...featureListNames(input.disableFeatures),
   ]);
   const additions: Array<string> = [];
-  if (!chosen.has(WASM_TRAP_HANDLER_FEATURE)) additions.push(WASM_TRAP_HANDLER_FEATURE);
-  if (
-    input.ozonePlatform === "wayland" &&
-    isHyprlandSession(input.env) &&
-    !chosen.has(WAYLAND_COLOR_MANAGER_FEATURE) &&
-    hasBrokenColorManager(input.readHyprctlVersionJson)
-  ) {
-    additions.push(WAYLAND_COLOR_MANAGER_FEATURE);
+  if (!chosen.has(INPUT_VOLUME_FEATURE)) additions.push(INPUT_VOLUME_FEATURE);
+  if (input.platform === "linux") {
+    if (!chosen.has(WASM_TRAP_HANDLER_FEATURE)) additions.push(WASM_TRAP_HANDLER_FEATURE);
+    if (
+      input.ozonePlatform === "wayland" &&
+      isHyprlandSession(input.env) &&
+      !chosen.has(WAYLAND_COLOR_MANAGER_FEATURE) &&
+      hasBrokenColorManager(input.readHyprctlVersionJson)
+    ) {
+      additions.push(WAYLAND_COLOR_MANAGER_FEATURE);
+    }
   }
   if (additions.length === 0) return null;
   return [...(input.disableFeatures === null ? [] : [input.disableFeatures]), ...additions].join(

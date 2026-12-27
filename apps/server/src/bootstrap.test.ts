@@ -246,7 +246,7 @@ it.layer(NodeServices.layer)("readBootstrapEnvelope", (it) => {
 
         yield* Effect.sync(() => NodeChildProcess.execFileSync("mkfifo", [fifoPath]));
 
-        const _writer = yield* Effect.acquireRelease(
+        yield* Effect.acquireRelease(
           Effect.sync(() =>
             NodeChildProcess.spawn("sh", ["-c", 'exec 3>"$1"; sleep 60', "sh", fifoPath], {
               stdio: ["ignore", "ignore", "ignore"],

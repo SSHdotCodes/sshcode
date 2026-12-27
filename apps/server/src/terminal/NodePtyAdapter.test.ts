@@ -192,6 +192,19 @@ it.effect.each(["win32", "linux", "darwin"] as const)(
     }).pipe(Effect.provide(layerTestFor(platform))),
 );
 
+it.effect("does not send a delayed kill to the PID of an exited terminal", () =>
+  Effect.gen(function* () {
+    const nativeProcess = makeNativeProcess(4194300);
+    spawn.mockReturnValueOnce(nativeProcess);
+    const adapter = yield* PtyAdapter.PtyAdapter;
+    const terminal = yield* adapter.spawn(spawnInput);
+    terminal.kill("SIGHUP");
+    nativeProcess.events.emit("exit", { exitCode: 0 });
+    terminal.kill("SIGKILL");
+    assert.deepEqual(nativeProcess.kill.mock.calls, [["SIGHUP"]]);
+  }).pipe(Effect.provide(layerTestFor("darwin"))),
+);
+
 it.effect("spawns through the public adapter with the provided host references", () =>
   Effect.gen(function* () {
     spawn.mockClear();

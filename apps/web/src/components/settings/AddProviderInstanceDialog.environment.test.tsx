@@ -184,6 +184,25 @@ describe("AddProviderInstanceDialog environment routing", () => {
     });
   });
 
+  it("does not add an account while a field holds a text that was refused", async () => {
+    let dialog = prepareInstance();
+    const form = () =>
+      visitElements(dialog, (entry) => typeof entry.props.onRefusedCountChange === "function")!
+        .props as { onRefusedCountChange: (change: 1 | -1) => void };
+    form().onRefusedCountChange(1);
+    dialog = renderDialog();
+    (button(dialog, "Add instance").props.onClick as () => void)();
+    await Promise.resolve();
+    expect(settingsHooks.mutate).not.toHaveBeenCalled();
+
+    dialog = renderDialog();
+    form().onRefusedCountChange(-1);
+    dialog = renderDialog();
+    (button(dialog, "Add instance").props.onClick as () => void)();
+    await Promise.resolve();
+    expect(settingsHooks.mutate).toHaveBeenCalledTimes(1);
+  });
+
   it("reads and writes settings through the supplied environment", () => {
     render();
 
@@ -261,6 +280,19 @@ describe("AddProviderInstanceDialog environment routing", () => {
     (configuration!.props.onChange as (value: Record<string, unknown>) => void)({
       agentId: "devin",
     });
+    const report = configuration!.props.onRefusedCountChange as
+      | ((change: 1 | -1) => void)
+      | undefined;
+    report?.(1);
+    tree = render();
+    (findByChildren(tree, "Next").props.onClick as () => void)();
+    tree = render();
+    // The first step owns the field. Leaving it would discard the refused text.
+    expect(
+      visitElements(tree, (entry) => entry.props.idPrefix === "add-provider-acpRegistry-manual"),
+    ).not.toBeNull();
+    expect(settingsHooks.mutate).not.toHaveBeenCalled();
+    report?.(-1);
     tree = render();
     (findByChildren(tree, "Next").props.onClick as () => void)();
     tree = render();
@@ -354,6 +386,53 @@ describe("AddProviderInstanceDialog environment routing", () => {
       ),
     ).toBeNull();
   });
+
+  it.each([
+    {
+      action: "onManualConfiguration",
+      config: { agentId: "agent" },
+      submit: "Continue to sign-in",
+    },
+    {
+      action: "onLocalConfiguration",
+      config: { source: "local", commandPath: "agent" },
+      submit: "Add instance",
+    },
+  ])(
+    "keeps refused ACP fields on screen when clicking the next step ($action)",
+    ({ action, config, submit }) => {
+      const search = visitElements(render(), (entry) => typeof entry.props[action] === "function")!;
+      (search.props[action] as () => void)();
+      const form = () =>
+        visitElements(
+          render(),
+          (entry) => entry.props.idPrefix === "add-provider-acpRegistry-manual",
+        );
+      const fields = form()!.props;
+      (fields.onChange as (value: Record<string, unknown>) => void)(config);
+      const report = fields.onRefusedCountChange as (change: 1 | -1) => void;
+      const clickIdentity = () => {
+        const steps = visitElements(
+          render(),
+          (entry) => typeof entry.props.onNavigation === "function",
+        )!;
+        (steps.props.onNavigation as (step: { kind: "navigate"; step: number }) => void)({
+          kind: "navigate",
+          step: 1,
+        });
+      };
+      report(1);
+      (button(render(), "Next").props.onClick as () => void)();
+      clickIdentity();
+      expect(form()).not.toBeNull();
+      expect(settingsHooks.mutate).not.toHaveBeenCalled();
+
+      report(-1);
+      clickIdentity();
+      (button(render(), submit).props.onClick as () => void)();
+      expect(settingsHooks.mutate).toHaveBeenCalledOnce();
+    },
+  );
 
   it("does not leave a local command's unsaved variable behind", () => {
     let tree = render();

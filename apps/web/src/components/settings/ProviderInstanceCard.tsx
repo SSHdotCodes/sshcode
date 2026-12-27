@@ -46,6 +46,7 @@ import {
 import { requestConfirmDialog } from "../../confirmDialog";
 import { cn } from "../../lib/utils";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
+import { useStableCallback } from "../../hooks/useStableCallback";
 import { normalizeProviderAccentColor } from "../../providerInstances";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -368,9 +369,10 @@ function ProviderEnvironmentFieldRow(props: {
 }) {
   const inputId = `${props.idPrefix}-environment-${props.field.name}`;
   const value = props.variable?.valueRedacted ? "" : (props.variable?.value ?? "");
+  // The provider can change elsewhere while the question is open.
+  const removeNow = useStableCallback(() => props.onRemove(props.field));
   const remove = async () => {
-    if (await confirmLosingValue(`Remove ${props.field.label}?`, props.variable))
-      props.onRemove(props.field);
+    if (await confirmLosingValue(`Remove ${props.field.label}?`, props.variable)) removeNow();
   };
 
   return (
@@ -546,19 +548,27 @@ export function ProviderEnvironmentSection(props: {
     props.onChange(published);
   };
 
-  const updateVariable = (id: string, patch: Partial<Omit<EnvironmentDraftRow, "id">>) => {
-    const nextRows = rows.map((row) =>
-      row.id === id
-        ? {
-            ...row,
-            ...patch,
-            ...(patch.value !== undefined ? { valueRedacted: false } : {}),
-          }
-        : row,
+  // The rows and the provider can change elsewhere while a question is open.
+  const changeRows = useStableCallback(
+    (change: (rows: ReadonlyArray<EnvironmentDraftRow>) => ReadonlyArray<EnvironmentDraftRow>) => {
+      const nextRows = change(rows);
+      setRows(nextRows);
+      publishRows(nextRows);
+    },
+  );
+
+  const updateVariable = (id: string, patch: Partial<Omit<EnvironmentDraftRow, "id">>) =>
+    changeRows((current) =>
+      current.map((row) =>
+        row.id === id
+          ? {
+              ...row,
+              ...patch,
+              ...(patch.value !== undefined ? { valueRedacted: false } : {}),
+            }
+          : row,
+      ),
     );
-    setRows(nextRows);
-    publishRows(nextRows);
-  };
 
   // Linking or unlinking starts the variable without a value of its own.
   const linkVariable = async (linked: EnvironmentDraftRow, sharedKey: SharedKeyId | undefined) => {
@@ -566,21 +576,19 @@ export function ProviderEnvironmentSection(props: {
     const ownValue = linked.sharedKey === undefined ? linked : undefined;
     const name = linked.storedName ?? linked.name;
     if (!(await confirmLosingValue(`Use a shared key for ${name}?`, ownValue))) return;
-    const nextRows = rows.map((row): EnvironmentDraftRow => {
-      if (row.id !== linked.id) return row;
-      const base = { id: row.id, name: row.name, value: "", sensitive: true };
-      return sharedKey === undefined ? base : { ...base, sharedKey };
-    });
-    setRows(nextRows);
-    publishRows(nextRows);
+    changeRows((current) =>
+      current.map((row): EnvironmentDraftRow => {
+        if (row.id !== linked.id) return row;
+        const base = { id: row.id, name: row.name, value: "", sensitive: true };
+        return sharedKey === undefined ? base : { ...base, sharedKey };
+      }),
+    );
   };
 
   const removeVariable = async (removed: EnvironmentDraftRow) => {
     if (!(await confirmLosingValue(`Remove ${removed.storedName ?? removed.name}?`, removed)))
       return;
-    const nextRows = rows.filter((row) => row.id !== removed.id);
-    setRows(nextRows);
-    publishRows(nextRows);
+    changeRows((current) => current.filter((row) => row.id !== removed.id));
   };
 
   const addVariable = () =>
@@ -1441,7 +1449,7 @@ export function ProviderInstanceCard({
     <ProviderSettingsForm
       definition={driverOption}
       value={instance.config}
-      idPrefix={`provider-instance-${instanceId}`}
+      idPrefix={`provider-instance-${environmentId ?? ""}:${instanceId}`}
       variant="settings"
       onChange={updateConfig}
     />

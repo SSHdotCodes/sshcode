@@ -4,12 +4,9 @@ import {
   sessionBoxHue,
   sessionBoxTopic,
 } from "@t3tools/shared/sessionBoxes";
-import * as DateTime from "effect/DateTime";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
-import { chatNeedsYou } from "@t3tools/client-runtime/state/chat-order";
-import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
-import { hasUnseenCompletion } from "../Sidebar.logic";
+import { chatIsUnread, chatNeedsYou } from "@t3tools/client-runtime/state/chat-order";
 
 type AttentionThread = Pick<
   EnvironmentThreadShell,
@@ -49,37 +46,11 @@ export function threadIsUnread(
   visits: Readonly<Record<string, string | undefined>>,
   now = Date.now(),
 ): boolean {
-  if (
-    thread.archivedAt !== null ||
-    thread.deletedAt !== null ||
-    (thread.snoozedUntil != null && effectiveSnoozed(thread, { now: new Date(now).toISOString() }))
-  )
-    return false;
-  // Asked of every chat, subagents too, on each update of the list: no copies or needless keys.
-  const lastVisitedAt =
+  const localVisit =
     thread.lastVisitedAt === undefined
       ? visits[scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))]
-      : thread.lastVisitedAt;
-  if (!lastVisitedAt) return false;
-  const known = unreadByThread.get(thread);
-  if (known !== undefined && known.lastVisitedAt === lastVisitedAt) return known.unread;
-  const unread = isUnreadSince(thread, lastVisitedAt);
-  unreadByThread.set(thread, { lastVisitedAt, unread });
-  return unread;
-}
-
-/** The last answer for each chat, which stands until the chat changes or is visited again. */
-const unreadByThread = new WeakMap<
-  EnvironmentThreadShell,
-  { readonly lastVisitedAt: string; readonly unread: boolean }
->();
-
-function isUnreadSince(thread: EnvironmentThreadShell, lastVisitedAt: string): boolean {
-  if (hasUnseenCompletion({ latestRun: thread.latestRun, lastVisitedAt })) return true;
-  const message = thread.source.latestVisibleMessage;
-  if (message?.role !== "assistant") return false;
-  const visitedAt = Date.parse(lastVisitedAt);
-  return Number.isNaN(visitedAt) || DateTime.toEpochMillis(message.updatedAt) > visitedAt;
+      : undefined;
+  return chatIsUnread(thread, localVisit, now, true);
 }
 
 export function machineFilterVisible(threads: readonly { environmentId: string }[]): boolean {
@@ -241,6 +212,7 @@ export function discordServers(
   tabs: readonly ChatTabView[],
   threads: readonly EnvironmentThreadShell[],
   visits: Readonly<Record<string, string | undefined>>,
+  now: number,
 ) {
   const byKey = new Map(
     threads.map((thread) => [
@@ -255,8 +227,8 @@ export function discordServers(
     });
     return {
       tab,
-      unread: members.some((thread) => threadIsUnread(thread, visits)),
-      needsYou: [...machineAttentionCounts(members, visits).values()].reduce(
+      unread: members.some((thread) => threadIsUnread(thread, visits, now)),
+      needsYou: [...machineAttentionCounts(members, visits, now).values()].reduce(
         (total, count) => total + count,
         0,
       ),

@@ -1,5 +1,18 @@
-import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
+import {
+  type OrchestrationV2ProviderFailure,
+  type OrchestrationV2TurnItem,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { automaticProviderRetryPresentation } from "@t3tools/shared/orchestrationV2ThreadError";
+import { formatLocalClockTime } from "@t3tools/shared/liveProgress";
+
+/** A scheduled attempt can be waiting for connectivity after its due time. */
+export function providerRetryLabel(at: string, now?: number) {
+  const retryAt = Date.parse(at);
+  return now !== undefined && retryAt > now
+    ? "Trying again at " + formatLocalClockTime(retryAt)
+    : "Trying again";
+}
 
 /** What a provider error row says: its retries while they run, or what stopped the turn. */
 export function providerErrorPresentation(
@@ -35,8 +48,8 @@ export function providerErrorPresentation(
   const retryDelay =
     item.status === "running" && item.retry.retryDelayMs !== null && item.retry.retryDelayMs > 0
       ? item.retry.retryDelayMs < 1_000
-        ? ` Retrying in ${item.retry.retryDelayMs}ms.`
-        : ` Retrying in ${(item.retry.retryDelayMs / 1_000).toFixed(1).replace(/\.0$/u, "")}s.`
+        ? ` Waiting ${item.retry.retryDelayMs}ms before retry.`
+        : ` Waiting ${(item.retry.retryDelayMs / 1_000).toFixed(1).replace(/\.0$/u, "")}s before retry.`
       : "";
   return {
     label,
@@ -51,5 +64,18 @@ export function providerFailureLabel(
 ): string {
   if (item.failure.class !== "usage_limit") return providerErrorPresentation(item).label;
   const limit = item.failure.summary ?? item.failure.message;
+  if (
+    item.failure.resetAt &&
+    item.completedAt &&
+    Date.parse(item.failure.resetAt) <= DateTime.toEpochMillis(item.completedAt)
+  )
+    return limit;
   return resetTime ? `${limit} Try again after ${resetTime}.` : limit;
+}
+
+/** The agent's own error text, unless what the row already says holds all of it. */
+export function providerErrorDetails(failure: OrchestrationV2ProviderFailure): string | undefined {
+  return failure.summary === undefined || failure.summary.startsWith(failure.message)
+    ? undefined
+    : failure.message;
 }

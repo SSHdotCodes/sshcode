@@ -114,6 +114,34 @@ const GLOBAL_FORBIDDEN_PLANS: ReadonlyArray<RegExp> = [
  * Add one row here whenever a new hot SQL read or dispatch path is introduced.
  */
 const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
+  {
+    name: "fork from the last completed run with a checkpoint",
+    capture: ({ store, busyThreadId }) =>
+      store.getThreadRecords(
+        busyThreadId,
+        ["runs", "providerThreads", "attempts", "providerTurns"],
+        {
+          forkSource: { type: "latest_stable" },
+        },
+      ),
+    selectStatement: (q) => q.includes("json_extract(payload_json, '$.checkpointId') IS NOT NULL"),
+    requiredPlans: [
+      /SEARCH orchestration_v2_projection_runs USING INDEX orchestration_v2_projection_runs_thread_ordinal_idx \(thread_id=\?/,
+    ],
+    forbiddenPlans: [/USE TEMP B-TREE FOR ORDER BY/],
+  },
+  {
+    name: "find messages in one chat in timeline order",
+    capture: ({ store, busyThreadId }) =>
+      store.searchThread({ threadId: busyThreadId, query: "test" }),
+    selectStatement: (q) =>
+      q.includes("SELECT turn_item_id FROM orchestration_v2_projection_turn_items") &&
+      q.includes("ORDER BY ordinal, turn_item_id"),
+    requiredPlans: [
+      /SEARCH orchestration_v2_projection_turn_items USING INDEX orchestration_v2_projection_turn_items_thread_ordinal_idx \(thread_id=\?/,
+    ],
+    forbiddenPlans: [/USE TEMP B-TREE FOR ORDER BY/],
+  },
   // --- Thread open / snapshot window ---
   {
     name: "thread open: getThreadSnapshotWindow turn-item window",
@@ -534,6 +562,16 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
       /SEARCH requested USING INDEX orchestration_v2_projection_runs_thread_status_idx \(thread_id=\? AND status=\?\)/,
       /SEARCH message USING INDEX orchestration_v2_projection_messages_thread_created_idx \(thread_id=\? AND created_at=\?\)/,
       /orchestration_v2_projection_context_transfers_source_thread_idx/,
+    ],
+  },
+  {
+    name: "recovery: fetches selected runs by key even in a long chat",
+    capture: ({ store, busyThreadId }) => store.getRuntimeRecoveryProjection(busyThreadId),
+    selectStatement: (q) =>
+      q.includes("SELECT latest.run_id FROM orchestration_v2_projection_runs AS latest"),
+    requiredPlans: [
+      /SEARCH run USING INDEX sqlite_autoindex_orchestration_v2_projection_runs_1 \(run_id=\?\)/,
+      /SEARCH live USING INDEX orchestration_v2_projection_runs_recovery_idx \(status=\? AND thread_id=\?\)/,
     ],
   },
   {

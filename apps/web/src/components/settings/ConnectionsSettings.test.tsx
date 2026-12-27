@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   scopes: null as ReadonlyArray<string> | null,
   session: null as object | null,
   environments: [] as ReadonlyArray<unknown>,
+  relay: new Map<string, unknown>(),
   confirm: vi.fn<(message: string) => Promise<boolean>>(),
   toast: vi.fn(),
   revokeOthers: vi.fn(async () => 2),
@@ -75,7 +76,7 @@ vi.mock("~/state/environments", () => {
     useEnvironments: () => ({ environments: [primary, ...mocks.environments] }),
     usePrimaryEnvironment: () => primary,
     usePrimaryEnvironmentId: () => primary.environmentId,
-    useRelayEnvironmentDiscovery: () => ({ environments: new Map() }),
+    useRelayEnvironmentDiscovery: () => ({ environments: mocks.relay }),
   };
 });
 vi.mock("~/connection/catalog", () => ({
@@ -244,6 +245,7 @@ beforeEach(() => {
   mocks.scopes = null;
   mocks.session = null;
   mocks.environments = [];
+  mocks.relay.clear();
   mocks.confirm.mockResolvedValue(true);
   __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
 });
@@ -400,6 +402,40 @@ it("stops saying Loading when network access could not be read", async () => {
     "The network settings of this computer could not be read. Try again.",
   );
   expect(container.textContent).not.toContain("Loading…");
+});
+
+it("keeps a display-only number out of the saved fallback route", async () => {
+  const desk = {
+    ...tower,
+    label: "Quartz 2",
+    entry: { ...tower.entry, target: { ...tower.entry.target, label: "Quartz" } },
+  };
+  mocks.environments = [desk];
+  mocks.relay.set(desk.environmentId, {
+    environment: {
+      environmentId: desk.environmentId,
+      endpoint: { httpBaseUrl: "https://relay.example" },
+    },
+  });
+  const register = vi.fn(async () => AsyncResult.success(undefined));
+  mocks.commands.register = register;
+  await mount();
+  await click(document.querySelector<HTMLElement>('[aria-label="More actions for Quartz 2"]')!);
+  await click(
+    [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (item) => item.textContent === "Routes",
+    )!,
+  );
+  await click(button("Another way to connect"));
+  await click(button("Add T3 Connect"));
+  expect(register).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      target: expect.objectContaining({ environmentId: desk.environmentId, label: "Quartz" }),
+    }),
+  );
+  expect(mocks.toast).toHaveBeenCalledWith(
+    expect.objectContaining({ description: expect.stringContaining("Quartz 2") }),
+  );
 });
 
 it("names no computer in the message after a route was added while names are hidden", async () => {

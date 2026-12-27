@@ -76,6 +76,8 @@ import * as LocalFiles from "../assets/LocalFileAttachments.ts";
 import { callerAttachmentAccess } from "../mcp/threadAccess.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { PROVIDER_CONTINUATION_GRACE } from "../orchestration-v2/RunExecutionService.ts";
+import { stopTargets } from "../orchestration-v2/Orchestrator.ts";
+import { carriesOn, wentOnSince } from "../orchestration-v2/runContinuation.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as Launch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as Folders from "../project/ManagedProjectFolders.ts";
@@ -162,6 +164,8 @@ const Admission = Schema.Struct({
   command: Schema.optionalKey(launchDetails),
   launched: Schema.Boolean,
   stopped: Schema.optionalKey(Schema.Boolean),
+  stoppedAt: Schema.optionalKey(Schema.String),
+  stopRunIds: Schema.optionalKey(Schema.Array(RunId)),
   stopApplied: Schema.optionalKey(Schema.Boolean),
   noticePending: Schema.optionalKey(Schema.Boolean),
 });
@@ -185,6 +189,21 @@ const storedSchema = Schema.Struct({
 const storedJson = Schema.fromJsonString(storedSchema);
 const decodeStored = Schema.decodeEffect(storedJson);
 const encodeStored = Schema.encodeEffect(storedJson);
+export const rebased = (
+  adopted: ReadonlyArray<WorkflowDefinition>,
+  before: ReadonlyArray<WorkflowDefinition>,
+  next: ReadonlyArray<WorkflowDefinition>,
+) => {
+  if (next === before) return adopted;
+  const was = new Map(before.map((w) => [w.id, w]));
+  const kept = new Set(next.map((w) => w.id));
+  const edited = next.filter((w) => was.get(w.id) !== w);
+  const replaced = new Set(edited.map((w) => w.id));
+  return [
+    ...adopted.filter((w) => !replaced.has(w.id) && !(was.has(w.id) && !kept.has(w.id))),
+    ...edited,
+  ];
+};
 const isOrchestratorMcpFailure = Schema.is(OrchestratorMcpFailure);
 const terminal = (status: string) =>
   ["completed", "failed", "cancelled", "interrupted", "rolled_back"].includes(status);
@@ -246,7 +265,35 @@ const beganAfter = (agent: Pick<WorkflowRunAgent, "completedAt">, turn: AgentTur
   agent.completedAt !== null &&
   DateTime.formatIso(turn.startedAt ?? turn.requestedAt) > agent.completedAt;
 
+/**
+ * Whether `turn` was asked for since the stop. Old files only recorded the agent's turn times:
+ * never give a retry of theirs today's cutoff.
+ */
+const afterStop = (
+  stop: Admission,
+  agent: WorkflowRunAgent,
+  turn: AgentTurn,
+  turns: ReadonlyArray<AgentTurn>,
+) =>
+  // What the stop left in the queue waits for a person.
+  !(turn.status === "queued" && turn.queueHeld === true) &&
+  (stop.stopRunIds
+    ? !stop.stopRunIds.includes(turn.id) &&
+      // Until the stop lands, what goes on by itself with the stopped turn belongs to it.
+      (stop.stopApplied === true ||
+        (turn.status !== "queued" && !carriesOn(turns, turn, stop.stopRunIds)))
+    : turn.userMessageId !== startMessageId(stop.runId) &&
+      (stop.reuseThread || turn.ordinal !== 1) &&
+      DateTime.formatIso(turn.requestedAt) >
+        (stop.stoppedAt ?? agent.completedAt ?? agent.startedAt ?? ""));
+
 const OUT_OF_USAGE = "Out of usage. Goes on by itself after the reset.";
+
+/** The reset notice lasts only for the wait. An agent's own progress can stay across turns. */
+const agentProgress = (paused: boolean, previous?: string, current?: string) =>
+  paused
+    ? OUT_OF_USAGE
+    : (current?.slice(0, 300) ?? (previous === OUT_OF_USAGE ? undefined : previous));
 
 const MAX_FINISHED_RUNS = 200;
 /**
@@ -400,6 +447,40 @@ const make = Effect.gen(function* () {
     return { ...loaded, runs };
   });
   const loaded = yield* loadStored.pipe(Effect.result);
+  // Adopt external edits to definitions before reading or saving. Runs and admissions
+  // belong to this server.
+  const fileStamp = fs.stat(filePath).pipe(
+    Effect.map(
+      (info) =>
+        `${Option.getOrUndefined(info.ino)}:${Option.getOrUndefined(info.mtime)?.getTime()}:${info.size}`,
+    ),
+    Effect.catchIf(
+      (error) => error.reason._tag === "NotFound",
+      () => Effect.succeed(null),
+    ),
+    Effect.mapError(
+      () => new WorkflowsError({ reason: "read", message: "Could not check workflows." }),
+    ),
+  );
+  // After a successful read or write, a missing stamp only costs another read.
+  const stampOrUnknown = fileStamp.pipe(Effect.orElseSucceed(() => null));
+  let seen = yield* stampOrUnknown;
+  /** Only advance the stamp once the definitions are in the published state. */
+  const changedDefinitions = Effect.gen(function* () {
+    const current = yield* fileStamp;
+    if (current === seen || current === null) return { stamp: current, workflows: undefined };
+    const stored = yield* fs.readFileString(filePath).pipe(
+      Effect.flatMap((contents) => decodeStored(contents)),
+      Effect.mapError(
+        () =>
+          new WorkflowsError({
+            reason: "read",
+            message: "Could not read the updated workflows. Try again.",
+          }),
+      ),
+    );
+    return { stamp: current, workflows: stored.workflows };
+  });
   let storageError = loaded._tag === "Failure" ? loaded.failure : undefined;
   const initial = loaded._tag === "Success" ? loaded.success : empty;
   if (Option.isSome(serverSettings)) {
@@ -463,9 +544,22 @@ const make = Effect.gen(function* () {
   indexMembership(initial.runs);
   const lock = yield* Semaphore.make(1);
   const now = DateTime.now.pipe(Effect.map(DateTime.formatIso));
-  const save = (next: WorkflowsState) =>
+  const changedDuringSave = new WorkflowsError({
+    reason: "write",
+    message: "Workflows changed while saving. Try again.",
+  });
+  const save = (edited: WorkflowsState) =>
     Effect.gen(function* () {
-      const unchanged = new Set((yield* SubscriptionRef.get(state)).runs);
+      const before = yield* SubscriptionRef.get(state);
+      const unchanged = new Set(before.runs);
+      const adopted = yield* changedDefinitions;
+      const next =
+        adopted.workflows === undefined
+          ? edited
+          : {
+              ...edited,
+              workflows: rebased(adopted.workflows, before.workflows, edited.workflows),
+            };
       const bounded = {
         ...next,
         runs: retainWorkflowRuns(next.runs).map((run) =>
@@ -499,11 +593,21 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
-      yield* writeFileStringAtomically({ filePath, contents: `${contents}\n` }).pipe(
+      yield* writeFileStringAtomically({
+        filePath,
+        contents: `${contents}\n`,
+        // A copy can arrive while the new file is being written. Rebase the
+        // same edits on that copy before replacing it.
+        beforeRename: Effect.gen(function* () {
+          if ((yield* fileStamp) !== adopted.stamp) return yield* changedDuringSave;
+        }),
+      }).pipe(
         Effect.provideService(FileSystem.FileSystem, fs),
         Effect.provideService(Path.Path, path),
-        Effect.mapError(
-          () => new WorkflowsError({ reason: "write", message: "Could not save workflows." }),
+        Effect.mapError((error) =>
+          error._tag === "WorkflowsError"
+            ? error
+            : new WorkflowsError({ reason: "write", message: "Could not save workflows." }),
         ),
         Effect.andThen(
           Effect.sync(() => {
@@ -517,14 +621,28 @@ const make = Effect.gen(function* () {
             for (const [key, id] of starts) if (!kept.has(id)) starts.delete(key);
           }),
         ),
+        Effect.andThen(
+          stampOrUnknown.pipe(
+            Effect.map((stamp) => {
+              seen = stamp;
+            }),
+          ),
+        ),
         Effect.andThen(SubscriptionRef.set(state, bounded)),
         Effect.uninterruptible,
       );
-    });
+    }).pipe(Effect.retry({ times: 1, while: (error) => error === changedDuringSave }));
   let onStorageRestored: Effect.Effect<void> = Effect.void;
   const ensureStorage = lock.withPermits(1)(
     Effect.gen(function* () {
-      if (storageError === undefined) return;
+      if (storageError === undefined) {
+        const { stamp, workflows } = yield* changedDefinitions;
+        if (workflows !== undefined) {
+          yield* SubscriptionRef.update(state, (s) => ({ ...s, workflows }));
+          seen = stamp;
+        }
+        return;
+      }
       const restored = yield* loadStored.pipe(
         Effect.tapError((error) =>
           Effect.sync(() => {
@@ -547,6 +665,7 @@ const make = Effect.gen(function* () {
       }));
       indexMembership(runs);
       yield* SubscriptionRef.set(state, { version: 1, workflows: restored.workflows, runs });
+      seen = yield* stampOrUnknown;
       storageError = undefined;
       // The starts and stops a restart cut short, which this start could not know of until now.
       yield* onStorageRestored;
@@ -721,6 +840,7 @@ const make = Effect.gen(function* () {
             ? new Map((yield* rankings.value.getSnapshot()).thumbs.map((r) => [r.taskId, r.grade]))
             : new Map<NodeId, number | undefined>();
           const runs: WorkflowRun[] = [];
+          let admissionChanged = false;
           for (const [index, run] of current.runs.entries()) {
             const over = terminal(run.status);
             const finished = over && run.agents.every((a) => terminal(a.status));
@@ -803,8 +923,20 @@ const make = Effect.gen(function* () {
               let stop = threadAdmissions.get(agent.threadId);
               // A stop ends the turn it was for, not one asked for since: not even where the run
               // stays over and its lead's chat is a normal chat again.
-              if (stop?.stopped && latest && atWork(latest) && beganAfter(agent, latest)) {
-                const { stopped: _stopped, stopApplied: _applied, ...rest } = stop;
+              if (
+                stop?.runId === run.id &&
+                stop.stopped &&
+                latest &&
+                afterStop(stop, agent, latest, turns)
+              ) {
+                const {
+                  stopped: _stopped,
+                  stoppedAt: _at,
+                  stopRunIds: _ids,
+                  stopApplied: _applied,
+                  ...rest
+                } = stop;
+                admissionChanged = true;
                 stop = { ...rest, launched: true };
                 admissions.set(stop.key, stop);
                 threadAdmissions.set(agent.threadId, stop);
@@ -812,9 +944,19 @@ const make = Effect.gen(function* () {
               const stopped = stop?.stopApplied || (stop?.stopped && agent.status === "cancelled");
               if (settled || (lentOn && !again && agent.threadId === run.leadThreadId))
                 agents[i] = { ...agents[i]!, status: agent.status, completedAt: agent.completedAt };
-              else if (stopped)
-                agents[i] = { ...agents[i]!, status: "cancelled", completedAt: agent.completedAt };
-              else if (latest && (agent.parentThreadId === null || agent.status !== "completed")) {
+              else if (stopped) {
+                const { progress: before, ...rest } = agents[i]!;
+                const progress = agentProgress(false, before);
+                agents[i] = {
+                  ...rest,
+                  ...(progress ? { progress } : {}),
+                  status: "cancelled",
+                  completedAt: agent.completedAt,
+                };
+              } else if (
+                latest &&
+                (agent.parentThreadId === null || agent.status !== "completed")
+              ) {
                 const status =
                   latest.status === "preparing" ||
                   latest.status === "queued" ||
@@ -825,15 +967,17 @@ const make = Effect.gen(function* () {
                       : latest.status;
                 const waiting =
                   (status === "completed" && busy) || paused || retryScheduled(latest);
+                const { progress: before, ...rest } = agents[i]!;
+                const progress = agentProgress(paused, before);
                 agents[i] = {
-                  ...agents[i]!,
+                  ...rest,
                   status: waiting ? "waiting" : status,
                   startedAt: latest.startedAt
                     ? DateTime.formatIso(latest.startedAt)
                     : agent.startedAt,
                   completedAt:
                     latest.completedAt && !waiting ? DateTime.formatIso(latest.completedAt) : null,
-                  ...(paused ? { progress: OUT_OF_USAGE } : {}),
+                  ...(progress ? { progress } : {}),
                 };
               } else if (agent.status === "completed" && busy) {
                 agents[i] = { ...agents[i]!, status: "waiting", completedAt: null };
@@ -844,16 +988,14 @@ const make = Effect.gen(function* () {
                 const existing = agents.findIndex((a) => a.threadId === task.childThreadId);
                 if (existing >= 0) {
                   const { grade: _grade, progress: before, ...ungraded } = agents[existing]!;
-                  const pausedTask = task.usageLimitPause !== undefined && live(task.status);
-                  const progress = pausedTask
-                    ? OUT_OF_USAGE
-                    : (task.progress?.slice(0, 300) ??
-                      (before === OUT_OF_USAGE ? undefined : before));
                   const grade = grades.get(task.id);
                   const stop = threadAdmissions.get(task.childThreadId);
                   const stopped =
                     stop?.stopApplied ||
                     (stop?.stopped && agents[existing]!.status === "cancelled");
+                  const pausedTask =
+                    !stopped && task.usageLimitPause !== undefined && live(task.status);
+                  const progress = agentProgress(pausedTask, before, task.progress);
                   agents[existing] = {
                     ...ungraded,
                     ...(grade === undefined ? {} : { grade }),
@@ -911,7 +1053,8 @@ const make = Effect.gen(function* () {
                 : run,
             );
           }
-          if (runs.some((r, i) => r !== current.runs[i])) yield* save({ ...current, runs });
+          if (admissionChanged || runs.some((r, i) => r !== current.runs[i]))
+            yield* save({ ...current, runs });
         }),
       )
       .pipe(Effect.withSpan("WorkflowsService.refresh"));
@@ -1899,6 +2042,7 @@ const make = Effect.gen(function* () {
   const stopAgents = Effect.fn("WorkflowsService.stopAgents")(function* (
     runId: WorkflowRunId,
     root?: ThreadId,
+    replay = false,
   ) {
     const run = (yield* SubscriptionRef.get(state)).runs.find((r) => r.id === runId);
     if (!run)
@@ -1906,7 +2050,8 @@ const make = Effect.gen(function* () {
     if (root && !run.agents.some((a) => a.threadId === root))
       return yield* new WorkflowsError({ reason: "notFound", message: "This agent is gone." });
     const selected = new Set(root ? [root] : run.agents.map((a) => a.threadId));
-    for (let changed = true; changed;) {
+    // Each descendant has its own saved stop. Replay must not select new descendants.
+    for (let changed = !replay; changed;) {
       changed = false;
       for (const agent of run.agents)
         if (
@@ -1927,26 +2072,66 @@ const make = Effect.gen(function* () {
     );
     if (!pending.length) return;
     const timestamp = yield* now;
-    // Close admission first. A launch already in flight rechecks this after its receipt.
-    yield* update((s) => {
-      for (const [key, a] of admissions)
-        if (pending.some((agent) => agent.threadId === a.threadId))
-          admissions.set(key, { ...a, stopped: true });
-      return {
-        ...s,
-        runs: s.runs.map((r) =>
-          r.id !== runId
-            ? r
-            : {
-                ...r,
-                ...(root ? {} : { status: "cancelled" as const, completedAt: timestamp }),
-                updatedAt: timestamp,
-              },
-        ),
-      };
-    });
+    const readTurns = (threadId: ThreadId, stopRunIds?: ReadonlyArray<RunId>) =>
+      threads
+        .getThreadRecords(threadId, ["runs"], {
+          stopWork: stopRunIds ? { runIds: stopRunIds } : {},
+        })
+        .pipe(Effect.map(({ runs }) => runs));
+    // Capture identities before saving the intent. A retry can see a different turn, even
+    // one requested in the same millisecond. Keep the cutoff for a launch still in flight.
+    const targets = new Map<ThreadId, ReadonlyArray<AgentTurn>>();
+    for (const agent of pending) {
+      const admission = threadAdmissions.get(agent.threadId);
+      if (agent.threadLink || admission?.stopped || (admission && !admission.launched)) continue;
+      const turns = yield* readTurns(agent.threadId).pipe(Effect.option);
+      if (Option.isSome(turns)) targets.set(agent.threadId, stopTargets(turns.value));
+    }
+    // A launch already in flight rechecks the stop after its receipt.
+    if (!replay)
+      yield* update((s) => {
+        let changed = false;
+        for (const [key, a] of admissions)
+          if (
+            a.runId === runId &&
+            !a.stopped &&
+            pending.some((agent) => agent.threadId === a.threadId)
+          ) {
+            changed = true;
+            const turns = targets.get(a.threadId);
+            const queuedStart = turns?.find(
+              (turn) => turn.status === "queued" && turn.userMessageId === startMessageId(runId),
+            );
+            const stopRunIds = queuedStart
+              ? [queuedStart.id]
+              : turns
+                  ?.filter((turn) => DateTime.formatIso(turn.requestedAt) <= timestamp)
+                  .map((turn) => turn.id);
+            admissions.set(key, {
+              ...a,
+              stopped: true,
+              stoppedAt: timestamp,
+              ...(stopRunIds ? { stopRunIds } : {}),
+            });
+          }
+        if (!changed && (root || run.status === "cancelled")) return s;
+        return {
+          ...s,
+          runs: s.runs.map((r) =>
+            r.id !== runId
+              ? r
+              : {
+                  ...r,
+                  ...(root ? {} : { status: "cancelled" as const, completedAt: timestamp }),
+                  updatedAt: timestamp,
+                },
+          ),
+        };
+      });
     const cancelled = new Set<ThreadId>();
     const stoppedRemoteBranches = new Set<ThreadId>();
+    /** The turns a stop ended, with those its own turn had gone on in by itself. */
+    const ended = new Map<ThreadId, ReadonlyArray<RunId>>();
     const failures: unknown[] = [];
     const agentsByThread = new Map(run.agents.map((agent) => [agent.threadId, agent]));
     const remoteAncestors = (agent: WorkflowRunAgent) => {
@@ -1970,24 +2155,25 @@ const make = Effect.gen(function* () {
       }
       // A terminal parent's own work is done, but its live descendants still stop.
       const stopped = yield* Effect.gen(function* () {
-        const effectiveParent =
-          threadAdmissions.get(agent.threadId)?.parentThreadId ?? agent.parentThreadId;
+        const admission = threadAdmissions.get(agent.threadId);
+        // A deleted chat has nothing left to stop. Only a launch in flight can still create it.
+        if (!agent.threadLink) {
+          const shell = yield* threads.getThreadShell(agent.threadId);
+          if (!shell || shell.deletedAt !== null) return replay || admission?.launched === true;
+        }
+        const effectiveParent = admission?.parentThreadId ?? agent.parentThreadId;
         const parent = effectiveParent
           ? yield* threads.getThreadRecords(effectiveParent, ["subagents"])
           : undefined;
         const task = parent?.subagents.find(
           (t) => t.childThreadId === agent.threadId && t.origin === "app_owned",
         );
-        const admission = threadAdmissions.get(agent.threadId);
-        if (
-          (agent.status === "planned" || (admission && !admission.launched)) &&
-          (yield* threads.getThreadShell(agent.threadId)) === null
-        )
-          return false;
         // A chat busy with a turn of its own still holds the run's start in its queue: only that
         // is taken back.
+        const turns =
+          targets.get(agent.threadId) ?? (yield* readTurns(agent.threadId, admission?.stopRunIds));
+        const runs = stopTargets(turns);
         if (agent.parentThreadId === null) {
-          const { runs } = yield* threads.getThreadRecords(agent.threadId, ["runs"]);
           const start = runs.find((turn) => turn.userMessageId === startMessageId(runId));
           if (start?.status === "queued") {
             yield* threads.dispatch({
@@ -1999,6 +2185,15 @@ const make = Effect.gen(function* () {
             return true;
           }
         }
+        if (
+          admission &&
+          (admission.runId !== runId ||
+            !admission.stopped ||
+            (admission.stopRunIds
+              ? wentOnSince(runs, turns, admission.stopRunIds)
+              : runs.some((turn) => afterStop(admission, agent, turn, turns))))
+        )
+          return;
         // Each stop has its own command: an agent that went on since would only get the first
         // one's receipt.
         if (task && effectiveParent && !terminal(task.status) && !task.cancellationRequested)
@@ -2010,40 +2205,70 @@ const make = Effect.gen(function* () {
             parentThreadId: effectiveParent,
             taskId: task.id,
           });
+        const stopRunIds = admission?.stopRunIds;
         // As the Stop button does, or its queue and its monitors would set it to work again.
         yield* threads.dispatch({
           type: "thread.stop",
           commandId: CommandId.make(`workflow-cancel:${runId}:${agent.threadId}:${timestamp}`),
           threadId: agent.threadId,
           stopDelegatedTasks: false,
+          // On a retry, not what was asked for since: it may start before this arrives.
+          stopRunIds: stopRunIds ?? runs.map((turn) => turn.id),
           reason: root ? "Agent stopped" : "Workflow cancelled",
         });
+        if (stopRunIds) {
+          const left = yield* readTurns(agent.threadId, stopRunIds).pipe(
+            Effect.orElseSucceed(() => turns),
+          );
+          // A held message keeps its turn's id, and is new work once a person sends it on.
+          const held = new Set(left.filter((turn) => turn.status === "queued").map(({ id }) => id));
+          const since = left.filter(
+            (turn) => !stopRunIds.includes(turn.id) && carriesOn(left, turn, stopRunIds),
+          );
+          ended.set(
+            agent.threadId,
+            [...stopRunIds, ...since.map((turn) => turn.id)].filter((id) => !held.has(id)),
+          );
+        }
         return true;
       }).pipe(Effect.result);
       if (stopped._tag === "Failure") failures.push(stopped.failure);
-      else {
+      else if (stopped.success !== undefined) {
         cancelled.add(agent.threadId);
         if (stopped.success) {
           const admission = threadAdmissions.get(agent.threadId);
-          if (admission) yield* saveAdmission({ ...admission, stopApplied: true });
+          const stopRunIds = ended.get(agent.threadId);
+          if (admission)
+            yield* saveAdmission({
+              ...admission,
+              stopApplied: true,
+              ...(stopRunIds ? { stopRunIds } : {}),
+            });
         }
       }
     }
-    yield* update((s) => ({
-      ...s,
-      runs: s.runs.map((r) =>
-        r.id !== runId
-          ? r
-          : {
-              ...r,
-              agents: r.agents.map((a) => {
-                if (!cancelled.has(a.threadId)) return a;
-                const { needs: _needs, ...rest } = a;
-                return { ...rest, status: "cancelled" as const, completedAt: timestamp };
-              }),
-            },
-      ),
-    }));
+    if (cancelled.size)
+      yield* update((s) => ({
+        ...s,
+        runs: s.runs.map((r) =>
+          r.id !== runId
+            ? r
+            : {
+                ...r,
+                agents: r.agents.map((a) => {
+                  if (!cancelled.has(a.threadId)) return a;
+                  const { needs: _needs, progress: before, ...rest } = a;
+                  const progress = agentProgress(false, before);
+                  return {
+                    ...rest,
+                    ...(progress ? { progress } : {}),
+                    status: "cancelled" as const,
+                    completedAt: timestamp,
+                  };
+                }),
+              },
+        ),
+      }));
     if (failures.length)
       return yield* new WorkflowsError({
         reason: "start",
@@ -2084,7 +2309,13 @@ const make = Effect.gen(function* () {
           yield* finishAdmission(key, result);
         }
         const current = admissions.get(key)!;
-        if (current.stopped) yield* stopAgents(current.runId, current.threadId);
+        if (current.stopped)
+          yield* stopAgents(current.runId, current.threadId, true).pipe(
+            Effect.catchIf(
+              (error) => error._tag === "WorkflowsError" && error.reason === "notFound",
+              () => Effect.void,
+            ),
+          );
         else yield* retryNotice(current);
         yield* refreshRuns(new Set([current.runId]));
       }).pipe(
@@ -2420,27 +2651,30 @@ const make = Effect.gen(function* () {
       Effect.forkScoped,
     );
   }
+  // Another window may have stopped the agent or started a new run in its chat.
+  const pendingStop = (entry: Admission | undefined) =>
+    entry?.stopped && !entry.stopApplied && threadAdmissions.get(entry.threadId)?.key === entry.key;
+  const retryStop = (key: string) =>
+    Effect.suspend(() =>
+      pendingStop(admissions.get(key)) ? resumeAdmission(key) : Effect.void,
+    ).pipe(Effect.retry(Schedule.spaced("30 seconds")), Effect.delay("30 seconds"));
   const recoverAdmissions = Effect.suspend(() =>
     Effect.forEach(
-      [...admissions.values()].filter(
-        (admission) =>
-          !admission.launched ||
-          admission.noticePending ||
-          (admission.stopped && !admission.stopApplied),
+      [...admissions.values()].filter((entry) =>
+        entry.stopped ? pendingStop(entry) : !entry.launched || entry.noticePending,
       ),
       ({ key }) =>
         resumeAdmission(key).pipe(
+          Effect.tapError(() => Effect.logWarning("Could not recover workflow agent.")),
           Effect.catch(() =>
-            Effect.logWarning("Could not recover workflow agent.").pipe(
-              Effect.andThen(
-                failAdmission(key).pipe(
+            admissions.get(key)?.stopped
+              ? retryStop(key)
+              : failAdmission(key).pipe(
                   Effect.tapError(() =>
                     Effect.logWarning("Could not end a refused workflow agent. Trying again."),
                   ),
                   Effect.retry(Schedule.spaced("30 seconds")),
                 ),
-              ),
-            ),
           ),
           Effect.forkIn(layerScope),
         ),
@@ -2448,14 +2682,19 @@ const make = Effect.gen(function* () {
     ),
   );
   onStorageRestored = recoverAdmissions;
-  yield* recoverAdmissions;
   yield* refresh.pipe(Effect.catch(() => Effect.logWarning("Could not restore workflow runs.")));
+  yield* recoverAdmissions;
   for (const workflow of (yield* SubscriptionRef.get(state)).workflows)
     yield* scheduleNaming(workflow.id);
   const service = WorkflowsService.of({
     subscribe: (input) =>
       Stream.unwrap(
         ensureStorage.pipe(
+          // The last good snapshot is still useful while an update cannot be read.
+          Effect.catchIf(
+            () => storageError === undefined,
+            () => Effect.void,
+          ),
           Effect.as(
             input?.leadThreadId
               ? SubscriptionRef.changes(state).pipe(

@@ -47,13 +47,17 @@ import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as AntigravityInstallation from "../../provider/AntigravityInstallation.ts";
 import * as CodexInstallation from "../../provider/CodexInstallation.ts";
 import * as ModelManifest from "../../provider/ModelManifest.ts";
+import * as InternetReach from "../../provider/internetReach.ts";
 import * as ProviderInstanceRegistryHydration from "../../provider/ProviderInstanceRegistryHydration.ts";
 import * as ResetCreditCoordinator from "../../provider/resetCreditCoordinator.ts";
+import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as SourceControlProviderRegistry from "../../sourceControl/SourceControlProviderRegistry.ts";
 import * as EffectWorker from "../EffectWorker.ts";
 import * as Orchestrator from "../Orchestrator.ts";
+import * as ProjectionStore from "../ProjectionStore.ts";
 import * as ProviderContinuationService from "../ProviderContinuationService.ts";
+import * as ProviderRetryWorker from "../ProviderRetryWorker.ts";
 import * as ProviderRuntimeRecoveryService from "../ProviderRuntimeRecoveryService.ts";
 import * as ProviderTurnStartServiceTestkit from "../ProviderTurnStartService.testkit.ts";
 import * as RuntimeLayer from "../runtimeLayer.ts";
@@ -143,7 +147,7 @@ export const PROGRAMS = {
     driver: "cursor",
     fake: "cursor.mjs",
     model: "composer-2.5",
-    environment: () => ({ CURSOR_API_KEY: "made-up" }),
+    environment: (home) => ({ CURSOR_API_KEY: home }),
     config: (executable) => ({ binaryPath: executable }),
   },
   Muse: {
@@ -315,9 +319,14 @@ export function layerWorstMoments(
       ),
     ),
   );
-  return ProviderContinuationService.layer.pipe(
-    Layer.provide(Layer.merge(ProviderContinuationRequests.layer, IdAllocator.layer)),
-    Layer.provideMerge(RuntimeLayer.layer),
+  return Layer.merge(
+    ProviderContinuationService.layer,
+    ProviderRetryWorker.layer.pipe(Layer.provide(InternetReach.layer)),
+  ).pipe(
+    Layer.provide(
+      Layer.mergeAll(Scheduler.layer, ProviderContinuationRequests.layer, IdAllocator.layer),
+    ),
+    Layer.provideMerge(Layer.merge(RuntimeLayer.layer, ProjectionStore.layer)),
     Layer.provide(McpSessionRegistryTestkit.layer),
     Layer.provide(SqlitePersistence.layerFromPath(NodePath.join(folder, "worst.sqlite"))),
     Layer.provide(
@@ -369,6 +378,18 @@ const runOf = (chat: OrchestrationV2ThreadProjection, which: number) => {
   return chat.runs.find((candidate) => candidate.id === message?.runId);
 };
 
+/** What still looks alive in a chat. */
+const openIn = (chat: OrchestrationV2ThreadProjection): ReadonlyArray<string> => [
+  ...chat.runs.flatMap((run) => (OPEN.has(run.status) ? [`run ${run.ordinal} ${run.status}`] : [])),
+  ...chat.turnItems.flatMap((item) =>
+    OPEN.has(item.status) ? [`${item.type} ${item.status}`] : [],
+  ),
+  ...chat.runtimeRequests.flatMap((request) =>
+    request.status === "pending" ? [`request ${request.status}`] : [],
+  ),
+  ...chat.nodes.flatMap((node) => (OPEN.has(node.status) ? [`node ${node.kind}`] : [])),
+];
+
 const look = (chat: OrchestrationV2ThreadProjection, which: number): Seen => {
   const run = runOf(chat, which);
   const items = chat.turnItems.filter((item) => item.runId === run?.id);
@@ -382,18 +403,7 @@ const look = (chat: OrchestrationV2ThreadProjection, which: number): Seen => {
     said: items
       .flatMap((item) => (item.type === "assistant_message" ? [item.text] : []))
       .join(" | "),
-    open: [
-      ...chat.runs.flatMap((entry) =>
-        OPEN.has(entry.status) ? [`run ${entry.ordinal} ${entry.status}`] : [],
-      ),
-      ...chat.turnItems.flatMap((item) =>
-        OPEN.has(item.status) ? [`${item.type} ${item.status}`] : [],
-      ),
-      ...chat.runtimeRequests.flatMap((request) =>
-        request.status === "pending" ? [`request ${request.status}`] : [],
-      ),
-      ...chat.nodes.flatMap((node) => (OPEN.has(node.status) ? [`node ${node.kind}`] : [])),
-    ],
+    open: openIn(chat),
   };
 };
 
@@ -450,24 +460,15 @@ export const makeSkippingClock = () => {
   return { clock, skip };
 };
 
-/**
- * Plays one moment in a chat of its own, and in a subagent of a lead. `silence` is what passes
- * while the silent program is watched, before the person presses Stop.
- */
-export const playMoment = Effect.fn("playMoment")(function* (
-  folder: string,
-  program: string,
-  moment: string,
-  silence: Effect.Effect<void> = Effect.void,
-) {
+/** What a person and a lead do with the chats of one account. */
+const makeHands = Effect.fnUntraced(function* (folder: string, program: string, moment: string) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
-  const modelSelection: ModelSelection = {
+  const own: ModelSelection = {
     instanceId: instanceIdOf(program, moment),
     model: PROGRAMS[program]!.model,
   };
   const leadSelection: ModelSelection = { instanceId: instanceIdOf(...LEAD), model: "default" };
   const runtimeMode = moment === "killed-asking" ? "approval-required" : "full-access";
-  const stopped = moment === "silent" || moment === "answer-after-stop";
   let sent = 0;
   const id = (role: string) => `${slug(program)}:${moment}:${role}:${sent++}`;
   const chatOf = (threadId: ThreadId) => orchestrator.getThreadProjection(threadId);
@@ -479,7 +480,7 @@ export const playMoment = Effect.fn("playMoment")(function* (
       Stream.runHead,
       Effect.map(Option.getOrThrow),
     );
-  const create = (threadId: ThreadId, modelSelection: ModelSelection) =>
+  const create = (threadId: ThreadId, modelSelection = own) =>
     orchestrator.dispatch({
       type: "thread.create",
       createdBy: "user",
@@ -494,7 +495,7 @@ export const playMoment = Effect.fn("playMoment")(function* (
       branch: null,
       worktreePath: NodePath.join(folder, "work"),
     });
-  const say = (threadId: ThreadId, modelSelection: ModelSelection, text: string) =>
+  const say = (threadId: ThreadId, text: string, modelSelection = own) =>
     orchestrator.dispatch({
       type: "message.dispatch",
       createdBy: "user",
@@ -507,6 +508,52 @@ export const playMoment = Effect.fn("playMoment")(function* (
       modelSelection,
       dispatchMode: { type: "start_immediately" },
     });
+  /** A lead that waits for this task of a subagent on the account, and the subagent's chat. */
+  const delegate = Effect.fnUntraced(function* (task: string) {
+    const lead = threadIdOf(program, moment, "lead");
+    yield* create(lead, leadSelection);
+    yield* say(lead, "Wait for it. MOMENT:silent", leadSelection);
+    const leading = (yield* until(lead, (candidate) =>
+      candidate.runs.some((run) => run.status === "running" && run.rootNodeId !== null),
+    )).runs[0]!;
+    yield* orchestrator.dispatch({
+      type: "delegated_task.request",
+      createdBy: "agent",
+      creationSource: "mcp",
+      commandId: CommandId.make(id("delegate")),
+      parentThreadId: lead,
+      parentRunId: leading.id,
+      parentNodeId: leading.rootNodeId!,
+      task,
+      title: "Worst",
+      modelSelection: own,
+      runtimeMode,
+      interactionMode: "default",
+      completionWake: "always",
+    });
+    return { lead, child: (yield* chatOf(lead)).subagents[0]?.childThreadId };
+  });
+  /** What the lead reads once the subagent ended. */
+  const told = (lead: ThreadId) =>
+    until(lead, (candidate) => candidate.subagents.some((entry) => !OPEN.has(entry.status))).pipe(
+      Effect.map(({ subagents: [task] }) => `${task?.status}: ${task?.result ?? "nothing"}`),
+    );
+  return { orchestrator, id, chatOf, until, create, say, delegate, told };
+});
+
+/**
+ * Plays one moment in a chat of its own, and in a subagent of a lead. `silence` is what passes
+ * while the silent program is watched, before the person presses Stop.
+ */
+export const playMoment = Effect.fn("playMoment")(function* (
+  folder: string,
+  program: string,
+  moment: string,
+  silence: Effect.Effect<void> = Effect.void,
+) {
+  const hands = yield* makeHands(folder, program, moment);
+  const { orchestrator, id, chatOf, until, say } = hands;
+  const stopped = moment === "silent" || moment === "answer-after-stop";
   const ended = (which: number) => (chat: OrchestrationV2ThreadProjection) => {
     const run = runOf(chat, which);
     return run !== undefined && !OPEN.has(run.status);
@@ -535,7 +582,7 @@ export const playMoment = Effect.fn("playMoment")(function* (
   });
 
   const chat = threadIdOf(program, moment, "chat");
-  yield* create(chat, modelSelection);
+  yield* hands.create(chat);
   const banner = new Set<string>();
   yield* orchestrator
     .streamStoredEventsFrom({
@@ -552,7 +599,7 @@ export const playMoment = Effect.fn("playMoment")(function* (
       ),
       Effect.forkChild,
     );
-  yield* say(chat, modelSelection, `Do it. MOMENT:${moment}`);
+  yield* say(chat, `Do it. MOMENT:${moment}`);
   let waiting: Seen | undefined;
   if (moment === "silent") {
     yield* until(chat, spoke);
@@ -562,7 +609,7 @@ export const playMoment = Effect.fn("playMoment")(function* (
   if (moment === "killed-asking") yield* killAsking(chat);
   if (stopped) yield* pressStop(chat);
   yield* until(chat, ended(1));
-  yield* say(chat, modelSelection, "Go on. MOMENT:fine");
+  yield* say(chat, "Go on. MOMENT:fine");
   // Read once the next turn is over, so that whatever came late counts as well.
   const after = yield* until(
     chat,
@@ -571,38 +618,123 @@ export const playMoment = Effect.fn("playMoment")(function* (
   const person = look(after, 1);
   const next = look(after, 2);
 
-  const lead = threadIdOf(program, moment, "lead");
-  yield* create(lead, leadSelection);
-  yield* say(lead, leadSelection, "Wait for it. MOMENT:silent");
-  const leading = (yield* until(lead, (candidate) =>
-    candidate.runs.some((run) => run.status === "running" && run.rootNodeId !== null),
-  )).runs[0]!;
-  yield* orchestrator.dispatch({
-    type: "delegated_task.request",
-    createdBy: "agent",
-    creationSource: "mcp",
-    commandId: CommandId.make(id("delegate")),
-    parentThreadId: lead,
-    parentRunId: leading.id,
-    parentNodeId: leading.rootNodeId!,
-    task: `Do it. MOMENT:${moment}`,
-    title: "Worst",
-    modelSelection,
-    runtimeMode,
-    interactionMode: "default",
-    completionWake: "always",
-  });
-  const child = (yield* chatOf(lead)).subagents[0]?.childThreadId;
+  const { lead, child } = yield* hands.delegate(`Do it. MOMENT:${moment}`);
   if (moment === "killed-asking" && child != null) yield* killAsking(child);
   if (stopped && child != null) yield* pressStop(child);
-  const task = (yield* until(lead, (candidate) =>
-    candidate.subagents.some((entry) => !OPEN.has(entry.status)),
-  )).subagents[0];
   return {
     ...(waiting === undefined ? {} : { waiting }),
     person,
     banner: [...banner],
     next,
-    lead: `${task?.status ?? "none"}: ${task?.result ?? "nothing"}`,
+    lead: yield* hands.told(lead),
   } satisfies Outcome;
+});
+
+/** The chats that lose their network: at once, after the first words, and one that is stopped. */
+const OUTAGE_CHATS = { atOnce: "offline", midway: "cut-off", stopped: "offline" };
+
+export interface OutageOutcome {
+  /** The turns of each chat: how each ended, whether it is tried again, and its words. */
+  readonly chats: Record<
+    string,
+    { readonly waiting: ReadonlyArray<string>; readonly after: ReadonlyArray<string> }
+  >;
+  /** The reason a chat gives while it waits. */
+  readonly failure: string | null;
+  /** What still looks alive in any chat once all is over. */
+  readonly open: ReadonlyArray<string>;
+  /** Every prompt the program got, in which of its conversations, and whether it met a network. */
+  readonly heard: ReadonlyArray<{
+    readonly text: string;
+    readonly offline: boolean;
+    readonly session: string;
+  }>;
+  readonly lead: string;
+}
+
+/**
+ * Takes the internet from a program for some minutes while its chats work, and gives it back.
+ * `network` is what the server finds when it looks, and `skip` passes the time.
+ */
+export const playOutage = Effect.fn("playOutage")(function* (
+  folder: string,
+  program: string,
+  network: { up: boolean },
+  skip: (duration: Duration.Input) => Effect.Effect<void>,
+) {
+  const hands = yield* makeHands(folder, program, "offline");
+  const home = NodePath.join(folder, slug(program), "offline");
+  const gone = NodePath.join(home, "offline");
+  NodeFS.writeFileSync(gone, "");
+  network.up = false;
+  const chats = new Map<string, ThreadId>();
+  for (const [role, moment] of Object.entries(OUTAGE_CHATS)) {
+    const chat = threadIdOf(program, "offline", role);
+    chats.set(role, chat);
+    yield* hands.create(chat);
+    yield* hands.say(chat, `Do it (${role}). MOMENT:${moment}`);
+  }
+  const { lead, child } = yield* hands.delegate("Do it (subagent). MOMENT:offline");
+  chats.set("subagent", child!);
+  const turns = (chat: OrchestrationV2ThreadProjection) =>
+    chat.runs.map((run) =>
+      [
+        run.status,
+        run.automaticProviderRetry?.status,
+        ...chat.turnItems.flatMap((item) =>
+          item.type === "assistant_message" && item.runId === run.id ? [item.text.trim()] : [],
+        ),
+      ]
+        .filter(Boolean)
+        .join(" "),
+    );
+  const lookAtAll = Effect.map(
+    Effect.forEach(chats, ([role, chat]) =>
+      Effect.map(hands.chatOf(chat), (seen) => [role, seen] as const),
+    ),
+    (entries) => new Map(entries),
+  );
+  for (const chat of chats.values())
+    yield* hands.until(chat, (candidate) => candidate.runs[0]?.status === "failed");
+  const stopped = chats.get("stopped")!;
+  yield* hands.orchestrator.dispatch({
+    type: "run.interrupt",
+    commandId: CommandId.make(hands.id("stop")),
+    threadId: stopped,
+    runId: (yield* hands.chatOf(stopped)).runs[0]!.id,
+    holdQueue: true,
+  });
+  yield* skip("4 minutes");
+  const waiting = yield* lookAtAll;
+  NodeFS.rmSync(gone);
+  network.up = true;
+  // Not in one go: a program that starts again gets its time.
+  const scheduled = (chat: OrchestrationV2ThreadProjection) =>
+    chat.runs.some((run) => run.automaticProviderRetry?.status === "scheduled");
+  for (let waited = 0; waited < 60; waited += 1) {
+    if (![...(yield* lookAtAll).values()].some(scheduled)) break;
+    yield* skip("5 seconds");
+  }
+  const over = (candidate: OrchestrationV2ThreadProjection) =>
+    !scheduled(candidate) && candidate.runs.every((run) => !OPEN.has(run.status));
+  for (const chat of chats.values()) yield* hands.until(chat, over);
+  const told = yield* hands.told(lead);
+  // Nothing begins again later.
+  yield* skip("2 minutes");
+  const after = yield* lookAtAll;
+  return {
+    chats: Object.fromEntries(
+      [...waiting].map(([role, seen]) => [
+        role,
+        { waiting: turns(seen), after: turns(after.get(role)!) },
+      ]),
+    ),
+    failure: look(waiting.get("atOnce")!, 1).failure,
+    open: [...after.values()].flatMap(openIn),
+    heard: NodeFS.readFileSync(NodePath.join(home, "heard.log"), "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line)),
+    lead: told,
+  } satisfies OutageOutcome;
 });

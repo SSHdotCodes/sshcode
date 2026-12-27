@@ -5,7 +5,30 @@ import {
   type OrchestrationV2ThreadLaunchWorkspaceStrategy,
   type ScheduledTask,
   type ScheduledTaskUpsertSchedule,
+  type ServerConfig,
 } from "@t3tools/contracts";
+import * as Equal from "effect/Equal";
+
+/** Keep local input on a clash so the editor can show it for review before saving. */
+export function scheduledTaskMerge<Draft>(base: Draft, local: Draft, incoming: Draft) {
+  const conflicts: string[] = [];
+  function field<T>(
+    name: string,
+    read: (draft: Draft) => T,
+    compareAs: (value: T) => unknown = (value) => value,
+  ): T {
+    const before = compareAs(read(base));
+    const here = read(local);
+    const there = read(incoming);
+    const edited = compareAs(here);
+    const latest = compareAs(there);
+    if (Equal.equals(before, latest) || Equal.equals(edited, latest)) return here;
+    if (Equal.equals(before, edited)) return there;
+    conflicts.push(name);
+    return here;
+  }
+  return { field, conflicts };
+}
 
 /** By `Date#getDay`. */
 export const SCHEDULED_TASK_WEEKDAY_LABELS = [
@@ -40,6 +63,76 @@ export const SCHEDULED_TASK_WORKSPACE_LABELS: Readonly<
 export const SCHEDULED_TASK_GONE = "This scheduled task no longer exists.";
 export const SCHEDULED_TASK_AWAY = "Reconnect this computer before saving.";
 
+export const SCHEDULED_TASK_RUN_MISSED = "Run once when the computer is back";
+export const SCHEDULED_TASK_LIMIT_HOURS = "Limit hours";
+export const SCHEDULED_TASK_HOUR_FIELDS = [
+  ["intervalStart", "From"],
+  ["intervalEnd", "Until"],
+] as const;
+export const SCHEDULED_TASK_OVERNIGHT = "Starts on the selected days and ends the next day.";
+export const INTERVAL_LIMITS_UPDATE = "Update SSHCode on this computer to limit hours or days.";
+export const INVALID_INTERVAL_HOURS = "Choose different start and end times.";
+
+/** Omit clears on older computers. The form reports an error for active options they lack. */
+export function omitUnsupportedScheduleClears(
+  schedule: ScheduledTaskUpsertSchedule,
+  config:
+    | Pick<ServerConfig, "scheduledTaskIntervalLimits" | "scheduledTaskCatchUp">
+    | null
+    | undefined,
+): ScheduledTaskUpsertSchedule {
+  if (
+    schedule.type === "interval" &&
+    !config?.scheduledTaskIntervalLimits &&
+    !schedule.hours &&
+    !schedule.weekdays?.length
+  ) {
+    return { type: "interval", everyMs: schedule.everyMs };
+  }
+  if (
+    schedule.type === "fixed_time" &&
+    !config?.scheduledTaskCatchUp &&
+    schedule.runMissed === false
+  ) {
+    const { runMissed: _, ...rest } = schedule;
+    return rest;
+  }
+  return schedule;
+}
+
+export function intervalTimes(hours?: string | null) {
+  return {
+    intervalStart: hours?.slice(0, 5) ?? "09:00",
+    intervalEnd: hours?.slice(6) ?? "17:00",
+  };
+}
+
+/** An untouched limit is omitted. Clearing one takes an explicit empty week or null hours. */
+export function intervalFromDraft(draft: {
+  readonly intervalMinutes: string;
+  readonly intervalDays?: Iterable<number> | undefined;
+  readonly limitHours?: boolean | undefined;
+  readonly intervalStart: string;
+  readonly intervalEnd: string;
+}): Extract<ScheduledTaskUpsertSchedule, { type: "interval" }> | null {
+  const { intervalDays, limitHours, intervalStart, intervalEnd } = draft;
+  const weekdays = intervalDays && [...new Set(intervalDays)].sort((a, b) => a - b);
+  if (
+    weekdays &&
+    (!weekdays.length || weekdays.some((day) => !Number.isInteger(day) || day < 0 || day > 6))
+  )
+    return null;
+  if (limitHours && (!intervalStart || !intervalEnd || intervalStart === intervalEnd)) return null;
+  return {
+    type: "interval",
+    everyMs: Math.round(Number(draft.intervalMinutes) * 60_000),
+    ...(weekdays ? { weekdays: weekdays.length === 7 ? [] : weekdays } : {}),
+    ...(limitHours === undefined
+      ? {}
+      : { hours: limitHours ? `${intervalStart}-${intervalEnd}` : null }),
+  };
+}
+
 /** Asked before a delete: nothing brings the task, its history or its webhook URL back. */
 export const deleteScheduledTaskQuestion = (task: Pick<ScheduledTask, "title" | "schedule">) => ({
   title: `Delete scheduled task "${task.title}"?`,
@@ -65,6 +158,19 @@ export function missingScheduledTaskFieldsMessage(fields: {
       ? missing.join(" and ")
       : `${missing.slice(0, -1).join(", ")}, and ${missing.at(-1)}`;
   return `Fill in ${list}.`;
+}
+
+/**
+ * Whether a saved webhook task already has a signing secret stored on the computer.
+ * Indirect sessions omit `task.webhook` to keep the bearer URL private, so a saved
+ * signature configuration itself proves the secret is present.
+ */
+export function scheduledTaskHasWebhookSecret(
+  task: Pick<ScheduledTask, "schedule" | "webhook"> | null | undefined,
+): boolean {
+  if (task?.schedule.type !== "webhook") return false;
+  if (task.webhook !== undefined) return task.webhook.hasSecret;
+  return task.schedule.signature !== null;
 }
 
 /** Null while the schedule can run. A null schedule is one the form could not read as its kind. */

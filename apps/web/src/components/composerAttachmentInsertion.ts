@@ -1,4 +1,7 @@
 import type { Editor, EditorEvents } from "@tiptap/core";
+import type { Node } from "@tiptap/pm/model";
+import type { Transaction } from "@tiptap/pm/state";
+import { Step, StepResult } from "@tiptap/pm/transform";
 import {
   flatToMarkdown,
   flatToPm,
@@ -7,7 +10,7 @@ import {
   serializeEditorDoc,
 } from "../composer-rich-text-doc";
 import {
-  type ComposerContextReference,
+  type ComposerInlineReference,
   formatInlineContextReference,
   inlineContextReferenceReplacement,
 } from "../lib/composerContextReferences";
@@ -16,12 +19,37 @@ import { markAsClipboardEdit } from "../composer-undo-grouping";
 const INSERTION_ORDER_META = "composerAttachmentInsertionOrder";
 let nextInsertionOrder = 0;
 
+/** A paste into an empty box has thumbnails but no text. Keep its place among the
+ * editor's undo steps without adding invisible characters or retaining image bytes. */
+export class ShelfImageStep extends Step {
+  constructor(
+    readonly ids: readonly string[],
+    readonly remove = false,
+  ) {
+    super();
+  }
+  apply(doc: Node) {
+    return StepResult.ok(doc);
+  }
+  invert() {
+    return new ShelfImageStep(this.ids, !this.remove);
+  }
+  map() {
+    return this;
+  }
+  toJSON() {
+    return { stepType: "shelfImages", ids: this.ids, remove: this.remove };
+  }
+}
+
 export function captureComposerAttachmentInsertion(editor: Editor) {
   const order = nextInsertionOrder++;
   let { from, to } = editor.state.selection;
   let lost = false;
+  let edited = false;
   const track = ({ transaction, appendedTransactions }: EditorEvents["transaction"]) => {
     for (const tr of [transaction, ...appendedTransactions]) {
+      edited ||= tr.docChanged;
       // Stay before text typed at the paste point, but after an earlier capture's references.
       const insertion: { order: number; from: number; end: number } | undefined =
         tr.getMeta(INSERTION_ORDER_META);
@@ -45,7 +73,23 @@ export function captureComposerAttachmentInsertion(editor: Editor) {
     editor.off("transaction", track);
   };
   return {
-    insert: (references: ReadonlyArray<ComposerContextReference>): boolean => {
+    /** Whether nobody changed the text since: undo then means this insertion, not an earlier edit. */
+    isUntouched: () => !edited && !editor.isDestroyed,
+    recordShelfImages: (ids: readonly string[]) => {
+      if (editor.isDestroyed || lost || !ids.length) return;
+      editor.view.dispatch(
+        markAsClipboardEdit(editor.state.tr.step(new ShelfImageStep(ids)), "paste"),
+      );
+    },
+    /** Hands the place over to a paste of its own, or null when it is gone. */
+    take: (): { from: number; to: number } | null => {
+      dispose();
+      return lost || editor.isDestroyed ? null : { from, to };
+    },
+    /** Tells insertions captured later at the same place to stay behind this paste. */
+    mark: (tr: Transaction, start: number): Transaction =>
+      tr.setMeta(INSERTION_ORDER_META, { order, from: start, end: tr.selection.to }),
+    insert: (references: ReadonlyArray<ComposerInlineReference>): boolean => {
       dispose();
       if (lost || editor.isDestroyed || references.length === 0) return false;
       const nodeType = editor.schema.nodes["composer-context-reference"];
@@ -59,17 +103,23 @@ export function captureComposerAttachmentInsertion(editor: Editor) {
         },
         references,
       );
-      const acceptsReference =
-        editor.state.doc.resolve(from).parent.type.contentMatch.matchType(nodeType) !== null;
+      const { parent, parentOffset } = editor.state.doc.resolve(from);
+      const acceptsReference = parent.type.contentMatch.matchType(nodeType) !== null;
       const content = acceptsReference
         ? references.flatMap((reference) => [
-            nodeType.create({ ...reference, source: formatInlineContextReference(reference) }),
+            editor.schema.node("path" in reference ? "composer-mention" : nodeType, {
+              ...reference,
+              source: formatInlineContextReference(reference),
+            }),
             editor.schema.text(" "),
           ])
         : [editor.schema.text(edit.text)];
       if (acceptsReference && edit.text.startsWith(" ")) content.unshift(editor.schema.text(" "));
       const replaceEnd = flatToPm(map, markdownToFlat(map, edit.end));
-      const tr = editor.state.tr.replaceWith(from, replaceEnd, content);
+      const tr = editor.state.tr;
+      // Below a divider or a code block the caret is on its own line already.
+      if (acceptsReference && parentOffset > 0 && edit.text.startsWith("\n")) tr.split(from);
+      tr.replaceWith(tr.mapping.map(from), tr.mapping.map(replaceEnd), content);
       editor.view.dispatch(
         markAsClipboardEdit(tr, "paste").setMeta(INSERTION_ORDER_META, {
           order,

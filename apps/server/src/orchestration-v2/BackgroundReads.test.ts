@@ -25,6 +25,7 @@ import * as Statement from "effect/sql/Statement";
 import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
+import { overviewSummaryDigest, readOverviewDigest } from "../overview/OverviewSummary.ts";
 import * as EventStore from "../persistence/OrchestrationEventStore.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ChatControls from "../sessionBoxes/chatControls.ts";
@@ -105,6 +106,20 @@ it.effect(
             assert.isAbove(history, match);
           }
         }
+        spans.length = 0;
+        // Check messages, tool outputs and question cards for attachments in one reader snapshot.
+        yield* store
+          .getThreadAttachmentIds(ThreadId.make("thread:cleanup"))
+          .pipe(
+            Effect.withTracer(tracer),
+            Effect.provideService(Statement.SpanPropagationEnabled, true),
+          );
+        assert.deepEqual(
+          spans
+            .filter((span) => span.name === "sql.transaction")
+            .map((span) => span.attributes.get("db.connection")),
+          ["reader"],
+        );
         spans.length = 0;
         const replay = {
           threadId: ThreadId.make("thread:replay"),
@@ -423,7 +438,7 @@ it.effect(
           occurredAt: now,
           payload: run,
         });
-        yield* store.apply({
+        const reply = {
           id: EventId.make("event:reader-shell:reply"),
           type: "turn-item.updated",
           threadId,
@@ -451,7 +466,32 @@ it.effect(
             text: "All done.",
             streaming: false,
           },
-        });
+        } satisfies OrchestrationV2DomainEvent;
+        yield* store.apply(reply);
+        // A nested shell read sees the write, but it must not seed Home's completed reply cache.
+        const sql = yield* SqlClient.SqlClient;
+        const rolledBack = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              yield* store.apply({
+                ...reply,
+                id: EventId.make("event:reader-shell:uncommitted"),
+                payload: { ...reply.payload, text: "Never committed." },
+              });
+              assert.equal(
+                (yield* store.getThreadShell(threadId))?.replyPreview,
+                "Never committed.",
+              );
+              const nested = yield* store.getShellSnapshot();
+              assert.equal(
+                nested.threads.find((row) => row.id === threadId)?.replyPreview,
+                "Never committed.",
+              );
+              return yield* Effect.fail("roll back" as const);
+            }),
+          )
+          .pipe(Effect.flip);
+        assert.equal(rolledBack, "roll back");
         const spans: Tracer.NativeSpan[] = [];
         const tracer = Tracer.make({
           span(options) {
@@ -788,6 +828,43 @@ it.effect("lists the finished subagent a chat still waits for", () =>
     }
     yield* wait(childId, "completed");
     assert.deepEqual(yield* listed, [rootId]);
+  }).pipe(
+    Effect.provide(
+      ProjectionStore.layer.pipe(
+        Layer.provideMerge(Sqlite.layerMemory),
+        Layer.provide(NodeServices.layer),
+      ),
+    ),
+  ),
+);
+
+it.effect("Overview does not classify replies older than its digest window", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    yield* applyChat({ id: ThreadId.make("older"), reply: "Already delivered." });
+    yield* TestClock.adjust("3 hours");
+    yield* applyChat({ id: ThreadId.make("recent"), reply: "Just finished." });
+    yield* applyChat({ id: ThreadId.make("working"), reply: "Still working.", working: true });
+    const classify = vi.spyOn(SessionBoxes, "sessionBoxAttention");
+    yield* Effect.addFinalizer(() => Effect.sync(() => classify.mockRestore()));
+    const now = DateTime.toEpochMillis(yield* DateTime.now);
+    const digest = yield* readOverviewDigest(
+      store,
+      { list: () => Effect.succeed({ items: [] }) },
+      now,
+    );
+    assert.deepEqual(
+      classify.mock.calls.map(([reply]) => reply),
+      ["Just finished."],
+    );
+    assert.include(digest.text, "Just finished.");
+    assert.include(digest.text, "Still working.");
+    const full = yield* store.getShellSnapshot();
+    assert.deepEqual(digest, overviewSummaryDigest(full.threads, [], now));
+    assert.equal(
+      full.threads.find((row) => row.id === "older")?.replyPreview,
+      "Already delivered.",
+    );
   }).pipe(
     Effect.provide(
       ProjectionStore.layer.pipe(

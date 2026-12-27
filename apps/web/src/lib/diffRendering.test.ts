@@ -6,6 +6,7 @@ import {
   buildFileDiffIdentityKey,
   buildFileDiffRenderKey,
   buildPatchCacheKey,
+  describeFileDiffWithoutHunks,
   describeFileModeChange,
   getDiffLineStat,
   getRenderablePatch,
@@ -495,5 +496,70 @@ describe("files without a changed line", () => {
     expect(describeFileModeChange({ mode: "100644", prevMode: "100755" })).toBe(
       "No longer executable",
     );
+  });
+
+  it("labels binary, empty, and pure-rename diffs that have no hunks", () => {
+    const parsed = getRenderablePatch(
+      [
+        "diff --git a/media/photo.png b/media/photo.png",
+        "index 54aab6b..b5a4d15 100644",
+        "Binary files a/media/photo.png and b/media/photo.png differ",
+        "diff --git a/empty.txt b/empty.txt",
+        "new file mode 100644",
+        "index 0000000..e69de29",
+        "diff --git a/old.ts b/new.ts",
+        "similarity index 100%",
+        "rename from old.ts",
+        "rename to new.ts",
+        "diff --git a/run.sh b/run.sh",
+        "old mode 100644",
+        "new mode 100755",
+        "",
+      ].join("\n"),
+      "no-hunks",
+    );
+    if (parsed?.kind !== "files") throw new Error("Not parsed.");
+    expect(parsed.files.map(describeFileDiffWithoutHunks)).toEqual([
+      "Binary file",
+      "Empty file",
+      "Renamed",
+      null,
+    ]);
+  });
+
+  it("calls a file binary only when Git says so", () => {
+    // What `git diff --ignore-all-space` gives for a script that became executable and got
+    // spaces at the end of a line, beside a program that changed.
+    const parsed = getRenderablePatch(
+      [
+        "diff --git a/run.sh b/run.sh",
+        "old mode 100644",
+        "new mode 100755",
+        "index 32c95e0..b1b8c0f",
+        "diff --git a/tool b/tool",
+        "old mode 100644",
+        "new mode 100755",
+        "index a7c2b11..0f3d4e5",
+        "Binary files a/tool and b/tool differ",
+        "diff --git a/data.bin b/data.bin",
+        "index 54aab6b..b5a4d15 100644",
+        "GIT binary patch",
+        "literal 3",
+        "KcmZQz",
+        "",
+      ].join("\n"),
+      "whitespace",
+    );
+    if (parsed?.kind !== "files") throw new Error("Not parsed.");
+    expect(
+      parsed.files.map((file) => [
+        describeFileModeChange(file),
+        describeFileDiffWithoutHunks(file),
+      ]),
+    ).toEqual([
+      ["Now executable", null],
+      ["Now executable", "Binary file"],
+      [null, "Binary file"],
+    ]);
   });
 });

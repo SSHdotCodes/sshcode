@@ -1,5 +1,8 @@
 import { assert, it } from "@effect/vitest";
 import {
+  CheckpointId,
+  CheckpointRef,
+  CheckpointScopeId,
   EventId,
   MessageId,
   NodeId,
@@ -25,6 +28,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
+import { threadDeletionRecords } from "./ThreadDeletion.ts";
 
 const threadId = ThreadId.make("thread:control-reads");
 const providerThreadId = ProviderThreadId.make("provider-thread:control-reads");
@@ -351,4 +355,205 @@ it.effect.each(storageCases)(
         ),
       );
     }).pipe(Effect.provide(Layer.merge(storeLayer, SqlitePersistence.layerMemory))),
+);
+
+it.effect.each(storageCases)(
+  "$storage: deletion keeps the attempt linking a live turn to a run until the run ends",
+  ({ storeLayer }) =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const events = fixtureEvents(now);
+      yield* Effect.forEach(events, (event) => store.apply(event), { discard: true });
+      const attempt = events.find((event) => event.type === "run-attempt.created")!;
+      yield* store.apply({
+        ...attempt,
+        type: "run-attempt.updated",
+        payload: { ...attempt.payload, status: "completed", completedAt: now },
+      });
+      const active = yield* store.getThreadRecords(threadId, ...threadDeletionRecords);
+      assert.equal(active.attempts[0]?.id, active.providerTurns[0]?.runAttemptId);
+      assert.equal(active.attempts[0]?.runId, runId);
+      const run = events.find((event) => event.type === "run.created")!;
+      yield* store.apply({
+        ...run,
+        type: "run.updated",
+        payload: { ...run.payload, status: "completed", completedAt: now },
+      });
+      const finished = yield* store.getThreadRecords(threadId, ...threadDeletionRecords);
+      assert.isEmpty(finished.attempts);
+      assert.isEmpty(finished.runs);
+    }).pipe(Effect.provide(storeLayer)),
+);
+
+it.effect(
+  "a rewind skips earlier snapshots but keeps turns, prior undos and cleanup after restart",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const events = fixtureEvents(now);
+      yield* Effect.forEach(events, (event) => store.apply(event), { discard: true });
+      const run = events.find((event) => event.type === "run.created")!;
+      const checkpointId = CheckpointId.make("keep-3");
+      for (const ordinal of [1, 2, 3, 4]) {
+        const id = ordinal === 1 ? runId : RunId.make(`rewind-${ordinal}`);
+        yield* store.apply({
+          ...run,
+          type: "run.updated",
+          payload: {
+            ...run.payload,
+            id,
+            ordinal,
+            activeAttemptId: ordinal === 1 ? attemptId : null,
+            status: ordinal === 2 ? "rolled_back" : "completed",
+            completedAt: now,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make(`checkpoint-${ordinal}`),
+          type: "checkpoint.captured",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: CheckpointId.make(`keep-${ordinal}`),
+            threadId,
+            scopeId: CheckpointScopeId.make("root"),
+            runId: id,
+            nodeId,
+            parentCheckpointId: null,
+            ordinalWithinScope: ordinal,
+            appRunOrdinal: ordinal,
+            ref: CheckpointRef.make(`refs/t3/rewind-${ordinal}`),
+            status: ordinal === 4 ? "stale" : "ready",
+            files: [],
+            capturedAt: now,
+          },
+        });
+      }
+      yield* sql`UPDATE orchestration_v2_projection_checkpoints SET payload_json = '{}' WHERE checkpoint_id = 'keep-1'`;
+      const fields = [
+        "runs",
+        "attempts",
+        "providerThreads",
+        "providerTurns",
+        "checkpoints",
+      ] as const;
+      const asked = yield* store.getThreadRecords(threadId, fields, {
+        rollback: { checkpointId, phase: "request" },
+      });
+      assert.deepEqual(
+        asked.checkpoints.map((c) => c.id),
+        [checkpointId],
+      );
+      const current = yield* store.getThreadRecords(threadId, fields, {
+        rollback: { checkpointId, phase: "execute" },
+      });
+      assert.deepEqual(
+        current.runs.map((r) => r.ordinal),
+        [2, 3, 4],
+      );
+      assert.deepEqual(
+        current.checkpoints.map((c) => c.status),
+        ["ready", "stale"],
+      );
+      assert.equal(current.providerTurns[0]?.id, providerTurnId);
+      const session = events.find((event) => event.type === "provider-thread.updated")!;
+      yield* store.apply({
+        ...session,
+        payload: {
+          ...session.payload,
+          id: ProviderThreadId.make("other-session"),
+          nativeThreadRef: null,
+        },
+      });
+      const switched = yield* store.getThreadRecords(threadId, fields, {
+        rollback: { checkpointId, phase: "execute" },
+      });
+      assert.deepEqual(
+        switched.runs.map((r) => r.ordinal),
+        [1, 2, 3, 4],
+      );
+      assert.equal(switched.attempts[0]?.id, attemptId);
+      // A baseline can follow an earlier checkpoint that is undone with it.
+      yield* sql`DELETE FROM orchestration_v2_projection_checkpoints WHERE checkpoint_id = 'keep-1'`;
+      yield* sql`UPDATE orchestration_v2_projection_checkpoints SET app_run_ordinal = NULL,
+        payload_json = json_set(payload_json, '$.appRunOrdinal', NULL) WHERE checkpoint_id = 'keep-3'`;
+      const baseline = yield* store.getThreadRecords(threadId, fields, {
+        rollback: { checkpointId: CheckpointId.make("keep-3"), phase: "execute" },
+      });
+      assert.deepEqual(
+        baseline.checkpoints.map((c) => c.ordinalWithinScope),
+        [2, 3, 4],
+      );
+    }).pipe(
+      Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+    ),
+);
+
+it.effect("a fork reads the chosen run and its native turn even if other history is damaged", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const now = yield* DateTime.now;
+    const events = fixtureEvents(now);
+    const original = events.find((event) => event.type === "run.created")!;
+    yield* Effect.forEach(events, (event) => store.apply(event), { discard: true });
+    const stable = {
+      ...original.payload,
+      status: "completed" as const,
+      completedAt: now,
+      checkpointId: CheckpointId.make("stable"),
+    };
+    yield* store.apply({ ...original, type: "run.updated", payload: stable });
+    yield* store.apply({
+      id: EventId.make("stable-checkpoint"),
+      type: "checkpoint.captured",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: stable.checkpointId,
+        threadId,
+        scopeId: CheckpointScopeId.make("root"),
+        runId,
+        nodeId,
+        parentCheckpointId: null,
+        ordinalWithinScope: 1,
+        appRunOrdinal: 1,
+        ref: CheckpointRef.make("refs/t3/stable"),
+        status: "ready",
+        files: [],
+        capturedAt: now,
+      },
+    });
+    const other = RunId.make("other");
+    yield* store.apply({
+      ...original,
+      id: EventId.make("newer"),
+      payload: { ...stable, id: other, ordinal: 2, checkpointId: null, activeAttemptId: null },
+    });
+    // The last finished run without a checkpoint isn't the latest stable answer.
+    yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = '{}' WHERE run_id = ${other}`;
+    for (const forkSource of [
+      { type: "latest_stable" },
+      { type: "run", runId },
+      { type: "checkpoint", checkpointId: stable.checkpointId },
+    ] as const) {
+      const records = yield* store.getThreadRecords(
+        threadId,
+        ["runs", "checkpoints", "providerThreads", "attempts", "providerTurns"],
+        { forkSource },
+      );
+      if (forkSource.type === "checkpoint") assert.equal(records.checkpoints[0]?.runId, runId);
+      assert.deepEqual(
+        records.runs.map((run) => run.id),
+        [runId],
+      );
+      assert.equal(records.providerThreads[0]?.id, providerThreadId);
+      assert.equal(records.providerTurns[0]?.nativeTurnRef?.nativeId, "native-control-turn");
+    }
+  }).pipe(
+    Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+  ),
 );

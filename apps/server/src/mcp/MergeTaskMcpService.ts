@@ -294,6 +294,7 @@ const make = Effect.gen(function* () {
         "-z",
         "--no-renames",
         "--untracked-files=normal",
+        "--ignore-submodules=none",
       ]);
       if (status.code !== 0) {
         return yield* failure(
@@ -354,7 +355,12 @@ const make = Effect.gen(function* () {
       Effect.flatMap((finished) =>
         finished
           ? Effect.void
-          : Effect.fail(failure("invalid_request", "The task is still running.")),
+          : Effect.fail(
+              failure(
+                "invalid_request",
+                "The task is still running. Merge it once its result arrives.",
+              ),
+            ),
       ),
     );
 
@@ -834,14 +840,17 @@ const make = Effect.gen(function* () {
     task: DelegateTaskDetails,
   ): Effect.Effect<MergeRepositoryInput, OrchestratorMcpFailure> =>
     Effect.gen(function* () {
-      const { threadId: callerThreadId, projectId: callerProjectId } = lead;
+      const { projectId: callerProjectId } = lead;
       if (
         task.status !== "completed" &&
         task.status !== "failed" &&
         task.status !== "cancelled" &&
         task.status !== "interrupted"
       ) {
-        return yield* failure("invalid_request", "The task is still running.");
+        return yield* failure(
+          "invalid_request",
+          "The task is still running. Merge it once its result arrives.",
+        );
       }
       if (task.worktree?.branch == null) {
         return yield* failure("invalid_request", "The task has no worktree branch to merge.");

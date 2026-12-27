@@ -68,19 +68,17 @@ export const readAgentActivityPublishingActive = (
             Option.isSome(bytes) ? new TextDecoder().decode(bytes.value) : null,
           ),
         );
-    const [enabled, url, environmentCredential] = yield* Effect.all([
-      readSecretString(PUBLISH_AGENT_ACTIVITY_SECRET),
-      readSecretString(RELAY_URL_SECRET),
-      readSecretString(RELAY_ENVIRONMENT_CREDENTIAL_SECRET),
-    ]);
+    // Each file read can cost a full event loop turn during discovery on a busy server.
+    const enabled = yield* readSecretString(PUBLISH_AGENT_ACTIVITY_SECRET);
+    if (!isAgentActivityPublishingEnabledValue(enabled)) return false;
+    const [url, environmentCredential] = yield* Effect.all(
+      [readSecretString(RELAY_URL_SECRET), readSecretString(RELAY_ENVIRONMENT_CREDENTIAL_SECRET)],
+      { concurrency: "unbounded" },
+    );
     // Empty strings are as unconfigured as missing files: the publisher's
     // truthiness gate skips them, so the capability must too.
     return (
-      isAgentActivityPublishingEnabledValue(enabled) &&
-      url !== null &&
-      url !== "" &&
-      environmentCredential !== null &&
-      environmentCredential !== ""
+      url !== null && url !== "" && environmentCredential !== null && environmentCredential !== ""
     );
   }).pipe(Effect.orElseSucceed(() => false));
 

@@ -137,20 +137,56 @@ export function createSentDraftStorage(input: {
     );
   };
 
+  // If the draft did not fit, its original send entry is still the only saved copy.
+  // Once a later edit or clear sticks, that copy must not come back on the next launch.
+  const unsaved = new Map<MessageId, { composerKey: string; sentAt: number; part: boolean }>();
+  const draftSaved = (composerKey: string, cleared = false) => {
+    for (const [id, pending] of unsaved) {
+      if (pending.composerKey !== composerKey) continue;
+      unsaved.delete(id);
+      const entry = read(keyOf(id));
+      if (!entry?.draft || entry.sentAt !== pending.sentAt) continue;
+      try {
+        if (cleared) storage.removeItem(keyOf(id));
+        else if (pending.part) markPart(entry, partOf(entry.draft));
+        else markRestored({ ...entry, composerKey }, entry.draft);
+      } catch {
+        // The text is safe now. Leaving the full entry would restore a second copy.
+        storage.removeItem(keyOf(id));
+      }
+    }
+  };
+
   return {
+    draftSaved,
     /** Throws when storage is full, like any write to it. */
-    hold: (entry: Omit<SentDraftEntry, "restored">) =>
-      storage.setItem(keyOf(entry.messageId), JSON.stringify(entry)),
-    forget: (messageId: MessageId) => storage.removeItem(keyOf(messageId)),
-    /** The message is a draft again, and the server may still have it. */
-    /** `composerKey` is where it is now: a new chat's draft can have become the chat meanwhile. */
+    hold: (entry: Omit<SentDraftEntry, "restored">) => {
+      storage.setItem(keyOf(entry.messageId), JSON.stringify(entry));
+      unsaved.delete(entry.messageId);
+    },
+    forget: (messageId: MessageId) => {
+      unsaved.delete(messageId);
+      storage.removeItem(keyOf(messageId));
+    },
+    /**
+     * The message is a draft again, and the server may still have it. `composerKey` is where it is
+     * now: a new chat's draft can have become the chat meanwhile.
+     */
     markRestored: (
       messageId: MessageId,
-      draft: PersistedComposerThreadDraftState,
+      draft: PersistedComposerThreadDraftState | undefined,
       composerKey: string,
     ) => {
       const entry = read(keyOf(messageId));
-      if (entry) markRestored({ ...entry, composerKey }, draft);
+      if (!entry) return;
+      // A failed write left the restored message, or what is attached to it, in memory only. Keep
+      // its send entry intact.
+      const savedIds = new Set(draft && partOf(draft).ids);
+      if (!draft || (entry.draft && partOf(entry.draft).ids.some((id) => !savedIds.has(id)))) {
+        if (entry.draft) unsaved.set(messageId, { composerKey, sentAt: entry.sentAt, part: false });
+        return;
+      }
+      markRestored({ ...entry, composerKey }, draft);
     },
     /**
      * Whether a saved draft is this very message, put back by a window opened meanwhile. Without
@@ -158,10 +194,23 @@ export function createSentDraftStorage(input: {
      */
     isMessage: (messageId: MessageId, draft: PersistedComposerThreadDraftState): boolean =>
       read(keyOf(messageId))?.restored === contentFingerprint(draft),
-    /** Newer text was added below the message, which was the whole draft until now. */
-    markPart: (messageId: MessageId, part: SentDraftPart) => {
+    /** A new chat's draft moved to the chat itself, possibly joining a follow-up there. */
+    moveRestored: (messageId: MessageId, composerKey: string, part?: SentDraftPart) => {
       const entry = read(keyOf(messageId));
-      if (entry) markPart(entry, part);
+      if (!entry) return;
+      const pending = unsaved.get(messageId);
+      // Its full copy stays until the new place is saved. Clearing the old one must not drop it.
+      if (pending) {
+        pending.composerKey = composerKey;
+        if (part) pending.part = true;
+      }
+      if (entry.draft && !pending) return;
+      try {
+        if (part && !pending) markPart({ ...entry, composerKey }, part);
+        else storage.setItem(keyOf(messageId), JSON.stringify({ ...entry, composerKey }));
+      } catch (error) {
+        console.error("[composer-draft] could not move a restored message", error);
+      }
     },
     /** The message as part of a draft that newer text was added to, if it was put back there. */
     partOf: (messageId: MessageId): SentDraftPart | undefined => read(keyOf(messageId))?.part,
@@ -221,13 +270,24 @@ export function createSentDraftStorage(input: {
             ? withNewerDraft(entry.draft, newer)
             : { ...current, ...entry.draft };
           if (entry.draftThread) draftThreads[composerKey] ??= entry.draftThread;
+          const original = storage.getItem(key);
           try {
             // Storage may not have room for the same pictures twice.
             if (newer) markPart(entry, partOf(entry.draft));
             else markRestored(entry, entry.draft);
             save(composerKey);
+            draftSaved(composerKey);
           } catch (error) {
             console.error("[composer-draft] could not save a restored message", error);
+            unsaved.set(entry.messageId, { composerKey, sentAt: entry.sentAt, part: !!newer });
+            // Put the bytes back where they fit before shrinking the entry to its ids.
+            if (original !== null && storage.getItem(key) !== original) {
+              try {
+                storage.setItem(key, original);
+              } catch (restoreError) {
+                console.error("[composer-draft] could not keep the original message", restoreError);
+              }
+            }
           }
           if (newer) {
             asPart(entry, partOf(entry.draft));
@@ -235,7 +295,15 @@ export function createSentDraftStorage(input: {
             const below = wholes.get(composerKey);
             if (below) {
               asPart(below.entry, partOf(below.draft));
-              markPart(below.entry, partOf(below.draft));
+              const pending = unsaved.get(below.entry.messageId);
+              if (pending) pending.part = true;
+              else if (!unsaved.has(entry.messageId)) {
+                try {
+                  markPart(below.entry, partOf(below.draft));
+                } catch (error) {
+                  console.error("[composer-draft] could not save a delivery record", error);
+                }
+              }
               wholes.delete(composerKey);
             }
             continue;

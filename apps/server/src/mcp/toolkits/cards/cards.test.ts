@@ -218,7 +218,6 @@ it.effect(
         const unrelatedShell = McpToolAccessTestkit.liveThreadShell(unrelatedId);
         const allShells = [callerShell, rootShell, siblingShell, forkShell, unrelatedShell];
 
-        let callerShared = false;
         let currentWorkspace = workspace;
         const configLayer = ServerConfig.layerTest(workspace, { prefix: "t3-cards-privacy-" });
         const treeLayer = McpHttpServer.toolkitRegistration(CardToolkit, CardHandlers.layer).pipe(

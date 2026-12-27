@@ -22,11 +22,14 @@ vi.mock("electron", () => ({
 import * as DesktopBackendConfiguration from "../../backend/DesktopBackendConfiguration.ts";
 import * as DesktopBackendManager from "../../backend/DesktopBackendManager.ts";
 import * as DesktopBackendPool from "../../backend/DesktopBackendPool.ts";
+import * as DesktopLocalEnvironmentAuth from "../../backend/DesktopLocalEnvironmentAuth.ts";
 import { addChatWindow, removeChatWindow } from "../../electron/chatWindows.ts";
 import * as ElectronDialog from "../../electron/ElectronDialog.ts";
 import * as ElectronWindow from "../../electron/ElectronWindow.ts";
 import * as DesktopAppSettings from "../../settings/DesktopAppSettings.ts";
+import * as DesktopIpc from "../DesktopIpc.ts";
 import {
+  getLocalEnvironmentBearerToken,
   getLocalEnvironmentBootstraps,
   parseClipboardFilePaths,
   getWindowFullscreenState,
@@ -441,4 +444,67 @@ describe("parseClipboardFilePaths", () => {
     assert.deepStrictEqual(parseClipboardFilePaths('{"path":"/a"}'), []);
     assert.deepStrictEqual(parseClipboardFilePaths(""), []);
   });
+});
+
+describe("getLocalEnvironmentBearerToken IPC access", () => {
+  it.effect(
+    "denies untrusted windows and subframes from reading or forgetting a bearer token",
+    () =>
+      Effect.gen(function* () {
+        let listener: DesktopIpc.DesktopIpcHandleListener | undefined;
+        const ipc = DesktopIpc.make({
+          removeHandler: vi.fn(),
+          handle: (_channel, registered) => {
+            listener = registered;
+          },
+          removeAllListeners: vi.fn(),
+          on: vi.fn(),
+        });
+        const mainFrame = { url: "t3code://app/", isDestroyed: () => false };
+        const mainContents = { id: 1, mainFrame, isDestroyed: () => false };
+        yield* ipc.registerWindow(
+          { webContents: mainContents as never as Electron.WebContents, isDestroyed: () => false },
+          { allowedOriginUrl: "t3code://app/", role: "main" },
+        );
+        const forgotten: string[] = [];
+        const authLayer = Layer.succeed(DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth, {
+          getBearerToken: Effect.succeed("local-token"),
+          forgetBearerToken: (token) =>
+            Effect.sync(() => {
+              forgotten.push(token);
+            }),
+        });
+        yield* ipc.handle(getLocalEnvironmentBearerToken).pipe(Effect.provide(authLayer));
+
+        const untrusted = [
+          // Foreign webview / other window
+          {
+            sender: { id: 9, mainFrame: { url: "https://example.com/" } },
+            senderFrame: { url: "https://example.com/", isDestroyed: () => false },
+          },
+          // Subframe inside main window (HTML preview)
+          {
+            sender: mainContents,
+            senderFrame: { url: "about:srcdoc", isDestroyed: () => false },
+          },
+        ];
+        for (const event of untrusted) {
+          const failed = yield* Effect.promise(() =>
+            Promise.resolve(listener!(event as never, "local-token")).then(
+              () => false,
+              () => true,
+            ),
+          );
+          assert.isTrue(failed);
+        }
+        assert.deepStrictEqual(forgotten, []);
+
+        // Registered main window succeeds.
+        const token = yield* Effect.promise(async () =>
+          listener!({ sender: mainContents, senderFrame: mainFrame }, "local-token"),
+        );
+        assert.strictEqual(token, "local-token");
+        assert.deepStrictEqual(forgotten, ["local-token"]);
+      }).pipe(Effect.scoped),
+  );
 });

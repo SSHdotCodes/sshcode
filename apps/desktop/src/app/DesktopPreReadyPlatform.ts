@@ -79,11 +79,13 @@ export const make = Effect.gen(function* () {
       // The portal also requires a valid desktop entry. An AppImage update may
       // have removed the executable referenced by the previous launch's entry.
       try {
-        const applicationsDir = NodePath.posix.join(
-          process.env.XDG_DATA_HOME?.trim() ||
-            NodePath.posix.join(homeDirectory, ".local", "share"),
-          "applications",
-        );
+        // The XDG spec ignores relative base directories.
+        const rawXdgDataHome = process.env.XDG_DATA_HOME?.trim();
+        const xdgDataHome =
+          rawXdgDataHome && rawXdgDataHome.startsWith("/")
+            ? rawXdgDataHome
+            : NodePath.posix.join(homeDirectory, ".local", "share");
+        const applicationsDir = NodePath.posix.join(xdgDataHome, "applications");
         NodeFS.mkdirSync(applicationsDir, { recursive: true });
         const iconPath = Electron.app.isPackaged
           ? NodePath.posix.join(
@@ -130,24 +132,26 @@ export const make = Effect.gen(function* () {
       if (linux.passwordStore !== null && linuxPasswordStoreCommandLine === null) {
         Electron.app.commandLine.appendSwitch("password-store", linux.passwordStore);
       }
-      // Chromium keeps only the last --disable-features value, so pass the merged list.
-      const disableFeatures = DesktopEarlyElectronStartup.resolveLinuxDisableFeaturesSwitch({
-        env: process.env,
-        ozonePlatform: readCommandLineSwitchValue(Electron.app.commandLine, "ozone-platform"),
-        enableFeatures: readCommandLineSwitchValue(Electron.app.commandLine, "enable-features"),
-        disableFeatures: readCommandLineSwitchValue(Electron.app.commandLine, "disable-features"),
-        // Runs only on Hyprland Wayland sessions without an explicit feature override.
-        readHyprctlVersionJson: () =>
-          NodeChildProcess.execFileSync("hyprctl", ["version", "-j"], {
-            encoding: "utf8",
-            stdio: ["ignore", "pipe", "ignore"],
-            timeout: 1000,
-            maxBuffer: 64 * 1024,
-          }),
-      });
-      if (disableFeatures !== null) {
-        Electron.app.commandLine.appendSwitch("disable-features", disableFeatures);
-      }
+    }
+
+    // Chromium keeps only the last --disable-features value, so pass the merged list.
+    const disableFeatures = DesktopEarlyElectronStartup.resolveDisableFeaturesSwitch({
+      platform,
+      env: process.env,
+      ozonePlatform: readCommandLineSwitchValue(Electron.app.commandLine, "ozone-platform"),
+      enableFeatures: readCommandLineSwitchValue(Electron.app.commandLine, "enable-features"),
+      disableFeatures: readCommandLineSwitchValue(Electron.app.commandLine, "disable-features"),
+      // Runs only on Hyprland Wayland sessions without an explicit feature override.
+      readHyprctlVersionJson: () =>
+        NodeChildProcess.execFileSync("hyprctl", ["version", "-j"], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+          timeout: 1000,
+          maxBuffer: 64 * 1024,
+        }),
+    });
+    if (disableFeatures !== null) {
+      Electron.app.commandLine.appendSwitch("disable-features", disableFeatures);
     }
 
     return { linux, linuxPasswordStoreCommandLine };

@@ -8,6 +8,8 @@ import {
 } from "@t3tools/client-runtime/state/terminal";
 
 import {
+  clampDrawerHeight,
+  resolveDrawerHeightBounds,
   shouldClearTerminalSelectionAction,
   shouldHandleTerminalExit,
   terminalContextMenuItems,
@@ -251,4 +253,29 @@ it("keeps marked words while the program goes on printing", () => {
   synchronizeTerminalOutput(terminal, printed, cursor);
   expect(terminal.write).toHaveBeenCalledExactlyOnceWith("second line");
   expect(terminal.clearSelection).toHaveBeenCalledOnce();
+});
+
+describe("resolveDrawerHeightBounds and clampDrawerHeight", () => {
+  it("reserves room for the chat header and composer inside stacked split panes and short windows", () => {
+    // Stacked split pane at 1280x800 (~398px tall): must leave room above the drawer.
+    const splitBounds = resolveDrawerHeightBounds(398);
+    expect(splitBounds.maxHeight).toBeLessThanOrEqual(160);
+    expect(clampDrawerHeight(280, splitBounds)).toBe(splitBounds.maxHeight);
+
+    // 700x560 at 150% zoom (~373px CSS viewport): must not push composer over the header.
+    const zoomedBounds = resolveDrawerHeightBounds(373);
+    expect(zoomedBounds.maxHeight).toBeLessThanOrEqual(140);
+    expect(clampDrawerHeight(280, zoomedBounds)).toBe(zoomedBounds.maxHeight);
+
+    // Normal 800px window preserves the full comfortable drag range.
+    const normalBounds = resolveDrawerHeightBounds(800);
+    expect(normalBounds.minHeight).toBe(180);
+    expect(normalBounds.maxHeight).toBeGreaterThanOrEqual(550);
+    expect(clampDrawerHeight(280, normalBounds)).toBe(280);
+
+    // Tiny pane still stays positive and usable.
+    const tinyBounds = resolveDrawerHeightBounds(250);
+    expect(tinyBounds.maxHeight).toBeGreaterThanOrEqual(96);
+    expect(tinyBounds.minHeight).toBeLessThanOrEqual(tinyBounds.maxHeight);
+  });
 });

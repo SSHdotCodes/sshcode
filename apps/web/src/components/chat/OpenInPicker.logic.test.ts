@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
 import { EnvironmentId } from "@t3tools/contracts";
-import type { RemoteOpenMode } from "../../remoteOpen";
 import { shouldShowOpenInPicker } from "./OpenInPicker.logic";
 
 const ENV_PRIMARY = EnvironmentId.make("env-primary");

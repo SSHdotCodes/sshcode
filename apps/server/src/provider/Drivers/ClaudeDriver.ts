@@ -42,11 +42,13 @@ import {
   awaitClaudeLoginRenewal,
   checkClaudeProviderStatus,
   makeClaudeCapabilitiesCache,
+  claudeTakesOverChats,
   makeClaudeVersionReader,
   makeClaudeWorkspaceSnapshots,
   makePendingClaudeProvider,
   probeClaudeCapabilitiesWithFallbackToken,
   probeClaudeCapabilitiesWithToken,
+  withClaudeUsageTime,
 } from "../ClaudeProvider.ts";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
@@ -64,7 +66,6 @@ import {
   splitClaudeToken,
   usesClaudeLogin,
 } from "./ClaudeLogin.ts";
-import { makeNativeProviderAuth } from "../nativeProviderAuth.ts";
 import { readClaudeLogin } from "../claudeLoginExpiry.ts";
 import {
   enrichProviderSnapshotWithVersionAdvisory,
@@ -203,7 +204,6 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         !config.alwaysUseToken &&
         !usesOtherAnthropicEndpoint(environment) &&
         usesClaudeLogin(processEnv);
-      const canSignInHere = false;
       // Claude Code names its stored login after CLAUDE_CONFIG_DIR, as its processes see it.
       const credentialsDir =
         (yield* makeClaudeEnvironment(config, processEnv)).CLAUDE_CONFIG_DIR?.trim() || undefined;
@@ -292,6 +292,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       };
 
       const scopedLimitNames = yield* makeClaudeScopedLimitNames;
+      const readClaudeVersion = yield* makeClaudeVersionReader();
       const orchestrationAdapter = yield* createClaudeAdapterV2(
         {
           instanceId,
@@ -305,6 +306,12 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           scopedLimitNames,
           onUsageLimits: (update) => snapshot.applyUsageLimits(update),
           launchEnvironment,
+          takesOverChats: readClaudeVersion(effectiveConfig, processEnv, stateDir).pipe(
+            Effect.map(claudeTakesOverChats),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          ),
         },
       ).pipe(
         Effect.mapError(
@@ -336,10 +343,14 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
                 stateDir,
                 startup,
               ),
-              ClaudeResetCredits.readClaudeOrganizationId(accountConfigPath),
+              ClaudeResetCredits.readClaudeAccount(accountConfigPath),
             ]).pipe(
-              Effect.map(([capabilities, workspaceId]) =>
-                capabilities && workspaceId ? { ...capabilities, workspaceId } : capabilities,
+              Effect.map(
+                ([capabilities, { workspaceId, usageSavedAt }]) =>
+                  capabilities && {
+                    ...withClaudeUsageTime(capabilities, usageSavedAt),
+                    ...(workspaceId ? { workspaceId } : {}),
+                  },
               ),
             )
         ).pipe(
@@ -347,7 +358,6 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           Effect.provideService(Path.Path, path),
         ),
       );
-      const readClaudeVersion = yield* makeClaudeVersionReader();
       const workspaceSnapshots = yield* makeClaudeWorkspaceSnapshots(
         effectiveConfig,
         processEnv,

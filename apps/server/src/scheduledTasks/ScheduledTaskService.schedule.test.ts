@@ -7,6 +7,7 @@ import {
   RunId,
   ScheduledTaskId,
   ScheduledTaskUpsertInput,
+  TurnItemId,
   type OrchestrationV2Run,
   type OrchestrationV2ConversationMessage,
 } from "@t3tools/contracts";
@@ -19,6 +20,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -28,8 +30,99 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
+import { quietStateFromQuestion } from "./QuietRuns.ts";
 
 const decodeUpsertInput = Schema.decodeUnknownEffect(ScheduledTaskUpsertInput);
+
+it.effect.each(["pause", "deletion"] as const)("a pending edit cannot undo a %s", (action) =>
+  Effect.gen(function* () {
+    const checking = yield* Deferred.make<void>();
+    const resume = yield* Deferred.make<void>();
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const input = yield* decodeUpsertInput({
+        title: "Paint",
+        prompt: "List colors.",
+        enabled: true,
+        schedule: { type: "interval", everyMs: 60_000 },
+        projectId: "project-paint",
+        workspaceStrategy: { type: "root" },
+        modelSelection: { instanceId: "fixture", model: "example" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      });
+      const { task } = yield* service.upsert(input);
+      const pending = yield* decodeUpsertInput({
+        ...input,
+        id: task.id,
+        title: "Painting",
+        workspaceStrategy: { type: "worktree", baseRef: "main" },
+        requireExisting: true,
+        expectedEditMark: task.editMark,
+      });
+      // Change the task while the save checks the project, after its first read.
+      const saving = yield* service.upsert(pending).pipe(Effect.result, Effect.forkChild);
+      yield* Deferred.await(checking);
+      if (action === "deletion") {
+        yield* service.delete({ id: task.id });
+        yield* Deferred.succeed(resume, undefined);
+        expect(yield* Fiber.join(saving)).toMatchObject({
+          _tag: "Failure",
+          failure: { message: "This schedule is gone. It may have been deleted." },
+        });
+        expect((yield* service.list()).tasks).toEqual([]);
+        return;
+      }
+      yield* service.setEnabled({ id: task.id, enabled: false });
+      yield* Deferred.succeed(resume, undefined);
+      expect((yield* Fiber.join(saving))._tag).toBe("Failure");
+      const paused = (yield* service.list()).tasks[0]!;
+      expect(paused).toMatchObject({
+        title: "Paint",
+        enabled: false,
+        nextRunAt: null,
+      });
+      const rebased = yield* decodeUpsertInput({
+        ...pending,
+        enabled: false,
+        expectedEditMark: paused.editMark,
+      });
+      expect(paused.editMark).not.toBe(task.editMark);
+      const saved = yield* service.upsert(rebased);
+      yield* TestClock.adjust("1 second");
+      expect(yield* service.upsert(rebased)).toEqual(saved);
+      expect((yield* service.upsert({ ...rebased, title: "Stale" }).pipe(Effect.result))._tag).toBe(
+        "Failure",
+      );
+      expect((yield* service.list()).tasks[0]).toMatchObject({ title: "Painting", enabled: false });
+      const older = yield* service.upsert({ ...input, id: task.id, title: "Older window" });
+      expect(older.task.title).toBe("Older window");
+    }).pipe(
+      Effect.provide(
+        ScheduledTaskService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              NodeCrypto.layer,
+              Scheduler.layer,
+              SqlitePersistence.layerMemory,
+              ScheduledTaskStateTest.layer,
+              Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+                isNonGitProject: () =>
+                  Deferred.succeed(checking, undefined).pipe(
+                    Effect.andThen(Deferred.await(resume)),
+                    Effect.as(true),
+                  ),
+              }),
+              Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+              Layer.mock(SecretRequests.SecretRequests)({}),
+              Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
+            ),
+          ),
+        ),
+      ),
+    );
+  }),
+);
 
 it.effect("rejects a stale form save after deletion while preserving explicit-id creates", () =>
   Effect.gen(function* () {
@@ -62,6 +155,14 @@ it.effect("rejects a stale form save after deletion while preserving explicit-id
 
       const failure = yield* service.upsert(edit).pipe(Effect.flip);
       expect(failure.message).toBe("This schedule is gone. It may have been deleted.");
+      const marked = yield* service
+        .upsert({
+          ...edit,
+          expectedEditMark: created.task.editMark,
+          schedule: { type: "once", runAt: "1970-01-01T00:00:00.000Z" },
+        })
+        .pipe(Effect.flip);
+      expect(marked.message).toBe(failure.message);
       expect((yield* service.list()).tasks).toEqual([]);
 
       expect((yield* service.upsert(input)).task.id).toBe(created.task.id);
@@ -141,6 +242,7 @@ it.effect("a repeating task does not wait for the old time after the clock is se
           Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getProjectThreadRecords: () => Effect.succeed({} as never),
             getThreadRecords: () =>
               Effect.succeed({ runs: [], providerThreads: [], messages: [] } as never),
             sendToThread: () => Deferred.succeed(sent, undefined).pipe(Effect.as({} as never)),
@@ -228,7 +330,7 @@ it.effect("a fixed time follows the computer into another time zone", () =>
     });
     yield* Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
-      yield* decodeUpsertInput({
+      const input = yield* decodeUpsertInput({
         title: "Morning review",
         prompt: "Review the open pull requests.",
         enabled: true,
@@ -238,10 +340,22 @@ it.effect("a fixed time follows the computer into another time zone", () =>
         modelSelection: { instanceId: "codex", model: "gpt-5.4" },
         runtimeMode: "full-access",
         interactionMode: "default",
-      }).pipe(Effect.flatMap(service.upsert));
+      });
+      const { task } = yield* service.upsert(input);
       expect(yield* next).toBe("2026-07-02T13:00:00.000Z");
+      yield* TestClock.adjust("1 second");
       process.env.TZ = "America/Los_Angeles";
       expect(yield* next).toBe("2026-07-02T16:00:00.000Z");
+      const saved = yield* service.upsert({
+        ...input,
+        id: task.id,
+        expectedEditMark: task.editMark,
+        title: "Morning check",
+      });
+      expect(saved.task).toMatchObject({
+        title: "Morning check",
+        nextRunAt: "2026-07-02T16:00:00.000Z",
+      });
     }).pipe(Effect.provide(layer));
 
     // Travelled while the server was off.
@@ -344,6 +458,7 @@ it.effect.each(["deleted", "archived"] as const)("a repeating task whose chat wa
           }),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getProjectThreadRecords: () => Effect.succeed({} as never),
             getThreadRecords: () => Effect.succeed({ runs: [] } as never),
             sendToThread: ({ projectId, threadId }) =>
               Effect.gen(function* () {
@@ -445,6 +560,7 @@ it.effect("keeps one queued recurring occurrence, while manual and one-time runs
       Layer.mock(SecretRequests.SecretRequests)({}),
       Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
       Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getProjectThreadRecords: () => Effect.succeed({} as never),
         sendToThread: (input) =>
           Effect.sync(() => {
             queue(input.messageId, input.scheduledTaskId);
@@ -585,6 +701,7 @@ it.effect(
         Layer.mock(SecretRequests.SecretRequests)({}),
         Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getProjectThreadRecords: () => Effect.succeed({} as never),
           sendToThread: ({ messageId, scheduledTaskId }) =>
             Effect.sync(() => {
               runs.push({ id: `run:${messageId}`, userMessageId: messageId, status: "queued" });
@@ -619,6 +736,18 @@ it.effect(
         yield* tick;
         yield* service.runNow({ id: task.id });
         expect(queued()).toHaveLength(2);
+        // The other window answered "Keep running" first. A late Pause must leave both runs.
+        const sql = yield* SqlClient.SqlClient;
+        const pauseQuestionId = TurnItemId.make("schedule-pause:earlier");
+        yield* sql`
+          UPDATE scheduled_tasks SET quiet_runs_json = ${quietStateFromQuestion({ id: pauseQuestionId })}
+          WHERE task_id = ${task.id}
+        `;
+        yield* service.setEnabled({ id: task.id, enabled: true, pauseQuestionId });
+        const late = yield* service.setEnabled({ id: task.id, enabled: false, pauseQuestionId });
+        expect(late.task.enabled).toBe(true);
+        expect(queued()).toHaveLength(2);
+
         yield* service.setEnabled({ id: task.id, enabled: false });
         expect(queued()).toEqual([expect.stringContaining(":manual:")]);
 
@@ -674,6 +803,7 @@ it.effect(
         Layer.mock(SecretRequests.SecretRequests)({}),
         Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getProjectThreadRecords: () => Effect.succeed({} as never),
           sendToThread: ({ messageId, scheduledTaskId }) =>
             Effect.gen(function* () {
               yield* Deferred.succeed(sendStarted, undefined);
@@ -813,6 +943,7 @@ it.effect("a task paused while the scheduler checks for a queued run does not st
           Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getProjectThreadRecords: () => Effect.succeed({} as never),
             getThreadRecords: () =>
               Effect.fiber.pipe(
                 Effect.flatMap((fiber) => Deferred.succeed(lookupStarted, fiber)),
@@ -868,6 +999,116 @@ it.effect("a task paused while the scheduler checks for a queued run does not st
       expect(after?.enabled).toBe(false);
       expect(after?.lastRunStatus).toBe("never");
     }).pipe(Effect.provide(layer));
+  }).pipe(
+    Effect.provide(Layer.mergeAll(SqlitePersistence.layerMemory, ScheduledTaskStateTest.layer)),
+  ),
+);
+
+it.effect("a task turned on while its interrupted Run now is recorded keeps its next run", () =>
+  Effect.gen(function* () {
+    const entered = yield* Deferred.make<void>();
+    const duringRelease = yield* Ref.make<Effect.Effect<unknown>>(Effect.void);
+    const layer = ScheduledTaskService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          NodeCrypto.layer,
+          Scheduler.layer,
+          SqlitePersistence.layerMemory,
+          ScheduledTaskStateTest.layer,
+          Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+            launch: () => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never)),
+            isNonGitProject: () => Effect.succeed(false),
+          }),
+          Layer.succeed(
+            ScheduledTaskService.ScheduledTaskWebhookOrigin,
+            Ref.getAndSet(duringRelease, Effect.void).pipe(
+              Effect.flatten,
+              Effect.as({ relayHookBaseUrl: null }),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    yield* TestClock.setTime(Date.parse("2026-07-01T12:00:00.000Z"));
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* decodeUpsertInput({
+        title: "Digest",
+        prompt: "Summarize updates.",
+        enabled: false,
+        schedule: { type: "interval", everyMs: 10 * 60_000 },
+        projectId: "project-digest",
+        workspaceStrategy: { type: "root" },
+        modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      }).pipe(Effect.flatMap(service.upsert));
+
+      const manual = yield* service.runNow({ id: task.id }).pipe(Effect.forkChild);
+      yield* Deferred.await(entered);
+      yield* Ref.set(
+        duringRelease,
+        service.setEnabled({ id: task.id, enabled: true }).pipe(Effect.orDie),
+      );
+      yield* Fiber.interrupt(manual);
+
+      const [after] = (yield* service.list()).tasks;
+      expect(after).toMatchObject({
+        enabled: true,
+        lastRunStatus: "failed",
+        nextRunAt: "2026-07-01T12:10:00.000Z",
+      });
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+it.effect("restores a missing next run on startup for an enabled recurring task", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-07-01T12:00:00.000Z"));
+    const deps = Layer.mergeAll(
+      NodeCrypto.layer,
+      Scheduler.layer,
+      Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
+      Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+      Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+      Layer.mock(SecretRequests.SecretRequests)({}),
+    );
+    const taskId = yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const sql = yield* SqlClient.SqlClient;
+      const { task } = yield* decodeUpsertInput({
+        title: "Recovered",
+        prompt: "Check again.",
+        enabled: true,
+        schedule: { type: "interval", everyMs: 10 * 60_000 },
+        projectId: "project-recovered",
+        workspaceStrategy: { type: "root" },
+        modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      }).pipe(Effect.flatMap(service.upsert));
+      yield* sql`
+        UPDATE scheduled_tasks
+        SET last_run_status = 'failed', next_run_at = NULL
+        WHERE task_id = ${task.id}
+      `;
+      return task.id;
+    }).pipe(Effect.provide(ScheduledTaskService.layer.pipe(Layer.provide(deps))));
+
+    const [recovered] = yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      return (yield* service.list()).tasks;
+    }).pipe(Effect.provide(ScheduledTaskService.layer.pipe(Layer.provide(deps))));
+
+    expect(recovered).toMatchObject({
+      id: taskId,
+      enabled: true,
+      nextRunAt: "2026-07-01T12:10:00.000Z",
+    });
   }).pipe(
     Effect.provide(Layer.mergeAll(SqlitePersistence.layerMemory, ScheduledTaskStateTest.layer)),
   ),

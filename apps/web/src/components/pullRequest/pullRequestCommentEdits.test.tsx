@@ -25,7 +25,7 @@ vi.mock("~/state/use-atom-command", () => ({
   useAtomCommand:
     () =>
     async ({ input }: { input: { body: string } }) => {
-      saved(input.body);
+      await saved(input.body);
       return AsyncResult.success(null);
     },
 }));
@@ -39,6 +39,7 @@ vi.mock("../ui/toast", async (original) => ({
   ...(await original<typeof import("../ui/toast")>()),
   toastManager: { add: addToast },
 }));
+vi.mock("~/lib/editableFocus", () => ({ isEditableFocused: () => false }));
 vi.mock("~/browser/useOpenLink", () => ({ useOpenLink: () => vi.fn() }));
 vi.mock("./PullRequestMarkdown", () => ({
   PullRequestMarkdown: ({ text }: { text: string }) => <p>{text}</p>,
@@ -113,19 +114,20 @@ const detail = (body: string) =>
   }) as unknown as PullRequestDetailView;
 const nothing = () => undefined;
 
+const summary = (current: PullRequestDetailView) => (
+  <PullRequestSummaryTab
+    scrollerRef={nothing}
+    environmentId={environmentId}
+    threadRef={null}
+    reference={reference}
+    detail={current}
+    activityPending={false}
+    activityError={null}
+    onRefresh={nothing}
+  />
+);
 const places: Record<string, (body: string) => ReactElement> = {
-  "the summary": (body) => (
-    <PullRequestSummaryTab
-      scrollerRef={nothing}
-      environmentId={environmentId}
-      threadRef={null}
-      reference={reference}
-      detail={detail(body)}
-      activityPending={false}
-      activityError={null}
-      onRefresh={nothing}
-    />
-  ),
+  "the summary": (body) => summary(detail(body)),
   "the timeline": (body) => (
     <PullRequestTimelineTab
       scrollerRef={nothing}
@@ -157,7 +159,7 @@ const places: Record<string, (body: string) => ReactElement> = {
       onLoadMore={async () => null}
       canEditComment={() => true}
       onEditComment={async (_id, text) => {
-        saved(text);
+        await saved(text);
         return true;
       }}
       onToggleResolved={nothing}
@@ -181,37 +183,79 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+function editIn(place: (body: string) => ReactElement, label = "Edit comment") {
+  const open = (body: string) => {
+    act(() => {
+      renderer = create(place(body));
+    });
+    const folded = renderer!.root.findAll((node) => node.props["data-unfold"] !== undefined);
+    act(() => folded[0]?.props["data-unfold"]());
+    return renderer!.root;
+  };
+  open("First words");
+  const shows = (body: string) => act(() => renderer!.update(place(body)));
+  const button = (is: (props: Record<string, unknown>) => boolean) =>
+    renderer!.root.findAll((node) => node.type === "button" && is(node.props))[0]!;
+  const edit = () => act(() => button((props) => props["aria-label"] === label).props.onClick());
+  const type = (value: string) =>
+    act(() =>
+      renderer!.root.findByType("textarea").props.onChange({
+        target: { value },
+        currentTarget: { value },
+        nativeEvent: {},
+      }),
+    );
+  const save = () =>
+    act(async () => {
+      button((props) => props.children === "Save").props.onClick();
+    });
+
+  return { open, shows, edit, type, save };
+}
+
+it.each(
+  Object.entries({
+    ...places,
+    "the description": (body: string) => {
+      const current = detail("");
+      return summary({
+        ...current,
+        body,
+        capabilities: { ...current.capabilities, edit: { changeRequest: true, comment: true } },
+      });
+    },
+  }),
+)(
+  "keeps a later rewrite in %s when the first save finishes after reopening",
+  async (name, place) => {
+    let posted!: () => void;
+    saved.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        posted = resolve;
+      }),
+    );
+    const { open, edit, type, save, shows } = editIn(
+      place,
+      name === "the description" ? "Edit description" : "Edit comment",
+    );
+    edit();
+    type("First rewrite");
+    await save();
+    expect(saved).toHaveBeenCalledWith("First rewrite");
+    act(() => renderer!.unmount());
+    const root = open("First words");
+    type("Next rewrite");
+    await act(async () => posted());
+    shows("First rewrite");
+    expect(root.findByType("textarea").props.value).toBe("Next rewrite");
+  },
+);
+
 it.each(Object.entries(places))(
   "keeps a half-written comment in %s when that comment changes on the host",
   async (_name, place) => {
-    const open = (body: string) => {
-      act(() => {
-        renderer = create(place(body));
-      });
-      const folded = renderer!.root.findAll((node) => node.props["data-unfold"] !== undefined);
-      act(() => folded[0]?.props["data-unfold"]());
-      return renderer!.root;
-    };
-    const root = open("First words");
-    const shows = (body: string) => act(() => renderer!.update(place(body)));
-    const button = (is: (props: Record<string, unknown>) => boolean) =>
-      root.findAll((node) => node.type === "button" && is(node.props))[0]!;
-    const edit = () =>
-      act(() => button((props) => props["aria-label"] === "Edit comment").props.onClick());
-    const type = (value: string) =>
-      act(() =>
-        root.findByType("textarea").props.onChange({
-          target: { value },
-          currentTarget: { value },
-          nativeEvent: {},
-        }),
-      );
-    const save = () =>
-      act(async () => {
-        button((props) => props.children === "Save").props.onClick();
-        await new Promise((done) => setTimeout(done));
-      });
-
+    const { open, edit, type, save, shows } = editIn(place);
+    const root = renderer!.root;
     edit();
     type("My long rewrite");
     shows("Somebody else's words");
@@ -235,19 +279,22 @@ it.each(Object.entries(places))(
   },
 );
 
-it("keeps a reply typed while the one before it is still going out", async () => {
+it.each(["open", "reopened"])("keeps the next reply while sending (card %s)", async (view) => {
   const answers: Array<(sent: boolean) => void> = [];
   const card = places["the code"]!("Words").props as ComponentProps<typeof ReviewThreadCard>;
-  act(() => {
-    renderer = create(
-      <ReviewThreadCard
-        {...card}
-        canReply
-        onReply={() => new Promise<boolean>((resolve) => answers.push(resolve))}
-      />,
-    );
-  });
-  const root = renderer!.root;
+  const open = () => {
+    act(() => {
+      renderer = create(
+        <ReviewThreadCard
+          {...card}
+          canReply
+          onReply={() => new Promise<boolean>((resolve) => answers.push(resolve))}
+        />,
+      );
+    });
+    return renderer!.root;
+  };
+  let root = open();
   const press = (label: string) =>
     act(async () =>
       root
@@ -265,6 +312,10 @@ it("keeps a reply typed while the one before it is still going out", async () =>
   await press("Reply");
   type("First reply");
   await press("Reply");
+  if (view === "reopened") {
+    act(() => renderer!.unmount());
+    root = open();
+  }
   type("Second reply");
   await act(async () => answers[0]!(true));
   expect(root.findByType("textarea").props.value).toBe("Second reply");

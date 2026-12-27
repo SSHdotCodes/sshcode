@@ -8,6 +8,7 @@ import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as ComposerSync from "../drafts/ComposerSync.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import { forkParked, forkParkedChore } from "../serverActivation.ts";
 import * as BoxFaces from "./boxFaces.ts";
@@ -22,13 +23,21 @@ export const layer = Layer.effectDiscard(
     const boxFaces = yield* BoxFaces.BoxFaces;
     const chatControls = yield* ChatControls.ChatControls;
     const chatTabs = yield* ChatTabs.ChatTabs;
+    const composerSync = yield* ComposerSync.ComposerSync;
 
     const forget = (threadIds: ReadonlyArray<string>) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
         if (threadIds.length === 0) return;
         boxFaces.forget(threadIds);
         chatControls.forget(threadIds);
         forgetBoxNames(threadIds);
+        yield* composerSync
+          .forget(threadIds)
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Could not forget synced drafts of deleted chats.", { cause }),
+            ),
+          );
         // Last: this one tells the windows when a tab goes.
         chatTabs.forget(threadIds);
       });

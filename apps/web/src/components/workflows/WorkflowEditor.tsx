@@ -72,6 +72,7 @@ import {
 } from "react";
 
 import { isElectron } from "../../env";
+import { useKeptState } from "../../hooks/useKeptState";
 import { useKeptText } from "../../hooks/useKeptText";
 import { formatShortcutLabel } from "../../keybindings";
 import { cn } from "../../lib/utils";
@@ -122,6 +123,7 @@ import {
   type MarkStyle,
 } from "./workflowGraph";
 import { useWorkflowModelCatalog } from "./workflowModels";
+import { canvasDuration } from "./workflowMotion";
 import styles from "./workflows.module.css";
 
 type Tool = CanvasContextValue["tool"];
@@ -374,8 +376,15 @@ function WorkflowEditor({
   const [aiOpen, setAiOpen] = useState(remote.nodes.length === 0);
   const [prompt, setPrompt] = useKeptText(`workflow-prompt:${environmentId}:${remote.id}`);
   const [compileModel, setCompileModel] = useState<ModelSelection | null>(null);
-  const [compiling, setCompiling] = useState<"prompt" | "drawing" | null>(null);
-  const [proposal, setProposal] = useState<Proposal | null>(null);
+  // The model takes a while: what it draws is here when you come back from another page.
+  const [compiling, setCompiling] = useKeptState<"prompt" | "drawing" | null>(
+    `workflow-compiling:${unsavedKey}`,
+    null,
+  );
+  const [proposal, setProposal] = useKeptState<Proposal | null>(
+    `workflow-proposal:${unsavedKey}`,
+    null,
+  );
   const [startOpen, setStartOpen] = useState(false);
   const [saveState, setSaveState] = useState<"saved" | "saving" | "error">("saved");
   // A newer copy from another device that arrived while this one had unsaved edits.
@@ -421,6 +430,12 @@ function WorkflowEditor({
     setServerIssues([]);
   }, []);
 
+  const recordStep = useCallback(() => {
+    history.current.past = [...history.current.past.slice(-99), docRef.current];
+    history.current.future = [];
+    syncHistory();
+  }, [syncHistory]);
+
   // Another device saved a newer copy: take it when nothing here is unsaved,
   // otherwise ask before either side overwrites the other.
   useEffect(() => {
@@ -452,13 +467,15 @@ function WorkflowEditor({
     }
     // While the question is open it stays open, about their newest copy.
     if (conflictRef.current === null && docRef.current === savedRef.current) {
+      // As with Load theirs, Undo should take back only this change, and old Redo steps expire.
+      recordStep();
       savedRef.current = remote;
       showDoc(remote);
       return;
     }
     conflictRef.current = remote;
     setConflict(remote);
-  }, [remote, showDoc]);
+  }, [recordStep, remote, showDoc]);
 
   /** `record` pushes an undo step; drags and resizes record once, at their start. */
   const setDoc = useCallback(
@@ -466,22 +483,13 @@ function WorkflowEditor({
       const current = docRef.current;
       const next = withDerivedRoot(update(current));
       if (next === current) return;
-      if (record) {
-        history.current.past = [...history.current.past.slice(-99), current];
-        history.current.future = [];
-        syncHistory();
-      }
+      if (record) recordStep();
       docRef.current = next;
       setDocState(next);
       setServerIssues([]);
     },
-    [syncHistory],
+    [recordStep],
   );
-  const recordStep = useCallback(() => {
-    history.current.past = [...history.current.past.slice(-99), docRef.current];
-    history.current.future = [];
-    syncHistory();
-  }, [syncHistory]);
   const undo = useCallback(() => {
     const previous = history.current.past.pop();
     if (!previous) return;
@@ -560,14 +568,12 @@ function WorkflowEditor({
         return;
       }
       // Loading theirs is one undo step, so this device's edits aren't lost for good.
-      history.current.past = [...history.current.past.slice(-99), docRef.current];
-      history.current.future = [];
-      syncHistory();
+      recordStep();
       savedRef.current = theirs;
       showDoc(theirs);
       setSaveState("saved");
     },
-    [save, showDoc, syncHistory],
+    [recordStep, save, showDoc],
   );
 
   // Autosave shortly after edits settle, and again once a lost connection is back. The wait
@@ -1128,14 +1134,16 @@ function WorkflowEditor({
 
   const tidy = useCallback(() => {
     setDoc((current) => tidyWorkflow(current));
-    requestAnimationFrame(() => void flow.fitView({ padding: 0.2, duration: 320 }));
+    requestAnimationFrame(() => void flow.fitView({ padding: 0.2, duration: canvasDuration(320) }));
   }, [flow, setDoc]);
 
   const compile = useCallback(
     async (kind: "prompt" | "drawing") => {
       if (!canEdit || compiling !== null) return;
-      setCompiling(kind);
-      if (!(await save())) {
+      const stillCompiling = setCompiling(kind);
+      const saved = await save();
+      if (!stillCompiling()) return;
+      if (!saved) {
         setCompiling(null);
         return;
       }
@@ -1145,6 +1153,7 @@ function WorkflowEditor({
         ...(kind === "prompt" && prompt.trim() ? { prompt: prompt.trim() } : {}),
         ...(compileModel ? { model: compileModel } : {}),
       });
+      if (!stillCompiling()) return;
       setCompiling(null);
       if (!result.ok) {
         if (!result.interrupted) {
@@ -1159,7 +1168,9 @@ function WorkflowEditor({
       setProposal({ base, ...result.value, prompt: kind === "prompt" ? prompt : null });
       setSelectedNodes(new Set());
       setSelectedEdges(new Set());
-      requestAnimationFrame(() => void flow.fitView({ padding: 0.2, duration: 320 }));
+      requestAnimationFrame(
+        () => void flow.fitView({ padding: 0.2, duration: canvasDuration(320) }),
+      );
     },
     [canEdit, commands, compileModel, compiling, flow, prompt, save],
   );
@@ -1247,23 +1258,23 @@ function WorkflowEditor({
       }
       if (mod && (key === "=" || key === "+")) {
         event.preventDefault();
-        void flow.zoomIn({ duration: 160 });
+        void flow.zoomIn({ duration: canvasDuration(160) });
         return;
       }
       if (mod && key === "-") {
         event.preventDefault();
-        void flow.zoomOut({ duration: 160 });
+        void flow.zoomOut({ duration: canvasDuration(160) });
         return;
       }
       if (mod && key === "0") {
         event.preventDefault();
-        void flow.zoomTo(1, { duration: 160 });
+        void flow.zoomTo(1, { duration: canvasDuration(160) });
         return;
       }
       if (mod || event.altKey) return;
       if (event.shiftKey && (key === "!" || event.code === "Digit1")) {
         event.preventDefault();
-        void flow.fitView({ padding: 0.2, duration: 240 });
+        void flow.fitView({ padding: 0.2, duration: canvasDuration(240) });
         return;
       }
       if (key === "escape") {
@@ -1392,7 +1403,11 @@ function WorkflowEditor({
                 const first = issues.find((issue) => issue.nodeId);
                 if (first?.nodeId) {
                   setSelectedNodes(new Set([first.nodeId]));
-                  void flow.fitView({ nodes: [{ id: first.nodeId }], padding: 1.2, duration: 280 });
+                  void flow.fitView({
+                    nodes: [{ id: first.nodeId }],
+                    padding: 1.2,
+                    duration: canvasDuration(280),
+                  });
                 }
               }}
             >
@@ -1425,7 +1440,7 @@ function WorkflowEditor({
       <div className="flex min-h-0 flex-1">
         <div
           ref={canvasRef}
-          className={`${styles.canvas} min-w-0 flex-1`}
+          className={`${styles.canvas} @container/editor min-w-0 flex-1`}
           data-tool={proposal ? "select" : tool}
           onPointerDownCapture={startGesture}
           onPointerMove={moveGesture}
@@ -1552,7 +1567,7 @@ function WorkflowEditor({
           {doc.nodes.length > 0 && !proposal && selectedNodes.size + selectedEdges.size === 0 ? (
             <CanvasHint />
           ) : null}
-          <div className="pointer-events-none absolute top-16 right-3 bottom-36 z-10 flex w-76 flex-col gap-2">
+          <div className="pointer-events-none absolute top-24 right-3 bottom-36 z-10 flex w-76 max-w-full @lg/editor:top-16 flex-col gap-2">
             {aiOpen && !proposal ? (
               <div
                 className={`${styles.panel} pointer-events-auto flex shrink-0 flex-col gap-2.5 rounded-xl border border-border/70 bg-popover p-3 shadow-lg`}
@@ -1644,7 +1659,7 @@ function WorkflowEditor({
           {conflict && !proposal ? (
             <div
               role="alert"
-              className="absolute top-16 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-xl border border-border/70 bg-popover py-1.5 pr-1.5 pl-3 shadow-lg"
+              className="absolute top-24 left-1/2 z-20 flex w-max max-w-full -translate-x-1/2 flex-wrap items-center @lg/editor:top-16 gap-2 rounded-xl border border-border/70 bg-popover py-1.5 pr-1.5 pl-3 shadow-lg"
             >
               <CircleAlertIcon className="size-4 shrink-0 text-muted-foreground" />
               <span className="text-sm">This workflow changed on another device.</span>
@@ -1801,7 +1816,7 @@ function EditorToolbar({
   readonly disabled: boolean;
 }) {
   return (
-    <div className="absolute top-3 left-1/2 z-10 flex -translate-x-1/2 items-center gap-0.5 rounded-xl border border-border/70 bg-popover p-1 shadow-md">
+    <div className="absolute top-3 left-1/2 z-10 flex w-84 max-w-full -translate-x-1/2 flex-wrap items-center justify-center gap-0.5 @lg/editor:w-max rounded-xl border border-border/70 bg-popover p-1 shadow-md">
       <ToolButton
         label={locked ? "Tool stays on after use" : "Keep tool on after use"}
         shortcut="Q"
@@ -1825,27 +1840,29 @@ function EditorToolbar({
           {entry.icon}
         </ToolButton>
       ))}
-      <span className="mx-1 h-5 w-px bg-border" aria-hidden />
-      <ToolButton
-        label="Undo"
-        shortcut={keyLabel("z", { mod: true })}
-        disabled={!canUndo}
-        onClick={onUndo}
-      >
-        <Undo2Icon />
-      </ToolButton>
-      <ToolButton
-        label="Redo"
-        shortcut={keyLabel("z", { mod: true, shift: true })}
-        disabled={!canRedo}
-        onClick={onRedo}
-      >
-        <Redo2Icon />
-      </ToolButton>
-      <span className="mx-1 h-5 w-px bg-border" aria-hidden />
-      <Button variant="ghost" size="sm" disabled={disabled} onClick={onTidy}>
-        Tidy up
-      </Button>
+      <div className="flex items-center gap-0.5">
+        <span className="mx-1 hidden h-5 w-px bg-border @lg/editor:block" aria-hidden />
+        <ToolButton
+          label="Undo"
+          shortcut={keyLabel("z", { mod: true })}
+          disabled={!canUndo}
+          onClick={onUndo}
+        >
+          <Undo2Icon />
+        </ToolButton>
+        <ToolButton
+          label="Redo"
+          shortcut={keyLabel("z", { mod: true, shift: true })}
+          disabled={!canRedo}
+          onClick={onRedo}
+        >
+          <Redo2Icon />
+        </ToolButton>
+        <span className="mx-1 h-5 w-px bg-border" aria-hidden />
+        <Button variant="ghost" size="sm" disabled={disabled} onClick={onTidy}>
+          Tidy up
+        </Button>
+      </div>
     </div>
   );
 }
@@ -1885,7 +1902,7 @@ function MarkStylePanel({
       : "border-transparent text-muted-foreground hover:bg-accent/60";
   return (
     <div
-      className={`${styles.panel} absolute top-16 left-3 z-10 flex w-44 flex-col gap-2.5 rounded-xl border border-border/70 bg-popover p-2.5 shadow-md`}
+      className={`${styles.panel} absolute top-24 left-3 z-10 flex w-44 @lg/editor:top-16 flex-col gap-2.5 rounded-xl border border-border/70 bg-popover p-2.5 shadow-md`}
     >
       <div className="flex flex-col gap-1.5">
         <span className="text-2xs font-medium text-muted-foreground">Color</span>
@@ -1974,21 +1991,21 @@ function ZoomControls() {
       <ToolButton
         label="Zoom out"
         shortcut={keyLabel("-", { mod: true })}
-        onClick={() => void flow.zoomOut({ duration: 160 })}
+        onClick={() => void flow.zoomOut({ duration: canvasDuration(160) })}
       >
         <MinusIcon />
       </ToolButton>
       <ToolButton
         label="Zoom in"
         shortcut={keyLabel("=", { mod: true })}
-        onClick={() => void flow.zoomIn({ duration: 160 })}
+        onClick={() => void flow.zoomIn({ duration: canvasDuration(160) })}
       >
         <PlusIcon />
       </ToolButton>
       <ToolButton
         label="Fit to screen"
         shortcut={keyLabel("1", { shift: true })}
-        onClick={() => void flow.fitView({ padding: 0.2, duration: 240 })}
+        onClick={() => void flow.fitView({ padding: 0.2, duration: canvasDuration(240) })}
       >
         <Maximize2Icon />
       </ToolButton>

@@ -21,6 +21,8 @@ export type ThreadSettingsSessionProps = {
   readonly turnRunning?: boolean;
   /** Only existing chats pin model changes to their current account. */
   readonly currentThreadInstanceId?: ProviderInstanceId | undefined;
+  /** The accounts an existing chat has a conversation on, the latest first (`chatAccounts`). */
+  readonly usedInstanceIds?: ReadonlyArray<string> | undefined;
   /** Only the new-chat picker or a user-created chat updates device memory. */
   readonly rememberModelPicks?: boolean;
   /** The user picked a new chat's account by name: it is kept while other models are tried. */

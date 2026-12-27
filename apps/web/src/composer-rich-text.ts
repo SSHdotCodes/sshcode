@@ -10,11 +10,16 @@
  * Unmatched markers stay literal text so nothing the user typed is ever lost.
  */
 
+/** A line drawn as a divider. */
+export const RULE_LINE = /^([-*_])(?:[ \t]*\1){2,}[ \t]*\r?$/;
+
 export type RichTextMark = "bold" | "italic" | "strike" | "code";
 
 interface RichTextSpan {
   text: string;
   marks: RichTextMark[];
+  /** The marks written with underscores, so `__init__` goes out as typed and not as `**init**`. */
+  underscored?: RichTextMark[];
 }
 
 export const RICH_TEXT_DELIMITERS: Record<RichTextMark, string> = {
@@ -34,17 +39,37 @@ const BOLD_ENDS_FIRST = {
   _: /^[^_]*[^\s_]__(?:\s|[^_]+_(?!_))/,
 };
 
-function pushSpan(spans: RichTextSpan[], text: string, marks: RichTextMark[]): void {
+/**
+ * What a mark is written with. Underscores beside a letter or digit are no marker, so there the
+ * style falls back to asterisks.
+ */
+export function richTextDelimiter(
+  mark: RichTextMark,
+  underscored: boolean,
+  before: string,
+  after: string,
+): string {
+  if (!underscored || (mark !== "bold" && mark !== "italic")) return RICH_TEXT_DELIMITERS[mark];
+  return WORD_CHARACTER_BEFORE.test(before.slice(-2)) || WORD_CHARACTER_AFTER.test(after)
+    ? RICH_TEXT_DELIMITERS[mark]
+    : RICH_TEXT_DELIMITERS[mark].replaceAll("*", "_");
+}
+
+const sameMarks = (left: readonly RichTextMark[] = [], right: readonly RichTextMark[] = []) =>
+  left.length === right.length && left.every((mark, index) => mark === right[index]);
+
+function pushSpan(
+  spans: RichTextSpan[],
+  text: string,
+  marks: RichTextMark[],
+  underscored?: RichTextMark[],
+): void {
   if (!text) return;
   const last = spans[spans.length - 1];
-  if (
-    last &&
-    last.marks.length === marks.length &&
-    last.marks.every((mark, index) => mark === marks[index])
-  ) {
+  if (last && sameMarks(last.marks, marks) && sameMarks(last.underscored, underscored)) {
     last.text += text;
   } else {
-    spans.push({ text, marks });
+    spans.push({ text, marks, ...(underscored?.length ? { underscored } : {}) });
   }
 }
 
@@ -125,7 +150,13 @@ export function parseInlineMarkdown(text: string): RichTextSpan[] {
           continue;
         }
         stack.pop();
-        for (const span of top.spans) pushSpan(current(), span.text, [top.mark, ...span.marks]);
+        for (const span of top.spans)
+          pushSpan(
+            current(),
+            span.text,
+            [top.mark, ...span.marks],
+            top.delimiter[0] === "_" ? [top.mark, ...(span.underscored ?? [])] : span.underscored,
+          );
         index += length;
         ended = [
           top.mark,
@@ -163,7 +194,7 @@ export function parseInlineMarkdown(text: string): RichTextSpan[] {
   while (stack.length > 0) {
     const frame = stack.pop()!;
     pushSpan(current(), frame.delimiter, []);
-    for (const span of frame.spans) pushSpan(current(), span.text, span.marks);
+    for (const span of frame.spans) pushSpan(current(), span.text, span.marks, span.underscored);
   }
   return root;
 }

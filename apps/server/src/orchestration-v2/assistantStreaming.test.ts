@@ -97,6 +97,21 @@ describe("V2 assistant streaming", () => {
     expect(whole.releaseBefore(toolItem("tool-1"), 5)).toEqual([]);
   });
 
+  it("shows nothing of a Computer Use end marker, but a reply that quotes one", () => {
+    const filter = makeAssistantStreamingFilter("paragraph");
+    expect(filter(message("::browser-"), 0)).toBeNull();
+    expect(filter(message('::browser-complete{title="Checked {a} and'), 100)).toBeNull();
+    expect(filter.releaseBefore(toolItem("tool-1"), 150)).toEqual([]);
+    const marker = '::browser-complete{title="Checked {a} and {b}"}\n';
+    expect(filter(message(marker, false), 200)).toBeNull();
+    expect(filter(turnItem(marker, false), 200)).toBeNull();
+    expect(makeAssistantStreamingFilter("turn")(message(marker, false), 0)).toBeNull();
+    for (const text of ['::browser-complete{title="A"} ends it.', ":", ""]) {
+      const reply = message(text, false);
+      expect(filter(reply, 300)).toBe(reply);
+    }
+  });
+
   it("delivers completed paragraphs, coalesces rapid updates, and flushes final text", () => {
     const filter = makeAssistantStreamingFilter("paragraph");
     expect(filter(message("First"), 0)).toBeNull();

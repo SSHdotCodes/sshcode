@@ -38,6 +38,7 @@ type SkillFrontmatter =
       readonly description?: string;
       readonly userInvocationOnly?: boolean;
       readonly userInvocable?: boolean;
+      readonly addsSessionHooks?: true;
     };
 
 /**
@@ -101,6 +102,14 @@ function parseSkillFrontmatter(contents: string): SkillFrontmatter {
       : {}),
     ...(parseFrontmatterBoolean(record["user-invocable"]) === false
       ? { userInvocable: false }
+      : {}),
+    // Claude ignores hooks written as a list. A forked skill's hooks end with its own agent.
+    ...(typeof record.hooks === "object" &&
+    record.hooks !== null &&
+    !Array.isArray(record.hooks) &&
+    Object.keys(record.hooks).length > 0 &&
+    record.context !== "fork"
+      ? { addsSessionHooks: true }
       : {}),
   };
 }
@@ -326,12 +335,17 @@ export const resolveClaudeConfigDirPath = Effect.fn("resolveClaudeConfigDirPath"
  * Claude Code resolves elsewhere. `granted` are the additional directories of a
  * running Claude, which reads skills there too.
  */
+export interface ClaudeSkill extends ServerProviderSkill {
+  /** Claude keeps the hooks this skill brings until its process ends. */
+  readonly addsSessionHooks?: true;
+}
+
 export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* (
   config: Pick<ClaudeSettings, "homePath">,
   cwd?: string,
   environment?: NodeJS.ProcessEnv,
   granted: ReadonlyArray<string> = [],
-): Effect.fn.Return<ReadonlyArray<ServerProviderSkill>, never, FileSystem.FileSystem | Path.Path> {
+): Effect.fn.Return<ReadonlyArray<ClaudeSkill>, never, FileSystem.FileSystem | Path.Path> {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const configDirPath = yield* resolveClaudeConfigDirPath(config, environment ?? process.env, cwd);
@@ -355,7 +369,7 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
     })),
   ];
 
-  const skillsByName = new Map<string, ServerProviderSkill>();
+  const skillsByName = new Map<string, ClaudeSkill>();
   for (const root of roots) {
     const entries = yield* fileSystem
       .readDirectory(root.directory)
@@ -410,6 +424,9 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
         ...(userInvocationOnly ? { userInvocationOnly: true } : {}),
         ...(frontmatter.kind === "parsed" && frontmatter.userInvocable === false
           ? { userInvocable: false }
+          : {}),
+        ...(frontmatter.kind === "parsed" && frontmatter.addsSessionHooks
+          ? { addsSessionHooks: true }
           : {}),
       });
     }

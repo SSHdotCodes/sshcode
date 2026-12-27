@@ -45,10 +45,14 @@ Before `ProviderSessionManager` opens a new V2 provider session, it asks
 - the concrete provider instance; and
 - the provider session.
 
-The credential grants `preview` and `orchestration` capabilities. Credentials
-expire after a maximum lifetime, expire when idle, and are revoked when the
-provider session is released. The raw token is not persisted in orchestration
-state.
+The credential grants `preview` and `orchestration` capabilities. It has no
+expiry, since an agent can work or wait for days without calling a tool. It is
+revoked with the last provider session that uses it, when the thread is archived
+or deleted, and when the server stops. A shared process unloads a thread that was
+idle for 30 minutes, which revokes it too, unless the process still has a
+subagent of the thread or a side chat works with it. As a backstop, one that was
+not used for a day is honored only if a live session still has it. The raw token
+is not persisted in orchestration state.
 
 The MCP HTTP server resolves the bearer token and supplies the resulting
 `McpInvocationScope` to tool handlers. Orchestration handlers additionally

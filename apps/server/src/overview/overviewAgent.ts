@@ -1,5 +1,6 @@
 import { isOverviewThreadId, OVERVIEW_OFFER_ACTION_TOOL } from "@t3tools/contracts";
 import type { ProviderAdapterV2TurnInput } from "@t3tools/provider-core/server/ProviderAdapter";
+import { isSlashCommand } from "@t3tools/provider-core/server/orchestrationInstructions";
 
 import type { ClaudeAgentSdkQueryOptions } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { OVERVIEW_STATUS_CONTEXT_KEY, overviewStatusUpdate } from "./statusText.ts";
@@ -93,7 +94,7 @@ export function overviewPromptText(
   previousStatus?: string,
 ): string {
   const text = turnInput.message.text;
-  if (!isOverviewThreadId(turnInput.threadId) || text.trimStart().startsWith("/")) return text;
+  if (!isOverviewThreadId(turnInput.threadId) || isSlashCommand(text)) return text;
   const status = turnInput.appContext?.find((entry) => entry.key === OVERVIEW_STATUS_CONTEXT_KEY);
   return status === undefined
     ? text

@@ -1851,13 +1851,20 @@ describe("LinkSocket protocol & persistence negative tests (§6.6-6.9, §7, §10
         // 2. Save error inside saveUnlocked triggers onTamper asynchronously without deadlocking on store mutex.
         const saveErrDir = `${stateDir}/save-err`;
         const tampered = yield* Deferred.make<void>();
+        // While it saves, link-remote.json becomes a directory, so the rename over it fails with EISDIR.
+        const replacedMeanwhile = {
+          ...fs,
+          rename: (from: string, to: string) =>
+            Effect.suspend(() => {
+              NodeFS.mkdirSync(to);
+              return fs.rename(from, to);
+            }),
+        } as FileSystem.FileSystem;
         const store = yield* makeLinkRemoteStore({
           stateDir: saveErrDir,
           counterFlushIntervalMs: 0,
           onTamper: Deferred.succeed(tampered, undefined).pipe(Effect.asVoid),
-        });
-        // Replace link-remote.json with a directory so atomic rename over it fails with EISDIR/ENOTEMPTY.
-        NodeFS.mkdirSync(NodePath.join(saveErrDir, "link-remote.json"));
+        }).pipe(Effect.provideService(FileSystem.FileSystem, replacedMeanwhile));
         const saveErr = yield* store
           .putLink({
             linkId: "link-err",

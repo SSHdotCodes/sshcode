@@ -62,6 +62,85 @@ const settings = {
 };
 
 describe("continueOnModelCandidates", () => {
+  const orchard = provider("orchard", "orchard", [
+    { slug: "pear", name: "Pear" },
+    { slug: "plum", name: "Plum" },
+  ]);
+  const now = Date.parse("2026-11-17T12:00:00Z");
+  const choices = (extra: Partial<ServerProvider>, history = false) =>
+    continueOnModelCandidates({
+      providers: [{ ...orchard, ...extra }],
+      settings: {
+        ...DEFAULT_UNIFIED_SETTINGS,
+        providerInstances: {
+          [orchard.instanceId]: { driver: orchard.driver, enabled: true, config: {} },
+        },
+      },
+      failedInstanceId: null,
+      now,
+      history: history
+        ? [
+            {
+              createdBy: "user",
+              createdAt: now,
+              modelSelection: { instanceId: orchard.instanceId, model: "pear" },
+            },
+          ]
+        : [],
+    }).map((candidate) => candidate.model);
+
+  it.each([true, false])(
+    "skips a retired release even if it is the default (history %s)",
+    (history) => {
+      expect(
+        choices(
+          {
+            models: [
+              {
+                ...orchard.models[0]!,
+                isDefault: true,
+                isLegacy: true,
+                unavailableReason: "Retired",
+              },
+              orchard.models[1]!,
+            ],
+          },
+          history,
+        ),
+      ).toEqual(["plum"]);
+    },
+  );
+
+  it("offers the next model when only the default hit its limit", () => {
+    expect(
+      choices({
+        recentFailure: {
+          kind: "usage_limit",
+          message: "Pear limit",
+          occurredAt: "2026-11-17T11:00:00Z",
+          modelIds: ["pear"],
+        },
+      }),
+    ).toEqual(["plum"]);
+  });
+
+  it("offers a plan again after its account-wide limit resets", () => {
+    expect(
+      choices({
+        recentFailure: {
+          kind: "usage_limit",
+          message: "Limit",
+          occurredAt: "2026-11-17T11:00:00Z",
+          resetAt: "2026-11-17T12:00:00Z",
+        },
+      }),
+    ).toEqual(["pear"]);
+  });
+
+  it("skips a signed-out account with a cached ready catalog", () => {
+    expect(choices({ auth: { status: "unauthenticated" } }, true)).toEqual([]);
+  });
+
   it("offers the models the owner starts chats with, most used first, and nothing else", () => {
     const now = Date.parse("2026-11-14T12:00:00.000Z");
     const chats = (instanceId: string, model: string, count: number, effort?: string) =>
@@ -99,6 +178,65 @@ describe("continueOnModelCandidates", () => {
     ]);
     expect(candidates[0]?.options).toEqual([{ id: "effort", value: "high" }]);
   });
+
+  it.each([false, true])(
+    "names the other account and keeps the chat's effort without a plan reading (history %s)",
+    (history) => {
+      const model = "claude-opus-5-5";
+      const second: ServerProvider = {
+        ...claude,
+        instanceId: ProviderInstanceId.make("claudeAgent_work"),
+        displayName: "Work",
+        models: [
+          {
+            ...claude.models[0]!,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "effort",
+                  label: "Reasoning",
+                  type: "select",
+                  options: [
+                    { id: "medium", label: "Medium", isDefault: true },
+                    { id: "max", label: "Max" },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      };
+      const providers = [claude, second];
+      const [candidate] = continueOnModelCandidates({
+        providers,
+        settings,
+        failedInstanceId: claude.instanceId,
+        failedModel: model,
+        failedOptions: [{ id: "effort", value: "max" }],
+        now,
+        history: history
+          ? [
+              {
+                createdBy: "user",
+                createdAt: now,
+                modelSelection: { instanceId: second.instanceId, model },
+              },
+            ]
+          : [],
+      });
+      const dispatch = resolveContinueOnModelDispatch({
+        providers,
+        candidate: candidate!,
+        rememberedOptions: [{ id: "effort", value: "medium" }],
+        interactionMode: "plan",
+        planModeEnabled: true,
+      });
+      expect([candidate?.label, dispatch.modelSelection]).toEqual([
+        "Work",
+        { instanceId: second.instanceId, model, options: [{ id: "effort", value: "max" }] },
+      ]);
+    },
+  );
 
   it("offers the chat's own model on the other plan first when this plan is out of room", () => {
     const now = Date.parse("2026-11-16T12:00:00.000Z");

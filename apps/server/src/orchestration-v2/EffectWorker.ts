@@ -35,6 +35,7 @@ import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as HandoffBriefService from "./HandoffBriefService.ts";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import { RUNTIME_MODE_CHANGED } from "@t3tools/provider-core/server/failure";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
@@ -154,6 +155,7 @@ export const layerExecutor: Layer.Layer<
     const resourceCleanup = yield* ResourceCleanupService.ResourceCleanupService;
     const checkpointRollback = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    const agentScope = yield* AgentScope;
     const providerTurnControl = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
     const providerTurnStart = yield* ProviderTurnStartService.ProviderTurnStartServiceV2;
     const runtimeRequests = yield* RuntimeRequestService.RuntimeRequestServiceV2;
@@ -289,10 +291,18 @@ export const layerExecutor: Layer.Layer<
           }
           case "provider-runtime.continue": {
             const sourceRunId = effect.request.sourceRunId;
-            return continueRestartedRun({
-              threadId: effect.threadId,
-              sourceRunId,
-              accountMove: effect.request.accountMove,
+            const accountMove = effect.request.accountMove;
+            return Effect.gen(function* () {
+              const newest =
+                accountMove === undefined
+                  ? yield* outbox.pendingRestartContinuation(effect.threadId)
+                  : undefined;
+              return yield* continueRestartedRun({
+                threadId: effect.threadId,
+                sourceRunId,
+                accountMove,
+                overtaken: newest !== undefined && newest !== sourceRunId,
+              });
             }).pipe(
               Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
               Effect.provideService(ServerSettings.ServerSettingsService, settings),
@@ -934,6 +944,8 @@ export const layerExecutor: Layer.Layer<
           }
           case "terminal.cleanup":
             return resourceCleanup.cleanupTerminals(effect.threadId).pipe(
+              // A project takes its chats with it without their own delete command.
+              Effect.andThen(agentScope.endLeft?.({ threadId: effect.threadId }) ?? Effect.void),
               Effect.mapError(
                 (cause) =>
                   new OrchestrationEffectExecutionError({

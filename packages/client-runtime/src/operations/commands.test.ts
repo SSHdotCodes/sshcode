@@ -27,6 +27,7 @@ import {
 import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Crypto from "effect/Crypto";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -55,6 +56,7 @@ import {
   archiveThread,
   cancelQueuedRun,
   createProject,
+  deleteThread,
   dismissThreadUserInput,
   keepThreadUserInputOpen,
   editQueuedRun,
@@ -70,9 +72,12 @@ import {
   respondToThreadUserInput,
   revertThreadCheckpoint,
   settleThread,
+  snoozeThread,
   startThreadTurn,
   submitPreparedThreadTurn,
+  unarchiveThread,
   unsettleThread,
+  unsnoozeThread,
   updateProject,
   updateThreadMetadata,
 } from "./commands.ts";
@@ -324,6 +329,54 @@ describe("V2 environment commands", () => {
         },
       ]);
     }).pipe(Effect.provide(layerTestCrypto)),
+  );
+
+  it.effect.each([true, false])(
+    "uses the checkpoint before a replacement prompt, server resolves context=%s",
+    (serverResolves) =>
+      Effect.gen(function* () {
+        const checkpoint = {
+          id: CheckpointId.make("before-replacement"),
+          threadId: v2ThreadId,
+          scopeId: CheckpointScopeId.make("scope"),
+          runId: null,
+          nodeId: NodeId.make("replacement"),
+          parentCheckpointId: null,
+          ordinalWithinScope: 2,
+          appRunOrdinal: 2,
+          ref: CheckpointRef.make("refs/t3/before-replacement"),
+          status: "ready" as const,
+          files: [],
+          capturedAt: v2Now,
+        };
+        const commands: OrchestrationV2Command[] = [];
+        const projectionRequests: ThreadId[] = [];
+        const supervisor = yield* makeSupervisor({
+          commands,
+          projects: [],
+          projectionRequests,
+          advertiseServerResolvedCommandContext: serverResolves,
+          projection: { ...v2Projection, checkpoints: [checkpoint] },
+        });
+        yield* revertThreadCheckpoint({
+          threadId: v2ThreadId,
+          turnCount: 2,
+          knownCheckpoints: [
+            { ...checkpoint, id: CheckpointId.make("discarded"), status: "stale" },
+            checkpoint,
+          ],
+          restoreFiles: false,
+        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+        expect(projectionRequests).toEqual(serverResolves ? [] : [v2ThreadId]);
+        expect(commands).toMatchObject([
+          {
+            type: "checkpoint.rollback",
+            checkpointId: checkpoint.id,
+            scopeId: checkpoint.scopeId,
+            restoreFiles: false,
+          },
+        ]);
+      }).pipe(Effect.provide(layerTestCrypto)),
   );
 
   it.effect.each(["start", "auto"] as const)(
@@ -1528,7 +1581,7 @@ describe("V2 environment commands", () => {
     }).pipe(Effect.provide(layerTestCrypto)),
   );
 
-  it.effect("dispatches settle and unsettle commands without timestamps", () =>
+  it.effect("sends a time only with an unsettle that names one", () =>
     Effect.gen(function* () {
       const dispatched: OrchestrationV2Command[] = [];
       const supervisor = yield* makeSupervisor({ commands: dispatched, projects: [] });
@@ -1542,6 +1595,12 @@ describe("V2 environment commands", () => {
         threadId: ThreadId.make("thread-1"),
         reason: "user",
       }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+      yield* unsettleThread({
+        commandId: CommandId.make("undo-settle-command"),
+        threadId: ThreadId.make("thread-1"),
+        reason: "user",
+        unsettledAt: "2026-01-01T00:00:00.000Z",
+      }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
 
       expect(dispatched).toEqual([
         {
@@ -1554,6 +1613,13 @@ describe("V2 environment commands", () => {
           commandId: "unsettle-command",
           threadId: "thread-1",
           reason: "user",
+        },
+        {
+          type: "thread.unsettle",
+          commandId: "undo-settle-command",
+          threadId: "thread-1",
+          reason: "user",
+          unsettledAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
         },
       ]);
     }).pipe(Effect.provide(layerTestCrypto)),
@@ -1719,7 +1785,20 @@ describe("V2 environment commands", () => {
     }).pipe(Effect.provide(layerTestCrypto)),
   );
 
-  it.effect.each(["answer", "dismissal", "edit", "rewind"] as const)(
+  const replayableCommands = [
+    "answer",
+    "dismissal",
+    "edit",
+    "rewind",
+    "archive",
+    "unarchive",
+    "settle",
+    "unsettle",
+    "snooze",
+    "unsnooze",
+    "delete",
+  ] as const;
+  it.effect.each(replayableCommands)(
     "replays a lost %s receipt once with exactly the same payload",
     (kind) =>
       Effect.gen(function* () {
@@ -1778,6 +1857,16 @@ describe("V2 environment commands", () => {
             });
           else if (kind === "rewind")
             yield* revertThreadCheckpoint({ threadId: v2ThreadId, turnCount: 0 });
+          else if (kind === "archive") yield* archiveThread({ threadId: v2ThreadId });
+          else if (kind === "unarchive") yield* unarchiveThread({ threadId: v2ThreadId });
+          else if (kind === "settle") yield* settleThread({ threadId: v2ThreadId });
+          else if (kind === "unsettle")
+            yield* unsettleThread({ threadId: v2ThreadId, reason: "user", unsettledAt: null });
+          else if (kind === "snooze")
+            yield* snoozeThread({ threadId: v2ThreadId, snoozedUntil: "2030-01-01T00:00:00.000Z" });
+          else if (kind === "unsnooze")
+            yield* unsnoozeThread({ threadId: v2ThreadId, reason: "user" });
+          else if (kind === "delete") yield* deleteThread({ threadId: v2ThreadId });
           else
             yield* editQueuedRun({
               threadId: v2ThreadId,
@@ -1819,6 +1908,24 @@ describe("V2 environment commands", () => {
 
       expect(commands).toHaveLength(2);
       expect(commands[1]).toEqual(commands[0]);
+    }).pipe(Effect.provide(layerTestCrypto)),
+  );
+
+  it.effect("does not leave a Delete waiting for a computer that was offline at the click", () =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const supervisor = yield* makeSupervisor({ commands, projects: [] });
+      yield* SubscriptionRef.set(supervisor.session, Option.none());
+      yield* SubscriptionRef.set(supervisor.state, {
+        ...CONNECTED_STATE,
+        phase: "backoff" as const,
+      });
+      const error = yield* deleteThread({ threadId: v2ThreadId }).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.flip,
+      );
+      expect(error._tag).toBe("EnvironmentRpcUnavailableError");
+      expect(commands).toHaveLength(0);
     }).pipe(Effect.provide(layerTestCrypto)),
   );
 

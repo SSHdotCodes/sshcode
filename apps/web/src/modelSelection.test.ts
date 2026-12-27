@@ -958,6 +958,35 @@ describe("resolveAppModelSelectionState with the opencode plan agent", () => {
 });
 
 describe("existing chat model follows every device", () => {
+  it.each(["hidden", "missing"])("keeps a %s model the server still runs", (kind) => {
+    const instanceId = ProviderInstanceId.make("orchard");
+    const driver = ProviderDriverKind.make("orchard");
+    const model = "pear";
+    const options = [{ id: "effort", value: "high" }];
+    const state = deriveEffectiveComposerModelState({
+      isServerThread: true,
+      draft: null,
+      providers: [
+        provider({
+          instanceId,
+          provider: driver,
+          models: kind === "hidden" ? ["plum", model] : ["plum"],
+        }),
+      ],
+      selectedProvider: driver,
+      selectedInstanceId: instanceId,
+      threadModelSelection: { instanceId, model, options },
+      projectModelSelection: null,
+      settings: {
+        ...DEFAULT_UNIFIED_SETTINGS,
+        providerModelPreferences: {
+          [instanceId]: { hiddenModels: kind === "hidden" ? [model] : [], modelOrder: [] },
+        },
+      },
+    });
+    expect(state).toEqual({ selectedModel: model, modelOptions: { [instanceId]: options } });
+  });
+
   const instanceId = ProviderInstanceId.make("codex");
   const oldSelection = {
     instanceId,

@@ -20,11 +20,16 @@ export type ReviewDiffPreviewInput = typeof ReviewDiffPreviewInput.Type;
 export const ReviewDiffPreviewSourceKind = Schema.Literals(["working-tree", "branch-range"]);
 export type ReviewDiffPreviewSourceKind = typeof ReviewDiffPreviewSourceKind.Type;
 
+export const ReviewDiffFileStatus = Schema.Literals(["added", "deleted", "modified", "renamed"]);
+export type ReviewDiffFileStatus = typeof ReviewDiffFileStatus.Type;
+
 export const ReviewDiffFileStat = Schema.Struct({
   path: Schema.String,
   previousPath: Schema.NullOr(Schema.String),
   additions: Schema.Number,
   deletions: Schema.Number,
+  /** Change kind from Git's raw diff, so large-diff trees show A/D/R before patches load. */
+  status: Schema.optionalKey(ReviewDiffFileStatus),
   /**
    * Changes whenever this file's patch may have changed, so a patch that was read at the same
    * version need not be read again. Absent where that is not known, and on older servers.

@@ -617,6 +617,8 @@ function TaskForm({
       projects,
     });
     if ("problem" in request) {
+      const { review } = request;
+      if (review) setEnvironmentDraft(() => review);
       Alert.alert(request.problem.title, request.problem.message);
       return;
     }
@@ -1203,7 +1205,10 @@ function EnvironmentTasks({
         ? await runScheduleOnce(environmentId, task.id, (input) => runNow({ environmentId, input }))
         : action === "toggle"
           ? await setEnabled({ environmentId, input: { id: task.id, enabled: !task.enabled } })
-          : await remove({ environmentId, input: { id: task.id } });
+          : await remove({
+              environmentId,
+              input: { id: task.id, expectedEditMark: task.editMark },
+            });
     failure(`Could not ${action === "toggle" ? "update" : action} task`, result);
   };
 

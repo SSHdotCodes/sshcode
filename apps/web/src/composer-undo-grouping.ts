@@ -14,7 +14,8 @@ import { ReplaceStep } from "@tiptap/pm/transform";
  */
 export const COMPOSER_UNDO_GROUP_DELAY = 1000;
 
-export type ComposerChangeKind = "insert" | "delete" | "other";
+type ChangeKind = "insert" | "delete" | "other";
+export type ComposerChangeKind = ChangeKind | { readonly composition: number };
 
 /**
  * Tags a transaction as a paste or cut, so it becomes its own undo step.
@@ -27,13 +28,13 @@ export function markAsClipboardEdit(tr: Transaction, event: "paste" | "cut"): Tr
   return tr.setMeta("uiEvent", event);
 }
 
-function changeKindOf(tr: Transaction): ComposerChangeKind | null {
+function changeKindOf(tr: Transaction): ChangeKind | null {
   if (!tr.docChanged) return null;
   const uiEvent = tr.getMeta("uiEvent");
   if (uiEvent === "paste" || uiEvent === "drop" || uiEvent === "cut") return "other";
   // IME input replaces its own range on each keystroke; it is still typing.
   if (tr.getMeta("composition") != null) return "insert";
-  let kind: ComposerChangeKind | null = null;
+  let kind: ChangeKind | null = null;
   for (const step of tr.steps) {
     if (!(step instanceof ReplaceStep)) return "other";
     const inserts = step.slice.size > 0;
@@ -48,7 +49,7 @@ function changeKindOf(tr: Transaction): ComposerChangeKind | null {
 /** The first letter typed over a selection, which takes the selected text away with it. */
 function typesOverSelection(tr: Transaction, selection: Selection): boolean {
   const step = tr.steps[0];
-  if (selection.empty || tr.steps.length !== 1 || !(step instanceof ReplaceStep)) return false;
+  if (tr.steps.length !== 1 || !(step instanceof ReplaceStep)) return false;
   const typed = step.slice.content.textBetween(0, step.slice.content.size);
   return (
     step.to > step.from &&
@@ -75,7 +76,23 @@ export function groupUndoByChangeKind(
   if (isHistoryTransaction(tr)) return "other";
   const kind = changeKindOf(tr);
   if (kind === null) return previous;
-  if (kind === "other" && !tr.getMeta("uiEvent") && typesOverSelection(tr, selection)) {
+  const composition: number | undefined = tr.getMeta("composition");
+  if (previous && typeof previous === "object") {
+    // Some input methods leave every interim revision selected. Only the first
+    // replacement in this composition took away the user's original selection.
+    if (kind === "insert" && previous.composition === composition) return previous;
+    previous = "insert";
+  }
+  if (kind === "insert" && composition != null) {
+    if (!selection.empty || (previous !== null && previous !== kind)) closeHistory(tr);
+    return { composition };
+  }
+  if (
+    !selection.empty &&
+    !tr.getMeta("uiEvent") &&
+    kind === "other" &&
+    typesOverSelection(tr, selection)
+  ) {
     closeHistory(tr);
     return "insert";
   }

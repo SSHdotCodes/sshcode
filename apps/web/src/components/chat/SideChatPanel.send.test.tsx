@@ -3,7 +3,7 @@ import { RegistryContext } from "@effect/atom-react";
 import { EnvironmentId, SideChatId, ThreadId, type SideChatState } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
-import { act } from "react";
+import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
@@ -22,8 +22,15 @@ vi.mock("~/state/use-atom-command", () => ({
     }),
 }));
 vi.mock("../ChatMarkdown", () => ({ default: ({ text }: { text: string }) => <p>{text}</p> }));
-import { SideChatPanel, type SideChatSession } from "./SideChatPanel";
+import {
+  SideChatControl,
+  SideChatPanel,
+  type SideChatSession,
+  useSideChat,
+  useSideChatFollowUp,
+} from "./SideChatPanel";
 import { Popover } from "../ui/popover";
+import { TooltipProvider } from "../ui/tooltip";
 
 const complete: SideChatState = {
   sideChatId: SideChatId.make("side"),
@@ -49,6 +56,11 @@ let registry: AtomRegistry.AtomRegistry;
 let stateAtom: Atom.Writable<AsyncResult.AsyncResult<SideChatState | null>>;
 let root: Root;
 let container: HTMLDivElement;
+function Panel(props: Omit<ComponentProps<typeof SideChatPanel>, "followUp">) {
+  const followUp = useSideChatFollowUp();
+  return <SideChatPanel {...props} followUp={followUp} />;
+}
+
 function input() {
   return container.querySelector("input")!;
 }
@@ -95,7 +107,7 @@ beforeEach(async () => {
     root.render(
       <RegistryContext.Provider value={registry}>
         <Popover open>
-          <SideChatPanel
+          <Panel
             threadKey="env:thread"
             session={session}
             kind="btw"
@@ -201,13 +213,7 @@ it("lets the user start another question after the side answer fails", () => {
     root.render(
       <RegistryContext.Provider value={registry}>
         <Popover open>
-          <SideChatPanel
-            threadKey="env:thread"
-            session={session}
-            kind="btw"
-            cwd="/repo"
-            onStart={start}
-          />
+          <Panel threadKey="env:thread" session={session} kind="btw" cwd="/repo" onStart={start} />
         </Popover>
       </RegistryContext.Provider>,
     ),
@@ -232,7 +238,7 @@ it("sends a question about selected text with its quote, then drops the quote", 
     root.render(
       <RegistryContext.Provider value={registry}>
         <Popover open>
-          <SideChatPanel
+          <Panel
             threadKey="env:thread"
             session={session}
             kind="btw"
@@ -281,4 +287,141 @@ it("leaves the keyboard where the person moved it while the answer ran", async (
   await act(async () => harness.resolve[0]!(AsyncResult.success(undefined)));
   expect(document.activeElement).toBe(composer);
   composer.remove();
+});
+
+async function dismissPendingFollowUp() {
+  Element.prototype.getAnimations ??= () => [];
+  act(() => registry.set(stateAtom, AsyncResult.success(complete)));
+  function Control() {
+    const sideChat = useSideChat(session.threadRef);
+    return <SideChatControl sideChat={sideChat} kind="btw" cwd="/repo" onStart={() => {}} />;
+  }
+  await act(async () =>
+    root.render(
+      <RegistryContext.Provider value={registry}>
+        <TooltipProvider>
+          <Control />
+        </TooltipProvider>
+      </RegistryContext.Provider>,
+    ),
+  );
+  const toggle = async () => act(async () => container.querySelector("button")!.click());
+  const box = () => document.querySelector<HTMLInputElement>('input[aria-label="Message /btw"]')!;
+  const submit = () =>
+    act(() => {
+      box().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+  await toggle();
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+      box(),
+      "How many?",
+    );
+    box().dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  submit();
+  await toggle();
+  await act(() => vi.waitFor(() => expect(box()).toBeNull()));
+  return { toggle, box, submit };
+}
+
+it.each(["answer", "reply"])(
+  "keeps a pending follow-up on its way across closing and reopening, until its %s",
+  async (settledBy) => {
+    const { toggle, box, submit } = await dismissPendingFollowUp();
+    await toggle();
+    expect(box().value).toBe("How many?");
+    expect(box().disabled).toBe(true);
+    submit();
+    expect(harness.calls).toHaveLength(1);
+    if (settledBy === "answer")
+      await act(async () => harness.resolve[0]!(AsyncResult.success(undefined)));
+    else acknowledge(0);
+    expect(box().value).toBe("");
+    expect(box().disabled).toBe(false);
+  },
+);
+
+it("says that the side chat closed rather than that its last question failed", async () => {
+  const { toggle } = await dismissPendingFollowUp();
+  await act(async () =>
+    harness.resolve[0]!(AsyncResult.failure(Cause.die(new Error("connection lost")))),
+  );
+  await toggle();
+  const error = () => document.querySelector('[role="alert"]')?.textContent;
+  expect(error()).toContain("connection lost");
+  act(() => registry.set(stateAtom, AsyncResult.success({ ...complete, status: "closed" })));
+  expect(error()).toContain("This side chat has closed.");
+});
+
+it.each(["while closed", "after reopening"])(
+  "shows a follow-up error that arrives %s",
+  async (when) => {
+    const { toggle, box, submit } = await dismissPendingFollowUp();
+    if (when === "after reopening") await toggle();
+    await act(async () =>
+      harness.resolve[0]!(AsyncResult.failure(Cause.die(new Error("connection lost")))),
+    );
+    if (when === "while closed") await toggle();
+    const error = () => document.querySelector('[role="alert"]')?.textContent;
+    expect(error()).toContain("connection lost");
+    expect(box().value).toBe("How many?");
+    expect(box().disabled).toBe(false);
+    submit();
+    expect(error()).toBeUndefined();
+    expect(harness.calls[1]!.input.messageId).toBe(harness.calls[0]!.input.messageId);
+    acknowledge(1);
+    expect(box().value).toBe("");
+  },
+);
+
+it("allows follow-up messages after retrying a failed open with the same session key", async () => {
+  const start = vi.fn();
+  const failedSession: SideChatSession = {
+    ...session,
+    key: "retry-key",
+    opened: null,
+    error: "Temporary outage",
+  };
+  await act(async () =>
+    root.render(
+      <RegistryContext.Provider value={registry}>
+        <Popover open>
+          <Panel
+            threadKey="env:thread"
+            session={failedSession}
+            kind="btw"
+            cwd="/repo"
+            onStart={start}
+          />
+        </Popover>
+      </RegistryContext.Provider>,
+    ),
+  );
+  draft("question");
+  act(enter);
+  expect(start).toHaveBeenCalledWith("question");
+
+  // Retry succeeds reusing the same session key (no remount).
+  await act(async () =>
+    root.render(
+      <RegistryContext.Provider value={registry}>
+        <Popover open>
+          <Panel
+            threadKey="env:thread"
+            session={{ ...failedSession, opened: complete, error: null }}
+            kind="btw"
+            cwd="/repo"
+            onStart={start}
+          />
+        </Popover>
+      </RegistryContext.Provider>,
+    ),
+  );
+
+  expect(input().disabled).toBe(false);
+  draft("follow up after retry");
+  act(enter);
+  expect(harness.calls).toHaveLength(1);
+  expect(harness.calls[0]!.input.prompt).toBe("follow up after retry");
 });

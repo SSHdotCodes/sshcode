@@ -11,8 +11,9 @@ import {
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
 import { TriangleAlertIcon } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { requestConfirmDialog } from "../../confirmDialog";
+import { useStableCallback } from "../../hooks/useStableCallback";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -21,6 +22,7 @@ import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
+import { searchableSetting } from "./settingsSearch";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
 import { mcpFormText, readMcpForm, renamedProjectChoices } from "./mcpServerForm";
@@ -33,6 +35,7 @@ interface Editor {
   readonly original?: string;
   readonly name: string;
   readonly text: string;
+  readonly savedText?: string;
   readonly enabled: boolean;
   readonly notice?: string;
 }
@@ -78,6 +81,7 @@ function useEnvironmentSettingsSave(environmentId: EnvironmentId) {
 function ServerEditor({
   editor,
   busy,
+  conflict,
   error,
   onChange,
   onSubmit,
@@ -86,6 +90,7 @@ function ServerEditor({
 }: {
   readonly editor: Editor;
   readonly busy: boolean;
+  readonly conflict: boolean;
   readonly error: string;
   readonly onChange: (editor: Editor) => void;
   readonly onSubmit: () => void;
@@ -98,6 +103,7 @@ function ServerEditor({
         <span className="text-xs font-medium text-muted-foreground">Name</span>
         <Input
           aria-label="Server name"
+          disabled={busy}
           placeholder="github"
           value={editor.name}
           onChange={(event) => onChange({ ...editor, name: event.target.value })}
@@ -113,23 +119,27 @@ function ServerEditor({
         <span className="text-xs font-medium text-muted-foreground">Configuration</span>
         <Textarea
           aria-label="Server configuration"
+          disabled={busy}
           rows={8}
           value={editor.text}
           onChange={(event) => onChange({ ...editor, text: event.target.value })}
         />
       </label>
       <p className="text-xs text-muted-foreground">
-        A command server uses command, args and env. A URL server uses url, headers and, for a
-        registered OAuth app, oauth. Write keys as {"${ENV_VAR}"}.
+        A command server uses command, args and env. It starts when an agent first uses it, or with
+        every chat if you add "eager": true. A URL server uses url, headers and, for a registered
+        OAuth app, oauth. Write keys as {"${ENV_VAR}"}.
       </p>
-      {error ? (
+      {conflict || error ? (
         <p role="alert" className="text-xs text-destructive-foreground">
-          {error}
+          {conflict
+            ? "This configuration changed elsewhere. Copy your edits, then reopen the server."
+            : error}
         </p>
       ) : null}
       <div className="flex items-center justify-between gap-2">
         <div className="flex gap-2">
-          <Button size="sm" disabled={busy} onClick={onSubmit}>
+          <Button size="sm" disabled={busy || conflict} onClick={onSubmit}>
             Save
           </Button>
           <Button size="sm" variant="outline" disabled={busy} onClick={onCancel}>
@@ -137,7 +147,12 @@ function ServerEditor({
           </Button>
         </div>
         {onRemove ? (
-          <Button size="sm" variant="destructive-outline" disabled={busy} onClick={onRemove}>
+          <Button
+            size="sm"
+            variant="destructive-outline"
+            disabled={busy || conflict}
+            onClick={onRemove}
+          >
             Remove server
           </Button>
         ) : null}
@@ -172,9 +187,23 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
   const projectEntries = (projectId: ProjectId) =>
     settings?.projectSettingsOverrides?.[projectId]?.mcpServers ?? {};
   const edit = (value: Editor | null) => {
-    setEditor(value);
+    setEditor(value?.original ? { ...value, savedText: value.text } : value);
     setError("");
   };
+  // A rename should not put an old command back over one saved in another window.
+  const stored =
+    editor?.original === undefined
+      ? undefined
+      : editor.target.kind === "environment"
+        ? servers[editor.original]
+        : projectEntries(editor.target.projectId)[editor.original];
+  const transport = stored?.transport;
+  const savedText = useMemo(() => transport && mcpFormText(transport), [transport]);
+  const changed = editor?.savedText !== savedText;
+  if (editor && changed && savedText !== undefined && editor.text === editor.savedText) {
+    setEditor({ ...editor, text: savedText, savedText });
+  }
+  const conflict = changed && editor?.text !== savedText;
 
   async function toggleImports() {
     if (imports !== null) {
@@ -191,18 +220,21 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
     }
   }
 
-  const writeProject = (projectId: ProjectId, next: Record<string, McpServerProjectOverride>) =>
-    save({ projectSettingsOverrides: { [projectId]: { mcpServers: next } } });
+  const writeProject = (
+    projectId: ProjectId,
+    next: Record<string, McpServerProjectOverride>,
+    projectMcpServerEdit: NonNullable<ServerSettingsPatch["projectMcpServerEdit"]>,
+  ) =>
+    save({
+      projectSettingsOverrideKeys: ["mcpServers"],
+      projectMcpServerEdit,
+      projectSettingsOverrides: {
+        [projectId]: { ...settings?.projectSettingsOverrides[projectId], mcpServers: next },
+      },
+    });
 
   async function submit() {
-    if (!editor) return;
-    // The switch stays usable beside an open editor, so the server's own state wins.
-    const stored =
-      editor.original === undefined
-        ? undefined
-        : editor.target.kind === "environment"
-          ? servers[editor.original]
-          : projectEntries(editor.target.projectId)[editor.original];
+    if (!editor || conflict) return;
     let config: McpServerConfig;
     try {
       config = readMcpForm(editor.name, editor.text, stored?.enabled ?? editor.enabled);
@@ -219,9 +251,19 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
       const saved = await save({
         mcpServers: {
           ...(renamed ? { [editor.original!]: null } : {}),
-          [editor.name]: config,
+          [editor.name]: {
+            ...config,
+            ...(renamed ? { from: editor.original! } : {}),
+            only: !editor.original
+              ? "new"
+              : editor.text === editor.savedText
+                ? "none"
+                : "transport",
+          },
         },
         ...(renamed && {
+          projectSettingsOverrideKeys: ["mcpServers"],
+          projectMcpServerEdit: { from: editor.original!, name: editor.name, only: "none" },
           projectSettingsOverrides: renamedProjectChoices(
             settings?.projectSettingsOverrides ?? {},
             editor.original!,
@@ -240,21 +282,32 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
     }
     if (renamed) delete own[editor.original!];
     own[editor.name] = config;
-    if (await writeProject(projectId, own)) edit(null);
+    const saved = await writeProject(projectId, own, {
+      name: editor.name,
+      ...(renamed ? { from: editor.original! } : {}),
+      ...(editor.original ? { only: editor.text === editor.savedText ? "none" : "transport" } : {}),
+    });
+    if (saved) edit(null);
   }
+
+  // Older servers still replace the list. Read it after the question and check the editor.
+  const removeNow = useStableCallback(async (asked: Editor) => {
+    if (!canManage || !settings || editor !== asked || !editor.original || conflict) return;
+    if (editor.target.kind === "environment") {
+      if (await save({ mcpServers: { [editor.original]: null } })) edit(null);
+      return;
+    }
+    const { [editor.original]: removed, ...rest } = projectEntries(editor.target.projectId);
+    if (!removed?.transport) return;
+    if (await writeProject(editor.target.projectId, rest, { name: editor.original })) edit(null);
+  });
 
   async function remove() {
     if (!editor?.original) return;
     const message = `Remove ${editor.original}?\nAgents lose its tools, and its settings can't be brought back.`;
     const confirmed =
       (await requestConfirmDialog(message, { variant: "destructive" })) ?? window.confirm(message);
-    if (!confirmed) return;
-    if (editor.target.kind === "environment") {
-      if (await save({ mcpServers: { [editor.original]: null } })) edit(null);
-      return;
-    }
-    const { [editor.original]: _removed, ...rest } = projectEntries(editor.target.projectId);
-    if (await writeProject(editor.target.projectId, rest)) edit(null);
+    if (confirmed) await removeNow(editor);
   }
 
   const editorFor = (target: Target, name?: string) =>
@@ -266,6 +319,8 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
       <ServerEditor
         editor={editor}
         busy={busy}
+        // The own save can come back over the live settings before its answer does.
+        conflict={conflict && !busy}
         error={error}
         onChange={setEditor}
         onSubmit={() => void submit()}
@@ -280,7 +335,7 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
   return (
     <>
       <SettingsSection
-        title="MCP servers"
+        {...searchableSetting("mcp-servers")}
         headerAction={
           <div className="flex items-center gap-1.5">
             <Button
@@ -351,7 +406,9 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
                       checked={server.enabled}
                       disabled={!canManage || busy}
                       onCheckedChange={(enabled) =>
-                        void save({ mcpServers: { [name]: { ...server, enabled } } })
+                        void save({
+                          mcpServers: { [name]: { ...server, enabled, only: "enabled" } },
+                        })
                       }
                     />
                   </div>
@@ -469,6 +526,7 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
                           next === "default"
                             ? rest
                             : { ...rest, [name]: { enabled: next === "on" } },
+                          { name, only: "inherited" },
                         );
                       }}
                     >
@@ -521,7 +579,11 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
                           checked={entry.enabled}
                           disabled={!canManage || busy}
                           onCheckedChange={(enabled) =>
-                            void writeProject(projectId, { ...own, [name]: { ...entry, enabled } })
+                            void writeProject(
+                              projectId,
+                              { ...own, [name]: { ...entry, enabled } },
+                              { name, only: "enabled" },
+                            )
                           }
                         />
                       </div>
@@ -569,7 +631,7 @@ export function SkillDefaultsSettings({ environmentId }: { environmentId: Enviro
   const { save, busy, error } = useEnvironmentSettingsSave(environmentId);
   const list = skills.data?.skills ?? [];
   return (
-    <SettingsSection title="Skill defaults">
+    <SettingsSection {...searchableSetting("skill-defaults")}>
       {skills.error ? (
         <SettingsRow title="Could not load skills" />
       ) : !skills.data ? (
@@ -594,7 +656,10 @@ export function SkillDefaultsSettings({ environmentId }: { environmentId: Enviro
                   const others = (settings?.disabledSkills ?? []).filter(
                     (name) => name.toLowerCase() !== skill.name.toLowerCase(),
                   );
-                  void save({ disabledSkills: enabled ? others : [...others, skill.name] });
+                  void save({
+                    disabledSkillName: skill.name,
+                    disabledSkills: enabled ? others : [...others, skill.name],
+                  });
                 }}
               />
             }

@@ -10,12 +10,15 @@ import { Input } from "./ui/input";
 export function NoteAddField({
   value,
   disabled,
+  canAdd,
   inputRef,
   onChange,
   onAdd,
 }: {
   readonly value: string;
   readonly disabled: boolean;
+  /** False while an idea can be typed but not saved, such as without a connection. */
+  readonly canAdd: boolean;
   readonly inputRef?: Ref<HTMLInputElement>;
   readonly onChange: (value: string) => void;
   readonly onAdd: () => void;
@@ -40,7 +43,7 @@ export function NoteAddField({
         />
       </div>
       {value.trim() ? (
-        <Button type="submit" disabled={disabled}>
+        <Button type="submit" disabled={!canAdd}>
           Add
         </Button>
       ) : null}

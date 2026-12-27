@@ -89,4 +89,21 @@ describe("StatusCrossfade", () => {
     expect(container.querySelector("[data-status-crossfade-in]")).toBeNull();
     expect(container.textContent).toBe("2m");
   });
+
+  it("allows narrow containers to shrink and truncate long status labels without mid-glyph clipping", async () => {
+    await act(async () => {
+      root.render(
+        <StatusCrossfade scopeKey="thread-1" statusKey="input" snapshot="Needs you">
+          <span className="truncate">Needs you</span>
+        </StatusCrossfade>,
+      );
+    });
+
+    const outer = container.firstElementChild;
+    const inner = outer?.firstElementChild;
+    expect(outer?.className).toContain("min-w-0");
+    expect(outer?.className).toContain("max-w-full");
+    expect(inner?.className).toContain("min-w-0");
+    expect(inner?.className).toContain("max-w-full");
+  });
 });

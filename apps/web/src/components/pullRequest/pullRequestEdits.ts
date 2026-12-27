@@ -58,8 +58,10 @@ export function commentChangedMeanwhile(key: string, comment: string, text: stri
   return true;
 }
 
-/** The edit was saved or given up. */
-export function dropPullRequestEdit(key: string): void {
-  const { [key]: _dropped, ...others } = usePullRequestEdits.getState();
+/** A save may finish after a different view has already started the next edit. */
+export function dropPullRequestEdit(key: string, savedText?: string): void {
+  const edits = usePullRequestEdits.getState();
+  if (savedText !== undefined && edits[key]?.text !== savedText) return;
+  const { [key]: _dropped, ...others } = edits;
   usePullRequestEdits.setState(others, true);
 }

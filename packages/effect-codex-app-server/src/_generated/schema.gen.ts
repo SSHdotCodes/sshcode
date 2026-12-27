@@ -1661,16 +1661,12 @@ export const ClientRequest__ConversationTextRole = Schema.Literals([
   "assistant",
 ]).annotate({ identifier: "ClientRequest__ConversationTextRole" });
 
-export type CommandExecutionRequestApprovalParams__CommandExecutionApprovalKind =
-  | "command"
-  | "writeStdin";
-export const CommandExecutionRequestApprovalParams__CommandExecutionApprovalKind = Schema.Literals([
-  "command",
-  "writeStdin",
-]).annotate({
-  description: "Distinguishes a command approval from input sent to an existing terminal.",
-  identifier: "CommandExecutionRequestApprovalParams__CommandExecutionApprovalKind",
-});
+export type CommandExecutionRequestApprovalParams__CommandExecutionApprovalKind = string;
+export const CommandExecutionRequestApprovalParams__CommandExecutionApprovalKind =
+  Schema.String.annotate({
+    description: "Distinguishes a command approval from input sent to an existing terminal.",
+    identifier: "CommandExecutionRequestApprovalParams__CommandExecutionApprovalKind",
+  });
 
 export type CommandExecutionRequestApprovalParams__NetworkApprovalProtocol =
   | "http"
@@ -4451,7 +4447,8 @@ export type V2GetAccountResponse__Account =
       readonly planType: ApplyPatchApprovalParams__ThreadId;
       readonly type: "chatgpt";
     }
-  | { readonly type: "amazonBedrock"; readonly usesCodexManagedCredentials?: boolean };
+  | { readonly type: "amazonBedrock"; readonly usesCodexManagedCredentials?: boolean }
+  | { readonly type: "gcp" };
 export const V2GetAccountResponse__Account = Schema.Union(
   [
     Schema.Struct({
@@ -4466,6 +4463,9 @@ export const V2GetAccountResponse__Account = Schema.Union(
       type: Schema.Literal("amazonBedrock").annotate({ title: "AmazonBedrockAccountType" }),
       usesCodexManagedCredentials: Schema.optionalKey(Schema.Boolean.annotate({ default: false })),
     }).annotate({ title: "AmazonBedrockAccount" }),
+    Schema.Struct({
+      type: Schema.Literal("gcp").annotate({ title: "GcpAccountType" }),
+    }).annotate({ title: "GcpAccount" }),
   ],
   { mode: "oneOf" },
 ).annotate({ identifier: "V2GetAccountResponse__Account" });
@@ -7947,16 +7947,12 @@ export const CommandExecutionRequestApprovalParams__FileSystemPath = Schema.Unio
 ).annotate({ identifier: "CommandExecutionRequestApprovalParams__FileSystemPath" });
 
 export type ServerNotification__SessionSource =
-  | "cli"
-  | "vscode"
-  | "exec"
-  | "appServer"
-  | "unknown"
+  | string
   | { readonly custom: string }
   | { readonly subAgent: ServerNotification__SubAgentSource };
 export const ServerNotification__SessionSource = Schema.Union(
   [
-    Schema.Literals(["cli", "vscode", "exec", "appServer", "unknown"]),
+    Schema.String,
     Schema.Struct({ custom: Schema.String }).annotate({ title: "CustomSessionSource" }),
     Schema.Struct({ subAgent: ServerNotification__SubAgentSource }).annotate({
       title: "SubAgentSessionSource",

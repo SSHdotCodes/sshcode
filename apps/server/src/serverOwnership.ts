@@ -13,6 +13,7 @@ import * as Runtime from "effect/Runtime";
 import * as Schema from "effect/Schema";
 
 import * as ProcessRunner from "./processRunner.ts";
+import type { ServerConfig } from "./config.ts";
 import {
   clearPersistedServerRuntimeState,
   isProcessAlive,
@@ -47,6 +48,29 @@ const isSqliteBusy = (cause: unknown) =>
   cause instanceof Error &&
   (("errcode" in cause && cause.errcode === 5) ||
     ("code" in cause && cause.code === "SQLITE_BUSY"));
+
+/**
+ * The Mac app starts its own server directly, with a telemetry pipe. If the app crashes,
+ * launchd adopts that child. Let the server close normally and release its lock before the
+ * next launch. A standalone server can also use desktop mode and must outlive its shell.
+ */
+export const withDesktopLifetime = Effect.fnUntraced(function* <E, R>(
+  server: Effect.Effect<never, E, R>,
+  config: Pick<ServerConfig["Service"], "mode" | "desktopTelemetryFd">,
+  parentPid = () => process.ppid,
+) {
+  if (
+    config.mode !== "desktop" ||
+    config.desktopTelemetryFd === undefined ||
+    (yield* HostProcess.Platform) !== "darwin"
+  )
+    return yield* server;
+  if (parentPid() === 1) return;
+  const orphaned = Effect.gen(function* () {
+    while (parentPid() !== 1) yield* Effect.sleep("1 second");
+  });
+  return yield* Effect.raceFirst(server, orphaned);
+});
 
 /**
  * Servers from before this lock only publish `server-runtime.json`. Treat

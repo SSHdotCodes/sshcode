@@ -10,6 +10,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { ProviderInstanceId } from "@t3tools/contracts";
 import { AcpRegistrySettings } from "@t3tools/provider-acp-registry/settings";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -114,6 +115,58 @@ describe("devinUsageReader", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("matches a full read after a chat is deleted or the last reply is completed", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const second = NodePath.join(home, "another");
+      makeDatabase(home);
+      makeDatabase(second);
+      const scan = (reader: ReturnType<typeof makeDevinUsageReader>, awaitRefresh = true) => {
+        if (reader.kind !== "scan") throw new Error("Expected Devin's database reader");
+        return reader.scan({
+          instances: [
+            instance("devin", home),
+            { ...instance("devin", second), instanceId: ProviderInstanceId.make("other") },
+          ],
+          settings: {} as never,
+          windowStartMs: 0,
+          retentionCutoffMs: 0,
+          awaitRefresh,
+        });
+      };
+      const reader = makeDevinUsageReader();
+      const before = yield* scan(reader);
+      const change = (dir: string, query: string) => {
+        const db = new NodeSqlite.DatabaseSync(NodePath.join(dir, "devin", "cli", "sessions.db"));
+        try {
+          db.exec(query);
+        } finally {
+          db.close();
+        }
+      };
+      const append = `INSERT INTO message_nodes (session_id, node_id, chat_message, created_at)
+        VALUES ('new', 1, '{"metadata":{"metrics":{"output_tokens":8}}}', ${SECOND + 300})`;
+      change(home, `DELETE FROM message_nodes WHERE session_id = 'session-a'; ${append}`);
+      change(
+        second,
+        `UPDATE message_nodes SET chat_message = json_set(chat_message,
+        '$.metadata.metrics.output_tokens', 123) WHERE row_id = 4; ${append}`,
+      );
+      const cached = yield* scan(reader, false);
+      const refreshed = yield* scan(reader);
+      expect(refreshed).toEqual(yield* scan(makeDevinUsageReader()));
+      expect(cached.map((source) => source.files)).toEqual(before.map((source) => source.files));
+      expect(cached.every((source) => source.refreshing)).toBe(true);
+      change(
+        second,
+        `UPDATE message_nodes SET chat_message = json_set(chat_message,
+        '$.metadata.metrics.output_tokens', 27) WHERE row_id = 2`,
+      );
+      expect(yield* scan(reader)).toEqual(yield* scan(makeDevinUsageReader()));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("reports a missing database as no source", () =>
     Effect.gen(function* () {
       const dataHome = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "devin-usage-none-"));
@@ -176,7 +229,7 @@ describe("devinUsageReader", () => {
         });
         expect(widerAgain[0]?.files?.[0]?.records).toBe(wider[0]?.files?.[0]?.records);
 
-        // Append a new reply and advance TestClock past REFRESH_INTERVAL_MS.
+        // Append a new reply after the last read.
         const dbPath = NodePath.join(dataHome, "devin", "cli", "sessions.db");
         const db = new NodeSqlite.DatabaseSync(dbPath);
         db.prepare(

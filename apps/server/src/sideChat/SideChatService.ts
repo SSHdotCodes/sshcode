@@ -97,6 +97,7 @@ interface SideChatEntry {
   scope: Scope.Closeable;
   providerInstanceId: ProviderInstanceId;
   nativeThreadId: string;
+  liveRuntime: ProviderAdapter.ProviderAdapterV2SideChatInput["liveRuntime"];
   /** Latest state; published to subscribers at most every PUBLISH_INTERVAL while streaming. */
   state: SideChatState;
   chat: ProviderAdapter.ProviderAdapterV2SideChat | null;
@@ -107,6 +108,17 @@ interface SideChatEntry {
 }
 
 const RESTARTED = "SSHCode restarted before this answer was done. Ask again.";
+
+function stopUnfinished(message: SideChatMessage): SideChatMessage {
+  if (message.status === "complete") return message;
+  return {
+    ...message,
+    status: "failed",
+    activities: message.activities.map((activity) =>
+      activity.status === "running" ? { ...activity, status: "failed" } : activity,
+    ),
+  };
+}
 
 const failed = (reason: SideChatError["reason"], detail?: string) =>
   new SideChatError({ reason, ...(detail === undefined ? {} : { detail }) });
@@ -227,15 +239,17 @@ const make = Effect.gen(function* () {
   );
   for (const chat of restored.slice(-MAX_SAVED_SIDE_CHATS)) {
     if (now - chat.lastUsedAt >= HISTORY_TTL_MS) continue;
-    const interrupted = chat.state.status === "starting" || chat.state.status === "running";
+    // Older snapshots could have a complete reply while the chat still said running.
+    const last = chat.state.messages.at(-1);
+    const interrupted =
+      (chat.state.status === "starting" || chat.state.status === "running") &&
+      !(last?.role === "assistant" && last.status === "complete");
     saved.set(chat.state.threadId, {
       ...chat,
       state: {
         ...chat.state,
         status: "closed",
-        messages: chat.state.messages.map((message) =>
-          message.status === "streaming" ? { ...message, status: "failed" as const } : message,
-        ),
+        messages: chat.state.messages.map(stopUnfinished),
         error: interrupted ? RESTARTED : chat.state.error,
       },
     });
@@ -313,7 +327,7 @@ const make = Effect.gen(function* () {
   const updateLastAssistant = (
     entry: SideChatEntry,
     change: (message: SideChatMessage) => SideChatMessage,
-    options?: { readonly immediate?: boolean },
+    settled?: { readonly status: "idle" | "failed"; readonly error: string | null },
   ) =>
     update(
       entry,
@@ -322,9 +336,9 @@ const make = Effect.gen(function* () {
         if (index < 0) return state;
         const messages = [...state.messages];
         messages[index] = change(messages[index]!);
-        return { ...state, messages };
+        return { ...state, ...settled, messages };
       },
-      options,
+      { immediate: settled !== undefined },
     );
 
   const upsertActivity = (activities: ReadonlyArray<SideChatActivity>, next: SideChatActivity) => {
@@ -349,9 +363,7 @@ const make = Effect.gen(function* () {
           ...state,
           status: "closed",
           error,
-          messages: state.messages.map((message) =>
-            message.status === "streaming" ? { ...message, status: "failed" } : message,
-          ),
+          messages: state.messages.map(stopUnfinished),
         }),
         { immediate: true },
       );
@@ -384,20 +396,24 @@ const make = Effect.gen(function* () {
         entry.chat = chat;
         yield* update(entry, (state) => ({ ...state, status: "running" }), { immediate: true });
         yield* progressed(THINKING_TIMEOUT_MS);
+        const answerId = entry.state.messages.at(-1)?.id;
         return yield* chat.ask({
           prompt: question,
           onUpdate: (event) =>
-            (event.type === "text"
-              ? updateLastAssistant(entry, (message) => ({ ...message, text: event.text }))
-              : updateLastAssistant(entry, (message) => ({
-                  ...message,
-                  activities: upsertActivity(message.activities, event.activity),
-                }))
-            ).pipe(
-              Effect.andThen(
-                progressed(event.type === "text" ? ANSWER_STALL_TIMEOUT_MS : THINKING_TIMEOUT_MS),
-              ),
-            ),
+            Effect.suspend(() => {
+              // A provider notification can arrive after the next question has started.
+              const current = entry.state.messages.at(-1);
+              if (current?.status !== "streaming" || current.id !== answerId) return Effect.void;
+              return updateLastAssistant(entry, (message) =>
+                event.type === "text"
+                  ? { ...message, text: event.text }
+                  : { ...message, activities: upsertActivity(message.activities, event.activity) },
+              ).pipe(
+                Effect.andThen(
+                  progressed(event.type === "text" ? ANSWER_STALL_TIMEOUT_MS : THINKING_TIMEOUT_MS),
+                ),
+              );
+            }),
         });
       });
       const stalled = Effect.gen(function* () {
@@ -414,16 +430,13 @@ const make = Effect.gen(function* () {
         }
       });
       const response = yield* Effect.raceFirst(answer, stalled);
+      entry.lastUsedAt = yield* Clock.currentTimeMillis;
+      entry.running = null;
       yield* updateLastAssistant(
         entry,
         (message) => ({ ...message, text: response || message.text, status: "complete" }),
-        { immediate: true },
+        { status: "idle", error: null },
       );
-      entry.lastUsedAt = yield* Clock.currentTimeMillis;
-      entry.running = null;
-      yield* update(entry, (state) => ({ ...state, status: "idle", error: null }), {
-        immediate: true,
-      });
     }).pipe(
       Effect.catchCause((cause) => {
         // Closing takes the entry out first. Any other interrupt came from the agent's own session.
@@ -435,25 +448,7 @@ const make = Effect.gen(function* () {
         const message = interrupted
           ? "The agent stopped before this answer was done. Ask again."
           : errorText(Cause.squash(cause));
-        return updateLastAssistant(entry, (current) => ({
-          ...current,
-          status: "failed",
-          activities: current.activities.map((activity) =>
-            activity.status === "running" ? { ...activity, status: "failed" } : activity,
-          ),
-        })).pipe(
-          Effect.andThen(
-            update(
-              entry,
-              (state) => ({
-                ...state,
-                status: "failed",
-                error: message,
-              }),
-              { immediate: true },
-            ),
-          ),
-        );
+        return updateLastAssistant(entry, stopUnfinished, { status: "failed", error: message });
       }),
       Effect.ensuring(
         Clock.currentTimeMillis.pipe(
@@ -631,6 +626,19 @@ const make = Effect.gen(function* () {
     };
   });
 
+  const openChat = (
+    entry: SideChatEntry,
+    { kind, openSideChat, input }: Effect.Success<ReturnType<typeof resolveThread>>,
+  ) =>
+    // A side conversation of its own uses the chat's tools, also once the chat itself is idle.
+    (kind === "side" && providerSessions.holdThread
+      ? providerSessions.holdThread({
+          threadId: input.threadId,
+          providerSessionId: input.providerThread.providerSessionId,
+        })
+      : Effect.void
+    ).pipe(Effect.andThen(openSideChat(input)), Scope.provide(entry.scope));
+
   const chatForEntry = Effect.fnUntraced(function* (
     entry: SideChatEntry,
     resolved: Effect.Success<ReturnType<typeof resolveThread>>,
@@ -639,7 +647,9 @@ const make = Effect.gen(function* () {
     const nativeThreadId = resolved.input.providerThread.nativeThreadRef!.nativeId!;
     if (
       entry.providerInstanceId !== providerInstanceId ||
-      entry.nativeThreadId !== nativeThreadId
+      entry.nativeThreadId !== nativeThreadId ||
+      // Codex reads its tools once at fork. A replacement can reuse both saved IDs.
+      (resolved.kind === "side" && entry.liveRuntime !== resolved.input.liveRuntime)
     ) {
       // Keep the sheet and its history; release the old account's process before
       // opening the new adapter, including Claude's fallback fork/environment.
@@ -647,15 +657,11 @@ const make = Effect.gen(function* () {
       entry.scope = yield* Scope.fork(serviceScope);
       entry.providerInstanceId = providerInstanceId;
       entry.nativeThreadId = nativeThreadId;
+      entry.liveRuntime = resolved.input.liveRuntime;
       entry.chat = null;
       entry.publishScheduled = false;
     }
-    return {
-      openChat:
-        entry.chat === null
-          ? resolved.openSideChat(resolved.input).pipe(Scope.provide(entry.scope))
-          : Effect.succeed(entry.chat),
-    };
+    return entry.chat === null ? openChat(entry, resolved) : Effect.succeed(entry.chat);
   });
 
   // Admission is atomic even when the RPC loses its socket between saving the
@@ -696,8 +702,7 @@ const make = Effect.gen(function* () {
           if (existing !== undefined && existing.running !== null) return yield* failed("busy");
           const resolved = yield* resolveThread(input);
           if (existing !== undefined && existing.chat !== null) {
-            const { openChat } = yield* chatForEntry(existing, resolved);
-            yield* sendToEntry(existing, input, openChat);
+            yield* sendToEntry(existing, input, yield* chatForEntry(existing, resolved));
             return existing.state;
           }
           if (existing !== undefined) yield* closeEntry(existing.state.sideChatId, existing);
@@ -719,6 +724,7 @@ const make = Effect.gen(function* () {
             scope: yield* Scope.fork(serviceScope),
             providerInstanceId: resolved.input.providerThread.providerInstanceId,
             nativeThreadId: resolved.input.providerThread.nativeThreadRef!.nativeId!,
+            liveRuntime: resolved.input.liveRuntime,
             state: initial,
             chat: null,
             running: null,
@@ -727,8 +733,7 @@ const make = Effect.gen(function* () {
             lastUsedAt: yield* Clock.currentTimeMillis,
           };
           entries.set(sideChatId, entry);
-          const openChat = resolved.openSideChat(resolved.input).pipe(Scope.provide(entry.scope));
-          yield* sendToEntry(entry, input, openChat);
+          yield* sendToEntry(entry, input, openChat(entry, resolved));
           return entry.state;
         }),
       )
@@ -759,8 +764,7 @@ const make = Effect.gen(function* () {
             threadId: entry.state.threadId,
             prompt: input.prompt,
           });
-          const { openChat } = yield* chatForEntry(entry, resolved);
-          yield* sendToEntry(entry, input, openChat);
+          yield* sendToEntry(entry, input, yield* chatForEntry(entry, resolved));
         }),
       )
       .pipe(Effect.uninterruptible);

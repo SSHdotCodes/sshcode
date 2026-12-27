@@ -30,6 +30,7 @@ import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { useCallback, useEffect } from "react";
 
+import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { environmentCatalog } from "../connection/catalog";
 import { isDesktopLocalConnectionTarget } from "../connection/desktopLocal";
 import { connectionAtomRuntime } from "../connection/runtime";
@@ -47,6 +48,7 @@ export const threadMediaPageCommand =
 export const threadEnvironment = createThreadEnvironmentAtoms(
   connectionAtomRuntime,
   threadFamilies.snapshotAtom,
+  (message) => toastManager.add(stackedThreadToast({ type: "error", title: message })),
 );
 // Publish bursts of chat updates together so React can paint between socket batches.
 const environmentThreads = createEnvironmentThreadStateAtoms(connectionAtomRuntime, {

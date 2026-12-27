@@ -66,7 +66,9 @@ it.effect("tracks the earliest enabled bound schedule through edits, disabling a
             NodeCrypto.layer,
             Scheduler.layer,
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
-            Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getProjectThreadRecords: () => Effect.succeed({} as never),
+            }),
             Layer.mock(SecretRequests.SecretRequests)({}),
             Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
             ScheduledTaskStateTest.layer,

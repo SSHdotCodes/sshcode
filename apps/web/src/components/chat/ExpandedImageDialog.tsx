@@ -28,6 +28,7 @@ import { MediaActionButtons, MediaActions, type MediaActionSource } from "../med
 import { MediaVideoPlayer } from "../media/MediaVideoPlayer";
 import { useDesktopMedia } from "../media/useDesktopMedia";
 import { isContextMenuOpen } from "../../contextMenuFallback";
+import { isCommandPaletteOpen } from "../../commandPaletteBus";
 import { isConfirmDialogActive, requestConfirmDialog } from "../../confirmDialog";
 import {
   SnapShotAccessibilityData,
@@ -68,9 +69,17 @@ function ExpandedVideo({ item }: { readonly item: ExpandedImageItem }) {
       ? assetUrl.url + (item.srcFragment ?? "")
       : null
     : item.src;
+  // A renewed link to the same file must not start the video over.
+  const revision =
+    asset?.resource._tag === "attachment"
+      ? asset.resource.attachmentId
+      : asset && assetUrl._tag === "Success"
+        ? (assetUrl.fileRevision ?? null)
+        : null;
   return (
     <MediaVideoPlayer
       src={src}
+      revision={revision}
       label={item.name}
       sourceFailed={assetUrl._tag === "Failure"}
       originalUrl={item.originalUrl}
@@ -241,8 +250,14 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
 
   useEffect(() => {
     const onEscape = (event: globalThis.KeyboardEvent) => {
-      // An open question takes Escape itself.
-      if (event.key !== "Escape" || isContextMenuOpen() || isConfirmDialogActive()) return;
+      // A layer above the picture takes Escape itself.
+      if (
+        event.key !== "Escape" ||
+        isContextMenuOpen() ||
+        isConfirmDialogActive() ||
+        isCommandPaletteOpen()
+      )
+        return;
       // Escape in a label being typed ends the label, not the whole markup.
       if (markup && event.target instanceof HTMLInputElement) return;
       event.preventDefault();
@@ -256,7 +271,13 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
 
   if (!item) return null;
   const mediaLabel = item.type === "video" ? "video" : "image";
-  const originalCaption = imageAttachmentOriginalCaption(actionsSource.original ?? {});
+  const { original } = actionsSource;
+  const originalCaption = original
+    ? imageAttachmentOriginalCaption({
+        original,
+        ...(original.sentSize ? { sentSize: original.sentSize } : {}),
+      })
+    : null;
   const openOriginalLink =
     item.originalUrl && resolveExternalWebLinkHost(item.originalUrl) !== null ? (
       <OpenMediaLink originalUrl={item.originalUrl} />

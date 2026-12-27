@@ -14,7 +14,10 @@ export function getRouter(history: RouterHistory) {
     defaultPreload: "intent",
   });
   router.subscribe("onBeforeNavigate", dismissActiveTooltip);
-  router.subscribe("onResolved", dismissActiveTooltip);
+  // Hover and focus can resolve an intent preload without leaving the page.
+  router.subscribe("onResolved", ({ hrefChanged }) => {
+    if (hrefChanged) dismissActiveTooltip();
+  });
   return router;
 }
 

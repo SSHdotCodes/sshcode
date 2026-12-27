@@ -673,7 +673,7 @@ it.effect("tracks live and startup catalogs as linked folders change", () =>
     const threadId = ThreadId.make("thread-live-notify");
     const peerThreadId = ThreadId.make("thread-live-peer");
     const providerInstanceId = ProviderInstanceId.make("claudeAgent");
-    const credential = yield* McpSessionRegistry.issueActiveMcpCredential({
+    const credential = yield* McpSessionRegistry.__testing.issue({
       threadId,
       providerInstanceId,
       capabilities: new Set(["device"]),
@@ -1038,7 +1038,7 @@ it.effect("scopes per-chat subagent switch tool-list notifications to that threa
 
       const openSession = (threadId: ThreadId) =>
         Effect.gen(function* () {
-          const credential = yield* McpSessionRegistry.issueActiveMcpCredential({
+          const credential = yield* McpSessionRegistry.__testing.issue({
             threadId,
             providerInstanceId,
           });
@@ -1171,6 +1171,12 @@ it.effect.each(["no-listener", "unread-listener", "evicted-session"] as const)(
               Layer.provide(
                 Layer.succeed(ServerSettings.ServerSettingsService, publishing.service),
               ),
+              // Both chats' sessions live on.
+              Layer.tap((context) =>
+                Context.get(context, McpSessionRegistry.McpSessionRegistry).askWhetherHeld(
+                  () => true,
+                ),
+              ),
             ),
           ),
         );
@@ -1204,7 +1210,7 @@ it.effect.each(["no-listener", "unread-listener", "evicted-session"] as const)(
 
         const initSession = (threadId: ThreadId) =>
           Effect.gen(function* () {
-            const credential = yield* McpSessionRegistry.issueActiveMcpCredential({
+            const credential = yield* McpSessionRegistry.__testing.issue({
               threadId,
               providerInstanceId,
               capabilities: new Set(["device"]),
@@ -1247,11 +1253,8 @@ it.effect.each(["no-listener", "unread-listener", "evicted-session"] as const)(
           });
           expect(deadStream.status).toBe(200);
         } else if (mode === "evicted-session") {
-          // Session A drops out of McpLiveNotifications' 24h idle map while turns keep its credential alive.
-          yield* TestClock.adjust("12 hours");
-          yield* McpSessionRegistry.touchActiveMcpThread(threadA);
-          yield* TestClock.adjust("13 hours");
-          yield* McpSessionRegistry.touchActiveMcpThread(threadA);
+          // Session A drops out of McpLiveNotifications' 24h idle map while its credential lives on.
+          yield* TestClock.adjust("25 hours");
         }
 
         // Thread B initializes WITH a live idle GET listener.

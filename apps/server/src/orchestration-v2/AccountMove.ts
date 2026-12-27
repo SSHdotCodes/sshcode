@@ -12,7 +12,6 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   type ServerProvider,
-  type ThreadId,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import {
@@ -321,14 +320,14 @@ export const makeAccountMove = Effect.gen(function* () {
           ),
         );
   const prepare = Effect.fn("AccountMove.prepare")(function* (
-    threadId: ThreadId,
+    current: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">,
     commandId: CommandId,
     target: ModelSelection,
     plan: ProviderSwitchPlanV2,
     now: DateTime.Utc,
     options: { readonly force?: boolean; readonly boundary?: AccountMoveBoundary },
   ) {
-    const current = yield* store.getThreadRecords(threadId, ["runs"]);
+    const threadId = current.thread.id;
     const latest = latestExecutedRun(current.runs);
     if (!latest) return;
     const pending = yield* pendingAccountMove(outbox, latest.id);
@@ -338,7 +337,7 @@ export const makeAccountMove = Effect.gen(function* () {
     if (
       boundary &&
       (!deferred ||
-        latest.providerInstanceId !== current.thread.providerInstanceId ||
+        latest.providerInstanceId !== plan.currentInstanceId ||
         (sameSource &&
           deferred.waitingForAgentWake &&
           boundary.type !== "deadline" &&
@@ -389,8 +388,11 @@ export const makeAccountMove = Effect.gen(function* () {
     const movableSource = (records: Effect.Success<typeof readRecords>) => {
       const source = latestExecutedRun(records.runs);
       return source &&
-        source.providerInstanceId === records.thread.providerInstanceId &&
+        source.providerInstanceId === plan.currentInstanceId &&
         (["running", "starting", "preparing"].includes(source.status) ||
+          // A retry is still waiting for this turn to finish. Treat the choice just as if
+          // it came before the transient failure, while the provider was still working.
+          (source.status === "failed" && source.automaticProviderRetry?.status === "scheduled") ||
           // "Waiting" is checkpoint capture. Work the provider still owns can outlive it.
           ((source.status === "waiting" || source.status === "completed") &&
             (restartContinuationRun(records, now)?.id === source.id ||
@@ -647,8 +649,11 @@ export const makeAccountMove = Effect.gen(function* () {
     const queueSource = source ?? latest;
     const native = records.providerThreads.find((row) => row.id === queueSource.providerThreadId);
     if (!native) return;
+    // An earlier pick can have moved the queue while the running turn stayed behind.
     const previousSelection =
-      moving && source !== undefined ? source.modelSelection : records.thread.modelSelection;
+      moving && source?.providerInstanceId === records.thread.providerInstanceId
+        ? source.modelSelection
+        : records.thread.modelSelection;
     const queued = records.runs.filter((run) => run.status === "queued");
     const following = queued.filter(
       (run) =>
@@ -661,7 +666,7 @@ export const makeAccountMove = Effect.gen(function* () {
     if (following.length > 0) {
       // Subsequent selections may return to the source or leave its continuation group.
       const bindingPlan =
-        native.providerInstanceId !== records.thread.providerInstanceId
+        native.providerInstanceId !== plan.currentInstanceId
           ? yield* switches.plan({
               projection: records,
               currentInstanceId: native.providerInstanceId,
@@ -738,7 +743,7 @@ export const makeAccountMove = Effect.gen(function* () {
           accountName,
           ...(retained.length ? { retainedQueueRunIds: retained.map((run) => run.id) } : {}),
           settled: providerFinished || source.status === "waiting" || source.status === "completed",
-          ...(boundary ? { quiet: true } : {}),
+          ...(boundary || source.status === "failed" ? { quiet: true } : {}),
         },
       },
     };

@@ -57,7 +57,7 @@ export function StandalonePageHeader({
 }) {
   return (
     <>
-      <p className="text-[11px] font-semibold tracking-[0.18em] text-muted-foreground uppercase">
+      <p className="text-[0.6875rem] font-semibold tracking-[0.18em] text-muted-foreground uppercase">
         {eyebrow}
       </p>
       <h1 className="mt-3 text-2xl font-semibold tracking-tight sm:text-3xl">{title}</h1>

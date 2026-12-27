@@ -501,9 +501,6 @@ export function resolveNewChatModelSelection(input: {
   const stickyProvider = available.find(
     (provider) => provider.instanceId === input.stickyActiveProvider,
   );
-  const stickyChoice = input.stickyActiveProvider
-    ? input.stickyModelSelectionByProvider?.[input.stickyActiveProvider]
-    : undefined;
   const fallback = nativeHarnessModelSelection(input.providers, input.fallbackSelection);
   let provider =
     explicitProvider ??

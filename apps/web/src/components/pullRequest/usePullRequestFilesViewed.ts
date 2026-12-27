@@ -19,6 +19,7 @@ import {
   type FileViewedOverlay,
   type FileViewedStates,
 } from "./pullRequestFilesViewed.logic";
+import { pullRequestReviewKey } from "./pullRequestReviewStore";
 
 /**
  * How long presses gather before the host is told. Long enough that ticking down a file list
@@ -103,10 +104,8 @@ export function usePullRequestFilesViewed(options: {
   const requests = useRef(0);
   const flushTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Everything held here belongs to one change request on one environment. The environment is
-  // part of that: two of them can hand out the same project id, and a press made against one
-  // must never be answered for by the other.
-  const scopeKey = `${environmentId} ${reference.projectId} ${reference.repository} ${reference.number}`;
+  // A project can open the same repository and number on different hosts.
+  const scopeKey = `${environmentId}:${pullRequestReviewKey(reference)}`;
   const scope = useRef(scopeKey);
 
   // The host's answer as it stood when a completed write was acknowledged, per path. The first

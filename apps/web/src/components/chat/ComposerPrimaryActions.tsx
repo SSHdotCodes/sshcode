@@ -2,6 +2,7 @@ import {
   memo,
   useEffect,
   useState,
+  useRef,
   type MouseEventHandler,
   type PointerEventHandler,
   type ReactNode,
@@ -60,7 +61,7 @@ interface ComposerPrimaryActionsProps {
   onSubmitMessage?: MouseEventHandler<HTMLButtonElement>;
   onResume?: () => void;
   onPreviousPendingQuestion: () => void;
-  onInterrupt: () => void;
+  onInterrupt: () => void | Promise<boolean>;
   onStopReply?: (() => void) | undefined;
   stopHelperSummary?: string | null | undefined;
   onImplementPlanInNewThread: () => void;
@@ -156,17 +157,23 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     const timeout = setTimeout(() => setStopPhase(null), STOP_LANDED_SHOWN_MS);
     return () => clearTimeout(timeout);
   }, [stopPhase]);
-  const stopEverything = () => {
+  const stopAttempt = useRef(0);
+  const stopEverything = async () => {
     if (!canOperateThread || isStopDisabled) return;
     setStopPhase("pending");
     setStopBeforeSend(!isStopPrimary);
-    onInterrupt();
+    const attempt = ++stopAttempt.current;
+    const accepted = await onInterrupt();
+    // A refusal can arrive after a retry, or after the next run has started.
+    if (accepted === false && attempt === stopAttempt.current) {
+      setStopPhase((phase) => (phase === "pending" ? null : phase));
+    }
   };
   // Stop takes Send's place as soon as a message goes out, so the second click of a
   // double click on Send lands here. Only a fresh click stops.
   const stopOnClick: MouseEventHandler<HTMLButtonElement> = (event) => {
     if (event.detail > 1) return;
-    stopEverything();
+    void stopEverything();
   };
   // Continue takes Stop's place a moment after the stop lands: the last of several impatient
   // clicks on Stop must not set the agent going again.
@@ -177,6 +184,9 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   const pointerFocusProps = preserveComposerFocusOnPointerDown
     ? { onPointerDown: preventPointerFocus }
     : undefined;
+  // Stop disables itself on click. Letting it take the caret first drops focus to the page.
+  const stopFocusProps =
+    stopHelperSummary && onStopReply ? pointerFocusProps : { onPointerDown: preventPointerFocus };
   const environmentIdentificationMode = useEnvironmentIdentificationMode();
   const shortcutModifiers = useShortcutModifierState();
   const isQueuing =
@@ -207,7 +217,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
           "active:scale-[0.94] active:inset-shadow-control-pressed active:shadow-none motion-reduce:active:scale-100 disabled:cursor-default disabled:opacity-50 disabled:active:scale-100 [&_svg]:pointer-events-none",
           place === "question" ? "size-8 sm:size-7" : "size-8",
         )}
-        {...pointerFocusProps}
+        {...stopFocusProps}
         disabled={!canOperateThread || isStopDisabled}
         onClick={stopHelperSummary && onStopReply ? undefined : stopOnClick}
         aria-label={stopLabel}
@@ -417,7 +427,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
                   "bg-message-action text-message-action-foreground enabled:shadow-message-action/24 hover:bg-message-action-hover disabled:bg-foreground/12 disabled:text-muted-foreground",
             ),
       )}
-      {...pointerFocusProps}
+      {...(isStopPrimary ? stopFocusProps : pointerFocusProps)}
       onClick={isStopPrimary ? stopOnClick : showResume ? resumeOnClick : onSubmitMessage}
       disabled={primaryDisabled}
       aria-label={isStopPrimary ? stopLabel : (submitStatus ?? submitLabel)}

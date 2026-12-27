@@ -249,3 +249,138 @@ it.effect.each(forkCases)(
       assert.isNull(target.providerThreads[0]?.forkedFrom);
     }).pipe(Effect.provide(layer)),
 );
+
+it.effect(
+  "falls back to portable context when continuing a fork whose source run has no provider thread",
+  () => {
+    const driver = ProviderDriverKind.make("codex");
+    const instanceId = ProviderInstanceId.make(driver);
+    const modelSelection = { instanceId, model: "test-model" };
+    const adapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
+      instanceId,
+      driver,
+      getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+      planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+      openSession: () => Effect.die("Execution is paused after dispatch for handoff inspection"),
+    };
+    const layer = ProviderReplayHarness.layerWithRegistry(
+      { name: "fork-missing-provider-thread" },
+      ProviderAdapterRegistry.layerFromAdapters([adapter]),
+      { runEffectWorker: false },
+    );
+
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const sourceThreadId = ThreadId.make("fork-no-pt-source");
+      const targetThreadId = ThreadId.make("fork-no-pt-target");
+      const sourceRunId = RunId.make("fork-no-pt-run-1");
+      const userMessageId = MessageId.make("fork-no-pt-msg-1");
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-no-pt-source"),
+        threadId: sourceThreadId,
+        projectId: ProjectId.make("fork-no-pt-project"),
+        title: "Legacy chat without provider thread",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("no-pt-run-1"),
+            type: "run.created",
+            threadId: sourceThreadId,
+            runId: sourceRunId,
+            occurredAt: now,
+            payload: {
+              id: sourceRunId,
+              threadId: sourceThreadId,
+              ordinal: 1,
+              providerInstanceId: instanceId,
+              modelSelection,
+              providerThreadId: null,
+              userMessageId,
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "completed",
+              queuePosition: null,
+              requestedAt: now,
+              startedAt: now,
+              completedAt: now,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          },
+          {
+            id: EventId.make("no-pt-item-1"),
+            type: "turn-item.updated",
+            threadId: sourceThreadId,
+            runId: sourceRunId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make("no-pt-item-1"),
+              threadId: sourceThreadId,
+              runId: sourceRunId,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "completed",
+              title: null,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "user_message",
+              createdBy: "user",
+              creationSource: "web",
+              inputIntent: "turn_start",
+              messageId: userMessageId,
+              text: "MISSING_PROVIDER_THREAD_SOURCE_MARKER",
+              attachments: [],
+            },
+          },
+        ],
+      });
+
+      yield* orchestrator.dispatch({
+        type: "thread.fork",
+        commandId: CommandId.make("fork-no-pt"),
+        sourceThreadId,
+        targetThreadId,
+        sourcePoint: { type: "run", runId: sourceRunId },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("continue-no-pt-fork"),
+        threadId: targetThreadId,
+        messageId: MessageId.make("continue-no-pt-fork"),
+        text: "Continue from the forked legacy chat",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      const target = yield* orchestrator.getThreadProjection(targetThreadId);
+      assert.equal(target.contextTransfers[0]?.resolution?.strategy, "portable_context");
+      assert.lengthOf(target.contextHandoffs, 1);
+      const handoff = target.contextHandoffs[0]!;
+      assert.deepStrictEqual(handoff.fromProviderThreadIds, []);
+      const history = handoff.history?.messages.map((message) => message.text).join("\n") ?? "";
+      assert.include(`${handoff.summaryText}\n${history}`, "MISSING_PROVIDER_THREAD_SOURCE_MARKER");
+    }).pipe(Effect.provide(layer));
+  },
+);

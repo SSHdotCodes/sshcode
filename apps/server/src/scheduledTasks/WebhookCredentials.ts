@@ -90,7 +90,8 @@ export function makeWebhookCredentials(store: ServerSecretStore.ServerSecretStor
         : Effect.gen(function* () {
             const webhook_token = yield* resolve(row.task_id, "token", row.webhook_token);
             const webhook_secret = yield* resolve(row.task_id, "signature", row.webhook_secret);
-            return { ...row, webhook_token, webhook_secret };
+            // The edit mark can use the keyed reference after the secret has been opened.
+            return { ...row, webhookSecretRef: row.webhook_secret, webhook_token, webhook_secret };
           }),
     );
   return { protect, migrate, read };

@@ -3,6 +3,7 @@ import {
   type ChatAttachment,
   type ModelSelection,
   OrchestratorMcpFailure,
+  type OrchestratorMcpSubagentTarget,
   type OrchestratorMcpTarget,
   ProjectId,
   ProviderDriverKind,
@@ -91,19 +92,20 @@ const rankingHook = (
 };
 
 interface Setup {
+  readonly currentProviders?: Effect.Effect<ReadonlyArray<ServerProvider>>;
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly hook: ModelRoutingHook.ModelRoutingHookShape;
   readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
   readonly resolveEffort?: ProviderRegistry.ProviderRegistry["Service"]["resolveTurnModelSelection"];
 }
 
-const layerFor = ({ providers, hook, settings, resolveEffort }: Setup) =>
+const layerFor = ({ providers, hook, settings, resolveEffort, currentProviders }: Setup) =>
   AutoModel.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
         Layer.succeed(ModelRoutingHook.ModelRoutingHook, hook),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
-          getProviders: Effect.succeed(providers),
+          getProviders: currentProviders ?? Effect.succeed(providers),
           resolveTurnModelSelection: resolveEffort ?? Effect.succeed,
         }),
         Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
@@ -369,6 +371,30 @@ describe("Auto for a new chat", () => {
     }),
   );
 
+  it.effect("uses the backup if the plan runs out while Auto picks a new chat", () =>
+    Effect.gen(function* () {
+      const providers = [codex(), claude()];
+      const current = yield* Ref.make(providers);
+      const { hook } = rankingHook([OPUS, ASTRA]);
+      const result = yield* pick({
+        providers,
+        currentProviders: Ref.get(current),
+        hook: {
+          ...hook,
+          suggest: (request) =>
+            hook
+              .suggest(request)
+              .pipe(Effect.tap(() => Ref.set(current, [codex(), claude(limited)]))),
+        },
+      });
+      expect(result.modelSelection.model).toBe(ASTRA);
+      expect(result.autoModel).toMatchObject({
+        picked: true,
+        modelSelection: result.modelSelection,
+      });
+    }),
+  );
+
   it.effect("skips a model whose level has to be chosen by hand", () =>
     Effect.gen(function* () {
       const { hook } = rankingHook([OPUS, ASTRA]);
@@ -470,6 +496,20 @@ describe("Auto for a new chat", () => {
       expect(yield* accountOf({ balanceAccounts: false })).toBe("claudeAgent");
       // An account that can't take the chat is no reason to refuse the pick.
       expect(yield* accountOf({ balanceAccounts: false }, claude(limited))).toBe("claude_2");
+    }),
+  );
+
+  it.effect("keeping the previous account cannot silently drop the chosen mode", () =>
+    Effect.gen(function* () {
+      const { hook } = rankingHook([OPUS]);
+      const previous = claude({ showInteractionModeToggle: false });
+      const second = claude({ instanceId: ProviderInstanceId.make("claude_2") });
+      const result = yield* pick(
+        { providers: [previous, second], hook, settings: { balanceAccounts: false } },
+        { fallback: { instanceId: previous.instanceId, model: OPUS }, interactionMode: "plan" },
+      );
+      expect(result.modelSelection.instanceId).toBe(second.instanceId);
+      expect(result.interactionMode).toBe("plan");
     }),
   );
 
@@ -668,12 +708,13 @@ describe("a chat outgrowing its light model", () => {
 describe('a subagent on model "auto"', () => {
   const resolveWith = (
     hook: ModelRoutingHook.ModelRoutingHookShape | undefined,
-    target: OrchestratorMcpTarget | undefined,
+    target: OrchestratorMcpSubagentTarget | undefined,
     over: {
       readonly providers?: ReadonlyArray<ServerProvider>;
       readonly refuses?: ReadonlyArray<string>;
       readonly imageCount?: number;
       readonly hearing?: "clips" | "files";
+      readonly task?: string;
       readonly role?: "implementation" | "design" | "test" | "general" | "review";
       readonly parentModel?: string;
       readonly without?: ReadonlySet<string>;
@@ -686,7 +727,7 @@ describe('a subagent on model "auto"', () => {
       hook,
       {
         target,
-        task: "Build the settings page",
+        task: over.task ?? "Build the settings page",
         role: over.role,
         parentModel: over.parentModel,
         without: over.without,
@@ -814,6 +855,27 @@ describe('a subagent on model "auto"', () => {
     }),
   );
 
+  it.effect("keeping the lead's account cannot lose the only sound generator", () =>
+    Effect.gen(function* () {
+      const { hook } = rankingHook([OPUS]);
+      const second = claude({
+        instanceId: ProviderInstanceId.make("claude_2"),
+        skills: [{ name: "audiogen:generate-audio", path: "/skills/sound", enabled: true }],
+      });
+      const { resolved } = yield* resolveWith(
+        hook,
+        { model: "auto" },
+        {
+          providers: [claude(), second],
+          lead: "claudeAgent",
+          task: "Generate the sound of rain.",
+          balanceAccounts: false,
+        },
+      );
+      expect(resolved?.providerInstanceId).toBe(second.instanceId);
+    }),
+  );
+
   it.effect("only offers models that hear to a job that takes listening", () =>
     Effect.gen(function* () {
       const { hook } = rankingHook([OPUS, ASTRA, NEON]);
@@ -849,6 +911,81 @@ describe('a subagent on model "auto"', () => {
     }),
   );
 
+  it.effect("picks only among the models it is given, by the names people use for them", () =>
+    Effect.gen(function* () {
+      const { hook } = rankingHook([OPUS, ASTRA, NEON]);
+      const providers = [claude(), codex(), antigravity()];
+      const among = (...models: string[]) =>
+        resolveWith(hook, { models }, { providers }).pipe(
+          Effect.map(({ resolved }) => resolved?.model),
+        );
+      expect(yield* among("astra 6.3", "Gemini 4 Neon")).toBe(ASTRA);
+      expect(yield* among(NEON)).toBe(NEON);
+      expect(yield* among("gemini 4 neon", "opus 5.6")).toBe(OPUS);
+      // The first choice is out: the next of the list, never one outside it.
+      const { tried } = yield* resolveWith(
+        hook,
+        { models: ["Astra 6.3", "Neon"] },
+        { providers, refuses: [ASTRA] },
+      );
+      expect(tried.map((target) => target?.model)).toEqual([ASTRA, NEON]);
+      expect(tried[0]).not.toHaveProperty("models");
+    }),
+  );
+
+  it.effect("finds the account of a model named without one, when the lead's own lacks it", () =>
+    Effect.gen(function* () {
+      const { hook } = rankingHook([OPUS, ASTRA]);
+      const named = (target: OrchestratorMcpSubagentTarget, over = {}) =>
+        resolveWith(hook, target, { lead: "claudeAgent", ...over }).pipe(
+          Effect.map(({ resolved }) => resolved),
+        );
+      const options = [{ id: "reasoningEffort", value: "high" }];
+      expect(yield* named({ model: ASTRA, options })).toEqual({
+        model: ASTRA,
+        options,
+        providerInstanceId: "codex",
+      });
+      // The lead's own account has it, or none can run it now: left as it was asked.
+      expect(yield* named({ model: OPUS })).toEqual({ model: OPUS });
+      expect(yield* named({ model: ASTRA }, { providers: [claude()] })).toEqual({ model: ASTRA });
+    }),
+  );
+
+  it.effect("a shared alias on another account cannot slip another model into the list", () =>
+    Effect.gen(function* () {
+      const on = (instanceId: string, aliasFor: string) => {
+        const account = provider(instanceId, "claudeAgent", ["fast"]);
+        return {
+          ...account,
+          models: account.models.map((m) => ({ ...m, name: aliasFor, aliasFor })),
+        };
+      };
+      const providers = [on("first", "claude-sonnet-5-6"), on("second", OPUS)];
+      const { hook } = rankingHook(["fast"]);
+      const { resolved, tried } = yield* resolveWith(hook, { models: ["Opus 5.6"] }, { providers });
+      expect(resolved?.providerInstanceId).toBe("second");
+      expect(tried).toHaveLength(1);
+    }),
+  );
+
+  it.effect("says which listed name it does not know, and when none can start", () =>
+    Effect.gen(function* () {
+      const { asked, hook } = rankingHook([OPUS, ASTRA]);
+      const message = (target: OrchestratorMcpSubagentTarget, providers = [claude(), codex()]) =>
+        resolveWith(hook, target, { providers }).pipe(
+          Effect.flip,
+          Effect.map((refusal) => refusal.message),
+        );
+      expect(yield* message({ models: ["opus 5.6", "opus 7"] })).toContain('goes by "opus 7".');
+      expect(yield* message({ models: ["opus 5.6"] }, [claude(limited), codex()])).toContain(
+        "none of these models",
+      );
+      expect(yield* message({ model: OPUS, models: ["astra"] })).toContain("Pass it alone");
+      expect(asked).toEqual([]);
+    }),
+  );
+
   it.effect("refuses a model the user's rules keep from agents, unless the user named it", () =>
     Effect.gen(function* () {
       const { hook } = rankingHook([OPUS, ASTRA]);
@@ -859,7 +996,10 @@ describe('a subagent on model "auto"', () => {
       expect(refused.tried).toEqual([]);
       const named = { model: ASTRA, userNamedModel: true };
       expect((yield* resolveWith(ruled, named)).resolved).toEqual(named);
-      expect((yield* resolveWith(ruled, { model: OPUS })).tried).toEqual([{ model: OPUS }]);
+      // The lead runs on Codex, so Opus comes with the account that has it.
+      expect((yield* resolveWith(ruled, { model: OPUS })).tried).toEqual([
+        { model: OPUS, providerInstanceId: "claudeAgent" },
+      ]);
       expect((yield* resolveWith(hook, { model: ASTRA })).tried).toEqual([{ model: ASTRA }]);
       // A rule can also be about one account.
       const small = ProviderInstanceId.make("small");
@@ -875,6 +1015,62 @@ describe('a subagent on model "auto"', () => {
     }),
   );
 
+  it.effect(
+    "attack: target.models cannot bypass rulesOut, empty lists cannot skip Auto, and disabled router never falls through to inherited models",
+    () =>
+      Effect.gen(function* () {
+        const { hook } = rankingHook([ASTRA, OPUS]);
+        const ruled = { ...hook, rulesOut: (model: string) => model === ASTRA };
+
+        // 1. Listing only a ruled-out model in target.models must be refused, not routed.
+        const onlyRuled = yield* resolveWith(ruled, { models: [ASTRA] }).pipe(Effect.flip);
+        expect(onlyRuled.tried).toEqual([]);
+
+        // 2. Listing a ruled-out model alongside an allowed one must never pick the ruled-out one.
+        const mixed = yield* resolveWith(ruled, { models: [ASTRA, OPUS] });
+        expect(mixed.resolved?.model).toBe(OPUS);
+
+        // 3. Account-specific rulesOut excludes that account both for target.models and accountForNamedModel.
+        const small = ProviderInstanceId.make("codex_small");
+        const main = ProviderInstanceId.make("codex_main");
+        const smallProvider = provider(small, "codex", [ASTRA]);
+        const mainProvider = provider(main, "codex", [ASTRA]);
+        const offSmall = {
+          ...hook,
+          rulesOut: (model: string, instanceId?: string) => model === ASTRA && instanceId === small,
+        };
+        const routedNamed = yield* resolveWith(
+          offSmall,
+          { model: ASTRA },
+          { providers: [claude(), smallProvider, mainProvider], lead: "claudeAgent" },
+        );
+        expect(routedNamed.resolved?.providerInstanceId).toBe(main);
+        const routedList = yield* resolveWith(
+          offSmall,
+          { models: [ASTRA] },
+          { providers: [claude(), smallProvider, mainProvider], lead: "claudeAgent" },
+        );
+        expect(routedList.resolved?.providerInstanceId).toBe(main);
+
+        // 4. Empty target.models must be refused rather than silently inheriting the lead's model.
+        const empty = yield* resolveWith(hook, { models: [] }).pipe(Effect.flip);
+        expect(empty.tried).toEqual([]);
+        // Beside a named model an empty list says nothing.
+        const filledIn = yield* resolveWith(hook, { model: OPUS, models: [] });
+        expect(filledIn.resolved?.model).toBe(OPUS);
+        expect(filledIn.resolved).not.toHaveProperty("models");
+
+        // 5. With Auto disabled, target.models must be refused even if the inherited provider has an "auto" slug.
+        const cursorWithAuto = provider("cursor", "cursor", ["auto", OPUS]);
+        const disabled = yield* resolveWith(
+          { ...hook, enabled: false },
+          { models: [OPUS] },
+          { providers: [cursorWithAuto], lead: "cursor" },
+        ).pipe(Effect.flip);
+        expect(disabled.tried).toEqual([]);
+      }),
+  );
+
   it("says why it would pick another model than the lead named", () => {
     expect(
       AutoModel.objection(OPUS, { work: "design work", because: "preference", runnerUps: [] }),
@@ -884,7 +1080,7 @@ describe('a subagent on model "auto"', () => {
   });
 
   it("is what a lead asks for by naming nothing, and leaves every named choice alone", () => {
-    const asked = (routerOn: boolean, target?: OrchestratorMcpTarget) =>
+    const asked = (routerOn: boolean, target?: OrchestratorMcpSubagentTarget) =>
       AutoModel.autoUnlessNamed(routerOn, {
         task: "Fix it.",
         ...(target === undefined ? {} : { target }),
@@ -895,7 +1091,59 @@ describe('a subagent on model "auto"', () => {
     const named = { providerInstanceId: ProviderInstanceId.make("codex") };
     expect(asked(true, named)).toBe(named);
     expect(asked(true, { model: OPUS })).toEqual({ model: OPUS });
+    expect(asked(true, { models: [OPUS] })).toEqual({ models: [OPUS] });
   });
+
+  it.effect.each(["both spent", "first refused", "second refused"])(
+    "still tries the third route when earlier plans can't start (%s)",
+    (state) =>
+      Effect.gen(function* () {
+        const providers = [claude(), codex(), antigravity()];
+        const { hook } = rankingHook([OPUS, ASTRA, NEON], {
+          routes: providers.map(({ instanceId, models }) => ({
+            instanceId,
+            model: models[0]!.slug,
+          })),
+          why: { because: "results", work: "coding" },
+        });
+        const tried: string[] = [];
+        const why = yield* AutoModel.resolveSubagentTarget(
+          hook,
+          {
+            target: { model: "auto" },
+            task: "Build the settings page",
+            imageCount: 0,
+            inheritedInstanceId: undefined,
+            providers,
+            currentProviders: Effect.succeed([
+              state === "first refused" ? claude() : claude(limited),
+              state === "second refused" ? codex() : codex(limited),
+              antigravity(),
+            ]),
+            projectId: null,
+            settings: {
+              providerInstances: Object.fromEntries(
+                providers.map(({ instanceId, driver }) => [instanceId, { driver, enabled: true }]),
+              ),
+              projectSettingsOverrides: {},
+              providerModelPreferences: null,
+            },
+          },
+          (target, reasons) => {
+            tried.push(target?.model ?? "unknown");
+            return target?.model === NEON
+              ? Effect.succeed(reasons)
+              : Effect.fail(
+                  new OrchestratorMcpFailure({ code: "model_unavailable", message: "Out." }),
+                );
+          },
+        );
+        expect(tried).toEqual(
+          state === "both spent" ? [NEON] : [state === "first refused" ? OPUS : ASTRA, NEON],
+        );
+        expect(why).toEqual({ work: "coding", domain: "coding", runnerUps: [] });
+      }),
+  );
 
   it.effect("tries the backup once when the pick can't start, and reports the pick's reason", () =>
     Effect.gen(function* () {
@@ -961,7 +1209,7 @@ describe('a subagent on model "auto"', () => {
       for (const target of [
         undefined,
         { model: ASTRA },
-        { model: OPUS, userNamedModel: true },
+        { model: ASTRA, userNamedModel: true },
         // Cursor's own model is called "auto" as well.
         { providerInstanceId: cursor.instanceId, model: "auto" },
         { driverKind: cursor.driver, model: "auto" },

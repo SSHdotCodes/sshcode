@@ -1,12 +1,21 @@
 // @vitest-environment jsdom
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import {
+  RouterContextProvider,
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+} from "@tanstack/react-router";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 const state = vi.hoisted(() => ({
   failed: [] as string[],
+  refresh: vi.fn(),
   towerPhase: "connected",
+  extraThreads: [] as Array<Record<string, unknown>>,
 }));
 
 vi.mock("@effect/atom-react", async (importOriginal) => ({
@@ -34,13 +43,14 @@ vi.mock("../../lib/archivedThreadsState", async (importOriginal) => ({
               archivedAt: "2026-12-02T10:00:00Z",
               source: {},
             },
+            ...state.extraThreads,
           ],
         },
       },
-    ],
+    ].filter((entry) => !state.failed.includes(entry.environmentId)),
     failedEnvironmentIds: state.failed,
     isLoading: false,
-    refresh: () => undefined,
+    refresh: state.refresh,
   }),
 }));
 vi.mock("../../state/environments", async (importOriginal) => ({
@@ -82,6 +92,7 @@ beforeEach(async () => {
   __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   state.failed = ["tower"];
   state.towerPhase = "connected";
+  state.extraThreads = [];
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
 });
@@ -90,7 +101,58 @@ afterEach(async () => {
   host.remove();
   vi.unstubAllGlobals();
 });
-const mount = () => act(async () => root.render(<ArchivedThreadsPanel />));
+const makeRouter = () => {
+  const rootRoute = createRootRoute();
+  const threadRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/$environmentId/$threadId",
+  });
+  return createRouter({
+    routeTree: rootRoute.addChildren([threadRoute]),
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+  });
+};
+const mount = () => {
+  const router = makeRouter();
+  return act(async () =>
+    root.render(
+      <RouterContextProvider router={router}>
+        <ArchivedThreadsPanel />
+      </RouterContextProvider>,
+    ),
+  );
+};
+
+it("reports an unreadable archive once and can load it again", async () => {
+  state.failed = ["mac"];
+  state.refresh.mockImplementationOnce(() => {
+    state.failed = [];
+    const router = makeRouter();
+    root.render(
+      <RouterContextProvider router={router}>
+        <ArchivedThreadsPanel />
+      </RouterContextProvider>,
+    );
+  });
+  await mount();
+  expect(host.textContent?.match(/Could not load archived chats/g)).toHaveLength(1);
+  expect(host.textContent).not.toContain("No archived chats");
+  const retry = [...host.querySelectorAll("button")].find(
+    (button) => button.textContent === "Try again",
+  );
+  await act(async () => retry?.click());
+  expect(host.textContent).toContain("Old chat");
+  expect(host.textContent).not.toContain("Could not load");
+});
+
+it("waits for the computer without calling its archive empty", async () => {
+  state.failed = ["mac", "tower"];
+  state.towerPhase = "offline";
+  await mount();
+  expect(host.textContent).toContain("isn't connected");
+  expect(host.textContent).toContain("Could not load archived chats");
+  expect(host.textContent).not.toContain("No archived chats");
+});
 
 it("says which computer's archive is missing although another one's is shown", async () => {
   await mount();
@@ -110,3 +172,25 @@ it.each(["connected", "offline"])(
     expect(host.textContent).not.toContain("Tower");
   },
 );
+
+it("shows archived chats whose project was removed instead of dropping them", async () => {
+  state.extraThreads = [
+    {
+      id: "orphan-arch",
+      projectId: "deleted-project-id",
+      title: "Chat from deleted repo",
+      createdAt: "2026-06-01T10:00:00Z",
+      archivedAt: "2026-06-02T10:00:00Z",
+      source: {},
+    },
+  ];
+  await mount();
+  expect(host.textContent).toContain("Chat from deleted repo");
+  expect(host.textContent).toContain("Removed project");
+});
+
+it("links archived chat titles so users can open and read them directly", async () => {
+  await mount();
+  const link = host.querySelector<HTMLAnchorElement>('a[href="/mac/t"]');
+  expect(link?.textContent).toBe("Old chat");
+});

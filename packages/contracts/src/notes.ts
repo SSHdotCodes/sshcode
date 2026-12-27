@@ -24,23 +24,40 @@ export type NotesState = typeof NotesState.Type;
 /** Mutations address individual items; a reorder moves only one item. */
 export const NoteOperation = Schema.Union([
   Schema.Struct({ type: Schema.Literal("add"), id: NoteId, text: NoteText }),
-  Schema.Struct({ type: Schema.Literal("updateText"), id: NoteId, text: NoteText }),
+  Schema.Struct({
+    type: Schema.Literal("updateText"),
+    id: NoteId,
+    text: NoteText,
+    expectedText: Schema.optionalKey(NoteText),
+    /** An earlier save from this editor can still be on its way. */
+    pendingText: Schema.optionalKey(NoteText),
+  }),
   Schema.Struct({ type: Schema.Literal("setDone"), id: NoteId, done: Schema.Boolean }),
-  Schema.Struct({ type: Schema.Literal("delete"), id: NoteId }),
+  Schema.Struct({
+    type: Schema.Literal("delete"),
+    id: NoteId,
+    expectedUpdatedAt: Schema.optionalKey(IsoDateTime),
+  }),
   Schema.Struct({
     type: Schema.Literal("reorder"),
     id: NoteId,
     beforeId: Schema.NullOr(NoteId),
   }),
-  Schema.Struct({ type: Schema.Literal("clearDone") }),
+  Schema.Struct({
+    type: Schema.Literal("clearDone"),
+    expectedDone: Schema.optionalKey(
+      Schema.Array(Schema.Struct({ id: NoteId, updatedAt: IsoDateTime })),
+    ),
+  }),
 ]);
 export type NoteOperation = typeof NoteOperation.Type;
 
 export class NotesError extends Schema.TaggedError<NotesError>()("NotesError", {
-  operation: Schema.Literals(["read", "decode", "write"]),
+  operation: Schema.Literals(["read", "decode", "write", "conflict"]),
   cause: Schema.Defect(),
 }) {
   override get message(): string {
+    if (this.operation === "conflict") return "The ideas changed. Check them and try again.";
     return `The notes could not be ${this.operation === "write" ? "saved" : "read"}. Try again.`;
   }
 }

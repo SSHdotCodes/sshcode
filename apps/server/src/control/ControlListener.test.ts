@@ -8,7 +8,7 @@ import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ControlClient from "@t3tools/shared/e2e/controlClient";
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it as one } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -30,6 +30,9 @@ import {
 import { makeChallenges } from "./ControlChallenges.ts";
 import * as ControlListener from "./ControlListener.ts";
 import * as ControlRoutes from "./ControlRoutes.ts";
+import { sideBySide } from "../testUtils/sideBySide.ts";
+
+const it = sideBySide(one);
 
 const temp = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
@@ -293,7 +296,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Unix control l
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.live("uses the same fallback after TMPDIR changes and refuses mode 0755", () =>
+  one.live("uses the same fallback after TMPDIR changes and refuses mode 0755", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;

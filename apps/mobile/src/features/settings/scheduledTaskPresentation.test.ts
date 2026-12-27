@@ -112,6 +112,16 @@ describe("describeScheduledTask", () => {
     ).toBe(`Weekdays at ${timeLabel(new Date(2026, 0, 1, 9, 5))} · Paused`);
   });
 
+  it("shows the selected days and overnight window in the computer's time", () => {
+    const start = timeLabel(new Date(2026, 0, 1, 22));
+    const end = timeLabel(new Date(2026, 0, 1, 2));
+    expect(
+      describeAt({
+        schedule: { ...task.schedule, weekdays: [1, 5], hours: "22:00-02:00" },
+      }),
+    ).toBe(`Every 15 minutes · Mon, Fri · ${start}–${end} · Next run in 10 minutes`);
+  });
+
   it("says a one-time task was sent, not paused", () => {
     const once = {
       schedule: { type: "once" as const, runAt: at },
@@ -121,5 +131,15 @@ describe("describeScheduledTask", () => {
     expect(describeAt({ ...once, lastRunStatus: "succeeded" })).toBe("Sent 8 AM");
     expect(describeAt(once)).toBe("Paused before it ran · 8 AM");
     expect(describeAt({ ...once, lastRunStatus: "failed" })).toBe("Once · 8 AM · Paused");
+    // A one-time task sent early via Send now is already finished and shows when it was sent.
+    expect(
+      describeAt({
+        schedule: { type: "once", runAt: "2027-08-02T15:00:00.000Z" },
+        enabled: true,
+        nextRunAt: null,
+        lastRunStatus: "succeeded",
+        lastRunAt: at,
+      }),
+    ).toBe("Sent 8 AM");
   });
 });

@@ -22,6 +22,8 @@ import {
   validateAndNormalizeCardInput,
 } from "./cards.ts";
 
+const decodeContext = Schema.decodeUnknownSync(OrchestrationMessageContext);
+
 describe("cards schema validation & limits", () => {
   it("validates a complete card with every block type, actions, and inputs", () => {
     const result = validateAndNormalizeCardInput({
@@ -102,6 +104,26 @@ describe("cards schema validation & limits", () => {
     expect(result.card.inputs).toHaveLength(4);
     expect(result.card.submit).toBe("Deploy");
   });
+
+  it.each([400, 64_000])(
+    "keeps the whole %i-character button reply, including its last instruction",
+    (size) => {
+      const reply = "Review this. ".padEnd(size - 10, "x") + " Don't run";
+      const card = cardFromToolItem({
+        toolName: "show_card",
+        status: "completed",
+        input: { title: "Review", actions: [{ label: "Review", reply }] },
+      })?.card;
+      const action = card?.actions?.[0];
+      expect(action?.reply.length).toBe(size);
+      expect(action?.reply).toBe(reply);
+      const context = decodeContext(
+        buildCardReplyContext({ itemId: "item", kind: "action", actionIndex: 0, ...action }),
+      );
+      expect(readCardReplyFromContext(context)?.actionIndex).toBe(0);
+      expect(cardReplyUserBubbleText({ text: "Edited", context }).displayText).toBe("Edited");
+    },
+  );
 
   it("enforces string and array limits by trimming with ellipsis and capping counts", () => {
     const longTitle = "A".repeat(120);

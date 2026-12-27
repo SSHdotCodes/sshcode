@@ -16,6 +16,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -64,7 +65,10 @@ const serviceLayer = (
           register: (_name, work) => work.pipe(Effect.forkScoped, Effect.asVoid),
         }),
         Layer.mock(ThreadLaunch.ThreadLaunchService)({ launch }),
-        Layer.mock(Threads.ThreadManagementService)(threads),
+        Layer.mock(Threads.ThreadManagementService)({
+          getProjectThreadRecords: () => Effect.succeed({} as never),
+          ...threads,
+        }),
         Layer.mock(Secrets.SecretRequests)({}),
         Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
       ),
@@ -172,6 +176,42 @@ it.effect.each([
   }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
 );
 
+it.effect("Run now returns the right edit mark if the task became a webhook before pausing", () =>
+  Effect.gen(function* () {
+    const sending = yield* Deferred.make<void>();
+    const deleted = yield* Deferred.make<void>();
+    const layer = serviceLayer(() => Effect.die("unexpected new chat"), {
+      sendToThread: ({ projectId, threadId }) =>
+        Effect.gen(function* () {
+          yield* Deferred.succeed(sending, undefined);
+          yield* Deferred.await(deleted);
+          return yield* new Threads.ThreadManagementThreadNotFoundError({ projectId, threadId });
+        }),
+    });
+    yield* Effect.gen(function* () {
+      const service = yield* Tasks.ScheduledTaskService;
+      const bound = { ...input, threadId: ThreadId.make("deleted") };
+      const { task } = yield* service.upsert({
+        ...bound,
+        schedule: { type: "interval", everyMs: 60_000 },
+      });
+      const running = yield* service.runNow({ id: task.id }).pipe(Effect.forkChild);
+      yield* Deferred.await(sending);
+      yield* service.upsert({
+        ...bound,
+        schedule: {
+          type: "webhook",
+          signature: { header: "x-signature", encoding: "hex", prefix: "", secret: "example" },
+        },
+      });
+      yield* Deferred.succeed(deleted, undefined);
+      const paused = (yield* Fiber.join(running)).task;
+      assert.isFalse(paused.enabled);
+      assert.equal(paused.editMark, (yield* service.list()).tasks[0]?.editMark);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
+);
+
 it.effect("a webhook that cannot be sent is tried less and less often, for a day at most", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse("2026-12-24T12:00:00.000Z"));
@@ -192,9 +232,16 @@ it.effect("a webhook that cannot be sent is tried less and less often, for a day
         return span;
       },
     });
+    /** What the scheduler does every five seconds. `pass` asks for it: a day has 17,280 of them. */
+    let lookForDueWork: Effect.Effect<void> = Effect.void;
+    const layerScheduler = Layer.succeed(Scheduler.Scheduler, {
+      register: Effect.fnUntraced(function* <E, R>(_: string, run: Effect.Effect<void, E, R>) {
+        lookForDueWork = run.pipe(Effect.provideContext(yield* Effect.context<R>()), Effect.orDie);
+      }),
+    });
     const layerRetries = Tasks.layer.pipe(
       Layer.provideMerge(State.layer),
-      Layer.provideMerge(Scheduler.layer),
+      Layer.provideMerge(layerScheduler),
       Layer.provide(
         Layer.mergeAll(
           NodeCrypto.layer,
@@ -226,7 +273,7 @@ it.effect("a webhook that cannot be sent is tried less and less often, for a day
         Effect.gen(function* () {
           for (let left = minutes * 60; left > 0; left -= stepSeconds) {
             yield* TestClock.adjust(`${stepSeconds} seconds`);
-            yield* service.listWebhookDeliveries({ id: task.id });
+            yield* lookForDueWork;
             while (trying.size > 0)
               yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
           }
@@ -240,7 +287,9 @@ it.effect("a webhook that cannot be sent is tried less and less often, for a day
           yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
       });
       yield* service.triggerWebhook(trigger(task, "first"));
-      yield* pass(60, 5);
+      // Each step costs real file reads, so only the first tries get small ones.
+      yield* pass(5, 5);
+      yield* pass(55, 30);
       // 5 s, 10 s, 20 s … then ten minutes apart. It was every five seconds: 720 tries.
       assert.isAtLeast(attempts.length, 10);
       assert.isAtMost(attempts.length, 14);
@@ -255,7 +304,8 @@ it.effect("a webhook that cannot be sent is tried less and less often, for a day
 
       works = false;
       yield* service.triggerWebhook(trigger(task, "second"));
-      yield* pass(24 * 60 + 11, 60);
+      yield* pass(24 * 60 + 10, 10 * 60);
+      yield* pass(1, 60);
       yield* settled;
       const { deliveries } = yield* service.listWebhookDeliveries({ id: task.id });
       assert.deepInclude(deliveries[0], {
@@ -263,7 +313,7 @@ it.effect("a webhook that cannot be sent is tried less and less often, for a day
         error: "Gave up: it could not be sent in time.",
       });
       const tried = attempts.length;
-      yield* pass(60, 60);
+      yield* pass(60, 10 * 60);
       assert.lengthOf(attempts, tried);
     }).pipe(Effect.provide(layerRetries), Effect.withTracer(tracer));
   }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
@@ -659,6 +709,8 @@ it.effect("lists every schedule beside a webhook whose key is gone, which says s
       assert.isUndefined(webhook?.webhook);
       const failure = yield* service.upsert({ ...input, title: "New" }).pipe(Effect.flip);
       assert.equal(failure.message, reason);
+      assert.isString(webhook?.editMark);
+      yield* service.delete({ id: input.id!, expectedEditMark: webhook?.editMark });
       yield* service.delete({ id: input.id! });
       assert.lengthOf((yield* service.list()).tasks, 1);
     }).pipe(Effect.provide(serviceLayer(() => Effect.die("unexpected run"))));
@@ -827,6 +879,130 @@ it.effect("starts on a full disk after a crash in the middle of a run", () =>
       Effect.provide(serviceLayer(() => Effect.die("unexpected run"))),
       Effect.ensuring(fs.chmod(folder, 0o755).pipe(Effect.orDie)),
     );
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
+);
+
+it.effect("a schedule cut by a crash goes on although the server started on a full disk", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* Effect.gen(function* () {
+      const service = yield* Tasks.ScheduledTaskService;
+      yield* service.upsert({ ...input, schedule: { type: "interval", everyMs: 60_000 } });
+    }).pipe(Effect.provide(serviceLayer(() => Effect.die("unexpected run"))));
+    yield* sql`
+      UPDATE scheduled_tasks SET last_run_status = 'running', last_run_at = updated_at
+    `;
+    yield* sql`
+      CREATE TRIGGER full_disk BEFORE UPDATE ON scheduled_tasks
+      BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END
+    `;
+    yield* Effect.gen(function* () {
+      const service = yield* Tasks.ScheduledTaskService;
+      const freed = yield* service.subscribeList().pipe(
+        Stream.map(({ tasks }) => tasks[0]!),
+        Stream.filter((row) => row.lastRunStatus !== "running"),
+        Stream.runHead,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("12 seconds");
+      yield* sql`DROP TRIGGER full_disk`;
+      yield* TestClock.adjust("5 seconds");
+      const row = Option.getOrThrow(yield* Fiber.join(freed));
+      assert.equal(row.lastRunStatus, "failed");
+      assert.equal(row.lastRunError, "Run was interrupted by a server restart.");
+      assert.isNotNull(row.nextRunAt);
+    }).pipe(Effect.provide(serviceLayer(() => Effect.die("unexpected run"))));
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
+);
+
+it.effect("a schedule whose result a full disk refused goes on once there is room", () =>
+  Effect.gen(function* () {
+    let sent = 0;
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const service = yield* Tasks.ScheduledTaskService;
+      const { task } = yield* service.upsert({
+        ...input,
+        schedule: { type: "interval", everyMs: 60_000 },
+      });
+      yield* sql`
+        CREATE TRIGGER full_disk BEFORE UPDATE ON scheduled_tasks
+        WHEN OLD.last_run_status = 'running'
+        BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END
+      `;
+      yield* Effect.flip(service.runNow({ id: task.id }));
+      assert.equal((yield* service.list()).tasks[0]?.lastRunStatus, "running");
+      const freed = yield* service.subscribeList().pipe(
+        Stream.map(({ tasks }) => tasks[0]!),
+        Stream.filter((row) => row.lastRunStatus !== "running"),
+        Stream.runHead,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("12 seconds");
+      yield* sql`DROP TRIGGER full_disk`;
+      yield* TestClock.adjust("5 seconds");
+      const row = Option.getOrThrow(yield* Fiber.join(freed));
+      assert.equal(row.lastRunStatus, "failed");
+      assert.equal(row.runCount, 1);
+      assert.isNotNull(row.nextRunAt);
+
+      const next = yield* service.runNow({ id: task.id });
+      assert.equal(next.task.lastRunStatus, "succeeded");
+      assert.equal(sent, 2);
+    }).pipe(
+      Effect.provide(
+        serviceLayer(() =>
+          Effect.sync(() => {
+            sent += 1;
+            return {} as never;
+          }),
+        ),
+      ),
+    );
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
+);
+
+it.effect("a run a full disk leaves open is not taken for one the last stop cut", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const schedule = { type: "interval", everyMs: 60_000 } as const;
+    const [cut, task] = yield* Effect.gen(function* () {
+      const service = yield* Tasks.ScheduledTaskService;
+      const first = yield* service.upsert({ ...input, schedule });
+      const second = yield* service.upsert({
+        ...input,
+        id: "task:second" as typeof input.id,
+        schedule,
+      });
+      return [first.task, second.task] as const;
+    }).pipe(Effect.provide(serviceLayer(() => Effect.die("unexpected run"))));
+    yield* sql`
+      UPDATE scheduled_tasks SET last_run_status = 'running', last_run_at = updated_at
+      WHERE task_id = ${cut.id}
+    `;
+    yield* sql`
+      CREATE TRIGGER full_disk BEFORE UPDATE ON scheduled_tasks
+      WHEN OLD.last_run_status = 'running'
+      BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END
+    `;
+    yield* Effect.gen(function* () {
+      const service = yield* Tasks.ScheduledTaskService;
+      // Its message goes out, and only the result cannot be written.
+      yield* Effect.flip(service.runNow({ id: task.id }));
+      yield* sql`DROP TRIGGER full_disk`;
+      // The recovery from the last stop tries again before this run's own release does.
+      yield* TestClock.adjust("5 seconds");
+      yield* TestClock.adjust("5 seconds");
+      const { tasks } = yield* service.list();
+      const ran = tasks.find(({ id }) => id === task.id);
+      assert.equal(ran?.lastRunStatus, "failed");
+      assert.notEqual(ran?.lastRunError, "Run was interrupted by a server restart.");
+      assert.equal(ran?.runCount, 1);
+      assert.equal(
+        tasks.find(({ id }) => id === cut.id)?.lastRunError,
+        "Run was interrupted by a server restart.",
+      );
+    }).pipe(Effect.provide(serviceLayer(() => Effect.succeed({} as never))));
   }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
 );
 

@@ -28,15 +28,28 @@ function View({ listedIds }: { listedIds: string[] | null }) {
 
 const NO_PANEL_IDS = new Set<string>();
 /** The drawer of a chat: its tabs follow the terminals the server lists. */
-function Tabs({ sessions }: { sessions: ReadonlyArray<KnownTerminalSession> }) {
+function Tabs({
+  sessions,
+  serverStart,
+}: {
+  sessions: ReadonlyArray<KnownTerminalSession> | null;
+  serverStart: string | null;
+}) {
   const { terminalIds } = useTerminalUiStateStore((state) =>
     selectThreadTerminalUiState(state.terminalUiStateByThreadKey, THREAD_REF),
   );
-  useReconcileTerminalIds(THREAD_REF, sessions, terminalIds, NO_PANEL_IDS);
+  useReconcileTerminalIds(THREAD_REF, sessions, serverStart, terminalIds, NO_PANEL_IDS);
   return null;
 }
-/** What a server start says of its terminals: each stays the same object until it changes. */
-const server = () => {
+const show = (props: Parameters<typeof Tabs>[0]) => {
+  if (renderer) renderer.update(<Tabs {...props} />);
+  else renderer = create(<Tabs {...props} />);
+};
+/**
+ * What a server start says of its terminals: each stays the same object until it changes or the
+ * connection was gone. An older server does not say which start it is.
+ */
+const server = (serverStart: string | null = null) => {
   const known = new Map<string, KnownTerminalSession>();
   return (...ids: string[]) =>
     act(async () => {
@@ -49,8 +62,7 @@ const server = () => {
         }
         return known.get(terminalId)!;
       });
-      if (renderer) renderer.update(<Tabs sessions={sessions} />);
-      else renderer = create(<Tabs sessions={sessions} />);
+      show({ sessions, serverStart });
     });
 };
 
@@ -112,8 +124,9 @@ it("keeps a terminal hidden that was closed before the server listed it", async 
 it("keeps a tab not opened since a restart when another device opens a terminal", async () => {
   const before = server();
   await before("term-1", "term-2", "term-3");
-  // Closed on another device while this window watched: it goes with the next change.
+  // Closed on another device while this window watched.
   await before("term-1", "term-2");
+  expect(tabs()).toEqual(["term-1", "term-2"]);
 
   const restarted = server();
   await restarted();
@@ -127,4 +140,38 @@ it("keeps a tab not opened since a restart when another device opens a terminal"
   await restarted("term-1", "term-4");
   await restarted("term-1", "term-4", "term-5");
   expect(tabs()).toEqual(["term-1", "term-4", "term-5"]);
+});
+
+it("drops a tab closed on another device while this window was away, but not after a restart", async () => {
+  await server("start-1")("term-1", "term-2");
+  // The same server after a gap in the connection: it sends every terminal anew.
+  await act(async () => show({ sessions: null, serverStart: null }));
+  await server("start-1")("term-1");
+  expect(tabs()).toEqual(["term-1"]);
+
+  // Opened here a moment ago and not listed yet.
+  await act(async () => useTerminalUiStateStore.getState().newTerminal(THREAD_REF, "term-2"));
+  await server("start-1")("term-1");
+  expect(tabs()).toEqual(["term-1", "term-2"]);
+
+  await server("start-2")();
+  expect(tabs()).toEqual(["term-1", "term-2"]);
+  await server("start-2")("term-1");
+  await server("start-2")();
+  expect(tabs()).toEqual(["term-2"]);
+});
+
+it("closes the drawer when its last terminal was closed on another device", async () => {
+  await server("start-1")("term-1");
+  await act(async () => {
+    useTerminalUiStateStore.getState().setTerminalHeight(THREAD_REF, 333);
+    useTerminalUiStateStore.getState().setTerminalOpen(THREAD_REF, true);
+  });
+  await server("start-1")();
+  expect(
+    selectThreadTerminalUiState(
+      useTerminalUiStateStore.getState().terminalUiStateByThreadKey,
+      THREAD_REF,
+    ),
+  ).toMatchObject({ terminalIds: [], terminalOpen: false, terminalHeight: 333 });
 });

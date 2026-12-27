@@ -14,7 +14,7 @@ export const layer = Layer.effectDiscard(
     const vcsStatus = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
     if (terminals.subscribeCommandEnd === undefined) return;
     const unsubscribe = yield* terminals.subscribeCommandEnd((cwd) =>
-      vcsStatus.refreshLocalStatus(cwd).pipe(
+      vcsStatus.refreshLocalStatusIfLoaded(cwd).pipe(
         Effect.catch((error) =>
           Effect.logDebug("changes were not refreshed after a terminal command", {
             cwd,

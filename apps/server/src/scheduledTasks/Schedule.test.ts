@@ -250,3 +250,74 @@ it.each([
   );
   expect(next && DateTime.formatIso(DateTime.toUtc(next))).toBe(expected);
 });
+
+describe("interval hours and days", () => {
+  const weekdays = {
+    type: "interval",
+    everyMs: 900_000,
+    weekdays: [1, 2, 3, 4, 5],
+    hours: "09:00-17:00",
+  } as const;
+  const next = (
+    schedule: Parameters<typeof nextScheduledRunAt>[0],
+    from: string,
+    zone = "UTC",
+    due?: string,
+  ) => {
+    const result = nextScheduledRunAt(
+      schedule,
+      DateTime.makeZonedUnsafe(from, { timeZone: zone }),
+      due ? DateTime.makeUnsafe(due) : undefined,
+    );
+    return result && DateTime.formatIso(DateTime.toUtc(result));
+  };
+
+  it("uses the next opening, keeps the cadence inside it, and excludes the end", () => {
+    expect(next(weekdays, "2027-01-15T08:30:00Z")).toBe("2027-01-15T09:00:00.000Z");
+    expect(next(weekdays, "2027-01-15T09:01:00Z", "UTC", "2027-01-15T09:00:00Z")).toBe(
+      "2027-01-15T09:15:00.000Z",
+    );
+    expect(next(weekdays, "2027-01-15T16:45:00Z")).toBe("2027-01-18T09:00:00.000Z");
+    expect(next({ ...weekdays, hours: null }, "2027-01-15T23:46:00Z")).toBe(
+      "2027-01-18T00:00:00.000Z",
+    );
+  });
+
+  it("counts the early hours of an overnight shift with the day it started", () => {
+    const night = { ...weekdays, weekdays: [5], hours: "22:00-02:00" };
+    expect(next(night, "2027-01-15T00:15:00Z")).toBe("2027-01-15T22:00:00.000Z");
+    expect(next(night, "2027-01-15T23:50:00Z")).toBe("2027-01-16T00:05:00.000Z");
+    expect(next(night, "2027-01-16T01:45:00Z")).toBe("2027-01-22T22:00:00.000Z");
+  });
+
+  it("follows local hours over both clock changes, even when a window does not exist", () => {
+    const zone = "America/New_York";
+    expect(next(weekdays, "2027-03-12T21:50:00Z", zone)).toBe("2027-03-15T13:00:00.000Z");
+    expect(next(weekdays, "2027-11-05T20:50:00Z", zone)).toBe("2027-11-08T14:00:00.000Z");
+    expect(
+      next({ ...weekdays, weekdays: [0], hours: "02:00-02:45" }, "2027-03-08T12:00:00Z", zone),
+    ).toBe("2027-03-21T06:00:00.000Z");
+    const now = DateTime.makeZonedUnsafe("2027-01-15T13:30:00Z", { timeZone: zone });
+    const moved = runAtAfterZoneChange(weekdays, DateTime.makeUnsafe("2027-01-15T13:45:00Z"), now);
+    expect(moved && DateTime.formatIso(DateTime.toUtc(moved))).toBe("2027-01-15T14:00:00.000Z");
+  });
+
+  it.each([
+    // Only the end of the window exists on this day.
+    ["2027-03-14T06:00:00Z", "02:30-03:15", "2027-03-14T07:00:00.000Z", "America/New_York"],
+    ["2027-10-02T15:00:00Z", "02:15-02:40", "2027-10-02T15:30:00.000Z", "Australia/Lord_Howe"],
+    // The clock returns to an open window, or to a few minutes before it opens again.
+    ["2027-11-07T05:50:00Z", "00:30-01:40", "2027-11-07T06:00:00.000Z", "America/New_York"],
+    ["2027-11-07T05:50:00Z", "01:15-01:40", "2027-11-07T06:15:00.000Z", "America/New_York"],
+    ["2027-11-07T06:05:00Z", "01:15-01:40", "2027-11-07T06:15:00.000Z", "America/New_York"],
+  ])("uses the first open minute after %s for Sunday hours %s", (from, hours, expected, zone) => {
+    const schedule = { type: "interval", everyMs: 300_000, weekdays: [0], hours } as const;
+    expect(next(schedule, from, zone)).toBe(expected);
+  });
+
+  it("distinguishes a changed window from reordering the same days", () => {
+    expect(isSameSchedule(weekdays, { ...weekdays, weekdays: [5, 4, 3, 2, 1] })).toBe(true);
+    expect(isSameSchedule(weekdays, { ...weekdays, weekdays: [0] })).toBe(false);
+    expect(isSameSchedule(weekdays, { ...weekdays, hours: "10:00-11:00" })).toBe(false);
+  });
+});

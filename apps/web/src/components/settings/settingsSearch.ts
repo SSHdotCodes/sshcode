@@ -5,13 +5,24 @@ import {
   STATIC_KEYBINDING_COMMANDS,
   type KeybindingCommand,
   type KeybindingShortcut,
+  type ResolvedKeybindingsConfig,
 } from "@t3tools/contracts";
 import type { EnvironmentId } from "@t3tools/contracts";
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
-import { DEFAULT_KEYBINDINGS, DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
+import { chatRowDetailsFor } from "@t3tools/client-runtime/chat-row-details";
+import {
+  DEFAULT_RESOLVED_KEYBINDINGS,
+  mergeWithDefaultKeybindings,
+} from "@t3tools/shared/keybindings";
 import { isOneEditApart, SEARCH_FILLER_WORDS } from "@t3tools/shared/threadSearch";
-import { commandLabel, shortcutHasKeys, shortcutKeycaps } from "./KeybindingsSettings.logic";
+import {
+  commandLabel,
+  isShortcutModifier,
+  shortcutHasKeys,
+  shortcutKeycaps,
+  shortcutToKeybindingInput,
+} from "./KeybindingsSettings.logic";
 import {
   validateSettingsScopeSearch,
   type ResolvedSettingsScope,
@@ -59,7 +70,7 @@ export interface SettingsSearchItem {
   readonly targetId?: string;
   /** Descriptions, option labels, and aliases people may remember instead of the title. */
   readonly searchTerms?: ReadonlyArray<string>;
-  /** Default shortcuts, found by their keys: "⌘K", "cmd+k" or "ctrl shift p". */
+  /** Shortcuts, found by their keys: "⌘K", "cmd+k" or "ctrl shift p". */
   readonly shortcuts?: ReadonlyArray<KeybindingShortcut>;
   readonly scope?: SettingsSearchScope;
   // Its row only renders in the desktop app, so a browser result would land on
@@ -76,6 +87,7 @@ export interface SettingsSearchItem {
   readonly environmentOnly?: boolean;
   readonly providerSettingsOnly?: boolean;
   readonly macProviderSettingsOnly?: boolean;
+  readonly mcpServerSettingsOnly?: boolean;
   readonly localBackendManagementOnly?: boolean;
   readonly localEnvironmentOnly?: boolean;
   readonly wslAvailableOnly?: boolean;
@@ -92,11 +104,13 @@ export interface SettingsSearchItem {
 }
 
 export interface SettingsSearchAvailability {
+  readonly keybindings?: ResolvedKeybindingsConfig | undefined;
   readonly localEnvironmentDisabled?: boolean;
   readonly hasCloudPublicConfig: boolean;
   readonly hasEnvironment: boolean;
   readonly hasProviderSettingsEnvironment: boolean;
   readonly hasMacProviderSettingsEnvironment: boolean;
+  readonly hasMcpServerSettings?: boolean;
   readonly canManageLocalBackend: boolean;
   readonly isWslSettingsRowVisible: boolean;
   readonly hasThreadAutoSettlement: boolean;
@@ -176,11 +190,20 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
  * such as "pair phone" or "dark mode" also offers the page that holds it.
  */
 const SETTINGS_SECTION_SEARCH_TERMS: Partial<Record<SettingsPath, ReadonlyArray<string>>> = {
-  "/settings/general": ["defaults", "updates", "about", "version"],
+  "/settings/general": ["restore device defaults", "updates", "about", "version"],
   "/settings/appearance": ["theme", "dark mode", "light mode", "colors", "fonts"],
   "/settings/keybindings": ["shortcuts", "hotkeys"],
   "/settings/archived": ["archive", "restore"],
-  "/settings/providers": ["sign in", "login", "accounts", "claude", "codex", "cursor"],
+  "/settings/providers": [
+    "sign in",
+    "login",
+    "accounts",
+    "claude",
+    "codex",
+    "cursor",
+    "antigravity",
+    "google gemini",
+  ],
   "/settings/tools": ["mcp"],
   "/settings/connections": [
     "pair",
@@ -274,30 +297,33 @@ export function keybindingSearchAnchorId<Command extends KeybindingCommand>(comm
   return `keybinding-${command}` as const;
 }
 
-/**
- * One result per built-in command, alphabetical by label. The anchor is
- * the command's first row; default keys are searchable so "cmd+b" lands on
- * Sidebar: Toggle. A command with no default binding may have no row, so it
- * points at the section instead.
- */
-const KEYBINDING_SEARCH_ITEMS = STATIC_KEYBINDING_COMMANDS.toSorted((left, right) =>
+const KEYBINDING_COMMANDS = STATIC_KEYBINDING_COMMANDS.toSorted((left, right) =>
   commandLabel(left).localeCompare(commandLabel(right)),
-).map((command) => {
-  const defaultKeys = DEFAULT_KEYBINDINGS.filter((binding) => binding.command === command).map(
-    (binding) => binding.key,
-  );
-  return {
-    id: keybindingSearchAnchorId(command),
-    title: commandLabel(command),
-    to: "/settings/keybindings" as const,
-    searchTerms: [command, ...defaultKeys],
-    shortcuts: DEFAULT_RESOLVED_KEYBINDINGS.filter((binding) => binding.command === command).map(
-      (binding) => binding.shortcut,
-    ),
-    secondary: true,
-    ...(defaultKeys.length === 0 ? { targetId: "keybindings" } : {}),
-  };
-});
+);
+
+/** A command points to its first row, or to the section if it has no shortcut. */
+function keybindingSearchItems(bindings: ResolvedKeybindingsConfig) {
+  const byCommand = new Map<KeybindingCommand, KeybindingShortcut[]>();
+  for (const { command, shortcut } of bindings) {
+    const keys = byCommand.get(command);
+    if (keys) keys.push(shortcut);
+    else byCommand.set(command, [shortcut]);
+  }
+  return KEYBINDING_COMMANDS.map((command) => {
+    const shortcuts = byCommand.get(command) ?? [];
+    return {
+      id: keybindingSearchAnchorId(command),
+      title: commandLabel(command),
+      to: "/settings/keybindings" as const,
+      searchTerms: [command, ...shortcuts.map(shortcutToKeybindingInput)],
+      shortcuts,
+      secondary: true,
+      ...(shortcuts.length === 0 ? { targetId: "keybindings" } : {}),
+    };
+  });
+}
+
+const KEYBINDING_SEARCH_ITEMS = keybindingSearchItems(DEFAULT_RESOLVED_KEYBINDINGS);
 
 /** Anchor id of a source control host's settings form on the Source Control page. */
 export function sourceControlHostSettingsSearchId(kind: string) {
@@ -357,7 +383,11 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Delete now",
     to: "/settings/storage",
     scope: "environment-defaults",
-    searchTerms: ["storage cleanup run now results report removed kept failed"],
+    searchTerms: [
+      "Cancel stale queued runs",
+      "Reclaim space",
+      "storage cleanup run now results report removed kept failed",
+    ],
   },
   {
     id: "storage-worktrees",
@@ -365,6 +395,9 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/storage",
     scope: "project-defaults",
     searchTerms: [
+      "Automatic worktree cleanup",
+      "Delete worktrees with deleted chats",
+      "Delete settled worktrees",
       "disk storage delete deleted archived threads chats old inactive merged unchanged worktrees retention days project inherit off custom",
     ],
   },
@@ -374,6 +407,15 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/storage",
     scope: "environment-defaults",
     searchTerms: ["search index keyword meaning embeddings model rebuild history"],
+  },
+  {
+    id: "storage-data-folder",
+    title: "Where your data is",
+    to: "/settings/storage",
+    scope: "environment-defaults",
+    searchTerms: [
+      "data folder location path stored saved chats settings projects files backup back up uninstall remove delete app finder",
+    ],
   },
   {
     id: "storage-worktrees-location",
@@ -403,7 +445,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "project-overview",
     title: "Project overview",
     to: "/settings/projects",
-    searchTerms: ["name icon emoji image checkout remove delete"],
+    searchTerms: ["Checkouts", "name icon emoji image checkout remove delete"],
   },
   {
     id: "default-harness",
@@ -412,6 +454,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     scope: "project-defaults",
     searchTerms: [
       "new thread new chat project provider harness default model reasoning effort service tier config",
+      "harness defaults last used",
       "thinking",
     ],
   },
@@ -428,6 +471,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "auto-model",
     title: "Suggest a better model",
     to: "/settings/general",
+    scope: "environment-defaults",
     searchTerms: [
       "automatic suggestions recommend model first message new chat simple task needs more power faster stronger pill",
     ],
@@ -436,6 +480,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "auto-model-decision",
     title: "Ask a decision model",
     to: "/settings/general",
+    scope: "environment-defaults",
     searchTerms: [
       "model decision system one openrouter perplexity gemini decision 2 ai studio zero data retention zdr privacy first message smarter suggestion",
     ],
@@ -462,7 +507,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "theme",
     title: "Themes",
     to: "/settings/appearance",
-    searchTerms: ["appearance colors palette custom import"],
+    searchTerms: ["appearance colors palette custom import", "Use advanced theme colors"],
     // Theme cards live directly under the scheme tiles; the section is the
     // stable scroll destination for both.
     targetId: "appearance",
@@ -493,7 +538,10 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "diff-color-scheme",
     title: "Diff colors",
     to: "/settings/chats",
-    searchTerms: ["red green blue orange additions deletions changes counts palette colorblind"],
+    searchTerms: [
+      "Red & green (default)",
+      "blue orange additions deletions changes counts palette colorblind",
+    ],
   },
   {
     id: "chat-row-look",
@@ -577,7 +625,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "panel-animations",
     title: "Panel animations",
     to: "/settings/appearance",
-    searchTerms: ["motion reduce slide speed off"],
+    searchTerms: ["motion reduce slide speed off disable stop"],
   },
   {
     id: "environment-identification",
@@ -628,12 +676,16 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "composer-context",
     title: "Composer context",
     to: "/settings/chats",
+    searchTerms: ["Keep composer context visible in active chats"],
   },
   {
     id: "shared-panel-width",
     title: "Shared panel width",
     to: "/settings/chats",
-    searchTerms: ["right panel browser diff files resize same width all chats"],
+    searchTerms: [
+      "Share right panel width across all chats",
+      "browser diff files resize same width",
+    ],
   },
   {
     id: "project-grouping",
@@ -645,7 +697,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "project-order",
     title: "Project order",
     to: "/settings/chats",
-    searchTerms: ["sort projects sidebar manual created recent"],
+    searchTerms: ["sort projects sidebar manual created recent", "Last user message"],
   },
   {
     id: "snooze-limited-threads",
@@ -692,7 +744,8 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Row details",
     to: "/settings/chats",
     searchTerms: [
-      "sidebar chat row details customize show hide picture mascot branch worktree computer machine cloud pull request lines changed diff terminals cpu gpu agent icon logo chat picture provider waiting monitors",
+      ...chatRowDetailsFor("web").map((detail) => detail.label),
+      "sidebar customize show hide mascot machine diff cpu gpu icon provider monitors",
     ],
   },
   {
@@ -736,7 +789,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "thread-notifications",
     title: "Chat notifications",
     to: "/settings/chats",
-    searchTerms: ["notification sound alert completion input approval desktop"],
+    searchTerms: [
+      "Notifications only",
+      "Sound only",
+      "Notifications with sound",
+      "alert completion input approval desktop",
+    ],
   },
   {
     id: "menu-bar-status",
@@ -752,7 +810,11 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/chats",
     // Hidden while alerts make no sound, so a search lands on the choice that shows it.
     targetId: "thread-notifications",
-    searchTerms: ["ping sound needs you finished completion question approval play"],
+    searchTerms: [
+      "Only when a chat needs you",
+      "Also when a chat finishes",
+      "ping finished completion question approval play",
+    ],
   },
   {
     id: "in-app-notifications",
@@ -776,14 +838,18 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "time-format",
     title: "Time format",
     to: "/settings/chats",
-    searchTerms: ["timestamp clock locale system browser os 12 hour 24 hour"],
+    searchTerms: ["timestamp clock locale system default browser os 12 hour 24 hour"],
   },
   {
     id: "response-streaming",
     title: "Response streaming",
     to: "/settings/chats",
     scope: "project-defaults",
-    searchTerms: ["output token paragraph buffered wait turn legacy"],
+    searchTerms: [
+      "Show finished paragraphs",
+      "Wait for the full response",
+      "output token buffered turn legacy",
+    ],
   },
   {
     id: "hide-whitespace-changes",
@@ -844,6 +910,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/chats",
     searchTerms: [
       "enter return command ctrl multiline prompt new line composer",
+      "cmd ⌘ + enter always",
       "enter to send shift enter",
     ],
   },
@@ -885,6 +952,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     scope: "environment-defaults",
     searchTerms: [
       "balanced performance battery saver advanced git fetch provider health refresh host power monitor idle policy",
+      "Pause checks",
+      "When to run",
+      "Pause when the computer is locked",
+      "Pause when the computer saves power",
+      "Pause when your device saves power",
+      "Pause on battery",
+      "Power check while in use",
+      "Power check while idle",
     ],
   },
   {
@@ -919,19 +994,19 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "unpin-confirmation",
     title: "Unpin confirmation",
     to: "/settings/chats",
-    searchTerms: ["ask before thread chat pinned section"],
+    searchTerms: ["Confirm chat unpinning", "ask before thread pinned section"],
   },
   {
     id: "archive-confirmation",
     title: "Archive confirmation",
     to: "/settings/chats",
-    searchTerms: ["ask before thread chat second click inline action"],
+    searchTerms: ["Confirm chat archiving", "ask before thread second click inline action"],
   },
   {
     id: "delete-confirmation",
     title: "Delete confirmation",
     to: "/settings/chats",
-    searchTerms: ["ask before thread chat history"],
+    searchTerms: ["Confirm chat deletion", "ask before thread history"],
   },
   {
     id: "quit-confirmation",
@@ -995,11 +1070,25 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "diagnostics",
     title: "Diagnostics",
     to: "/settings/general",
-    searchTerms: ["logs traces processes resource history failures spans cpu memory", "debug slow"],
+    searchTerms: [
+      "Live processes",
+      "Latest failures",
+      "Most common failures",
+      "Slowest spans",
+      "Top span names",
+      "Resource monitor",
+      "Host & collection",
+      "Live process tree",
+      "Instrumented application I/O",
+      "Resource timeline",
+      "logs traces processes resource history failures spans cpu memory",
+      "debug slow",
+    ],
   },
   {
     id: "open-source-licenses",
     title: "Open source licenses",
+    searchTerms: ["Third-party notices"],
     to: "/settings/general",
   },
   {
@@ -1018,7 +1107,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "legacy-sidebar",
     title: "Sidebar (legacy)",
     to: "/settings/general",
-    searchTerms: ["project thread chat tree old flat list"],
+    searchTerms: ["project thread chat tree old flat list", "Sort chats", "Visible chats"],
   },
   {
     id: "keybindings",
@@ -1071,7 +1160,11 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Providers",
     to: "/settings/providers",
     searchTerms: [
-      "agents cli codex claude cursor grok opencode antigravity google sign in sign out install subscription instances authentication api key models configuration binary path config directory endpoint arguments environment variables display name accent color custom favorite hidden auto compact",
+      "ChatGPT account",
+      "Native sessions",
+      "Default choice",
+      "Limited permissions",
+      "agents cli codex claude cursor grok opencode antigravity google gemini sign in sign out install subscription instances authentication api key models configuration binary path config directory endpoint arguments environment variables display name accent color custom favorite hidden auto compact",
       "add account second account sign out log out rename provider hide models reorder models order training uses my chats for training data codex_home shadow home path launch arguments",
     ],
   },
@@ -1138,6 +1231,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Task model family rankings",
     to: "/settings/model-rankings",
     searchTerms: [
+      "Task category",
       "preferences tasks categories compare this or that pairwise tiers ranking subagent models families codex claude grok kimi gemini",
     ],
   },
@@ -1145,7 +1239,10 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "subagent-grading",
     title: "Grade subagents",
     to: "/settings/model-rankings",
-    searchTerms: ["grades rating score rate flag review subagent results quality stars"],
+    searchTerms: [
+      "Subagent grading",
+      "grades rating score rate flag review subagent results quality stars",
+    ],
   },
   {
     id: "skills",
@@ -1154,12 +1251,35 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["shared skill library SKILL.md folder git url add remove agents"],
   },
   {
+    id: "skill-defaults",
+    title: "Skill defaults",
+    to: "/settings/tools",
+    scope: "environment",
+    mcpServerSettingsOnly: true,
+    searchTerms: ["Start agents with skills", "Agents that use these"],
+  },
+  {
+    id: "mcp-servers",
+    title: "MCP servers",
+    to: "/settings/tools",
+    scope: "project-defaults",
+    mcpServerSettingsOnly: true,
+    searchTerms: [
+      "Add server",
+      "Add for this project",
+      "Agents that load them",
+      "import OAuth stdio HTTP command URL",
+    ],
+  },
+  {
     id: "tools",
     title: SETTINGS_SECTION_LABELS["/settings/tools"],
     to: "/settings/tools",
     scope: "environment",
     searchTerms: [
-      "SSHCode tools MCP servers import agents OAuth stdio HTTP browser terminal global provider defaults enable disable reset inheritance overrides",
+      "Tool groups",
+      "All SSHCode tools",
+      "SSHCode tools agents browser terminal global provider defaults enable disable reset inheritance overrides",
     ],
   },
   {
@@ -1168,6 +1288,10 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/computer-use",
     scope: "environment",
     searchTerms: [
+      "Enable Computer use",
+      "OS permissions",
+      "Active controller",
+      "Agent input",
       "computer control CUA macOS apps mouse keyboard accessibility screen recording driver takeover resume blocked apps",
     ],
   },
@@ -1474,8 +1598,9 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Outside agents",
     to: "/settings/connections",
     searchTerms: [
+      "Use SSHCode in another app (MCP)",
       "grok bot claude code mcp remote agents sign in connect approve oauth cloud agent access",
-      "use SSHCode in another app let outside agents use",
+      "let outside agents use",
     ],
   },
   {
@@ -1491,7 +1616,10 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Network access",
     to: "/settings/connections",
     targetId: "connections-environment",
-    searchTerms: ["expose backend remote pairing local machine interfaces host restart"],
+    searchTerms: [
+      "Enable network access",
+      "expose backend remote pairing local machine interfaces host restart",
+    ],
     localBackendManagementOnly: true,
   },
   {
@@ -1508,6 +1636,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "WSL backend",
     to: "/settings/connections",
     searchTerms: [
+      "WSL only",
       "windows subsystem linux distro second server projects stop windows backend restart",
     ],
     desktopOnly: true,
@@ -1549,6 +1678,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "This computer",
     to: "/settings/connections",
     searchTerms: [
+      "Link chats with other computers",
       "connections server backend local remote access administrative permissions scope pairing links qr code authorized clients sessions revoke endpoint",
       "pair phone iphone android mobile",
       "encryption encrypted devices sign out device",
@@ -1773,12 +1903,13 @@ export function filterAvailableSettingsSearchItems(
   availability: SettingsSearchAvailability,
 ): ReadonlyArray<SettingsSearchItem> {
   const items: ReadonlyArray<SettingsSearchItem> = SETTINGS_SEARCH_ITEMS;
-  return items.filter(
+  const available = items.filter(
     (item) =>
       (!item.cloudOnly || availability.hasCloudPublicConfig) &&
       (!item.environmentOnly || availability.hasEnvironment) &&
       (!item.providerSettingsOnly || availability.hasProviderSettingsEnvironment) &&
       (!item.macProviderSettingsOnly || availability.hasMacProviderSettingsEnvironment) &&
+      (!item.mcpServerSettingsOnly || availability.hasMcpServerSettings === true) &&
       (!item.localBackendManagementOnly || availability.canManageLocalBackend) &&
       (!item.localEnvironmentOnly || !availability.localEnvironmentDisabled) &&
       (!item.wslAvailableOnly || availability.isWslSettingsRowVisible) &&
@@ -1786,6 +1917,10 @@ export function filterAvailableSettingsSearchItems(
       (!item.managedTunnelOnly || availability.managedTunnelActive === true) &&
       (!item.severalComputersOnly || availability.hasSeveralComputers === true),
   );
+  if (!availability.keybindings?.length) return available;
+  const commands = keybindingSearchItems(mergeWithDefaultKeybindings(availability.keybindings));
+  const active = new Map<string, SettingsSearchItem>(commands.map((item) => [item.id, item]));
+  return available.map((item) => active.get(item.id) ?? item);
 }
 
 const settingFields = (item: SettingsSearchItem) => [
@@ -1800,6 +1935,8 @@ const QUESTION_WORDS = new Set([...SEARCH_FILLER_WORDS, "change", "find", "make"
 function looserSettingsQuery(query: string, items: ReadonlyArray<SettingsSearchItem>): string {
   const typed = searchWords(query).filter((word) => !QUESTION_WORDS.has(word));
   if (typed.join("").length < 2) return "";
+  // Dropping punctuation from an unbound shortcut like "Ctrl ," leaves just the modifier.
+  if (typed.length === 1 && isShortcutModifier(typed[0]!)) return "";
   const fields = items.flatMap(settingFields);
   const known = new Set(fields.flatMap(searchWords));
   return typed

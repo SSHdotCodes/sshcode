@@ -184,20 +184,23 @@ const checkoutsOnDrive = Effect.gen(function* () {
   return { fs, path, base, drive, first, second, restore, run };
 });
 
-it.effect("restoring one checkout leaves another whose drive is not plugged in", () =>
-  Effect.gen(function* () {
-    const { fs, path, base, first, second, restore, run } = yield* checkoutsOnDrive;
-    // The first chat's folder was deleted, the second one's is only away.
-    yield* fs.remove(first.worktreePath, { recursive: true });
-    const away = path.join(base, "away");
-    yield* fs.rename(second.worktreePath, away);
+it.effect.each(["missing", "empty"])(
+  "restoring one checkout (%s) leaves another whose drive is not plugged in",
+  (state) =>
+    Effect.gen(function* () {
+      const { fs, path, base, first, second, restore, run } = yield* checkoutsOnDrive;
+      // The first chat's folder was deleted, the second one's is only away.
+      yield* fs.remove(first.worktreePath, { recursive: true });
+      if (state === "empty") yield* fs.makeDirectory(first.worktreePath);
+      const away = path.join(base, "away");
+      yield* fs.rename(second.worktreePath, away);
 
-    yield* restore(first);
-    assert.equal(yield* fs.readFileString(path.join(first.worktreePath, "a.txt")), "a\n");
+      yield* restore(first);
+      assert.equal(yield* fs.readFileString(path.join(first.worktreePath, "a.txt")), "a\n");
 
-    yield* fs.rename(away, second.worktreePath);
-    assert.equal(yield* run(second.worktreePath, "status", "--porcelain"), " M a.txt\n");
-  }).pipe(Effect.provide(gitLayer), Effect.scoped),
+      yield* fs.rename(away, second.worktreePath);
+      assert.equal(yield* run(second.worktreePath, "status", "--porcelain"), " M a.txt\n");
+    }).pipe(Effect.provide(gitLayer), Effect.scoped),
 );
 
 // Root may make a folder anywhere.

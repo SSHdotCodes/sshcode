@@ -760,6 +760,10 @@ const make = Effect.gen(function* () {
                         }),
                       onCheckoutProgress: (progress) =>
                         setupTracker.stage(threadId, "checkout", { percent: progress.percent }),
+                      onHookFailed: () =>
+                        setupTracker.stage(threadId, "checkout", {
+                          detail: "post-checkout hook failed",
+                        }),
                     },
                   },
                 )

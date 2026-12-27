@@ -150,9 +150,15 @@ export const parseWorkflowCompile = (
           ...(input.workflow.marks ? { marks: input.workflow.marks } : {}),
           nodes: nodes.map((node) => {
             const old = originals.get(node.id);
-            return old
-              ? { ...node, x: old.x, y: old.y, width: old.width, height: old.height }
-              : node;
+            if (!old) return node;
+            const frame = { x: old.x, y: old.y, width: old.width, height: old.height };
+            if (node.kind !== "agent" || old.kind !== "agent") return { ...node, ...frame };
+            // The compiler never sees the color of a box.
+            return {
+              ...(old.color === undefined ? {} : { color: old.color }),
+              ...node,
+              ...frame,
+            };
           }),
         },
         new Set(result.workflow.nodes.filter((n) => !originals.has(n.id)).map((n) => n.id)),

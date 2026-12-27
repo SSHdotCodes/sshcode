@@ -19,7 +19,6 @@ import {
   buildModelOptionMakerCatalog,
   modelOptionRoute,
   orderMakerGroupsByUse,
-  routeRowOption,
 } from "./modelMakerCatalog";
 import {
   useThreadSettingsCatalogItems,

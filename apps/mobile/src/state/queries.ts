@@ -10,7 +10,6 @@ import type {
   EnvironmentId,
   OrchestrationV2ProjectedTurnItem,
   ProjectId,
-  ThreadId,
   ThreadPullRequestLink,
   VcsListRefsResult,
   VcsRef,

@@ -7,7 +7,7 @@
  * that this service streams itself; a `scan` reader reads its own sources.
  *
  * JSONL transcripts are append-only, so parsed records are memoised per file by
- * `(size, mtime)`. A cold 30-day scan of ~1.4 GB lands around 2-3 seconds; warm
+ * identity, size, mtime and ctime. A cold 30-day scan of ~1.4 GB lands around 2-3 seconds; warm
  * scans only reparse files that changed, and a file that merely grew resumes
  * from its cached parse position so only the appended bytes are read.
  *
@@ -100,6 +100,7 @@ import {
   readFileFingerprint,
   readTranscriptRecords,
   readZstdContentSize,
+  type TranscriptFile,
 } from "./usageTranscriptReader.ts";
 import {
   decodeScanCache,
@@ -116,7 +117,16 @@ import {
 } from "./usageScanCache.ts";
 import { aliasRecord, type ThreadUsageSource } from "./threadUsageAggregation.ts";
 
+// These are the settings used by usageInstances, the scan readers and pricing.
+// In particular, dismissing a tip or changing editors must not discard a saved summary.
 const encodeUnknownJsonSync = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const usageSettingsKey = (settings: ServerSettingsValue) =>
+  encodeUnknownJsonSync([
+    settings.providerInstances,
+    settings.cursorKeychainUsageEnabled,
+    settings.usagePriceOverrides,
+    settings.usageModelAliases,
+  ]);
 
 const LITELLM_RATES_URL =
   "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
@@ -129,7 +139,11 @@ const RATES_REFRESH_FLOOR_MS = 60 * 1000;
 const USAGE_SUMMARY_FRESH_MS = 15_000;
 const USAGE_SUMMARY_CACHE_SIZE = 8;
 const StoredUsageSummary = Schema.fromJsonString(
-  Schema.Struct({ digest: Schema.String, summary: UsageSummary }),
+  Schema.Struct({
+    digest: Schema.String,
+    summary: UsageSummary,
+    untilTime: Schema.optional(Schema.String),
+  }),
 );
 const decodeStoredUsageSummary = Schema.decodeUnknownEffect(StoredUsageSummary);
 const encodeStoredUsageSummary = Schema.encodeEffect(StoredUsageSummary);
@@ -281,20 +295,23 @@ const sharedSessionProviders: ReadonlySet<UsageProviderKind> = new Set(
  * unique, so keying the rest would only build and hash a string for each of
  * their records.
  */
-function sharedSessions(
-  files: readonly { readonly records: readonly UsageRecord[] }[],
-): ReadonlySet<string> {
+function sharedSessions(files: readonly { readonly records: readonly UsageRecord[] }[]) {
   const firstFile = new Map<string, number>();
-  const shared = new Set<string>();
+  const shared = new Map<UsageProviderKind, Set<string>>();
   for (const [index, file] of files.entries()) {
     let previous = "";
     for (const { provider, sessionId } of file.records) {
       if (!sharedSessionProviders.has(provider) || sessionId === previous || sessionId.length === 0)
         continue;
       previous = sessionId;
-      const first = firstFile.get(sessionId);
-      if (first === undefined) firstFile.set(sessionId, index);
-      else if (first !== index) shared.add(sessionId);
+      const key = provider + "\0" + sessionId;
+      const first = firstFile.get(key);
+      if (first === undefined) firstFile.set(key, index);
+      else if (first !== index) {
+        const sessions = shared.get(provider) ?? new Set<string>();
+        sessions.add(sessionId);
+        shared.set(provider, sessions);
+      }
     }
   }
   return shared;
@@ -321,6 +338,7 @@ export class UsageService extends Context.Service<
         readonly modelAliases: ReadonlyMap<string, string>;
         readonly partial: boolean;
         readonly refreshing?: true;
+        readonly cacheVersion?: number;
       },
       UsageReadError
     >;
@@ -341,13 +359,14 @@ export class UsageService extends Context.Service<
         readonly modelAliases: ReadonlyMap<string, string>;
         readonly partial: boolean;
         readonly refreshing?: true;
+        readonly cacheVersion?: number;
       },
       UsageReadError
     >;
     /** Refetches the rate table ahead of its TTL. See `ensureRates`. */
     readonly refreshRates: Effect.Effect<UsagePricing>;
     /** Monotonic counter bumped whenever a full usage refresh completes, invalidating downstream caches. */
-    readonly threadUsageCacheVersion?: Effect.Effect<number>;
+    readonly threadUsageCacheVersion?: Effect.Effect<number, UsageReadError>;
   }
 >()("t3/usage/UsageService") {}
 
@@ -458,14 +477,22 @@ export const make = Effect.gen(function* () {
   let ratesUnreachableAtMs: number | null = null;
   // Whether the saved table was looked for. The next step, a fetch, holds the lock for up to ten seconds.
   let ratesDiskRead = false;
+  interface Reading {
+    readonly summary: UsageSummary;
+    readonly untilTime: string | undefined;
+  }
   const completedSummaries = new Map<
     string,
-    { readonly summary: UsageSummary; readonly completedAt: number; readonly scanId: number }
+    Reading & { readonly completedAt: number; readonly scanId: number }
   >();
   let summaryGeneration = 0;
+  let threadUsageVersion = 0;
+  let threadSettingsKey: string | undefined;
+  let threadCacheGeneration = 0;
+  let invalidateThreadRecordsCache: Effect.Effect<void> = Effect.void;
   let nextSummaryScanId = 0;
   let latestCompleteScanId = 0;
-  let pendingUsageSummary: { readonly key: string; readonly summary: UsageSummary } | undefined;
+  let pendingUsageSummary: (Reading & { readonly key: string }) | undefined;
   // One fetch at a time. A burst of refreshes from several clients waits on
   // the first fetch and then sees a table young enough to skip its own.
   const ratesLock = yield* Semaphore.make(1);
@@ -590,13 +617,13 @@ export const make = Effect.gen(function* () {
   });
 
   const refreshRates = ensureRates(true).pipe(
-    Effect.map(() => {
+    Effect.flatMap(() => {
       // Pull-to-refresh and the Usage toolbar both refresh rates before they
       // request a summary. A previous scan must not satisfy that request.
       summaryGeneration++;
       completedSummaries.clear();
       lastCompletedFullScan = undefined;
-      return pricing();
+      return invalidateThreadRecordsCache.pipe(Effect.as(pricing()));
     }),
     Effect.withSpan("UsageService.refreshRates"),
   );
@@ -611,6 +638,17 @@ export const make = Effect.gen(function* () {
           cause: Cause.squash(cause),
         }),
     ),
+  );
+
+  // Check on demand, including before serving a cached chat total. A price,
+  // alias or provider home change must take effect before the next corpus TTL.
+  const readThreadSettings = readSettings.pipe(
+    Effect.tap((settings) => {
+      const key = usageSettingsKey(settings);
+      const changed = threadSettingsKey !== undefined && threadSettingsKey !== key;
+      threadSettingsKey = key;
+      return changed ? invalidateThreadRecordsCache : Effect.void;
+    }),
   );
 
   const modelScopeHome = path.join(config.stateDir, MODELSCOPE_QWEN_HOME_DIR_NAME);
@@ -879,7 +917,13 @@ export const make = Effect.gen(function* () {
       if (latest !== undefined) {
         pendingUsageSummary = undefined;
         yield* hashSummaryKey(latest.key).pipe(
-          Effect.flatMap((digest) => encodeStoredUsageSummary({ digest, summary: latest.summary })),
+          Effect.flatMap((digest) =>
+            encodeStoredUsageSummary({
+              digest,
+              summary: latest.summary,
+              untilTime: latest.untilTime,
+            }),
+          ),
           Effect.flatMap((contents) => writeCacheFile(summaryCachePath, contents)),
           Effect.ignore,
         );
@@ -970,9 +1014,7 @@ export const make = Effect.gen(function* () {
    * The update names it so the caller drops the old path.
    */
   const readFileRecords = (
-    filePath: string,
-    size: number,
-    mtimeMs: number,
+    file: TranscriptFile,
     provider: UsageProviderKind,
     format: TranscriptUsageFormat<unknown>,
     movedFrom?: { readonly path: string; readonly entry: CachedFile },
@@ -986,6 +1028,7 @@ export const make = Effect.gen(function* () {
     };
   }> =>
     Effect.gen(function* () {
+      const { path: filePath, size, mtimeMs, fileId, ctimeMs } = file;
       const own = fileCache.get(filePath);
       const cached = own ?? movedFrom?.entry;
       const captureSessionDetails = provider === "claude" || provider === "codex";
@@ -1002,10 +1045,18 @@ export const make = Effect.gen(function* () {
         cached.provider === provider &&
         (!captureSessionDetails || cached.details !== undefined)
       ) {
-        if (cached.size === size) {
+        // A rotation or copy can preserve both size and mtime. A rename
+        // changes ctime too, so allow that when following the same file.
+        if (
+          cached.size === size &&
+          (cached.fileId === undefined ||
+            (cached.fileId === fileId && (own === undefined || cached.ctimeMs === ctimeMs)))
+        ) {
           return {
             records: savedRecords(cached),
-            ...(own === undefined ? { update: { entry: cached, replaces: own, ...moved } } : {}),
+            ...(own === undefined || cached.fileId === undefined
+              ? { update: { entry: { ...cached, fileId, ctimeMs }, replaces: own, ...moved } }
+              : {}),
           };
         }
         // Compression keeps the mtime, and the frame declares the plain size:
@@ -1019,7 +1070,7 @@ export const make = Effect.gen(function* () {
         ) {
           return {
             records: savedRecords(cached),
-            update: { entry: { ...cached, size }, replaces: own, ...moved },
+            update: { entry: { ...cached, size, fileId, ctimeMs }, replaces: own, ...moved },
           };
         }
       }
@@ -1030,6 +1081,7 @@ export const make = Effect.gen(function* () {
         cached !== undefined &&
         cached.provider === provider &&
         size > cached.size &&
+        (cached.fileId === undefined || cached.fileId === fileId) &&
         (!captureSessionDetails || cached.details !== undefined)
           ? cached.position
           : undefined;
@@ -1086,6 +1138,8 @@ export const make = Effect.gen(function* () {
           entry: {
             size,
             mtimeMs,
+            fileId,
+            ctimeMs,
             provider,
             records,
             tailRecords,
@@ -1175,9 +1229,7 @@ export const make = Effect.gen(function* () {
       (file) =>
         findMovedFrom(file.path).pipe(
           Effect.flatMap((movedFrom) =>
-            readSemaphore.withPermit(
-              readFileRecords(file.path, file.size, file.mtimeMs, provider, format, movedFrom),
-            ),
+            readSemaphore.withPermit(readFileRecords(file, provider, format, movedFrom)),
           ),
           Effect.map((result) => ({ path: file.path, ...result })),
         ),
@@ -1288,6 +1340,7 @@ export const make = Effect.gen(function* () {
               }
               return reader.scan({
                 instances,
+                ...(filterInstanceIds === undefined ? {} : { filterInstanceIds }),
                 settings,
                 windowStartMs,
                 retentionCutoffMs,
@@ -1594,9 +1647,10 @@ export const make = Effect.gen(function* () {
             yield* Effect.yieldNow;
           }
           let usageRecord = record;
-          const shared =
-            sharedSessionProviders.has(record.provider) && crossFileSessions.has(record.sessionId);
-          if (shared) {
+          const shared = crossFileSessions.get(record.provider)?.has(record.sessionId)
+            ? record.provider + "\0" + record.sessionId
+            : undefined;
+          if (shared !== undefined && record.dedupeKey === null) {
             // Match moved copies without collapsing repeated equal events
             // within one file (timestamps can have only second precision).
             // Only sessions seen in several files can have a copy to match.
@@ -1610,9 +1664,9 @@ export const make = Effect.gen(function* () {
           if (
             aggregator.add(usageRecord, dir, attributed ? account : undefined) &&
             record.sessionId.length > 0 &&
-            (!shared || (sharedSessionDirs.get(record.sessionId) ?? index) === index)
+            (shared === undefined || (sharedSessionDirs.get(shared) ?? index) === index)
           ) {
-            if (shared) sharedSessionDirs.set(record.sessionId, index);
+            if (shared !== undefined) sharedSessionDirs.set(shared, index);
             sessionIds.add(record.sessionId);
             if (account !== undefined) {
               const sessions = accountSessions.get(account) ?? new Set<string>();
@@ -1704,7 +1758,7 @@ export const make = Effect.gen(function* () {
     const pruned = pruneScanCache(fileCache, retentionCutoffMs);
     if (pruned > 0) cacheDirty = true;
 
-    const settingsKey = encodeUnknownJsonSync(settings);
+    const settingsKey = usageSettingsKey(settings);
     if (
       !summary.sources.some((source) => source.refreshing === true) &&
       (lastCompletedFullScan === undefined ||
@@ -1730,8 +1784,6 @@ export const make = Effect.gen(function* () {
    * the same corpus twice. Readers read settings of their own, so a scan is
    * shared only under the same settings snapshot.
    */
-  let threadUsageVersion = 0;
-  let invalidateThreadRecordsCache: Effect.Effect<void> = Effect.void;
   const inflightScans = new Map<string, Deferred.Deferred<UsageSummary, UsageReadError>>();
 
   const scanKey = (input: UsageSummaryInput, settings: ServerSettingsValue): string =>
@@ -1741,8 +1793,10 @@ export const make = Effect.gen(function* () {
       input.untilDay,
       input.resolution ?? "day",
       input.sinceTime ?? null,
-      input.untilTime ?? null,
-      settings,
+      // Past 24h advances its end every minute, but the hour buckets
+      // remain aligned until the start moves. Keep the end on the reading.
+      input.resolution === "hour" ? null : (input.untilTime ?? null),
+      usageSettingsKey(settings),
     ]);
 
   const startSummaryScan = Effect.fnUntraced(function* (
@@ -1752,7 +1806,7 @@ export const make = Effect.gen(function* () {
   ) {
     const generation = summaryGeneration;
     // A waiting read must never share a scan that answers with `refreshing`.
-    const key = `${generation}:${input.awaitRefresh === true}:${summaryKey}`;
+    const key = `${generation}:${input.awaitRefresh === true}:${summaryKey}:${input.untilTime ?? ""}`;
     const existing = inflightScans.get(key);
     if (existing !== undefined) return existing;
 
@@ -1769,7 +1823,8 @@ export const make = Effect.gen(function* () {
             const previous = completedSummaries.get(summaryKey);
             if (generation === summaryGeneration && (previous?.scanId ?? 0) < scanId) {
               completedSummaries.delete(summaryKey);
-              completedSummaries.set(summaryKey, { summary: exit.value, completedAt, scanId });
+              const reading = { summary: exit.value, untilTime: input.untilTime };
+              completedSummaries.set(summaryKey, { ...reading, completedAt, scanId });
               if (completedSummaries.size > USAGE_SUMMARY_CACHE_SIZE) {
                 const oldest = completedSummaries.keys().next().value;
                 if (oldest !== undefined) completedSummaries.delete(oldest);
@@ -1780,8 +1835,7 @@ export const make = Effect.gen(function* () {
                 !exit.value.sources.some((source) => source.refreshing === true)
               ) {
                 latestCompleteScanId = scanId;
-                pendingUsageSummary = { key: summaryKey, summary: exit.value };
-                threadUsageVersion += 1;
+                pendingUsageSummary = { key: summaryKey, ...reading };
                 yield* invalidateThreadRecordsCache;
               }
             }
@@ -1815,11 +1869,24 @@ export const make = Effect.gen(function* () {
           if (summaryGeneration === 0 && Option.getOrUndefined(digest) === stored.value.digest) {
             cached = completedSummaries.get(key) ?? {
               summary: stored.value.summary,
+              untilTime: stored.value.untilTime,
               completedAt: Number.NEGATIVE_INFINITY,
               scanId: 0,
             };
           }
         }
+      }
+      if (cached !== undefined && cached.untilTime !== input.untilTime) {
+        // An earlier end is a useful preview only. Never count past the
+        // requested end, satisfy a waiting reader, or bypass window validation.
+        const { hourlyWindow } = yield* parseSummaryWindow(input);
+        cached =
+          input.awaitRefresh !== true &&
+          hourlyWindow !== null &&
+          cached.untilTime !== undefined &&
+          Date.parse(cached.untilTime) < hourlyWindow.untilTimeMs
+            ? { ...cached, completedAt: Number.NEGATIVE_INFINITY }
+            : undefined;
       }
       if (cached !== undefined) {
         const age = (yield* Clock.currentTimeMillis) - cached.completedAt;
@@ -1852,7 +1919,7 @@ export const make = Effect.gen(function* () {
         const lastScan = lastCompletedFullScan;
         if (
           lastScan !== undefined &&
-          lastScan.settingsKey === encodeUnknownJsonSync(settings) &&
+          lastScan.settingsKey === usageSettingsKey(settings) &&
           lastScan.windowStartMs <= windowStartMs
         ) {
           const summary = yield* aggregateScannedSummary(
@@ -1977,7 +2044,10 @@ export const make = Effect.gen(function* () {
           : source.files.map((file) => {
               let hasShared = false;
               for (const record of file.records) {
-                if (sharedSessionProviders.has(record.provider) && shared.has(record.sessionId)) {
+                if (
+                  record.dedupeKey === null &&
+                  shared.get(record.provider)?.has(record.sessionId)
+                ) {
                   hasShared = true;
                   break;
                 }
@@ -1987,7 +2057,10 @@ export const make = Effect.gen(function* () {
               return {
                 ...file,
                 records: file.records.map((record) => {
-                  if (!sharedSessionProviders.has(record.provider) || !shared.has(record.sessionId))
+                  if (
+                    record.dedupeKey !== null ||
+                    !shared.get(record.provider)?.has(record.sessionId)
+                  )
                     return record;
                   return { ...record, dedupeKey: occurrenceKey(record, occurrences) };
                 }),
@@ -2009,11 +2082,11 @@ export const make = Effect.gen(function* () {
   const loadThreadRecordsFor = (
     filterInstanceIds: ReadonlySet<ProviderInstanceId> | undefined,
     awaitRefresh: boolean,
+    settings: ServerSettingsValue,
   ) =>
     withCorpusUse(
       Effect.gen(function* () {
         yield* ensureScanCacheLoaded;
-        const settings = yield* readSettings;
         const now = yield* Clock.currentTimeMillis;
         const [, scanned] = yield* Effect.all(
           [
@@ -2034,7 +2107,9 @@ export const make = Effect.gen(function* () {
       }),
     );
 
-  const loadThreadRecords = loadThreadRecordsFor(undefined, false);
+  const loadThreadRecords = readSettings.pipe(
+    Effect.flatMap((settings) => loadThreadRecordsFor(undefined, false, settings)),
+  );
   type ThreadRecordsValue = Effect.Success<typeof loadThreadRecords>;
   let latestThreadRecords: { readonly at: number; readonly value: ThreadRecordsValue } | undefined;
   const SCOPED_THREAD_RECORDS_MAX = 32;
@@ -2058,18 +2133,23 @@ export const make = Effect.gen(function* () {
   const threadRecords = yield* Cache.make({
     capacity: 1,
     timeToLive: Duration.millis(THREAD_RECORDS_FRESH_MS),
-    lookup: (_key: string) =>
-      loadThreadRecords.pipe(
+    lookup: (_key: string) => {
+      const generation = threadCacheGeneration;
+      return loadThreadRecords.pipe(
         Effect.tap((value) =>
           Effect.map(Clock.currentTimeMillis, (at) => {
-            latestThreadRecords = { at, value };
+            if (generation === threadCacheGeneration) latestThreadRecords = { at, value };
           }),
         ),
-      ),
+      );
+    },
   });
   invalidateThreadRecordsCache = Effect.suspend(() => {
+    threadUsageVersion++;
+    threadCacheGeneration++;
     latestThreadRecords = undefined;
     scopedThreadRecords.clear();
+    inFlightScopedThreadRecords.clear();
     return Cache.invalidateAll(threadRecords);
   });
   releaseCorpusMemory = Effect.gen(function* () {
@@ -2097,6 +2177,7 @@ export const make = Effect.gen(function* () {
   const refreshThreadRecords = Cache.get(threadRecords, "all");
   const pendingThreadRecordRefreshes = new Set<Fiber.Fiber<void>>();
   const readThreadRecords = Effect.gen(function* () {
+    yield* readThreadSettings;
     const latest = latestThreadRecords;
     if (latest === undefined) return yield* refreshThreadRecords;
     const age = (yield* Clock.currentTimeMillis) - latest.at;
@@ -2167,17 +2248,24 @@ export const make = Effect.gen(function* () {
   const startScopedThreadRecordsRefresh = Effect.fnUntraced(function* (
     scopeKey: string,
     instanceIds: ReadonlySet<ProviderInstanceId>,
+    settings: ServerSettingsValue,
   ) {
     const existing = inFlightScopedThreadRecords.get(scopeKey);
     if (existing !== undefined) return existing;
     const created = Deferred.makeUnsafe<ThreadRecordsValue, UsageReadError>();
     inFlightScopedThreadRecords.set(scopeKey, created);
-    const fiber = yield* loadThreadRecordsFor(instanceIds, true).pipe(
+    const fiber = yield* loadThreadRecordsFor(instanceIds, true, settings).pipe(
       Effect.onExit((exit) =>
         Effect.gen(function* () {
+          // An older scan can still finish for its callers after invalidation.
+          // Never let it publish over a new scan or remove that scan's waiters.
+          const at = yield* Clock.currentTimeMillis;
+          if (inFlightScopedThreadRecords.get(scopeKey) !== created) {
+            yield* Deferred.done(created, exit);
+            return;
+          }
           let resolved = exit;
           if (Exit.isSuccess(exit)) {
-            const at = yield* Clock.currentTimeMillis;
             const previous = scopedThreadRecords.get(scopeKey)?.value;
             if (previous !== undefined && sameThreadRecords(previous, exit.value)) {
               rememberScopedThreadRecords(scopeKey, at, previous);
@@ -2203,19 +2291,24 @@ export const make = Effect.gen(function* () {
     options,
   ) =>
     Effect.gen(function* () {
-      const scopeKey = [...options.instanceIds].sort().join("\0");
+      const settings = yield* readThreadSettings;
+      const scopeKey = encodeUnknownJsonSync([
+        threadCacheGeneration,
+        [...options.instanceIds].sort(),
+      ]);
       const now = yield* Clock.currentTimeMillis;
+      const cacheVersion = threadUsageVersion;
       const latestFull = latestThreadRecords;
       if (latestFull !== undefined && now - latestFull.at < THREAD_RECORDS_FRESH_MS) {
         corpusGeneration += 1;
         if (activeCorpusUsers === 0) yield* scheduleIdleRelease;
-        return latestFull.value;
+        return { ...latestFull.value, cacheVersion };
       }
       const cachedScope = scopedThreadRecords.get(scopeKey);
       if (cachedScope !== undefined && now - cachedScope.at < THREAD_RECORDS_FRESH_MS) {
         corpusGeneration += 1;
         if (activeCorpusUsers === 0) yield* scheduleIdleRelease;
-        return cachedScope.value;
+        return { ...cachedScope.value, cacheVersion };
       }
 
       if (options.preferCached === true && options.awaitRefresh !== true) {
@@ -2226,14 +2319,13 @@ export const make = Effect.gen(function* () {
               ? latestFull.value
               : undefined;
         if (stale !== undefined) {
-          yield* startScopedThreadRecordsRefresh(scopeKey, options.instanceIds);
+          yield* startScopedThreadRecordsRefresh(scopeKey, options.instanceIds, settings);
           return { ...stale, refreshing: true as const };
         }
         // Reuse the last completed dashboard scan or disk scan cache immediately
         // so opening a chat's Usage line never blocks on a full rescan.
-        const settings = yield* readSettings;
         const lastScan = lastCompletedFullScan;
-        if (lastScan !== undefined && lastScan.settingsKey === encodeUnknownJsonSync(settings)) {
+        if (lastScan !== undefined && lastScan.settingsKey === usageSettingsKey(settings)) {
           const matching = lastScan.scannedDirs.filter((source) =>
             source.instanceIds !== undefined
               ? source.instanceIds.some((id) => options.instanceIds.has(id))
@@ -2242,7 +2334,7 @@ export const make = Effect.gen(function* () {
           );
           if (matching.length > 0) {
             const built = yield* buildThreadRecords(matching, settings, lastScan.accountBindings);
-            yield* startScopedThreadRecordsRefresh(scopeKey, options.instanceIds);
+            yield* startScopedThreadRecordsRefresh(scopeKey, options.instanceIds, settings);
             return { ...built, refreshing: true as const };
           }
         }
@@ -2265,13 +2357,21 @@ export const make = Effect.gen(function* () {
         // Agents that keep their usage in a database have nothing saved here yet: waiting beats a zero.
         if (cachedDirs.length > 0) {
           const built = yield* buildThreadRecords(cachedDirs, settings);
-          yield* startScopedThreadRecordsRefresh(scopeKey, options.instanceIds);
+          yield* startScopedThreadRecordsRefresh(scopeKey, options.instanceIds, settings);
           return { ...built, refreshing: true as const };
         }
       }
 
-      const deferred = yield* startScopedThreadRecordsRefresh(scopeKey, options.instanceIds);
-      return yield* Deferred.await(deferred);
+      const deferred = yield* startScopedThreadRecordsRefresh(
+        scopeKey,
+        options.instanceIds,
+        settings,
+      );
+      const value = yield* Deferred.await(deferred);
+      return {
+        ...value,
+        cacheVersion: scopedThreadRecords.get(scopeKey)?.value === value ? threadUsageVersion : -1,
+      };
     });
   /** Waits for the background refreshes started so far. Tests only, like `awaitPersisted`. */
   const awaitThreadRecordsRefreshed = Effect.suspend(() =>
@@ -2442,7 +2542,7 @@ export const make = Effect.gen(function* () {
     readThreadRecords,
     readThreadRecordsFor,
     refreshRates,
-    threadUsageCacheVersion: Effect.sync(() => threadUsageVersion),
+    threadUsageCacheVersion: readThreadSettings.pipe(Effect.map(() => threadUsageVersion)),
     awaitPersisted,
     awaitThreadRecordsRefreshed,
     inMemoryCorpusStats,

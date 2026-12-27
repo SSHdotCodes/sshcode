@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as FileSystem from "effect/FileSystem";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as MonitorService from "../monitors/MonitorService.ts";
 import * as ServerConfig from "../config.ts";
 import * as ExecutionResources from "../execution/ExecutionResources.ts";
@@ -21,7 +22,7 @@ import {
   SECRET_REQUEST_TURN_ITEM_ID_PREFIX,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
-  type RunId,
+  RunId,
   ScheduledTaskId,
   ThreadId,
   TurnItemId,
@@ -42,6 +43,7 @@ import * as EventStore from "./EventStore.ts";
 import * as EventSink from "./EventSink.ts";
 import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
+import { wentOnSince } from "./runContinuation.ts";
 import { secretRequestAnswerCommand } from "./secretRequestAnswer.ts";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -1542,6 +1544,111 @@ it.effect("a move to the same place and a cancel of a finished task are no error
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect(
+  "a workflow Stop reaching the thread lock late leaves a new turn and its queue alone",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("thread:late-workflow-stop");
+      yield* createWatchingThread(threadId, 1);
+      yield* send(threadId, "later", "start_immediately");
+      yield* send(threadId, "queued", "queue_after_active");
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        threadId,
+        commandId: CommandId.make("late-workflow-stop"),
+        stopRunIds: [],
+      });
+      assert.deepEqual(yield* threadState(threadId), {
+        runs: ["starting", "queued"],
+        watched: [1],
+      });
+      const { runs } = yield* orchestrator.getThreadProjection(threadId);
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        threadId,
+        commandId: CommandId.make("current-workflow-stop"),
+        stopRunIds: runs.map((run) => run.id),
+      });
+      assert.deepEqual(yield* threadState(threadId), {
+        runs: ["interrupted", "queued:held"],
+        watched: [],
+      });
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a workflow Stop ends its turn although something queued behind it since", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = ThreadId.make("thread:workflow-stop-queued-since");
+    yield* createWatchingThread(threadId, 1);
+    yield* send(threadId, "work", "start_immediately");
+    const { runs } = yield* orchestrator.getThreadProjection(threadId);
+    yield* send(threadId, "since", "queue_after_active");
+    yield* orchestrator.dispatch({
+      type: "thread.stop",
+      threadId,
+      commandId: CommandId.make("workflow-stop-queued-since"),
+      stopRunIds: runs.map((run) => run.id),
+    });
+    assert.deepEqual(yield* threadState(threadId), {
+      runs: ["interrupted", "queued:held"],
+      watched: [],
+    });
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it("a Stop covers what goes on by itself with the stopped turn, and nothing asked for since", () => {
+  const run = (
+    ordinal: number,
+    status: OrchestrationV2Run["status"],
+    extra: Partial<OrchestrationV2Run> = {},
+  ) =>
+    ({
+      id: RunId.make(`run-${ordinal}`),
+      threadId: ThreadId.make("chat"),
+      userMessageId: MessageId.make(`message-${ordinal}`),
+      ordinal,
+      status,
+      ...extra,
+    }) as OrchestrationV2Run;
+  const since = (runs: ReadonlyArray<OrchestrationV2Run>) =>
+    wentOnSince(Orchestrator.stopTargets(runs), runs, [RunId.make("run-1")]);
+  const failed = run(1, "failed", { startedAt: DateTime.makeUnsafe(1) });
+  const retry = (ordinal: number, of: number, status: OrchestrationV2Run["status"]) =>
+    run(ordinal, status, {
+      startedAt: DateTime.makeUnsafe(ordinal),
+      providerRetryContinuationOfRunId: RunId.make(`run-${of}`),
+    });
+  assert.isFalse(since([failed]));
+  assert.isFalse(since([failed, retry(2, 1, "failed"), retry(3, 2, "running")]));
+  assert.isFalse(
+    since([
+      failed,
+      run(2, "running", {
+        startedAt: DateTime.makeUnsafe(2),
+        userMessageId: MessageId.make("limit-resume:chat:run-1:5:legacy"),
+      }),
+    ]),
+  );
+  assert.isFalse(since([failed, run(2, "queued")]));
+  const done = run(1, "completed", { startedAt: DateTime.makeUnsafe(1) });
+  assert.isTrue(since([done, run(2, "queued")]));
+  assert.isFalse(
+    since([
+      done,
+      run(2, "queued", {
+        queueHeld: true,
+        queueHoldReason: {
+          kind: "background_work",
+          providerSessionId: ProviderSessionId.make("session"),
+        },
+      }),
+    ]),
+  );
+  assert.isTrue(since([failed, run(2, "running", { startedAt: DateTime.makeUnsafe(2) })]));
+});
+
 it.effect("a repeated Stop that changes nothing still stops the delegated tasks", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -1764,6 +1871,50 @@ it.effect(
       assert.lengthOf(again.storedEvents, 0);
     }).pipe(Effect.provide(layerTest)),
 );
+
+it.effect("ends what an idle agent left running when its chat stops or ends", () => {
+  const ended: Array<string> = [];
+  return Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    for (const [index, type] of (
+      ["thread.stop", "thread.settle", "thread.archive", "thread.delete"] as const
+    ).entries()) {
+      const threadId = ThreadId.make(`thread:left:${type}`);
+      yield* createWatchingThread(threadId, 200 + index);
+      assert.deepEqual(ended, []);
+      yield* orchestrator.dispatch({ type, commandId: CommandId.make(`end:${type}`), threadId });
+      assert.deepEqual([...new Set(ended.splice(0))], [threadId]);
+    }
+
+    // The Stop button's own command, for a turn that is over.
+    const threadId = ThreadId.make("thread:left:run.interrupt");
+    yield* createWatchingThread(threadId, 210);
+    yield* send(threadId, "work", "start_immediately");
+    const runId = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!.id;
+    const interrupt = (id: string, holdQueue: boolean) =>
+      orchestrator.dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make(id),
+        threadId,
+        runId,
+        ...(holdQueue ? { holdQueue } : {}),
+      });
+    yield* interrupt("interrupt", false);
+    assert.deepEqual(ended, []);
+    yield* interrupt("stop-button", true);
+    assert.deepEqual(ended, [threadId]);
+    // A repeat of the same Stop leaves what the chat started since.
+    yield* interrupt("stop-button", true);
+    assert.deepEqual(ended, [threadId]);
+  }).pipe(
+    Effect.provide(layerTest),
+    Effect.provideService(AgentScope, {
+      ...AgentScope.defaultValue(),
+      endLeft: (owner) =>
+        Effect.sync(() => void ended.push("threadId" in owner ? owner.threadId : "account")),
+    }),
+  );
+});
 
 it.effect("records an idle Stop without reordering the settled thread", () =>
   Effect.gen(function* () {

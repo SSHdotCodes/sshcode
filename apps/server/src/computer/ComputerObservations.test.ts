@@ -123,6 +123,21 @@ describe("computer observations", () => {
     expect(result.truncated).toBe(true);
   });
 
+  it("keeps both the reason and the recovery step when a long window is degraded", () => {
+    const hints = [
+      "[tree truncated]",
+      "[accessibility degraded: screen_locked]",
+      "[recovery: Wake and unlock the Mac, then inspect again.]",
+    ].join("\n");
+    const result = makeComputerObservations().observe({
+      scope: "a",
+      now: 0,
+      text: `snapshot s12345678\n${tree.repeat(4)}\n${hints}`,
+    });
+    expect(result.text.endsWith(hints)).toBe(true);
+    expect(result.text.length).toBeLessThanOrEqual(6_000);
+  });
+
   it("one endless line of text does not hide the controls after it", () => {
     const result = makeComputerObservations().observe({
       scope: "a",

@@ -8,6 +8,7 @@ const h = vi.hoisted(() => ({
   location: { hash: "", pathname: "/settings", state: {} },
   listeners: new Set<() => void>(),
   computer: {} as unknown,
+  suggestions: true,
   go: (hash: string) => {
     h.location = { ...h.location, hash };
     for (const listener of h.listeners) listener();
@@ -31,8 +32,10 @@ vi.mock("@tanstack/react-router", () => ({
 const navigate = ({ hash }: { hash: string }) => h.go(hash);
 vi.mock("./useScopedSettings", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./useScopedSettings")>()),
-  useScopedSettings: (select?: (settings: unknown) => unknown) =>
-    select ? select(DEFAULT_UNIFIED_SETTINGS) : DEFAULT_UNIFIED_SETTINGS,
+  useScopedSettings: (select?: (settings: unknown) => unknown) => {
+    const settings = { ...DEFAULT_UNIFIED_SETTINGS, autoModelEnabled: h.suggestions };
+    return select ? select(settings) : settings;
+  },
   useUpdateScopedSettings: () => vi.fn(),
   useScopedSettingsWriteAllowed: () => true,
 }));
@@ -48,6 +51,7 @@ vi.mock("./SettingsScopeContext", () => {
         platform: { os: "darwin" },
       },
       providers: [],
+      modelFamilyRankings: true,
     },
   };
   h.computer = environment;
@@ -80,6 +84,8 @@ import {
   GeneralSettingsPanel,
 } from "./SettingsPanels";
 import { searchSettings, SETTINGS_SEARCH_ITEMS, type SettingsSearchItem } from "./settingsSearch";
+import { ModelRankingsSettings } from "./ModelRankingsSettings";
+import { ScheduledTasksSettings } from "./ScheduledTasksSettings";
 
 let root: Root;
 beforeEach(() => {
@@ -96,6 +102,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   document.body.replaceChildren();
+  h.suggestions = true;
   h.go("");
   vi.unstubAllGlobals();
 });
@@ -106,6 +113,8 @@ it.each<[string, () => ReactNode]>([
   ["/settings/general", GeneralSettingsPanel],
   ["/settings/chats", ChatsSettingsPanel],
   ["/settings/appearance", AppearanceSettingsPanel],
+  ["/settings/model-rankings", ModelRankingsSettings],
+  ["/settings/scheduled-tasks", () => <ScheduledTasksSettings />],
 ])("a search result on %s lands on its row", async (path, Panel) => {
   const items: ReadonlyArray<SettingsSearchItem> = SETTINGS_SEARCH_ITEMS;
   const missed: string[] = [];
@@ -119,6 +128,21 @@ it.each<[string, () => ReactNode]>([
     await act(async () => h.go(""));
   }
   expect(missed).toEqual([]);
+});
+
+it("finds how to turn on decision models when suggestions are off", async () => {
+  h.suggestions = false;
+  await act(async () => root.render(<GeneralSettingsPanel />));
+  const result = searchSettings("Ask a decision model")[0]!;
+  await jump(result.targetId ?? result.id);
+  expect(h.location.hash).toBe("");
+  expect(document.activeElement?.id).toBe("auto-model");
+});
+
+it("explains which projects a new default harness will change", async () => {
+  await act(async () => root.render(<GeneralSettingsPanel />));
+  await jump("default-harness");
+  expect(document.activeElement?.textContent).toMatch(/all projects|every project/i);
 });
 
 it("opens the advanced fonts again for a second search", async () => {

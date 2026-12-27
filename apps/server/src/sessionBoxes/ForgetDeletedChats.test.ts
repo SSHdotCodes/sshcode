@@ -12,6 +12,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
+import * as ComposerSync from "../drafts/ComposerSync.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as BoxFaces from "./boxFaces.ts";
@@ -29,13 +30,23 @@ const deletedNow = range(0, CHATS);
 const deletedBefore = range(CHATS, 2 * CHATS);
 const open = range(2 * CHATS, 2 * CHATS + 3);
 
-const stores = Layer.mergeAll(BoxFaces.layer, ChatControls.layer, ChatTabs.layer);
+const stores = Layer.mergeAll(
+  BoxFaces.layer,
+  ChatControls.layer,
+  ChatTabs.layer,
+  ComposerSync.layer,
+);
 
 /** How many chats each saved file still names. */
 const savedChats = Effect.fn(function* (stateDir: string) {
   const fs = yield* FileSystem.FileSystem;
   const counts: Record<string, number> = {};
-  for (const file of ["box-faces.json", "chat-controls.json", "chat-tabs.json"]) {
+  for (const file of [
+    "box-faces.json",
+    "chat-controls.json",
+    "chat-tabs.json",
+    "private-drafts/drafts.json",
+  ]) {
     const text = yield* fs.readFileString(`${stateDir}/${file}`);
     counts[file] = new Set(text.match(/chat-\d+/gu)).size;
   }
@@ -65,18 +76,21 @@ it.live("what is kept for a chat beside the database goes with the chat", () =>
     const faces = Context.get(built, BoxFaces.BoxFaces);
     const controls = Context.get(built, ChatControls.ChatControls);
     const tabs = Context.get(built, ChatTabs.ChatTabs);
-    const keep = (threadIds: ReadonlyArray<ThreadId>, tab: string) => {
-      for (const threadId of threadIds) {
-        faces.set(threadId, "topic-mobile");
-        controls.observeActivity(threadId, ["2026-12-24T12:00:00.000Z"]);
-        controls.consumeSubagentNotice(threadId, true);
-        tabs.fileByModel({ threadId, tab, title: "Chat", now: 1 });
-        boxTitles.markByHand(threadId);
-      }
-    };
-    keep(deletedNow, "Deleted now");
-    keep(deletedBefore, "Deleted before");
-    keep(open, "Open");
+    const drafts = Context.get(built, ComposerSync.ComposerSync);
+    const keep = (threadIds: ReadonlyArray<ThreadId>, tab: string) =>
+      Effect.gen(function* () {
+        for (const threadId of threadIds) {
+          faces.set(threadId, "topic-mobile");
+          controls.observeActivity(threadId, ["2026-12-24T12:00:00.000Z"]);
+          controls.consumeSubagentNotice(threadId, true);
+          tabs.fileByModel({ threadId, tab, title: "Chat", now: 1 });
+          boxTitles.markByHand(threadId);
+          yield* drafts.write({ target: threadId, text: `draft for ${threadId}`, base: "" });
+        }
+      });
+    yield* keep(deletedNow, "Deleted now");
+    yield* keep(deletedBefore, "Deleted before");
+    yield* keep(open, "Open");
 
     // A tab goes with its last chat, which tells when each part is done.
     const gone = { now: yield* Deferred.make<void>(), before: yield* Deferred.make<void>() };
@@ -113,6 +127,7 @@ it.live("what is kept for a chat beside the database goes with the chat", () =>
       "box-faces.json": open.length,
       "chat-controls.json": open.length,
       "chat-tabs.json": open.length,
+      "private-drafts/drafts.json": open.length,
     });
   }).pipe(
     Effect.ensuring(Effect.sync(() => open.forEach((threadId) => boxTitles.clearByHand(threadId)))),

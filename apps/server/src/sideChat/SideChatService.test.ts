@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
   ProviderThreadId,
   SideChatId,
   sideChatKindForDriver,
@@ -56,12 +57,26 @@ const makeHarness = Effect.fnUntraced(function* (
 ) {
   const questions = yield* Queue.unbounded<{
     readonly prompt: string;
+    readonly toolsAvailable: boolean;
+    readonly onUpdate: (
+      update: ProviderAdapter.ProviderAdapterV2SideChatUpdate,
+    ) => Effect.Effect<void>;
     readonly finish: Deferred.Deferred<string, ProviderAdapter.ProviderAdapterProtocolError>;
   }>();
   const interrupted = yield* Deferred.make<void>();
   const opening = yield* Deferred.make<void>();
+  const sessionId = ProviderSessionId.make("main");
+  let runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime | undefined;
+  const replaceProgram = () => {
+    runtime = {
+      instanceId: ProviderInstanceId.make(driver),
+      providerSessionId: sessionId,
+    } as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+  };
   let opens = 0;
   let closes = 0;
+  const held = new Set<ThreadId>();
+  let heldAtOpen: ReadonlyArray<ThreadId> = [];
   let current: ProviderAdapter.ProviderAdapterV2SideChatInput["current"];
   let transcript: ProviderAdapter.ProviderAdapterV2SideChatInput["transcript"];
   let isSubagent: boolean | undefined;
@@ -77,6 +92,7 @@ const makeHarness = Effect.fnUntraced(function* (
         transcript = input.transcript;
         isSubagent = input.isSubagent;
         opens++;
+        heldAtOpen = [...held];
         yield* Effect.addFinalizer(() =>
           Effect.sync(() => {
             closes++;
@@ -98,7 +114,12 @@ const makeHarness = Effect.fnUntraced(function* (
                   activity: { id: "step", label: "Read a file", status: "completed" },
                 });
               else if (prompt !== "quiet") yield* onUpdate({ type: "text", text: "partial" });
-              yield* Queue.offer(questions, { prompt, finish });
+              yield* Queue.offer(questions, {
+                prompt,
+                finish,
+                onUpdate,
+                toolsAvailable: runtime !== undefined && input.liveRuntime === runtime,
+              });
               return yield* Deferred.await(finish);
             }).pipe(Effect.onInterrupt(() => Deferred.succeed(interrupted, undefined))),
         };
@@ -131,7 +152,12 @@ const makeHarness = Effect.fnUntraced(function* (
     }),
     RuntimePolicy.layer,
     Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
-      get: () => Effect.succeed(Option.none()),
+      get: () => Effect.succeed(Option.fromNullishOr(runtime)),
+      holdThread: (input) =>
+        Effect.acquireRelease(
+          Effect.sync(() => held.add(input.threadId)),
+          () => Effect.sync(() => held.delete(input.threadId)),
+        ),
     }),
     Layer.mock(ThreadManagementService.ThreadManagementService)({
       getThreadRecords: (id) =>
@@ -149,7 +175,7 @@ const makeHarness = Effect.fnUntraced(function* (
             {
               id: ProviderThreadId.make("provider-thread"),
               providerInstanceId: ProviderInstanceId.make(driver),
-              providerSessionId: null,
+              providerSessionId: runtime ? sessionId : null,
               nativeThreadRef: { nativeId: "native-parent" },
             },
           ],
@@ -164,8 +190,11 @@ const makeHarness = Effect.fnUntraced(function* (
     questions,
     interrupted,
     opening,
+    replaceProgram,
     opens: () => opens,
     closes: () => closes,
+    held: () => [...held],
+    heldAtOpen: () => heldAtOpen,
     current: () => current!,
     transcript: () => transcript!,
     isSubagent: () => isSubagent,
@@ -184,6 +213,36 @@ const makeHarness = Effect.fnUntraced(function* (
     },
   };
 });
+
+it.effect(
+  "a Codex side question keeps tools and history when the same chat gets a new program",
+  () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness("codex");
+      const service = yield* harness.openService;
+      harness.replaceProgram();
+      const { sideChatId } = yield* service.open({ threadId, prompt: "first" });
+      const first = yield* Queue.take(harness.questions);
+      expect(first.toolsAvailable).toBe(true);
+      yield* Deferred.succeed(first.finish, "earlier answer");
+      yield* settled(service);
+      harness.replaceProgram();
+      yield* service.send({ sideChatId, prompt: "next" });
+      const next = yield* Queue.take(harness.questions);
+      expect(next.toolsAvailable).toBe(true);
+      expect(next.prompt).toContain("earlier answer");
+      yield* Deferred.succeed(next.finish, "second answer");
+      yield* settled(service);
+      yield* service.send({ sideChatId, prompt: "third" });
+      const third = yield* Queue.take(harness.questions);
+      expect(third.prompt).toBe("third");
+      yield* Deferred.succeed(third.finish, "last");
+      yield* settled(service);
+      yield* service.close({ sideChatId });
+      expect(harness.closes()).toBe(2);
+      expect(harness.held()).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
 
 it.effect("sends text appends only for unchanged streaming side-chat state", () =>
   Effect.gen(function* () {
@@ -319,6 +378,50 @@ describe.each(drivers)("SideChatService (%s)", (driver) => {
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.effect("publishes the completed answer and idle chat together", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness(driver);
+      const service = yield* harness.openService;
+      yield* service.open({ threadId, prompt: "question" });
+      const question = yield* Queue.take(harness.questions);
+      const ready = yield* Deferred.make<void>();
+      const firstComplete = yield* service.subscribe({ threadId }).pipe(
+        Stream.tap(() => Deferred.succeed(ready, undefined)),
+        Stream.filter((state) => state?.messages.at(-1)?.status === "complete"),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+        Effect.forkChild,
+      );
+      yield* Deferred.await(ready);
+      yield* Deferred.succeed(question.finish, "answer");
+      expect((yield* Fiber.join(firstComplete))?.status).toBe("idle");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("ignores late updates from a completed question, including during its follow-up", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness(driver);
+      const service = yield* harness.openService;
+      const opened = yield* service.open({ threadId, prompt: "first" });
+      const first = yield* Queue.take(harness.questions);
+      yield* Deferred.succeed(first.finish, "answer");
+      yield* settled(service);
+      yield* first.onUpdate({ type: "text", text: "late" });
+      yield* service.send({ sideChatId: opened.sideChatId, prompt: "second" });
+      const next = yield* Queue.take(harness.questions);
+      yield* next.onUpdate({ type: "text", text: "second answer" });
+      yield* first.onUpdate({ type: "text", text: "later still" });
+      yield* Deferred.succeed(next.finish, "");
+      const complete = yield* settled(service);
+      expect(complete?.messages.map((message) => message.text)).toEqual([
+        "first",
+        "answer",
+        "second",
+        "second answer",
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("reuses the native session for follow-ups and deduplicates concurrent retries", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness(driver);
@@ -359,6 +462,27 @@ describe.each(drivers)("SideChatService (%s)", (driver) => {
       expect(new Set(complete?.messages.map((message) => message.id)).size).toBe(4);
       expect(harness.opens()).toBe(1);
       expect(harness.isSubagent()).toBe(true);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("stops unfinished activities on close and keeps finished ones", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness(driver);
+      const service = yield* harness.openService;
+      const opened = yield* service.open({ threadId, prompt: "looks something up" });
+      const question = yield* Queue.take(harness.questions);
+      yield* question.onUpdate({
+        type: "activity",
+        activity: { id: "other", label: "Search", status: "running" },
+      });
+      yield* service.close({ sideChatId: opened.sideChatId });
+      for (const chat of [service, yield* harness.openService]) {
+        const last = (yield* snapshot(chat))?.messages.at(-1);
+        expect(last?.activities.map((activity) => activity.status)).toEqual([
+          "completed",
+          "failed",
+        ]);
+      }
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
@@ -416,6 +540,24 @@ describe.each(drivers)("SideChatService (%s)", (driver) => {
         );
         expect(yield* snapshot(service)).toBeNull();
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("keeps its chat's tools for as long as it is open, if it can use them", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness(driver);
+      const service = yield* harness.openService;
+      // Only Codex's side conversation runs tools, with those of the chat.
+      const expected = driver === "codex" ? [threadId] : [];
+      const { sideChatId } = yield* service.open({ threadId, prompt: "question" });
+      const question = yield* Queue.take(harness.questions);
+      expect(harness.heldAtOpen()).toEqual(expected);
+      yield* Deferred.succeed(question.finish, "answer");
+      yield* settled(service);
+      yield* TestClock.adjust("20 minutes");
+      expect(harness.held()).toEqual(expected);
+      yield* service.close({ sideChatId });
+      expect(harness.held()).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
   it.effect(
@@ -595,7 +737,18 @@ describe.each(drivers)("SideChatService (%s)", (driver) => {
           yield* fs.readFileString(path.join(config.stateDir, "side-chats.json")),
         );
         contents.chats[0].state.status = "running";
+        // Older servers saved the full answer before saving the idle chat.
+        yield* fs.writeFileString(
+          path.join(config.stateDir, "side-chats.json"),
+          JSON.stringify(contents),
+        );
+        const answered = yield* snapshot(yield* harness.openService);
+        expect(answered?.messages.at(-1)?.text).toBe("saved answer");
+        expect(answered?.error).toBeNull();
         contents.chats[0].state.messages[1].status = "streaming";
+        contents.chats[0].state.messages[1].activities = [
+          { id: "step", label: "Search", status: "running" },
+        ];
         yield* fs.writeFileString(
           path.join(config.stateDir, "side-chats.json"),
           JSON.stringify(contents),
@@ -603,6 +756,7 @@ describe.each(drivers)("SideChatService (%s)", (driver) => {
         const interrupted = yield* snapshot(yield* harness.openService);
         expect(interrupted?.status).toBe("closed");
         expect(interrupted?.messages.at(-1)?.status).toBe("failed");
+        expect(interrupted?.messages.at(-1)?.activities[0]?.status).toBe("failed");
         expect(interrupted?.error).toContain("restarted");
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );

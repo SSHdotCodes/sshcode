@@ -180,7 +180,7 @@ export const PreviewSnapshotTool = safeBrowserTool(
 const PreviewActTool = browserTool(
   Tool.make("preview_act", {
     description:
-      "Act on a tab. Use locator='aria-ref=<ref>' or x/y: click (button, clickCount 1-3), type (clear=true replaces), select (native values; click custom options), drag (source/target), upload (paths or [] to cancel), press (key/modifiers), scroll (deltaY/deltaX, +down/right). page auto-patches last snapshot.",
+      "Act by locator='aria-ref=<ref>' or x/y. Use click (button, clickCount 1-3), type (clear=true replaces), select (native values, click custom options), drag (source/target), upload (paths or [] to cancel), press (key/modifiers), scroll (deltaY/deltaX, +down/right). See page for changes to prior snapshot.",
     parameters: PreviewAutomationActInput,
     success: Schema.Union([
       Schema.Struct({ ...PreviewAutomationSelectResult.fields, ...actFields }),
@@ -206,7 +206,7 @@ export const PreviewEvaluateResult = Schema.Struct({
 const PreviewEvaluateTool = browserTool(
   Tool.make("preview_evaluate", {
     description:
-      "Run JavaScript in a preview tab and return {value}. JSON-serializable up to 64 KB; may mutate page. Needs tab ownership or unclaimed tab; use preview_snapshot for user-driven tabs.",
+      "Run JavaScript on your own or unclaimed tab. May change the page. Returns {value} (JSON up to 64 KB). Use preview_act press for real keys and preview_snapshot on a user-driven tab.",
     parameters: PreviewAutomationEvaluateInput,
     success: PreviewEvaluateResult,
     failure: PreviewToolFailure,

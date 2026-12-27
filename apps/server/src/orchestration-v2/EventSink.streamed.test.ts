@@ -16,15 +16,19 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 
+import { runMigrations } from "../persistence/Migrations.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as EventSink from "./EventSink.ts";
@@ -118,6 +122,104 @@ const text = (threadId: ThreadId, name: string, step: number, words = name) => {
     payload,
   } satisfies OrchestrationV2DomainEvent;
 };
+
+const reply = (threadId: ThreadId, step: number, streaming = true) => {
+  const item = text(threadId, "reply", step, "🙂".repeat(16_384) + "é".repeat(step));
+  const payload = {
+    ...item.payload,
+    streaming,
+    ordinal: 1,
+    ...(!streaming ? { status: "completed" as const, completedAt: at(step) } : {}),
+  };
+  const message = {
+    id: EventId.make(`message:${step}`),
+    threadId,
+    type: "message.updated",
+    occurredAt: at(step),
+    payload: {
+      id: payload.messageId,
+      threadId,
+      runId: null,
+      nodeId: null,
+      role: "assistant",
+      text: payload.text,
+      attachments: [],
+      streaming,
+      createdBy: "agent",
+      creationSource: "provider",
+      createdAt: at(0),
+      updatedAt: at(step),
+    },
+  } satisfies OrchestrationV2DomainEvent;
+  return [message, { ...item, payload }] as const;
+};
+
+it.effect("appending to a long reply leaves unchanged projection pages out of the WAL", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const dir = yield* fs.makeTempDirectoryScoped();
+    const thread = ThreadId.make("long");
+    yield* Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`PRAGMA page_size = 4096`;
+      yield* sql`PRAGMA journal_mode = WAL`;
+      yield* runMigrations();
+      yield* projections.apply(created(thread));
+      const append = (step: number) =>
+        sql.withTransaction(Effect.forEach(reply(thread, step), projections.apply));
+      yield* append(0);
+      yield* sql`PRAGMA wal_checkpoint(TRUNCATE)`;
+      for (let step = 1; step <= 8; step++) yield* append(step);
+      // Rewriting the two 64 KiB rows every time takes over 250 frames. Count only
+      // projection writes here, since the event log keeps every version in full.
+      const [wal] = yield* sql<{ log: number }>`PRAGMA wal_checkpoint(PASSIVE)`;
+      assert.isAbove(wal!.log, 0);
+      assert.isBelow(wal!.log, 96);
+      const { projection } = yield* projections.getThreadSnapshot(thread);
+      const [message, item] = reply(thread, 8);
+      assert.deepEqual(projection.messages, [message.payload]);
+      assert.deepEqual(projection.turnItems, [item.payload]);
+    }).pipe(
+      Effect.provide(
+        ProjectionStore.layer.pipe(
+          Layer.provideMerge(NodeSqliteClient.layer({ filename: path.join(dir, "stream.sqlite") })),
+        ),
+      ),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "a conditional save compares all of a streaming reply and leaves a compact final row",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const sql = yield* SqlClient.SqlClient;
+      const id = ThreadId.make("conditional");
+      const first = reply(id, 1);
+      const latest = reply(id, 2);
+      const done = reply(id, 3, false);
+      yield* sink.write({ events: [created(id)] });
+      yield* sink.write({ events: first });
+      yield* sink.write({ events: latest });
+      const save = (expected: OrchestrationV2TurnItem) =>
+        sink.writeIfTurnItemUnchanged({ expected, events: done });
+      assert.isFalse((yield* save(first[1].payload)).committed);
+      const result = yield* save(latest[1].payload);
+      assert.isTrue(result.committed);
+      const rows = yield* sql`
+        SELECT payload_json FROM orchestration_v2_projection_messages
+        UNION ALL SELECT payload_json FROM orchestration_v2_projection_turn_items
+      `;
+      const logged = yield* sql`
+        SELECT payload_json FROM orchestration_events
+        WHERE sequence >= ${result.storedEvents[0]!.sequence} ORDER BY sequence
+      `;
+      assert.deepEqual(rows, logged);
+    }).pipe(Effect.provide(layerSink({ direct: true }))),
+);
 
 // A linear congruential generator, so a failing seed can be run again.
 const random = (seed: number) => {
@@ -343,14 +445,15 @@ it.effect("streamed rows wait for a full disk and are then stored once, in order
         [text(thread, "one", 3, `${long}!`)],
       ]),
     );
-    yield* TestClock.adjust(20_000);
+    // Second by second: a retry that is not through yet must not sleep past the end of a jump.
+    for (let second = 0; second < 20; second += 1) yield* TestClock.adjust("1 second");
     assert.equal(writing.pollUnsafe(), undefined);
     assert.deepEqual(
       yield* sql`SELECT event_id FROM orchestration_events WHERE event_type = 'turn-item.updated'`,
       [],
     );
     yield* sql.unsafe("PRAGMA max_page_count = 1000000");
-    yield* TestClock.adjust(120_000);
+    while (writing.pollUnsafe() === undefined) yield* TestClock.adjust("1 second");
     assert.deepEqual((yield* Fiber.join(writing)).map(Exit.isSuccess), [true, true, true]);
     assert.deepEqual(
       yield* sql`

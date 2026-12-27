@@ -71,6 +71,7 @@ import {
   ConnectionTimings,
   DEFAULT_CONNECTION_TIMINGS,
   MOBILE_CONNECTION_TIMINGS,
+  WEB_CONNECTION_TIMINGS,
 } from "./timings.ts";
 import * as ConnectionWakeups from "./wakeups.ts";
 import { connectionRouteId, entryWithRoutes, isLearned, mergeLearnedRoutes } from "./routes.ts";
@@ -1407,6 +1408,54 @@ describe("EnvironmentSupervisor", () => {
         );
         expect(logs).toEqual(log === null ? [] : [[log]]);
         expect(replaced.attempt).toBe(1);
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "reconnects after each of three restarts in a minute while the direct link answers heartbeats",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({ pingRoundTripMs: 40 });
+        const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+          initiallyDesired: true,
+        }).pipe(
+          Effect.provide(harness.dependencies),
+          Effect.provideService(ConnectionTimings, WEB_CONNECTION_TIMINGS),
+        );
+        yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+        for (let generation = 2; generation <= 4; generation++) {
+          yield* TestClock.adjust("15 seconds");
+          yield* harness.closeLatestSession();
+          yield* TestClock.adjust("900 millis");
+          yield* eventuallyState(
+            supervisor.state,
+            (state) => state.phase === "connected" && state.generation === generation,
+          );
+        }
+        expect(yield* Ref.get(harness.releaseCount)).toBe(3);
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect.each(["no heartbeat", "closed immediately", "relay"])(
+    "keeps backing off after short sessions (%s)",
+    (reason) =>
+      Effect.gen(function* () {
+        const entry = reason === "relay" ? RELAY_ENTRY : TARGET_ENTRY;
+        const harness = yield* makeHarness({
+          ...(reason === "no heartbeat" ? {} : { pingRoundTripMs: 40 }),
+          prepare: () => Effect.succeed(preparedFor(entry.target)),
+        });
+        const supervisor = yield* EnvironmentSupervisor.make(entry, {
+          initiallyDesired: true,
+        }).pipe(
+          Effect.provide(harness.dependencies),
+          Effect.provideService(ConnectionTimings, WEB_CONNECTION_TIMINGS),
+        );
+        yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+        if (reason !== "closed immediately") yield* TestClock.adjust("15 seconds");
+        yield* harness.closeLatestSession();
+        yield* eventuallyState(supervisor.state, (state) => state.phase === "backoff");
+        expect(yield* Ref.get(harness.sessionCount)).toBe(1);
       }).pipe(Effect.provide(TestClock.layer())),
   );
 
@@ -4914,6 +4963,74 @@ describe("EnvironmentSupervisor speculative warm-resume race", () => {
   };
 
   const PHONE_TIMINGS = { ...MOBILE_CONNECTION_TIMINGS, redialAfterMs: 3_000 };
+
+  it.effect("a retry can reach a previously timed out route while the other dial hangs", () =>
+    Effect.gen(function* () {
+      let back = false;
+      const stalled = yield* Deferred.make<void>();
+      const harness = yield* makeHarness({
+        checkRoute: () => Effect.succeed("answered"),
+        prepare: (_attempt, target) => {
+          if (!back) {
+            return Effect.fail(
+              target === TARGET
+                ? new ConnectionTransientError({ reason: "timeout", detail: "No answer." })
+                : transient(),
+            );
+          }
+          return target === TARGET
+            ? Effect.succeed(preparedFor(target))
+            : Deferred.succeed(stalled, undefined).pipe(Effect.andThen(Effect.never));
+        },
+      });
+      const supervisor = yield* EnvironmentSupervisor.make(
+        { ...TARGET_ENTRY, alternateRoutes: [LAN_ROUTE] },
+        { initiallyDesired: true },
+      ).pipe(
+        Effect.provide(harness.dependencies),
+        Effect.provideService(ConnectionTimings, PHONE_TIMINGS),
+      );
+      yield* awaitState(supervisor.state, (state) => state.phase === "backoff");
+      back = true;
+      yield* supervisor.retryNow;
+      yield* Deferred.await(stalled);
+      yield* TestClock.adjust(500);
+      yield* eventuallyState(supervisor.state, (state) => state.phase === "connected");
+      expect(yield* Ref.get(harness.prepareCount)).toBe(4);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect.each(["hangs", "refuses"])(
+    "reconnects on the first new answer during backoff even if another address %s",
+    (other) =>
+      Effect.gen(function* () {
+        let back = false;
+        const harness = yield* makeHarness({
+          checkRoute: ({ target }) => {
+            if (!back) return Effect.succeed("silent");
+            if (target === TARGET) return Effect.sleep(30).pipe(Effect.as("answered" as const));
+            return other === "hangs" ? Effect.never : Effect.succeed("silent");
+          },
+          prepare: (_attempt, target) =>
+            back && target === TARGET
+              ? Effect.succeed(preparedFor(target))
+              : Effect.fail(transient("Away.")),
+        });
+        const supervisor = yield* EnvironmentSupervisor.make(
+          { ...TARGET_ENTRY, alternateRoutes: [LAN_ROUTE] },
+          { initiallyDesired: true },
+        ).pipe(
+          Effect.provide(harness.dependencies),
+          Effect.provideService(ConnectionTimings, { ...LOOKING_TIMINGS, lookAgainAfterMs: 250 }),
+        );
+        yield* awaitState(supervisor.state, (state) => state.phase === "backoff");
+        back = true;
+        yield* TestClock.adjust(250 + 30 + 30);
+        yield* eventuallyState(supervisor.state, (state) => state.phase === "connected");
+        expect(yield* Ref.get(harness.sessionCount)).toBe(1);
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
+
   // A computer that is off refuses, or is silent: then every try hangs until its timeout.
   it.effect.each([
     ["window", "refuses", LOOKING_TIMINGS, 24],

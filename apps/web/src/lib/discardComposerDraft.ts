@@ -1,4 +1,5 @@
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 
@@ -12,6 +13,8 @@ import {
 } from "../composerDraftStore";
 import { showThreadUndoNotice } from "../hooks/showThreadUndoNotice";
 import * as ThreadUndo from "../hooks/threadUndo";
+import { appAtomRegistry } from "../rpc/atomRegistry";
+import { terminalEnvironment } from "../state/terminal";
 import { releaseDraftAttachments } from "./attachmentUploadQueue";
 import { forgetChatPanels } from "./forgetChatPanels";
 
@@ -87,6 +90,16 @@ export function discardComposerDraft(target: ComposerThreadTarget): void {
       if (!discardsSession || !session) return;
       const chat = scopedThreadKey(scopeThreadRef(session.environmentId, session.threadId));
       forgetChatPanels((threadKey) => threadKey === chat);
+      // The server knows no such chat, so nothing else would end what runs in its terminals.
+      void runAtomCommand(
+        appAtomRegistry,
+        terminalEnvironment.close,
+        {
+          environmentId: session.environmentId,
+          input: { threadId: session.threadId, deleteHistory: true },
+        },
+        { reportFailure: false },
+      );
     },
   });
 }

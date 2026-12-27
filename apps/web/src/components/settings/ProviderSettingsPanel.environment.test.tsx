@@ -674,7 +674,12 @@ describe("EnvironmentProviderSettings routing", () => {
     await flushPromises();
 
     expect(settingsState.mutateProviderInstance).toHaveBeenCalledWith(
-      { operation: "upsert", instanceId: customId, instance: next },
+      {
+        operation: "upsert",
+        instanceId: customId,
+        instance: next,
+        edit: { existing: true, fields: ["enabled"] },
+      },
       {},
     );
   });

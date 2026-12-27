@@ -5,7 +5,7 @@ import * as NodeNet from "node:net";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it } from "@effect/vitest";
+import { assert, it as one } from "@effect/vitest";
 import { ProjectId, ThreadId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { useWatchedSignals } from "@t3tools/shared/testing/watchedSignals";
@@ -18,7 +18,6 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -42,12 +41,16 @@ import * as ProjectService from "./ProjectService.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import * as ProjectSetupScriptRunner from "./ProjectSetupScriptRunner.ts";
 import * as WarmWorktreePool from "./WarmWorktreePool.ts";
+import { sideBySide } from "../testUtils/sideBySide.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
+
+const it = sideBySide(one);
 
 /** The module object itself: what is replaced on it reaches every import after a sync. */
 const fsPromises: { -readonly [K in keyof typeof NodeFSP]: (typeof NodeFSP)[K] } =
   NodeModule.createRequire(import.meta.url)("node:fs/promises");
 const testOnly = it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32");
+const testAlone = one.effect.skipIf(HostProcess.Platform.defaultValue() === "win32");
 const projectId = ProjectId.make("warm-project");
 const nodeCommand = `"${process.execPath}" setup.mjs`;
 const setupScript = `
@@ -74,11 +77,12 @@ const setupScript = `
   if (phase !== "prepare") {
     if (phase === "reuse" && fs.existsSync(path.join(root, "reject-reuse"))) process.exit(1);
     if (phase === "reuse" && fs.existsSync(path.join(root, "slow-reuse"))) {
-      fs.writeFileSync(path.join(root, "reuse-started"), "");
-      await new Promise((resolve) => {
-        const timer = setInterval(() => {
-          if (fs.existsSync(path.join(root, "release-reuse"))) resolve(clearInterval(timer));
-        }, 20);
+      const { connect } = await import("node:net");
+      await new Promise((resolve, reject) => {
+        const socket = connect(fs.readFileSync(path.join(root, "slow-reuse"), "utf8"));
+        socket.on("error", reject);
+        socket.on("end", resolve);
+        socket.resume();
       });
     }
     fs.symlinkSync(path.join(root, "project-local"), "configured");
@@ -372,6 +376,39 @@ const layer = gitTestLayer.pipe(
   Layer.provideMerge(NodeServices.layer),
 );
 
+for (const [platform, configured, expected] of [
+  ["darwin", undefined, "2"],
+  ["darwin", "1", "1"],
+  ["linux", undefined, "1"],
+] as const) {
+  testOnly(
+    `prepares a ${platform} spare using ${configured ?? "default"} checkout workers and keeps filters`,
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture;
+        if (configured) yield* f.runGit(f.repo, ["config", "checkout.workers", configured]);
+        // A checkout filter sees Git's actual configuration, including command-line overrides.
+        yield* f.runGit(f.repo, [
+          "config",
+          "filter.sample.smudge",
+          "git config checkout.workers > ../workers && cat",
+        ]);
+        yield* f.write(f.repo, ".gitattributes", "README.md filter=sample\n");
+        yield* f.runGit(f.repo, ["add", ".gitattributes"]);
+        yield* f.runGit(f.repo, ["commit", "-qm", "checkout filter"]);
+        const pool = yield* f
+          .makePool()
+          .pipe(Effect.provideService(HostProcess.Platform, platform));
+        yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+        yield* pool.maintain;
+        const [slot] = yield* f.slots();
+        assert.isDefined(slot);
+        assert.equal(yield* f.read(slot!, "README.md"), "original");
+        assert.equal(yield* f.read(f.path.dirname(slot!), "workers"), `${expected}\n`);
+      }).pipe(Effect.provide(layer)),
+  );
+}
+
 testOnly(
   "claims a clean checkout at the requested commit exactly once and preserves absolute dependency paths",
   () =>
@@ -389,6 +426,15 @@ testOnly(
       assert.isDefined(ready);
       assert.equal(f.path.dirname(ready!), f.path.dirname(cold));
       assert.equal(yield* f.branch(ready!), "");
+      if ((yield* HostProcess.Platform) === "darwin") {
+        const index = yield* f.runGit(ready!, [
+          "rev-parse",
+          "--path-format=absolute",
+          "--git-path",
+          "index",
+        ]);
+        assert.include(Buffer.from(yield* f.fs.readFile(index)).toString("latin1"), "UNTR");
+      }
       assert.notInclude(yield* f.git.listWorktreePaths(f.repo), ready);
       assert.isNull(yield* pool.claim(f.userRequest("first")));
       assert.deepEqual(yield* f.slots(), [ready]);
@@ -519,6 +565,36 @@ testOnly("refills the spare after its installed dependencies go missing", () =>
   }).pipe(Effect.provide(layer)),
 );
 
+testOnly("compares the same two commits once when several spares share a base", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    let comparisons = 0;
+    const git = GitVcsDriver.GitVcsDriver.of({
+      ...f.git,
+      execute: (input) => {
+        if (input.args[0] === "diff") comparisons++;
+        return f.git.execute(input);
+      },
+    });
+    const pool = yield* f.makePool("2").pipe(Effect.provideService(GitVcsDriver.GitVcsDriver, git));
+    yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+    yield* pool.maintain;
+    yield* pool.maintain;
+    assert.lengthOf(yield* f.slots(), 2);
+    yield* f.write(f.repo, "README.md", "new version");
+    yield* f.runGit(f.repo, ["commit", "-qam", "source only"]);
+    comparisons = 0;
+    yield* pool.maintain;
+    const maintenance = comparisons;
+    comparisons = 0;
+    const lease = yield* pool.claim(f.userRequest("source-update"));
+    assert.isTrue(lease?.setupReady);
+    assert.equal(yield* f.read(lease!.path, "README.md"), "new version");
+    yield* lease!.publish;
+    assert.deepEqual({ maintenance, claim: comparisons }, { maintenance: 1, claim: 1 });
+  }).pipe(Effect.provide(layer)),
+);
+
 testOnly(
   "keeps dependencies across source changes and requests foreground setup for changed inputs",
   () =>
@@ -592,9 +668,14 @@ testOnly("retires a spare based on a commit left behind by a rewound branch", ()
     yield* f.runGit(f.repo, ["reset", "--hard", base]);
     yield* pool.maintain;
     assert.isFalse(yield* f.fs.exists(slot!));
-    const claim = yield* pool.claim(f.userRequest("after-rewind"));
+    const claim = yield* pool.claim({ ...f.userRequest("after-rewind"), baseRef: base });
     assert.isTrue(claim?.setupReady);
     assert.equal(yield* f.commit(claim!.path), base);
+    // No branch to name as the base: the commit it began at is kept instead.
+    assert.equal(
+      yield* f.runGit(f.repo, ["config", "--get", "branch.after-rewind.sshcode-start-commit"]),
+      base,
+    );
     yield* claim!.publish;
   }).pipe(Effect.provide(layer)),
 );
@@ -649,7 +730,7 @@ testOnly("retires a spare when the repository is no longer eligible for setup re
 const watchSignals = useWatchedSignals();
 
 // The group of process 1 is every process of this user.
-testOnly("a foreground start signals nobody for a refill whose pid is 1", () =>
+testAlone("a foreground start signals nobody for a refill whose pid is 1", () =>
   Effect.gen(function* () {
     const signalled = watchSignals();
     const f = yield* fixture;
@@ -1054,21 +1135,50 @@ testOnly("a slow reuse phase under load still claims the prepared spare", () =>
     yield* pool.maintain;
     const [slot] = yield* f.slots();
     assert.isDefined(slot);
-    yield* f.write(f.repo, "slow-reuse", "");
-    const started = f.path.join(f.repo, "reuse-started");
-    const claiming = yield* pool.claim(f.userRequest("slow")).pipe(Effect.forkChild);
-    yield* Stream.merge(Stream.make(null), f.fs.watch(f.repo)).pipe(
-      Stream.mapEffect(() => f.fs.exists(started)),
-      Stream.takeUntil((exists) => exists),
-      Stream.runDrain,
+    // The setup process connects once it is in reuse and waits for the test to release it.
+    const socketPath = f.path.join(yield* f.fs.makeTempDirectoryScoped(), "reuse.sock");
+    const started = yield* Deferred.make<NodeNet.Socket>();
+    yield* Effect.acquireRelease(
+      Effect.callback<NodeNet.Server>((resume) => {
+        const server = NodeNet.createServer((socket) => {
+          socket.on("error", () => {});
+          Deferred.doneUnsafe(started, Effect.succeed(socket));
+        });
+        server.once("error", (error) => resume(Effect.die(error)));
+        server.listen(socketPath, () => resume(Effect.succeed(server)));
+      }),
+      (server) => Effect.sync(() => server.close()),
     );
+    yield* f.write(f.repo, "slow-reuse", socketPath);
+    const claiming = yield* pool.claim(f.userRequest("slow")).pipe(Effect.forkChild);
+    const socket = yield* Deferred.await(started);
     yield* TestClock.adjust("6 seconds");
-    yield* f.write(f.repo, "release-reuse", "");
+    socket.end();
     const lease = yield* Fiber.join(claiming);
     assert.equal(lease?.path, slot);
     assert.isTrue(lease?.setupReady);
     assert.equal(yield* f.branch(slot!), "slow");
     yield* lease!.publish;
+  }).pipe(Effect.provide(layer)),
+);
+
+testOnly("cancellation after the workspace write leaves the chat on its own branch", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const pool = yield* f.makePool();
+    yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+    yield* pool.maintain;
+    const request = f.userRequest("bound");
+    const lease = yield* pool.claim(request);
+    assert.isNotNull(lease);
+    // The metadata command committed before its caller heard back.
+    f.published.set(request.threadId, lease!.path);
+    yield* f.write(lease!.path, "README.md", "work in progress");
+    yield* lease!.abandon;
+    yield* pool.maintain;
+    assert.equal(yield* f.branch(lease!.path), request.branch);
+    assert.equal(yield* f.read(lease!.path, "README.md"), "work in progress");
+    assert.notInclude(yield* f.slots(), lease!.path);
   }).pipe(Effect.provide(layer)),
 );
 
@@ -2104,6 +2214,31 @@ testOnly("never deletes a symlinked, nested or outside slot path even with a rec
     assert.equal(yield* f.read(nested, "keep.txt"), "keep");
     assert.isTrue(yield* f.fs.exists(linked));
     assert.isTrue(yield* f.fs.exists(outsideRecord));
+  }).pipe(Effect.provide(layer)),
+);
+
+testOnly("a record a power cut emptied keeps its folder and makes room for a new spare", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const pool = yield* f.makePool();
+    yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+    yield* pool.maintain;
+    const [damaged] = yield* f.slots();
+    const record = (yield* f.fs.readDirectory(f.poolRoot)).find((name) =>
+      name.endsWith(".pool.json"),
+    );
+    yield* f.write(f.poolRoot, record!, "");
+    yield* f.write(damaged!, "mine", "kept");
+
+    yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+    yield* pool.maintain;
+
+    const [spare, ...others] = yield* f.slots();
+    assert.isDefined(spare);
+    assert.notEqual(spare, damaged);
+    assert.deepEqual(others, []);
+    assert.equal(yield* f.read(damaged!, "mine"), "kept");
+    assert.isNotNull(yield* pool.claim(f.userRequest("next")));
   }).pipe(Effect.provide(layer)),
 );
 
@@ -3151,7 +3286,7 @@ for (const [what, last, start] of [
     }).pipe(Effect.provide(layer)),
   );
 
-testOnly("a chat on a network folder that never answers does not hold up a start elsewhere", () =>
+testAlone("a chat on a network folder that never answers does not hold up a start elsewhere", () =>
   Effect.gen(function* () {
     const f = yield* fixture;
     const pool = yield* f.makePool();
@@ -3188,6 +3323,37 @@ testOnly("a chat on a network folder that never answers does not hold up a start
     yield* lease!.publish;
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );
+
+for (const [name, addEdit] of [
+  ["tracked", "README.md"],
+  ["untracked", "new.txt"],
+  ["ignored", ".env"],
+] as const)
+  testOnly(`keeps a later ${name} edit when retiring a cancelled start after restart`, () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.write(f.repo, ".gitignore", "node_modules/\nconfigured\n.env\n");
+      yield* f.runGit(f.repo, ["commit", "-qam", "ignore local settings"]);
+      const slot = yield* Effect.gen(function* () {
+        const pool = yield* f.makePool();
+        yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+        yield* pool.maintain;
+        const lease = yield* pool.claim(f.userRequest("cancelled"));
+        assert.isNotNull(lease);
+        yield* f.write(lease!.path, "README.md", "from parent");
+        yield* f.write(lease!.path, "new.txt", "from parent");
+        yield* lease!.abandon;
+        return lease!.path;
+      }).pipe(Effect.scoped);
+      yield* f.write(slot, addEdit, "someone kept working");
+      const restarted = yield* f.makePool("0");
+      yield* restarted.maintain;
+      assert.isTrue(yield* f.fs.exists(slot));
+      assert.equal(yield* f.read(slot, addEdit), "someone kept working");
+      assert.notInclude(yield* f.slots(), slot);
+      assert.include(yield* f.git.listWorktreePaths(f.repo), slot);
+    }).pipe(Effect.provide(layer)),
+  );
 
 for (const why of ["its reuse step fails halfway", "the start is cancelled"] as const)
   testOnly(`removes a spare that a start had already changed when ${why}`, () =>

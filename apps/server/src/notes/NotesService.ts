@@ -19,7 +19,7 @@ export class NotesService extends Context.Service<
   NotesService,
   {
     readonly mutate: (operation: NoteOperation) => Effect.Effect<void, NotesError>;
-    readonly subscribe: () => Stream.Stream<NotesState>;
+    readonly subscribe: () => Stream.Stream<NotesState, NotesError>;
   }
 >()("t3/notes/NotesService") {}
 
@@ -32,39 +32,80 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const config = yield* ServerConfig.ServerConfig;
   const filePath = path.join(config.stateDir, "notes.json");
-  // Notes must never keep the server from starting: an unreadable file is set
-  // aside (so nothing is lost) and the list starts empty.
   const empty: NotesState = { version: 1, items: [] };
-  const initial = yield* readThroughBadMoment(fs.readFileString(filePath)).pipe(
+  const load = readThroughBadMoment(fs.readFileString(filePath)).pipe(
     Effect.flatMap((contents) => decodeNotes(contents)),
     Effect.catchIf(
       (cause) => cause._tag === "PlatformError" && cause.reason._tag === "NotFound",
       () => Effect.succeed(empty),
     ),
-    Effect.catch((cause) =>
-      Effect.logWarning("Could not read notes; starting with an empty list.", { cause }).pipe(
-        Effect.andThen(
-          Effect.gen(function* () {
-            const existing = new Set(yield* fs.readDirectory(config.stateDir));
-            const backup = `${path.basename(filePath)}.unreadable`;
-            let destination = backup;
-            let suffix = 0;
-            while (existing.has(destination)) destination = `${backup}.${++suffix}`;
-            yield* fs.rename(filePath, path.join(config.stateDir, destination));
-          }).pipe(Effect.ignore),
-        ),
-        Effect.as(empty),
-      ),
-    ),
+    Effect.catchTags({
+      SchemaError: () =>
+        Effect.gen(function* () {
+          const existing = new Set(yield* fs.readDirectory(config.stateDir));
+          const backup = `${path.basename(filePath)}.unreadable`;
+          let destination = backup;
+          let suffix = 0;
+          while (existing.has(destination)) destination = `${backup}.${++suffix}`;
+          yield* fs.rename(filePath, path.join(config.stateDir, destination));
+          yield* Effect.logWarning("Invalid notes were preserved; starting empty.");
+          return empty;
+        }),
+    }),
+    Effect.mapError((cause) => new NotesError({ operation: "read", cause })),
+    Effect.flatMap(SubscriptionRef.make),
   );
-  const state = yield* SubscriptionRef.make<NotesState>(initial);
+  // A failed read or backup must not block startup. Retry under the same lock
+  // for subscribers and writers so both pick up the same list once it is readable.
+  let loaded = yield* load.pipe(
+    Effect.catch(() => Effect.logWarning("Could not load notes.").pipe(Effect.as(null))),
+  );
   const lock = yield* Semaphore.make(1);
+  const getState = Effect.gen(function* () {
+    if (loaded === null) loaded = yield* load;
+    return loaded;
+  });
 
   const mutate = Effect.fn("NotesService.mutate")(function* (operation: NoteOperation) {
     yield* lock.withPermits(1)(
       Effect.gen(function* () {
+        const state = yield* getState;
         const current = yield* SubscriptionRef.get(state);
-        const now = DateTime.formatIso(yield* DateTime.now);
+        const saved =
+          "id" in operation && operation.type !== "add"
+            ? current.items.find((item) => item.id === operation.id)
+            : undefined;
+        const conflict = () => new NotesError({ operation: "conflict", cause: null });
+        if (operation.type === "updateText" && operation.expectedText !== undefined) {
+          if (
+            !saved ||
+            (saved.text !== operation.expectedText &&
+              saved.text !== operation.pendingText &&
+              saved.text !== operation.text)
+          )
+            return yield* conflict();
+        }
+        if (
+          operation.type === "delete" &&
+          saved &&
+          operation.expectedUpdatedAt !== undefined &&
+          saved.updatedAt !== operation.expectedUpdatedAt
+        )
+          return yield* conflict();
+        if (operation.type === "clearDone" && operation.expectedDone) {
+          const shown = new Map(operation.expectedDone.map(({ id, updatedAt }) => [id, updatedAt]));
+          if (current.items.some((item) => item.done && shown.get(item.id) !== item.updatedAt))
+            return yield* conflict();
+        }
+        // A confirmation must distinguish even two edits within the same millisecond.
+        const time = yield* DateTime.now;
+        const now = DateTime.formatIso(
+          saved
+            ? DateTime.makeUnsafe(
+                Math.max(DateTime.toEpochMillis(time), Date.parse(saved.updatedAt) + 1),
+              )
+            : time,
+        );
         const next = applyNoteOperation(current, operation, now);
         if (next === current) return;
         // A failed save leaves the published state unchanged. Cancellation cannot
@@ -83,7 +124,11 @@ const make = Effect.gen(function* () {
     );
   });
 
-  return NotesService.of({ mutate, subscribe: () => SubscriptionRef.changes(state) });
+  return NotesService.of({
+    mutate,
+    subscribe: () =>
+      Stream.unwrap(lock.withPermit(getState).pipe(Effect.map(SubscriptionRef.changes))),
+  });
 });
 
 export const layer = Layer.effect(NotesService, make);

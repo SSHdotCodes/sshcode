@@ -483,6 +483,7 @@ export const openCodeUsageReader: ProviderUsageReader<OpenCodeSettings, OpenCode
   provider: "opencode",
   scan: Effect.fn("openCodeUsageReader.scan")(function* ({
     instances,
+    filterInstanceIds,
     windowStartMs,
     retentionCutoffMs,
     awaitRefresh,
@@ -501,6 +502,7 @@ export const openCodeUsageReader: ProviderUsageReader<OpenCodeSettings, OpenCode
         seen.add(root);
         return true;
       });
+      if (filterInstanceIds && !filterInstanceIds.has(instance.instanceId)) continue;
       sources.push(
         ...(yield* Effect.forEach(
           unique,

@@ -138,6 +138,24 @@ describe("ensureMiniMaxDataContributionOff", () => {
   );
 });
 
+describe("ensureMiniMaxDataContributionOff for several chats", () => {
+  it.effect("lets subagents that start together share a new folder", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dataDir = `${yield* fs.makeTempDirectoryScoped()}/minimax`;
+      for (let round = 0; round < 5; round++) {
+        yield* fs.remove(dataDir, { recursive: true, force: true });
+        yield* Effect.forEach(
+          Array.from({ length: 8 }),
+          () => ensureMiniMaxDataContributionOff(dataDir),
+          { concurrency: "unbounded" },
+        );
+        assert.deepEqual(yield* fs.readDirectory(dataDir), ["config.yaml"]);
+      }
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+});
+
 describe("miniMaxKeySignIn", () => {
   const key = { MCODE_PROVIDER_API_KEY: "sk-cp-fixture" };
   it("signs in at launch only for MiniMax Code with a key method and a key", () => {

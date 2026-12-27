@@ -35,6 +35,7 @@ interface BufferedProviderText {
   readonly itemId: string;
   text: string;
   dirty: boolean;
+  sentParagraph: boolean;
 }
 
 function providerTextBufferKey(turnId: string, itemId: string): string {
@@ -44,6 +45,8 @@ function providerTextBufferKey(turnId: string, itemId: string): string {
 export const makeProviderTextDeltaCoalescer = Effect.fn("makeProviderTextDeltaCoalescer")(
   function* (input: {
     readonly flushIntervalMs: number;
+    /** Skip the timer for the first paragraph and, in text mode, its opening chunk. */
+    readonly emitFirst?: "text" | "paragraph";
     readonly emit: (update: ProviderTextDeltaUpdate) => Effect.Effect<void>;
   }): Effect.fn.Return<ProviderTextDeltaCoalescer, never, Scope.Scope> {
     // Changed in place: `append` runs for every streamed word of every agent.
@@ -121,25 +124,34 @@ export const makeProviderTextDeltaCoalescer = Effect.fn("makeProviderTextDeltaCo
 
     const flushDirty = drain({ completed: false, onlyDirty: true, releaseSchedule: true });
 
-    const addDelta = (turnId: string, itemId: string, delta: string) => {
-      const key = providerTextBufferKey(turnId, itemId);
-      const existing = buffered.get(key);
-      if (existing === undefined) {
-        buffered.set(key, { turnId, itemId, text: delta, dirty: true });
-      } else {
-        existing.text += delta;
-        existing.dirty = true;
-      }
-    };
-
     const appendAndSchedule = Effect.fnUntraced(function* (
+      key: string,
       turnId: string,
       itemId: string,
       delta: string,
     ) {
       const shouldSchedule = yield* withFlushLock(
-        Effect.sync(() => {
-          addDelta(turnId, itemId, delta);
+        Effect.gen(function* () {
+          let message = buffered.get(key);
+          if (message === undefined) {
+            message = { turnId, itemId, text: "", dirty: false, sentParagraph: false };
+            buffered.set(key, message);
+          }
+          // A word may arrive on its own, with the paragraph break in a later chunk.
+          // The streaming filter still decides which markdown is safe to show.
+          const paragraph =
+            input.emitFirst &&
+            !message.sentParagraph &&
+            (delta.includes("\n\n") || (delta.startsWith("\n") && message.text.endsWith("\n")));
+          const immediate = paragraph || (input.emitFirst === "text" && message.text.length === 0);
+          message.text += delta;
+          message.dirty = true;
+          if (immediate) {
+            yield* input.emit({ turnId, itemId, text: message.text, completed: false });
+            message.dirty = false;
+            if (paragraph) message.sentParagraph = true;
+            return false;
+          }
           const schedule = !flushScheduled;
           flushScheduled = true;
           return schedule;
@@ -162,6 +174,7 @@ export const makeProviderTextDeltaCoalescer = Effect.fn("makeProviderTextDeltaCo
             const previous = buffered.get(providerTextBufferKey(turnId, itemId));
             if (previous === undefined) return;
             previous.text = "";
+            previous.sentParagraph = false;
             previous.dirty = true;
           }),
         ),
@@ -169,12 +182,20 @@ export const makeProviderTextDeltaCoalescer = Effect.fn("makeProviderTextDeltaCo
         delta.length === 0
           ? Effect.void
           : Effect.suspend(() => {
-              // The next flush is on its way and none is running: only the text changes.
+              const key = providerTextBufferKey(turnId, itemId);
+              // Keep the ordinary per-word path out of the lock.
               if (flushScheduled && !flushing) {
-                addDelta(turnId, itemId, delta);
-                return Effect.void;
+                const message = buffered.get(key);
+                if (
+                  message?.text &&
+                  (!input.emitFirst || message.sentParagraph || !delta.includes("\n"))
+                ) {
+                  message.text += delta;
+                  message.dirty = true;
+                  return Effect.void;
+                }
               }
-              return Effect.uninterruptible(appendAndSchedule(turnId, itemId, delta));
+              return Effect.uninterruptible(appendAndSchedule(key, turnId, itemId, delta));
             }),
       complete: ({ turnId, itemId, finalText, emitEmpty = true }) =>
         withFlushLock(

@@ -15,6 +15,7 @@ import {
   antigravityPromptStopFailure,
   antigravityApprovalPrompt,
   antigravityMediaLimitReply,
+  antigravityToolMayChangeSubagents,
   ANTIGRAVITY_MEDIA_LIMIT_CODE,
   classifyAntigravitySubagentToolCall,
   isAntigravityUserInputRequest,
@@ -82,6 +83,52 @@ describe("Antigravity update_steps plans", () => {
       "cancelled",
       "pending",
     ]);
+  });
+});
+
+describe("Antigravity tool titles", () => {
+  // The titles and inputs agy 1.6.4 sends.
+  it.each([
+    [
+      "Run run_workflow",
+      { Description: "Read both files", Script: "x" },
+      "Workflow: Read both files",
+    ],
+    ["Run run_workflow", { Script: "x" }, "Workflow"],
+    [
+      "Run run_workflow",
+      { Description: "Read\n  " + "x".repeat(140) },
+      `Workflow: Read ${"x".repeat(114)}…`,
+    ],
+    ["Run define_subagent", { Name: "counter" }, "Define subagent: counter"],
+    ["Run swarm", { action: "status" }, "Check the swarm"],
+    ["Run swarm", { action: "kill", name: "ann" }, "Stop swarm worker: ann"],
+    ["Run swarm", { action: "add", name: "ann" }, "Run swarm"],
+    ["Run ask_question", { questions: [] }, "Asked a question"],
+    ["Run send_message", { Recipient: "c1", Message: "Go on" }, "Message an agent"],
+  ])("shows %s with %o in plain words", (title, rawInput, expected) => {
+    const shown = normalizeAntigravityToolCall({
+      toolCallId: "call-1",
+      kind: "other",
+      status: "completed",
+      title,
+      data: { rawInput },
+    });
+    expect(shown.title).toBe(expected);
+  });
+
+  it("still looks at the subagents after a call whose title it changed", () => {
+    for (const [title, rawInput] of [
+      ["Run swarm", { action: "kill", name: "ann" }],
+      ["Run manage_subagents", { Action: "kill_all" }],
+    ] as const) {
+      const toolCall = { toolCallId: "call-1", kind: "other", title, data: { rawInput } } as const;
+      expect(
+        antigravityToolMayChangeSubagents(
+          normalizeAntigravityToolCall({ ...toolCall, status: "completed" }),
+        ),
+      ).toBe(true);
+    }
   });
 });
 

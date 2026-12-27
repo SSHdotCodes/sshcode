@@ -1,4 +1,8 @@
-import { nextAutomaticProviderRetry } from "./ProviderRetry.ts";
+import {
+  makeReachesProvider,
+  rememberLimitPreference,
+  retryAfterProviderFailure,
+} from "./ProviderRetry.ts";
 import { makeAssistantStreamingFilter } from "./assistantStreaming.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
@@ -59,6 +63,7 @@ import type {
   InheritedBackgroundTurnItemRoute,
   ProjectionStoreV2Error,
 } from "./ProjectionStore.ts";
+import { isSignOutCommand } from "./CommandPolicy.ts";
 export { selectInheritedBackgroundTurnItems } from "./ProjectionStore.ts";
 import {
   knownProviderFailureMessage,
@@ -81,7 +86,7 @@ export interface ProviderEventRoutingState {
   readonly workflowMemberParents: ReadonlyMap<ThreadId, ThreadId>;
   readonly ownedProviderThreadIds: ReadonlySet<ProviderThreadId>;
   readonly ownedProviderTurnIds: ReadonlySet<ProviderTurnId>;
-  readonly inheritedBackgroundTurnItems: ReadonlyMap<TurnItemId, OrchestrationV2Run["id"]>;
+  readonly inheritedBackgroundTurnItems: ReadonlyMap<TurnItemId, InheritedBackgroundTurnItemRoute>;
   readonly rootProviderTurnId: ProviderTurnId | null;
 }
 
@@ -397,7 +402,7 @@ export function makeProviderEventRoutingState(input: {
     ownedProviderTurnIds:
       input.providerTurnId === null ? new Set() : new Set([input.providerTurnId]),
     inheritedBackgroundTurnItems: new Map(
-      (input.inheritedBackgroundTurnItems ?? []).map((item) => [item.id, item.runId]),
+      (input.inheritedBackgroundTurnItems ?? []).map((item) => [item.id, item]),
     ),
     rootProviderTurnId: input.providerTurnId,
   };
@@ -565,7 +570,12 @@ export function routeProviderEvent(
         ownsRun(event.node.runId) ||
         ownsChildThread(event.node.threadId) ||
         ((event.node.kind === "todo_list" || event.node.kind === "plan") &&
-          adoptsEarlierPlan(event.node.threadId));
+          adoptsEarlierPlan(event.node.threadId)) ||
+        // Adapters send an item's node before the item, whose settlement ends this route.
+        (event.node.threadId === input.threadId &&
+          state.inheritedBackgroundTurnItems
+            .values()
+            .some((item) => item.nodeId === event.node.id && item.runId === event.node.runId));
       if (!belongs || event.node.providerThreadId === null) {
         return [belongs, state];
       }
@@ -619,7 +629,7 @@ export function routeProviderEvent(
       ) {
         return [true, state];
       }
-      const inheritedRunId = state.inheritedBackgroundTurnItems.get(event.turnItem.id);
+      const inheritedRunId = state.inheritedBackgroundTurnItems.get(event.turnItem.id)?.runId;
       // Preserve the item's original ownership while allowing the one live run
       // to deliver an exact carryover identity selected from the projection.
       const isInheritedBackgroundItem =
@@ -791,6 +801,7 @@ export const layer: Layer.Layer<
     const mcpAppModelContext = yield* McpAppModelContext.McpAppModelContext;
     const finalizationObserver = yield* RunFinalizationService.RunFinalizationObserver;
     const overviewStatus = yield* OverviewStatus.OverviewStatus;
+    const reachesProvider = yield* makeReachesProvider;
 
     const writeFinalRunEvents = (input: {
       readonly run: OrchestrationV2Run;
@@ -800,6 +811,8 @@ export const layer: Layer.Layer<
       readonly attempt: OrchestrationV2RunAttempt;
       readonly shouldFinalizeRun?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
       readonly hasUnpairedRunInterruptRequest?: () => Effect.Effect<boolean, never>;
+      /** A sign-out is never asked for again by itself. */
+      readonly signOut: boolean;
       readonly openRunOwnedSubagents?: OpenRunOwnedSubagentProjection;
       /** Root tool calls whose provider runtime is gone; they settle as interrupted. */
       readonly lostToolCalls?: LostToolCalls;
@@ -902,18 +915,29 @@ export const layer: Layer.Layer<
             : false;
         const automaticProviderRetry =
           !stopRequested &&
+          !input.signOut &&
           input.terminal.status === "failed" &&
           input.terminal.threadDisposition === "reusable" &&
           input.providerThread.nativeThreadRef?.strength === "strong" &&
           !childTurnsContinue(input.terminal)
-            ? nextAutomaticProviderRetry(
+            ? yield* retryAfterProviderFailure(
                 input.terminal.failure,
                 input.retryWorked === true ? undefined : input.run.automaticProviderRetry,
                 completedAt,
+                reachesProvider(input.run.providerInstanceId),
+                input.terminal.retry !== undefined ||
+                  // Antigravity records the prompt in its native history before the
+                  // first model response. Even an early disconnect leaves it there.
+                  (input.terminal.driver === "antigravity" &&
+                    (input.terminal.failure.code === "NETWORK_ERROR" ||
+                      input.terminal.failure.code === "STREAM_IDLE_TIMEOUT")),
               )
             : undefined;
         const finalizedRun: OrchestrationV2Run = {
           ...runWithoutDelegatedCompletion,
+          ...(!stopRequested && !input.signOut && input.terminal.status === "failed"
+            ? yield* rememberLimitPreference(input.terminal.failure, serverSettings.getSettings)
+            : {}),
           ...(automaticProviderRetry === undefined ? {} : { automaticProviderRetry }),
           status: persistedStatus,
           completedAt: input.terminal.status === "completed" ? null : completedAt,
@@ -1216,6 +1240,7 @@ export const layer: Layer.Layer<
                 const rootCause = providerFailureRootCause(cause);
                 yield* writeFinalRunEvents({
                   run: input.run,
+                  signOut: isSignOutCommand(input.message),
                   rootNode: input.rootNode,
                   checkpointScope: input.checkpointScope,
                   providerThread: input.providerThread,
@@ -1339,6 +1364,7 @@ export const layer: Layer.Layer<
               const openSubagents = yield* Ref.get(openRunOwnedSubagents);
               yield* writeFinalRunEvents({
                 run: input.run,
+                signOut: isSignOutCommand(input.message),
                 rootNode: input.rootNode,
                 checkpointScope: input.checkpointScope,
                 providerThread,
@@ -1949,7 +1975,10 @@ export const layer: Layer.Layer<
               stopCheckedForStartedTurn = true;
               yield* checkReportedTurn(event.providerTurn);
             }
-            if (event.type === "provider_thread.updated") {
+            if (
+              event.type === "provider_thread.updated" &&
+              event.reportedRuntimeMode === undefined
+            ) {
               if (event.providerThread.id === input.providerThread.id && storedEventCount > 0) {
                 yield* Ref.set(latestProviderThread, event.providerThread);
               }
@@ -2104,6 +2133,7 @@ export const layer: Layer.Layer<
                     : noLostToolCalls;
                   const settle = writeFinalRunEvents({
                     run: input.run,
+                    signOut: isSignOutCommand(input.message),
                     rootNode: input.rootNode,
                     checkpointScope: input.checkpointScope,
                     providerThread,
@@ -2160,10 +2190,6 @@ export const layer: Layer.Layer<
           // Once we submit the turn, the consumer must outlive the startup worker.
           const prepared = yield* Effect.acquireUseRelease(
             Effect.gen(function* () {
-              // A provider turn is a sign that the session is still alive. Keep
-              // its already-issued MCP credential valid even when the agent goes
-              // a long time between browser-tool calls, and bind it to this run.
-              yield* McpSessionRegistry.touchActiveMcpThread(input.run.threadId);
               yield* McpSessionRegistry.bindActiveMcpRun(input.run.threadId, input.run.id);
               return yield* consumeEvents.pipe(Effect.forkDetach);
             }),
@@ -2335,6 +2361,7 @@ export const layer: Layer.Layer<
             const failure = Cause.squash(cause);
             yield* writeFinalRunEvents({
               run: input.run,
+              signOut: isSignOutCommand(input.message),
               rootNode: input.rootNode,
               checkpointScope: input.checkpointScope,
               providerThread: yield* Ref.get(latestProviderThread),

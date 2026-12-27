@@ -41,6 +41,8 @@ interface CompactToolOutput {
   childThreadId?: string;
   scheduledTaskId?: string;
   status?: "rolled_back";
+  watching?: boolean;
+  state?: "open" | "closed" | "merged";
   htmlRender?: HtmlRenderReference;
   [MCP_APP_OUTPUT_KEY]?: McpAppReference;
   thread?: { threadId: string };
@@ -140,6 +142,10 @@ export function compactDynamicToolOutput(value: unknown): CompactToolOutput | un
       if (id !== undefined) output[key] = id;
     }
     if (data.status === "rolled_back") output.status = "rolled_back";
+    if (typeof data.watching === "boolean") output.watching = data.watching;
+    if (data.state === "open" || data.state === "closed" || data.state === "merged") {
+      output.state = data.state;
+    }
     const htmlRender = readHtmlRenderReference(data.htmlRender);
     if (htmlRender !== undefined) output.htmlRender = htmlRender;
     const mcpApp = readMcpAppReference(data[MCP_APP_OUTPUT_KEY]);

@@ -12,8 +12,12 @@ import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
+import * as MonitorDelivery from "../monitors/MonitorDelivery.ts";
+import * as MonitorService from "../monitors/MonitorService.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import { THREAD_SEND_COMPLETION_MESSAGE_ID_PREFIX } from "./NotificationMailbox.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -30,6 +34,7 @@ import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 const lead = ThreadId.make("thread:lead");
 
 interface Lead {
+  readonly engine: Orchestrator.OrchestratorV2["Service"];
   /** The next thing the model gets. */
   readonly next: Effect.Effect<Pick<LeadInput, "kind" | "text">>;
   /** What the model got that `next` has not returned. */
@@ -158,6 +163,7 @@ const withLead = (
       const projection = orchestrator.getThreadProjection(lead).pipe(Effect.orDie);
       const runs = Effect.map(projection, (chat) => chat.runs);
       yield* body({
+        engine: orchestrator,
         next: Queue.take(inputs).pipe(Effect.map(({ kind, text }) => ({ kind, text }))),
         rest: Queue.clear(inputs),
         live: Queue.offer(lives, undefined).pipe(Effect.asVoid),
@@ -587,4 +593,85 @@ it.live(
           }),
       );
     }).pipe(Effect.updateService(Clock.Clock, scaledClock)),
+);
+
+it.effect("one lead wake per group of monitor and subagent results on a quiet day", () =>
+  withLead("mixed-day", {}, (chat) =>
+    Effect.gen(function* () {
+      const events = yield* Queue.unbounded<MonitorService.MonitorEvent>();
+      const processed = yield* Queue.unbounded<void>();
+      const delivered: string[] = [];
+      const monitors = Layer.mock(MonitorService.MonitorService)({
+        events: Stream.fromQueue(events),
+        canDeliver: ({ generation }) => generation === 0,
+        hasOpenWork: () => true,
+        ownsCwd: () => false,
+        recover: () => Effect.void,
+        acknowledge: (event) =>
+          event.generation === 0
+            ? Effect.sync(() => void delivered.push(event.monitorId))
+            : Queue.offer(processed, undefined).pipe(Effect.asVoid),
+      });
+      const monitorEnds = (id: string) =>
+        Effect.gen(function* () {
+          // A discarded event behind the exit tells us delivery has handled it before time moves.
+          for (const generation of [0, 1])
+            yield* Queue.offer(events, {
+              monitorId: id,
+              threadId: lead,
+              sequence: 1,
+              generation,
+              text: id,
+              notification: { source: { kind: "monitor" }, outcome: "completed", summary: id },
+            });
+          yield* Queue.take(processed);
+        });
+      yield* Effect.gen(function* () {
+        // Run the full day for a lead trace. Two waves cover the same decisions in CI.
+        const groups = process.env.LEAD_TRACE_OUT === undefined ? 2 : 10;
+        const names = Array.from({ length: 4 * groups }, (_, i) => `task[${i}]`);
+        yield* chat.say("Start.");
+        yield* chat.next;
+        yield* chat.live;
+        yield* chat.awaitRuns(1, "running");
+        for (const name of names) yield* chat.delegate(name);
+        yield* chat.end;
+        yield* chat.awaitRuns(1, "waiting");
+        for (let wave = 0; wave < groups; wave++) {
+          // A quick lead could otherwise finish answering the monitor before these four report.
+          const id = `monitor[${wave}]`;
+          yield* monitorEnds(id);
+          yield* TestClock.adjust("1 second");
+          assert.notInclude(delivered, id);
+          const batch = names.slice(wave * 4, wave * 4 + 4);
+          for (const name of batch) yield* chat.subagentReports(name);
+          yield* TestClock.adjust("1 second");
+          const first = yield* chat.next;
+          assert.equal(first.kind, "turn");
+          yield* chat.live;
+          const second = yield* chat.next;
+          assert.equal(second.kind, "steer");
+          const text = first.text + "\n" + second.text;
+          for (const expected of [id, ...batch.map((name) => `Report of ${name}`)]) {
+            assert.equal(text.split(expected).length - 1, 1, expected);
+          }
+          yield* chat.end;
+          if (wave + 1 === groups) yield* chat.awaitRuns(1, "completed");
+          else yield* chat.awaitRuns(wave + 2, "waiting");
+          yield* chat.drain;
+          // Cross the old deadline too. Nothing may wake the lead a second time.
+          yield* TestClock.adjust("20 seconds");
+          assert.isEmpty(yield* chat.rest);
+        }
+        assert.equal(delivered.length, groups);
+      }).pipe(
+        Effect.provide(
+          MonitorDelivery.layer.pipe(
+            Layer.provide(monitors),
+            Layer.provide(Layer.succeed(Orchestrator.OrchestratorV2, chat.engine)),
+          ),
+        ),
+      );
+    }),
+  ),
 );

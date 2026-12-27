@@ -34,6 +34,7 @@ import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 
 const driver = ProviderDriverKind.make("codex");
 const providerInstanceId = ProviderInstanceId.make("codex-restart-test");
@@ -1143,6 +1144,7 @@ it.live.each(["active", "idle", "selection-command", "pooled", "separate-home"] 
           nativeId: string | null | undefined;
         }> = [];
         const messages: string[] = [];
+        const leftBy: string[] = [];
         const capabilities = mode === "pooled" ? pooledCapabilities : exclusiveCapabilities;
         const adapters = [providerInstanceId, targetId].map((instanceId) => {
           const base = makeRestartAdapter(state, capabilities, instanceId);
@@ -1152,6 +1154,7 @@ it.live.each(["active", "idle", "selection-command", "pooled", "separate-home"] 
               base.openSession(input).pipe(
                 Effect.map((session) => ({
                   ...session,
+                  scopeUnit: Effect.succeed(`t3code-${instanceId}.scope`),
                   resumeThread: (input) =>
                     Effect.gen(function* () {
                       resumes.push({
@@ -1292,7 +1295,16 @@ it.live.each(["active", "idle", "selection-command", "pooled", "separate-home"] 
           assert.equal(returnedThread.providerInstanceId, providerInstanceId);
           assert.isEmpty(third.contextHandoffs);
           assert.deepEqual(messages, ["first", "second", "third"]);
-        }).pipe(Effect.provide(ProviderReplayHarness.layerWithRegistry({ name }, layerRegistry)));
+          if (mode === "idle" || mode === "selection-command")
+            assert.deepEqual(leftBy, [providerInstanceId, targetId]);
+          if (mode === "pooled") assert.isEmpty(leftBy);
+        }).pipe(
+          Effect.provide(ProviderReplayHarness.layerWithRegistry({ name }, layerRegistry)),
+          Effect.provideService(AgentScope, {
+            ...AgentScope.defaultValue(),
+            handOver: ({ instanceId }) => Effect.sync(() => void leftBy.push(instanceId)),
+          }),
+        );
       }),
     ),
 );

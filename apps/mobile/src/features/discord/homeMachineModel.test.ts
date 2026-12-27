@@ -3,6 +3,7 @@ import { MessageId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import { EnvironmentId, ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
 import { makeThreadShellFixture } from "../../test-fixtures";
+import { threadHasUnseenCompletion } from "../../lib/thread-summaries";
 import {
   homeMachineSummaries,
   visibleHomeMachine,
@@ -31,6 +32,28 @@ describe("Home machine filter", () => {
     expect(
       homeMachineSummaries([...threads, makeThreadShellFixture({ environmentId: remote })]).size,
     ).toBe(2);
+  });
+
+  it("leaves out settled and snoozed chats until they wake, as the Mac window does", () => {
+    const asks = { environmentId: machine, hasPendingApprovals: true } as const;
+    const needsYou = (thread: Partial<Parameters<typeof makeThreadShellFixture>[0]>) =>
+      homeMachineSummaries([makeThreadShellFixture({ ...asks, ...thread })]).get(machine)?.needsYou;
+    expect(needsYou({})).toBe(1);
+    expect(needsYou({ hasPendingApprovals: false, settledOverride: "settled" })).toBe(0);
+    expect(
+      needsYou({
+        hasPendingApprovals: false,
+        hasActionableProposedPlan: true,
+        snoozedUntil: "2099-01-01T00:00:00Z",
+      }),
+    ).toBe(0);
+    expect(
+      needsYou({
+        hasPendingApprovals: false,
+        hasActionableProposedPlan: true,
+        snoozedUntil: "2020-01-01T00:00:00Z",
+      }),
+    ).toBe(1);
   });
 
   it("counts chats needing you per machine and falls back to All for a removed selection", () => {
@@ -80,6 +103,27 @@ describe("Home machine filter", () => {
     expect(threadNeedsYou(failed(null), now)).toBe(false);
     expect(threadNeedsYou(failed(null), Date.parse("2026-10-25T13:00:00.000Z"))).toBe(true);
   });
+});
+
+it("keeps a settled chat quiet in the row and machine summary until a request arrives", () => {
+  const done = makeThreadShellFixture({
+    environmentId: machine,
+    settledOverride: "settled",
+    lastVisitedAt: "2026-10-25T11:59:00Z",
+    latestRun: {
+      runId: RunId.make("run"),
+      status: "completed",
+      requestedAt: null,
+      startedAt: null,
+      completedAt: "2026-10-25T12:00:00Z",
+      assistantMessageId: null,
+    },
+  });
+  expect.soft(threadHasUnseenCompletion(done)).toBe(false);
+  expect.soft(homeMachineSummaries([done]).get(machine)?.unread).toBe(false);
+  const asking = { ...done, hasPendingUserInput: true };
+  expect(threadHasUnseenCompletion(asking)).toBe(true);
+  expect(homeMachineSummaries([asking]).get(machine)).toEqual({ needsYou: 1, unread: true });
 });
 
 it("marks agent output during a running turn as unread, without marking the user's prompt", () => {

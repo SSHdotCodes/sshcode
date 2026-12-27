@@ -1,13 +1,23 @@
 // @vitest-environment jsdom
+import { useSortable } from "@dnd-kit/sortable";
 import { RegistryContext } from "@effect/atom-react";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
-import type { Atom } from "effect/reactivity";
+import { EnvironmentId, ProjectId, ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
+import { AsyncResult, type Atom } from "effect/reactivity";
+import * as Cause from "effect/Cause";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { __setClientSettingsForTests, persistClientSettingsPatch } from "../hooks/useSettings";
 import { useThreadSelectionStore } from "../threadSelectionStore";
+import { settleAndAdvance } from "../settleAndAdvance";
 import { makeThreadFixture, type ThreadFixtureOverrides } from "../test-fixtures";
+
+vi.mock("@dnd-kit/sortable", async (load) => {
+  const sortable = await load<typeof import("@dnd-kit/sortable")>();
+  return { ...sortable, useSortable: vi.fn(sortable.useSortable) };
+});
 
 const world = vi.hoisted(() => {
   const listeners = new Set<() => void>();
@@ -15,10 +25,19 @@ const world = vi.hoisted(() => {
     threads: [] as readonly unknown[],
     params: {} as Record<string, string>,
     pathname: "/",
+    locationKey: undefined as string | undefined,
+    pendingKey: undefined as string | undefined,
     menu: vi.fn(async (_items: readonly unknown[]): Promise<string | null> => null),
     confirm: vi.fn(async () => true),
     command: vi.fn(async (_input: unknown): Promise<unknown> => ({ _tag: "Success" })),
-    settle: vi.fn(async (_ref: unknown) => ({ _tag: "Success" as const, value: undefined })),
+    settle: vi.fn(
+      async (
+        _ref: unknown,
+      ): Promise<{ _tag: "Success"; value: undefined } | AsyncResult.Failure<never, Error>> => ({
+        _tag: "Success",
+        value: undefined,
+      }),
+    ),
     remove: vi.fn(async (_ref: unknown) => ({ _tag: "Success" as const, value: undefined })),
   };
   return {
@@ -56,9 +75,28 @@ vi.mock("@tanstack/react-router", async (original) => {
     Link: () => null,
     useRouter: () => router,
     useNavigate: () => router.navigate,
-    useLocation: ({ select }: { select: (location: { pathname: string }) => unknown }) => {
+    useLocation: ({
+      select,
+    }: {
+      select: (location: { pathname: string; state: { __TSR_key: string } }) => unknown;
+    }) => {
       const pathname = useSyncExternalStore(subscribe, () => world.state.pathname);
-      return select({ pathname });
+      const key = useSyncExternalStore(
+        subscribe,
+        () => world.state.pendingKey ?? world.state.locationKey ?? world.state.pathname,
+      );
+      return select({ pathname, state: { __TSR_key: key } });
+    },
+    useRouterState: ({
+      select,
+    }: {
+      select: (state: { resolvedLocation: { state: { __TSR_key: string } } }) => unknown;
+    }) => {
+      const key = useSyncExternalStore(
+        subscribe,
+        () => world.state.locationKey ?? world.state.pathname,
+      );
+      return select({ resolvedLocation: { state: { __TSR_key: key } } });
     },
     useParams: ({ select }: { select: (params: Record<string, string>) => unknown }) => {
       const params = useSyncExternalStore(subscribe, () => world.state.params);
@@ -71,6 +109,7 @@ vi.mock("../state/entities", async (original) => {
   return {
     ...(await original<object>()),
     useProjects: () => PROJECTS,
+    useTopLevelThreadShells: () => world.state.threads,
     useAttentionThreadShells: () =>
       useSyncExternalStore(
         (listener) => {
@@ -115,6 +154,7 @@ vi.mock("../state/server", async (original) => {
     threadSettlement: true,
     threadSnooze: true,
     threadPinning: true,
+    threadPullRequests: true,
     threadPinReorder: true,
     threadActiveReorder: true,
     chatTabs: true,
@@ -128,7 +168,13 @@ vi.mock("../state/server", async (original) => {
     // Cmd+1 to 9 as in the desktop app, whose condition a test page cannot meet.
     primaryServerKeybindingsAtom: Atom.make(
       DEFAULT_RESOLVED_KEYBINDINGS.flatMap(({ command, shortcut }) =>
-        command.startsWith("thread.jump.") ? [{ command, shortcut }] : [],
+        command.startsWith("thread.jump.") ||
+        command === "thread.next" ||
+        command === "thread.previous" ||
+        command === "thread.nextUnread" ||
+        command === "thread.previousUnread"
+          ? [{ command, shortcut }]
+          : [],
       ),
     ),
   };
@@ -238,7 +284,7 @@ const { default: Sidebar } = await import("./Sidebar");
 const { THREAD_JUMP_HINT_SHOW_DELAY_MS } = await import("./Sidebar.logic");
 const { SidebarProvider } = await import("./ui/sidebar");
 const { appAtomRegistry } = await import("../rpc/atomRegistry");
-const { environmentServerConfigsAtom } = await import("../state/server");
+const { chatListTabsEnabledAtom, environmentServerConfigsAtom } = await import("../state/server");
 const { DraftId, useComposerDraftStore } = await import("../composerDraftStore");
 const { setUiModePreference } = await import("../hooks/useTheme");
 
@@ -307,6 +353,8 @@ beforeEach(() => {
     threads: [],
     params: {},
     pathname: "/",
+    locationKey: undefined,
+    pendingKey: undefined,
     menu: vi.fn(async () => null),
     confirm: vi.fn(async () => true),
     command: vi.fn(async () => ({ _tag: "Success" })),
@@ -381,6 +429,70 @@ const highlighted = () =>
     ?.closest("[data-thread-item]")
     ?.getAttribute("data-thread-item");
 
+it("moves the current chat marker without recomputing drag positions for unrelated chats", async () => {
+  vi.mocked(useSortable).mockClear();
+  world.set({ threads: [chat("one"), chat("two"), chat("other")] });
+  await mount();
+  await open("mac", "one");
+  const active = (id: string) => rowOf(id).matches("[data-selected=true], [aria-current]");
+  expect(active("mac:one")).toBe(true);
+  const positions = vi.mocked(useSortable);
+  expect(positions.mock.calls.some(([item]) => item.id === "mac:other")).toBe(true);
+  positions.mockClear();
+  await open("mac", "two");
+  expect(active("mac:two")).toBe(true);
+  expect(active("mac:one")).toBe(false);
+  expect(positions.mock.calls.some(([item]) => item.id === "mac:other")).toBe(false);
+});
+
+it("shows the first saved chats without clipping them, then animates new arrivals", async () => {
+  const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(52);
+  const animated: Element[] = [];
+  const previous = HTMLElement.prototype.animate;
+  HTMLElement.prototype.animate = function () {
+    if (this.hasAttribute("data-thread-item")) animated.push(this);
+    const animation = new EventTarget() as Animation;
+    animation.cancel = vi.fn();
+    return animation;
+  };
+  try {
+    await mount();
+    const saved = [chat("one"), chat("two")];
+    await update({ threads: saved });
+    expect(rows()).toHaveLength(2);
+    expect(animated).toHaveLength(0);
+    await update({ threads: [...saved, chat("new")] });
+    expect(animated).toContain(rowOf("mac:new").closest("li"));
+  } finally {
+    height.mockRestore();
+    HTMLElement.prototype.animate = previous;
+  }
+});
+
+it("finds a local folder's chats by the project name shown in the sidebar", async () => {
+  const local = chat("one");
+  const remote = chat("other", { environmentId: TOWER });
+  PROJECTS.push({
+    id: local.projectId,
+    environmentId: local.environmentId,
+    title: "Greenhouse",
+    workspaceRoot: "/projects/seedlings",
+    repositoryIdentity: null,
+    scripts: [],
+    defaultModelSelection: null,
+    createdAt: local.createdAt,
+    updatedAt: local.updatedAt,
+  });
+  try {
+    world.set({ threads: [local, remote] });
+    await mount();
+    await search("Greenhouse");
+    expect(rows()).toEqual(["mac:one"]);
+  } finally {
+    PROJECTS.pop();
+  }
+});
+
 it("opens the chat menu on a found chat the list keeps folded away", async () => {
   world.set({ threads: [chat("one"), chat("old", settled)] });
   await mount();
@@ -390,6 +502,56 @@ it("opens the chat menu on a found chat the list keeps folded away", async () =>
   await search("Chat old");
   await rightClick("mac:old");
   expect(world.state.menu).toHaveBeenCalledTimes(2);
+});
+
+it("keeps Mark unread available for a request but explains the restriction on the settled shelf", async () => {
+  world.set({
+    threads: [chat("done", settled), chat("live", { ...settled, hasPendingApprovals: true })],
+  });
+  await mount();
+  await search("Chat");
+  await rightClick("mac:done");
+  expect(world.state.menu.mock.calls[0]![0]).toContainEqual(
+    expect.objectContaining({
+      id: "mark-unread",
+      disabled: true,
+      sublabel: expect.stringMatching(/un-settle/i),
+    }),
+  );
+  await rightClick("mac:live");
+  expect(world.state.menu.mock.calls[1]![0]).toContainEqual(
+    expect.objectContaining({ id: "unsettle" }),
+  );
+  expect(world.state.menu.mock.calls[1]![0]).toContainEqual(
+    expect.objectContaining({ id: "mark-unread" }),
+  );
+  expect(world.state.menu.mock.calls[1]![0]).not.toContainEqual(
+    expect.objectContaining({ id: "mark-unread", disabled: true }),
+  );
+});
+
+it("keeps Mark unread disabled when a quiet settled chat is snoozed", async () => {
+  world.set({
+    threads: [chat("asleep", { ...settled, snoozedUntil: "2999-01-02T00:00:00.000Z" })],
+  });
+  await mount();
+  await search("Chat asleep");
+  await rightClick("mac:asleep");
+  expect(world.state.menu.mock.lastCall![0]).toContainEqual(
+    expect.objectContaining({
+      id: "mark-unread",
+      disabled: true,
+      sublabel: expect.stringMatching(/un-settle/i),
+    }),
+  );
+});
+
+it("offers to un-settle a settled chat that still works, not to settle it again", async () => {
+  world.set({ threads: [chat("live", { ...settled, hasPendingApprovals: true })] });
+  await mount();
+  const row = document.querySelector('[data-thread-key="mac:live"]') ?? document.body;
+  expect(row.querySelector('[aria-label="Settle chat"]')).toBeNull();
+  expect(row.querySelector('[aria-label="Un-settle chat"]')).not.toBeNull();
 });
 
 it("offers an archived result neither settling nor archiving", async () => {
@@ -643,6 +805,40 @@ it("leaves the list where it is when the pointer crosses its results", async () 
   expect(scroll).not.toHaveBeenCalled();
 });
 
+it("updates the collapsed unread badge between minute ticks with the list unmounted", async () => {
+  const { SidebarAttentionSource } = await import("./Sidebar.attentionSource");
+  const { sidebarAttentionCountsAtom } = await import("./Sidebar.attention");
+  vi.useFakeTimers({ now: Date.parse("2026-01-02T00:10:20.000Z") });
+  const sleeping = chat("asleep", {
+    snoozedUntil: "2026-01-02T00:10:30.000Z",
+    lastVisitedAt: "2026-01-02T00:00:00.000Z",
+    latestRun: {
+      runId: RunId.make("run"),
+      status: "completed",
+      requestedAt: null,
+      startedAt: null,
+      completedAt: "2026-01-02T00:01:00.000Z",
+      assistantMessageId: null,
+    },
+  });
+  world.set({
+    threads: [sleeping, { ...asking("b", 10), snoozedUntil: "2026-01-02T00:10:35.000Z" }],
+  });
+  await act(async () =>
+    root.render(
+      <RegistryContext.Provider value={appAtomRegistry}>
+        <SidebarAttentionSource />
+      </RegistryContext.Provider>,
+    ),
+  );
+  const counts = () => appAtomRegistry.get(sidebarAttentionCountsAtom);
+  expect(counts()).toEqual({ unread: 0, needsYou: 0 });
+  await act(async () => vi.advanceTimersByTimeAsync(10_100));
+  expect(counts()).toEqual({ unread: 1, needsYou: 0 });
+  await act(async () => vi.advanceTimersByTimeAsync(5_000));
+  expect(counts()).toEqual({ unread: 1, needsYou: 1 });
+});
+
 it("counts a chat the moment its snooze ends, as its row shows", async () => {
   vi.useFakeTimers({ now: Date.parse("2026-01-02T00:10:20.000Z") });
   world.set({
@@ -720,6 +916,122 @@ it("keeps a renamed tab's chats on screen until its computer has the new name", 
   expect(localStorage.getItem("t3code:sidebar-chat-tab:v1")).toBe('"office"');
 });
 
+const tabNameField = () =>
+  container.querySelector<HTMLInputElement>('input[aria-label="Tab name"]');
+const tabMenuLabels = () => {
+  const items = vi.mocked(world.state.menu).mock.lastCall![0] as ReadonlyArray<{
+    id: string;
+    children?: ReadonlyArray<{ label: string }>;
+  }>;
+  return items.find((item) => item.id === "chat-tab:menu")?.children?.map(({ label }) => label);
+};
+
+it.each(["default", "discord"] as const)(
+  "hides name editing in %s menus while recording and ignores late choices",
+  async (mode) => {
+    setUiModePreference(mode);
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+    try {
+      let resolve = (_value: string) => {};
+      world.set({
+        threads: [inTab(chat("one"), "Payroll")],
+        menu: vi.fn(() => new Promise<string>((done) => (resolve = done))),
+      });
+      localStorage.setItem("t3code:sidebar-chat-tab:v1", JSON.stringify("payroll"));
+      await mount();
+      const menu = () =>
+        act(async () => {
+          const tab = container.querySelector(
+            mode === "discord" ? '[data-server="payroll"]' : '[data-chat-tab-key="payroll"]',
+          )!;
+          tab.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+        });
+      const labels = () =>
+        world.state.menu.mock.lastCall![0].map((item) => (item as { label: string }).label);
+      const choice = mode === "discord" ? "chat-tab:server-settings" : "chat-tab:rename";
+      await menu();
+      expect(labels()).toContain(mode === "discord" ? "Server settings" : "Rename tab");
+      await act(async () => {
+        await persistClientSettingsPatch({ screenRecordingPrivacy: true });
+      });
+      await act(async () => resolve(choice));
+      expect(document.body.textContent).not.toContain("Payroll");
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      await menu();
+      expect(labels()).not.toContain("Rename tab");
+      expect(labels()).not.toContain("Rename server");
+      expect(labels()).not.toContain("Server settings");
+      await act(async () => resolve(choice));
+      if (mode === "discord") {
+        await click(container.querySelector(".dc-machine-header")!);
+        expect(document.body.textContent).toContain("Manage computers");
+        expect(document.body.textContent).not.toContain("Server settings");
+      }
+      await act(async () => {
+        await persistClientSettingsPatch({ screenRecordingPrivacy: false });
+      });
+      expect(tabNameField()).toBeNull();
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+    } finally {
+      __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+    }
+  },
+);
+
+it("never shows a chat's title in the new tab's name while names are hidden", async () => {
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: true });
+  try {
+    world.set({
+      threads: [chat("one"), inTab(chat("two"), "Payroll")],
+      menu: vi.fn(async () => "chat-tab:new"),
+    });
+    await mount();
+    await rightClick("mac:one");
+    expect(tabNameField()!.value).toBe("New tab");
+    expect(tabMenuLabels()).toEqual([expect.stringMatching(/^Tab /), "New tab…"]);
+  } finally {
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+  }
+});
+
+it("takes a suggested tab name off the screen the moment names are hidden", async () => {
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+  try {
+    world.set({ threads: [chat("one")], menu: vi.fn(async () => "chat-tab:new") });
+    await mount();
+    await rightClick("mac:one");
+    expect(tabNameField()!.value).toBe("Chat one");
+    await act(async () => {
+      await persistClientSettingsPatch({ screenRecordingPrivacy: true });
+    });
+    expect(tabNameField()).toBeNull();
+    // Nothing was named yet, so nothing is saved, also not once names are shown again.
+    await act(async () => {
+      await persistClientSettingsPatch({ screenRecordingPrivacy: false });
+    });
+    expect(tabNameField()).toBeNull();
+    expect(world.state.command).not.toHaveBeenCalled();
+  } finally {
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+  }
+});
+
+it("offers no new tab while the chat list has no tabs, but still moves into the ones there are", async () => {
+  const preference = chatListTabsEnabledAtom as Atom.Writable<boolean | null>;
+  appAtomRegistry.set(preference, false);
+  try {
+    world.set({ threads: [chat("one"), inTab(chat("two"), "Work")] });
+    await mount();
+    await rightClick("mac:one");
+    expect(tabMenuLabels()).toEqual(["Work"]);
+    await update({ threads: [chat("one")] });
+    await rightClick("mac:one");
+    expect(tabMenuLabels()).toBeUndefined();
+  } finally {
+    appAtomRegistry.set(preference, true);
+  }
+});
+
 it("redraws only the changed chat's row, in the list and in a filter", async () => {
   const chats = [asking("a", 40), asking("b", 30), asking("c", 20)];
   world.set({ threads: chats });
@@ -775,6 +1087,14 @@ it("draws no row again when a computer sends new limits, health or settings", as
   }
 });
 
+it("says why a chat with a plan appears in Needs you", async () => {
+  world.set({ threads: [chat("review", { hasActionableProposedPlan: true })] });
+  await mount();
+  await click(button("Needs you")!);
+  expect(rows()).toEqual(["mac:review"]);
+  expect(container.querySelector("[data-thread-item]")?.textContent).toContain("Plan ready");
+});
+
 it("never hides a chat that asks or works under Show more", async () => {
   const chats = Array.from({ length: 34 }, (_, index) => asking(`c${index}`, 59 - index));
   world.set({
@@ -801,6 +1121,44 @@ it("keeps the row of the open chat past the settled chats Discord mode shows", a
   await open("mac", missing.slice(4));
   expect(rows()).toContain(missing);
   expect(button("Show more settled chats")).toBeDefined();
+});
+
+it("marks other tabs for ready plans and unseen failures, then clears a failure read elsewhere", async () => {
+  const plan = inTab(chat("draft", { hasActionableProposedPlan: true }), "Docs");
+  const failed = inTab(
+    chat("build", {
+      runtime: {
+        status: "failed",
+        activeRunId: null,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerName: null,
+        lastError: "Stopped",
+        updatedAt: "2026-01-02T00:11:00.000Z",
+      },
+      updatedAt: "2026-01-02T00:11:00.000Z",
+      lastVisitedAt: "2026-01-02T00:10:00.000Z",
+    }),
+    "Build",
+  );
+  world.set({ threads: [plan, failed] });
+  await mount();
+  const marked = (name: string) =>
+    chatTab(name).querySelector('[aria-label="A chat needs you"]') !== null;
+  expect([marked("Docs"), marked("Build")]).toEqual([true, true]);
+  await update({ threads: [plan, { ...failed, lastVisitedAt: failed.updatedAt }] });
+  expect([marked("Docs"), marked("Build")]).toEqual([true, false]);
+});
+
+it("keeps a sleeping chat from marking a tab as needing you", async () => {
+  vi.useFakeTimers({ now: Date.parse("2026-01-02T00:10:20.000Z") });
+  world.set({
+    threads: [inTab({ ...asking("a", 10), snoozedUntil: "2026-01-02T00:10:30.000Z" }, "Build")],
+  });
+  await mount();
+  const mark = () => chatTab("Build").querySelector('[aria-label="A chat needs you"]');
+  expect(mark()).toBeNull();
+  await act(async () => vi.advanceTimersByTimeAsync(10_100));
+  expect(mark()).not.toBeNull();
 });
 
 it("keeps the rows still under the pointer in a tab picked while it was there", async () => {
@@ -887,6 +1245,57 @@ it("keeps the row of the open chat in a collapsed group of Discord mode", async 
   expect(rows()).toEqual(["tower:far"]);
 });
 
+it.each(["click", "Enter"])(
+  "keeps typing and plain paste between a row %s and its composer taking focus",
+  async (action) => {
+    world.set({ threads: [chat("one"), chat("next")] });
+    await mount();
+    await open("mac", "one");
+    const row = rowOf("mac:next");
+    const draft = { environmentId: MAC, threadId: ThreadId.make("next") };
+    const store = useComposerDraftStore.getState();
+    const key = (value: string) =>
+      row.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: value,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    await act(async () => {
+      store.setPrompt(draft, "Keep ");
+      row.focus();
+      key("a"); // Just tabbing through the list.
+    });
+    if (action === "click") await click(row);
+    else
+      await act(async () => {
+        key(action);
+      });
+    await act(async () => {
+      key("i");
+      key("t");
+      key(" ");
+      row.dispatchEvent(
+        Object.assign(new Event("paste", { bubbles: true, cancelable: true }), {
+          clipboardData: {
+            files: [],
+            getData: (type: string) => (type === "text/plain" ? "here" : ""),
+          },
+        }),
+      );
+      row.blur();
+      row.focus();
+      key("z");
+    });
+    expect(store.getComposerDraft(draft)?.prompt).toBe("Keep it here");
+    expect(
+      store.getComposerDraft({ environmentId: MAC, threadId: ThreadId.make("one") }),
+    ).toBeNull();
+    await act(async () => store.clearComposerContent(draft));
+  },
+);
+
 it("discards one draft on a double click, not the one that moves up", async () => {
   const session = (threadId: string, hour: number) => ({
     environmentId: MAC,
@@ -926,6 +1335,17 @@ it("keeps the picked tab at a start where the open chat's computer answers last"
   expect(rows().toSorted()).toEqual(["mac:one", "tower:far"]);
 });
 
+it("returns focus to the open chat row when the focused row leaves the list", async () => {
+  const one = chat("one");
+  world.set({ threads: [one, chat("other")] });
+  await mount();
+  await open("mac", "one");
+  rowOf("mac:other").focus();
+  await update({ threads: [one, chat("other", settled)] });
+  expect(rowOf("mac:other")).toBeNull();
+  expect(document.activeElement).toBe(rowOf("mac:one"));
+});
+
 it("settles one chat on a double click, not the one that moves under the pointer", async () => {
   world.set({ threads: [chat("one"), chat("two"), chat("three")] });
   await mount();
@@ -955,6 +1375,49 @@ it("renames on a double click only the chat both clicks were on", async () => {
   await click(rowOf("mac:two"), { detail: 2 });
   await doubleClick(rowOf("mac:two"));
   expect(field()?.value).toBe("Chat two");
+});
+
+it("stays on a chat refused before the row moves, and ignores a later shelf change", async () => {
+  world.state.settle.mockImplementationOnce(async () =>
+    AsyncResult.failure(Cause.fail(new Error("Busy"))),
+  );
+  world.set({ threads: [chat("a"), chat("b")] });
+  await mount();
+  await open("mac", "a");
+  await click(rowOf("mac:a").querySelector('[aria-label="Settle chat"]')!);
+  expect(world.state.params.threadId).toBe("a");
+  await update({ threads: [chat("a", settled), chat("b")] });
+  expect(world.state.params.threadId).toBe("a");
+});
+
+it("opens the next chat as each of five rows moves, before any computer replies", async () => {
+  const ids = ["a", "b", "c", "d", "e", "f"];
+  const replies: Array<() => void> = [];
+  const settle = vi.fn(
+    () =>
+      new Promise<{ _tag: "Success"; value: undefined }>((resolve) =>
+        replies.push(() => resolve({ _tag: "Success", value: undefined })),
+      ),
+  );
+  const threads = (count: number) =>
+    ids.map((id, index) =>
+      chat(id, {
+        latestUserMessageAt: `2026-01-02T00:${50 - index}:00.000Z`,
+        ...(index < count ? settled : {}),
+      }),
+    );
+  world.set({ threads: threads(0), settle });
+  await mount();
+  await open("mac", "a");
+  for (let i = 0; i < 5; i++) {
+    await click(rowOf(`mac:${ids[i]}`).querySelector('[aria-label="Settle chat"]')!);
+    await update({ threads: threads(i + 1) });
+    expect(world.state.params.threadId).toBe(ids[i + 1]);
+  }
+  expect(settle).toHaveBeenCalledTimes(5);
+  await open("mac", "a");
+  for (const reply of replies.toReversed()) await act(async () => reply());
+  expect(world.state.params.threadId).toBe("a");
 });
 
 it("goes on to a chat that stays when two are settled in a row on a slow line", async () => {
@@ -999,4 +1462,394 @@ it("keeps the boxes still under the pointer too", async () => {
   expect(rows()).toEqual(["mac:a", "mac:b", "mac:c"]);
   await hover("pointerout");
   expect(rows()).toEqual(["mac:c", "mac:a", "mac:b"]);
+});
+
+const unread = (id: string, minute: number) =>
+  chat(id, {
+    latestUserMessageAt: `2026-01-02T00:${minute}:00.000Z`,
+    lastVisitedAt: "2026-01-02T00:00:00.000Z",
+    latestRun: {
+      runId: RunId.make(`run:${id}`),
+      status: "completed",
+      requestedAt: null,
+      startedAt: null,
+      completedAt: `2026-01-02T00:${minute}:00.000Z`,
+      assistantMessageId: null,
+    },
+  });
+const settleOpen = (id: string) =>
+  act(async () => {
+    expect(settleAndAdvance({ environmentId: MAC, threadId: ThreadId.make(id) })).toBe(true);
+  });
+
+it("reveals an external chat outside the current filter, including a late shell", async () => {
+  world.set({ threads: [chat("one")] });
+  await mount();
+  await open("mac", "one");
+  await click(button("Needs you")!);
+  expect(rows()).toEqual([]);
+  await open("tower", "late");
+  await update({ threads: [chat("one"), chat("late", { environmentId: TOWER, ...settled })] });
+  expect(button("All")!.getAttribute("aria-pressed")).toBe("true");
+  expect(rowOf("tower:late").hasAttribute("aria-current")).toBe(true);
+  await search("late");
+  await open("mac", "one");
+  expect(container.querySelector<HTMLInputElement>('[aria-label="Search chats"]')!.value).toBe("");
+  expect(rows()).toContain("mac:one");
+});
+
+it("waits for the matching route when the URL changes before the open chat", async () => {
+  world.set({ threads: [chat("current"), unread("target", 40)] });
+  await mount();
+  await open("mac", "current");
+  await click(button("Unread")!);
+  await update({ pendingKey: "opening", locationKey: "/mac/current" });
+  expect(button("Unread")!.getAttribute("aria-pressed")).toBe("true");
+  await open("mac", "target");
+  await update({ pendingKey: undefined, locationKey: "opening" });
+  expect(rows()).toEqual(["mac:target"]);
+});
+
+it("reveals the current chat when picked again in the palette after filtering it out", async () => {
+  world.set({ threads: [chat("current")] });
+  await mount();
+  await open("mac", "current");
+  await click(button("Needs you")!);
+  expect(rows()).toEqual([]);
+  await update({ locationKey: "new-visit" });
+  expect(rows()).toEqual(["mac:current"]);
+});
+
+it("reveals a matching external chat past the first page and keeps its filter", async () => {
+  const chats = Array.from({ length: 40 }, (_, i) => asking(`n${i}`, 59 - i));
+  world.set({ threads: chats });
+  await mount();
+  await click(button("Needs you")!);
+  expect(rows()).not.toContain("mac:n39");
+  await open("mac", "n39");
+  expect(button("Needs you")!.getAttribute("aria-pressed")).toBe("true");
+  expect(highlighted()).toBe("mac:n39");
+  expect(rows()).toContain("mac:n39");
+});
+
+const nextChat = (attention = false) =>
+  act(async () => {
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        ...(attention
+          ? { key: "ArrowDown", code: "ArrowDown", altKey: true }
+          : { key: "]", code: "BracketRight", ...MOD }),
+        shiftKey: true,
+        cancelable: true,
+      }),
+    );
+  });
+
+it.each([false, true])(
+  "traverses the results in order with Next chat (attention %s)",
+  async (attention) => {
+    const chats = [asking("a", 40), unread("hidden", 30), asking("b", 20)].map((thread, index) => ({
+      ...thread,
+      pinnedAt: thread.createdAt,
+      pinOrderKey: `a${index}`,
+    }));
+    world.set({ threads: chats });
+    await mount();
+    await click(button("Needs you")!);
+    await click(rowOf("mac:a"));
+    await nextChat(attention);
+    expect(world.state.params.threadId).toBe("b");
+    expect(button("Needs you")!.getAttribute("aria-pressed")).toBe("true");
+  },
+);
+
+it("clears an empty filter when Next chat opens a chat it hides", async () => {
+  world.set({
+    threads: [chat("a", { latestUserMessageAt: "2026-01-02T00:40:00.000Z" }), chat("b")],
+  });
+  await mount();
+  await open("mac", "a");
+  await click(button("Needs you")!);
+  await nextChat();
+  expect(world.state.params.threadId).toBe("b");
+  expect(rows()).toContain("mac:b");
+  expect(button("All")!.getAttribute("aria-pressed")).toBe("true");
+});
+
+it("settles from the opened unread result's position after the read mark arrives", async () => {
+  const chats = [unread("earlier", 50), unread("a", 40), chat("hidden"), unread("c", 20)].map(
+    (thread, index) => ({ ...thread, pinnedAt: thread.createdAt, pinOrderKey: `a${index}` }),
+  );
+  world.set({
+    threads: chats,
+    settle: vi.fn(async () => {
+      world.set({
+        threads: chats.map((thread) =>
+          thread.id === "a" ? { ...thread, ...settled, pinnedAt: null } : thread,
+        ),
+      });
+      return { _tag: "Success" as const, value: undefined };
+    }),
+  });
+  await mount();
+  await click(button("Unread")!);
+  expect(rows()).toEqual(["mac:earlier", "mac:a", "mac:c"]);
+  await click(rowOf("mac:a"));
+  await update({
+    threads: chats.map((thread) =>
+      thread.id === "a" ? { ...thread, lastVisitedAt: "2026-01-02T01:00:00.000Z" } : thread,
+    ),
+  });
+  expect(button("Unread")!.textContent).toBe("Unread2");
+  expect.soft(rows()).toEqual(["mac:earlier", "mac:a", "mac:c"]);
+  await settleOpen("a");
+  expect(world.state.params.threadId).toBe("c");
+  expect(rows()).toEqual(["mac:earlier", "mac:c"]);
+  expect(highlighted()).toBe("mac:c");
+});
+
+it.each(["Unread", "Search"])(
+  "stays put and reports finishing the last %s match",
+  async (filter) => {
+    const only = unread("target", 40);
+    const other = chat("other");
+    world.set({
+      threads: [only, other],
+      settle: vi.fn(async () => {
+        world.set({ threads: [{ ...only, ...settled }, other] });
+        return { _tag: "Success" as const, value: undefined };
+      }),
+    });
+    await mount();
+    if (filter === "Search") await search("target");
+    else await click(button("Unread")!);
+    await press("Enter");
+    expect(world.state.params.threadId).toBe("target");
+    await settleOpen("target");
+    expect(world.state.params.threadId).toBe("target");
+    expect(container.textContent).toContain("All done here");
+    expect(rows()).not.toContain("mac:other");
+    await press("Escape");
+    expect(container.textContent).not.toContain("All done here");
+    expect(rows()).toContain("mac:other");
+  },
+);
+
+it("skips matches read elsewhere while the open result is being settled", async () => {
+  const a = unread("a", 40);
+  const b = unread("b", 30);
+  const c = unread("c", 20);
+  let finish!: () => void;
+  world.set({
+    threads: [a, b, c],
+    settle: vi.fn(
+      () =>
+        new Promise<{ _tag: "Success"; value: undefined }>((resolve) => {
+          finish = () => resolve({ _tag: "Success", value: undefined });
+        }),
+    ),
+  });
+  await mount();
+  await click(button("Unread")!);
+  await click(rowOf("mac:a"));
+  await settleOpen("a");
+  await update({
+    threads: [{ ...a, ...settled }, { ...b, lastVisitedAt: "2026-01-02T01:00:00.000Z" }, c],
+  });
+  await act(async () => finish());
+  expect(world.state.params.threadId).toBe("c");
+});
+
+it("reports finishing when the chat was already open before filtering", async () => {
+  const only = unread("target", 40);
+  world.set({
+    threads: [only],
+    settle: vi.fn(async () => {
+      world.set({ threads: [{ ...only, ...settled }] });
+      return { _tag: "Success" as const, value: undefined };
+    }),
+  });
+  await mount();
+  await open("mac", "target");
+  await click(button("Unread")!);
+  await click(rowOf("mac:target").querySelector('[aria-label="Settle chat"]')!);
+  expect(container.textContent).toContain("All done here");
+});
+
+it("keeps Unread and Needs you filters active when opening or settling a chat", async () => {
+  const [a, b, other] = [
+    asking("a", 40),
+    asking("b", 20),
+    chat("other", {
+      latestUserMessageAt: "2026-01-02T00:30:00.000Z",
+      lastVisitedAt: "2026-01-02T00:25:00.000Z",
+      latestRun: {
+        runId: RunId.make("run:other"),
+        status: "completed",
+        requestedAt: "2026-01-02T00:29:00.000Z",
+        startedAt: "2026-01-02T00:29:00.000Z",
+        completedAt: "2026-01-02T00:30:00.000Z",
+        assistantMessageId: null,
+      },
+    }),
+  ];
+  world.set({
+    threads: [a, other, b],
+    settle: vi.fn(async () => {
+      world.set({ threads: [{ ...a, ...settled, hasPendingUserInput: false }, other, b] });
+      return { _tag: "Success" as const, value: undefined };
+    }),
+  });
+  await mount();
+  await click(button("Needs you")!);
+  expect(button("Needs you")!.getAttribute("aria-pressed")).toBe("true");
+  expect(rows()).toEqual(["mac:a", "mac:b"]);
+
+  await click(rowOf("mac:a"));
+  expect(world.state.params.threadId).toBe("a");
+  expect(button("Needs you")!.getAttribute("aria-pressed")).toBe("true");
+  expect(rows()).toEqual(["mac:a", "mac:b"]);
+
+  await click(rowOf("mac:a").querySelector('[aria-label="Settle chat"]')!);
+  expect(world.state.params.threadId).toBe("b");
+  expect(button("Needs you")!.getAttribute("aria-pressed")).toBe("true");
+  expect(rows()).toEqual(["mac:b"]);
+});
+
+it("leaves arrow keys on a filtered row's Settle button with that chat", async () => {
+  world.set({ threads: [asking("a", 40), asking("b", 30)] });
+  await mount();
+  await click(button("Needs you")!);
+  const settle = rowOf("mac:a").querySelector<HTMLButtonElement>('[aria-label="Settle chat"]')!;
+  await act(async () => settle.focus());
+  const arrow = new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true });
+  await act(async () => {
+    settle.dispatchEvent(arrow);
+  });
+  expect(highlighted()).toBe("mac:a");
+  expect(arrow.defaultPrevented).toBe(false);
+  await click(document.activeElement!);
+  expect(world.state.settle).toHaveBeenCalledWith(expect.objectContaining({ threadId: "a" }));
+});
+
+it("keeps keyboard navigation working in a filter after cancelling or finishing inline rename", async () => {
+  world.set({
+    threads: [asking("a", 40), asking("b", 30)],
+    menu: vi.fn(async () => "rename"),
+  });
+  await mount();
+  await click(button("Needs you")!);
+  expect(highlighted()).toBe("mac:a");
+
+  await rightClick("mac:a");
+  const renameInput = container.querySelector<HTMLInputElement>('[aria-label="Chat title"]');
+  expect(renameInput).not.toBeNull();
+  await act(async () => {
+    renameInput!.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+  });
+  expect(container.querySelector('[aria-label="Chat title"]')).toBeNull();
+  expect(document.activeElement).toBe(container.querySelector('input[aria-label="Search chats"]'));
+
+  await act(async () => {
+    document.activeElement!.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }),
+    );
+  });
+  expect(highlighted()).toBe("mac:b");
+});
+
+it("keeps the lead draft and opens the lead's pull requests while viewing a subagent", async () => {
+  const lead = chat("lead", {
+    pullRequests: [1, 2].map((number) => ({
+      host: "forge.example",
+      repository: "team/repo",
+      number,
+      url: `https://forge.example/team/repo/pull/${number}`,
+      source: "manual",
+      linkedAt: "2026-01-01T00:00:00.000Z",
+      snapshot: null,
+      stack: null,
+    })),
+  });
+  const child = chat("child", {
+    lineage: { rootThreadId: lead.id, parentThreadId: lead.id, relationshipToParent: "subagent" },
+  });
+  const draft = { environmentId: MAC, threadId: lead.id };
+  const store = useComposerDraftStore.getState();
+  store.setPrompt(draft, "Keep this");
+  world.set({ threads: [lead, child] });
+  await mount();
+  try {
+    await open("mac", "child");
+    const row = rowOf("mac:lead");
+    expect.soft(row.querySelector('[aria-label="Unsent draft"]')).not.toBeNull();
+    await click(row.querySelector('button[aria-label*="more linked"]')!);
+    expect(world.state.params.threadId).toBe("lead");
+    expect(rowOf("mac:lead").querySelector('[aria-label="Unsent draft"]')).toBeNull();
+    expect(store.getComposerDraft(draft)?.prompt).toBe("Keep this");
+  } finally {
+    await act(async () => store.clearComposerContent(draft));
+  }
+});
+
+it("highlights and keeps visible the lead chat while viewing a subagent three levels deep", async () => {
+  const lead = chat("lead", { latestUserMessageAt: "2026-01-01T00:00:00.000Z" });
+  const l1 = chat("l1", {
+    lineage: {
+      rootThreadId: ThreadId.make("lead"),
+      parentThreadId: ThreadId.make("lead"),
+      relationshipToParent: "subagent",
+    },
+  });
+  const l2 = chat("l2", {
+    lineage: {
+      rootThreadId: ThreadId.make("lead"),
+      parentThreadId: ThreadId.make("l1"),
+      relationshipToParent: "subagent",
+    },
+  });
+  const l3 = chat("l3", {
+    lineage: {
+      rootThreadId: ThreadId.make("lead"),
+      parentThreadId: ThreadId.make("l2"),
+      relationshipToParent: "subagent",
+    },
+  });
+  const newer = Array.from({ length: 35 }, (_, i) =>
+    chat(`n${i}`, {
+      latestUserMessageAt: `2026-01-02T00:${String(59 - i).padStart(2, "0")}:00.000Z`,
+    }),
+  );
+  world.set({ threads: [...newer, lead, l1, l2, l3] });
+  await mount();
+  expect(rows()).not.toContain("mac:lead");
+
+  await open("mac", "l3");
+  expect(rows()).toContain("mac:lead");
+  expect(rowOf("mac:lead").matches("[data-selected=true], [aria-current]")).toBe(true);
+
+  await click(rowOf("mac:lead"));
+  expect(world.state.params.threadId).toBe("lead");
+});
+
+it("keeps a woken snoozed chat visible past Show more instead of hiding it", async () => {
+  vi.useFakeTimers({ now: Date.parse("2026-01-02T01:00:00.000Z") });
+  const newer = Array.from({ length: 35 }, (_, i) =>
+    chat(`n${i}`, {
+      latestUserMessageAt: `2026-01-02T00:${String(59 - i).padStart(2, "0")}:00.000Z`,
+    }),
+  );
+  const sleeper = chat("sleeper", {
+    latestUserMessageAt: "2026-01-01T12:00:00.000Z",
+    lastVisitedAt: "2026-01-01T12:05:00.000Z",
+    snoozedUntil: "2026-01-02T01:00:05.000Z",
+  });
+  world.set({ threads: [...newer, sleeper] });
+  await mount();
+  expect(rows()).not.toContain("mac:sleeper");
+
+  await act(async () => vi.advanceTimersByTimeAsync(6_000));
+  expect(rows()).toContain("mac:sleeper");
 });

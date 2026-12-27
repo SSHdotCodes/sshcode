@@ -28,11 +28,22 @@ import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 import { RpcSerialization } from "effect/rpc";
 import * as NodeZlib from "node:zlib";
 
-import { layerSharedUpdatesJson, sharedUpdatesJson } from "./wsSharedEncoding.ts";
+import { pieceSize } from "./compressInOnePiece.ts";
+import {
+  isLargeSnapshotChunk,
+  layerSharedUpdatesJson,
+  sharedUpdatesJson,
+} from "./wsSharedEncoding.ts";
 
 export const MIN_COMPRESSED_MESSAGE_LENGTH = 1024;
 
-const deflated = (json: RpcSerialization.RpcSerialization["Service"]) =>
+const DEFER_SNAPSHOT_CHARS = 128 * 1024;
+
+// For every connection together: when many come back at once, each waiting snapshot would hold
+// megabytes, and zlib shares its four threads with files and name lookups.
+const compressing = Semaphore.makeUnsafe(2);
+
+const deflated = (json: RpcSerialization.RpcSerialization["Service"], chunked = false) =>
   RpcSerialization.RpcSerialization.of({
     ...json,
     makeUnsafe: () => {
@@ -41,6 +52,14 @@ const deflated = (json: RpcSerialization.RpcSerialization["Service"]) =>
         decode: parser.decode,
         encode: (response) => {
           const encoded = parser.encode(response);
+          // The parser is synchronous. Only the chunk writer below can wait for zlib.
+          if (
+            chunked &&
+            typeof encoded === "string" &&
+            encoded.length >= DEFER_SNAPSHOT_CHARS &&
+            isLargeSnapshotChunk(response)
+          )
+            return encoded;
           return typeof encoded === "string" && encoded.length >= MIN_COMPRESSED_MESSAGE_LENGTH
             ? NodeZlib.deflateRawSync(encoded)
             : encoded;
@@ -52,8 +71,13 @@ const deflated = (json: RpcSerialization.RpcSerialization["Service"]) =>
 export const deflatedJson = deflated(RpcSerialization.json);
 export const deflatedSharedUpdatesJson = deflated(sharedUpdatesJson);
 
+const chunkedUpdatesJson = deflated(sharedUpdatesJson, true);
 const asksForDeflate = (url: URL) =>
   url.searchParams.get(WS_MESSAGE_COMPRESSION_QUERY_PARAM) === WS_MESSAGE_COMPRESSION_DEFLATE_RAW;
+
+const asksForChunks = (url: URL) =>
+  asksForDeflate(url) &&
+  url.searchParams.get(WS_MESSAGE_FRAMING_QUERY_PARAM) === WS_MESSAGE_FRAMING_CHUNKS_V1;
 
 /** The serialization a connection asked for: deflated JSON or plain JSON. */
 export function rpcSerializationLayerFor(url: URL): Layer.Layer<RpcSerialization.RpcSerialization> {
@@ -70,7 +94,10 @@ export function ownerRpcSerializationLayerFor(
   url: URL,
 ): Layer.Layer<RpcSerialization.RpcSerialization> {
   return asksForDeflate(url)
-    ? Layer.succeed(RpcSerialization.RpcSerialization, deflatedSharedUpdatesJson)
+    ? Layer.succeed(
+        RpcSerialization.RpcSerialization,
+        asksForChunks(url) ? chunkedUpdatesJson : deflatedSharedUpdatesJson,
+      )
     : layerSharedUpdatesJson;
 }
 
@@ -81,23 +108,35 @@ export function chunkSocketMessages(socket: Socket.Socket): Socket.Socket {
     writer: Effect.gen(function* () {
       const writer = yield* socket.writer;
       const lock = yield* Semaphore.make(1);
+      const parts = (data: Uint8Array) =>
+        Effect.gen(function* () {
+          if (data.byteLength <= WS_MESSAGE_CHUNK_BYTES) return yield* writer.write(data);
+          for (let offset = 0; offset < data.byteLength; offset += WS_MESSAGE_CHUNK_BYTES) {
+            const part = data.subarray(offset, offset + WS_MESSAGE_CHUNK_BYTES);
+            const bytes = new Uint8Array(WS_MESSAGE_CHUNK_HEADER_BYTES + part.byteLength);
+            const header = new DataView(bytes.buffer);
+            header.setUint32(0, WS_MESSAGE_CHUNK_MAGIC);
+            header.setUint32(4, data.byteLength);
+            header.setUint32(8, offset);
+            bytes.set(part, WS_MESSAGE_CHUNK_HEADER_BYTES);
+            yield* writer.write(bytes);
+          }
+        });
       const write: Socket.Writer["write"] = (data) => {
+        // Keep the same place among large frames while compressing. A ping can still pass.
+        if (typeof data === "string" && data.length >= DEFER_SNAPSHOT_CHARS) {
+          return lock.withPermit(
+            Effect.callback<Uint8Array>((resume) => {
+              NodeZlib.deflateRaw(data, { chunkSize: pieceSize(data.length) }, (error, bytes) =>
+                resume(error === null ? Effect.succeed(bytes) : Effect.die(error)),
+              );
+              // zlib cannot stop halfway, so its place is only free once it is done.
+            }).pipe(Effect.uninterruptible, compressing.withPermit, Effect.flatMap(parts)),
+          );
+        }
         if (!(data instanceof Uint8Array) || data.byteLength <= WS_MESSAGE_CHUNK_BYTES)
           return writer.write(data);
-        return lock.withPermit(
-          Effect.gen(function* () {
-            for (let offset = 0; offset < data.byteLength; offset += WS_MESSAGE_CHUNK_BYTES) {
-              const part = data.subarray(offset, offset + WS_MESSAGE_CHUNK_BYTES);
-              const bytes = new Uint8Array(WS_MESSAGE_CHUNK_HEADER_BYTES + part.byteLength);
-              const header = new DataView(bytes.buffer);
-              header.setUint32(0, WS_MESSAGE_CHUNK_MAGIC);
-              header.setUint32(4, data.byteLength);
-              header.setUint32(8, offset);
-              bytes.set(part, WS_MESSAGE_CHUNK_HEADER_BYTES);
-              yield* writer.write(bytes);
-            }
-          }),
-        );
+        return lock.withPermit(parts(data));
       };
       return {
         write,
@@ -112,12 +151,7 @@ export function withChunkedMessages(
   request: HttpServerRequest.HttpServerRequest,
   url: URL,
 ): HttpServerRequest.HttpServerRequest {
-  if (
-    url.searchParams.get(WS_MESSAGE_COMPRESSION_QUERY_PARAM) !==
-      WS_MESSAGE_COMPRESSION_DEFLATE_RAW ||
-    url.searchParams.get(WS_MESSAGE_FRAMING_QUERY_PARAM) !== WS_MESSAGE_FRAMING_CHUNKS_V1
-  )
-    return request;
+  if (!asksForChunks(url)) return request;
   return Object.create(request, {
     upgrade: { get: () => request.upgrade.pipe(Effect.map(chunkSocketMessages)) },
   }) as HttpServerRequest.HttpServerRequest;

@@ -110,6 +110,17 @@ const watchReplies = (host: DesktopBrowserHost.DesktopBrowserHost["Service"]) =>
     return replies;
   });
 
+const watchPainting = (host: DesktopBrowserHost.DesktopBrowserHost["Service"]) =>
+  Effect.gen(function* () {
+    const marks = yield* Queue.unbounded<boolean>();
+    yield* host.captures.pipe(
+      Stream.runForEach((capture) => Queue.offer(marks, capture.capturing)),
+      Effect.forkScoped,
+    );
+    yield* Effect.yieldNow;
+    return marks;
+  });
+
 describe("DesktopBrowserHost", () => {
   it.effect("detaches only the preview with an oversized event and releases child sessions", () =>
     Effect.gen(function* () {
@@ -238,17 +249,65 @@ describe("DesktopBrowserHost", () => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("keeps a tab painting across agent calls and lets it rest after the last one", () =>
+    Effect.gen(function* () {
+      const host = yield* DesktopBrowserHost.make;
+      const debuggee = makeDebuggee();
+      host.attach(key, debuggee.tab);
+      const marks = yield* watchPainting(host);
+      const replies = yield* watchReplies(host);
+      yield* command(host, 1, "Runtime.evaluate");
+      yield* TestClock.adjust("6 seconds");
+      expect(yield* Queue.clear(marks)).toEqual([true]);
+      debuggee.releaseFirst();
+      expect(yield* Queue.take(replies)).toBe(1);
+      yield* TestClock.adjust("4 seconds");
+      yield* command(host, 2, "Page.navigate");
+      debuggee.releaseFirst();
+      expect(yield* Queue.take(replies)).toBe(2);
+      yield* TestClock.adjust("2 seconds");
+      expect(yield* Queue.clear(marks)).toEqual([]);
+      yield* command(host, 3, "Page.captureScreenshot");
+      yield* TestClock.adjust("4 seconds");
+      expect(yield* Queue.clear(marks)).toEqual([]);
+      debuggee.releaseFirst();
+      expect(yield* Queue.take(replies)).toBe(3);
+      expect(yield* Queue.take(marks)).toBe(false);
+      yield* command(host, 4, "Runtime.callFunctionOn");
+      expect(yield* Queue.take(marks)).toBe(true);
+      yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+      expect(yield* Queue.take(marks)).toBe(false);
+      debuggee.release();
+      yield* TestClock.adjust("20 seconds");
+      expect(yield* Queue.clear(marks)).toEqual([]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("keeps a recording painting past the last input and releases it on restart", () =>
+    Effect.gen(function* () {
+      const host = yield* DesktopBrowserHost.make;
+      const debuggee = makeDebuggee();
+      host.attach(key, debuggee.tab);
+      const marks = yield* watchPainting(host);
+      const replies = yield* watchReplies(host);
+      yield* command(host, 1, "Page.startScreencast");
+      yield* command(host, 2, "Runtime.evaluate");
+      debuggee.release();
+      yield* Queue.take(replies);
+      yield* Queue.take(replies);
+      yield* TestClock.adjust("20 seconds");
+      expect(yield* Queue.clear(marks)).toEqual([true]);
+      yield* takeEvents(host, 1);
+      expect(yield* Queue.take(marks)).toBe(false);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("marks a tab capturing while its screenshot is in flight", () =>
     Effect.gen(function* () {
       const host = yield* DesktopBrowserHost.make;
       const debuggee = makeDebuggee();
       host.attach(key, debuggee.tab);
-      const marks = yield* Queue.unbounded<boolean>();
-      yield* host.captures.pipe(
-        Stream.runForEach((capture) => Queue.offer(marks, capture.capturing)),
-        Effect.forkScoped,
-      );
-      yield* Effect.yieldNow;
+      const marks = yield* watchPainting(host);
       const replies = yield* watchReplies(host);
 
       yield* command(host, 1, "Page.captureScreenshot");
@@ -257,6 +316,27 @@ describe("DesktopBrowserHost", () => {
       expect(yield* Queue.take(replies)).toBe(1);
       expect(yield* Queue.take(marks)).toBe(false);
     }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "returns an unanswered tab to rest without sending a second screenshot beside the first",
+    () =>
+      Effect.gen(function* () {
+        const host = yield* DesktopBrowserHost.make;
+        const debuggee = makeDebuggee();
+        host.attach(key, debuggee.tab);
+        const marks = yield* watchPainting(host);
+        yield* command(host, 1, "Page.captureScreenshot");
+        yield* TestClock.adjust(DesktopBrowserHost.SCREENSHOT_TIMEOUT);
+        expect(yield* Queue.clear(marks)).toEqual([true, false]);
+        yield* command(host, 2, "Page.captureScreenshot");
+        expect(debuggee.sent).toEqual([1]);
+        debuggee.releaseFirst();
+        expect(yield* Queue.take(marks)).toBe(true);
+        expect(debuggee.sent).toEqual([1, 2]);
+        debuggee.releaseFirst();
+        expect(yield* Queue.take(marks)).toBe(false);
+      }).pipe(Effect.scoped),
   );
 
   it.effect("fails a screenshot the page never answers without sending another beside it", () =>

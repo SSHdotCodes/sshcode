@@ -32,7 +32,7 @@ export function menuBarChats(
   threads: ReadonlyArray<EnvironmentThreadShell>,
   options: Parameters<typeof selectHappeningNow>[1],
 ): ReadonlyArray<MenuBarChatInput> {
-  const { entries } = selectHappeningNow(threads, options);
+  const { entries } = selectHappeningNow(threads, { ...options, assignFaces: false });
   const failed = entries.filter((entry) => entry.thread.runtime?.status === "failed");
   return [
     ...entries.filter((entry) => !failed.includes(entry)),

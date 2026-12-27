@@ -547,7 +547,7 @@ function makeRealisticThreadShell(
     pinOrderKey: "a0",
     activeOrderKey: "b1",
     toolOverrides: {
-      mcpServers: { "t3-code": true, " aitracker ": false },
+      mcpServers: { "t3-code": true, " mytracker ": false },
       skills: { "test-t3-app": true },
     },
     lastVisitedAt: NOW,

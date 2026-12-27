@@ -403,6 +403,17 @@ describe("getComposerProviderState", () => {
     expect(state).not.toHaveProperty("modelPickerIconClassName");
   });
 
+  it("sends Fast off when switching away from a model that ran with Fast on", () => {
+    const state = getComposerProviderState({
+      provider: ProviderDriverKind.make("acpRegistry"),
+      model: MODEL,
+      models: modelWith([booleanDescriptor("fast", false), booleanDescriptor("thinking", true)]),
+      modelOptions: undefined,
+      planModeEnabled: true,
+    });
+    expect(state.modelOptionsForDispatch).toEqual(selections(["fast", false]));
+  });
+
   it("defaults fastMode to false when the provider reports true but the user has not selected it", () => {
     const state = getComposerProviderState({
       provider: ProviderDriverKind.make("cursor"),

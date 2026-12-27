@@ -68,7 +68,7 @@ const dropFromBox = (threadKey: string, prompt: string) => {
 /** Owns presentation only. Server snapshots survive dismissal, navigation and reloads. */
 export function useSideChat(threadRef: ScopedThreadRef, enabled = true) {
   const threadKey = scopedThreadKey(threadRef);
-  const [pending, setPending] = useState<SideChatSession | null>(null);
+  const [pending, setPending] = useState<(SideChatSession & { dismissed?: boolean }) | null>(null);
   const pendingRef = useRef<SideChatSession | null>(null);
   const [openThread, setOpenThread] = useState<string | null>(null);
   // Like Claude Code's /btw, a side chat that has closed is not brought back once
@@ -104,7 +104,8 @@ export function useSideChat(threadRef: ScopedThreadRef, enabled = true) {
   // an optimistic question or a connection error.
   const accepted =
     currentPending !== null && state?.messages.some((message) => message.id === currentPending.key);
-  const session = currentPending !== null && !accepted ? currentPending : recovered;
+  const session =
+    currentPending !== null && !currentPending.dismissed && !accepted ? currentPending : recovered;
   useEffect(() => {
     if (!accepted || currentPending === null || pendingRef.current?.key !== currentPending.key)
       return;
@@ -113,7 +114,7 @@ export function useSideChat(threadRef: ScopedThreadRef, enabled = true) {
     if (currentPending.error !== null) {
       // It went out after all, so it need not be asked again.
       dropFromBox(threadKey, currentPending.question);
-      setQuoted(null);
+      if (!currentPending.dismissed) setQuoted(null);
     }
   }, [accepted, currentPending, threadKey]);
 
@@ -172,10 +173,9 @@ export function useSideChat(threadRef: ScopedThreadRef, enabled = true) {
 
   const setOpen = (next: boolean) => {
     if (state?.status === "closed") setHiddenSideChatId(state.sideChatId);
-    // A question that never reached the server has nothing to come back to.
+    // Dismiss the error, but a lost reply can still arrive or need a retry with the same id.
     if (!next && currentPending?.error != null) {
-      pendingRef.current = null;
-      setPending(null);
+      setPending({ ...currentPending, dismissed: true });
     }
     if (!next) setQuoted(null);
     setOpenThread(next ? threadKey : null);
@@ -201,6 +201,21 @@ export function useSideChat(threadRef: ScopedThreadRef, enabled = true) {
   };
 }
 
+type FollowUp = {
+  readonly sideChatId: string;
+  readonly messageId: string;
+  readonly prompt: string;
+  readonly draft: string;
+};
+
+/** The popover can unmount and reopen before a follow-up succeeds or fails. */
+export function useSideChatFollowUp() {
+  const retryRef = useRef<FollowUp | null>(null);
+  const [sendingTo, setSendingTo] = useState<string | null>(null);
+  const [sendError, setSendError] = useState<{ sideChatId: string; message: string } | null>(null);
+  return { retryRef, sendingTo, setSendingTo, sendError, setSendError };
+}
+
 /**
  * The side chat's own control in the header, like the side-chat button in the
  * iPhone header. The conversation opens in a popover beside it, so it never
@@ -217,6 +232,7 @@ export function SideChatControl(props: {
   // Hooks stay above the early return: the same control moves between chats
   // with and without a side chat.
   const inputRef = useRef<HTMLInputElement>(null);
+  const followUp = useSideChatFollowUp();
   const shownKind = sideChat.session?.kind ?? kind;
   // A selection sent here while the popover is already open still lands in the box.
   const { quote } = sideChat;
@@ -265,6 +281,7 @@ export function SideChatControl(props: {
         <SideChatPanel
           key={sideChat.session?.key ?? "new"}
           threadKey={sideChat.threadKey}
+          followUp={followUp}
           inputRef={inputRef}
           session={sideChat.session}
           kind={shownKind}
@@ -287,6 +304,7 @@ export function SideChatPanel(props: {
   readonly threadKey: string;
   readonly session: SideChatSession | null;
   readonly inputRef?: Ref<HTMLInputElement>;
+  readonly followUp: ReturnType<typeof useSideChatFollowUp>;
   readonly kind: SideChatKind;
   readonly cwd: string | undefined;
   /** Null where a new side chat can't be started. */
@@ -311,18 +329,14 @@ export function SideChatPanel(props: {
   );
   const sendSideChat = useAtomCommand(serverEnvironment.sendSideChat, COMMAND_OPTIONS);
   const [draft, setDraft] = useKeptText(questionBox(props.threadKey));
-  const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
-  const retryRef = useRef<{
-    readonly messageId: string;
-    readonly prompt: string;
-    readonly draft: string;
-  } | null>(null);
+  const { retryRef, sendingTo, setSendingTo, sendError, setSendError } = props.followUp;
   const stateRef = useRef<SideChatState | null>(null);
-  const [sendError, setSendError] = useState<string | null>(null);
   useEffect(() => {
-    if (session?.error) sendingRef.current = false;
-  }, [session]);
+    if ((session?.error || sideChatId !== null) && retryRef.current === null) {
+      sendingRef.current = false;
+    }
+  }, [retryRef, session?.error, sideChatId]);
   const endRef = useRef<HTMLDivElement>(null);
 
   // The thread query can still hold the previous exchange after open returns.
@@ -331,15 +345,19 @@ export function SideChatPanel(props: {
   useEffect(() => {
     stateRef.current = state;
     const attempted = retryRef.current;
-    if (!attempted || !state?.messages.some((message) => message.id === attempted.messageId))
+    if (
+      !attempted ||
+      state?.sideChatId !== attempted.sideChatId ||
+      !state.messages.some((message) => message.id === attempted.messageId)
+    )
       return;
     retryRef.current = null;
     sendingRef.current = false;
-    setSending(false);
+    setSendingTo(null);
     setSendError(null);
     setDraft((current) => (current === attempted.draft ? "" : current));
     clearQuoteRef.current?.();
-  }, [state]);
+  }, [retryRef, setDraft, setSendError, setSendingTo, state]);
   const messages = session === null ? [] : sideChatVisibleMessages(state, session.question);
   const busy = session !== null && session.error === null && sideChatIsBusy(state);
   const closed = state?.status === "closed";
@@ -347,7 +365,8 @@ export function SideChatPanel(props: {
   const starts = session === null || ended || session.error !== null;
   const error =
     session?.error ??
-    sendError ??
+    // Once it has ended, that is what matters: the next question starts a new one.
+    (!ended && sendError?.sideChatId === sideChatId ? sendError.message : null) ??
     state?.error ??
     (live.failure !== null
       ? sideChatErrorMessage(live.failure)
@@ -356,6 +375,7 @@ export function SideChatPanel(props: {
         : closed
           ? "This side chat has closed."
           : null);
+  const sending = sideChatId !== null && sendingTo === sideChatId;
   const canFollowUp = sideChatId !== null && state?.status === "idle" && !sending;
   const canSend = starts ? props.onStart !== null : canFollowUp;
   // The box is off while an answer runs, which drops the keyboard. Take it back for the
@@ -417,11 +437,14 @@ export function SideChatPanel(props: {
     }
     if (session === null || sideChatId === null) return;
     sendingRef.current = true;
-    setSending(true);
+    setSendingTo(sideChatId);
     setSendError(null);
+    const previous = retryRef.current;
     const messageId =
-      retryRef.current?.prompt === prompt ? retryRef.current.messageId : randomUUID();
-    const attempt = { messageId, prompt, draft };
+      previous?.sideChatId === sideChatId && previous.prompt === prompt
+        ? previous.messageId
+        : randomUUID();
+    const attempt = { sideChatId, messageId, prompt, draft };
     retryRef.current = attempt;
     const result = await sendSideChat({
       environmentId: session.environmentId,
@@ -431,7 +454,7 @@ export function SideChatPanel(props: {
     // Its late result must not unlock or overwrite the next question.
     if (retryRef.current !== attempt) return;
     sendingRef.current = false;
-    setSending(false);
+    setSendingTo(null);
     if (
       result._tag === "Success" ||
       stateRef.current?.messages.some((message) => message.id === messageId)
@@ -440,15 +463,22 @@ export function SideChatPanel(props: {
       setDraft((current) => (current === attempt.draft ? "" : current));
       clearQuoteRef.current?.();
     } else {
-      setSendError(
-        isAtomCommandInterrupted(result)
+      setSendError({
+        sideChatId,
+        message: isAtomCommandInterrupted(result)
           ? "The connection closed before the question was confirmed."
           : sideChatErrorMessage(squashAtomCommandFailure(result)),
-      );
+      });
     }
   };
   const handleInputKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
-    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+    if (
+      event.key !== "Enter" ||
+      event.shiftKey ||
+      event.nativeEvent.isComposing ||
+      event.keyCode === 229
+    )
+      return;
     event.preventDefault();
     void submit();
   };
@@ -554,6 +584,11 @@ export function SideChatPanel(props: {
           size="compact"
           value={draft}
           disabled={!canSend}
+          autoComplete="off"
+          data-1p-ignore
+          data-bwignore
+          data-lpignore="true"
+          data-form-type="other"
           aria-label={`Message ${title}`}
           placeholder={
             busy || sending

@@ -251,7 +251,7 @@ export function defaultModelOptions(
   });
 }
 
-/** Leave omitted effort for turn start. Freeze the other displayed selects for delivery. */
+/** Leave omitted effort for turn start. Freeze the other displayed selects and Fast off for delivery. */
 export function withDefaultSelectOptions(
   descriptors: ReadonlyArray<ProviderOptionDescriptor>,
   selections: ReadonlyArray<ProviderOptionSelection> | null | undefined,
@@ -259,14 +259,14 @@ export function withDefaultSelectOptions(
   const explicit = new Set(selections?.map((selection) => selection.id));
   return [
     ...(selections ?? []),
-    ...descriptors.flatMap((descriptor) => {
-      if (
-        descriptor.type !== "select" ||
-        explicit.has(descriptor.id) ||
-        descriptor.role === "reasoning" ||
-        isReasoningOptionId(descriptor.id)
-      )
-        return [];
+    ...descriptors.flatMap<ProviderOptionSelection>((descriptor) => {
+      if (explicit.has(descriptor.id)) return [];
+      // Some ACP sessions keep Fast on across model changes unless sent an explicit off.
+      if (descriptor.type === "boolean")
+        return descriptor.id === "fast" && descriptor.currentValue === false
+          ? [{ id: descriptor.id, value: false }]
+          : [];
+      if (descriptor.role === "reasoning" || isReasoningOptionId(descriptor.id)) return [];
       const value =
         descriptor.currentValue ?? descriptor.options.find((choice) => choice.isDefault)?.id;
       return value === undefined ? [] : [{ id: descriptor.id, value }];

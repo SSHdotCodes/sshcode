@@ -74,6 +74,7 @@ const mcpServerFields = Schema.Struct({
   command: Schema.optionalKey(TrimmedNonEmptyString),
   args: Schema.optionalKey(Schema.Array(Schema.String)),
   env: Schema.optionalKey(Schema.Record(TrimmedNonEmptyString, McpCredentialReference)),
+  eager: Schema.optionalKey(Schema.Boolean),
   url: Schema.optionalKey(TrimmedNonEmptyString),
   headers: Schema.optionalKey(Schema.Record(TrimmedNonEmptyString, McpCredentialReference)),
   oauth: Schema.optionalKey(
@@ -89,7 +90,7 @@ const mcpShared = {
 };
 const McpServersReadTool = Tool.make("t3_mcp_servers_read", {
   ...mcpShared,
-  description: "List MCP servers or projectId overrides (unshared, unlinked).",
+  description: "List MCP servers or projectId overrides (unlinked).",
   parameters: Schema.Struct({
     projectId: Schema.optional(ProjectId),
   }),
@@ -102,7 +103,7 @@ const McpServersReadTool = Tool.make("t3_mcp_servers_read", {
 const McpServerUpdateTool = Tool.make("t3_mcp_server_update", {
   ...mcpShared,
   description:
-    "Set command/args/env or url/headers/oauth. Full-access, default interaction mode, unshared/unlinked. Credentials: ${ENV}. null removes; projectId scopes; {enabled} switches inherited.",
+    "Set command/args/env or url/headers/oauth. A command starts with its first call, with eager at chat start. Full-access, default interaction mode, unlinked. Credentials: ${ENV}. null removes; projectId scopes; {enabled} switches inherited.",
   parameters: Schema.Struct({
     projectId: Schema.optional(ProjectId),
     name: McpServerName,

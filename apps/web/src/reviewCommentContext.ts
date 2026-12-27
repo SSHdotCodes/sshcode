@@ -224,27 +224,28 @@ function findMovedSelection(
   fileDiff: FileDiffMetadata,
   includeExpandedContext: boolean,
   comment: ReviewCommentContext,
-  selection: ReviewCommentSelection,
-): SelectedLineRange {
+  selection: ReviewCommentSelection | null,
+): SelectedLineRange | null {
   const [header = "", ...quoted] = comment.diff.split("\n");
+  const oldStart = /^@@ -(\d+),\d+ \+(\d+),\d+ @@$/.exec(header);
+  if (oldStart === null || quoted.length === 0) return selection;
   const quote = quoted.join("\n");
   const quoteOf = (lines: ReadonlyArray<DiffReviewLine>) =>
     lines.map((line) => `${getDiffChangeMarker(line.change)}${line.content}`).join("\n");
-  const indexes = [
-    findDiffReviewLineIndex(fileDiff, selection.start, selection.side, includeExpandedContext),
-    findDiffReviewLineIndex(fileDiff, selection.end, selection.endSide, includeExpandedContext),
-  ];
-  const startIndex = Math.min(...indexes);
-  const inPlace =
-    startIndex >= 0 &&
-    quoteOf(
-      buildDiffReviewLines(fileDiff, includeExpandedContext, {
+  if (selection) {
+    const indexes = [
+      findDiffReviewLineIndex(fileDiff, selection.start, selection.side, includeExpandedContext),
+      findDiffReviewLineIndex(fileDiff, selection.end, selection.endSide, includeExpandedContext),
+    ];
+    const startIndex = Math.min(...indexes);
+    if (startIndex >= 0) {
+      const lines = buildDiffReviewLines(fileDiff, includeExpandedContext, {
         startIndex,
         endIndex: Math.max(...indexes),
-      }),
-    ) === quote;
-  const oldStart = /^@@ -(\d+),\d+ \+(\d+),\d+ @@$/.exec(header);
-  if (inPlace || oldStart === null) return selection;
+      });
+      if (quoteOf(lines) === quote) return selection;
+    }
+  }
 
   const wasAt = Number(quoted[0]?.startsWith("-") ? oldStart[1] : oldStart[2]);
   const rows = buildDiffReviewLines(fileDiff, includeExpandedContext);
@@ -260,7 +261,8 @@ function findMovedSelection(
     const distance = Math.abs(top.lineNumber - wasAt);
     if (moved && moved.distance <= distance) continue;
     // Marked from the bottom up, a comment stands at the top of its lines.
-    const upwards = selection.side === selection.endSide && selection.start > selection.end;
+    const upwards =
+      selection && selection.side === selection.endSide && selection.start > selection.end;
     const [start, end] = upwards ? [bottom, top] : [top, bottom];
     moved = {
       distance,
@@ -295,7 +297,9 @@ export function restoreDiffReviewCommentRange(
           startIndex: comment.endIndex,
           endIndex: comment.endIndex,
         })[0];
-  if (!startLine || !endLine) return null;
+  // The old row indexes can be past the end of a shorter diff that still has the quote.
+  if (!startLine || !endLine)
+    return findMovedSelection(fileDiff, includeExpandedContext, comment, null);
   const start = getDiffReviewSelectionPoint(startLine);
   const end = getDiffReviewSelectionPoint(endLine);
   if (!start || !end) return null;

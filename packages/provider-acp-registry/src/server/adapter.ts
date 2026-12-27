@@ -1,22 +1,29 @@
 import {
   devinAnswerablePermissionOptions,
+  devinPermissionDisposition,
+  devinPlanFile,
   devinStepUsage,
+  extractDevinPlanReview,
+  extractDevinSubagentUpdate,
+  isDevinBackgroundCommand,
   normalizeDevinSessionUpdate,
+  normalizeDevinToolCall,
   rewriteDevinSkillMentions,
   steerDevinTurn,
-  normalizeDevinToolCall,
-  extractDevinSubagentUpdate,
 } from "./devinAcp.ts";
 import {
   ensureMiniMaxDataContributionOff,
   extractMiniMaxSubagentUpdate,
-  isUnfinishedMiniMaxTask,
+  isUnfinishedMiniMaxCall,
   MINIMAX_CODE_AGENT_ID,
   makeMiniMaxRetryWatcher,
   MINIMAX_DATA_DIR_ENV,
   miniMaxKeySignIn,
   steerMiniMaxTurn,
+  makeMiniMaxUpdates,
   miniMaxModelNotice,
+  miniMaxTurnFailureMessage,
+  normalizeMiniMaxToolCall,
 } from "./minimaxAcp.ts";
 import {
   copilotClientCapabilitiesMeta,
@@ -36,6 +43,7 @@ import {
   kimiBackgroundWork,
   kimiCompactionReport,
   kimiToolInput,
+  normalizeKimiToolCall,
   registerKimiTurns,
   waitForKimiTurn,
 } from "./kimiAcp.ts";
@@ -44,8 +52,11 @@ import {
   hermesAcpPresentation,
   hermesTurnFailureMessage,
 } from "./hermesAcp.ts";
-import { makeQwenBackgroundWork } from "./qwenAcp.ts";
+import { makeQwenBackgroundWork, qwenSessionRoot } from "./qwenAcp.ts";
+import { holdPromptForQwenGoal } from "./qwenGoal.ts";
+import { registerVibeTurns, vibeOwnTurns } from "./vibeTurns.ts";
 import { defaultInstanceIdForDriver, ProviderDriverKind } from "@t3tools/contracts";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { readCustomModelEntries } from "@t3tools/shared/model";
 import { AcpRegistrySettings, isHermesAcpInstance, isRegistryAcpInstance } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -56,6 +67,7 @@ import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Hex from "effect/encoding/Hex";
 import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -94,6 +106,7 @@ import {
 } from "@t3tools/provider-core/server/adapterDriver";
 import {
   AcpProviderCapabilitiesV2,
+  acpCompactionCommand,
   makeAcpAdapterV2,
   type AcpAdapterV2ExtensionContext,
   type AcpAdapterV2Flavor,
@@ -195,7 +208,7 @@ function mistralVibeUsageLimit(cause: EffectAcpErrors.AcpRequestError, now: numb
 /**
  * Vibe 3.2 reports MCP servers that failed to load as agent text; its
  * `integrations_unavailable` code stays inside Vibe. Only those sentences, e.g.
- * "MCP server 'aitracker' failed to connect: mcp_transport_failed.", become a notice.
+ * "MCP server 'mytracker' failed to connect: mcp_transport_failed.", become a notice.
  */
 export function mistralVibeHarnessNotice(text: string) {
   if (!/^MCP server '[^'\n]+' failed to connect: [^\n]+\.$/u.test(text)) return undefined;
@@ -401,7 +414,11 @@ export function acpRegistryPromptFailure(
   const request = isAcpRequestError(cause) ? cause : undefined;
   const native = request === undefined ? undefined : acpRequestErrorMessage(request);
   const message =
-    native === undefined ? undefined : (hermesTurnFailureMessage(native, replyText) ?? native);
+    native === undefined
+      ? undefined
+      : (hermesTurnFailureMessage(native, replyText) ??
+        miniMaxTurnFailureMessage(native) ??
+        native);
   // Devin also uses its rate-limit code when it asks to reconnect.
   const rateLimited =
     (agentId === "mistral-vibe" && request?.code === MISTRAL_VIBE_RATE_LIMITED) ||
@@ -444,6 +461,8 @@ function makeAcpRegistryRuntime(
     readonly managedStateDir?: string;
   },
   miniMaxServices?: Context.Context<FileSystem.FileSystem | Path.Path>,
+  qwenSessionRoots?: WeakMap<AcpSessionRuntime.AcpSessionRuntime["Service"], string>,
+  pathService?: Path.Path,
 ) {
   return (
     input: AcpAdapterV2RuntimeInput,
@@ -521,6 +540,15 @@ function makeAcpRegistryRuntime(
         Effect.provide(context),
       );
       if (sessionDiscovery) return waitForKimiTurn(runtime);
+      if (isRegistryAcpInstance(options.settings) && options.settings.agentId === "qwen-code") {
+        const held = holdPromptForQwenGoal(runtime);
+        const root =
+          pathService === undefined
+            ? undefined
+            : qwenSessionRoot(spawn.env ?? options.environment, pathService);
+        if (root !== undefined) qwenSessionRoots?.set(held, root);
+        return held;
+      }
       return isHermesAcpInstance(options.settings) ? discardLostHermesTurns(runtime) : runtime;
     });
 }
@@ -560,30 +588,96 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
   // Qwen Code pulls queued input mid-turn (craft/drainMidTurnQueue) but announces it
   // nowhere else, so it gets this per-agent hook.
   const isQwen = registryAgentId === "qwen-code";
-  const qwenMidTurn = isQwen ? yield* makeAcpMidTurnQueue : undefined;
-  const qwenWork = isQwen ? makeQwenBackgroundWork(yield* FileSystem.FileSystem) : undefined;
-  // Devin takes a prompt sent mid-turn into the running turn (cognition.ai/midTurnPrompts).
+  const fileSystem = yield* FileSystem.FileSystem;
+  const pathService = yield* Path.Path;
+  const qwenSessionRoots = isQwen
+    ? new WeakMap<AcpSessionRuntime.AcpSessionRuntime["Service"], string>()
+    : undefined;
+  // Devin and MiniMax Code take text into the running turn.
   const isMiniMax = agentId === MINIMAX_CODE_AGENT_ID;
-  const steersMidTurn = qwenMidTurn !== undefined || isDevin || isMiniMax;
+  const steersMidTurn = isQwen || isDevin || isMiniMax;
   const miniMaxDataDir = isMiniMax
     ? options.environment?.[MINIMAX_DATA_DIR_ENV]?.trim()
     : undefined;
   const miniMaxServices = isMiniMax
     ? yield* Effect.context<FileSystem.FileSystem | Path.Path>()
     : undefined;
+  // A resumed session may never repeat its command list, even after a server restart.
+  // Save only the compaction choice, including an explicit withdrawal.
+  const host = yield* ProviderHost.ProviderHost;
+  const crypto = yield* Crypto.Crypto;
+  const encodeKey = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
+  const compactionFile = Effect.fnUntraced(function* (sessionId: string) {
+    const key = yield* encodeKey([
+      options.instanceId,
+      options.settings.source,
+      agentId,
+      options.settings.commandPath,
+      sessionId,
+      ...options.settings.commandArgs,
+    ]);
+    const digest = yield* crypto.digest("SHA-256", new TextEncoder().encode(key));
+    return pathService.join(
+      host.paths.providerStatusCacheDir,
+      "acp-compaction",
+      Hex.encode(digest),
+    );
+  });
+  const compaction = (commands: ReturnType<typeof normalizeAcpRegistryCommands>) =>
+    acpCompactionCommand(
+      new Set(commands.slashCommands.map((command) => command.name.toLowerCase())),
+    );
   const flavor: AcpAdapterV2Flavor = {
     driver: ACP_REGISTRY_PROVIDER,
     agentId,
     capabilities: AcpProviderCapabilitiesV2,
     compactViaAdvertisedCommand: true,
+    knownCompactionCommand: (sessionId) =>
+      Effect.gen(function* () {
+        const saved = yield* compactionFile(sessionId).pipe(
+          Effect.flatMap((file) => fileSystem.readFileString(file)),
+          Effect.orElseSucceed(() => undefined),
+        );
+        if (saved === "compact" || saved === "compress") return saved;
+        if (saved === "none" || !runtimeCoordinator) return undefined;
+        const commands = yield* runtimeCoordinator.getAvailableCommands(
+          options.instanceId,
+          sessionId,
+        );
+        return Option.isSome(commands) ? compaction(commands.value) : undefined;
+      }),
+    onAvailableCommandsUpdate: (commands, meta, sessionId) =>
+      Effect.gen(function* () {
+        const normalized = normalizeAcpRegistryCommands(commands, meta);
+        if (runtimeCoordinator)
+          yield* runtimeCoordinator.publishAvailableCommands(
+            options.instanceId,
+            normalized,
+            sessionId,
+          );
+        const filePath = yield* compactionFile(sessionId);
+        const contents = compaction(normalized) ?? "none";
+        if (
+          (yield* fileSystem
+            .readFileString(filePath)
+            .pipe(Effect.orElseSucceed(() => undefined))) === contents
+        )
+          return;
+        yield* writeFileStringAtomically({ filePath, contents }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, pathService),
+          // A session closing right now still keeps its choice.
+          Effect.uninterruptible,
+        );
+      }).pipe(Effect.ignore),
     todoListUpdatesAreSnapshots: true,
     customModels: readCustomModelEntries(options.settings.customModels).map((entry) => entry.slug),
     // A local install of Vibe or Qwen Code has no registry id, and no other agent sends these.
     registerExtensions: registerRetryNotifications,
     ...hermesAcpPresentation(options.settings, {
       environment: options.environment,
-      fileSystem: yield* FileSystem.FileSystem,
-      path: yield* Path.Path,
+      fileSystem,
+      path: pathService,
     }),
     // Each agent sets its own limit for a model that does not answer, up to many minutes.
     reportsQuietModel: true,
@@ -602,6 +696,8 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
     ...(agentId === "mistral-vibe"
       ? {
           // Ensure a harness MCP failure never reads as an assistant reply.
+          ...vibeOwnTurns,
+          registerExtensions: (context) => registerVibeTurns(context, registerRetryNotifications),
           harnessNotice: mistralVibeHarnessNotice,
           compactionReport: mistralVibeCompactionReport,
           extractSubagentUpdate: extractVibeSubagentUpdate,
@@ -615,11 +711,17 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
       : {}),
     ...(isDevin
       ? {
+          enablePostSettleContinuation: true,
+          wakeOnDetachedRequest: true,
           clientCapabilitiesMeta: {
             "cognition.ai/subagentSupport": true,
             "cognition.ai/messageGrouping": true,
           },
           answerablePermissionOptions: devinAnswerablePermissionOptions,
+          extractPlanReview: extractDevinPlanReview,
+          permissionDisposition: devinPermissionDisposition,
+          planFile: devinPlanFile,
+          isBackgroundCommand: isDevinBackgroundCommand,
           extractStepUsage: devinStepUsage,
           normalizeSessionUpdate: normalizeDevinSessionUpdate,
           normalizeToolCall: normalizeDevinToolCall,
@@ -641,12 +743,20 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
       ? {
           ...kimiBackgroundWork,
           normalizeSessionUpdate: kimiToolInput,
+          normalizeToolCall: normalizeKimiToolCall,
           extractSubagentUpdate: extractKimiSubagentUpdate,
           omitToolCall: isUnfinishedKimiAgentCall,
           extractPlanReview: extractKimiPlanReview,
           compactionReport: kimiCompactionReport,
           registerExtensions: (context) =>
-            Effect.andThen(registerRetryNotifications(context), registerKimiTurns(context)),
+            Effect.andThen(
+              registerRetryNotifications(context),
+              registerKimiTurns(context, {
+                environment: options.environment,
+                fileSystem,
+                path: pathService,
+              }),
+            ),
           mcpDiscoveryInstructions: kimiMcpDiscoveryInstructions,
           retryNotice: kimiRetryNotice,
           supportsMcpDiscovery: (agent, model) =>
@@ -655,7 +765,14 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
       : {}),
     makeRuntime:
       options.makeRuntime ??
-      makeAcpRegistryRuntime(options, catalog, kimiDiscovery, miniMaxServices),
+      makeAcpRegistryRuntime(
+        options,
+        catalog,
+        kimiDiscovery,
+        miniMaxServices,
+        qwenSessionRoots,
+        pathService,
+      ),
     ...(runtimeCoordinator === undefined
       ? {}
       : {
@@ -678,11 +795,6 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
                     : Effect.succeed(text),
               }
             : {}),
-          onAvailableCommandsUpdate: (commands, meta) =>
-            runtimeCoordinator.publishAvailableCommands(
-              options.instanceId,
-              normalizeAcpRegistryCommands(commands, meta),
-            ),
           onSessionConfigurationUpdate: (configOptions, modeState, modelState) =>
             runtimeCoordinator.publishLiveConfiguration(
               options.instanceId,
@@ -710,22 +822,6 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
           },
         }
       : {}),
-    ...(qwenMidTurn === undefined || qwenWork === undefined
-      ? {}
-      : {
-          ...qwenWork.flavor,
-          registerExtensions: (context) =>
-            Effect.all(
-              [
-                registerRetryNotifications(context),
-                qwenMidTurn.registerExtensions(context),
-                qwenWork.registerExtensions(context),
-              ],
-              { discard: true },
-            ),
-          steer: qwenMidTurn.steer,
-          steerReportsRead: true,
-        }),
     ...(isDevin
       ? { steer: (input) => steerDevinTurn({ ...input, driver: ACP_REGISTRY_PROVIDER }) }
       : {}),
@@ -733,8 +829,11 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
       ? {
           steer: (input) => steerMiniMaxTurn({ ...input, driver: ACP_REGISTRY_PROVIDER }),
           normalizeSessionUpdate: miniMaxModelNotice,
+          makeTurnUpdateNormalizer: makeMiniMaxUpdates,
+          normalizeToolCall: normalizeMiniMaxToolCall,
           extractSubagentUpdate: extractMiniMaxSubagentUpdate,
-          omitToolCall: isUnfinishedMiniMaxTask,
+          omitToolCall: isUnfinishedMiniMaxCall,
+          elicitationFieldTitleIsQuestion: true,
           subagentsIdleOnTurnCompletion: true,
           ...(miniMaxDataDir
             ? {
@@ -752,7 +851,34 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
   return yield* makeAcpAdapterV2({
     instanceId: options.instanceId,
     flavor,
+    ...(isQwen
+      ? {
+          sessionHooks: Effect.map(makeAcpMidTurnQueue, (queue) => {
+            const work = makeQwenBackgroundWork({
+              fileSystem,
+              path: pathService,
+              sessionRoot: (runtime) =>
+                qwenSessionRoots?.get(runtime) ?? qwenSessionRoot(options.environment, pathService),
+            });
+            return {
+              ...work.flavor,
+              registerExtensions: (context: AcpAdapterV2ExtensionContext) =>
+                Effect.all(
+                  [
+                    registerRetryNotifications(context),
+                    queue.registerExtensions(context),
+                    work.registerExtensions(context),
+                  ],
+                  { discard: true },
+                ),
+              steer: queue.steer,
+              steerReportsRead: true,
+            };
+          }),
+        }
+      : {}),
     selfInvocation: options.selfInvocation,
+    ...(options.environment === undefined ? {} : { environment: options.environment }),
     // Per-agent exception (see the note above registerMistralVibeAcpExtensions):
     // Devin runs commands through client terminals and has no ask mode over
     // ACP to fall back on. Every other registry agent runs its own.

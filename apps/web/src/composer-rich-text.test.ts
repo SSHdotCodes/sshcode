@@ -31,7 +31,7 @@ describe("composer rich text markdown", () => {
 
   it("keeps underscores inside an emphasized filename", () => {
     expect(parseInlineMarkdown("_файл_один.py_ now")).toEqual([
-      { text: "файл_один.py", marks: ["italic"] },
+      { text: "файл_один.py", marks: ["italic"], underscored: ["italic"] },
       { text: " now", marks: [] },
     ]);
   });

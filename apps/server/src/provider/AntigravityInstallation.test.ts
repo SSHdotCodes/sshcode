@@ -877,6 +877,31 @@ it.layer(NodeServices.layer)("Antigravity installation", (it) => {
     }),
   );
 
+  it.effect("keeps the previous release when an Antigravity download stalls", () =>
+    Effect.gen(function* () {
+      const stalled = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      const { installation, stagingReleased } = yield* makeHarness({
+        previous: true,
+        body: Stream.fromEffect(
+          Deferred.succeed(stalled, undefined).pipe(
+            Effect.andThen(Deferred.await(resume)),
+            Effect.as(completeArchive),
+          ),
+        ),
+      });
+      yield* installation.start;
+      yield* Deferred.await(stalled);
+      yield* TestClock.adjust("2 minutes");
+      yield* Deferred.succeed(resume, undefined);
+      const failed = yield* terminalState(installation);
+      expect(failed.phase).toBe("failed");
+      expect(failed.message).toContain("Check the network connection");
+      yield* Deferred.await(stagingReleased);
+      yield* expectPreviousRelease(installation);
+    }),
+  );
+
   it.effect(
     "names the connection failure instead of disk space when the download cannot connect",
     () =>

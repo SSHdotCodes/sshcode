@@ -42,6 +42,7 @@ import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import { turnItemIsWithdrawnReply } from "@t3tools/client-runtime/state/turn-item-presentation";
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { viewedImageCopyPath } from "../assets/viewedImageCopies.ts";
@@ -794,6 +795,97 @@ layer("ProviderEventIngestorV2", (it) => {
     }),
   );
 
+  it.effect("a provider mode notification cannot change the chat’s chosen mode", () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const created = yield* threadCreatedEvent(now);
+      const threadId = created.threadId;
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      const providerThreadId = ProviderThreadId.make(`${threadId}:provider`);
+      const providerThread: OrchestrationV2ProviderThread = {
+        id: providerThreadId,
+        driver: CODEX_DRIVER,
+        providerInstanceId: modelSelection.instanceId,
+        providerSessionId,
+        appThreadId: threadId,
+        ownerNodeId: null,
+        nativeThreadRef: null,
+        nativeConversationHeadRef: null,
+        status: "idle",
+        firstRunOrdinal: null,
+        lastRunOrdinal: null,
+        handoffIds: [],
+        forkedFrom: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      yield* eventSink.write({
+        events: [
+          {
+            ...created,
+            payload: {
+              ...created.payload,
+              activeProviderThreadId: providerThreadId,
+              interactionMode: "default",
+            },
+          },
+        ],
+      });
+      // Even a late event from a provider started before the change cannot select Plan.
+      const report = (
+        previous: "default" | "plan",
+        current: "default" | "plan",
+        candidate = providerThread,
+      ) => {
+        const event = {
+          type: "provider_thread.updated",
+          driver: CODEX_DRIVER,
+          providerThread: candidate,
+          sessionScoped: true,
+          reportedInteractionMode: { previous, current },
+        } as const;
+        return ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+          event,
+        });
+      };
+      const mode = projectionStore
+        .getThread(threadId)
+        .pipe(Effect.map((thread) => thread.interactionMode));
+      yield* report("default", "plan", { ...providerThread, id: ProviderThreadId.make("other") });
+      assert.equal(yield* mode, "default");
+      yield* report("plan", "default");
+      assert.equal(yield* mode, "default");
+      yield* report("default", "plan");
+      assert.equal(yield* mode, "default");
+      yield* eventSink.write({
+        events: [
+          {
+            ...created,
+            id: yield* idAllocator.allocate.event({ threadId }),
+            type: "thread.interaction-mode-updated",
+            payload: {
+              ...created.payload,
+              activeProviderThreadId: providerThreadId,
+              interactionMode: "plan",
+            },
+          },
+        ],
+      });
+      yield* report("plan", "default");
+      assert.equal(yield* mode, "plan");
+    }),
+  );
+
   it.effect("skips a node update only when it matches the stored node", () =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;
@@ -1394,6 +1486,78 @@ layer("ProviderEventIngestorV2", (it) => {
         changedPlan?.steps.map((step) => step.durationMs),
         [2_000, 4_000, undefined],
       );
+    }),
+  );
+
+  it.effect("withdraws only the generic notice of an empty wake from the chat", () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const ids = yield* IdAllocator.IdAllocatorV2;
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const thread = yield* threadCreatedEvent(now);
+      yield* (yield* EventSink.EventSinkV2).write({ events: [thread] });
+      const driver = ProviderDriverKind.make("claudeAgent");
+      const runId = RunId.make("run:handback");
+      const input = {
+        threadId: thread.threadId,
+        runId,
+        providerSessionId: yield* ids.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId: thread.threadId,
+        }),
+        providerInstanceId: modelSelection.instanceId,
+      };
+      for (const kind of ["background_task", "command"] as const) {
+        const messageId = MessageId.make(`message:handback-${kind}`);
+        const itemId = ids.derive.userTurnItem({ messageId });
+        const read = store.getTurnItem({ threadId: thread.threadId, itemId });
+        yield* ingestor.ingestNormalized({
+          ...input,
+          event: {
+            type: "turn_item.updated",
+            driver,
+            turnItem: {
+              type: "notification",
+              id: itemId,
+              runId,
+              threadId: thread.threadId,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "completed",
+              title: null,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              source: { kind },
+              outcome: "updated",
+              summary: "Background activity updated",
+            },
+          },
+        });
+        assert.isFalse(turnItemIsWithdrawnReply((yield* read)!));
+        yield* ingestor.ingestNormalized({
+          ...input,
+          event: {
+            type: "turn.terminal",
+            driver,
+            runOrdinal: 1,
+            providerThreadId: ProviderThreadId.make("provider-thread:handback"),
+            providerTurnId: ProviderTurnId.make("provider-turn:handback"),
+            status: "completed",
+            failure: null,
+            threadDisposition: "reusable",
+            emptyWakeMessageId: messageId,
+          },
+        });
+        const item = yield* read;
+        assert.equal(item?.status, "completed");
+        assert.equal(turnItemIsWithdrawnReply(item!), kind === "background_task");
+      }
     }),
   );
 

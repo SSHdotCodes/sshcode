@@ -10,15 +10,22 @@ const MAX_KEY_LEVELS = 8;
 /** Random bytes can name thousands of modes; no program uses this many. */
 const MAX_MODES = 64;
 
-const MODE_SEQUENCES =
+/** A server-issued grid, bounded by the PTY resize contract. */
+export const TERMINAL_SIZE_MARK =
+  // eslint-disable-next-line no-control-regex -- OSC 7770, terminated by BEL.
+  /\x1b\]7770;([2-9]|[1-9]\d{1,2}|1000);([2-9]|[1-9]\d|[1-4]\d\d|500)\x07/;
+
+const INPUT_MODES =
   // eslint-disable-next-line no-control-regex -- Escape sequences are what this reads.
-  /\u001b(?:\[(?:\?[\d;]+[hl]|[><=][\d;]*u|>4(?:;\d*)?m)|[=>c])/g;
+  /\u001b(?:\[(?:\?[\d;]+[hl]|[><=][\d;]*u|>4(?:;\d*)?m)|[=>c])/;
+const MODE_SEQUENCES = new RegExp(`${INPUT_MODES.source}|${TERMINAL_SIZE_MARK.source}`, "g");
 // eslint-disable-next-line no-control-regex -- Its rest is in the output that follows.
-const UNFINISHED_SEQUENCE = /\u001b(?:\[[\d;:?><=]*)?$/;
+const UNFINISHED_SEQUENCE = /\u001b(?:\[[\d;:?><=]*|\](?:7{0,3}|7770(?:;\d{0,4}){0,2}))?$/;
 const MAX_UNFINISHED = 64;
 
-// eslint-disable-next-line no-control-regex -- As above.
-const INSIDE_FULL_SCREEN = /^(?:\u001b\[[\d;?=>]*[hlu])*\u001b\[\?(?:47|1047|1049)h/;
+const INSIDE_FULL_SCREEN =
+  // eslint-disable-next-line no-control-regex -- Ignore preceding grid and input modes.
+  /^(?:\u001b\[[\d;?=>]*[hlu]|\u001b\]7770;\d+;\d+\x07)*\u001b\[\?(?:47|1047|1049)h/;
 // eslint-disable-next-line no-control-regex -- As above.
 const LEAVES_FULL_SCREEN = /\u001b\[\?(?:47|1047|1049)l/;
 
@@ -41,13 +48,16 @@ export function terminalModesAfter(text: string, before = ""): string {
 
   // In the order they were last set, which decides between modes that exclude each other.
   const modes = new Map<string, string>();
+  let grid = "";
   let otherScreen = "";
   let otherKeys = "";
   let keyLevels = { main: [0], other: [0] };
 
   for (const sequence of output.match(MODE_SEQUENCES) ?? []) {
     const last = sequence.at(-1)!;
-    if (last === "h" || last === "l") {
+    if (last === "\x07") {
+      grid = sequence;
+    } else if (last === "h" || last === "l") {
       for (const mode of sequence.slice(3, -1).split(";")) {
         if (mode === "47" || mode === "1047" || mode === "1049") {
           otherScreen = last === "l" ? "" : otherScreen || mode;
@@ -93,6 +103,7 @@ export function terminalModesAfter(text: string, before = ""): string {
       ? `${ESC}[?${otherScreen}h${otherKeyLevels}`
       : otherKeyLevels && `${ESC}[?1049h${otherKeyLevels}${ESC}[?1049l`;
   return (
+    grid +
     setKeys(keyLevels.main) +
     screen +
     Array.from(modes, ([mode, setting]) => `${ESC}[?${mode}${setting}`).join("") +

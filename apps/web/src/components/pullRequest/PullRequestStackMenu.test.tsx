@@ -36,12 +36,12 @@ const stack: PullRequestStack = {
 
 let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
-const show = (number: number) =>
+const show = (number: number, current = stack) =>
   act(() =>
     root.render(
       <PullRequestStackMenu
         hostLabel="GitHub"
-        stack={stack}
+        stack={current}
         reference={{ projectId: ProjectId.make("shop"), repository: "acme/shop", number }}
         environmentId={EnvironmentId.make("mac")}
         canMerge
@@ -68,6 +68,25 @@ afterEach(async () => {
 
 const button = (within: ParentNode) =>
   [...within.querySelectorAll("button")].find((node) => node.textContent === "Merge stack")!;
+
+it("requires fresh confirmation when a lower layer changes before the merge", async () => {
+  runAction.mockResolvedValue(AsyncResult.success(undefined));
+  await act(() => button(container).click());
+  const confirm = button(document.querySelector("[role=dialog]")!);
+  const pushed = { ...layer(1), headSha: "replacement" };
+  await show(2, { ...stack, layers: [pushed, layer(2), layer(3)] });
+  await act(async () => confirm.click());
+  expect(runAction).not.toHaveBeenCalled();
+
+  await act(() => button(container).click());
+  // A refresh of an unrelated layer leaves this confirmation alone.
+  await show(2, { ...stack, layers: [pushed, layer(2), { ...layer(3), headSha: "later" }] });
+  await act(async () => button(document.querySelector("[role=dialog]")!).click());
+  expect(runAction.mock.lastCall?.[0].input.expectedStackHeads).toEqual([
+    { number: 1, headSha: "replacement" },
+    { number: 2, headSha: "sha2" },
+  ]);
+});
 
 it("tells why the host refused in the host's words alone", async () => {
   runAction.mockResolvedValue(

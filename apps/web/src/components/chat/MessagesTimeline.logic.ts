@@ -103,7 +103,10 @@ import {
 } from "@t3tools/client-runtime/t3ToolSummary";
 import { isWindowsAbsolutePath } from "@t3tools/shared/path";
 import type { HandoffTimelineRun } from "@t3tools/client-runtime/handoff";
-import { indexTimelineRuns } from "@t3tools/client-runtime/work-log/restart-notice";
+import {
+  indexTimelineRuns,
+  isRestartNoticeItem,
+} from "@t3tools/client-runtime/work-log/restart-notice";
 
 export type TimelineMessageRun = HandoffTimelineRun &
   Partial<
@@ -502,8 +505,49 @@ export function resolveTimelineIsAtEnd(state: TimelineEndState | undefined): boo
 }
 
 export function resolveTimelineMinimapHeightStyle(itemCount: number): string {
-  const naturalHeight = Math.max(1, (itemCount - 1) * TIMELINE_MINIMAP_ITEM_SPACING);
+  const naturalHeight = Math.max(
+    TIMELINE_MINIMAP_ITEM_SPACING,
+    (itemCount - 1) * TIMELINE_MINIMAP_ITEM_SPACING,
+  );
   return `min(${naturalHeight}px, ${TIMELINE_MINIMAP_MAX_HEIGHT_CSS})`;
+}
+
+/** Show the turn rail once there are several prompts, or when a 1-2 turn chat spans multiple screens. */
+export function shouldShowTimelineMinimap(input: {
+  readonly itemCount: number;
+  readonly hitStripWidth: number;
+  readonly spansScreens: boolean;
+}): boolean {
+  if (input.itemCount <= 0 || input.hitStripWidth <= 0) {
+    return false;
+  }
+  return input.itemCount >= TIMELINE_MINIMAP_MIN_ITEMS || input.spansScreens;
+}
+
+/** Only the first prompt can leave Previous with nowhere to go. */
+export function timelineMinimapHasPrevious(
+  currentIndex: number | null,
+  pastFirstPrompt: () => boolean,
+): boolean {
+  return currentIndex !== null && (currentIndex > 0 || (currentIndex === 0 && pastFirstPrompt()));
+}
+
+/**
+ * Target for the minimap's "Previous turn" button: when scrolled down inside a
+ * long answer, jump back up to this turn's prompt first; once aligned at the
+ * prompt, step to the preceding turn.
+ */
+export function resolveTimelineMinimapPreviousIndex(input: {
+  readonly currentIndex: number | null;
+  readonly scrolledPastCurrentPrompt: boolean;
+}): number | null {
+  if (input.currentIndex === null || input.currentIndex < 0) {
+    return null;
+  }
+  if (input.scrolledPastCurrentPrompt) {
+    return input.currentIndex;
+  }
+  return input.currentIndex > 0 ? input.currentIndex - 1 : null;
 }
 
 export function resolveTimelineMinimapTopPercent(index: number, itemCount: number): number {
@@ -675,6 +719,23 @@ export type TimelineLatestRun = Pick<
   ThreadRunSummary,
   "runId" | "status" | "startedAt" | "completedAt"
 >;
+
+/**
+ * The initial 90 px guess mounted several screens of code and tables on the way
+ * to the last answer. Count a bounded sample of line breaks in that end of the
+ * chat. The list still measures every row and uses its own averages from there.
+ */
+export function openingTimelineRowHeight(rows: readonly MessagesTimelineRow[]) {
+  const count = Math.min(12, rows.length);
+  if (count === 0) return 90;
+  let extraLines = 0;
+  for (let i = rows.length - count; i < rows.length; i++) {
+    const row = rows[i]!;
+    if (row.kind !== "message" || row.message.role !== "assistant") continue;
+    extraLines += row.message.text.slice(0, 2048).split("\n", 25).length - 1;
+  }
+  return Math.min(240, 90 + Math.round((extraLines * 24) / count));
+}
 
 // Keep very long messages from inflating LegendList's estimates for short ones.
 export function timelineMessageLengthBucket(text: string): number {
@@ -1444,7 +1505,15 @@ function deriveTurnFolds(input: {
     }
   }
 
-  const { runsById, stoppedLabel } = indexTimelineRuns(input.runs);
+  const restartInterruptedRunIds = new Set<RunId>();
+  for (const entry of input.timelineEntries) {
+    if (entry.kind === "work" && entry.entry.projectedItem) {
+      const item = entry.entry.projectedItem.item;
+      if (isRestartNoticeItem(item)) restartInterruptedRunIds.add(item.runId);
+    }
+  }
+
+  const { runsById, stoppedLabel } = indexTimelineRuns(input.runs, restartInterruptedRunIds);
   const foldsByAnchorEntryId = new Map<string, TurnFold>();
   for (const [runId, group] of groupsByRunId) {
     if (
@@ -2425,6 +2494,8 @@ export function deriveMessagesTimelineRows(input: {
         timelineEntry.projectedItem.item.type === "subagent" &&
         previous?.kind === "event" &&
         previous.projectedItem.item.type === "subagent" &&
+        previous.projectedItem.visibility === timelineEntry.projectedItem.visibility &&
+        previous.projectedItem.sourceThreadId === timelineEntry.projectedItem.sourceThreadId &&
         previous.projectedItem.item.runId === timelineEntry.projectedItem.item.runId &&
         previous.projectedItem.item.providerTurnId ===
           timelineEntry.projectedItem.item.providerTurnId
@@ -3494,9 +3565,15 @@ export function decorateMessagesTimelineRows(
     /** Insert steer replies. Discord mode does not insert them unless this is on. */
     casualVoice?: boolean;
     preserveWorkingRow?: boolean;
+    hasMoreHistory?: boolean;
     timelineEntries?: ReadonlyArray<TimelineEntry>;
     providerByRunId?: ReadonlyMap<string, string>;
-    runs?: ReadonlyArray<{ readonly id: string; readonly status?: string | undefined }>;
+    runs?: ReadonlyArray<
+      { readonly id: string; readonly status?: string | undefined } & Pick<
+        TimelineMessageRun,
+        "startedAt" | "completedAt"
+      >
+    >;
   },
 ): MessagesTimelineRow[] {
   let previousDay: string | null = null;
@@ -3504,25 +3581,45 @@ export function decorateMessagesTimelineRows(
   let previousMessageAt = NaN;
   let foldedRunId: RunId | null = null;
   let foundUnread = false;
-  const watermark = options.lastVisitedAt === null ? NaN : Date.parse(options.lastVisitedAt);
+  const visitedAt = options.lastVisitedAt === null ? NaN : Date.parse(options.lastVisitedAt);
+  // Mark unread rewinds to one millisecond before the last finished turn completed, which can
+  // be followed by one at work. Its reply is on the timeline by then: divide at its start.
+  const markedUnread = options.runs?.findLast(
+    (run) => run.completedAt && DateTime.toEpochMillis(run.completedAt) - 1 === visitedAt,
+  );
+  const watermark = markedUnread?.startedAt
+    ? DateTime.toEpochMillis(markedUnread.startedAt) - 1
+    : visitedAt;
   const openedAt = Date.parse(options.openedAt);
+  // When older history has not yet loaded back to the last visit, every loaded
+  // turn is newer than the watermark; wait to draw "New" until the real boundary
+  // enters view (or all history is loaded) so it never lies at a page seam.
+  const earliestLoadedAt = (options.timelineEntries ?? rows).reduce<number>((min, entry) => {
+    const at = entry.createdAt === null ? NaN : Date.parse(entry.createdAt);
+    return Number.isFinite(at) && at < min ? at : min;
+  }, Infinity);
+  const unreadBoundaryLoaded =
+    !options.hasMoreHistory ||
+    markedUnread !== undefined ||
+    (Number.isFinite(watermark) && earliestLoadedAt <= watermark);
   // What the owner wrote is not news to them, whichever window or phone it was sent from.
   const ownMessage = (message: ChatMessage) =>
     message.role === "user" &&
     message.senderThreadId === undefined &&
     resolveUserMessagePresentation(message).attribution === null;
-  const firstUnseen = Number.isFinite(watermark)
-    ? options.timelineEntries?.find((entry) => {
-        const at = Date.parse(entry.createdAt);
-        return (
-          entry.kind === "message" &&
-          at > watermark &&
-          at <= openedAt &&
-          !ownMessage(entry.message) &&
-          !isBlankAssistantMessage(entry)
-        );
-      })
-    : undefined;
+  const firstUnseen =
+    unreadBoundaryLoaded && Number.isFinite(watermark)
+      ? options.timelineEntries?.find((entry) => {
+          const at = Date.parse(entry.createdAt);
+          return (
+            entry.kind === "message" &&
+            at > watermark &&
+            at <= openedAt &&
+            !ownMessage(entry.message) &&
+            !isBlankAssistantMessage(entry)
+          );
+        })
+      : undefined;
   const replies = options.casualVoice
     ? selectSteerReasoningReplies(
         (options.timelineEntries ?? []).flatMap((entry) => {
@@ -3607,6 +3704,7 @@ export function decorateMessagesTimelineRows(
         : undefined;
     if (day !== null) previousDay = day;
     const unreadDivider =
+      unreadBoundaryLoaded &&
       !foundUnread &&
       (firstUnseen?.kind === "message"
         ? message?.id === firstUnseen.message.id ||

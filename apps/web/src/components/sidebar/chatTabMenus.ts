@@ -29,6 +29,7 @@ export function parseChatTabMenuId(id: ChatTabMenuId): ChatTabMenuAction | null 
       return { kind: "new" };
     case "chat-tab:remove":
       return { kind: "remove" };
+    case "chat-tab:server-settings":
     case "chat-tab:rename":
       return { kind: "rename" };
     case "chat-tab:move-left":
@@ -42,15 +43,21 @@ export function parseChatTabMenuId(id: ChatTabMenuId): ChatTabMenuAction | null 
   }
 }
 
-/** "Move to tab" on chats: each tab (theirs checked), a new one, or out of their tab. */
+/**
+ * "Move to tab" on chats: each tab (theirs checked), a new one, or out of their tab. Null when
+ * none of these is possible.
+ */
 export function moveToChatTabMenuItem(input: {
   readonly tabs: ReadonlyArray<ChatTabView>;
   /** The tab every chat is in, when they share one. */
   readonly currentKey: string | null;
   readonly inSomeTab: boolean;
+  /** Whether this window has a place to name a new one. */
+  readonly canCreate: boolean;
   readonly count?: number;
   readonly discord?: boolean;
-}): ContextMenuItem<ChatTabMenuId> {
+}): ContextMenuItem<ChatTabMenuId> | null {
+  if (input.tabs.length === 0 && !input.canCreate && !input.inSomeTab) return null;
   const noun = input.discord ? "server" : "tab";
   return {
     id: "chat-tab:menu",
@@ -62,7 +69,15 @@ export function moveToChatTabMenuItem(input: {
         label: tab.name,
         ...(tab.key === input.currentKey ? { checked: true } : {}),
       })),
-      { id: "chat-tab:new", label: `New ${noun}…`, separatorBefore: input.tabs.length > 0 },
+      ...(input.canCreate
+        ? [
+            {
+              id: "chat-tab:new" as const,
+              label: `New ${noun}…`,
+              separatorBefore: input.tabs.length > 0,
+            },
+          ]
+        : []),
       ...(input.inSomeTab
         ? [
             {
@@ -79,13 +94,28 @@ export function moveToChatTabMenuItem(input: {
 export function chatTabStripMenuItems(
   tabs: ReadonlyArray<ChatTabView>,
   tab: ChatTabView,
+  { discord, privacy }: { discord: boolean; privacy: boolean },
 ): ReadonlyArray<ContextMenuItem<ChatTabMenuId>> {
   const index = tabs.findIndex((candidate) => candidate.key === tab.key);
   const others = tabs.filter((candidate) => candidate.key !== tab.key);
+  const edits: ContextMenuItem<ChatTabMenuId>[] = [];
+  if (!privacy) {
+    if (discord)
+      edits.push({ id: "chat-tab:server-settings", label: "Server settings", icon: "settings" });
+    edits.push({
+      id: "chat-tab:rename",
+      label: discord ? "Rename server" : "Rename tab",
+      icon: "pencil",
+    });
+  }
   return [
-    { id: "chat-tab:rename", label: "Rename tab", icon: "pencil" },
-    { id: "chat-tab:move-left", label: "Move left", disabled: index <= 0 },
-    { id: "chat-tab:move-right", label: "Move right", disabled: index >= tabs.length - 1 },
+    ...edits,
+    { id: "chat-tab:move-left", label: discord ? "Move up" : "Move left", disabled: index <= 0 },
+    {
+      id: "chat-tab:move-right",
+      label: discord ? "Move down" : "Move right",
+      disabled: index >= tabs.length - 1,
+    },
     ...(others.length > 0
       ? [
           {
@@ -98,6 +128,11 @@ export function chatTabStripMenuItems(
           },
         ]
       : []),
-    { id: "chat-tab:delete", label: "Delete tab", destructive: true, separatorBefore: true },
+    {
+      id: "chat-tab:delete",
+      label: discord ? "Delete server (keep chats)" : "Delete tab",
+      destructive: true,
+      separatorBefore: true,
+    },
   ];
 }

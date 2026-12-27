@@ -19,11 +19,13 @@ import type {
   EnvironmentId,
   ThreadId,
   WorkflowAgentStatus,
+  WorkflowDefinition,
   WorkflowNodeId,
   WorkflowRun,
   WorkflowRunAgent,
   WorkflowRunId,
 } from "@t3tools/contracts";
+import { validateWorkflow } from "@t3tools/shared/workflows";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
   ArrowLeftIcon,
@@ -72,6 +74,7 @@ import {
   runBoxes,
 } from "./workflowGraph";
 import { useWorkflowModelCatalog } from "./workflowModels";
+import { canvasDuration } from "./workflowMotion";
 import styles from "./workflows.module.css";
 import { useWorkflowRunTitle } from "./useWorkflowRunTitle";
 
@@ -113,9 +116,19 @@ export function WorkflowRunPage({
       </div>
     );
   }
+  // The canvas records what ran. Edit and Run again use today's drawing, if it still exists.
+  const workflow =
+    run.origin === "workflows"
+      ? view.state.workflows.find((entry) => entry.id === run.workflowId)
+      : undefined;
   return (
     <ReactFlowProvider key={run.id}>
-      <WorkflowRunView environmentId={environmentId} run={run} canEdit={view.canEdit} />
+      <WorkflowRunView
+        environmentId={environmentId}
+        run={run}
+        canEdit={view.canEdit}
+        workflow={workflow}
+      />
     </ReactFlowProvider>
   );
 }
@@ -162,10 +175,12 @@ function WorkflowRunView({
   environmentId,
   run,
   canEdit,
+  workflow,
 }: {
   readonly environmentId: EnvironmentId;
   readonly run: WorkflowRun;
   readonly canEdit: boolean;
+  readonly workflow: WorkflowDefinition | undefined;
 }) {
   const router = useRouter();
   const navigate = useNavigate();
@@ -326,6 +341,15 @@ function WorkflowRunView({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [againOpen, panelOpen]);
 
+  const editWorkflow = () =>
+    void navigate({
+      to: "/workflows/$environmentId/$workflowId",
+      params: { environmentId, workflowId: run.workflowId },
+    });
+  const issues = useMemo(
+    () => (againOpen && workflow ? validateWorkflow(workflow) : []),
+    [againOpen, workflow],
+  );
   const runAgain = async (task: string) => {
     const requestedFrom = router.state.location.href;
     const lead = readThreadShell(scopeThreadRef(environmentId, run.leadThreadId));
@@ -360,50 +384,43 @@ function WorkflowRunView({
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <WorkspacePageHeader electron={isElectron} className="border-b border-border/60">
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          aria-label="All workflows"
-          onClick={() => void navigate({ to: "/workflows" })}
-        >
-          <ArrowLeftIcon />
-        </Button>
-        <h1 className="truncate text-sm font-medium">{run.snapshot.name}</h1>
-        <RunStatusBadge status={run.status} />
-        <span className="text-xs text-muted-foreground">
-          <RunElapsed run={run} />
-        </span>
-        <div className="ml-auto flex items-center gap-1.5">
-          {run.origin === "workflows" ? (
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() =>
-                void navigate({
-                  to: "/workflows/$environmentId/$workflowId",
-                  params: { environmentId, workflowId: run.workflowId },
-                })
-              }
-            >
-              <PencilIcon />
+    <div className="@container/run flex h-full min-h-0 flex-col">
+      <div className="flex shrink-0 flex-col border-b border-border/60 @3xl/run:flex-row @3xl/run:items-center">
+        <WorkspacePageHeader electron={isElectron} className="min-w-0 @3xl/run:flex-1">
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label="All workflows"
+            onClick={() => void navigate({ to: "/workflows" })}
+          >
+            <ArrowLeftIcon />
+          </Button>
+          <h1 className="truncate text-sm font-medium">{run.snapshot.name}</h1>
+          <RunStatusBadge status={run.status} />
+          <span className="text-xs text-muted-foreground">
+            <RunElapsed run={run} />
+          </span>
+        </WorkspacePageHeader>
+        <div className="flex flex-wrap items-center gap-1.5 px-(--workspace-gutter-start) pb-2 @3xl/run:pb-0 @3xl/run:wco:pr-(--workspace-native-controls-inset)">
+          {workflow !== undefined ? (
+            <Button variant="ghost" size="sm" onClick={editWorkflow}>
+              <PencilIcon className="hidden @md/run:block" />
               Edit workflow
             </Button>
           ) : null}
-          {!live && run.origin === "workflows" ? (
+          {!live && workflow !== undefined ? (
             <Button
               variant="ghost"
               size="sm"
               disabled={!canEdit}
               onClick={() => setAgainOpen(true)}
             >
-              <RotateCcwIcon />
+              <RotateCcwIcon className="hidden @md/run:block" />
               Run again
             </Button>
           ) : null}
           <Button variant="outline" size="sm" onClick={() => openThread(run.leadThreadId)}>
-            <MessageSquareIcon />
+            <MessageSquareIcon className="hidden @md/run:block" />
             Open lead chat
           </Button>
           {live ? (
@@ -418,7 +435,7 @@ function WorkflowRunView({
             </Button>
           ) : null}
         </div>
-      </WorkspacePageHeader>
+      </div>
       {needing.length > 0 ? (
         <div className="flex items-center gap-2 overflow-x-auto border-b border-border/60 px-(--workspace-gutter-start) py-1.5">
           <span className="shrink-0 text-xs font-medium text-muted-foreground">Needs you</span>
@@ -439,9 +456,10 @@ function WorkflowRunView({
       <WorkflowStartDialog
         open={againOpen}
         onOpenChange={setAgainOpen}
-        workflowName={run.snapshot.name}
-        issues={[]}
-        onShowIssues={() => {}}
+        workflowName={workflow?.name}
+        nodes={workflow?.nodes ?? []}
+        issues={issues}
+        onShowIssues={editWorkflow}
         onStart={runAgain}
         initialTask={run.task}
       />
@@ -520,7 +538,7 @@ function WorkflowRunView({
             variant="ghost"
             size="icon-sm"
             aria-label="Fit to screen"
-            onClick={() => void flow.fitView({ padding: 0.2, duration: 240 })}
+            onClick={() => void flow.fitView({ padding: 0.2, duration: canvasDuration(240) })}
           >
             <Maximize2Icon />
           </Button>

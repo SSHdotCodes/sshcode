@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { ExpandedImageDialog } from "./ExpandedImageDialog";
 
 const confirm = vi.hoisted(() => vi.fn(() => Promise.resolve(false)));
+const download = vi.hoisted(() => vi.fn<() => Promise<void>>());
 vi.mock("../../confirmDialog", () => ({
   requestConfirmDialog: confirm,
   isConfirmDialogActive: () => false,
@@ -13,6 +14,7 @@ vi.mock("../../confirmDialog", () => ({
 vi.mock("../media/mediaContent", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../media/mediaContent")>()),
   readMediaBlob: () => Promise.resolve(new Blob()),
+  downloadMedia: download,
 }));
 
 let root: Root;
@@ -113,6 +115,34 @@ it("leaves an untouched or cancelled markup without asking", async () => {
   expect(onClose).toHaveBeenCalledOnce();
 });
 
+it("protects a drawing until its download starts, including after a failed attempt", async () => {
+  vi.stubGlobal("Path2D", vi.fn());
+  const canvas: { getContext(type: "2d"): Partial<CanvasRenderingContext2D> | null } =
+    HTMLCanvasElement.prototype;
+  vi.spyOn(canvas, "getContext").mockReturnValue({ drawImage() {}, stroke() {} });
+  vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((done) => done(new Blob()));
+  await openMarkup();
+  await drawCircle();
+  await act(async () => button("Done")!.click());
+
+  let fail!: (error: Error) => void;
+  const attempt = new Promise<void>((_, reject) => {
+    fail = reject;
+  });
+  download.mockReturnValueOnce(attempt).mockResolvedValueOnce(undefined);
+  await act(async () => button("Save image")!.click());
+  await escape();
+  expect(confirm).toHaveBeenCalledOnce();
+  await act(async () => fail(new Error("Could not save")));
+  await act(async () => button("Back to preview")!.click());
+  expect(confirm).toHaveBeenCalledTimes(2);
+
+  await act(async () => button("Save image")!.click());
+  await escape();
+  expect(confirm).toHaveBeenCalledTimes(2);
+  expect(button("Mark up image")).toBeDefined();
+});
+
 it("says a picture that loads but cannot be drawn may be damaged", async () => {
   await act(async () =>
     root.render(
@@ -124,4 +154,34 @@ it("says a picture that loads but cannot be drawn may be damaged", async () => {
   );
   await act(async () => find("img[alt='cut.png']")!.dispatchEvent(new Event("error")));
   expect(document.body.textContent).toContain("may be damaged");
+});
+
+it("shows the sent size and the full size saved from a large attachment", async () => {
+  const name = "photo.jpg";
+  const src = "blob:sent";
+  const actionsSource = {
+    kind: "image" as const,
+    name,
+    src,
+    original: {
+      name,
+      src: "blob:original",
+      mimeType: "image/jpeg" as const,
+      sizeBytes: 275654,
+      width: 8000,
+      height: 5000,
+      sentSize: { width: 2000, height: 1250 },
+    },
+  };
+  await act(async () =>
+    root.render(
+      <ExpandedImageDialog
+        preview={{ index: 0, images: [{ name, src, actionsSource }] }}
+        onClose={onClose}
+      />,
+    ),
+  );
+  expect(document.body.textContent).toContain(
+    "Sent to the model at 2000 px · saving full size (8000 × 5000)",
+  );
 });

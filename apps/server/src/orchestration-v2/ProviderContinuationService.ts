@@ -3,6 +3,7 @@ import {
   isOverviewThreadId,
   type OrchestrationV2ThreadProjection,
   type MessageId,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -13,12 +14,27 @@ import * as Option from "effect/Option";
 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import { isUndeliveredMailboxSteer } from "./NotificationMailbox.ts";
 import { taskReference } from "./taskReference.ts";
 
 const CONTINUATION_MESSAGE_TEXT = "Background task completed.";
+
+/**
+ * What a wake writes into the chat. A turn refuses a longer message than people may send, and the
+ * agent's answer to the results would never be shown; the agent has a buffered wake's full text.
+ */
+function wakeText(detail: string): string {
+  const text = expandAssistantCitationsForProvider(detail);
+  if (text.length <= PROVIDER_SEND_TURN_MAX_INPUT_CHARS) return detail;
+  const note = `\n\n[Shortened here from ${text.length.toLocaleString("en-US")} characters]`;
+  let end = PROVIDER_SEND_TURN_MAX_INPUT_CHARS - note.length;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return `${text.slice(0, end)}${note}`;
+}
 
 function delegatedCompletionText(taskIds: ReadonlyArray<string>): string {
   return `Tasks finished. Read task_status: ${taskIds.map(taskReference).join(", ")}.`;
@@ -92,7 +108,11 @@ export const layer = Layer.effectDiscard(
             threadId: request.threadId,
             ordinal: 1,
           });
-        const checkMessage = textWake && offer.attempts > 1 ? offer.messageId : undefined;
+        // A replay can arrive under the original command after a retry id committed.
+        const checkMessage =
+          textWake && (offer.attempts > 1 || request.messageId !== undefined)
+            ? offer.messageId
+            : undefined;
         const projection = yield* threads.getThreadRecords(
           request.threadId,
           ["messages", "runs", "providerTurns"],
@@ -107,8 +127,11 @@ export const layer = Layer.effectDiscard(
         if (
           checkMessage !== undefined &&
           projection.messages.some((message) => message.id === checkMessage)
-        )
+        ) {
+          // A dispatch can commit and still fail to return its result.
+          if (request.clearIfCurrent) yield* request.clearIfCurrent();
           return;
+        }
         if (projection.thread.archivedAt !== null || projection.thread.deletedAt !== null) {
           yield* Effect.logInfo("orchestration-v2.provider-continuation.thread-archived", {
             threadId: request.threadId,
@@ -220,7 +243,7 @@ export const layer = Layer.effectDiscard(
           commandId,
           threadId: request.threadId,
           messageId,
-          text: request.detail ?? CONTINUATION_MESSAGE_TEXT,
+          text: wakeText(request.detail ?? CONTINUATION_MESSAGE_TEXT),
           notification: request.notification ?? {
             source: { kind: "background_task" },
             outcome: "updated",

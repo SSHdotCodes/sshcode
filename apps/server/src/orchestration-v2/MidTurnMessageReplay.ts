@@ -128,18 +128,29 @@ export const unreadMidTurnMessages = Effect.fn("MidTurnMessageReplay.unreadMidTu
   },
 );
 
+export type ReplayableMessage = Pick<
+  OrchestrationV2ConversationMessage,
+  "text" | "context" | "attachments" | "linkedPeer" | "senderThreadId" | "senderLabel"
+>;
+
+/** A stored message as the agent read it, or would have. */
+export const replayedText = (message: ReplayableMessage) =>
+  linkedPeerPrompt(message.linkedPeer, message.text, message.senderThreadId, message.senderLabel);
+
+const unreadBlock = (message: ReplayableMessage) =>
+  `${UNREAD_MESSAGE_LABEL}\n${replayedText(message)}\n\n`;
+
+/** The text of a request without the `unread` messages in front of it, which are sent again. */
+export const withoutUnreadMessages = (text: string, unread: ReadonlyArray<ReplayableMessage>) =>
+  unread.reduce((left, message) => left.replace(unreadBlock(message), ""), text);
+
 /**
  * A continuation prompt that re-sends `unread` ahead of `prompt`. Their
  * attachments and context come along; the turn start projects the context.
  */
 export function withUnreadMessages(
   prompt: string,
-  unread: ReadonlyArray<
-    Pick<
-      OrchestrationV2ConversationMessage,
-      "text" | "context" | "attachments" | "linkedPeer" | "senderThreadId" | "senderLabel"
-    >
-  >,
+  unread: ReadonlyArray<ReplayableMessage>,
 ): {
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
@@ -155,13 +166,7 @@ export function withUnreadMessages(
     if (!records.some((existing) => existing.contextId === record.contextId)) records.push(record);
   }
   return {
-    text: [
-      ...unread.map(
-        (message) =>
-          `${UNREAD_MESSAGE_LABEL}\n${linkedPeerPrompt(message.linkedPeer, message.text, message.senderThreadId, message.senderLabel)}`,
-      ),
-      prompt,
-    ].join("\n\n"),
+    text: [...unread.map(unreadBlock), prompt].join(""),
     attachments,
     ...(records.length === 0 ? {} : { context: { version: 1, records } }),
   };

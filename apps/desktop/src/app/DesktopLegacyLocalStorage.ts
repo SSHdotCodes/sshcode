@@ -56,7 +56,12 @@ const make = Effect.gen(function* () {
         newest = Math.max(newest, mtime);
       }
       return newest;
-    }).pipe(Effect.option);
+    }).pipe(
+      Effect.catchIf(
+        (error) => error.reason._tag === "NotFound",
+        () => Effect.succeed(null),
+      ),
+    );
 
   /** The V1 profile whose Local Storage was written most recently, if any. */
   const findV1LocalStorage = Effect.gen(function* () {
@@ -64,8 +69,8 @@ const make = Effect.gen(function* () {
     for (const name of V1_PROFILE_NAMES) {
       const directory = path.join(environment.appDataDirectory, name, "Local Storage", "leveldb");
       const mtime = yield* newestFileMtime(directory);
-      if (Option.isNone(mtime)) continue;
-      if (newest === null || mtime.value > newest.mtime) newest = { directory, mtime: mtime.value };
+      if (mtime === null) continue;
+      if (newest === null || mtime > newest.mtime) newest = { directory, mtime };
     }
     return newest?.directory ?? null;
   });
@@ -88,7 +93,15 @@ const make = Effect.gen(function* () {
     const marker = path.join(userDataPath, MARKER_FILE_NAME);
     if (yield* fs.exists(marker).pipe(Effect.orElseSucceed(() => true))) return;
     yield* Ref.set(markerPath, Option.some(marker));
-    const directory = yield* findV1LocalStorage;
+    // Only an absent profile can be ruled out. An unreadable one might have the newest drafts.
+    const found = yield* findV1LocalStorage.pipe(
+      Effect.tapError((error) =>
+        Effect.logWarning("Could not check V1 Local Storage; will retry next launch", error),
+      ),
+      Effect.option,
+    );
+    if (Option.isNone(found)) return;
+    const directory = found.value;
     if (directory === null) return yield* writeMarker;
     const origin = ElectronProtocol.getDesktopUrl(false).replace(/\/$/, "");
     const read = yield* readChromiumLocalStorage(directory, origin).pipe(

@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
@@ -8,6 +8,8 @@ import * as ModelPreferences from "../../../provider/ModelPreferences.ts";
 import { agentToolCatalog, agentToolListVisible } from "../../AgentToolCatalog.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import { idleThreadProjection, liveThreadShell } from "../../McpToolAccess.testkit.ts";
+import { layerThreadManagementMock } from "../../ThreadManagement.testkit.ts";
 import * as Handlers from "./handlers.ts";
 import { ModelPreferencesToolkit } from "./tools.ts";
 
@@ -45,8 +47,20 @@ it.effect.each(["agent", "outside", "no-capability"] as const)(
             : undefined,
         capabilities: new Set(caller === "no-capability" ? [] : ["orchestration"]),
       };
+      const threadId = ThreadId.make("rankings-thread");
+      const shell = {
+        ...liveThreadShell(threadId),
+        projectId: ProjectId.make("rankings-project"),
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+      };
+      const projection = idleThreadProjection(shell);
       const dependencies = Layer.mergeAll(
         Layer.succeed(McpInvocationContext.McpInvocationContext, scope),
+        layerThreadManagementMock({
+          getThreadProjection: () => Effect.succeed(projection),
+          getThreadRecords: () => Effect.succeed(projection as never),
+          getThreadShell: () => Effect.succeed(shell),
+        }),
         Layer.mock(ModelPreferences.ModelPreferences)({
           lookup: (query) =>
             Effect.sync(() => {

@@ -9,7 +9,7 @@ import {
 
 describe("parseGithubLink", () => {
   it.each([
-    ["https://github.com/BetterWright/betterwright", "BetterWright/betterwright"],
+    ["https://github.com/SilverBridge/silverbridge", "SilverBridge/silverbridge"],
     ["https://github.com/owner/repo/", "owner/repo"],
     ["https://github.com/owner/repo.git?tab=readme#readme", "owner/repo"],
     ["https://github.com/owner/repo/pull/239/files", "owner/repo#239"],

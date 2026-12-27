@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { onClockResume } from "../lib/onClockResume";
 
 /** Minute-quantized UI clock ("YYYY-MM-DDTHH:MM"). One module-level timer
     feeds every consumer through useSyncExternalStore. */
@@ -9,7 +10,7 @@ function currentMinute(): string {
 
 let nowMinute = currentMinute();
 let timerId: ReturnType<typeof setTimeout> | null = null;
-let timerIsInterval = false;
+let stopWatching: (() => void) | undefined;
 const listeners = new Set<() => void>();
 
 function tick(): void {
@@ -21,14 +22,11 @@ function tick(): void {
 }
 
 function startTimer(): void {
-  // Align to the next UTC minute boundary, then tick every 60s. Ticks re-read
-  // the clock, so a throttled or late timer self-corrects when it fires.
-  timerIsInterval = false;
+  // Align again after a late tick or a sleep that stopped the browser's timers.
   timerId = globalThis.setTimeout(
     () => {
+      startTimer();
       tick();
-      timerIsInterval = true;
-      timerId = globalThis.setInterval(tick, 60_000);
     },
     60_000 - (Date.now() % 60_000),
   );
@@ -37,13 +35,19 @@ function startTimer(): void {
 function subscribe(listener: () => void): () => void {
   if (listeners.size === 0) {
     startTimer();
+    stopWatching = onClockResume(() => {
+      if (timerId !== null) globalThis.clearTimeout(timerId);
+      startTimer();
+      tick();
+    });
   }
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
     if (listeners.size === 0 && timerId !== null) {
-      if (timerIsInterval) globalThis.clearInterval(timerId);
-      else globalThis.clearTimeout(timerId);
+      stopWatching?.();
+      stopWatching = undefined;
+      globalThis.clearTimeout(timerId);
       timerId = null;
     }
   };

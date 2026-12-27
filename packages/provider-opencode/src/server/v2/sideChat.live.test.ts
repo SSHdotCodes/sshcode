@@ -202,7 +202,13 @@ describe.runIf(binary !== undefined)("OpenCode /btw native prefix contract", () 
           Effect.provideService(OpenCode2Server.OpenCode2Server, {
             retire: Effect.void,
             withConnection: (use) =>
-              use({ ...connection, url: native.url, version: "2", external: true }),
+              use({
+                ...connection,
+                url: native.url,
+                version: "2",
+                external: true,
+                environment: {},
+              }),
           }),
         );
         const now = yield* DateTime.now;

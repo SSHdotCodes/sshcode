@@ -25,6 +25,7 @@ import {
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ThreadProjection,
+  OrchestratorMcpAskUserResult,
   OrchestratorMcpCreateThreadsResult,
   OrchestratorMcpDelegateTaskResult,
   OrchestratorMcpTaskCancelResult,
@@ -140,6 +141,7 @@ const createdThreadFailurePrompt = "Fail the created chat before provider output
 const queuedFollowupPrompt = "Complete the queued follow-up and return the final result.";
 const queuedFollowupResult = "Queued delegated follow-up completed.";
 
+const decodeAskUserResult = Schema.decodeUnknownEffect(OrchestratorMcpAskUserResult);
 const decodeCreateThreadsResult = Schema.decodeUnknownEffect(OrchestratorMcpCreateThreadsResult);
 const decodeDelegateTaskResult = Schema.decodeUnknownEffect(OrchestratorMcpDelegateTaskResult);
 const decodeTaskCancelResult = Schema.decodeUnknownEffect(OrchestratorMcpTaskCancelResult);
@@ -891,6 +893,25 @@ describe("orchestrator MCP toolkit", () => {
                 );
             const invoke = (name: string, args: Record<string, unknown>) =>
               invokeAs(invocation, name, args);
+
+            const pasted = "long text ".repeat(2_000).trim();
+            for (const [name, args, hint] of [
+              ["t3_thread_read", { threadId: pasted }, "t3_thread_list"],
+              ["t3_thread_wait", { threadId: pasted }, "t3_thread_list"],
+              ["t3_thread_send", { threadId: pasted, message: "Hello" }, "t3_thread_list"],
+              ["t3_thread_interrupt", { threadId: pasted }, "t3_thread_list"],
+              [
+                "t3_thread_update",
+                { threadId: pasted, action: "rename", title: "Test" },
+                "t3_thread_list",
+              ],
+              ["t3_thread_wait", { threadId: parentThreadId, runId: pasted }, "t3_thread_read"],
+              ["scheduled_task_runs", { id: pasted }, "list_scheduled_tasks"],
+            ] as const) {
+              const error = declaredFailure(yield* invoke(name, args));
+              expect(error.message.length, name).toBeLessThan(160);
+              expect(error.message, name).toContain(hint);
+            }
 
             // Settling would stop the session, so the agent's own turn keeps running.
             const deferredSettle = yield* invoke("t3_thread_organize", { action: "settle" });
@@ -2595,6 +2616,15 @@ describe("orchestrator MCP toolkit", () => {
                 legacyDelegatedRun,
               ),
             ).toBe(false);
+            // The parent can ask to archive Claude's chat while a follow-up is still running.
+            const childArchive = yield* invoke("t3_thread_organize", {
+              threadId: delegatedChildThreadId,
+              action: "archive",
+            });
+            expect(childArchive.structuredContent).toEqual({ archivesWhenTurnEnds: true });
+            const childShell = yield* orchestrator.getThreadShell(delegatedChildThreadId);
+            expect(childShell?.archivedAt).toBeNull();
+            expect(childShell?.activeRunId).toBe(activeChildFollowupRunId);
             const completedTaskCancelCall = yield* invoke("task_cancel", {
               taskId: delegated.taskId,
               reason: "Stop the child's later work too.",
@@ -2878,6 +2908,16 @@ describe("orchestrator MCP toolkit", () => {
             ).pipe(Effect.orDie);
             expect(repeatedRename.commandId).toBe(renamed.commandId);
             expect(repeatedRename.sequence).toBe(renamed.sequence);
+            const retryTitle = (title: string) =>
+              invoke("t3_thread_update", {
+                threadId: emptyThread.threadId,
+                action: "rename",
+                title,
+                clientRequestId: "metadata-rename-1",
+              });
+            expect(declaredFailure(yield* retryTitle("Wrong title"))).toMatchObject({
+              code: "invalid_request",
+            });
             for (const [action, settled] of [
               ["settle", true],
               ["settle", true],
@@ -2917,6 +2957,23 @@ describe("orchestrator MCP toolkit", () => {
               number: 8689,
               url: "https://github.com/pingdotgg/t3code/pull/8689",
             });
+            // The rename was delivered before the link. Its receipt is not the current chat.
+            const afterLink = yield* retryTitle("Metadata-managed thread");
+            expect(afterLink.structuredContent).toMatchObject({
+              sequence: renamed.sequence,
+              linkedPullRequest: linked.linkedPullRequest,
+            });
+            const changedLink = yield* invoke("t3_thread_update", {
+              threadId: emptyThread.threadId,
+              action: "link_pull_request",
+              pullRequest: {
+                repository: "orchard/trays",
+                number: 19,
+                url: "https://example.org/orchard/trays/pull/19",
+              },
+              clientRequestId: "metadata-link-1",
+            });
+            expect(declaredFailure(changedLink)).toMatchObject({ code: "invalid_request" });
             const metadataReadCall = yield* invoke("t3_thread_read", {
               threadId: emptyThread.threadId,
               includeDetails: true,
@@ -3745,6 +3802,15 @@ describe("orchestrator MCP toolkit", () => {
               runId: runToCancel.id,
               commandId: CommandId.make("command:mcp-active:owner-clears-queued"),
             });
+            // An archive from another chat must leave the turn visible and interruptible.
+            const archiveCall = yield* invoke("t3_thread_organize", {
+              threadId: activeThread.threadId,
+              action: "archive",
+            });
+            const beforeStop = yield* orchestrator.getThreadProjection(activeThread.threadId);
+            expect(beforeStop.thread.archivedAt).toBeNull();
+            expect(beforeStop.runs.find((run) => run.id === activeRun.id)?.status).toBe("running");
+            expect(archiveCall.structuredContent).toEqual({ archivesWhenTurnEnds: true });
             const interruptCall = yield* invoke("t3_thread_interrupt", {
               threadId: activeThread.threadId,
               reason: "The orchestration loop has enough evidence.",
@@ -3763,6 +3829,9 @@ describe("orchestrator MCP toolkit", () => {
               interruptedWaitCall.structuredContent,
             ).pipe(Effect.orDie);
             expect(interruptedWait.status).toBe("interrupted");
+            expect(
+              (yield* orchestrator.getThreadProjection(activeThread.threadId)).thread.archivedAt,
+            ).toBeNull();
             const repeatedInterruptCall = yield* invoke("t3_thread_interrupt", {
               threadId: activeThread.threadId,
               runId: activeRun.id,
@@ -4005,6 +4074,44 @@ describe("orchestrator MCP toolkit", () => {
               )).runtimeRequests.find((request) => request.id === pendingRequestTarget.requestId)
                 ?.status,
             ).toBe("resolved");
+            // Only the options on the winning card can be answered, even if both calls
+            // checked for an earlier question before either committed.
+            const askBasket = (label: string, important = true) =>
+              invokeAs(
+                {
+                  ...invocation,
+                  thread: {
+                    threadId: question.childThreadId!,
+                    providerInstanceId: codexInstanceId,
+                    providerSessionId: asking.providerSessions[0]!.id,
+                  },
+                },
+                "ask_user",
+                {
+                  clientRequestId: "basket",
+                  questions: [{ question: "Which basket?", options: [{ label }], important }],
+                },
+              );
+            const choices = ["Pear", "Apple"];
+            const replies = yield* Effect.forEach(choices, (label) => askBasket(label), {
+              concurrency: 2,
+            });
+            const winner = replies.findIndex((reply) => !reply.isError);
+            expect(replies.filter((reply) => !reply.isError)).toHaveLength(1);
+            expect(declaredFailure(replies[1 - winner]!)).toMatchObject({
+              code: "invalid_request",
+            });
+            const basketCard = yield* decodeAskUserResult(replies[winner]!.structuredContent);
+            expect((yield* askBasket(choices[winner]!)).structuredContent).toEqual(basketCard);
+            expect((yield* askBasket(choices[1 - winner]!)).isError).toBe(true);
+            expect((yield* askBasket(choices[winner]!, false)).isError).toBe(true);
+            const visible = yield* invoke("t3_pending_request_read", {
+              threadId: taskReference(question.id),
+              requestId: basketCard.requestId,
+            });
+            expect(visible.structuredContent).toMatchObject({
+              questions: [{ options: [{ label: choices[winner] }] }],
+            });
             yield* invoke("task_cancel", {
               taskId: question.id,
               clientRequestId: "cancel-wait-question-1",
@@ -5384,6 +5491,30 @@ describe("orchestrator MCP toolkit", () => {
           expect(yield* Ref.get(capturedTurns)).toEqual([
             { instanceId: claudeInstanceId, threadId: scratchThreadId, text: scratchPrompt },
             { instanceId: codexInstanceId, threadId, text: prompt },
+          ]);
+
+          catalog.push(...providers.map(makeProviderSnapshot));
+          const prompts = ["Count the trays.", "Check the labels."];
+          const race = yield* Effect.forEach(
+            prompts,
+            (text) =>
+              invoke("create_threads", {
+                projectId,
+                clientRequestId: "same-key",
+                threads: [{ prompt: text }],
+              }),
+            { concurrency: 2 },
+          );
+          expect(race.filter((reply) => !reply.isError)).toHaveLength(1);
+          const winner = race.findIndex((reply) => !reply.isError);
+          expect(declaredFailure(race[1 - winner]!)).toMatchObject({ code: "invalid_request" });
+          const accepted = yield* decodeCreateThreadsResult(race[winner]!.structuredContent);
+          expect((yield* Ref.get(capturedTurns)).slice(2)).toEqual([
+            {
+              instanceId: codexInstanceId,
+              threadId: accepted.threads[0]!.threadId,
+              text: prompts[winner],
+            },
           ]);
         }).pipe(Effect.provide(layerTest));
       }),

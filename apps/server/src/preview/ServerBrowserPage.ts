@@ -20,6 +20,7 @@ import {
 import { constVoid } from "effect/Function";
 import type { CDPSession, ElementHandle, Frame, JSHandle, Locator, Page } from "playwright-core";
 import * as NodeCrypto from "node:crypto";
+import * as NodeZlib from "node:zlib";
 import { BrowserControlInterrupted } from "./SessionControl.ts";
 
 const MAX_EVALUATION_BYTES = 64_000;
@@ -424,6 +425,20 @@ class HiddenFieldsUnsettled extends Error {}
 /** A frame did not answer in time, such as one that hangs or whose server never replies. */
 class FrameSilent extends Error {}
 
+interface ViewportRect {
+  readonly left: number;
+  readonly top: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+interface HiddenFieldSnapshot {
+  readonly values: ReadonlyArray<string>;
+  /** For each value, whether the field gives none of it away on screen: it is empty or draws dots. */
+  readonly covered: ReadonlyArray<boolean>;
+  readonly rects: ReadonlyArray<ViewportRect & { readonly covered: boolean }>;
+}
+
 /**
  * One frame's hidden fields in document order: password inputs, password fields
  * a "show password" toggle revealed, and fields CSS masks. Empty ones count, so
@@ -431,6 +446,49 @@ class FrameSilent extends Error {}
  * shadow-piercing `input, textarea` match, and returns null past the limits
  * without sending any value.
  */
+const hiddenFieldsInFrame = (
+  elements: ReadonlyArray<unknown>,
+  limits: { readonly fields: number; readonly length: number },
+): HiddenFieldSnapshot | null => {
+  const values: Array<string> = [];
+  const allCovered: Array<boolean> = [];
+  const rects: Array<ViewportRect & { readonly covered: boolean }> = [];
+  for (const element of elements) {
+    const field = element as {
+      readonly type: string;
+      readonly value: string;
+      getAttribute(name: string): string | null;
+      getBoundingClientRect(): ViewportRect;
+    };
+    // Browsers draw a password input's dots with this property too.
+    const dots = !/^(?:none)?$/.test(
+      (
+        globalThis as unknown as {
+          getComputedStyle(element: unknown): { getPropertyValue(name: string): string };
+        }
+      )
+        .getComputedStyle(field)
+        .getPropertyValue("-webkit-text-security"),
+    );
+    const hidden =
+      dots ||
+      field.type === "password" ||
+      /\b(?:current|new)-password\b/i.test(field.getAttribute("autocomplete") ?? "");
+    if (!hidden) continue;
+    const value = field.value;
+    if (values.length === limits.fields || value.length > limits.length) return null;
+    const covered = dots || value === "";
+    values.push(value);
+    allCovered.push(covered);
+    const rect = field.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      const { left, top, width, height } = rect;
+      rects.push({ left, top, width, height, covered });
+    }
+  }
+  return { values, covered: allCovered, rects };
+};
+
 const hiddenFieldValues = (
   elements: ReadonlyArray<unknown>,
   limits: { readonly fields: number; readonly length: number },
@@ -462,7 +520,10 @@ const hiddenFieldValues = (
   return values;
 };
 
-type HiddenFieldRead = ReadonlyArray<string> | "overflow" | "unread";
+type HiddenFieldRead =
+  | (Omit<HiddenFieldSnapshot, "rects"> & { readonly rects: HiddenFieldSnapshot["rects"] | null })
+  | "overflow"
+  | "unread";
 
 interface HiddenFieldEditCount {
   stop(): number;
@@ -560,22 +621,154 @@ const countHiddenFieldEdits = async (page: Page) => {
   return { silent: silent as ReadonlySet<Frame>, stop };
 };
 
+interface FrameViewportTransform {
+  readonly x: number;
+  readonly y: number;
+  readonly scaleX: number;
+  readonly scaleY: number;
+}
+
+const frameElementViewportTransform = (element: unknown): FrameViewportTransform => {
+  const iframe = element as {
+    readonly offsetWidth: number;
+    readonly offsetHeight: number;
+    readonly clientLeft: number;
+    readonly clientTop: number;
+    readonly getBoundingClientRect: () => ViewportRect;
+  };
+  const { getComputedStyle } = globalThis as unknown as {
+    readonly getComputedStyle: (element: unknown) => {
+      readonly paddingLeft: string;
+      readonly paddingTop: string;
+    };
+  };
+  const style = getComputedStyle(iframe);
+  const rect = iframe.getBoundingClientRect();
+  const scaleX = iframe.offsetWidth > 0 ? rect.width / iframe.offsetWidth : 1;
+  const scaleY = iframe.offsetHeight > 0 ? rect.height / iframe.offsetHeight : 1;
+  return {
+    x: rect.left + (iframe.clientLeft + Number.parseFloat(style.paddingLeft)) * scaleX,
+    y: rect.top + (iframe.clientTop + Number.parseFloat(style.paddingTop)) * scaleY,
+    scaleX,
+    scaleY,
+  };
+};
+
+const frameElementOuterRect = (element: unknown): ViewportRect => {
+  const rect = (element as { getBoundingClientRect(): ViewportRect }).getBoundingClientRect();
+  return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+};
+
+const frameViewportTransform = async (
+  page: Page,
+  frame: Frame,
+): Promise<FrameViewportTransform | null> => {
+  const chain: Array<FrameViewportTransform> = [];
+  let current: Frame | null = frame;
+  while (current !== null && current !== page.mainFrame()) {
+    try {
+      const owner = await withDeadline(
+        current.frameElement(),
+        HIDDEN_FIELDS_READ_TIMEOUT_MS,
+        () => new Error("Locating hidden-field iframe timed out."),
+      );
+      try {
+        const box = await withDeadline(
+          owner.evaluate(frameElementViewportTransform),
+          HIDDEN_FIELDS_READ_TIMEOUT_MS,
+          () => new Error("Measuring hidden-field iframe timed out."),
+        );
+        chain.push(box);
+      } finally {
+        await owner.dispose().catch(constVoid);
+      }
+    } catch {
+      return null;
+    }
+    current = current.parentFrame();
+  }
+  let offset: FrameViewportTransform = { x: 0, y: 0, scaleX: 1, scaleY: 1 };
+  for (let i = chain.length - 1; i >= 0; i -= 1) {
+    const step = chain[i]!;
+    offset = {
+      x: offset.x + step.x * offset.scaleX,
+      y: offset.y + step.y * offset.scaleY,
+      scaleX: offset.scaleX * step.scaleX,
+      scaleY: offset.scaleY * step.scaleY,
+    };
+  }
+  return offset;
+};
+
+const frameViewportOuterRect = async (page: Page, frame: Frame): Promise<ViewportRect | null> => {
+  const parent = frame.parentFrame();
+  if (parent === null) return null;
+  const parentOffset = await frameViewportTransform(page, parent);
+  if (parentOffset === null) return null;
+  try {
+    const owner = await withDeadline(
+      frame.frameElement(),
+      HIDDEN_FIELDS_READ_TIMEOUT_MS,
+      () => new Error("Locating silent iframe timed out."),
+    );
+    try {
+      const box = await withDeadline(
+        owner.evaluate(frameElementOuterRect),
+        HIDDEN_FIELDS_READ_TIMEOUT_MS,
+        () => new Error("Measuring silent iframe timed out."),
+      );
+      return {
+        left: parentOffset.x + box.left * parentOffset.scaleX,
+        top: parentOffset.y + box.top * parentOffset.scaleY,
+        width: box.width * parentOffset.scaleX,
+        height: box.height * parentOffset.scaleY,
+      };
+    } finally {
+      await owner.dispose().catch(constVoid);
+    }
+  } catch {
+    return null;
+  }
+};
+
 /** Every frame's hidden fields, but for the `silent` ones, which the tree must then show nothing of. */
 const readHiddenFields = async (
   page: Page,
   silent: ReadonlySet<Frame>,
+  includeRects: boolean,
 ): Promise<ReadonlyMap<Frame, HiddenFieldRead>> => {
   const frames = page.frames().filter((frame) => !silent.has(frame));
   return new Map(
     await Promise.all(
       frames.map(async (frame): Promise<readonly [Frame, HiddenFieldRead]> => {
         try {
-          const values = await withDeadline(
-            frame.locator("input, textarea").evaluateAll(hiddenFieldValues, HIDDEN_FIELD_LIMITS),
+          const snapshot = await withDeadline(
+            frame.locator("input, textarea").evaluateAll(hiddenFieldsInFrame, HIDDEN_FIELD_LIMITS),
             HIDDEN_FIELDS_READ_TIMEOUT_MS,
             () => new Error("Reading hidden fields timed out."),
           );
-          return [frame, values ?? "overflow"];
+          if (snapshot === null) return [frame, "overflow"];
+          if (
+            typeof snapshot !== "object" ||
+            !Array.isArray(snapshot.values) ||
+            !Array.isArray(snapshot.covered) ||
+            !Array.isArray(snapshot.rects)
+          ) {
+            return [frame, "unread"];
+          }
+          if (!includeRects || snapshot.rects.length === 0) {
+            return [frame, { ...snapshot, rects: [] }];
+          }
+          const offset = await frameViewportTransform(page, frame);
+          if (offset === null) return [frame, { ...snapshot, rects: null }];
+          const rects = snapshot.rects.map((rect) => ({
+            covered: rect.covered,
+            left: offset.x + rect.left * offset.scaleX,
+            top: offset.y + rect.top * offset.scaleY,
+            width: rect.width * offset.scaleX,
+            height: rect.height * offset.scaleY,
+          }));
+          return [frame, { ...snapshot, rects }];
         } catch {
           // A page error can quote page state, so none of it is kept.
           return [frame, "unread"];
@@ -626,37 +819,54 @@ const hiddenValuesToMask = (
   after: ReadonlyMap<Frame, HiddenFieldRead>,
   edits: ReadonlyMap<Frame, number | null>,
 ):
-  | { readonly values: ReadonlyArray<string> }
+  | {
+      readonly values: ReadonlyArray<string>;
+      readonly rects: ReadonlyArray<ViewportRect> | null;
+    }
   | { readonly withheld: string; readonly retry: boolean } => {
   const values = new Set<string>();
+  const rects: Array<ViewportRect> = [];
+  let rectsComplete = true;
   for (const frame of new Set([...before.keys(), ...after.keys()])) {
-    const first = before.get(frame) ?? [];
-    const second = after.get(frame) ?? [];
+    const first = before.get(frame);
+    const second = after.get(frame);
     if (first === "overflow" || second === "overflow") {
       return { withheld: TOO_MUCH_HIDDEN_TEXT, retry: false };
     }
     const edited = edits.get(frame) ?? null;
+    const firstValues = first === undefined || first === "unread" ? [] : first.values;
+    const secondValues = second === undefined || second === "unread" ? [] : second.values;
     // A frame whose count did not start or was lost cannot vouch for its
     // fields. That matters only where it has hidden fields.
     if (
       first === "unread" ||
       second === "unread" ||
-      (edited === null && first.length + second.length > 0)
+      (edited === null && firstValues.length + secondValues.length > 0)
     ) {
       return { withheld: FRAME_UNCHECKED, retry: true };
     }
     if (
       (edited !== null && edited > 0) ||
-      (!containedIn(first, second) && !containedIn(second, first))
+      (!containedIn(firstValues, secondValues) && !containedIn(secondValues, firstValues))
     ) {
       return { withheld: "password fields changed while it was captured.", retry: true };
     }
-    for (const value of [...first, ...second]) if (value) values.add(value);
+    for (const value of [...firstValues, ...secondValues]) if (value) values.add(value);
+    // A login page keeps its empty and dotted fields in the picture. Where a field may have
+    // switched between dots and text while the picture was taken, all of them are painted over.
+    const steady =
+      first?.covered.length === second?.covered.length &&
+      first?.covered.every((covered, index) => covered === second?.covered[index]) === true;
+    for (const read of [first, second]) {
+      if (read === undefined || (steady && read.covered.every(Boolean))) continue;
+      if (read.rects === null) rectsComplete = false;
+      else rects.push(...read.rects.filter((rect) => !steady || !rect.covered));
+    }
   }
   if (values.size > HIDDEN_FIELD_LIMITS.fields) {
     return { withheld: TOO_MUCH_HIDDEN_TEXT, retry: false };
   }
-  return { values: [...values] };
+  return { values: [...values], rects: rectsComplete ? rects : null };
 };
 
 /** How Playwright prints a field value: zero-width characters dropped, whitespace collapsed. */
@@ -735,6 +945,116 @@ const contentRanges = (line: string): ReadonlyArray<readonly [number, number]> =
   if (line.startsWith(": ", rest)) ranges.push([rest + 2, line.length]);
   else if (rest < line.length && line.slice(rest) !== ":") ranges.push([rest, line.length]);
   return ranges;
+};
+
+interface FrameOffset {
+  readonly x: number;
+  readonly y: number;
+  readonly scaleX: number;
+  readonly scaleY: number;
+}
+const NO_OFFSET: FrameOffset = { x: 0, y: 0, scaleX: 1, scaleY: 1 };
+
+/**
+ * Where an iframe's own page starts inside the iframe's box, and how large it is drawn. Runs in the
+ * page, so it uses nothing from here.
+ */
+const frameContentOffset = (element: unknown): FrameOffset => {
+  const iframe = element as {
+    readonly offsetWidth: number;
+    readonly offsetHeight: number;
+    readonly clientLeft: number;
+    readonly clientTop: number;
+    readonly getBoundingClientRect: () => { readonly width: number; readonly height: number };
+  };
+  const { getComputedStyle } = globalThis as unknown as {
+    readonly getComputedStyle: (element: unknown) => {
+      readonly paddingLeft: string;
+      readonly paddingTop: string;
+    };
+  };
+  const style = getComputedStyle(iframe);
+  const rect = iframe.getBoundingClientRect();
+  const scaleX = rect.width / iframe.offsetWidth || 1;
+  const scaleY = rect.height / iframe.offsetHeight || 1;
+  return {
+    x: (iframe.clientLeft + Number.parseFloat(style.paddingLeft)) * scaleX,
+    y: (iframe.clientTop + Number.parseFloat(style.paddingTop)) * scaleY,
+    scaleX,
+    scaleY,
+  };
+};
+
+/** The box a line of the tree gives its element, never one that a name or value only spells out. */
+const lineBox = (line: string) => {
+  const content = contentRanges(line);
+  for (const match of line.matchAll(/ \[box=(-?\d+),(-?\d+),(\d+),(\d+)\]/g)) {
+    if (content.some(([from, to]) => match.index >= from && match.index < to)) continue;
+    const [left, top, width, height] = match.slice(1).map(Number) as [
+      number,
+      number,
+      number,
+      number,
+    ];
+    return { from: match.index, to: match.index + match[0].length, left, top, width, height };
+  }
+  return null;
+};
+
+/**
+ * Playwright measures the boxes in a frame from that frame's corner, while a click by coordinates
+ * counts from the page's. Where a frame's place is unknown, what it holds loses its boxes.
+ */
+const withPageBoxes = async (page: Page, tree: string) => {
+  if (page.frames().length === 1) return tree;
+  const lines = tree.split("\n");
+  const offsets = await Promise.all(
+    lines.map((line) => {
+      const ref = /^\s*- iframe .*\[ref=((?:f\d+)?e\d+)\].*:$/.exec(line)?.[1];
+      if (ref === undefined) return undefined;
+      const offset = page
+        .locator(`aria-ref=${ref}`)
+        .elementHandle({ timeout: HIDDEN_FIELDS_READ_TIMEOUT_MS })
+        .then((element) => element!.evaluate(frameContentOffset));
+      return withDeadline(
+        offset,
+        HIDDEN_FIELDS_READ_TIMEOUT_MS,
+        () => new Error("Finding a frame's place timed out."),
+      ).catch(() => null);
+    }),
+  );
+  const inside: Array<{ readonly indent: number; readonly offset: FrameOffset | null }> = [];
+  return lines
+    .map((line, index) => {
+      const indent = line.search(/\S/);
+      while (inside.length > 0 && indent <= inside.at(-1)!.indent) inside.pop();
+      const frame = inside.length === 0 ? NO_OFFSET : inside.at(-1)!.offset;
+      const box = lineBox(line);
+      const content = offsets[index];
+      const x = frame && box && frame.x + box.left * frame.scaleX;
+      const y = frame && box && frame.y + box.top * frame.scaleY;
+      if (content !== undefined) {
+        inside.push({
+          indent,
+          offset:
+            frame === null || x === null || y === null || content === null
+              ? null
+              : {
+                  x: x + content.x * frame.scaleX,
+                  y: y + content.y * frame.scaleY,
+                  scaleX: frame.scaleX * content.scaleX,
+                  scaleY: frame.scaleY * content.scaleY,
+                },
+        });
+      }
+      if (box === null || frame === NO_OFFSET) return line;
+      const shown =
+        frame === null
+          ? ""
+          : ` [box=${[x!, y!, box.width * frame.scaleX, box.height * frame.scaleY].map(Math.round).join(",")}]`;
+      return line.slice(0, box.from) + shown + line.slice(box.to);
+    })
+    .join("\n");
 };
 
 const standsAlone = (text: string, before: number, after: number) =>
@@ -817,15 +1137,175 @@ interface SnapshotInput {
   readonly actionTimeline: PreviewAutomationSnapshot["actionTimeline"];
 }
 
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const SCREENSHOT_MASK_PAD_CSS_PX = 2;
+
+const paethPredictor = (a: number, b: number, c: number) => {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+};
+
+const pngChunk = (type: string, data: Buffer) => {
+  const out = Buffer.allocUnsafe(12 + data.length);
+  out.writeUInt32BE(data.length, 0);
+  out.write(type, 4, 4, "ascii");
+  data.copy(out, 8);
+  out.writeUInt32BE(NodeZlib.crc32(out.subarray(4, 8 + data.length)) >>> 0, 8 + data.length);
+  return out;
+};
+
+/**
+ * Covers each CSS-pixel rectangle in a base64 PNG screenshot with a solid opaque mask.
+ * Returns null if the image cannot be decoded safely, so callers can withhold it fail-closed.
+ */
+const maskPngRectangles = (
+  base64Png: string,
+  rects: ReadonlyArray<ViewportRect>,
+  view: { readonly width: number; readonly height: number },
+): string | null => {
+  if (rects.length === 0) return base64Png;
+  if (!(view.width > 0) || !(view.height > 0)) return null;
+  try {
+    const buf = Buffer.from(base64Png, "base64");
+    if (buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) return null;
+    let width = 0;
+    let height = 0;
+    let colorType = -1;
+    let ihdrData: Buffer | null = null;
+    const idatParts: Array<Buffer> = [];
+    let offset = 8;
+    while (offset + 12 <= buf.length) {
+      const length = buf.readUInt32BE(offset);
+      const type = buf.subarray(offset + 4, offset + 8).toString("ascii");
+      const dataStart = offset + 8;
+      const dataEnd = dataStart + length;
+      if (dataEnd + 4 > buf.length) return null;
+      const data = buf.subarray(dataStart, dataEnd);
+      if (type === "IHDR") {
+        if (length !== 13) return null;
+        width = data.readUInt32BE(0);
+        height = data.readUInt32BE(4);
+        const bitDepth = data[8];
+        colorType = data[9]!;
+        if (
+          width <= 0 ||
+          height <= 0 ||
+          width > 16_384 ||
+          height > 16_384 ||
+          bitDepth !== 8 ||
+          (colorType !== 2 && colorType !== 6) ||
+          data[10] !== 0 ||
+          data[11] !== 0 ||
+          data[12] !== 0
+        ) {
+          return null;
+        }
+        ihdrData = data;
+      } else if (type === "IDAT") {
+        idatParts.push(data);
+      } else if (type === "IEND") {
+        break;
+      }
+      offset = dataEnd + 4;
+    }
+    if (ihdrData === null || idatParts.length === 0) return null;
+    const bpp = colorType === 6 ? 4 : 3;
+    const stride = width * bpp;
+    const expectedRaw = height * (1 + stride);
+    const inflated = NodeZlib.inflateSync(Buffer.concat(idatParts), {
+      maxOutputLength: expectedRaw,
+    });
+    if (inflated.length !== expectedRaw) return null;
+    const outRaw = Buffer.allocUnsafe(expectedRaw);
+    for (let y = 0; y < height; y += 1) {
+      const rowOffset = y * (1 + stride);
+      const filter = inflated[rowOffset]!;
+      outRaw[rowOffset] = 0;
+      const curStart = rowOffset + 1;
+      const prevStart = rowOffset - (1 + stride) + 1;
+      for (let x = 0; x < stride; x += 1) {
+        const rawByte = inflated[curStart + x]!;
+        const left = x >= bpp ? outRaw[curStart + x - bpp]! : 0;
+        const up = y > 0 ? outRaw[prevStart + x]! : 0;
+        const upLeft = y > 0 && x >= bpp ? outRaw[prevStart + x - bpp]! : 0;
+        let value: number;
+        switch (filter) {
+          case 0:
+            value = rawByte;
+            break;
+          case 1:
+            value = (rawByte + left) & 0xff;
+            break;
+          case 2:
+            value = (rawByte + up) & 0xff;
+            break;
+          case 3:
+            value = (rawByte + ((left + up) >> 1)) & 0xff;
+            break;
+          case 4:
+            value = (rawByte + paethPredictor(left, up, upLeft)) & 0xff;
+            break;
+          default:
+            return null;
+        }
+        outRaw[curStart + x] = value;
+      }
+    }
+    const scaleX = width / view.width;
+    const scaleY = height / view.height;
+    // A picture of another shape shows another area, so the masks would land beside the fields.
+    if (Math.abs(scaleX - scaleY) > 0.02 * Math.max(scaleX, scaleY) + 1 / view.height) return null;
+    let painted = false;
+    for (const rect of rects) {
+      const x0 = Math.max(0, Math.floor((rect.left - SCREENSHOT_MASK_PAD_CSS_PX) * scaleX));
+      const y0 = Math.max(0, Math.floor((rect.top - SCREENSHOT_MASK_PAD_CSS_PX) * scaleY));
+      const x1 = Math.min(
+        width,
+        Math.ceil((rect.left + rect.width + SCREENSHOT_MASK_PAD_CSS_PX) * scaleX),
+      );
+      const y1 = Math.min(
+        height,
+        Math.ceil((rect.top + rect.height + SCREENSHOT_MASK_PAD_CSS_PX) * scaleY),
+      );
+      if (x1 <= x0 || y1 <= y0) continue;
+      painted = true;
+      for (let y = y0; y < y1; y += 1) {
+        const rowPixels = y * (1 + stride) + 1;
+        for (let x = x0; x < x1; x += 1) {
+          const px = rowPixels + x * bpp;
+          outRaw[px] = 24;
+          outRaw[px + 1] = 24;
+          outRaw[px + 2] = 27;
+          if (bpp === 4) outRaw[px + 3] = 255;
+        }
+      }
+    }
+    if (!painted) return base64Png;
+    const deflated = NodeZlib.deflateSync(outRaw, { level: 6 });
+    return Buffer.concat([
+      PNG_SIGNATURE,
+      pngChunk("IHDR", ihdrData),
+      pngChunk("IDAT", deflated),
+      pngChunk("IEND", Buffer.alloc(0)),
+    ]).toString("base64");
+  } catch {
+    return null;
+  }
+};
+
 /** The page, tree and screenshot, with each frame's hidden fields read before and after them. */
 const captureBetweenReads = async (
   input: SnapshotInput,
   scale: number,
   silent: ReadonlySet<Frame>,
 ) => {
+  const wantScreenshot = input.captureScreenshot !== false;
   // Read before the tree too, so a field that stops hiding or disappears
   // while Playwright walks the page still has its value masked.
-  const before = await readHiddenFields(input.page, silent);
+  const before = await readHiddenFields(input.page, silent, wantScreenshot);
   // A drawing or other XML opened by itself has no body, which Playwright would wait for.
   const bodiless =
     (await input.page.evaluate("document.body === null && document.readyState !== 'loading'")) ===
@@ -842,7 +1322,7 @@ const captureBetweenReads = async (
       boxes: input.compact !== true,
       timeout: silent.size > 0 ? SILENT_FRAMES_TREE_TIMEOUT_MS : DEFAULT_TIMEOUT_MS,
     }),
-    input.captureScreenshot === false
+    !wantScreenshot
       ? Promise.resolve("")
       : withDeadline(
           captureViewport(input.page, input.cdp, { format: "png", scale }),
@@ -854,15 +1334,21 @@ const captureBetweenReads = async (
             ),
         ),
   ] as const;
-  const [page, tree, data] = await Promise.all(captures).catch(async (cause: unknown) => {
+  const [page, printed, data] = await Promise.all(captures).catch(async (cause: unknown) => {
     // A destroyed context can reject before the navigation finishes. Drain the
     // other reads before retrying so the old capture cannot overlap the new one.
     await Promise.allSettled(captures);
     throw cause;
   });
-  const after = await readHiddenFields(input.page, silent);
+  const [after, tree, silentRects] = await Promise.all([
+    readHiddenFields(input.page, silent, wantScreenshot),
+    input.compact === true ? printed : withPageBoxes(input.page, printed),
+    wantScreenshot && silent.size > 0
+      ? Promise.all([...silent].map((frame) => frameViewportOuterRect(input.page, frame)))
+      : Promise.resolve([] as Array<ViewportRect | null>),
+  ]);
   const unchecked = silent.size > 0 && (await treeShows(input.page, tree, silent));
-  return { before, page, tree, data, after, unchecked };
+  return { before, page, tree, data, after, unchecked, silentRects };
 };
 
 const captureSnapshot = async (
@@ -875,7 +1361,7 @@ const captureSnapshot = async (
   const { generation, frameGeneration, navigation } = state;
   // The count runs from before the first read until after the second.
   const counting = await countHiddenFieldEdits(input.page);
-  const { before, page, tree, data, after, unchecked } = await captureBetweenReads(
+  const { before, page, tree, data, after, unchecked, silentRects } = await captureBetweenReads(
     input,
     scale,
     counting.silent,
@@ -906,6 +1392,17 @@ const captureSnapshot = async (
     // The error could quote the tree, so it is not passed on.
     shown = withheldTree("its password fields could not be masked.");
   }
+  let screenshotData = "";
+  if (data.length > 0 && !("withheld" in hidden)) {
+    const silentUnknown = silentRects.some((rect) => rect === null);
+    if (hidden.rects !== null && !silentUnknown) {
+      const maskRects = [
+        ...hidden.rects,
+        ...silentRects.filter((rect): rect is ViewportRect => rect !== null),
+      ];
+      screenshotData = maskPngRectangles(data, maskRects, view) ?? "";
+    }
+  }
   // Playwright refs identify DOM nodes. Keep them across observations, but remove
   // absent refs so a later action cannot target an element no longer observed.
   const nextRefs = new Map<string, string>();
@@ -929,7 +1426,7 @@ const captureSnapshot = async (
     actionTimeline: [...input.actionTimeline],
     screenshot: {
       mimeType: "image/png",
-      data,
+      data: screenshotData,
       width: Math.round(view.width * view.pixelRatio * scale),
       height: Math.round(view.height * view.pixelRatio * scale),
     },
@@ -1430,6 +1927,76 @@ export const evaluate = async (
   return value;
 };
 
+/** How long a frame may take to say what it shows, so that a silent one holds up no other check. */
+const FRAME_TEXT_TIMEOUT_MS = 500;
+
+const frameHasText = (frame: Frame, text: string, anyCase: boolean) => {
+  const visible = `(document.body?.innerText ?? "")${anyCase ? ".toLowerCase()" : ""}`;
+  return frame
+    .evaluate(`${visible}.includes(${JSON.stringify(anyCase ? text.toLowerCase() : text)})`)
+    .then((found) => found === true);
+};
+
+/** A page in a hidden iframe does not know that nobody sees it. */
+const isFrameVisible = async (page: Page, frame: Frame) => {
+  for (let at: Frame | null = frame; at && at !== page.mainFrame(); at = at.parentFrame()) {
+    const element = await at.frameElement();
+    const visible = await element.isVisible();
+    void element.dispose().catch(constVoid);
+    if (!visible) return false;
+  }
+  return true;
+};
+
+// Stay within the host's 500 ms response grace, even if a frame stops answering.
+const ACTION_PAINT_MS = 350;
+const ACTION_PAINT = `(async () => {
+  const until = performance.now() + ${ACTION_PAINT_MS};
+  const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+  const short = animation => {
+    if (animation.playState !== "running" || !animation.playbackRate) return false;
+    const end = animation.effect?.getComputedTiming().endTime;
+    return Number.isFinite(end) && end / Math.abs(animation.playbackRate) <= ${ACTION_PAINT_MS};
+  };
+  // The action may itself schedule the change on the next frame.
+  await frame();
+  do {
+    await frame();
+  } while (performance.now() < until && document.getAnimations().some(short));
+})()`;
+
+/** Let the action paint before the next observation, without waiting on spinners or silent frames. */
+export const waitForActionPaint = async (page: Page) => {
+  const paints = page.frames().map(async (frame) => {
+    if (frame === page.mainFrame() || (await isFrameVisible(page, frame))) {
+      await frame.evaluate(ACTION_PAINT);
+    }
+  });
+  await withDeadline(
+    Promise.allSettled(paints),
+    ACTION_PAINT_MS,
+    () => new Error("No paint."),
+  ).catch(constVoid);
+};
+
+/** Whether the page or a visible frame in it shows `text`. One that is navigating does not yet. */
+const showsText = async (page: Page, text: string, anyCase = false) => {
+  if (await frameHasText(page.mainFrame(), text, anyCase).catch(() => false)) return true;
+  const found = await Promise.all(
+    page
+      .frames()
+      .filter((frame) => frame !== page.mainFrame())
+      .map((frame) =>
+        withDeadline(
+          frameHasText(frame, text, anyCase).then((has) => has && isFrameVisible(page, frame)),
+          FRAME_TEXT_TIMEOUT_MS,
+          () => new Error("The frame did not answer."),
+        ).catch(() => false),
+      ),
+  );
+  return found.includes(true);
+};
+
 export const waitFor = async (
   page: Page,
   input: PreviewAutomationWaitForInput,
@@ -1448,23 +2015,15 @@ export const waitFor = async (
     missing.push(() => "no element matches the locator");
   }
   if (text !== undefined) {
-    // A navigation can destroy the context mid-check; that counts as not yet.
-    checks.push(() =>
-      page
-        .evaluate(`(document.body?.innerText ?? "").includes(${JSON.stringify(text)})`)
-        .then((found) => found === true)
-        .catch(() => false),
-    );
+    checks.push(() => showsText(page, text));
     // CSS can show "Save" as "SAVE", which is what the page's visible text then holds.
     missing.push(() =>
       withDeadline(
-        page.evaluate(
-          `(document.body?.innerText ?? "").toLowerCase().includes(${JSON.stringify(text.toLowerCase())})`,
-        ),
+        showsText(page, text, true),
         WAIT_POLL_MS,
         () => new Error("The page did not answer."),
       ).then(
-        (found) => (found === true ? "text differs in upper/lower case" : "text not on the page"),
+        (found) => (found ? "text differs in upper/lower case" : "text not on the page"),
         () => "text not on the page",
       ),
     );

@@ -1,6 +1,7 @@
 import {
   DraftSyncError,
   SyncedDraft,
+  ThreadId,
   type DraftFrame,
   composerSyncKey,
   type WriteDraft,
@@ -24,6 +25,7 @@ export class ComposerSync extends Context.Service<
   {
     readonly subscribe: () => Stream.Stream<DraftFrame, DraftSyncError>;
     readonly write: (request: WriteDraft) => Effect.Effect<boolean, DraftSyncError>;
+    readonly forget: (threadIds: ReadonlyArray<string>) => Effect.Effect<void, DraftSyncError>;
   }
 >()("t3/drafts/ComposerSync") {}
 
@@ -123,6 +125,38 @@ const make = Effect.gen(function* () {
       }),
     );
   });
-  return ComposerSync.of({ subscribe, write });
+
+  const forget = Effect.fn("ComposerSync.forget")(function* (threadIds: ReadonlyArray<string>) {
+    if (threadIds.length === 0) return;
+    const state = yield* load;
+    yield* lock.withPermits(1)(
+      Effect.gen(function* () {
+        const { drafts } = yield* SubscriptionRef.get(state);
+        const removed: Array<ThreadId> = [];
+        for (const threadId of new Set(threadIds)) {
+          const target = ThreadId.make(threadId);
+          if (drafts.has(composerSyncKey(target))) removed.push(target);
+        }
+        if (removed.length === 0) return;
+        const next = new Map(drafts);
+        for (const target of removed) next.delete(composerSyncKey(target));
+        const contents = yield* encode(Array.from(next.values())).pipe(
+          Effect.mapError(() => new DraftSyncError({ message: "Could not save synced drafts." })),
+        );
+        const change: SyncedDraft | null =
+          removed.length === 1 ? { target: removed[0]!, text: "" } : null;
+        yield* fs.makeDirectory(directory, { recursive: true, mode: 0o700 }).pipe(
+          Effect.andThen(writeFileStringAtomically({ filePath, contents })),
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+          Effect.mapError(() => new DraftSyncError({ message: "Could not save synced drafts." })),
+          Effect.andThen(SubscriptionRef.set(state, { drafts: next, change })),
+          Effect.uninterruptible,
+        );
+      }),
+    );
+  });
+
+  return ComposerSync.of({ subscribe, write, forget });
 });
 export const layer = Layer.effect(ComposerSync, make);

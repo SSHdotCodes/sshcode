@@ -125,6 +125,7 @@ export function ThreadRouteView({
   const { isReady: environmentsReady, presentation: unloadedEnvironment } =
     useEnvironmentPresentation(missingThreadRef?.environmentId ?? null);
   const retryEnvironment = useAtomCommand(environmentCatalog.retryNow);
+  const setEnvironmentEnabled = useAtomCommand(environmentCatalog.setEnabled);
   const environmentThreadRefs = useEnvironmentThreadRefs(serverThreadRef?.environmentId ?? null);
   const promotedDraftId = useComposerDraftStore((store) =>
     target.kind === "server" ? store.getDraftIdByRef(target.threadRef) : null,
@@ -289,7 +290,11 @@ export function ThreadRouteView({
       <EnvironmentRecoveryScreen
         label={label}
         connection={unloadedEnvironment.connection}
-        onRetry={() => void retryEnvironment(environmentId)}
+        onRetry={() =>
+          unloadedEnvironment.entry.enabled
+            ? void retryEnvironment(environmentId)
+            : void setEnvironmentEnabled({ environmentId, enabled: true })
+        }
       />
     );
   } else if (renderState === "ready" || (renderState === "loading" && serverThreadShell !== null)) {

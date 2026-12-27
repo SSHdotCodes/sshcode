@@ -7,8 +7,8 @@ import type {
 } from "@t3tools/contracts";
 import { typedMessageText } from "@t3tools/client-runtime/user-message";
 import { create } from "zustand";
-import { createJSONStorage, persist } from "zustand/middleware";
-import { resolveStorage } from "../../lib/storage";
+import { persist } from "zustand/middleware";
+import { localRecords } from "../../lib/storage";
 import type { ComposerThreadDraftState, DraftId } from "../../composerDraftStore";
 
 export interface RecoveredQueuedEdit {
@@ -99,9 +99,7 @@ export const useRecoveredQueuedEdits = create<{
     }),
     {
       name: "t3code:recovered-queued-edits:v1",
-      storage: createJSONStorage(() =>
-        resolveStorage(typeof localStorage === "undefined" ? undefined : localStorage),
-      ),
+      storage: localRecords(),
       partialize: (state) => ({ entries: state.entries }) as typeof state,
     },
   ),

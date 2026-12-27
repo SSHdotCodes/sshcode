@@ -191,13 +191,20 @@ export const readMediaFileBytes = (filePath: string, file: OpenMediaFile) =>
           buffer.byteLength - offset,
           offset,
         );
-        if (bytesRead === 0) break;
+        if (bytesRead === 0)
+          throw new MediaFileCutShortError({ missingBytes: buffer.byteLength - offset });
         offset += bytesRead;
       }
-      return buffer.subarray(0, offset);
+      if (!sameMediaContents(file.info, await file.handle.stat({ bigint: true })))
+        throw new Error("The picture changed while it was read.");
+      return buffer;
     },
     catch: (cause) => new MediaFileReadError({ path: filePath, cause }),
   });
+
+/** Check the open file, so a rename alone need not discard a complete copy. */
+export const sameMediaContents = (before: NodeFS.BigIntStats, after: NodeFS.BigIntStats) =>
+  after.size === before.size && after.mtimeNs === before.mtimeNs;
 
 const identityOf = (info: NodeFS.BigIntStats) => `${info.dev}:${info.ino}`;
 

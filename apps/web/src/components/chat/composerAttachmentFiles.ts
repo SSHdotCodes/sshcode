@@ -2,6 +2,7 @@ import {
   type ClipboardFile,
   type EnvironmentId,
   isProviderSendTurnSupportedImageMimeType,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
 } from "@t3tools/contracts";
 import {
@@ -11,7 +12,7 @@ import {
 
 import { GENERIC_MIME_TYPES, imageMimeType } from "@t3tools/shared/image";
 import type { ComposerFileAttachment, ComposerImageAttachment } from "../../composerDraftStore";
-import { isHeicImageFile } from "../../lib/imageCompression";
+import { dataUrlToFile, isHeicImageFile } from "../../lib/imageCompression";
 import { isVideoAttachment } from "../../types";
 
 type ComposerAttachmentFileKind = "image" | "file";
@@ -159,47 +160,152 @@ export async function resolvePastedComposerFiles(
   readClipboardFiles: (() => Promise<ReadonlyArray<ClipboardFile>>) | undefined,
   linkTooLarge = false,
 ): Promise<{
-  readonly files: File[];
-  readonly linkedPaths: string[];
+  readonly files: Array<File | { path: string }>;
+  /** Of everything copied, also what is too large to paste. */
+  readonly names: ReadonlyArray<string>;
   readonly error: string | null;
 }> {
   const copied = (await readClipboardFiles?.().catch(() => [])) ?? [];
-  if (copied.length === 0) return { files: [...files], linkedPaths: [], error: null };
-  const tooLarge = copied.filter((file) => file.data === null);
-  const linked = linkTooLarge ? tooLarge.filter((file) => file.path) : [];
-  const unlinked = tooLarge.find((file) => !linked.includes(file));
-  return {
-    files: copied.flatMap((file) =>
-      file.data === null ? [] : [new File([file.data as BlobPart], file.name)],
-    ),
-    linkedPaths: linked.map((file) => file.path!),
-    error:
-      unlinked === undefined
-        ? null
-        : `'${unlinked.name}' is too large to paste. Drag it into the message instead.`,
-  };
+  if (copied.length === 0) {
+    return { files: [...files], names: files.map((file) => file.name), error: null };
+  }
+  const result: Array<File | { path: string }> = [];
+  let error: string | null = null;
+  for (const file of copied) {
+    if (file.data !== null) result.push(new File([file.data as BlobPart], file.name));
+    else if (linkTooLarge && file.path) result.push({ path: file.path });
+    else error ??= `'${file.name}' is too large to paste. Drag it into the message instead.`;
+  }
+  return { files: result, names: copied.map((file) => file.name), error };
+}
+
+function isImageAttachmentFile(file: Pick<File, "name" | "type">): boolean {
+  return (
+    file.type.toLowerCase().startsWith("image/") || classifyComposerAttachmentFile(file) === "image"
+  );
+}
+
+/** Web pages embed blanks for pictures still to load, and little icons. Neither is a picture. */
+const SMALLEST_EMBEDDED_PICTURE_BYTES = 2_048;
+
+/** Safari may give Chromium only HTML and text for a selection with pictures.
+ * Read just the bytes on the clipboard. Never load a page's links or local files. */
+export function embeddedClipboardPictures(html: string): File[] {
+  if (!/data:image\//i.test(html)) return [];
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const files: File[] = [];
+  for (const image of template.content.querySelectorAll("img[src]")) {
+    const source = image.getAttribute("src")?.trim() ?? "";
+    const mime = /^data:(image\/[a-z]+);base64,/i.exec(source)?.[1]?.toLowerCase();
+    if (!mime || !isProviderSendTurnSupportedImageMimeType(mime)) continue;
+    const name = `image${files.length ? `-${files.length + 1}` : ""}.${mime.slice(6)}`;
+    try {
+      const file = dataUrlToFile(source, name, mime);
+      if (file.size >= SMALLEST_EMBEDDED_PICTURE_BYTES) files.push(file);
+    } catch {
+      // A malformed picture must not cost the rest of the selection.
+    }
+    // Leave one over the limit for the normal attachment error.
+    if (files.length > PROVIDER_SEND_TURN_MAX_ATTACHMENTS) break;
+  }
+  return files;
+}
+
+/** Whether copied HTML is tables and nothing else: no words around them, no pictures in them. */
+function holdsOnlyTables(html: string): boolean {
+  if (/<(?:img|picture|video|svg|object|v:imagedata)\b/i.test(html)) return false;
+  const body = html.replace(
+    /<!--[\s\S]*?-->|<(head|style|script|title)\b[\s\S]*?<\/\1\s*>|<![^>]*>/gi,
+    "",
+  );
+  const hasWords = (text: string) => text.replaceAll(/&nbsp;|&#160;/gi, "").trim() !== "";
+  let depth = 0;
+  let from = 0;
+  let sawTable = false;
+  for (const tag of body.matchAll(/<(\/?)([a-z][\w:-]*)[^>]*>/gi)) {
+    if (depth === 0 && hasWords(body.slice(from, tag.index))) return false;
+    from = tag.index + tag[0].length;
+    if (tag[2]!.toLowerCase() !== "table") continue;
+    sawTable = true;
+    depth = Math.max(0, depth + (tag[1] ? -1 : 1));
+  }
+  return sawTable && !hasWords(body.slice(from));
+}
+
+/** Rows of cells as spreadsheets write them: the same number of tabs in every line. */
+function isTabSeparated(text: string): boolean {
+  const tabs = text
+    .replace(/(?:\r\n?|\n)+$/, "")
+    .split(/\r\n?|\n/)
+    .map((line) => line.split("\t").length - 1);
+  return tabs[0]! > 0 && tabs.every((count) => count === tabs[0]);
+}
+
+/**
+ * Spreadsheets (Excel, Numbers, Google Sheets) add a picture of the cells they copy. The cells are
+ * what belongs in the message, so that picture is left out. A page or a Word document with a table
+ * and pictures of its own is no such copy.
+ */
+function isSpreadsheetTableClipboard(input: {
+  readonly files: ReadonlyArray<File>;
+  readonly plainText: string;
+  readonly html?: string;
+}): boolean {
+  const [file, ...more] = input.files;
+  if (!file || more.length > 0 || !isImageAttachmentFile(file)) return false;
+  if (input.plainText.trim() === "") return false;
+  return input.html ? holdsOnlyTables(input.html) : isTabSeparated(input.plainText);
+}
+
+/**
+ * True when a clipboard holding pasted files also carries real accompanying prose (not just the
+ * files' own names or a lone image URL) that should stay in the message alongside the attachment.
+ */
+export function shouldPreserveTextWithPastedFiles(
+  fileNames: ReadonlyArray<string>,
+  plainText: string,
+): boolean {
+  const trimmed = plainText.trim();
+  if (trimmed.length === 0) return false;
+  if (/^(?:https?|file):\/\/\S+$/i.test(trimmed)) return false;
+  return !onlyNamesFiles(fileNames, plainText);
+}
+
+function onlyNamesFiles(fileNames: ReadonlyArray<string>, plainText: string): boolean {
+  // Finder parts the names with a bare CR, and leaves out an ending it is told to hide.
+  const names = new Set(
+    fileNames.flatMap((name) => {
+      const composed = name.normalize("NFC");
+      return [composed, composed.replace(/(?<=.)\.[^.]*$/, "")];
+    }),
+  );
+  return plainText
+    .split(/\r\n?|\n/)
+    .map((line) => line.trim().normalize("NFC"))
+    .every((line) => line === "" || names.has(line));
 }
 
 export function shouldHandleComposerAttachmentPaste(input: {
   readonly files: ReadonlyArray<File>;
   readonly plainText: string;
+  readonly html?: string;
   readonly bypassAutoAttachment?: boolean;
 }): boolean {
   if (input.bypassAutoAttachment && input.plainText.length > 0) return false;
-  if (
-    input.files.some(
-      (file) =>
-        file.type.toLowerCase().startsWith("image/") ||
-        classifyComposerAttachmentFile(file) === "image",
-    )
-  ) {
+  if (isSpreadsheetTableClipboard(input)) return false;
+  if (input.files.some((file) => isImageAttachmentFile(file))) {
     return true;
   }
 
   if (input.plainText.length > 0) {
-    const names = new Set(input.files.map((file) => file.name));
-    const lines = input.plainText.split(/\r?\n/).filter((line) => line.length > 0);
-    return lines.length > 0 && lines.every((line) => names.has(line));
+    return (
+      input.plainText.trim() !== "" &&
+      onlyNamesFiles(
+        input.files.map((file) => file.name),
+        input.plainText,
+      )
+    );
   }
 
   return input.files.some((file) => classifyComposerAttachmentFile(file) === "file");

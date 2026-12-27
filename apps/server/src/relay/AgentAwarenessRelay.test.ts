@@ -1624,10 +1624,15 @@ describe("a turn of many hours", { concurrent: false }, () => {
         listCurrentShell: true,
       });
       const hours = Effect.fnUntraced(function* (count: number) {
-        for (let step = 0; step < count * 60; step += 1) yield* TestClock.adjust("1 minute");
+        // A publish needs real time, which must not pass as hours on this clock.
+        for (let step = 0; step < count * 60; step += 1) {
+          yield* TestClock.adjust("1 minute");
+          yield* relay.drain;
+        }
       });
       yield* relay.start();
       yield* TestClock.adjust("1 second");
+      yield* relay.drain;
       yield* hours(6);
       yield* relay.drain;
       const said = publications.map(({ state }) =>

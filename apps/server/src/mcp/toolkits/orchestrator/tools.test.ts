@@ -2,7 +2,6 @@ import { assert, describe, it } from "@effect/vitest";
 import { NodeId, ProviderInstanceId } from "@t3tools/contracts";
 import { Tool } from "effect/ai";
 import * as Context from "effect/Context";
-import * as Schema from "effect/Schema";
 import { withAutoTarget } from "../../AgentToolCatalog.ts";
 import { deferMcpCatalogFor } from "../../DeferredMcpCatalog.ts";
 import { withCompactAgentCatalog } from "../../EagerAgentToolCatalog.ts";
@@ -29,9 +28,12 @@ describe("delegate_task without a target", () => {
       const unrouted = JSON.stringify(withAutoTarget(false)(tool).inputSchema);
       assert.match(unrouted, /omit to inherit/i);
       assert.notInclude(unrouted, "modelReason");
+      assert.notInclude(unrouted, '"models"');
+      assert.include(unrouted, '"providerInstanceId"');
       const routed = JSON.stringify(withAutoTarget(true)(tool).inputSchema);
       assert.include(routed, "Omit: Auto knows the user's preferences");
       assert.include(routed, "modelReason");
+      assert.include(routed, '"models"');
       assert.notMatch(routed, /omit to inherit/i);
     }
   });

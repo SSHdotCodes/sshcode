@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 import { VirtualizedFile } from "@pierre/diffs";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 import { type FilePostRender, useFileLineReveal } from "./useFileLineReveal";
+import { selectActiveRightPanelSurface, useRightPanelStore } from "~/rightPanelStore";
 
 const LINE_HEIGHT = 20;
 const VIEW_HEIGHT = 400;
@@ -97,4 +99,22 @@ it("goes to a line that is asked for, and later to where the reader went from th
 
   const nextLink = await open("linked.ts", 100, 2);
   expect(nextLink.view.scrollTop).toBe(centered(100));
+});
+
+it("follows a chat link even when the file's previous tab was closed", async () => {
+  const ref = { environmentId: EnvironmentId.make("computer"), threadId: ThreadId.make("chat") };
+  const panel = useRightPanelStore.getState();
+  const follow = (line: number) => {
+    panel.openFile(ref, "example.ts", line);
+    const file = selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, ref);
+    if (file?.kind !== "file") throw new Error("Missing file tab");
+    return open(file.relativePath, file.revealLine, file.revealRequestId);
+  };
+  for (const line of [200, 800, 800]) {
+    const linked = await follow(line);
+    expect(linked.view.scrollTop).toBe(centered(line));
+    linked.view.scrollTop = topOf(400);
+    panel.closeSurface(ref, "file:example.ts");
+    linked.close();
+  }
 });

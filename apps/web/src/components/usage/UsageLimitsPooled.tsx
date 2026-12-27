@@ -707,30 +707,26 @@ function PoolSection({
     return [`${name}${status} ${formatAsOf(account.asOf, now, clock)}`];
   });
   return (
-    <section className="@container/account flex min-w-0 flex-col gap-3">
-      <div className="flex flex-wrap items-center justify-between gap-1">
-        <h2 className="flex flex-wrap items-center gap-2 text-sm font-medium text-foreground">
-          <ProviderInstanceIcon
-            driverKind={pool.driver}
-            displayName={label}
-            acpRegistryIconUrl={limitPoolIconUrl(pool)}
-            indicatorBackground="var(--background)"
-            className="size-5"
-            iconClassName="size-4 text-foreground/80"
-          />
-          {label}
-          {startsNewChats ? (
-            <span className="rounded-full border border-border/70 px-1.5 text-2xs font-normal leading-4 text-muted-foreground">
-              New chats start here
-            </span>
-          ) : null}
-        </h2>
-      </div>
+    <section className="@container/account flex min-w-0 flex-col gap-2 wrap-anywhere">
+      <h2 className="flex flex-wrap items-center gap-2 text-sm font-semibold text-foreground">
+        <ProviderInstanceIcon
+          driverKind={pool.driver}
+          displayName={label}
+          acpRegistryIconUrl={limitPoolIconUrl(pool)}
+          indicatorBackground="var(--background)"
+          className="size-5"
+          iconClassName="size-4 text-foreground/80"
+        />
+        {label}
+        {startsNewChats ? (
+          <span className="text-xs font-normal text-muted-foreground">New chats start here</span>
+        ) : null}
+      </h2>
       {headline ? (
         <p
           className={cn(
-            "text-sm leading-snug text-foreground/85",
-            attention && "text-warning-foreground",
+            "text-xs leading-normal",
+            attention ? "font-medium text-warning-foreground" : "text-muted-foreground",
           )}
         >
           {headline}
@@ -780,7 +776,7 @@ function PoolSection({
         return [
           <div
             key={`balance:${account.key}`}
-            className="flex flex-col gap-1 rounded-lg border border-border/60 p-4"
+            className="flex flex-col gap-1 border-t border-border/60 pt-2"
           >
             <div className="flex items-baseline justify-between gap-3">
               <span className="text-sm font-medium text-foreground">
@@ -887,10 +883,10 @@ function usePrivateSource(label: string | null) {
 function UnreadPlan({ account }: { readonly account: LimitAccount }) {
   const where = usePrivateSource(account.sourceLabel);
   return (
-    <div className="flex flex-col gap-1 rounded-lg border border-border/60 p-4 text-xs">
+    <div className="flex flex-col gap-1 border-t border-border/60 pt-2 text-xs">
       <span className="flex min-w-0 items-center gap-2 text-sm font-medium text-foreground">
         <AccountAvatar account={account} />
-        <AccountName account={account} className="min-w-0 truncate" />
+        <AccountName account={account} className="min-w-0 wrap-anywhere" />
       </span>
       {account.plan || where ? (
         <span className="text-muted-foreground">
@@ -915,7 +911,7 @@ function UnreadPlan({ account }: { readonly account: LimitAccount }) {
 }
 
 /**
- * One storage reading in a limit card's frame: name and check time on the
+ * One storage reading with the name and check time on the
  * left, the share used as a bar on the right.
  */
 function StorageCard({
@@ -927,7 +923,7 @@ function StorageCard({
 }) {
   const text = describeStorage(storage, now);
   return (
-    <div className="grid items-center gap-x-6 gap-y-3 rounded-lg border border-border/60 p-4 md:grid-cols-[11rem_minmax(0,1fr)]">
+    <div className="grid items-center gap-x-6 gap-y-2 border-t border-border/60 py-2 wrap-anywhere md:grid-cols-[11rem_minmax(0,1fr)]">
       <div className="flex flex-col gap-1">
         <span className="flex items-center gap-2 text-sm font-medium text-foreground">
           <CloudIcon aria-hidden className="size-4 shrink-0 text-foreground/80" />
@@ -1071,7 +1067,7 @@ export function UsageLimitsPooled({
       ) : null}
       {pools.length > 0 ? (
         <div className="@container/plans">
-          <div className="grid grid-cols-1 items-start gap-x-7 gap-y-6 @min-[57rem]/plans:grid-cols-2">
+          <div className="grid grid-cols-1 items-start gap-x-7 gap-y-4 @min-[57rem]/plans:grid-cols-2">
             {pools.map(({ pool, headline, attention }, index) => (
               <Fragment key={pool.key}>
                 {cursorPrompt && index === cursorPromptAt ? (
@@ -1079,7 +1075,7 @@ export function UsageLimitsPooled({
                 ) : null}
                 <div
                   id={usageLimitsPlanId(pool.key)}
-                  className="scroll-mt-6 min-w-0 border-t border-border pt-4"
+                  className="scroll-mt-6 min-w-0 border-t border-border pt-2.5"
                 >
                   <PoolSection
                     pool={pool}
@@ -1101,7 +1097,7 @@ export function UsageLimitsPooled({
       {externalLinks.map((link) => (
         <section
           key={link.url}
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border p-4"
+          className="flex flex-wrap items-center justify-between gap-3 border-t border-border/60 pt-2.5"
         >
           <div className="flex min-w-0 flex-1 items-center gap-3">
             {link.url === CHATGPT_USAGE_URL ? (
@@ -1133,15 +1129,20 @@ export function UsageLimitsPooled({
   );
 }
 
-/** Why there is nothing to draw: a computer that never answered says nothing about its agents. */
+/** A cached catalog can outlive its connection. Only live answers rule out plan limits. */
 function NoLimits({
   presentations,
 }: {
   readonly presentations: Parameters<typeof collectLimitAccounts>[0];
 }) {
-  const unheard = [...presentations.values()].filter((entry) => entry.serverConfig === null);
+  const unheard = [...presentations.values()].filter(
+    ({ serverConfig, connection }) =>
+      serverConfig === null || (connection !== undefined && connection.phase !== "connected"),
+  );
   const loading = unheard.some(
-    ({ connection }) => connection?.phase === "connecting" || connection?.phase === "connected",
+    ({ serverConfig, connection }) =>
+      serverConfig === null &&
+      (connection?.phase === "connecting" || connection?.phase === "connected"),
   );
   const noneHeard = unheard.length > 0 && unheard.length === presentations.size;
   return (

@@ -1,6 +1,7 @@
 import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts";
 import { expect, it } from "vite-plus/test";
 import { serializeAssistantCitation } from "./assistantCitations.ts";
+import { startCpuTimer } from "./testing/cpuTime.ts";
 import { searchableMessageSegments } from "./threadFindText.ts";
 
 it("excludes review attachments rendered as context chips", () => {
@@ -74,6 +75,32 @@ it("excludes repeated legacy attachments containing literal context tags", () =>
 
 const assistantSegments = (text: string, cwd?: string) =>
   searchableMessageSegments({ role: "assistant", text, streaming: false }, cwd);
+
+it("searches a long chat of plain replies without parsing thousands of Markdown trees", () => {
+  const spent = startCpuTimer();
+  let lines = 0;
+  for (let i = 0; i < 2_000; i++) {
+    lines += assistantSegments(
+      `Checked ${i} files.\n The tests passed.\n\n Ready to review.`,
+    )!.length;
+  }
+  expect(lines).toBe(6_000);
+  expect(spent()).toBeLessThan(250);
+});
+
+it.each(["assistant", "user"] as const)(
+  "keeps %s line breaks, paragraphs and list markers distinct",
+  (role) => {
+    const segments = (text: string) => searchableMessageSegments({ role, text, streaming: false });
+    expect(segments("  A test.  \r\n Next line.\r\n  \r  Last line.  ")).toEqual([
+      "A test.",
+      " Next line.",
+      "Last line.",
+    ]);
+    expect(segments("1. First\n2. Second")).toEqual(["First", "Second"]);
+    expect(segments("    code")).toEqual(["code\n"]);
+  },
+);
 
 it("searches displayed prose and file-chip labels without hidden paths", () => {
   expect(
@@ -177,4 +204,15 @@ it("projects carriage-return soft line breaks to a space outside code blocks", (
   // segment here; what matters is that CR-only input behaves exactly like LF.
   expect(assistantSegments("First\rsecond")).toEqual(assistantSegments("First\nsecond"));
   expect(assistantSegments("```text\nFirst\rsecond\n```")).toEqual(["First\rsecond\n"]);
+});
+
+it("finds the words around a card written in a plain message", () => {
+  const text = "hello\n::artifact-template\nworld";
+  for (const role of ["user", "assistant"] as const) {
+    expect(searchableMessageSegments({ role, text, streaming: false })).toEqual([
+      "hello",
+      "::artifact-template",
+      "world",
+    ]);
+  }
 });

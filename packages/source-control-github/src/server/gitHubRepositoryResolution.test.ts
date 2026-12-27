@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 
 import {
   gitHubApiHostForRemote,
+  parseGitHubRepositorySelector,
   selectGitHubBaseRepository,
 } from "./gitHubRepositoryResolution.ts";
 
@@ -100,5 +101,27 @@ describe("gitHubApiHostForRemote", () => {
       "github.com",
     );
     assert.strictEqual(gitHubApiHostForRemote("git@gitlab.com:a/b.git"), null);
+  });
+});
+
+describe("parseGitHubRepositorySelector", () => {
+  it("reads an SSH address as its host, owner and name", () => {
+    for (const [selector, expected] of [
+      ["git@github.com:Acme/Web.git", { host: "github.com", owner: "Acme", name: "Web" }],
+      ["git@github.com-work_user:acme/web.git", { host: "github.com", owner: "acme", name: "web" }],
+      ["git@gitlab.com:acme/web.git", null],
+      ["git@github.com#other:acme/web", null],
+      ["git@github.com:acme/web/tree", null],
+      ["acme/web", { host: "github.com", owner: "acme", name: "web" }],
+    ] as const)
+      assert.deepStrictEqual(
+        parseGitHubRepositorySelector(selector, "github.com"),
+        expected,
+        selector,
+      );
+    assert.deepStrictEqual(
+      parseGitHubRepositorySelector("git@GHE.corp.example:acme/web.git", "ghe.corp.example"),
+      { host: "ghe.corp.example", owner: "acme", name: "web" },
+    );
   });
 });

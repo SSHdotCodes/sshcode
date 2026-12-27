@@ -8,7 +8,11 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
-const server = vi.hoisted(() => ({ reads: [] as string[], lines: {} as Record<string, string> }));
+const server = vi.hoisted(() => ({
+  reads: [] as string[],
+  lines: {} as Record<string, string>,
+  patch: null as string | null,
+}));
 
 vi.mock("~/state/review", () => ({
   reviewEnvironment: {
@@ -18,7 +22,7 @@ vi.mock("~/state/review", () => ({
         const read = Effect.promise(async () => {
           server.reads.push(path);
           const diff = `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1,1 +1,2 @@\n first\n+${server.lines[path] ?? "added"}\n`;
-          return { diff, truncated: false };
+          return { diff: server.patch ?? diff, truncated: false };
         });
         return Atom.make(read).pipe(Atom.setIdleTTL(60_000));
       });
@@ -89,12 +93,74 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   server.reads = [];
   server.lines = {};
+  server.patch = null;
   root = createRoot(document.createElement("div"));
 });
 afterEach(async () => {
   await act(async () => root.unmount());
   vi.unstubAllGlobals();
 });
+
+it("uses complete files in a shortened preview and fetches the cut file and the rest", async () => {
+  const patch = (path: string, text: string) =>
+    `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1,2 @@\n first\n+${text}\n`;
+  const read = (text: string) => {
+    const next = preview({}, ["f003", "f002", "f001", "f000"]);
+    return {
+      ...next,
+      source: {
+        ...next.source,
+        diff: patch("f001", "second") + patch("f000", text) + patch("f002", "cut").slice(0, -3),
+      },
+    };
+  };
+  await show(read("first edit"));
+  expect(server.reads.toSorted()).toEqual(["f002", "f003"]);
+  expect(addedLine("f000")).toContain("first edit");
+  expect(addedLine("f001")).toContain("second");
+  expect(addedLine("f002")).toContain("added");
+  expect(hook.settledFileCount).toBe(4);
+  expect(hook.fileStates.get("f000")).toEqual({ error: false, truncated: false });
+  await show(read("next edit"));
+  expect(addedLine("f000")).toContain("next edit");
+  expect(server.reads).toHaveLength(2);
+
+  // Git counted lines and read the patch separately. A file changed in between.
+  const changed = read("outdated");
+  await show({
+    ...changed,
+    source: {
+      ...changed.source,
+      files: changed.source.files!.map((file) =>
+        file.path === "f000" ? { ...file, additions: 2 } : file,
+      ),
+    },
+  });
+  expect(server.reads.at(-1)).toBe("f000");
+  expect(addedLine("f000")).toContain("added");
+});
+
+it.each(["complete", "cut"])(
+  "keeps both blocks of an empty file replaced by a symlink (%s preview)",
+  async (part) => {
+    const deletion =
+      "diff --git a/empty b/empty\ndeleted file mode 100644\nindex e69de29..0000000\n";
+    const addition =
+      "diff --git a/empty b/empty\nnew file mode 120000\nindex 0000000..1de5659\n--- /dev/null\n+++ b/empty\n@@ -0,0 +1 @@\n+target\n\\ No newline at end of file\n";
+    server.patch = deletion + addition;
+    const next = preview({}, ["empty"]);
+    const diff =
+      part === "complete"
+        ? server.patch + "diff --git a/z b/z\n"
+        : deletion + addition.slice(0, -16);
+    await show({ ...next, source: { ...next.source, diff } });
+    expect(hook.renderableFiles.map((file) => file.type)).toEqual(["deleted", "new"]);
+    expect(hook.renderableFiles[1]?.additionLines.join("")).toContain("target");
+    expect(server.reads).toEqual(part === "complete" ? [] : ["empty"]);
+    expect(hook.settledFileCount).toBe(1);
+    expect(hook.fileStates.get("empty")?.error).toBe(false);
+  },
+);
 
 it("reads no file again when a big diff is opened again unchanged", async () => {
   await show(preview({}));
@@ -149,4 +215,31 @@ it("reads every file again when a person asks for it, or the server knows no ver
   server.reads = [];
   await show(preview(null));
   expect(server.reads).toHaveLength(4);
+});
+
+it("maps unloaded file statuses to matching placeholder diff types before patches load", async () => {
+  const next = preview({}, ["a0", "a1", "a2", "a3", "z-added", "z-deleted", "z-renamed"]);
+  await show({
+    ...next,
+    source: {
+      ...next.source,
+      files: [
+        ...next.source.files!.slice(0, 4),
+        { path: "z-added", previousPath: null, additions: 5, deletions: 0, status: "added" },
+        { path: "z-deleted", previousPath: null, additions: 0, deletions: 3, status: "deleted" },
+        {
+          path: "z-renamed",
+          previousPath: "z-old",
+          additions: 1,
+          deletions: 1,
+          status: "renamed",
+        },
+      ],
+    } as unknown as ReviewDiffPreviewSource,
+  });
+
+  const byName = new Map(hook.renderableFiles.map((file) => [file.name, file.type]));
+  expect(byName.get("z-added")).toBe("new");
+  expect(byName.get("z-deleted")).toBe("deleted");
+  expect(byName.get("z-renamed")).toBe("rename-changed");
 });

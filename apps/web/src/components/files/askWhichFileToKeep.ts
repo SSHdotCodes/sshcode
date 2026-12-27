@@ -7,6 +7,7 @@ import {
   clearProjectFileQueryData,
   type FileConflict,
   keepProjectFileQueryData,
+  keepUncontestedFileEdits,
 } from "./projectFilesQueryState";
 
 type ToastId = ReturnType<typeof toastManager.add>;
@@ -25,7 +26,8 @@ const open = new Map<
 const QUESTIONS = {
   sameLines: {
     happened: "was changed while you edited it",
-    description: "Both changes are in the same lines, so your edit is not saved yet.",
+    description:
+      "Choose which edit to keep where changes overlap. SSHCode will try to keep the rest.",
     other: "Use the other change",
   },
   tooLong: {
@@ -38,7 +40,7 @@ const QUESTIONS = {
     description: "Your edit is not saved yet.",
     other: "Drop my edit",
   },
-} satisfies Record<FileConflict, unknown>;
+} satisfies Record<FileConflict["reason"], unknown>;
 
 /** The file is saved, so there is nothing left to ask about it. */
 export function withdrawFileQuestion(file: OpenFile): void {
@@ -60,9 +62,9 @@ export function askWhichFileToKeep(
 ): void {
   const key = JSON.stringify(file);
   const asked = open.get(key);
-  if (asked?.coordinator === coordinator && asked.conflict === conflict) return;
+  if (asked?.coordinator === coordinator && asked.conflict.reason === conflict.reason) return;
   withdrawFileQuestion(file);
-  const question = QUESTIONS[conflict];
+  const question = QUESTIONS[conflict.reason];
   const answered = () => {
     open.delete(key);
     toastManager.close(id);
@@ -78,7 +80,7 @@ export function askWhichFileToKeep(
         children: "Keep my edit",
         onClick: () => {
           answered();
-          void keepProjectFileQueryData(...file).then((contents) => {
+          void keepProjectFileQueryData(...file, conflict).then((contents) => {
             if (contents !== null) coordinator.saveNow(contents);
           });
         },
@@ -88,8 +90,12 @@ export function askWhichFileToKeep(
           children: question.other,
           onClick: () => {
             answered();
-            clearProjectFileQueryData(...file);
-            coordinator.discard();
+            const contents = keepUncontestedFileEdits(...file, conflict);
+            if (contents !== null) coordinator.saveNow(contents);
+            else {
+              clearProjectFileQueryData(...file);
+              coordinator.discard();
+            }
           },
         },
         secondaryActionVariant: "outline",

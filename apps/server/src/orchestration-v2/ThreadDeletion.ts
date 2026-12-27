@@ -10,6 +10,21 @@ import * as Effect from "effect/Effect";
 import type { PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 
+/** Only work deletion can cancel or dispose, and sessions it must detach. */
+export const threadDeletionRecords = [
+  [
+    "runs",
+    "attempts",
+    "nodes",
+    "providerThreads",
+    "providerTurns",
+    "runtimeRequests",
+    "subagents",
+    "providerSessions",
+  ],
+  { liveNodesOnly: true, pendingRuntimeRequestsOnly: true, closing: "delete" },
+] as const;
+
 export interface ThreadDeletionPlan {
   readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
   readonly effects: ReadonlyArray<PendingOrchestrationEffectV2>;
@@ -20,15 +35,7 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
   readonly command: Extract<OrchestrationV2Command, { readonly type: "thread.delete" }>;
   readonly projection: Pick<
     OrchestrationV2ThreadProjection,
-    | "thread"
-    | "runs"
-    | "attempts"
-    | "nodes"
-    | "providerThreads"
-    | "providerTurns"
-    | "runtimeRequests"
-    | "subagents"
-    | "providerSessions"
+    "thread" | (typeof threadDeletionRecords)[0][number]
   >;
   readonly attachmentIds: ReadonlyArray<string>;
   readonly now: DateTime.Utc;

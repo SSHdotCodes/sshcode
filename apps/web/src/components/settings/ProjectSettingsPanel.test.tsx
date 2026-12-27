@@ -53,9 +53,7 @@ const state = vi.hoisted(() => ({
   upsertKeybinding: vi.fn(),
   removeKeybinding: vi.fn(),
   updateClientSettings: vi.fn(),
-  releaseUploads: vi.fn(),
-  forgetTexts: vi.fn(),
-  clearDraft: vi.fn(),
+  settleDrafts: vi.fn(),
   copy: vi.fn(),
   navigate: vi.fn(),
   location: { pathname: "/settings/projects", search: {} as { project?: string } },
@@ -125,16 +123,9 @@ vi.mock("~/hooks/useCopyToClipboard", () => ({
   useCopyToClipboard: () => ({ copyToClipboard: state.copy }),
 }));
 vi.mock("~/localApi", () => ({ readLocalApi: () => ({ dialogs: { confirm: state.confirm } }) }));
-vi.mock("~/composerDraftStore", () => ({
-  useComposerDraftStore: {
-    getState: () => ({
-      getDraftThreadByProjectRef: () => null,
-      clearProjectDraftThreadId: state.clearDraft,
-    }),
-  },
+vi.mock("~/lib/settleRemovedProjectDrafts", () => ({
+  settleRemovedProjectDrafts: state.settleDrafts,
 }));
-vi.mock("~/lib/composerDraftUploads", () => ({ releaseProjectDraftUploads: state.releaseUploads }));
-vi.mock("~/lib/forgetUnsentTexts", () => ({ forgetUnsentTextsOfProject: state.forgetTexts }));
 vi.mock("~/env", () => ({ isElectron: true }));
 vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => state.navigate,
@@ -454,9 +445,25 @@ describe("project settings permissions", () => {
       environmentId: primaryId,
       input: { projectId: state.projects[0]!.id, force: true },
     });
-    expect(state.releaseUploads).toHaveBeenCalledOnce();
-    expect(state.forgetTexts).toHaveBeenCalledOnce();
-    expect(state.clearDraft).toHaveBeenCalledOnce();
+    // What was typed there can go on in the checkout on the other computer.
+    expect(state.settleDrafts).toHaveBeenCalledOnce();
+    const { removed, checkouts } = state.settleDrafts.mock.calls[0]![0];
+    expect(removed.map(({ id }: Project) => id)).toEqual([state.projects[0]!.id]);
+    expect(checkouts.map(({ id }: Project) => id)).toEqual(state.projects.map(({ id }) => id));
+  });
+
+  it("settles unsent texts only of what is gone when a later removal fails", async () => {
+    state.delete.mockResolvedValueOnce(AsyncResult.success(undefined));
+    state.delete.mockResolvedValueOnce(
+      AsyncResult.failure(Cause.fail(new Error("Disconnected"))) as never,
+    );
+    await mountPanel();
+    await act(async () => button("Remove all entries").props.onClick());
+    expect(state.delete).toHaveBeenCalledTimes(2);
+    expect(state.settleDrafts).toHaveBeenCalledOnce();
+    expect(state.settleDrafts.mock.calls[0]![0].removed.map(({ id }: Project) => id)).toEqual([
+      state.projects[0]!.id,
+    ]);
   });
 
   it("names no project, folder or computer in the question while names are hidden", async () => {
@@ -503,8 +510,7 @@ describe("project settings permissions", () => {
       await confirmed.promise;
     });
     expect(state.delete).not.toHaveBeenCalled();
-    expect(state.releaseUploads).not.toHaveBeenCalled();
-    expect(state.clearDraft).not.toHaveBeenCalled();
+    expect(state.settleDrafts.mock.calls.flatMap(([input]) => input.removed)).toEqual([]);
   });
 
   it("reacts to another member's revoked and restored grant and guards a stale handler", async () => {

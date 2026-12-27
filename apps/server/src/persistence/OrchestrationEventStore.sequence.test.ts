@@ -1,5 +1,6 @@
 import { CommandId, EventId, ProviderSessionId, RunId, ThreadId } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -7,6 +8,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/sql/SqlClient";
+import { TestClock } from "effect/testing";
 
 import { runMigrations } from "./Migrations.ts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -70,6 +72,54 @@ const seedEvents = Effect.fn("test.seedSequenceEvents")(function* (
     RETURNING sequence, aggregate_kind, application_event_version, stream_id, command_id
   `;
 });
+
+it.effect(
+  "keeps concurrent event keys together but replays in commit order across a clock reset",
+  () =>
+    Effect.gen(function* () {
+      const ids = yield* IdAllocator.IdAllocatorV2;
+      const store = yield* OrchestrationEventStore.OrchestrationEventStore;
+      const sql = yield* SqlClient.SqlClient;
+      const chats = Array.from({ length: 32 }, (_, i) => {
+        const threadId = ids.derive.delegatedTaskThread({
+          commandId: CommandId.make(`command:${i}`),
+        });
+        return { threadId, providerSessionId: ProviderSessionId.make(`session:${threadId}`) };
+      });
+      const saved = [];
+      const start = DateTime.toEpochMillis(DateTime.makeUnsafe(occurredAt));
+      for (const time of [start, start + 100, start]) {
+        yield* TestClock.setTime(time);
+        const now = yield* DateTime.now;
+        const events = yield* Effect.forEach(chats, ({ threadId, providerSessionId }) =>
+          Effect.gen(function* () {
+            return {
+              id: yield* ids.allocate.event({ threadId, providerSessionId }),
+              type: "provider-session.detached" as const,
+              threadId,
+              occurredAt: now,
+              payload: { providerSessionId, detachedAt: now },
+            };
+          }),
+        );
+        saved.push(...(yield* store.appendAgentEvents({ events })));
+      }
+      // Budget half a 4 KiB page of key bytes per group. Updates from the same instant
+      // occupy one range of the unique index even when they came from different chats.
+      const keys = yield* sql<{ occurred_at: string; bytes: number }>`
+        SELECT occurred_at, octet_length(event_id) AS bytes FROM orchestration_events ORDER BY event_id
+      `;
+      assert.isAtMost(
+        keys.reduce((sum, key) => sum + key.bytes, 0),
+        3 * 2048,
+      );
+      assert.lengthOf(
+        keys.filter((key, i) => key.occurred_at !== keys[i - 1]?.occurred_at),
+        2,
+      );
+      assert.deepEqual(yield* store.readAgentEvents().pipe(Stream.runCollect), saved);
+    }).pipe(Effect.provide(Layer.merge(layerEventStore, IdAllocator.layer))),
+);
 
 it.effect("refreshes an inherited snapshot when event metadata is malformed", () =>
   Effect.gen(function* () {

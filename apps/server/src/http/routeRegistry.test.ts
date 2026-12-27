@@ -45,6 +45,7 @@ import * as ServerHttp from "../http.ts";
 import { MCP_HTTP_PATH } from "../httpCors.ts";
 import { isLoopbackHostname } from "../requestProvenance.ts";
 import * as WorkingThreadsHttp from "../orchestration-v2/WorkingThreadsHttp.ts";
+import * as CommandRelay from "../mcp/CommandRelay.ts";
 import * as ServerBrowser from "../preview/ServerBrowser.ts";
 import * as ServerBrowserStream from "../preview/ServerBrowserStream.ts";
 import { WEBHOOK_ROUTE_PREFIX } from "../scheduledTasks/ScheduledTaskService.ts";
@@ -345,7 +346,7 @@ const readSources = (root: string, prefix: string) =>
     .filter(
       (file) =>
         /\.(ts|tsx|mts)$/.test(file) &&
-        !/\.test\.(ts|tsx|mts)$/.test(file) &&
+        !/\.(?:test|fixture)\.(ts|tsx|mts)$/.test(file) &&
         !file.split(NodePath.sep).includes("node_modules"),
     )
     .map((file) => file.split(NodePath.sep).join("/"))
@@ -608,6 +609,7 @@ describe("route registry against the router", () => {
         debugLog: yield* recordRouterCalls(DebugLogHttp.layer),
         deviceHub: yield* recordRouterCalls(DeviceHubProxy.layer),
         apiKeyTicket: yield* recordRouterCalls(ApiKeyHttp.layer),
+        mcpCommandRelay: yield* recordRouterCalls(CommandRelay.layerRoute),
         localActivity: yield* recordRouterCalls(WorkingThreadsHttp.layer),
         // The library registers every method itself; this catches a new one.
         mcpTransport: yield* recordRouterCalls(
@@ -650,6 +652,7 @@ describe("route registry against the router", () => {
     expect(routes("debugLog")).toEqual([`${DEBUG_LOG_ROUTE_PREFIX}/*`]);
     expect(routes("deviceHub")).toEqual([`${DEVICE_HUB_ROUTE_PREFIX}/*`]);
     expect(routes("mcpTransport").every((path) => path === MCP_HTTP_PATH)).toBe(true);
+    expect(routes("mcpCommandRelay")).toEqual([`${CommandRelay.RELAY_PATH}/:address`]);
     const hooks = ROUTE_ENTRIES.filter((entry) => entry.access === "hook");
     expect(hooks.every((entry) => entry.path.startsWith(`${WEBHOOK_ROUTE_PREFIX}/`))).toBe(true);
   });

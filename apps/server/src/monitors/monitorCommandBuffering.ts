@@ -445,14 +445,17 @@ const redirectsStdout = (words: ReadonlyArray<string>) =>
 interface Invocation {
   readonly name: string;
   readonly args: ReadonlyArray<string>;
-  /** `stdbuf -oL`, `unbuffer` and similar already make the output stream. */
+  /** `unbuffer` and similar already make the output stream. */
   readonly lineBuffered: boolean;
+  /** `stdbuf -oL` does the same, but only for a program that writes through the C library. */
+  readonly stdbuf: boolean;
 }
 
 /** The command a simple command runs, past assignments and wrappers. */
 function invocation(words: ReadonlyArray<string>): Invocation {
   let index = 0;
   let lineBuffered = false;
+  let stdbuf = false;
   const skipOptions = (withValue: ReadonlySet<string>) => {
     while (index < words.length && words[index]!.startsWith("-")) {
       const option = words[index]!;
@@ -488,7 +491,7 @@ function invocation(words: ReadonlyArray<string>): Invocation {
       index += 1;
       const start = index;
       skipOptions(new Set(["-o", "-i", "-e"]));
-      lineBuffered = /-o\s*[L0]|--output=[L0]/.test(words.slice(start, index).join(" "));
+      stdbuf = /-o\s*[L0]|--output=[L0]/.test(words.slice(start, index).join(" "));
     } else if (word === "unbuffer") {
       index += 1;
       lineBuffered = true;
@@ -497,7 +500,12 @@ function invocation(words: ReadonlyArray<string>): Invocation {
     }
   }
   lineBuffered ||= words.slice(0, index).some((word) => /^PYTHONUNBUFFERED=./.test(word));
-  return { name: basename(words[index] ?? ""), args: words.slice(index + 1), lineBuffered };
+  return {
+    name: basename(words[index] ?? ""),
+    args: words.slice(index + 1),
+    lineBuffered,
+    stdbuf,
+  };
 }
 
 /** A command that keeps printing until it is killed. */
@@ -699,9 +707,27 @@ const runsPerLine = (args: ReadonlyArray<string>) =>
   hasLongFlag(args, "--max-lines") ||
   hasLongFlag(args, "--max-args");
 
+/** They print once the stream ends, or have a buffer of their own. */
+const isDeafToStdbuf = (name: string) =>
+  ["rg", "perl", "iconv", "sort", "column", "wc", "tac", "tail", "gtail"].includes(name) ||
+  /^python[\d.]*$/.test(name);
+/** The Rust coreutils of newer Ubuntu releases do not write through the C library either. */
+const RUST_COREUTILS_DEAF_TO_STDBUF = new Set("cut fold nl expand unexpand head uniq".split(" "));
+const RUST_COREUTILS_THAT_STREAM = new Set(["tr", "paste"]);
+
 /** How to stream through this filter, or undefined when it already streams. */
-function bufferingFix({ name, args, lineBuffered }: Invocation): string | undefined {
-  if (lineBuffered) return undefined;
+function bufferingFix(filter: Invocation, place: Place): string | undefined {
+  const { name, stdbuf } = filter;
+  if (filter.lineBuffered) return undefined;
+  if (place.rustCoreutils && RUST_COREUTILS_THAT_STREAM.has(name)) return undefined;
+  if (!stdbuf) return filterFix(filter);
+  if (!isDeafToStdbuf(name) && !(place.rustCoreutils && RUST_COREUTILS_DEAF_TO_STDBUF.has(name)))
+    return undefined;
+  const fix = filterFix(filter);
+  return fix === undefined ? undefined : `${fix}; \`stdbuf\` has no effect on this \`${name}\``;
+}
+
+function filterFix({ name, args }: Invocation): string | undefined {
   if (isGrep(name) || name === "rg") {
     if (hasLongFlag(args, "--line-buffered") || isQuietGrep(args)) return undefined;
     const limit = maxCount(args);
@@ -822,6 +848,18 @@ function loopsForever(command: Extract<Command, { kind: "loop" }>): boolean {
   return forever && !/(?:^|[\s;&|(){}])(?:break|exit|return)(?=$|[\s;&|(){}])/.test(command.text);
 }
 
+/** Where a script runs. */
+interface Place {
+  readonly nesting: number;
+  readonly rustCoreutils: boolean;
+}
+
+/** A script inside another; what the computer behind `ssh` has is not known. */
+const inside = (place: Place, { name }: Invocation): Place => ({
+  nesting: place.nesting + 1,
+  rustCoreutils: place.rustCoreutils && name !== "ssh",
+});
+
 interface Analysis {
   readonly problem?: string;
   readonly streams: boolean;
@@ -839,23 +877,23 @@ const describeProblem = (filter: string, source: Command, fix: string) =>
   `stream is line-buffered: ${fix}.`;
 
 /** Where a command's stdout goes is the pipe unless it redirects it. */
-function analyzeCommand(command: Command, nesting: number): Analysis {
+function analyzeCommand(command: Command, place: Place): Analysis {
   switch (command.kind) {
     case "simple": {
       if (redirectsStdout(command.words)) return { streams: false };
       const target = invocation(command.words);
-      const nested = nesting < MAX_NESTING ? nestedScript(target) : undefined;
+      const nested = place.nesting < MAX_NESTING ? nestedScript(target) : undefined;
       if (nested !== undefined) {
-        const inner = analyzeList(parse(nested.script), nesting + 1);
+        const inner = analyzeList(parse(nested.script), inside(place, target));
         // With a remote terminal the remote output line-buffers.
         return nested.tty ? { streams: inner.streams } : inner;
       }
       return { streams: isFollowCommand(target) };
     }
     case "list":
-      return analyzeList(command.body, nesting);
+      return analyzeList(command.body, place);
     case "loop": {
-      const body = analyzeList(command.body, nesting);
+      const body = analyzeList(command.body, place);
       if (body.problem !== undefined) return body;
       return { streams: loopsForever(command) || body.streams };
     }
@@ -871,8 +909,8 @@ interface Downstream {
 }
 
 /** A command reading the never-ending `source` on stdin. */
-function analyzeDownstream(command: Command, source: Command, nesting: number): Downstream {
-  const firstPipeline = (list: List, nested: number): Downstream => {
+function analyzeDownstream(command: Command, source: Command, place: Place): Downstream {
+  const firstPipeline = (list: List, nested: Place): Downstream => {
     const first = list.pipelines[0];
     if (first === undefined) return { bounded: false };
     const result = analyzePipeline(first, nested, source);
@@ -884,9 +922,9 @@ function analyzeDownstream(command: Command, source: Command, nesting: number): 
     case "simple": {
       if (redirectsStdout(command.words)) return { bounded: true };
       const target = invocation(command.words);
-      const nested = nesting < MAX_NESTING ? nestedScript(target) : undefined;
+      const nested = place.nesting < MAX_NESTING ? nestedScript(target) : undefined;
       if (nested !== undefined) {
-        const result = firstPipeline(parse(nested.script), nesting + 1);
+        const result = firstPipeline(parse(nested.script), inside(place, target));
         return nested.tty ? { bounded: result.bounded } : result;
       }
       // The last lines of `timeout 60 tail -f …` do come, after those 60 seconds.
@@ -894,17 +932,17 @@ function analyzeDownstream(command: Command, source: Command, nesting: number): 
         source.kind === "simple" &&
         /(?:^|\/)g?timeout$/.test(source.words[0] ?? "") &&
         isTailOfStdin(target.name, target.args);
-      const fix = comesLater ? undefined : bufferingFix(target);
+      const fix = comesLater ? undefined : bufferingFix(target, place);
       if (fix !== undefined) {
         return { problem: describeProblem(command.text, source, fix), bounded: false };
       }
       return { bounded: isBoundedConsumer(target) };
     }
     case "list":
-      return firstPipeline(command.body, nesting);
+      return firstPipeline(command.body, place);
     case "loop": {
       // `while read line; do …; done` consumes the stream line by line.
-      const body = analyzeList(command.body, nesting);
+      const body = analyzeList(command.body, place);
       return body.problem === undefined
         ? { bounded: false }
         : { problem: body.problem, bounded: false };
@@ -916,28 +954,28 @@ function analyzeDownstream(command: Command, source: Command, nesting: number): 
 
 function analyzePipeline(
   pipeline: ReadonlyArray<Command>,
-  nesting: number,
+  place: Place,
   inherited?: Command,
 ): Analysis {
   let source = inherited;
   for (const command of pipeline) {
     if (source !== undefined) {
-      const downstream = analyzeDownstream(command, source, nesting);
+      const downstream = analyzeDownstream(command, source, place);
       if (downstream.problem !== undefined) return { problem: downstream.problem, streams: true };
       if (downstream.bounded) source = undefined;
       continue;
     }
-    const inner = analyzeCommand(command, nesting);
+    const inner = analyzeCommand(command, place);
     if (inner.problem !== undefined) return inner;
     if (inner.streams) source = command;
   }
   return { streams: source !== undefined };
 }
 
-function analyzeList(list: List, nesting: number): Analysis {
+function analyzeList(list: List, place: Place): Analysis {
   let streams = false;
   for (const pipeline of list.pipelines) {
-    const result = analyzePipeline(pipeline, nesting);
+    const result = analyzePipeline(pipeline, place);
     if (result.problem !== undefined) return result;
     streams ||= result.streams;
   }
@@ -948,10 +986,14 @@ function analyzeList(list: List, nesting: number): Analysis {
  * Explains why a monitor command would likely never deliver a line, or returns
  * undefined when every filter after its never-ending source streams.
  */
-export function monitorBufferingProblem(command: string): string | undefined {
+export function monitorBufferingProblem(
+  command: string,
+  options: { readonly rustCoreutils?: boolean } = {},
+): string | undefined {
   if (command.length > MAX_COMMAND_LENGTH) return undefined;
   try {
-    return analyzeList(parse(command), 0).problem;
+    const place = { nesting: 0, rustCoreutils: options.rustCoreutils === true };
+    return analyzeList(parse(command), place).problem;
   } catch {
     // Only advice: a parser bug must never fail a monitor that already started.
     return undefined;

@@ -269,6 +269,15 @@ it("keeps the lead agent's next step out of a failed subagent's card", () => {
   expect(subagentDetailPreview({ status: "failed", result })).toBe(
     "The provider ran out of credit.",
   );
+
+  const blocked =
+    "Budget exhausted. Add credits or raise the spending limit.\n\nFix access or switch before t3_thread_send.";
+  expect(subagentCardDetail(blocked)).toBe(
+    "Budget exhausted. Add credits or raise the spending limit.",
+  );
+  expect(subagentDetailPreview({ status: "failed", result: blocked })).toBe(
+    "Budget exhausted. Add credits or raise the spending limit.",
+  );
 });
 
 it("says plainly that a subagent ended without a report", () => {

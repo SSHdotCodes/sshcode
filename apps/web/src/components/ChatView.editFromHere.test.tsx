@@ -94,7 +94,7 @@ const wait = vi.hoisted(() => ({ forever: false }));
 vi.mock("./ChatView.logic", async (load) => ({
   ...(await load<typeof import("./ChatView.logic")>()),
   waitForRevertedMessage: (...input: ReadonlyArray<unknown>) =>
-    wait.forever ? new Promise(() => {}) : (input[4] as () => Promise<void>)(),
+    wait.forever ? new Promise(() => {}) : (input[2] as () => Promise<void>)(),
 }));
 const run = vi.hoisted(() => async () => AsyncResult.success({ sequence: 1 }));
 vi.mock("../state/use-atom-command", async (load) => ({
@@ -207,6 +207,25 @@ it("puts the message back into the message box", async () => {
   await editFromHere();
   await vi.waitFor(() => expect(shownDraft()).toBe("Paint the shed red"));
   expect(state.composer.promptRef.current).toBe("Paint the shed red");
+});
+
+it("warns about later edits in a worktree and lets the person keep them while editing", async () => {
+  const before = detail.projection;
+  try {
+    detail.projection = { ...before, thread: { ...before.thread, worktreePath: "/garden" } };
+    await act(async () => root.unmount());
+    await openPage(ChatView, AppAtomRegistryProvider);
+    await act(async () => state.timeline.onRevertToTurnCount(0, sentId));
+    const dialog = document.querySelector('[role="alertdialog"]')!;
+    expect(dialog.textContent).toContain("edits you made after this message");
+    const keep = [...dialog.querySelectorAll("button")].find(
+      (candidate) => candidate.textContent === "Revert and keep changes",
+    );
+    await act(async () => keep!.click());
+    await vi.waitFor(() => expect(shownDraft()).toBe("Paint the shed red"));
+  } finally {
+    detail.projection = before;
+  }
 });
 
 it("keeps the message out of the queued one being edited, and shows it after that edit", async () => {

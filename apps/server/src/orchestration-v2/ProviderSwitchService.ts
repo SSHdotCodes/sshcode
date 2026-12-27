@@ -7,6 +7,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
+import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -21,6 +22,7 @@ import {
 } from "./ProviderSessionTransitionPolicy.ts";
 
 export interface ProviderSwitchPlanV2 {
+  readonly currentInstanceId: ProviderInstanceId;
   readonly instanceChanged: boolean;
   readonly modelChanged: boolean;
   readonly targetProviderThreadId: ProviderThreadId | null;
@@ -42,7 +44,8 @@ export interface ProviderSwitchServiceV2Shape {
     readonly projection: Pick<
       OrchestrationV2ThreadProjection,
       "thread" | "providerSessions" | "providerThreads"
-    >;
+    > &
+      Partial<Pick<OrchestrationV2ThreadProjection, "runs">>;
     readonly targetModelSelection: ModelSelection;
     /** At execution, the active native thread can still belong to the previous selection. */
     readonly currentInstanceId?: ProviderInstanceId | undefined;
@@ -72,10 +75,20 @@ export const layer: Layer.Layer<
       plan: ({ projection, targetModelSelection, currentInstanceId }) =>
         Effect.gen(function* () {
           const selection = projection.thread.modelSelection;
+          // The picker can change several times before the next send. The active
+          // thread still belongs to the account that last ran it.
+          const active = projection.providerThreads.find(
+            (thread) => thread.id === projection.thread.activeProviderThreadId,
+          );
+          const instanceId =
+            currentInstanceId ?? active?.providerInstanceId ?? selection.instanceId;
+          // A model picked on a different account never ran on this one.
+          const last =
+            instanceId === selection.instanceId ? null : latestExecutedRun(projection.runs ?? []);
           const current =
-            currentInstanceId === undefined
-              ? selection
-              : { ...selection, instanceId: currentInstanceId };
+            last?.providerInstanceId === instanceId
+              ? last.modelSelection
+              : { ...selection, instanceId };
           const instanceChanged = current.instanceId !== targetModelSelection.instanceId;
           const modelChanged = current.model !== targetModelSelection.model;
           const getMetadata = (instanceId: typeof current.instanceId) =>
@@ -109,12 +122,10 @@ export const layer: Layer.Layer<
           const negotiatedCapabilities =
             currentSession?.capabilities ?? currentSessions[0]?.capabilities;
           // Detaching a process removes its session binding, not its native history.
-          const currentProviderThread = projection.providerThreads.find(
-            (thread) =>
-              thread.id === projection.thread.activeProviderThreadId &&
-              thread.providerInstanceId === current.instanceId &&
-              thread.nativeThreadRef !== null,
-          );
+          const currentProviderThread =
+            active?.providerInstanceId === current.instanceId && active.nativeThreadRef !== null
+              ? active
+              : undefined;
           const selectionTransition =
             current.instanceId === targetModelSelection.instanceId &&
             !modelSelectionsEqual(current, targetModelSelection) &&
@@ -208,6 +219,7 @@ export const layer: Layer.Layer<
             })
             .map((session) => session.id);
           return {
+            currentInstanceId: current.instanceId,
             instanceChanged,
             modelChanged,
             targetProviderThreadId: targetProviderThread?.id ?? null,

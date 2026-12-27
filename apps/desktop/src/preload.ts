@@ -1,6 +1,7 @@
 import { DESKTOP_MEDIA_MAX_BYTES } from "./desktopMediaLimits.ts";
 import type {
   DesktopBridge,
+  DesktopCopyFileBridge,
   DesktopServerTrouble,
   DesktopChatWindow,
   DesktopConnectionWakeupReason,
@@ -89,6 +90,15 @@ if (canExposeDesktopApi) {
   // Toggling this setting relaunches the app; cache per window to avoid repeated sync IPC.
   let cachedLocalEnvironmentEnabled: boolean | undefined;
 
+  // Keep the latest native focus across chat switches without synchronous IPC.
+  let windowFocused: boolean | undefined;
+  const focusListeners = new Set<() => void>();
+  ipcRenderer.on(IpcChannels.WINDOW_FOCUS_CHANNEL, (_event, focused: unknown) => {
+    if (typeof focused !== "boolean" || focused === windowFocused) return;
+    windowFocused = focused;
+    for (const listener of focusListeners) listener();
+  });
+
   const bridge: DesktopBridge = {
     prepareDesktopMedia: (input) => {
       if (
@@ -108,6 +118,20 @@ if (canExposeDesktopApi) {
       ipcRenderer.invoke(IpcChannels.PREVIEW_DESKTOP_MEDIA_CHANNEL, token),
     closeDesktopMediaPreview: (token) =>
       ipcRenderer.invoke(IpcChannels.CLOSE_DESKTOP_MEDIA_PREVIEW_CHANNEL, token),
+    writeLocalStorage: () => ipcRenderer.invoke(IpcChannels.WRITE_LOCAL_STORAGE_CHANNEL),
+    ...(clientPlatform === "darwin"
+      ? {
+          copyFile: {
+            original: (path) => ipcRenderer.invoke(IpcChannels.COPY_ORIGINAL_FILE_CHANNEL, path),
+            start: () => ipcRenderer.invoke(IpcChannels.START_FILE_COPY_CHANNEL),
+            write: (token, bytes) =>
+              ipcRenderer.invoke(IpcChannels.WRITE_FILE_COPY_CHANNEL, { token, bytes }),
+            finish: (token, name) =>
+              ipcRenderer.invoke(IpcChannels.FINISH_FILE_COPY_CHANNEL, { token, name }),
+            drop: (token) => ipcRenderer.invoke(IpcChannels.DROP_FILE_COPY_CHANNEL, token),
+          } satisfies DesktopCopyFileBridge,
+        }
+      : {}),
     getAppBranding: () => {
       const result = ipcRenderer.sendSync(IpcChannels.GET_APP_BRANDING_CHANNEL);
       if (typeof result !== "object" || result === null) {
@@ -187,8 +211,8 @@ if (canExposeDesktopApi) {
     },
     takeSettingsRepairs: () => ipcRenderer.invoke(IpcChannels.TAKE_SETTINGS_REPAIRS_CHANNEL),
     restartServer: () => ipcRenderer.invoke(IpcChannels.RESTART_SERVER_CHANNEL),
-    getLocalEnvironmentBearerToken: () =>
-      ipcRenderer.invoke(IpcChannels.GET_LOCAL_ENVIRONMENT_BEARER_TOKEN_CHANNEL),
+    getLocalEnvironmentBearerToken: (refused) =>
+      ipcRenderer.invoke(IpcChannels.GET_LOCAL_ENVIRONMENT_BEARER_TOKEN_CHANNEL, refused),
     getLocalEnvironmentEnabled: () => {
       cachedLocalEnvironmentEnabled ??=
         ipcRenderer.sendSync(IpcChannels.GET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL) !== false;
@@ -339,6 +363,15 @@ if (canExposeDesktopApi) {
       return () => {
         ipcRenderer.removeListener(IpcChannels.QUIT_SHORTCUT_CHANNEL, wrappedListener);
       };
+    },
+    windowFocus: {
+      get: () => windowFocused,
+      subscribe(listener) {
+        focusListeners.add(listener);
+        return () => {
+          focusListeners.delete(listener);
+        };
+      },
     },
     getWindowFullscreenState: () =>
       ipcRenderer.sendSync(IpcChannels.GET_WINDOW_FULLSCREEN_STATE_CHANNEL) === true,

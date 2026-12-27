@@ -1,4 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's realPath keeps the caller's letter case.
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Native realpath preserves disk casing, lstat exposes nanosecond change times.
 import * as NodeFSP from "node:fs/promises";
 
 import { lock } from "proper-lockfile";
@@ -44,6 +44,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { resolveDeepestRealPath } from "../workspace/WorkspaceScope.ts";
 import {
   WARM_WORKTREES_DIRECTORY,
+  macWorktreeCacheArgs,
   recycledWorktreeRecordName,
   warmWorktreeRecordName,
 } from "../worktreesDirectory.ts";
@@ -108,11 +109,8 @@ const Slot = Schema.Struct({
   recycled: Schema.optionalKey(Schema.Boolean),
   /** Removal began at this time. Such a slot is never claimable, whatever else the record says. */
   removing: Schema.optionalKey(Schema.Finite),
-  /**
-   * Changed files in here come from the pool's own setup, from Git's checkout or from a claim that
-   * was undone. Retirement would keep such a checkout as somebody's work, one more at each start.
-   */
-  discard: Schema.optionalKey(Schema.Boolean),
+  /** Only the changes left by a failed setup or cancelled claim may be discarded. */
+  discardState: Schema.optionalKey(Schema.String),
   ready: Schema.optionalKey(
     Schema.Struct({
       commit: GitCommit,
@@ -372,6 +370,15 @@ export const make = (options?: {
         Effect.orElseSucceed(() => null),
       );
     };
+    /** A record that is there and says nothing, as a power cut leaves it. */
+    const isDamaged = (slot: string) => {
+      const filePath = recordPath(slot);
+      if (filePath === null) return Effect.succeed(false);
+      return fs.readFileString(filePath).pipe(
+        Effect.flatMap((contents) => Effect.isFailure(decodeSlot(contents))),
+        Effect.orElseSucceed(() => false),
+      );
+    };
     const runGit = (
       cwd: string,
       args: readonly string[],
@@ -599,7 +606,7 @@ export const make = (options?: {
           "config",
           "--null",
           "--get-regexp",
-          "^(core\\.(hookspath|sparsecheckout|ignorestat|autocrlf|eol|symlinks|fsmonitor)|branch\\.autosetupmerge|extensions\\.worktreeconfig|filter\\.)",
+          "^(core\\.(hookspath|sparsecheckout|ignorestat|autocrlf|eol|symlinks|fsmonitor)|branch\\.autosetupmerge|checkout\\.workers|extensions\\.worktreeconfig|filter\\.)",
         ],
         background,
       );
@@ -662,8 +669,14 @@ export const make = (options?: {
       const hash = yield* crypto.digest("SHA-256", new TextEncoder().encode(key));
       return {
         command,
+        // Match the Mac foreground checkout default on unconfigured projects.
+        // Keep the conservative background setting elsewhere.
+        checkoutWorkers: platform === "darwin" && !configEntries.has("checkout.workers") ? 2 : 1,
         copyOnWrite: platform === "darwin" && command !== null && cache?.copyOnWrite === true,
         key: Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join(""),
+        // One plan covers one target commit for a single claim or maintenance
+        // pass. Spares prepared at the same commit share the same input diff.
+        matchingInputsByCommit: new Map<string, boolean>(),
         inputs: [
           `:(top,literal)${fileName}`,
           ":(top,literal).gitmodules",
@@ -681,6 +694,8 @@ export const make = (options?: {
     ) {
       if (ready.key !== setupPlan.key) return false;
       if (ready.commit === target.commit) return true;
+      const known = setupPlan.matchingInputsByCommit.get(ready.commit);
+      if (known !== undefined) return known;
       const diff = yield* runGit(
         target.cwd,
         [
@@ -696,6 +711,9 @@ export const make = (options?: {
         ],
         background,
       );
+      if (diff.exitCode === 0 || diff.exitCode === 1) {
+        setupPlan.matchingInputsByCommit.set(ready.commit, diff.exitCode === 0);
+      }
       return diff.exitCode === 0;
     });
 
@@ -858,11 +876,68 @@ export const make = (options?: {
         }),
         Effect.orElseSucceed(() => true),
       );
+    // Cleanup may happen much later, even after a restart. Git's v2 status
+    // identifies staged blobs but only names unstaged and untracked files.
+    // Include their identity and change times without reading ignored contents.
+    const fingerprintChanges = Effect.fnUntraced(function* (slot: string, setup: boolean) {
+      const status = yield* run(
+        slot,
+        [
+          "status",
+          "--porcelain=v2",
+          "-z",
+          "--no-renames",
+          "--ignored=matching",
+          "--untracked-files=all",
+        ],
+        true,
+      );
+      const parts = [status];
+      for (const entry of status.split("\0")) {
+        if (!entry) continue;
+        if (
+          setup &&
+          entry.startsWith("! ") &&
+          entry.endsWith("/") &&
+          path.basename(entry.slice(2)) === "node_modules"
+        )
+          continue;
+        // Ordinary entries have eight fields before the path. Keep conflicts,
+        // nested repositories and anything we can't identify unambiguously.
+        const name =
+          /^[?!] (.+)$/s.exec(entry)?.[1] ??
+          /^1 [^ ]+ N\.\.\. (?:[^ ]+ ){5}(.+)$/s.exec(entry)?.[1];
+        if (!name || name.includes("\uFFFD") || name.endsWith("/")) return undefined;
+        const info = yield* Effect.tryPromise(() =>
+          NodeFSP.lstat(path.join(slot, name), { bigint: true }).catch((error: unknown) => {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+            throw error;
+          }),
+        );
+        if (info && !info.isFile() && !info.isSymbolicLink()) return undefined;
+        parts.push(
+          info
+            ? [info.dev, info.ino, info.mode, info.size, info.ctimeNs, info.mtimeNs].join(":")
+            : "missing",
+        );
+      }
+      if (parts.length === 1) return undefined;
+      const hash = yield* crypto.digest("SHA-256", new TextEncoder().encode(parts.join("\0")));
+      return Buffer.from(hash).toString("hex");
+    });
+
+    const markForDiscard = Effect.fnUntraced(function* (slot: string, record: Slot) {
+      const state = yield* fingerprintChanges(slot, record.setup === true).pipe(
+        Effect.orElseSucceed(() => undefined),
+      );
+      yield* writeRecord(slot, state === undefined ? record : { ...record, discardState: state });
+    });
+
     /**
      * The checkout is exactly as the pool left it: HEAD at a commit the record names, detached or
      * on the branch this record's claim made, no tracked change, nothing untracked, and nothing
      * ignored but the `node_modules` folders of a setup the pool ran. Anything else stays as it is.
-     * With `discard` only the commit counts.
+     * Failed starts must still match the changes recorded when the start ended.
      */
     const pristine = (slot: string, record: Slot, background: boolean) =>
       Effect.gen(function* () {
@@ -874,7 +949,10 @@ export const make = (options?: {
         if (head.exitCode !== 1 && !ownBranch) return null;
         const at = (yield* run(slot, ["rev-parse", "--verify", "HEAD"], background)).trimEnd();
         if (![record.commit, record.ready?.commit, record.claim?.commit].includes(at)) return null;
-        if (record.discard === true) return at;
+        if (record.discardState !== undefined) {
+          const current = yield* fingerprintChanges(slot, record.setup === true);
+          return current === record.discardState ? at : null;
+        }
         const status = yield* run(
           slot,
           ["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal"],
@@ -1020,13 +1098,14 @@ export const make = (options?: {
       const deleted = yield* inRepository(["update-ref", "-d", ref, claim.commit]);
       if (deleted.exitCode !== 0) return false;
       // `branch -D` also dropped the merge-base note the claim wrote; keep that parity.
-      yield* inRepository(["config", "--unset", `branch.${claim.branch}.gh-merge-base`]);
+      for (const key of ["gh-merge-base", GitVcsDriver.BRANCH_START_COMMIT_KEY])
+        yield* inRepository(["config", "--unset", `branch.${claim.branch}.${key}`]);
       return true;
     });
 
     /**
-     * The one way a slot leaves the pool, and only through Git: plain `git worktree remove` of a
-     * checkout exactly as the pool left it (`pristine`). A reference, a failed lookup, anything
+     * Only Git removes a slot, and only as the pool left it (`pristine`). Force is reserved for
+     * verified, unchanged output of failed starts. A reference, a failed lookup, anything
      * changed, or any refusal keeps the folder and forgets the record, which turns it into an
      * ordinary worktree. A record marked `removing` is never offered and is retried on
      * every pass.
@@ -1057,7 +1136,7 @@ export const make = (options?: {
               record.gitDir,
               "worktree",
               "remove",
-              ...(record.discard === true ? ["--force"] : []),
+              ...(record.discardState !== undefined ? ["--force"] : []),
               "--",
               slot,
             ],
@@ -1126,13 +1205,22 @@ export const make = (options?: {
           ),
         );
         if (foreground > 0) return;
+        const cacheArgs =
+          platform === "darwin"
+            ? yield* macWorktreeCacheArgs(
+                path,
+                slot,
+                runGit(target.cwd, ["config", "--get", "core.untrackedCache"], true),
+              )
+            : [];
         yield* finishGitMutation(
           Effect.raceFirst(
             run(
               target.cwd,
               [
                 "-c",
-                "checkout.workers=1",
+                `checkout.workers=${setupPlan.checkoutWorkers}`,
+                ...cacheArgs,
                 "worktree",
                 "add",
                 "--detach",
@@ -1152,8 +1240,7 @@ export const make = (options?: {
           // The setup record permits ignored modules. Check who left them before
           // the installer can write anything to this checkout.
           if (!(yield* pristine(slot, registration, true))) {
-            if (yield* trackedChanges(slot, true))
-              yield* writeRecord(slot, { ...registration, discard: true });
+            if (yield* trackedChanges(slot, true)) yield* markForDiscard(slot, registration);
             return yield* new WarmWorktreeError({ operation: "verify new checkout" });
           }
           const installed = yield* Effect.raceFirst(
@@ -1168,7 +1255,7 @@ export const make = (options?: {
                   yield* Effect.gen(function* () {
                     if (!(yield* cleanAfterSetup(slot))) return;
                     const record = yield* readRecord(slot);
-                    if (record) yield* writeRecord(slot, { ...record, discard: true });
+                    if (record) yield* markForDiscard(slot, record);
                   }).pipe(Effect.ignore);
                   return yield* outcome;
                 }
@@ -1194,10 +1281,8 @@ export const make = (options?: {
           (setupPlan.command !== null && !(yield* modulesReady(slot))) ||
           (yield* ownGitSetup(slot, true))
         ) {
-          yield* writeRecord(slot, {
-            ...preparedRegistration,
-            ...(dirty ? { discard: true } : {}),
-          });
+          if (dirty) yield* markForDiscard(slot, preparedRegistration);
+          else yield* writeRecord(slot, preparedRegistration);
           return yield* new WarmWorktreeError({ operation: "verify prepared checkout" });
         }
         yield* writeRecord(slot, {
@@ -1273,8 +1358,12 @@ export const make = (options?: {
 
       const kept: Array<{ readonly slot: string; readonly ready: NonNullable<Slot["ready"]> }> = [];
       for (const { slot, record } of yield* slots) {
-        // A malformed record still counts. Never mutate its checkout.
-        if (record === null || occupied.has(slot)) continue;
+        if (occupied.has(slot)) continue;
+        if (record === null) {
+          // It counts like any other and would keep every new spare away. Never mutate its checkout.
+          if (yield* isDamaged(slot)) yield* disown(slot).pipe(Effect.ignore);
+          continue;
+        }
         const ready = record.ready;
         if (
           keepActive &&
@@ -1417,6 +1506,12 @@ export const make = (options?: {
       Effect.gen(function* () {
         const claim = journal.claim;
         if (!claim) return;
+        // The workspace write can commit before cancellation reaches the
+        // caller. Check before detaching its branch, not only before removal.
+        // If the check fails, leave the journal for maintenance to retry.
+        if (yield* checkHeld(slot).pipe(Effect.interruptible, Effect.timeout(HELD_TIMEOUT))) {
+          return yield* disown(slot);
+        }
         const head =
           claim.ownsBranch === true
             ? yield* runGit(slot, ["symbolic-ref", "--quiet", "HEAD"])
@@ -1432,11 +1527,10 @@ export const make = (options?: {
         )
           return;
         // The branch is gone or was never this claim's; the commits stay for retirement.
-        yield* writeRecord(slot, {
+        yield* markForDiscard(slot, {
           ...journal,
           claim: { ...claim, ownsBranch: false },
           removing: yield* Clock.currentTimeMillis,
-          discard: true,
         });
       }).pipe(Effect.ignore);
 
@@ -1631,11 +1725,15 @@ export const make = (options?: {
                     "reuse",
                     input.subagentWorktree === true,
                   ).pipe(Effect.withSpan("WarmWorktreePool.reuseSetup"));
-                if (baseBranch)
-                  yield* writeConfig(input.cwd, [
-                    `branch.${input.branch}.gh-merge-base`,
-                    baseBranch,
-                  ]);
+                yield* writeConfig(
+                  input.cwd,
+                  baseBranch
+                    ? [`branch.${input.branch}.gh-merge-base`, baseBranch]
+                    : [
+                        `branch.${input.branch}.${GitVcsDriver.BRANCH_START_COMMIT_KEY}`,
+                        target.commit,
+                      ],
+                );
                 return true;
               }),
             ).pipe(

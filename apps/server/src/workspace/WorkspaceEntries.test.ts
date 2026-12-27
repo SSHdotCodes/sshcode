@@ -221,6 +221,7 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
         }
 
         const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+        const run = vi.spyOn(yield* VcsProcess.VcsProcess, "run");
         for (const { directoryPath, ignored, except } of [
           { directoryPath: "node_modules", ignored: true, except: [] },
           // A force-tracked file and a folder holding tracked files stay unignored.
@@ -237,6 +238,7 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
               ]
             : []),
         ]) {
+          run.mockClear();
           const { entries } = yield* workspaceEntries.list({ cwd, directoryPath });
           expect(entries.length, directoryPath).toBeGreaterThan(1000);
           expect(
@@ -246,6 +248,16 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
               .toSorted(),
             directoryPath,
           ).toEqual(except);
+          if (directoryPath === "src" || directoryPath === "dist") {
+            // Git walks its index for each path checked against it.
+            const indexed = run.mock.calls.filter(
+              ([request]) =>
+                request.args.includes("check-ignore") && !request.args.includes("--no-index"),
+            );
+            expect(
+              indexed.flatMap(([request]) => request.stdin?.split("\0").filter(Boolean) ?? []),
+            ).toHaveLength(1);
+          }
         }
       }),
     );
@@ -614,6 +626,24 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
       }),
     );
 
+    it.effect("finds names that contain a question mark", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTempDir({ prefix: "t3code-workspace-question-", git: true });
+        for (const file of ["docs/What is new?.md", "src/main.ts", "src/mark?/main.md"])
+          yield* writeTextFile(cwd, file);
+        const search = (query: string, kind?: "file" | "directory") =>
+          searchWorkspaceEntries({ cwd, query, limit: 10, ...(kind && { kind }) }).pipe(
+            Effect.map((result) => result.entries.map((entry) => entry.path).toSorted()),
+          );
+        expect(yield* search("What is new?", "file")).toEqual(["docs/What is new?.md"]);
+        expect(yield* search("mark?", "directory")).toEqual(["src/mark?"]);
+        expect(yield* search("mark?")).toEqual(["src/mark?", "src/mark?/main.md"]);
+        // Still a pattern where it fits one, and the end of a question names no other file.
+        expect(yield* search("src/ma?n.ts")).toEqual(["src/main.ts"]);
+        expect(yield* search("src/main.ts?")).toEqual([]);
+      }),
+    );
+
     it.effect("finds a dotfile first by its name with the dot", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTempDir({ prefix: "t3code-workspace-dotfile-", git: true });
@@ -854,6 +884,31 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
         expect(paths).toContain("src");
         expect(paths).toContain("src/keep.ts");
         expect(paths.some((entryPath) => entryPath.startsWith(".convex/"))).toBe(false);
+      }),
+    );
+
+    it.effect("leaves out hidden files made after the first search in non-git workspaces", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTempDir({ prefix: "t3code-workspace-non-git-late-" });
+        yield* writeTextFile(cwd, "src/first.ts", "export {};");
+        const paths = searchWorkspaceEntries({ cwd, query: "", limit: 100 }).pipe(
+          Effect.map(({ entries }) => entries.map((entry) => entry.path).toSorted()),
+        );
+        expect(yield* paths).toEqual(["src", "src/first.ts"]);
+
+        yield* writeTextFile(cwd, ".env", "KEY=1");
+        yield* writeTextFile(cwd, "src/.env", "KEY=1");
+        yield* writeTextFile(cwd, ".convex/local-storage/data.json", "{}");
+        yield* writeTextFile(cwd, "src/second.ts", "export {};");
+        // The search library hears of the last file after those before it. A Mac can lose such a
+        // report for good, so the file is written again every two seconds.
+        let found = yield* paths;
+        for (let looks = 1; !found.includes("src/second.ts"); looks++) {
+          yield* Effect.sleep("20 millis");
+          if (looks % 100 === 0) yield* writeTextFile(cwd, "src/second.ts", "export {};");
+          found = yield* paths;
+        }
+        expect(found).toEqual(["src", "src/first.ts", "src/second.ts"]);
       }),
     );
 
@@ -1210,7 +1265,14 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
         expect([all.matches.length, all.truncated]).toEqual([100, false]);
         yield* writeTextFile(cwd, "exact.txt", "needle\n".repeat(101));
         yield* workspaceEntries.refresh(cwd);
-        const cut = yield* search;
+        // The library puts a scan off while the one for the first write is ending, and on a Mac
+        // that reports changes late nothing else brings the second write in: ask for it again.
+        let cut = yield* search;
+        for (let tries = 0; !cut.truncated && tries < 100; tries++) {
+          yield* Effect.sleep("50 millis");
+          yield* workspaceEntries.refresh(cwd);
+          cut = yield* search;
+        }
         expect([cut.matches.length, cut.truncated]).toEqual([100, true]);
       }),
     );

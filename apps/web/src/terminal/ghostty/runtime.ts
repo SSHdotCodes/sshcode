@@ -19,6 +19,10 @@ type TypeLayouts = Readonly<Record<string, TypeLayout>>;
 
 const textDecoder = new TextDecoder();
 
+/** Every instance comes from the same module, so the layouts are read once. */
+let typeLayouts: TypeLayouts | null = null;
+
+/** One terminal's own WebAssembly instance: its memory never shrinks, so it goes with the terminal. */
 export class GhosttyRuntime {
   readonly memory: WebAssembly.Memory;
   readonly layouts: TypeLayouts;
@@ -38,18 +42,19 @@ export class GhosttyRuntime {
     this.memory = memory;
     this.memoryView = new DataView(memory.buffer);
     this.memoryU8 = new Uint8Array(memory.buffer);
-    const jsonPointer = this.call("ghostty_type_json");
-    const bytes = new Uint8Array(memory.buffer);
-    let end = jsonPointer;
-    while (end < bytes.length && bytes[end] !== 0) end += 1;
-    this.layouts = JSON.parse(textDecoder.decode(bytes.subarray(jsonPointer, end))) as TypeLayouts;
+    this.layouts = typeLayouts ??= this.readTypeLayouts();
+  }
+
+  private readTypeLayouts(): TypeLayouts {
+    const start = this.call("ghostty_type_json");
+    const bytes = new Uint8Array(this.memory.buffer);
+    return JSON.parse(
+      textDecoder.decode(bytes.subarray(start, bytes.indexOf(0, start))),
+    ) as TypeLayouts;
   }
 
   static async load(): Promise<GhosttyRuntime> {
-    const response = await fetch(ghosttyWasmUrl);
-    if (!response.ok) {
-      throw new Error(`The terminal could not be loaded (${response.status}). Reload the window.`);
-    }
+    const modules = await loadModules();
     let instance: WebAssembly.Instance | undefined;
     const imports = {
       env: {
@@ -62,10 +67,9 @@ export class GhosttyRuntime {
         },
       },
     };
-    const result = await WebAssembly.instantiate(await response.arrayBuffer(), imports);
-    instance = result.instance;
-    const runtime = new GhosttyRuntime(result.instance);
-    await runtime.installWritePtyTrampoline();
+    instance = await WebAssembly.instantiate(modules.terminal, imports);
+    const runtime = new GhosttyRuntime(instance);
+    await runtime.installWritePtyTrampoline(modules.writePty);
     return runtime;
   }
 
@@ -140,7 +144,7 @@ export class GhosttyRuntime {
     return new Uint8Array(this.memoryDataView().buffer, pointer, size);
   }
 
-  /** Reuse scalar reads across cells, refreshing after any terminal grows shared WASM memory. */
+  /** Reuse scalar reads across cells, refreshing after the terminal grew its memory. */
   memoryDataView(): DataView {
     this.refreshMemoryViews();
     return this.memoryView;
@@ -210,12 +214,8 @@ export class GhosttyRuntime {
     }
   }
 
-  private async installWritePtyTrampoline(): Promise<void> {
-    const response = await fetch(ghosttyWritePtyWasmUrl);
-    if (!response.ok) {
-      throw new Error(`The terminal could not be loaded (${response.status}). Reload the window.`);
-    }
-    const result = await WebAssembly.instantiate(await response.arrayBuffer(), {
+  private async installWritePtyTrampoline(module: WebAssembly.Module): Promise<void> {
+    const instance = await WebAssembly.instantiate(module, {
       env: {
         t3_write_pty: (_terminal: number, userdata: number, pointer: number, length: number) => {
           const writer = this.ptyWriters.get(userdata);
@@ -224,7 +224,7 @@ export class GhosttyRuntime {
         },
       },
     });
-    const trampoline = result.instance.exports.ghostty_write_pty;
+    const trampoline = instance.exports.ghostty_write_pty;
     const table = this.exports.__indirect_function_table;
     if (typeof trampoline !== "function" || !(table instanceof WebAssembly.Table)) {
       throw new Error("libghostty-vt did not expose its callback table");
@@ -239,12 +239,27 @@ export class GhosttyRuntime {
   }
 }
 
-let runtimePromise: Promise<GhosttyRuntime> | null = null;
+async function compile(url: string): Promise<WebAssembly.Module> {
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`The terminal could not be loaded (${response.status}). Reload the window.`);
+  }
+  return WebAssembly.compile(await response.arrayBuffer());
+}
 
-export function loadGhosttyRuntime(): Promise<GhosttyRuntime> {
-  runtimePromise ??= GhosttyRuntime.load().catch((error) => {
-    runtimePromise = null;
-    throw error;
-  });
-  return runtimePromise;
+let modulesPromise: Promise<{
+  readonly terminal: WebAssembly.Module;
+  readonly writePty: WebAssembly.Module;
+}> | null = null;
+
+/** The compiled code is shared by all terminals, and tried again after it failed to load. */
+function loadModules() {
+  modulesPromise ??= Promise.all([compile(ghosttyWasmUrl), compile(ghosttyWritePtyWasmUrl)]).then(
+    ([terminal, writePty]) => ({ terminal, writePty }),
+    (error: unknown) => {
+      modulesPromise = null;
+      throw error;
+    },
+  );
+  return modulesPromise;
 }

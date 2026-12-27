@@ -22,6 +22,7 @@ import type {
   VcsListRefsResult,
   VcsRef,
 } from "@t3tools/contracts";
+import { isOneEditApart } from "@t3tools/shared/threadSearch";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -114,9 +115,26 @@ export function useThreadSearch(
   // every row found by message text went away and came back with each key.
   const [last, setLast] = useState(NO_THREAD_SEARCH);
   const answered = settledQuery !== null && (!result.isLoading || result.matches.length > 0);
-  let shown = canSearch ? last : NO_THREAD_SEARCH;
-  if (answered && (last.matches !== result.matches || last.query !== settledQuery))
-    shown = { matches: result.matches, query: settledQuery };
+  let shown = last;
+  if (answered) {
+    if (last.matches !== result.matches || last.query !== settledQuery)
+      shown = { matches: result.matches, query: settledQuery };
+  } else if (
+    !canSearch ||
+    !(
+      normalizedQuery.startsWith(last.query) ||
+      last.query.startsWith(normalizedQuery) ||
+      isOneEditApart(last.query, normalizedQuery)
+    )
+  ) {
+    // After replacing the search, Enter must not open a hit from the old query.
+    shown = NO_THREAD_SEARCH;
+  } else if (last.matches.some((match) => !environmentIds.includes(match.environmentId))) {
+    shown = {
+      ...last,
+      matches: last.matches.filter((match) => environmentIds.includes(match.environmentId)),
+    };
+  }
   if (shown !== last) setLast(shown);
   return {
     failed: settledQuery !== null && !result.isLoading && result.failed,

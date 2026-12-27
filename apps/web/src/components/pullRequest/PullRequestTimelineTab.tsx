@@ -229,7 +229,7 @@ function ConversationCard({
       toastCommandFailure(result, "Could not save the comment", { cutOffToo: true });
       return;
     }
-    dropPullRequestEdit(editKey);
+    dropPullRequestEdit(editKey, body);
     setEditing(false);
     reactions.onRefresh();
   };

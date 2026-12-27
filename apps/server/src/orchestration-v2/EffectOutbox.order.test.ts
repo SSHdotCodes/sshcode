@@ -5,6 +5,7 @@ import {
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
+  RunId,
   RuntimeRequestId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -43,6 +44,8 @@ const requests = {
     detail: RUNTIME_MODE_CHANGED,
   },
   detach: { type: "provider-session.detach", providerSessionId, detail: "Workspace changed." },
+  archive: { type: "provider-session.detach", providerSessionId, revokeMcpCredential: true },
+  start: { type: "provider-turn.start", runId: RunId.make("run:held") },
   cleanup: { type: "attachment.cleanup", attachmentIds: ["attachment"] },
   capture: { type: "terminal.cleanup" },
   answer: {
@@ -90,6 +93,14 @@ it.effect("a control still waits for work in progress that no message holds up",
   Effect.gen(function* () {
     yield* enqueue("cleanup", "capture", "answer");
     assert.equal(yield* claim, "cleanup");
+    assert.isUndefined(yield* claim);
+  }).pipe(provide),
+);
+
+it.effect("an archived chat leaves its program only once a turn that is starting has begun", () =>
+  Effect.gen(function* () {
+    yield* enqueue("start", "archive");
+    assert.equal(yield* claim, "start");
     assert.isUndefined(yield* claim);
   }).pipe(provide),
 );

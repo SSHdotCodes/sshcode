@@ -112,6 +112,21 @@ describe("thread workflows", () => {
     expect(threadSupportsProviderHandoff(projection)).toBe(true);
   });
 
+  it("allows an idle orphaned chat whose provider thread record is missing to switch providers", () => {
+    const projection = {
+      thread: {
+        id: "thread",
+        activeProviderThreadId: "provider-thread-gone",
+        modelSelection: { instanceId: "removed_provider_legacy", model: "claude-3-5-sonnet" },
+      },
+      runs: [{ id: "run", status: "completed", providerThreadId: "provider-thread-gone" }],
+      providerSessions: [],
+      providerThreads: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+
+    expect(threadSupportsProviderHandoff(projection)).toBe(true);
+  });
+
   it("keeps an idle thread switchable after another account was picked but not yet used", () => {
     // The pick is saved on the thread at once; the provider thread still names the
     // account of the last turn until the next one starts.

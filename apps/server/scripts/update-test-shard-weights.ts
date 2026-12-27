@@ -2,7 +2,7 @@
 // Effect runtime; it only spawns vitest and reads and writes a few files.
 // Run with: node apps/server/scripts/update-test-shard-weights.ts [TIMINGS...]
 // Runs the whole server suite once, or reads what src/testUtils/fileTimingReporter.ts wrote during
-// earlier runs, and records two things for the runs after it:
+// earlier runs of some files and leaves the others as they are. Records two things for later runs:
 // - how long each test file takes, imports included, so groups of the suite take equally long
 //   (src/testUtils/weightedShardSequencer.ts);
 // - which files can share one process (src/testUtils/sharedProcess.ts). Every file that is not
@@ -55,18 +55,27 @@ const runSuite = () => {
 };
 
 const recorded = process.argv.slice(2);
-const timings = (recorded.length > 0 ? recorded.flatMap(readTimings) : runSuite()).toSorted(
-  (a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0),
-);
+const timings = recorded.length > 0 ? recorded.flatMap(readTimings) : runSuite();
+const measured = new Set(timings.map(({ file }) => file));
 
 const canShare = (timing: FileTiming) =>
   timing.shared && timing.passed && timing.testSeconds < MAX_SHARED_SECONDS;
+const byFile = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+// A whole run replaces everything; a file that is gone since is dropped either way.
+const isKept = (file: string) =>
+  recorded.length > 0 && !measured.has(file) && NodeFS.existsSync(NodePath.join(serverDir, file));
+const read = (name: string) =>
+  JSON.parse(NodeFS.readFileSync(NodePath.join(testUtils, name), "utf8"));
 const write = (name: string, value: unknown) =>
   NodeFS.writeFileSync(NodePath.join(testUtils, name), `${JSON.stringify(value, null, 2)}\n`);
 
+const failedShared = new Set(timings.filter((timing) => !canShare(timing)).map(({ file }) => file));
 write(
   "sharedProcessFiles.json",
-  timings.filter(canShare).map(({ file }) => file),
+  [
+    ...(read("sharedProcessFiles.json") as ReadonlyArray<string>).filter(isKept),
+    ...[...measured].filter((file) => !failedShared.has(file)),
+  ].toSorted(byFile),
 );
 
 // A file that shared the process here and will not from now on imports everything by itself again.
@@ -75,14 +84,19 @@ const usualImport = ownImports.toSorted((a, b) => a - b)[Math.floor(ownImports.l
 write(
   "shardWeights.json",
   Object.fromEntries(
-    timings
-      .map((timing) => {
-        const load =
-          timing.shared && !canShare(timing)
-            ? Math.max(timing.loadSeconds, usualImport)
-            : timing.loadSeconds;
-        return [timing.file, Math.round((load + timing.testSeconds) * 10) / 10] as const;
-      })
-      .filter(([, seconds]) => seconds >= MIN_RECORDED_SECONDS),
+    [
+      ...Object.entries(read("shardWeights.json") as Readonly<Record<string, number>>).filter(
+        ([file]) => isKept(file),
+      ),
+      ...timings
+        .map((timing) => {
+          const load =
+            timing.shared && !canShare(timing)
+              ? Math.max(timing.loadSeconds, usualImport)
+              : timing.loadSeconds;
+          return [timing.file, Math.round((load + timing.testSeconds) * 10) / 10] as const;
+        })
+        .filter(([, seconds]) => seconds >= MIN_RECORDED_SECONDS),
+    ].toSorted(([a], [b]) => byFile(a, b)),
   ),
 );

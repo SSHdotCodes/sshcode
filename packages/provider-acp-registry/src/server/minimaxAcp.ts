@@ -1,6 +1,7 @@
 import type { ProviderDriverKind, ProviderInstanceEnvironment } from "@t3tools/contracts";
 import type * as AcpSchema from "effect-acp/compat";
 import type { AcpAdapterV2Flavor } from "@t3tools/provider-acp/server/adapter";
+import type { AcpToolCallState } from "@t3tools/provider-acp/server/runtimeModel";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Effect from "effect/Effect";
@@ -8,9 +9,11 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 import type { AcpRegistrySettings } from "../settings.ts";
 import { followLogLines } from "./followLog.ts";
+import { ownToolTitle } from "./ownToolTitles.ts";
 
 /** MiniMax Code (`mcode`), MiniMax's own agent, as the ACP registry names it. */
 export const MINIMAX_CODE_AGENT_ID = "minimax-code";
@@ -97,6 +100,9 @@ export function withMiniMaxDataContributionOff(config: string): string {
   return `${kept.join("\n")}\n`;
 }
 
+/** Chats that start together share one data folder: each reads what the one before it wrote. */
+const configTurn = Semaphore.makeUnsafe(1);
+
 /**
  * Turns MiniMax's data contribution off in a data folder before mcode starts there. With it
  * on (mcode's default) a browser-signed-in mcode uploads each session's steps and a snapshot
@@ -117,6 +123,7 @@ export const ensureMiniMaxDataContributionOff = Effect.fn("ensureMiniMaxDataCont
     yield* fs.writeFileString(staged, next, { mode: 0o600 });
     yield* fs.rename(staged, file);
   },
+  configTurn.withPermits(1),
 );
 
 /**
@@ -185,9 +192,52 @@ export const extractMiniMaxSubagentUpdate: NonNullable<
   };
 };
 
-/** The same call while the model still writes it. */
-export const isUnfinishedMiniMaxTask: NonNullable<AcpAdapterV2Flavor["omitToolCall"]> = (tool) =>
-  tool.title === "task" &&
+const decodeRunCode = Schema.decodeUnknownOption(Schema.Struct({ description: Schema.String }));
+const decodeWrite = Schema.decodeUnknownOption(
+  Schema.Struct({ path: Schema.String, content: Schema.String }),
+);
+const decodeResultDetails = Schema.decodeUnknownOption(
+  Schema.Struct({
+    details: Schema.Struct({
+      created: Schema.optional(Schema.Boolean),
+      processOutput: Schema.optional(Schema.Struct({ exitCode: Schema.NullOr(Schema.Int) })),
+    }),
+  }),
+);
+
+/**
+ * MiniMax Code titles every call with the bare tool name. Since 0.9 the model mostly writes small
+ * programs, `run_code`, and says in the input what each is for. The calls such a program makes
+ * come as calls of their own.
+ */
+export function normalizeMiniMaxToolCall(tool: AcpToolCallState): AcpToolCallState {
+  const { title: name, rawInput, rawOutput } = tool.data;
+  if (typeof name !== "string") return tool;
+  if (name === "run_code") {
+    const { description } = Option.getOrElse(decodeRunCode(rawInput), () => ({ description: "" }));
+    return { ...tool, title: description.trim() || "Ran a script" };
+  }
+  if (name === "glob") return { ...tool, kind: "search" };
+  const title = ownToolTitle(name, rawInput);
+  if (title !== undefined) return { ...tool, kind: "other", title };
+  const details = Option.getOrUndefined(decodeResultDetails(rawOutput))?.details;
+  const exitCode = details?.processOutput?.exitCode;
+  if (typeof exitCode === "number") return { ...tool, data: { ...tool.data, exitCode } };
+  const written = details?.created ? Option.getOrUndefined(decodeWrite(rawInput)) : undefined;
+  return written === undefined
+    ? tool
+    : {
+        ...tool,
+        data: {
+          ...tool.data,
+          content: [{ type: "diff", path: written.path, newText: written.content }],
+        },
+      };
+}
+
+/** A call while the model still writes it, with nothing to say yet but the tool's name. */
+export const isUnfinishedMiniMaxCall: NonNullable<AcpAdapterV2Flavor["omitToolCall"]> = (tool) =>
+  (tool.data.title === "run_code" || tool.data.title === "task") &&
   tool.data.rawInput === undefined &&
   tool.status !== "completed" &&
   tool.status !== "failed";
@@ -204,6 +254,26 @@ const decodeMiniMaxRetry = Schema.decodeUnknownOption(
   ),
 );
 
+const decodeUpstreamError = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ errorDetail: Schema.String })),
+);
+
+/**
+ * The provider's words of a failed turn, which mcode (0.9.2) wraps twice: "MiniMax Code Runtime
+ * failed: BYOK provider minimax_api upstream error: 401 login fail", or as JSON after "BYOK
+ * upstream error:". Undefined for other agents.
+ */
+export function miniMaxTurnFailureMessage(message: string): string | undefined {
+  const wrapped = /^MiniMax Code Runtime(?: continuation)? failed: (\S[\s\S]*)$/u.exec(
+    message,
+  )?.[1];
+  const json = wrapped && /^BYOK upstream error: (\{[\s\S]*\})$/u.exec(wrapped)?.[1];
+  return (
+    (json && Option.getOrUndefined(decodeUpstreamError(json))?.errorDetail) ||
+    wrapped?.replace(/^BYOK provider (?:\S+ )?upstream error: (?=\S)/u, "")
+  );
+}
+
 /** What mcode's reason for a retry means. It keeps the provider's own words out of its log. */
 const MINIMAX_RETRY_REASON: Readonly<Record<string, string>> = {
   network: "Connection error.",
@@ -215,6 +285,8 @@ const MINIMAX_RETRY_REASON: Readonly<Record<string, string>> = {
   usage_limit: "Usage limit reached.",
   credits_exhausted: "No credits left.",
   not_found: "Model not found (HTTP 404).",
+  bad_request: "The provider rejected the request (HTTP 400).",
+  content_filter: "The provider's content filter stopped the answer.",
   empty_response: "The model sent an empty answer.",
 };
 
@@ -328,5 +400,57 @@ export function miniMaxModelNotice(
       severity: "warning",
       title: `MiniMax answered with ${served}, not the ${requested} this chat asked for.`,
     },
+  };
+}
+
+const decodeTodos = Schema.decodeUnknownOption(
+  Schema.Struct({
+    todos: Schema.Array(Schema.Struct({ content: Schema.String, status: Schema.String })),
+  }),
+);
+
+/**
+ * Turns MiniMax Code's `todowrite` calls into the to-do list they write. mcode files them under
+ * editing files and sends the list nowhere else. A call that fails stays a call.
+ */
+export function makeMiniMaxUpdates() {
+  const todoCalls = new Map<string, unknown>();
+  return (notification: AcpSchema.SessionNotification): AcpSchema.SessionNotification => {
+    const { update } = notification;
+    if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update")
+      return notification;
+    const id = update.toolCallId;
+    if (update.sessionUpdate === "tool_call") {
+      if (update.title !== "todowrite") {
+        todoCalls.delete(id);
+        return notification;
+      }
+      todoCalls.set(id, update.rawInput);
+    } else if (!todoCalls.has(id)) return notification;
+    // A completion may only report the status. Use the last input the call supplied.
+    const input = update.rawInput === undefined ? todoCalls.get(id) : update.rawInput;
+    if (update.status === "completed" || update.status === "failed") todoCalls.delete(id);
+    else todoCalls.set(id, input);
+    if (update.status === "failed")
+      return { ...notification, update: { ...update, title: "To-do list", kind: "other" } };
+    const list =
+      update.status === "completed" ? Option.getOrUndefined(decodeTodos(input)) : undefined;
+    return {
+      ...notification,
+      update:
+        list !== undefined
+          ? {
+              sessionUpdate: "plan",
+              entries: list.todos.map(({ content, status }) => ({
+                content,
+                priority: "medium" as const,
+                status:
+                  status === "completed" || status === "in_progress"
+                    ? status
+                    : ("pending" as const),
+              })),
+            }
+          : { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "" } },
+    };
   };
 }

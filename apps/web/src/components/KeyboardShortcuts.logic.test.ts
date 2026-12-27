@@ -103,4 +103,18 @@ describe("shortcut reference help chord", () => {
       ),
     ).toBe("chat.new");
   });
+  it("matches ? by layout key on German/French keyboards without firing on German Cmd+Shift+-", () => {
+    // French AZERTY Cmd+Shift+, produces "?" on KeyM.
+    expect(isKeyboardShortcutsHelpEvent({ ...event, key: "?", code: "KeyM" }, "MacIntel")).toBe(
+      true,
+    );
+    // Where that key types something else, as in Russian, it still opens help.
+    expect(isKeyboardShortcutsHelpEvent({ ...event, key: ",", code: "Slash" }, "MacIntel")).toBe(
+      true,
+    );
+    // German Cmd+Shift+- produces "_" on physical Slash and must not open help.
+    expect(isKeyboardShortcutsHelpEvent({ ...event, key: "_", code: "Slash" }, "MacIntel")).toBe(
+      false,
+    );
+  });
 });

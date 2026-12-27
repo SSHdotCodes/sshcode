@@ -512,6 +512,9 @@ describe("Antigravity media-limit recovery", () => {
       expect(
         isExplicitUserRequest(message({ createdBy: command.createdBy, creationSource: "server" })),
       ).toBe(false);
+    // A leading file path is a normal request, while a slash command is not.
+    expect(isExplicitUserRequest(message({ text: "/home/me/photo.png explain this" }))).toBe(true);
+    expect(isExplicitUserRequest(message({ text: "/compact" }))).toBe(false);
   });
 
   const agyInstance = ProviderInstanceId.make("antigravity");

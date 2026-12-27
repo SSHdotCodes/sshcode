@@ -139,6 +139,13 @@ it.effect.each(
         expected: ["/repo"],
       },
       {
+        label: "leaves an unopened worktree alone",
+        branch: "feature",
+        checkedOut: null,
+        activeRun: null,
+        expected: [],
+      },
+      {
         label: "leaves the default branch's PR cache alone",
         branch: "main",
         checkedOut: "main",
@@ -181,15 +188,19 @@ it.effect.each(
           refreshAfterTurn: () => Effect.void,
         }),
         Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({
-          refreshLocalStatus: () =>
-            Effect.succeed({
-              isRepo: true,
-              hasPrimaryRemote: true,
-              isDefaultRef: scenario.checkedOut === "main",
-              refName: scenario.checkedOut,
-              hasWorkingTreeChanges: false,
-              workingTree: { files: [], insertions: 0, deletions: 0 },
-            }),
+          refreshLocalStatusIfLoaded: () =>
+            Effect.succeed(
+              scenario.checkedOut === null
+                ? null
+                : {
+                    isRepo: true,
+                    hasPrimaryRemote: true,
+                    isDefaultRef: scenario.checkedOut === "main",
+                    refName: scenario.checkedOut,
+                    hasWorkingTreeChanges: false,
+                    workingTree: { files: [], insertions: 0, deletions: 0 },
+                  },
+            ),
           refreshStatus: () =>
             Effect.die("turn completion must preserve known PRs and lookup backoff"),
           refreshPullRequestStatus: (cwd) =>

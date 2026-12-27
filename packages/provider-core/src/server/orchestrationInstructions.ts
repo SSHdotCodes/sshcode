@@ -562,6 +562,13 @@ export function t3AcpInstructionState(state: T3AcpInstructionState): T3AcpInstru
   };
 }
 
+/**
+ * Whether a message is a slash command, which works only at the start of a prompt: /review or
+ * /apps/web:deploy, but no path like /home/me/app.log:12.
+ */
+export const isSlashCommand = (text: string) =>
+  /^\s*\/(?:[^\s/]+|\S+:[a-z][\w-]*)(?:\s|$)/i.test(text);
+
 /** ACP receives a full bootstrap for new context, then only changed blocks. */
 export function t3AcpPromptWithInstructions(input: {
   readonly prompt: string;
@@ -569,7 +576,7 @@ export function t3AcpPromptWithInstructions(input: {
   readonly previousState?: T3AcpInstructionState;
 }): string {
   // Native slash commands must remain at the start, without marking blocks delivered.
-  if (input.prompt.trimStart().startsWith("/")) return input.prompt;
+  if (isSlashCommand(input.prompt)) return input.prompt;
   const blocks = input.state.blocks ?? t3AcpInstructionState(input.state).blocks!;
   const previous =
     input.previousState === undefined

@@ -42,10 +42,8 @@ const remember = <K, V>(map: Map<K, V>, key: K, value: V) => {
 };
 
 /**
- * Recorded when they happen, because finding them later means scanning every
- * run. Memory only: a server restart starts empty, and the restart itself
- * records what it cut. The Overview list prunes entries the person has since
- * dealt with.
+ * Overview prunes entries the person has dealt with. Stops at the restart limit
+ * also have a durable chat notice so a later restart does not hide them.
  */
 export function makeNeedsYouTracker(): NeedsYouTrackerShape {
   const stopped = new Map<ThreadId, StoppedRun>();

@@ -1,19 +1,31 @@
 // @effect-diagnostics nodeBuiltinImport:off - tests ask the real system about a real process.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeTimersPromises from "node:timers/promises";
 
-const hasEnded = (pid: number) => {
+const readStat = (pid: number) => {
+  try {
+    return NodeFS.readFileSync(`/proc/${pid}/stat`, "utf8");
+  } catch {
+    return undefined;
+  }
+};
+
+/** Whether the process is over by now, also when the system has not collected it yet. */
+export const hasEnded = (pid: number): boolean => {
   try {
     process.kill(pid, 0);
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "ESRCH";
   }
-  try {
-    // Linux: dead, but the system has not collected it yet.
-    return /\) [ZX] /.test(NodeFS.readFileSync(`/proc/${pid}/stat`, "utf8"));
-  } catch {
-    return false;
-  }
+  const stat = readStat(pid);
+  if (stat !== undefined) return /\) [ZX] /.test(stat);
+  // No /proc on a Mac, and none on Windows, where such a process is not listed.
+  const { stdout } = NodeChildProcess.spawnSync("ps", ["-o", "stat=", "-p", String(pid)], {
+    encoding: "utf8",
+  });
+  // Nothing: it ended since the look above.
+  return stdout !== null && /^(?:Z|$)/.test(stdout.trim());
 };
 
 /**

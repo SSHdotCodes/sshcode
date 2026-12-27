@@ -1,8 +1,10 @@
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Match from "effect/Match";
+import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 import { ChildProcessSpawner } from "effect/process";
@@ -19,6 +21,9 @@ import {
   VcsProcessTimeoutError,
 } from "@t3tools/contracts";
 import * as ProcessRunner from "../processRunner.ts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isMissingExecutable } from "@t3tools/source-control-core/server/discovery";
+import * as NetworkDrives from "../process/NetworkDrives.ts";
 import { englishGitMessages } from "./gitLocale.ts";
 
 export interface VcsProcessInput {
@@ -110,6 +115,12 @@ const classifyNonZeroExit = (command: string, stderr: string): VcsProcessExitFai
 };
 
 // Classify before discarding stderr; keep paths and process output out of errors.
+const isUnansweredRead = (command: string, stderr: string) =>
+  ["glab", "az", "fj", "tea", "gh"].includes(command) &&
+  /\b(?:no such host|could not resolve host|getaddrinfo failed|ENOTFOUND|EAI_AGAIN|failed to (?:resolve host|lookup address|connect to|establish a new connection)|name or service not known|temporary failure in name resolution|nodename nor servname provided|network is unreachable|no route to host|connection (?:refused|reset|timed out)|connect timeout|read timed out|i\/o timeout|TLS handshake timeout|context deadline exceeded)\b/i.test(
+    stderr,
+  );
+
 const isTransientGitExit = (stderr: string) =>
   /unable to create [^\n]*\.lock['"]?: file exists/i.test(stderr) ||
   // Repositories that keep all branches in one database (`reftable`) have one lock for them.
@@ -188,6 +199,8 @@ export const make = Effect.gen(function* () {
         baseError,
         {
           exitCode: result.code,
+          unanswered:
+            failureKind === "command-failed" && isUnansweredRead(input.command, result.stderr),
           stderr: result.stderr,
           stderrTruncated: result.stderrTruncated,
         },
@@ -207,6 +220,42 @@ export const make = Effect.gen(function* () {
       stdoutInvalidUtf8: result.stdoutInvalidUtf8 ?? false,
       stderrInvalidUtf8: result.stderrInvalidUtf8 ?? false,
     } satisfies VcsProcessOutput;
+  });
+
+  // Only version probes use this path. Preserve the spawner's precise error,
+  // but try again the moment an installation appears anywhere on PATH.
+  const missing = new Map<string, VcsProcessSpawnError>();
+  const fs = Option.getOrUndefined(yield* Effect.serviceOption(FileSystem.FileSystem));
+  const probe = Effect.fnUntraced(function* (
+    input: VcsProcessInput,
+    execute: ReturnType<typeof runUnbounded>,
+  ) {
+    const previous = missing.get(input.command);
+    const onPath = !input.command.includes("/");
+    if (onPath && previous?.cwd === input.cwd && fs && (yield* HostProcess.Platform) !== "win32") {
+      const path = input.env?.PATH ?? (yield* HostProcess.Environment).PATH;
+      const directories = path?.split(":");
+      const drive = yield* NetworkDrives.driveFor;
+      // Leave relative entries and potentially stalled mounts to the spawner.
+      if (directories?.every((dir) => dir.startsWith("/") && drive(dir) === undefined)) {
+        const found = yield* Effect.forEach(
+          new Set(directories),
+          (dir) => fs.exists(`${dir}/${input.command}`).pipe(Effect.orElseSucceed(() => true)),
+          { concurrency: "unbounded" },
+        ).pipe(Effect.timeoutOption("1 second"));
+        if (Option.isSome(found) && !found.value.some(Boolean)) return yield* previous;
+      }
+    }
+    missing.delete(input.command);
+    return yield* execute.pipe(
+      Effect.tapError((error) =>
+        Effect.sync(() => {
+          if (error._tag === "VcsProcessSpawnError" && isMissingExecutable(error)) {
+            missing.set(input.command, error);
+          }
+        }),
+      ),
+    );
   });
 
   const run = Effect.fn("VcsProcess.run")(function* (input: VcsProcessInput) {
@@ -231,7 +280,10 @@ export const make = Effect.gen(function* () {
         }),
       );
     }
-    return yield* input.command === "gh" ? githubProcesses.withPermits(1)(bounded) : bounded;
+    const execute = input.command === "gh" ? githubProcesses.withPermits(1)(bounded) : bounded;
+    return yield* input.operation === "source-control.discovery.probe"
+      ? probe(input, execute)
+      : execute;
   });
 
   return VcsProcess.of({ run });

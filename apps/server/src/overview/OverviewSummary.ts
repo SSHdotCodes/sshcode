@@ -90,6 +90,7 @@ export const readOverviewDigest = (
     const { threads } = yield* projections.getShellSnapshot({
       location: "active",
       omitIdleSubagents: "all",
+      completedRepliesSince: now - THREE_HOURS_MS,
     });
     const { items } = yield* needsYou.list({
       planThreadIds: threads
@@ -113,6 +114,7 @@ export const readOverviewDigest = (
       const family = yield* projections.getShellSnapshot({
         location: "active",
         subagentFamilyOf: shell.id,
+        completedRepliesSince: now - THREE_HOURS_MS,
       });
       for (const child of family.threads) shells.set(child.id, child);
     }

@@ -1,5 +1,5 @@
 import type { BotOperation } from "@t3tools/contracts";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { act } from "react";
@@ -55,6 +55,18 @@ it("sends a chat to a bot under one id until an answer comes", async () => {
   } satisfies BotOperation;
   server.answers = [lost(), AsyncResult.success({}), AsyncResult.success({})];
   for (let press = 0; press < 3; press++) await run(environmentId, send, "Couldn't send to Milo");
+  const [first, again, anew] = ids();
+  expect(first).toBeTruthy();
+  expect(again).toBe(first);
+  expect(anew).not.toBe(first);
+});
+
+it("makes a new bot under one id until an answer comes", async () => {
+  const run = await hook(useBotCommand);
+  const target = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" };
+  const make = { type: "create", name: "Milo", color: "blue", target } satisfies BotOperation;
+  server.answers = [lost(), AsyncResult.success({}), AsyncResult.success({})];
+  for (let press = 0; press < 3; press++) await run(environmentId, make, "Couldn't create the bot");
   const [first, again, anew] = ids();
   expect(first).toBeTruthy();
   expect(again).toBe(first);

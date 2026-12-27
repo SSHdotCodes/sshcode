@@ -2,6 +2,8 @@ import * as Effect from "effect/Effect";
 
 import { receiveProviderAuthCallback, cancelProviderAuthCallback } from "./methods/providerAuth.ts";
 import * as DesktopIpc from "./DesktopIpc.ts";
+import { installCopyFileIpc } from "./methods/copyFile.ts";
+import { writeLocalStorage } from "./methods/localStorage.ts";
 import { installMediaIpc } from "./methods/media.ts";
 import { installKeepAwake } from "./methods/keepAwake.ts";
 import { installConnectionWakeups } from "./methods/connectionWakeups.ts";
@@ -113,6 +115,7 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* installConnectionWakeups();
   yield* installLocalEnvironmentBootstrapsBroadcast();
   yield* installMediaIpc();
+  yield* installCopyFileIpc();
   yield* PreviewIpc.installPreviewEventForwarding();
 
   yield* ipc.handle(AppActivationIpc.setReady);
@@ -127,6 +130,7 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
 
   yield* ipc.handleSync(takeLegacyLocalStorage);
   yield* ipc.handle(completeLegacyLocalStorage);
+  yield* ipc.handle(writeLocalStorage);
   yield* ipc.handleSync(getAppBranding);
   yield* ipc.handleSync(getSystemLocale);
   yield* ipc.handleSync(getWindowFullscreenState);

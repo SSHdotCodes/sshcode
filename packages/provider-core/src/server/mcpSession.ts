@@ -4,7 +4,7 @@ import type {
   ResolvedMcpServer,
   ThreadId,
 } from "@t3tools/contracts";
-import type * as Effect from "effect/Effect";
+import * as Effect from "effect/Effect";
 
 /** A server that is on but stays out of the session, and why, as the end of a sentence. */
 export interface LeftOutMcpServer {
@@ -37,6 +37,12 @@ export const EMPTY_MCP_PROVIDER_SESSION_TOOLS: McpProviderSessionTools = {
   fingerprint: "",
 };
 
+/** Where an agent runs and what it would pass to a command server it starts itself. */
+export interface McpCommandHost {
+  readonly cwd: string;
+  readonly environment: NodeJS.ProcessEnv;
+}
+
 export interface McpProviderSessionConfig {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
@@ -63,7 +69,25 @@ export interface McpProviderSessionConfig {
   readonly agentDeviceEnvironment?: Readonly<Record<string, string>>;
   /** The user's servers and skill switches; absent means none. */
   readonly tools?: McpProviderSessionTools;
+  /** Set where T3 can start command servers itself; see `withCommandsOnFirstUse`. */
+  readonly relayCommands?: (
+    session: McpProviderSessionConfig,
+    host: McpCommandHost,
+  ) => Effect.Effect<McpProviderSessionConfig>;
 }
+
+/**
+ * The session to configure an agent with: its command servers become T3 addresses that start the
+ * command on the first call. Read other things, such as which servers are on, from the original.
+ */
+export const withCommandsOnFirstUse = <S extends McpProviderSessionConfig | undefined>(
+  session: S,
+  host: McpCommandHost,
+): Effect.Effect<S | McpProviderSessionConfig> =>
+  session?.relayCommands !== undefined &&
+  session.tools?.servers.some(({ transport }) => transport.type === "stdio" && !transport.eager)
+    ? session.relayCommands(session, host)
+    : Effect.succeed(session);
 
 /** Provider env with the device variables applied over `base`, or `base` untouched. */
 export function withAgentDeviceEnvironment(

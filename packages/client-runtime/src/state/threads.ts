@@ -92,6 +92,8 @@ function formatThreadError(cause: Cause.Cause<unknown>): string {
   return failureMessage(Cause.squash(cause), "Could not load the chat.");
 }
 
+export const HISTORY_TARGET_UNAVAILABLE = "That message is no longer here";
+
 function formatHistoryError(error: unknown): string {
   return failureMessage(error, "Could not load earlier activity.");
 }
@@ -891,7 +893,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         : history,
     );
 
-    const failLoad = (message: string) =>
+    const failLoad = (message: string, unavailableEntryId?: string) =>
       SubscriptionRef.modify(
         state,
         (
@@ -905,7 +907,10 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
                 { _tag: "error", message },
                 {
                   ...latest,
-                  history: { ...latest.history, loading: false, error: message },
+                  history:
+                    unavailableEntryId === undefined
+                      ? { ...latest.history, loading: false, error: message }
+                      : { ...latest.history, loading: false, error: null, unavailableEntryId },
                 },
               ]
             : [{ _tag: "noop" }, latest],
@@ -928,10 +933,31 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           signer: dpopSigner,
           remoteAuthorization,
         }).pipe(Effect.provideService(HttpClient.HttpClient, httpClient.value), Effect.result);
-        if (Result.isFailure(pageResult))
+        if (Result.isFailure(pageResult)) {
+          if (
+            throughEntryId !== undefined &&
+            pageResult.failure._tag === "EnvironmentResourceNotFoundError" &&
+            pageResult.failure.reason === "history_target_not_found"
+          )
+            return yield* failLoad(HISTORY_TARGET_UNAVAILABLE, throughEntryId);
           return yield* failLoad(formatHistoryError(pageResult.failure));
+        }
         const page = pageResult.success;
         const complete = view === undefined;
+        // A conversation-only preview only helps once the page reaches the target;
+        // intermediate pages during a long jump go straight to the complete page.
+        if (
+          !complete &&
+          throughEntryId !== undefined &&
+          !page.items.some(
+            (row) =>
+              row.sourceItemId === throughEntryId ||
+              row.item.id === throughEntryId ||
+              ("messageId" in row.item && row.item.messageId === throughEntryId),
+          )
+        ) {
+          continue;
+        }
         // Both stages merge against live state under the same lock. Only the
         // complete page advances the cursor and releases the loading indicator.
         const result = yield* applyLock.withPermits(1)(

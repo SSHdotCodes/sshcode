@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { act, cloneElement, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 
 const state = vi.hoisted(() => ({
   settled: false,
+  checking: false,
   model: {
     resetPaths: vi.fn(),
     batch: vi.fn(),
@@ -56,7 +57,7 @@ vi.mock("~/state/query", () => ({
   useEnvironmentQuery: (atom: unknown) => ({
     data: atom && state.settled ? { entries: [] } : null,
     isSuccess: Boolean(atom) && state.settled,
-    isPending: false,
+    isPending: Boolean(atom) && state.checking,
     error: null,
     refresh: vi.fn(),
   }),
@@ -86,6 +87,7 @@ it("waits through debounce and initial fetch before showing no results for the c
   const panel = (
     <FileBrowserPanel
       environmentId={EnvironmentId.make("local")}
+      threadId={ThreadId.make("thread")}
       cwd="/repo"
       projectName="Project"
       selectedPath={null}
@@ -116,6 +118,12 @@ it("waits through debounce and initial fetch before showing no results for the c
     state.settled = true;
     await act(async () => root.render(cloneElement(panel)));
     expect(host.textContent).toContain("No files found");
+    // A check of the same search retains its answer while an outside edit is being checked.
+    state.checking = true;
+    await act(async () => root.render(cloneElement(panel)));
+    expect(host.textContent).toContain("No files found");
+    expect(host.textContent).not.toContain("Searching files…");
+    state.checking = false;
     await type("another-query");
     expect(host.textContent).not.toContain("No files found");
     expect(host.textContent).toContain("Searching files…");
@@ -123,6 +131,7 @@ it("waits through debounce and initial fetch before showing no results for the c
     await act(async () => root.unmount());
     host.remove();
     vi.unstubAllGlobals();
+    state.checking = false;
     vi.useRealTimers();
   }
 });
@@ -146,6 +155,7 @@ it("opens the marked result with Enter and moves the mark with the arrows", asyn
       root.render(
         <FileBrowserPanel
           environmentId={EnvironmentId.make("local")}
+          threadId={ThreadId.make("thread")}
           cwd="/another-repo"
           projectName="Project"
           selectedPath={null}

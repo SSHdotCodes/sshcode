@@ -206,7 +206,9 @@ function measuredPace(window: ServerProviderUsageWindow, now: number): MeasuredP
     unusedExpiresAt = reset;
     parts.push("unused allowance expires at the reset");
   }
-  if (parts.length === 0) return undefined;
+  // Agents read this often: a window that stands still is only worth a word when it expires.
+  const still = rate === undefined && !comparable && flat;
+  if (parts.length === (still ? 1 : 0)) return undefined;
   return {
     label: window.label,
     ...(rate === undefined ? {} : { pointsPerHour: rate }),
@@ -242,12 +244,6 @@ function bankedResetExpiry(
   };
 }
 
-function openForPace(window: ServerProviderUsageWindow, now: number): boolean {
-  if (window.informational || window.limited || window.usedPercent >= 100) return false;
-  const reset = resetMillis(window.resetsAt);
-  return reset === null || reset > now;
-}
-
 /**
  * A short reading of pace already measured for this account. Accounts are
  * never matched against each other, and a stale reading contributes no rate.
@@ -278,11 +274,8 @@ function paceGuidance(
         (right.pointsPerHour ?? 0) - (left.pointsPerHour ?? 0),
     );
   const credit = bankedResetExpiry(limits, now);
-  if (measured.length === 0 && credit === undefined) {
-    return limits.windows.some((window) => openForPace(window, now))
-      ? { note: "No measured pace history." }
-      : undefined;
-  }
+  // Most accounts most of the time: standing still, or nothing measured yet.
+  if (measured.length === 0 && credit === undefined) return undefined;
   const shown = measured.slice(0, 2);
   const extra = measured.length - shown.length;
   const note = [

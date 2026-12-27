@@ -193,6 +193,16 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     await expect(ServerBrowserPage.press(page, { key: "Nonsense" })).rejects.toThrow("Unknown key");
   });
 
+  it("reports the result painted after a click and a short transition inside a frame", async () => {
+    await page.setContent(`<iframe srcdoc='<button style="transition: opacity 150ms"
+      onclick="requestAnimationFrame(() => this.style.opacity = 0.5)"
+      data-result="Saved" ontransitionend="this.textContent = this.dataset.result">Save</button>'></iframe>`);
+    const locator = buttonLocator((await takeSnapshot()).accessibilityTree, "Save");
+    await ServerBrowserPage.click(page, { locator });
+    await ServerBrowserPage.waitForActionPaint(page);
+    expect((await takeSnapshot()).accessibilityTree).toContain('"Saved"');
+  });
+
   it("says that a field is read-only instead of missing", async () => {
     await page.setContent('<input readonly value="fixed">');
     const failure = await ServerBrowserPage.type(page, {
@@ -253,6 +263,35 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
       "inside iframe",
     );
     expect(await page.getByRole("textbox", { name: "parent" }).inputValue()).toBe("");
+  });
+
+  it("waits for text that a visible iframe shows, not for text in a hidden one", async () => {
+    await page.setContent('<iframe srcdoc="<p>Paid</p>"></iframe>');
+    await ServerBrowserPage.waitFor(page, { text: "Paid", timeoutMs: 2_000 });
+    await page.setContent('<iframe srcdoc="<p>Paid</p>" style="display:none"></iframe>');
+    await page.frameLocator("iframe").getByText("Paid").waitFor({ state: "attached" });
+    await expect(
+      ServerBrowserPage.waitFor(page, { text: "Paid", timeoutMs: 300 }),
+    ).rejects.toMatchObject({ detail: { unmet: "text not on the page" } });
+  });
+
+  it("gives elements in nested iframes the boxes that a click by coordinates reaches", async () => {
+    const inner = "<body style='margin:0'><button onclick='top.hit=this.textContent'>Save</button>";
+    await page.setContent(
+      `<body style="margin:0"><header style="height:148px">[box=1,2,3,4]</header>
+      <iframe style="border:3px solid;padding:20px;width:600px;height:400px;transform:scale(.8);transform-origin:0 0"></iframe>`,
+    );
+    const outer = page.frames()[1]!;
+    await outer.setContent(
+      `<p style="height:90px">above</p><iframe style="border:0;margin-left:70px"></iframe>`,
+    );
+    await outer.childFrames()[0]!.setContent(inner);
+    const { accessibilityTree } = await takeSnapshot();
+    const box = /button "Save".*\[box=([^\]]+)\]/.exec(String(accessibilityTree))![1]!;
+    const [x, y, width, height] = box.split(",").map(Number) as [number, number, number, number];
+    await ServerBrowserPage.click(page, { x: x + width / 2, y: y + height / 2 });
+    expect(await page.evaluate("window.hit")).toBe("Save");
+    expect(String(accessibilityTree)).toContain("[box=1,2,3,4]");
   });
 
   it("rejects refs from another tab", async () => {
@@ -540,8 +579,7 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     );
   const refCount = (tree: string) => tree.match(/\[ref=/g)?.length ?? 0;
 
-  // Every synthetic hidden value below is built from `qx` words, so a printed
-  // fragment of any of them fails `not.toMatch(/qx/)`.
+  // Use uppercase markers so random lowercase base-36 element refs cannot match them.
   it("masks hidden field values wherever the tree prints them, in any role or frame", async () => {
     const server = NodeHttp.createServer((request, response) => {
       const port = (server.address() as { port: number }).port;
@@ -564,22 +602,22 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     try {
       const { port } = server.address() as { port: number };
       await page.goto(`http://127.0.0.1:${port}/`);
-      await page.fill("#pin", `qxa it's: "qxb" \\ qxc #qxd -qxe`);
-      await page.fill("#combo", "qxcombo");
-      await page.fill("#unclickable", "qxunclickable", { force: true });
-      await page.fill("#recovery", "qxf\n\tqxg  🔑qxh é\u200bqxi\nqxj");
-      await page.fill("#revealed", "qxrevealed");
+      await page.fill("#pin", `QXa it's: "QXb" \\ QXc #QXd -QXe`);
+      await page.fill("#combo", "QXcombo");
+      await page.fill("#unclickable", "QXunclickable", { force: true });
+      await page.fill("#recovery", "QXf\n\tQXg  🔑QXh é\u200bQXi\nQXj");
+      await page.fill("#revealed", "QXrevealed");
       // A "show password" toggle turns the field into plain text.
       await page.locator("#revealed").evaluate((field) => field.setAttribute("type", "text"));
       await page.fill("#account", "visible-account");
-      await page.frameLocator("iframe[sandbox]").getByRole("textbox").fill("qxsandboxed");
+      await page.frameLocator("iframe[sandbox]").getByRole("textbox").fill("QXsandboxed");
       // A different site, so Chromium renders it in its own process.
-      await page.frameLocator("iframe[src]").getByRole("textbox").fill("qxcross");
+      await page.frameLocator("iframe[src]").getByRole("textbox").fill("QXcross");
       for (const compact of [true, false]) {
         const tree = await observeTree({ compact });
         const printed = await page.ariaSnapshot({ mode: "ai", boxes: !compact });
-        expect(printed).toMatch(/qx/);
-        expect(tree).not.toMatch(/qx/);
+        expect(printed).toMatch(/QX/);
+        expect(tree).not.toMatch(/QX/);
         expect(tree).toContain('button "Hint ••••••••"');
         expect(tree).toMatch(/combobox "Combo" .*\[ref=[^\]]+\].*: ••••••••$/m);
         expect(tree).toContain("visible-account");
@@ -595,8 +633,8 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     await page.setContent(`
       <input type="password" aria-label="Revealed later" id="revealed">
       <input type="password" aria-label="Removed later" id="removed">`);
-    await page.fill("#revealed", "qxrevealed");
-    await page.fill("#removed", "qxremoved");
+    await page.fill("#revealed", "QXrevealed");
+    await page.fill("#removed", "QXremoved");
     const original = page.ariaSnapshot.bind(page);
     const captures = vi.spyOn(page, "ariaSnapshot").mockImplementationOnce(async (options) => {
       const tree = await original(options);
@@ -607,7 +645,7 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
       return tree;
     });
     let tree = await observeTree();
-    expect(tree).not.toMatch(/qx/);
+    expect(tree).not.toMatch(/QX/);
     expect(tree.match(/••••••••/g)).toHaveLength(2);
 
     await page.setContent("<button>Sign in</button>");
@@ -616,13 +654,13 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
         const added = document.createElement("input");
         added.type = "password";
         added.setAttribute("aria-label", "Added");
-        added.value = "qxadded";
+        added.value = "QXadded";
         document.body.append(added);
       })()`);
       return original(options);
     });
     tree = await observeTree();
-    expect(tree).not.toMatch(/qx/);
+    expect(tree).not.toMatch(/QX/);
     expect(tree.match(/••••••••/g)).toHaveLength(1);
     // Either read saw every value the tree printed, so neither capture repeats.
     expect(captures).toHaveBeenCalledTimes(2);
@@ -630,7 +668,7 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
 
   it("captures again when a hidden value is edited mid-capture, then withholds the tree", async () => {
     await page.setContent('<input type="password" aria-label="Typing" id="typing">');
-    await page.fill("#typing", "qxtyp");
+    await page.fill("#typing", "QXtyp");
     const original = page.ariaSnapshot.bind(page);
     // A person types during the capture: the tree prints a value neither read saw.
     const typing = async (options: Parameters<Page["ariaSnapshot"]>[0]) => {
@@ -641,14 +679,14 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     };
     const captures = vi.spyOn(page, "ariaSnapshot").mockImplementationOnce(typing);
     let tree = await observeTree();
-    expect(tree).not.toMatch(/qx/);
+    expect(tree).not.toMatch(/QX/);
     expect(tree).toMatch(/textbox "Typing" .*: ••••••••$/m);
     expect(captures).toHaveBeenCalledTimes(2);
 
     captures.mockImplementation(typing);
     tree = await observeTree();
     expect(captures).toHaveBeenCalledTimes(4);
-    expect(tree).not.toMatch(/qx/);
+    expect(tree).not.toMatch(/QX/);
     expect(tree).toContain("changed while it was captured");
     expect(refCount(tree)).toBe(0);
   });
@@ -664,7 +702,7 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
       </script>`);
     const inner = page.frameLocator("iframe").getByRole("textbox");
     const fields = [page.locator("#main"), page.locator("#host input"), inner];
-    for (const field of fields) await field.fill("qxsame");
+    for (const field of fields) await field.fill("QXsame");
     const original = page.ariaSnapshot.bind(page);
     const captures = vi.spyOn(page, "ariaSnapshot");
 
@@ -680,15 +718,15 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     let calls = 1;
     for (const field of fields) {
       const transient = async (options: Parameters<Page["ariaSnapshot"]>[0]) => {
-        await field.fill("qxtransient");
+        await field.fill("QXtransient");
         const tree = await original(options);
-        await field.fill("qxsame");
+        await field.fill("QXsame");
         return tree;
       };
       captures.mockImplementationOnce(transient);
       let tree = await observeTree();
       calls += 2;
-      expect(tree).not.toMatch(/qx/);
+      expect(tree).not.toMatch(/QX/);
       expect(tree.match(/••••••••/g)).toHaveLength(3);
       expect(captures).toHaveBeenCalledTimes(calls);
 
@@ -696,7 +734,7 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
       captures.mockImplementationOnce(transient).mockImplementationOnce(transient);
       tree = await observeTree();
       calls += 2;
-      expect(tree).not.toMatch(/qx/);
+      expect(tree).not.toMatch(/QX/);
       expect(tree).toContain("changed while it was captured");
       expect(refCount(tree)).toBe(0);
       expect(captures).toHaveBeenCalledTimes(calls);
@@ -715,13 +753,13 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
         frame.contentDocument.body.innerHTML = '<input type="password" aria-label="Late">';
       })()`);
       const field = page.frameLocator("iframe").getByRole("textbox");
-      await field.fill("qxtransient");
+      await field.fill("QXtransient");
       const tree = await original(options);
-      await field.fill("qxlate");
+      await field.fill("QXlate");
       return tree;
     });
     const tree = await observeTree();
-    expect(tree).not.toMatch(/qx/);
+    expect(tree).not.toMatch(/QX/);
     expect(tree.match(/••••••••/g)).toHaveLength(1);
     expect(captures).toHaveBeenCalledTimes(2);
   });
@@ -733,16 +771,16 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
       `<iframe srcdoc="<input type=password aria-label=Inner><script>window.removeEventListener = () => { throw new Error('unavailable'); };</script>"></iframe>`,
     );
     const field = page.frameLocator("iframe").getByRole("textbox");
-    await field.fill("qxsame");
+    await field.fill("QXsame");
     const original = page.ariaSnapshot.bind(page);
     const captures = vi.spyOn(page, "ariaSnapshot").mockImplementation(async (options) => {
-      await field.fill("qxtransient");
+      await field.fill("QXtransient");
       const tree = await original(options);
-      await field.fill("qxsame");
+      await field.fill("QXsame");
       return tree;
     });
     const tree = await observeTree();
-    expect(tree).not.toMatch(/qx/);
+    expect(tree).not.toMatch(/QX/);
     expect(tree).toContain("password fields could not be checked");
     expect(refCount(tree)).toBe(0);
     expect(captures).toHaveBeenCalledTimes(2);
@@ -750,7 +788,7 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
 
   it("does not trust a capture one of its hidden-field reads missed", async () => {
     await page.setContent('<input type="password" aria-label="Flaky" id="flaky">');
-    await page.fill("#flaky", "qxold");
+    await page.fill("#flaky", "QXold");
     // The value changes during the first capture, and the read after it fails once.
     await page.evaluate(`(() => {
       const field = document.querySelector("#flaky");
@@ -773,11 +811,11 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     })()`);
     const original = page.ariaSnapshot.bind(page);
     const captures = vi.spyOn(page, "ariaSnapshot").mockImplementationOnce(async (options) => {
-      await page.locator("#flaky").fill("qxnew");
+      await page.locator("#flaky").fill("QXnew");
       return original(options);
     });
     const tree = await observeTree();
-    expect(tree).not.toMatch(/qx/);
+    expect(tree).not.toMatch(/QX/);
     expect(tree).toMatch(/textbox "Flaky" .*: ••••••••$/m);
     expect(captures).toHaveBeenCalledTimes(2);
   });
@@ -802,25 +840,25 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
       document.body.replaceChildren(form);
     })()`;
     await page.setContent("<body></body>");
-    await page.evaluate(fields(150, 1000, '"qx(" + i + ")[*+?{" + "\\\\".repeat(i % 3) + "}$"'));
+    await page.evaluate(fields(150, 1000, '"QX(" + i + ")[*+?{" + "\\\\".repeat(i % 3) + "}$"'));
     const masked = await observeTree();
-    expect(masked).not.toMatch(/qx/);
+    expect(masked).not.toMatch(/QX/);
     expect(masked.match(/••••••••/g)).toHaveLength(150);
     expect(masked.match(/visible\d+/g)).toHaveLength(1000);
 
     await page.setContent(
       '<textarea aria-label="Key" style="-webkit-text-security:disc" id="key"></textarea>',
     );
-    await page.fill("#key", "qx " + "k".repeat(8_189));
+    await page.fill("#key", "QX " + "K".repeat(8_189));
     expect(await observeTree()).toMatch(/textbox "Key" .*: ••••••••$/m);
-    await page.fill("#key", "qx " + "k".repeat(8_190));
+    await page.fill("#key", "QX " + "K".repeat(8_190));
     const oversized = await observeTree();
-    expect(oversized).not.toMatch(/qx|kkkk/);
+    expect(oversized).not.toMatch(/QX|KKKK/);
     expect(oversized).toContain("more hidden field text than a snapshot checks");
 
-    await page.evaluate(fields(201, 0, '"qx" + i'));
+    await page.evaluate(fields(201, 0, '"QX" + i'));
     const crowded = await observeTree();
-    expect(crowded).not.toMatch(/qx/);
+    expect(crowded).not.toMatch(/QX/);
     expect(crowded).toContain("more hidden field text than a snapshot checks");
   });
 
@@ -829,7 +867,7 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
       '<input aria-label="Plain" value="visible"><iframe srcdoc="<input type=password aria-label=Inner>"></iframe>',
     );
     const inner = page.frameLocator("iframe").getByRole("textbox");
-    await inner.fill("qxinner");
+    await inner.fill("QXinner");
     // Playwright prints the tree from an isolated world, so the page's own
     // getter cannot hide the value there, only from the masking read.
     await inner.evaluate((field) =>
@@ -840,9 +878,116 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
       }),
     );
     const tree = await observeTree();
-    expect(tree).not.toMatch(/qx/);
+    expect(tree).not.toMatch(/QX/);
     expect(tree).toContain("withheld");
     expect(refCount(tree)).toBe(0);
+  });
+
+  it("masks hidden fields in screenshots (including revealed passwords and iframes) and withholds unchecked screenshots", async () => {
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 400,
+      height: 300,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await page.setContent(`
+      <style>
+        body { margin: 0; background: #ffffff; }
+        #revealed { position: fixed; left: 20px; top: 20px; width: 160px; height: 40px; border: 0; padding: 0; background: #ff0000; color: #ff0000; }
+        #plain { position: fixed; left: 20px; top: 80px; width: 160px; height: 40px; border: 0; padding: 0; background: #00ff00; color: #00ff00; }
+        iframe { position: fixed; left: 20px; top: 140px; width: 160px; height: 60px; border: 0; }
+      </style>
+      <input id="revealed" type="password" autocomplete="current-password">
+      <input id="plain" type="text">
+      <iframe srcdoc='<style>body{margin:0;background:#ffffff}input{position:fixed;left:0;top:0;width:160px;height:40px;border:0;padding:0;background:#0000ff;color:#0000ff}</style><input type="password" autocomplete="current-password">'></iframe>
+    `);
+    await page.fill("#revealed", "QX-revealed-secret");
+    await page.locator("#revealed").evaluate((el) => el.setAttribute("type", "text"));
+    await page.fill("#plain", "visible-user");
+    const inner = page.frameLocator("iframe").locator("input");
+    await inner.fill("QX-iframe-secret");
+    await inner.evaluate((el) => el.setAttribute("type", "text"));
+
+    const result = await takeSnapshot();
+    expect(result.screenshot.data.length).toBeGreaterThan(0);
+
+    const probe = await browser.newPage();
+    try {
+      const sample = (await probe.evaluate(`(async () => {
+        const image = new Image();
+        image.src = "data:image/png;base64,${result.screenshot.data}";
+        await image.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = image.width;
+        canvas.height = image.height;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(image, 0, 0);
+        const at = (x, y) => [...ctx.getImageData(x, y, 1, 1).data].join(",");
+        return {
+          revealed: at(100, 40),
+          plain: at(100, 100),
+          iframeRevealed: at(100, 160),
+        };
+      })()`)) as { revealed: string; plain: string; iframeRevealed: string };
+      // Both revealed password fields (main frame and iframe) must be masked, not raw red/blue.
+      expect(sample.revealed).not.toBe("255,0,0,255");
+      expect(sample.iframeRevealed).not.toBe("0,0,255,255");
+      // The ordinary visible input stays untouched (green).
+      expect(sample.plain).toBe("0,255,0,255");
+    } finally {
+      await probe.close();
+    }
+
+    // When a frame's hidden fields cannot be verified, the screenshot is withheld too.
+    await inner.evaluate((field) =>
+      Object.defineProperty(field, "value", {
+        get: () => {
+          throw new Error("unreadable");
+        },
+      }),
+    );
+    const unchecked = await takeSnapshot();
+    expect(unchecked.accessibilityTree).toContain("withheld");
+    expect(unchecked.screenshot.data).toBe("");
+  });
+
+  it("keeps empty and dotted password fields in the picture", async () => {
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 400,
+      height: 300,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await page.setContent(`
+      <style>
+        body { margin: 0; background: #ffffff; }
+        input { position: fixed; left: 20px; width: 160px; height: 40px; border: 0; padding: 0; color: #00ff00; background: #00ff00; }
+      </style>
+      <input id="dotted" style="top: 20px" type="password">
+      <input id="empty" style="top: 80px" type="password" autocomplete="new-password">
+      <input id="emptyText" style="top: 140px" type="text" autocomplete="new-password">
+      <input id="revealed" style="top: 200px" type="text" autocomplete="new-password">
+    `);
+    await page.fill("#dotted", "QX-dotted-secret");
+    await page.fill("#revealed", "QX-revealed-secret");
+    const { screenshot } = await takeSnapshot();
+    const probe = await browser.newPage();
+    try {
+      const colors = await probe.evaluate(`(async () => {
+        const image = new Image();
+        image.src = "data:image/png;base64,${screenshot.data}";
+        await image.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = image.width;
+        canvas.height = image.height;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(image, 0, 0);
+        return [40, 100, 160, 220].map((y) => [...ctx.getImageData(100, y, 1, 1).data].join(",") === "0,255,0,255");
+      })()`);
+      expect(colors).toEqual([true, true, true, false]);
+    } finally {
+      await probe.close();
+    }
   });
 
   it("shows a drawing that is opened by itself, which has no body", async () => {
@@ -880,12 +1025,12 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
 
   it("withholds the tree when it shows a frame that did not answer before", async () => {
     await page.setContent('<iframe srcdoc="<input type=password aria-label=Inner>"></iframe>');
-    await page.frameLocator("iframe").getByRole("textbox").fill("qxinner");
+    await page.frameLocator("iframe").getByRole("textbox").fill("QXinner");
     vi.spyOn(page.frames()[1]!, "evaluateHandle").mockImplementation(
       () => new Promise<never>(() => {}),
     );
     const tree = await observeTree();
-    expect(tree).not.toMatch(/qx/);
+    expect(tree).not.toMatch(/QX/);
     expect(tree).toContain("password fields could not be checked");
     expect(refCount(tree)).toBe(0);
   });
@@ -927,14 +1072,14 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
           <input type="password" aria-label="Password" id="password">
           <input aria-label="Email" id="email">
           <iframe srcdoc="<input type=password aria-label=Inner>"></iframe>`);
-        await tab.fill("#password", "qxdesktop");
+        await tab.fill("#password", "QXdesktop");
         await tab.fill("#email", "visible-email");
-        await tab.frameLocator("iframe").getByRole("textbox").fill("qxdesktopframe");
+        await tab.frameLocator("iframe").getByRole("textbox").fill("QXdesktopframe");
         const tree = await observeTree({
           target: tab,
           session: await tab.context().newCDPSession(tab),
         });
-        expect(tree).not.toMatch(/qx/);
+        expect(tree).not.toMatch(/QX/);
         expect(tree.match(/••••••••/g)).toHaveLength(2);
         expect(tree).toContain("visible-email");
       } finally {

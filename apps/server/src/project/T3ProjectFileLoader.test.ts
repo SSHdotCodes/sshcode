@@ -1,10 +1,13 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it, describe, expect } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import { TestClock } from "effect/testing";
 
 import * as T3ProjectFileLoader from "./T3ProjectFileLoader.ts";
 
@@ -84,6 +87,45 @@ it.layer(layerTest)("T3ProjectFileLoader", (it) => {
 
         expect(Option.isNone(loaded)).toBe(true);
       }),
+    );
+
+    it.effect("fails with a timeout error when reading t3.json stalls instead of freezing", () =>
+      Effect.gen(function* () {
+        const baseFs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+
+        const stalledFs: FileSystem.FileSystem = {
+          ...baseFs,
+          readFileString: (filePath, encoding) =>
+            filePath === path.join(cwd, "t3.json")
+              ? Deferred.succeed(entered, undefined).pipe(
+                  Effect.andThen(Deferred.await(release)),
+                  Effect.uninterruptible,
+                  Effect.andThen(baseFs.readFileString(filePath, encoding)),
+                )
+              : baseFs.readFileString(filePath, encoding),
+        };
+        const loader = yield* T3ProjectFileLoader.make.pipe(
+          Effect.provideService(FileSystem.FileSystem, stalledFs),
+        );
+
+        const loading = yield* loader.load(cwd).pipe(Effect.forkScoped);
+        yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined));
+        yield* Deferred.await(entered);
+        yield* TestClock.adjust("11 seconds");
+        yield* Effect.yieldNow;
+        const polled = loading.pollUnsafe();
+        expect(polled).toBeDefined();
+        if (polled !== undefined) {
+          expect(Exit.isFailure(polled)).toBe(true);
+        }
+        // A second probe while the stalled read is already overdue fails immediately too.
+        const second = yield* loader.load(cwd).pipe(Effect.exit);
+        expect(Exit.isFailure(second)).toBe(true);
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
     );
   });
 });

@@ -145,7 +145,12 @@ export function MascotSprite({
     );
     if (clock.current.since === null) animation.pause();
     playing.current = animation;
-    return () => animation.cancel();
+    return () => {
+      // The visibility effect cleans up later. Pausing a cancelled animation would
+      // put it back on the timeline and keep the detached chat alive.
+      playing.current = null;
+      animation.cancel();
+    };
   }, [shown, spriteSize, still]);
   return (
     <span

@@ -47,7 +47,7 @@ it("restores a URL as an atom only once whitespace follows it", () => {
 it("keeps every typed doc equal to the doc its own prompt text restores", () => {
   // A mismatch moves the caret between the editor and the composer's cursor math forever.
   const text =
-    "look at https://github.com/BetterWright/betterwright and\nhttps://github.com/a/b\nend";
+    "look at https://github.com/SilverBridge/silverbridge and\nhttps://github.com/a/b\nend";
   let state = EditorState.create({ schema, plugins: [composerGithubLinkPlugin()] });
   for (const char of text) {
     state = state.applyTransaction(

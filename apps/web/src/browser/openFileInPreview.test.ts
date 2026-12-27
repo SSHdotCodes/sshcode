@@ -4,7 +4,7 @@ import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 
-import { openFileInPreview } from "./openFileInPreview";
+import { isBrowserPreviewFile, openFileInPreview } from "./openFileInPreview";
 
 const { downloadEnvironmentFile } = vi.hoisted(() => ({
   downloadEnvironmentFile: vi.fn(async () => undefined),
@@ -20,6 +20,12 @@ vi.mock("./browserDefaults", () => ({
   browserDefaultOpenProfileId: () => undefined,
   browserDefaultOpenViewport: () => undefined,
 }));
+
+it("recognizes documents by the literal filename, even with # or ? in the path", () => {
+  expect(isBrowserPreviewFile("docs#2/report.PDF")).toBe(true);
+  expect(isBrowserPreviewFile("docs/page?2.html")).toBe(true);
+  expect(isBrowserPreviewFile("report.pdf#2.txt")).toBe(false);
+});
 
 it.each(["page.html", "unsafe.SVG"])(
   "downloads encrypted %s without opening a browser tab",

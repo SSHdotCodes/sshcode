@@ -407,19 +407,25 @@ export function BotMemoryRow(props: {
 }) {
   const { entry } = props;
   const runBotCommand = useBotCommand();
-  const [editing, setEditing] = useState<string | null>(null);
+  const [editing, setEditing] = useState<{ original: string; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const save = async () => {
-    const text = editing?.trim() ?? "";
-    if (busy || text.length === 0) return;
-    if (text === entry.text) {
+    if (busy || !editing) return;
+    const text = editing.text.trim();
+    if (text.length === 0) return;
+    if (text === editing.original || text === entry.text) {
       setEditing(null);
       return;
     }
     setBusy(true);
     const result = await runBotCommand(
       props.environmentId,
-      { type: "memory", botId: props.bot.id, replace: { id: entry.id, text } },
+      {
+        type: "memory",
+        botId: props.bot.id,
+        expectedText: editing.original,
+        replace: { id: entry.id, text },
+      },
       "Couldn't save the note",
     );
     setBusy(false);
@@ -430,7 +436,7 @@ export function BotMemoryRow(props: {
     setBusy(true);
     await runBotCommand(
       props.environmentId,
-      { type: "memory", botId: props.bot.id, remove: entry.id },
+      { type: "memory", botId: props.bot.id, expectedText: entry.text, remove: entry.id },
       "Couldn't delete the note",
     );
     setBusy(false);
@@ -441,11 +447,11 @@ export function BotMemoryRow(props: {
         <Textarea
           autoFocus
           aria-label="Note"
-          value={editing}
+          value={editing.text}
           maxLength={BOT_MEMORY_ENTRY_MAX}
           rows={3}
           disabled={busy}
-          onChange={(event) => setEditing(event.target.value)}
+          onChange={(event) => setEditing({ ...editing, text: event.target.value })}
           onKeyDown={(event) => {
             // Enter and Escape also confirm or drop a word being composed.
             if (event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -462,7 +468,7 @@ export function BotMemoryRow(props: {
           </Button>
           <Button
             size="xs"
-            disabled={busy || editing.trim().length === 0}
+            disabled={busy || editing.text.trim().length === 0}
             onClick={() => void save()}
           >
             Save
@@ -489,7 +495,7 @@ export function BotMemoryRow(props: {
           part="icon"
           aria-label="Edit note"
           disabled={!props.canEdit || busy}
-          onClick={() => setEditing(entry.text)}
+          onClick={() => setEditing({ original: entry.text, text: entry.text })}
         >
           <PencilIcon className="size-3.5" />
         </ThreadDetailsControl>

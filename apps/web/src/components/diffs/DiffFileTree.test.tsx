@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import type { FileDiffMetadata } from "@pierre/diffs";
 
+import { forgetChatPanels } from "../../lib/forgetChatPanels";
 import { DiffFileTree, type DiffFileTreeEntry } from "./DiffFileTree";
 import { diffFileTreeEntries } from "./diffFileTree.logic";
 import { useCodeViewFileReveal } from "./useCodeViewFileReveal";
@@ -44,16 +45,22 @@ describe("diff tree file activation", () => {
   function Panel({
     files = entries,
     selectedPath = null,
+    revealRequest,
+    foldersKey = "chat",
   }: {
     files?: DiffFileTreeEntry[];
     selectedPath?: string | null;
+    revealRequest?: object;
+    foldersKey?: string;
   }) {
     const reveal = useCodeViewFileReveal(viewer, "working-tree");
     return (
       <DiffFileTree
         entries={files}
         ariaLabel="Working tree files"
+        foldersKey={foldersKey}
         selectedPath={selectedPath}
+        {...(revealRequest ? { revealRequest } : {})}
         onSelectFile={(path) => reveal(`${path}\0${path}`)}
       />
     );
@@ -65,6 +72,24 @@ describe("diff tree file activation", () => {
     await act(async () => {
       renderer = create(<Panel {...props} />);
     });
+  }
+
+  async function update(props: Parameters<typeof Panel>[0]) {
+    await act(async () => {
+      renderer!.update(<Panel {...props} />);
+    });
+  }
+
+  async function unmount() {
+    await act(async () => renderer!.unmount());
+    renderer = undefined;
+    vi.runOnlyPendingTimers();
+  }
+
+  function folder(path: string) {
+    const item = model().getItem(path);
+    if (item === null || !("isExpanded" in item)) throw new Error(`No folder ${path}`);
+    return item;
   }
 
   // Exercise T3's capture handler before the real Pierre model's selection transition.
@@ -212,6 +237,97 @@ describe("diff tree file activation", () => {
     const folder = model().getItem("src/features/")!;
     if (!("isExpanded" in folder)) throw new Error("Expected the directory handle");
     expect(folder.isExpanded()).toBe(false);
+  });
+
+  describe("closed folders", () => {
+    const files: DiffFileTreeEntry[] = [
+      { path: "docs/guide.md", status: "modified" },
+      { path: "src/state/shell.ts", status: "modified" },
+      { path: "src/views/route.ts", status: "added" },
+    ];
+
+    it.each(["before", "after"])("forgets a deleted chat %s the tree closes", async (when) => {
+      const foldersKey = `diff:local:gone-${when}`;
+      const forget = () => forgetChatPanels((chat) => chat === `local:gone-${when}`);
+      await mount({ files, foldersKey });
+      await act(async () => folder("src/").collapse());
+      if (when === "before") forget();
+      await unmount();
+      if (when === "after") forget();
+      await mount({ files, foldersKey });
+      expect(folder("src/").isExpanded()).toBe(true);
+    });
+
+    it("stay closed when the tree is shown again, and opened ones open", async () => {
+      await mount({ files, foldersKey: "again" });
+      await act(async () => {
+        folder("src/state/").collapse();
+        folder("src/").collapse();
+        folder("docs/").collapse();
+      });
+      await unmount();
+
+      await mount({ files, foldersKey: "again" });
+      expect(folder("src/").isExpanded()).toBe(false);
+      expect(folder("docs/").isExpanded()).toBe(false);
+      await act(async () => folder("docs/").expand());
+      await unmount();
+
+      await mount({ files, foldersKey: "again" });
+      expect(folder("docs/").isExpanded()).toBe(true);
+      expect(folder("src/").isExpanded()).toBe(false);
+      await act(async () => folder("src/").expand());
+      expect(folder("src/state/").isExpanded()).toBe(false);
+      expect(folder("src/views/").isExpanded()).toBe(true);
+    });
+
+    it("belong to one chat or pull request", async () => {
+      await mount({ files, foldersKey: "one" });
+      await act(async () => folder("src/").collapse());
+      // The pull request page stays mounted while another one is opened in it.
+      await update({ files: [...files, { path: "z.ts", status: "added" }], foldersKey: "two" });
+      expect(folder("src/").isExpanded()).toBe(true);
+      await update({ files, foldersKey: "one" });
+      expect(folder("src/").isExpanded()).toBe(false);
+    });
+
+    it("stay closed when their files arrive later or grow", async () => {
+      const firstSlice = files.slice(0, 1);
+      await mount({ files, foldersKey: "slices" });
+      await act(async () => folder("src/").collapse());
+      await unmount();
+
+      await mount({ files: [], foldersKey: "slices" });
+      await update({ files: firstSlice, foldersKey: "slices" });
+      await update({ files, foldersKey: "slices" });
+      expect(folder("src/").isExpanded()).toBe(false);
+      expect(folder("docs/").isExpanded()).toBe(true);
+      await update({
+        files: [...files, { path: "src/zoo/new.ts", status: "added" }],
+        foldersKey: "slices",
+      });
+      expect(folder("src/").isExpanded()).toBe(false);
+    });
+
+    it("open for a file that is asked for, but not again on every return", async () => {
+      const revealRequest = {};
+      const shown = {
+        files,
+        foldersKey: "asked",
+        selectedPath: "src/state/shell.ts",
+        revealRequest,
+      };
+      await mount(shown);
+      await act(async () => folder("src/").collapse());
+      await unmount();
+
+      await mount({ ...shown, files: [] });
+      await update(shown);
+      expect(folder("src/").isExpanded()).toBe(false);
+      expect(model().getSelectedPaths()).toEqual(["src/state/shell.ts"]);
+      await update({ ...shown, revealRequest: {} });
+      expect(folder("src/").isExpanded()).toBe(true);
+    });
   });
 
   it("does not echo controlled selection, but lets the reader activate it", async () => {

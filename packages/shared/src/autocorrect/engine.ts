@@ -549,6 +549,8 @@ export function createAutocorrectEngine(options: AutocorrectEngineOptions): Auto
     if (signal?.aborted || scores.length !== texts.length) {
       return null;
     }
+    // Changed back somewhere else while the model was reading: the word is learned by now.
+    if (learnedWords.has(lower)) return null;
 
     const origLm = scores[0]!;
     if (!Number.isFinite(origLm)) {

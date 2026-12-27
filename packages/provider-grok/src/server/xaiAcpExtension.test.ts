@@ -9,6 +9,9 @@ import { describe, expect } from "vite-plus/test";
 import {
   XAiExitPlanModeRequest,
   XAI_EMPTY_PLAN_MARKDOWN,
+  xAiGoalReport,
+  xAiReplyStartsWork,
+  xAiWorkflowReport,
   isGrokPlanMarkdownPath,
   extractXAiExitPlanMarkdown,
   extractGrokPlanMarkdownFromToolCallData,
@@ -676,6 +679,29 @@ describe("XAiAcpExtension", () => {
       },
     });
     expect(normalized.status).toBe("inProgress");
+  });
+
+  it("ends a command that printed nothing when Grok reports it completed", () => {
+    // The last frame of `mkdir x` from Grok 2.0.25.
+    const normalized = normalizeXAiAcpToolCallState({
+      toolCallId: "call-silent",
+      title: "Execute `mkdir x`",
+      status: "completed",
+      data: {
+        rawInput: { command: "mkdir x", description: "Make a folder" },
+        content: [{ type: "content", content: { type: "text", text: "" } }],
+        rawOutput: {
+          type: "Bash",
+          output: [],
+          output_for_prompt: "",
+          exit_code: 0,
+          command: "mkdir x",
+          description: "Make a folder",
+          total_bytes: 0,
+        },
+      },
+    });
+    expect(normalized.status).toBe("completed");
   });
 
   it("keeps structured Monitor start ACKs running and extracts taskId", () => {
@@ -2017,6 +2043,8 @@ describe("XAiAcpExtension", () => {
         endReply: () => Effect.void,
         finishSubagent: (notice) => Effect.sync(() => void notices.push(notice)),
         reportCompaction: () => Effect.void,
+        reportGoal: () => Effect.void,
+        reportWorkflow: () => Effect.void,
         reportNotice: () => Effect.void,
         reportProviderRetry: () => Effect.void,
       });
@@ -2057,6 +2085,121 @@ describe("XAiAcpExtension", () => {
     }),
   );
 
+  it("reads a workflow with its phases and agents", () => {
+    // Shortened from Grok 2.0.25 running /deep-research.
+    const update = {
+      sessionUpdate: "workflow_updated",
+      run_id: "wf_01",
+      name: "deep-research",
+      objective: "what is a cat",
+      status: "active",
+      phases: [
+        { title: "Plan", state: "done" },
+        { title: "Research", state: "active" },
+      ],
+      agents: [
+        { agent_id: "a", label: "planner", phase: "Plan", state: "done", tokens_used: 40 },
+        { agent_id: "b", label: "reader", phase: "Research", state: "starting", tokens_used: 0 },
+      ],
+      elapsed_ms: 2285,
+    };
+    const report = (more: object) =>
+      xAiWorkflowReport({ sessionId: "session", update: { ...update, ...more } });
+    expect(report({})).toEqual({
+      nativeTaskId: "wf_01",
+      title: "deep-research",
+      prompt: "what is a cat",
+      model: null,
+      status: "running",
+      childSessionId: null,
+      result: null,
+      workflow: {
+        name: "deep-research",
+        phases: [
+          { index: 0, title: "Plan" },
+          { index: 1, title: "Research" },
+        ],
+        agents: [
+          {
+            index: 0,
+            agentId: "a",
+            label: "planner",
+            state: "completed",
+            phaseIndex: 0,
+            phaseTitle: "Plan",
+            totalTokens: 40,
+          },
+          {
+            index: 1,
+            agentId: "b",
+            label: "reader",
+            state: "queued",
+            phaseIndex: 1,
+            phaseTitle: "Research",
+          },
+        ],
+        durationMs: 2285,
+      },
+    });
+    expect(report({ status: "complete", result_summary: "A cat." })).toMatchObject({
+      status: "completed",
+      result: "A cat.",
+    });
+    expect(
+      report({ status: "budget_limited", pause_message: "It needs more agents." }),
+    ).toMatchObject({ status: "idle", result: "It needs more agents." });
+    expect(report({ status: "cancelled" })?.status).toBe("cancelled");
+    expect(report({ sessionUpdate: "goal_updated" })).toBeUndefined();
+  });
+
+  it("waits for a workflow only after a command that can start one", () => {
+    const starts = (text: string, usage?: { readonly inputTokens: number }) =>
+      xAiReplyStartsWork(text, {
+        stopReason: "end_turn",
+        _meta: usage === undefined ? {} : { usage },
+      });
+    expect(
+      ["/deep-research cats", "/workflow tidy", "/tidy src"].map((text) => starts(text)),
+    ).toEqual([true, true, true]);
+    expect(["/goal pause", "/session-info", "hello"].map((text) => starts(text))).toEqual([
+      false,
+      false,
+      false,
+    ]);
+    // A skill runs on the model.
+    expect(starts("/code-review", { inputTokens: 10 })).toBe(false);
+  });
+
+  it("reads the goal Grok works on", () => {
+    // Recorded from Grok 1.0.116.
+    const report = (update: object) =>
+      xAiGoalReport({
+        sessionId: "session",
+        update: {
+          sessionUpdate: "goal_updated",
+          objective: "Make b.txt say done",
+          status: "active",
+          tokens_used: 4914,
+          elapsed_ms: 2683,
+          ...update,
+        },
+      });
+    const goal = { objective: "Make b.txt say done", tokensUsed: 4914, timeUsedSeconds: 2 };
+    expect(report({})).toEqual({ ...goal, status: "active" });
+    for (const status of ["user_paused", "back_off_paused", "no_progress_paused", "infra_paused"])
+      expect(report({ status })).toEqual({ ...goal, status: "paused" });
+    expect(report({ status: "budget_limited", token_budget: 5000 })).toEqual({
+      ...goal,
+      status: "budget_limited",
+      tokenBudget: 5000,
+    });
+    expect(report({ status: "cleared" })).toBeNull();
+    expect(report({ status: "some_new_word" })).toBeUndefined();
+    // Grok 2 announces a goal before the model has named it.
+    expect(report({ objective: "" })).toBeUndefined();
+    expect(report({ sessionUpdate: "turn_completed" })).toBeUndefined();
+  });
+
   it.effect("ends the reply on response_completed, so the answer to a steer is a new message", () =>
     Effect.gen(function* () {
       let notify: ((notification: unknown) => Effect.Effect<void>) | undefined;
@@ -2073,6 +2216,8 @@ describe("XAiAcpExtension", () => {
         endReply: ({ sessionId }) => Effect.sync(() => void ended.push(sessionId)),
         finishSubagent: () => Effect.void,
         reportCompaction: () => Effect.void,
+        reportGoal: () => Effect.void,
+        reportWorkflow: () => Effect.void,
         reportNotice: () => Effect.void,
         reportProviderRetry: () => Effect.void,
       });

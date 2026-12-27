@@ -4,9 +4,13 @@ import {
   EnvironmentId,
   AuthSourceControlWriteScope,
   WS_METHODS,
+  type SourceControlDiscoveryInput,
+  type SourceControlDiscoveryResult,
   type SourceControlPublishRepositoryResult,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -25,7 +29,7 @@ import * as Persistence from "../platform/persistence.ts";
 import { EnvironmentRpcUnavailableError } from "../rpc/client.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
-import { createSourceControlEnvironmentAtoms } from "./sourceControl.ts";
+import { createSourceControlEnvironmentAtoms, scanSourceControl } from "./sourceControl.ts";
 import { vcsRefsCacheStateAtom } from "./vcsRefInvalidation.ts";
 
 const TARGET = new PrimaryConnectionTarget({
@@ -61,6 +65,85 @@ function session(client: WsRpcProtocolClient): RpcSession {
 }
 
 describe("source control environment atoms", () => {
+  it.effect("shows probes in server order as they finish and keeps open rows on rescan", () =>
+    Effect.gen(function* () {
+      const release = yield* Deferred.make<void>();
+      const git = {
+        kind: "git" as const,
+        label: "Git",
+        implemented: true,
+        status: "available" as const,
+        version: Option.some("2"),
+        detail: Option.none<string>(),
+        installHint: "Install Git",
+      };
+      const jj = { ...git, kind: "jj" as const, label: "Jujutsu" };
+      const previous = { versionControlSystems: [git, jj], sourceControlProviders: [] };
+      let legacy = false;
+      const client = {
+        [WS_METHODS.serverDiscoverSourceControl]: ({ probe }: SourceControlDiscoveryInput) => {
+          if (legacy) return Effect.succeed(previous);
+          if (probe === "list")
+            return Effect.succeed({
+              probes: [{ vcs: "git" }, { vcs: "jj" }],
+              versionControlSystems: [],
+              sourceControlProviders: [],
+            });
+          if (probe && "vcs" in probe && probe.vcs === "git")
+            return Deferred.await(release).pipe(
+              Effect.as({ versionControlSystems: [git], sourceControlProviders: [] }),
+            );
+          return Effect.succeed({ versionControlSystems: [jj], sourceControlProviders: [] });
+        },
+      } as unknown as WsRpcProtocolClient;
+      const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+        target: TARGET,
+        state: yield* SubscriptionRef.make<SupervisorConnectionState>({
+          ...AVAILABLE_CONNECTION_STATE,
+          desired: true,
+          network: "online",
+          phase: "connected",
+          attempt: 1,
+          generation: 1,
+        }),
+        session: yield* SubscriptionRef.make(Option.some(session(client))),
+        prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+        connect: Effect.void,
+        disconnect: Effect.void,
+        retryNow: Effect.void,
+      });
+      const first = yield* Deferred.make<SourceControlDiscoveryResult>();
+      const scan = yield* scanSourceControl(
+        { probe: "list" },
+        (result) => Deferred.succeed(first, result).pipe(Effect.asVoid),
+        Option.none(),
+      ).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.forkChild,
+      );
+      expect((yield* Deferred.await(first)).versionControlSystems).toEqual([jj]);
+      yield* Deferred.succeed(release, undefined);
+      expect(yield* Fiber.join(scan)).toEqual(previous);
+      const rescanning: SourceControlDiscoveryResult[] = [];
+      yield* scanSourceControl(
+        { probe: "list" },
+        (result) => Effect.sync(() => void rescanning.push(result)),
+        Option.some(previous),
+      ).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+      expect(rescanning.length).toBeGreaterThan(0);
+      for (const value of rescanning) expect(value).toEqual(previous);
+
+      // An older server ignores "list" and sends the full result immediately.
+      legacy = true;
+      const complete = yield* scanSourceControl(
+        { probe: "list" },
+        () => Effect.die("Unexpected partial scan"),
+        Option.none(),
+      ).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+      expect(complete).toEqual(previous);
+    }),
+  );
+
   it.effect("invalidates cached refs after successful and failed publishing", () =>
     Effect.scoped(
       Effect.gen(function* () {

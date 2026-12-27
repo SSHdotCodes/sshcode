@@ -2550,7 +2550,8 @@ export const make = Effect.gen(function* () {
         let page = 0;
         do {
           const read: GitHubReviewThreadPage = yield* threadPage(cursor);
-          entries.push(...read.threads);
+          // Read from the newest page back, and shown oldest first.
+          entries.unshift(...read.threads);
           for (const login of read.botLogins) botLogins.add(login);
           for (const [login, avatarUrl] of read.avatarsByLogin)
             avatarsByLogin.set(login, avatarUrl);
@@ -2568,7 +2569,7 @@ export const make = Effect.gen(function* () {
             dismissalCursor = read.nextDismissalCursor;
             for (const [oid, stat] of read.commitStats) commitStats.set(oid, stat);
           }
-          cursor = read.nextCursor;
+          cursor = read.olderCursor;
           page += 1;
         } while (cursor !== null && page < REVIEW_THREAD_PAGES);
 

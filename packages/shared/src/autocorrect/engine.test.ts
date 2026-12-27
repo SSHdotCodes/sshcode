@@ -148,6 +148,28 @@ describe("createAutocorrectEngine", () => {
     expect(fix3?.replacement).toBe("back");
   });
 
+  it("leaves a word alone that was learned while the model was still reading", async () => {
+    const scorer = makeFakeScorer({ "switched it": -8, "swiycjed it": -26 });
+    let read = () => {};
+    const reading = new Promise<void>((resolve) => {
+      read = resolve;
+    });
+    const engine = createAutocorrectEngine({
+      dictionary,
+      scorer: {
+        ...scorer,
+        logProbs: async (texts, signal) => {
+          await reading;
+          return scorer.logProbs(texts, signal);
+        },
+      },
+    });
+    const fix = engine.correct(findWord("swiycjed it", "swiycjed"));
+    engine.learnWord("swiycjed");
+    read();
+    expect(await fix).toBeNull();
+  });
+
   it("recalls edit-distance-3 keyboard typos on long words (length >= 7)", async () => {
     const scorer = makeFakeScorer({
       "i switched it": -8,

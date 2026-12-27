@@ -2387,6 +2387,50 @@ it.effect("review: sends the initial config request while cold config hydration 
   }).pipe(Effect.scoped),
 );
 
+it.effect("does not apply an unchanged reply to settings replaced during the handshake", () =>
+  Effect.gen(function* () {
+    let digest = savedDigest("before");
+    const { factory, sockets } = yield* makeFactory(
+      { compactProviders: true },
+      { ...SERVER_CONFIG, cwd: "/different" },
+    );
+    const session = yield* factory.connect(PREPARED).pipe(
+      Effect.provideService(Persistence.BootSyncCursorStore, {
+        readSync: () => ({ serverConfigDigest: digest }),
+        save: () => Effect.void,
+      }),
+    );
+    const socket = yield* awaitSocket(sockets);
+    socket.open();
+    const request = yield* awaitRequest(socket);
+    expect(request.payload).toMatchObject({ knownConfigDigest: "before" });
+    digest = savedDigest("after");
+    yield* publishConfigEvents(socket, [
+      {
+        version: 1,
+        type: "snapshot",
+        snapshotUnchanged: true,
+        configDigest: "before",
+        environment: SERVER_CONFIG.environment,
+      },
+    ]);
+    const fallback = yield* awaitRequest(socket, 1);
+    expect(fallback.tag).toBe(WS_METHODS.serverGetConfig);
+    socket.serverMessage(
+      encodeJson({
+        _tag: "Exit",
+        requestId: fallback.id,
+        exit: { _tag: "Success", value: ENCODED_SERVER_CONFIG },
+      }),
+    );
+    expect((yield* session.initialConfig).cwd).toBe(SERVER_CONFIG.cwd);
+    const replay = yield* session
+      .subscribeServerConfig({ compactProviders: true })
+      .pipe(Stream.runHead);
+    expect(Option.getOrThrow(replay)).not.toHaveProperty("configDigest");
+  }).pipe(Effect.scoped),
+);
+
 it.effect("review: hydrates an unchanged reply using a config saved during the handshake", () =>
   Effect.gen(function* () {
     let diskConfig = { ...SERVER_CONFIG, cwd: "/old" };
@@ -2531,6 +2575,7 @@ it.effect.each(["before", "after"] as const)(
   "tells the server only of settings it has saved: closed %s they are",
   (closed) =>
     Effect.gen(function* () {
+      const writes: Array<[string, string | undefined]> = [];
       const disk: { config: ServerConfigType | undefined; cursor: Persistence.BootSyncCursor } = {
         config: undefined,
         cursor: {},
@@ -2573,8 +2618,9 @@ it.effect.each(["before", "after"] as const)(
               saveThread: () => Effect.void,
               removeThread: () => Effect.void,
               loadServerConfig: () => Effect.sync(() => Option.fromUndefinedOr(disk.config)),
-              saveServerConfig: (_id, config) =>
+              saveServerConfig: (_id, config, digest?: string) =>
                 Effect.sync(() => {
+                  writes.push([config.cwd, digest]);
                   disk.config = config;
                 }),
               loadVcsRefs: () => Effect.succeedNone,
@@ -2600,6 +2646,7 @@ it.effect.each(["before", "after"] as const)(
       yield* pass(1);
       expect(disk.config?.cwd).toBe(SERVER_CONFIG.cwd);
       expect(disk.cursor.serverConfigDigest).toBe(savedDigest("d0"));
+      expect(writes).toEqual([[SERVER_CONFIG.cwd, savedDigest("d0")]]);
       // Changed on the computer; written here up to ten seconds later.
       yield* publishConfigEvents(first.socket, [
         { version: 1, type: "snapshot", config: changed, configDigest: "d1" },
@@ -2607,6 +2654,7 @@ it.effect.each(["before", "after"] as const)(
       yield* pass(closed === "before" ? 1 : 11);
       expect(disk.config?.cwd).toBe(closed === "before" ? SERVER_CONFIG.cwd : "/changed");
 
+      if (closed === "after") expect(writes.at(-1)).toEqual(["/changed", savedDigest("d1")]);
       const second = yield* openApp;
       const known = (second.request.payload as { readonly knownConfigDigest?: string })
         .knownConfigDigest;
@@ -2624,4 +2672,43 @@ it.effect.each(["before", "after"] as const)(
       ]);
       expect((yield* second.session.initialConfig).cwd).toBe("/changed");
     }).pipe(Effect.scoped),
+);
+
+it.effect("replays the digest of the projected settings after a delta and a live-only update", () =>
+  Effect.gen(function* () {
+    const { factory, sockets } = yield* makeFactory({
+      compactProviders: true,
+      usageLimitSources: true,
+    });
+    const session = yield* factory.connect(PREPARED);
+    const socket = yield* awaitSocket(sockets);
+    socket.open();
+    yield* publishConfigEvents(socket, [
+      { version: 1, type: "snapshot", config: SERVER_CONFIG, configDigest: "first" },
+    ]);
+    yield* session.ready;
+    const input = { compactProviders: true, usageLimitSources: true };
+    const events = yield* Queue.unbounded<ServerConfigStreamEventType>();
+    yield* session.subscribeServerConfig(input).pipe(
+      Stream.runForEach((event) => Queue.offer(events, event)),
+      Effect.forkChild,
+    );
+    expect(yield* Queue.take(events)).toMatchObject({ type: "snapshot", configDigest: "first" });
+    yield* publishConfigEvents(socket, [
+      {
+        version: 1,
+        type: "settingsUpdated",
+        payload: { settings: DEFAULT_SERVER_SETTINGS },
+        configDigest: "next",
+      },
+      SOURCE_EVENT,
+    ]);
+    expect(yield* Queue.take(events)).toMatchObject({
+      type: "settingsUpdated",
+      configDigest: "next",
+    });
+    expect(yield* Queue.take(events)).toMatchObject({ type: "usageLimitSourcesUpdated" });
+    const replay = yield* session.subscribeServerConfig(input).pipe(Stream.runHead);
+    expect(Option.getOrThrow(replay)).toMatchObject({ type: "snapshot", configDigest: "next" });
+  }).pipe(Effect.scoped),
 );

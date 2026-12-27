@@ -1,4 +1,5 @@
 import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
+import { chatAccounts } from "@t3tools/client-runtime/account-routes";
 import { describeThreadHelpers } from "@t3tools/client-runtime/stop-helpers";
 import { useThreadMonitors } from "./ThreadMonitors";
 import { resolveThreadUsageContext } from "./thread-usage-context";
@@ -9,6 +10,7 @@ import {
   searchJumpTarget,
 } from "@t3tools/client-runtime/state/thread-search";
 import { besideDraftAtom } from "./beside-draft";
+import { HISTORY_TARGET_UNAVAILABLE } from "@t3tools/client-runtime/state/threads";
 import { appAtomRegistry } from "../../state/atom-registry";
 import {
   matchesTimelineJump,
@@ -25,7 +27,6 @@ import { PendingAccountMoveNotice } from "./PendingAccountMoveNotice";
 import { PendingSendNotice } from "../connection/PendingSendNotice";
 import { isOrchestrationV2WorkActive } from "@t3tools/contracts";
 import { generationsByRun } from "@t3tools/shared/generationRate";
-import { environmentPresentations } from "../../state/presentation";
 import { useEnvironmentDisplayLabel } from "../../state/environment-labels";
 import { useOpenPullRequest } from "../../native/useOpenPullRequest";
 import { makeTurnCommandMetadata } from "../../lib/commandMetadata";
@@ -44,6 +45,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -547,6 +549,14 @@ function ThreadRouteContent(
     label: "load earlier thread history",
     reportFailure: false,
   });
+  const handleMediaJumpHandled = useCallback((sequence: number) => {
+    setMediaJump((current) => (current?.sequence === sequence ? null : current));
+  }, []);
+  const reportMissingJump = useEffectEvent((sequence: number) => {
+    if (sequence !== mediaJumpSequence.current) return;
+    handleMediaJumpHandled(sequence);
+    Alert.alert(HISTORY_TARGET_UNAVAILABLE);
+  });
   const pendingSearchJump = useAtomValue(pendingThreadSearchJumpAtom);
   useEffect(() => {
     if (
@@ -573,7 +583,6 @@ function ThreadRouteContent(
       !selectedThread ||
       mediaJump.threadKey !== scopedThreadKey(selectedThread.environmentId, selectedThread.id) ||
       !selectedThreadDetail ||
-      !history.hasMoreHistory ||
       history.loading ||
       history.error
     )
@@ -582,11 +591,17 @@ function ThreadRouteContent(
       selectedThreadDetail.visibleTurnItems.some((row) => matchesTimelineJump(row, mediaJump.item))
     )
       return;
+    const throughEntryId = mediaJump.item.messageId ?? mediaJump.item.sourceItemId;
+    if (!history.hasMoreHistory || history.unavailableEntryId === throughEntryId) {
+      if (selectedThreadDetailState.status !== "live") return;
+      reportMissingJump(mediaJump.sequence);
+      return;
+    }
     void loadEarlierHistory({
       environmentId: selectedThread.environmentId,
       input: {
         threadId: selectedThread.id,
-        throughEntryId: mediaJump.item.messageId ?? mediaJump.item.sourceItemId,
+        throughEntryId,
       },
     });
   }, [
@@ -594,6 +609,7 @@ function ThreadRouteContent(
     selectedThread,
     selectedThreadDetail,
     selectedThreadDetailState.history,
+    selectedThreadDetailState.status,
     loadEarlierHistory,
   ]);
   const historyControls = useMemo(() => {
@@ -1374,15 +1390,30 @@ function ThreadRouteContent(
   const providerTurns = selectedThreadDetail?.providerTurns;
   const providerThreads = selectedThreadDetail?.providerThreads;
   const activeProviderThreadId = selectedThreadDetail?.thread.activeProviderThreadId;
+  // By value: these rows change with every turn, the accounts almost never.
+  const usedAccountsKey = useMemo(
+    () => chatAccounts(providerThreads ?? []).join("\n"),
+    [providerThreads],
+  );
+  const usedInstanceIds = useMemo(
+    () => (usedAccountsKey === "" ? undefined : usedAccountsKey.split("\n")),
+    [usedAccountsKey],
+  );
+  const attempts = selectedThreadDetail?.attempts;
+  const runs = selectedThreadDetail?.runs;
   const usageContext = useMemo(
     () =>
       resolveThreadUsageContext(
-        { providerTurns: providerTurns ?? [], providerThreads: providerThreads ?? [] },
+        {
+          providerTurns: providerTurns ?? [],
+          providerThreads: providerThreads ?? [],
+          attempts,
+          runs,
+        },
         activeProviderThreadId ?? null,
       ),
-    [providerTurns, providerThreads, activeProviderThreadId],
+    [providerTurns, providerThreads, activeProviderThreadId, attempts, runs],
   );
-  const attempts = selectedThreadDetail?.attempts;
   const runningGeneration = useMemo(() => {
     if (!providerTurns || !attempts) return undefined;
     // The newest running turn: an older one left "running" must not lend its rate.
@@ -1392,9 +1423,6 @@ function ThreadRouteContent(
     const runId = attempts.find((attempt) => attempt.id === running?.runAttemptId)?.runId;
     return runId === undefined ? undefined : generationsByRun(attempts, providerTurns).get(runId);
   }, [attempts, providerTurns]);
-  const handleMediaJumpHandled = useCallback((sequence: number) => {
-    setMediaJump((current) => (current?.sequence === sequence ? null : current));
-  }, []);
   const hasLocalWorktreeFallback = Boolean(setupMessage && selectedThreadProject);
   const worktreeSetupWorking = composer.activeWorkStartedAt !== null;
   const worktreeSetupProp = useMemo(
@@ -1451,6 +1479,7 @@ function ThreadRouteContent(
       <ThreadPane>
         <ThreadDetailScreen
           usageContext={usageContext}
+          usedInstanceIds={usedInstanceIds}
           canOperateThread={canOperateThread}
           selectedThread={selectedThreadWithDraftSettings ?? selectedThread}
           selectedThreadDetailRef={selectedThreadDetailRef}

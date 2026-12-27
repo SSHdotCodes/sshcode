@@ -888,6 +888,33 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     }
   });
 
+  // A running simulator still needs serve-sim to attach its stream. Even a successful
+  // HTTP response can report that the helper refused to start.
+  const attachSimulator = Effect.fnUntraced(function* (ready: DeviceReadiness, udid: DeviceId) {
+    const result = yield* HttpClientRequest.post(
+      `${ready.hub.origin}${vendorPrefix("ios")}/grid/api/start`,
+    ).pipe(
+      HttpClientRequest.bodyJson({ udid }),
+      Effect.mapError(
+        (cause) =>
+          new DeviceOperationError({
+            operation: "attach stream",
+            reason: "invalid_payload",
+            cause,
+          }),
+      ),
+      Effect.flatMap((request) =>
+        hubJson(ready, request, HubActionResult, "attach stream", BOOT_TIMEOUT),
+      ),
+    );
+    if (!result.ok)
+      return yield* new DeviceOperationError({
+        operation: "attach stream",
+        reason: "hub_rejected",
+        cause: result,
+      });
+  });
+
   /**
    * Boot through the hub so its device list and the streaming helper both see
    * the device come up. Android AVDs change id when they boot (AVD name to
@@ -919,22 +946,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         cause: result,
       });
     }
-    if (device.platform === "ios") {
-      // Booting alone does not attach a serve-sim helper; the grid start
-      // does both and is idempotent for a booted simulator.
-      yield* HttpClientRequest.post(
-        `${ready.hub.origin}${vendorPrefix("ios")}/grid/api/start`,
-      ).pipe(
-        HttpClientRequest.bodyJson({ udid: device.id }),
-        Effect.mapError(
-          (cause) =>
-            new DeviceOperationError({ operation: "boot", reason: "invalid_payload", cause }),
-        ),
-        Effect.flatMap((request) =>
-          hubJson(ready, request, HubActionResult, "attach stream", BOOT_TIMEOUT),
-        ),
-      );
-    }
+    if (device.platform === "ios") yield* attachSimulator(ready, device.id);
     return result.serial ?? result.id ?? device.id;
   });
 
@@ -988,19 +1000,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         Effect.ensuring(publish((current) => ({ ...current, bootingDevices: others(current) }))),
       );
     } else if (device.platform === "ios" && device.booted) {
-      // A simulator booted outside T3 has no helper attached yet.
-      yield* HttpClientRequest.post(
-        `${ready.hub.origin}${vendorPrefix("ios")}/grid/api/start`,
-      ).pipe(
-        HttpClientRequest.bodyJson({ udid: device.id }),
-        Effect.mapError(
-          (cause) =>
-            new DeviceOperationError({ operation: "open", reason: "invalid_payload", cause }),
-        ),
-        Effect.flatMap((request) =>
-          hubJson(ready, request, HubActionResult, "attach stream", BOOT_TIMEOUT),
-        ),
-      );
+      yield* attachSimulator(ready, device.id);
     }
     if (hosts.get(host.id) !== host)
       return yield* new DeviceHostUnavailableError({
@@ -1118,17 +1118,19 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           (input.deviceId === undefined || isSessionOf(state, session, input.deviceId)),
       );
       if (closing.length === 0) return;
-      yield* publish((current) => ({
-        ...current,
-        sessions: current.sessions.filter((session) => !closing.includes(session)),
-      }));
       if (input.shutdown) {
-        yield* Effect.forEach(
+        // shutdownDevice removes every viewer once the device is off. Keep each session
+        // until then so a failed power-off can be tried again from the same panel.
+        return yield* Effect.forEach(
           closing,
           (session) => shutdownDevice(session.hostId, session.deviceId, session.platform),
           { discard: true },
         );
       }
+      yield* publish((current) => ({
+        ...current,
+        sessions: current.sessions.filter((session) => !closing.includes(session)),
+      }));
     },
   );
 

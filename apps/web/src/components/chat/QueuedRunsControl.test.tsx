@@ -252,7 +252,15 @@ it.each(holds)("offers the correct queue action and notice for %s", async (reaso
       (button) => button.textContent?.trim() === (isHeld ? "Send queued messages" : "Send now"),
     );
     expect(action).toBeDefined();
-    await act(async () => action!.click());
+    const editor = host.appendChild(document.createElement("textarea"));
+    editor.focus();
+    await act(async () => {
+      // Apply the pointer's default focus action which jsdom skips.
+      if (action!.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, cancelable: true })))
+        action!.focus();
+      action!.click();
+    });
+    expect(document.activeElement).toBe(editor);
     if (isHeld) {
       expect(state.resume).toHaveBeenCalledWith({
         environmentId: "environment:test",
@@ -468,6 +476,29 @@ describe("QueuedRunsControl attachments and edit mode", () => {
     expect(html.match(/<li\b/g)).toHaveLength(1);
     expect(html).toContain("My queued text");
     expect(html).not.toContain("Saving queued message");
+  });
+
+  it.each([
+    { from: "Queued with a screenshot", changed: false },
+    { from: "What it said when the edit began", changed: true },
+    // While it is saved, the words that arrive are one's own.
+    { from: null, changed: false },
+  ])("says that another device changed the message being edited: $changed", ({ from, changed }) => {
+    state.projection = { projection: { messages: [] } };
+    state.workflow = workflowWithAttachment();
+    const html = renderToStaticMarkup(
+      <QueuedRunsControl
+        environmentId={"environment:test" as never}
+        optimisticMessages={[]}
+        threadId={"thread:test" as never}
+        editingRunId={"run:queued" as never}
+        editingFromText={from}
+        onEditQueuedRun={() => undefined}
+        onCancelEdit={() => undefined}
+        onImageExpand={() => undefined}
+      />,
+    );
+    expect(html.includes("Changed on another device")).toBe(changed);
   });
 
   it("keeps the original queued message visible while editing", () => {

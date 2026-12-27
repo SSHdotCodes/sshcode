@@ -1862,22 +1862,24 @@ it.live.skipIf(windowsHost)("keeps the Mac app's own Electron mark out of editor
     vi.stubEnv("HOME", "/users/me");
     vi.stubEnv("PATH", binDir);
     yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
-    const written = yield* fileSystem.watch(binDir).pipe(
-      Stream.filterEffect(() => fileSystem.exists(seen)),
-      Stream.runHead,
-      Effect.forkScoped({ startImmediately: true }),
+    // Wait for the real recording process, even on a system with no watches left.
+    const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const started = yield* Deferred.make<ChildProcessSpawner.ChildProcessHandle>();
+    const spawner = ChildProcessSpawner.make((command) =>
+      realSpawner.spawn(command).pipe(Effect.tap((child) => Deferred.succeed(started, child))),
     );
     yield* Effect.gen(function* () {
       const launcher = yield* ExternalLauncher.ExternalLauncher;
       yield* launcher.launchEditor({ editor: "zed", cwd: binDir });
     }).pipe(
       Effect.provide(ExternalLauncher.layer),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       Effect.provideService(HostProcess.Platform, "linux"),
       Effect.provide(
         ConfigProvider.layer(ConfigProvider.fromEnv({ env: { PATH: binDir, HOME: binDir } })),
       ),
     );
-    yield* Fiber.join(written);
+    assert.equal(yield* (yield* Deferred.await(started)).exitCode, 0);
     assert.equal(yield* fileSystem.readFileString(seen), "mark= home=/users/me");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

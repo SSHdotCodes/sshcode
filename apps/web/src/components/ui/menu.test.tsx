@@ -44,7 +44,6 @@ describe("Menu navigation lifecycle", () => {
   });
 
   it("closes when the app navigates programmatically", async () => {
-    const trigger = container.querySelector<HTMLButtonElement>('[data-slot="menu-trigger"]')!;
     expect(document.querySelector('[role="menu"]')).not.toBeNull();
 
     await act(() => closeOpenMenus());

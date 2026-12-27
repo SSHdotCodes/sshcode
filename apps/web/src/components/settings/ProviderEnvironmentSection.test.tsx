@@ -158,6 +158,31 @@ it("asks before a saved value is erased, and only then", async () => {
   expect(save).toHaveBeenLastCalledWith([]);
 });
 
+it("keeps what was saved elsewhere while it asked whether to remove a value", async () => {
+  const saved = (name: string) => ({ name, value: "", sensitive: true, valueRedacted: true });
+  await serverHas([saved("OLD_KEY")]);
+  let answer!: (remove: boolean) => void;
+  confirm.mockReset().mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  await act(() =>
+    host
+      .querySelector<HTMLButtonElement>('button[aria-label="Remove environment variable OLD_KEY"]')!
+      .click(),
+  );
+  // Another window saves; its provider is what this save has to start from.
+  const saveNow = vi.fn();
+  await act(() =>
+    root.render(
+      <ProviderEnvironmentSection
+        environment={[saved("OLD_KEY"), saved("FROM_ELSEWHERE")]}
+        onChange={saveNow}
+      />,
+    ),
+  );
+  await act(async () => answer(true));
+  expect(save).not.toHaveBeenCalled();
+  expect(saveNow).toHaveBeenCalledExactlyOnceWith([saved("FROM_ELSEWHERE")]);
+});
+
 it("does not save a second variable under a name that is taken, which would erase its key", async () => {
   await serverHas([stored]);
   await add();

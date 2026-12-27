@@ -36,6 +36,7 @@ import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import { RecentEnvironmentDescriptors } from "../environment/descriptor.ts";
 import * as Persistence from "../platform/persistence.ts";
 import * as RpcHttp from "../rpc/http.ts";
+import { WEB_CONNECTION_TIMINGS } from "./timings.ts";
 import { NetworkTiming, RequestProgress } from "./networkTiming.ts";
 import * as RpcSession from "../rpc/session.ts";
 import { connectOverRoutes, type EnvironmentConnectionLease, type RouteCheck } from "./driver.ts";
@@ -403,7 +404,13 @@ describe("connectOverRoutes", () => {
   it.effect.each([
     { client: "phone", hedge: 1_200, timeout: 30_000 },
     { client: "desktop", hedge: 1_500, timeout: 15_000 },
-  ])("reaches the relay when both direct dials stall on $client", ({ hedge, timeout }) =>
+    {
+      client: "web and desktop defaults",
+      hedge: WEB_CONNECTION_TIMINGS.routeFallbackDelayMs,
+      timeout: 15_000,
+      budgetMs: 1_000,
+    },
+  ])("reaches the relay when both direct dials stall on $client", ({ hedge, timeout, budgetMs }) =>
     Effect.gen(function* () {
       const relay = {
         target: new RelayConnectionTarget({
@@ -446,7 +453,9 @@ describe("connectOverRoutes", () => {
       );
       yield* Deferred.await(started);
       yield* TestClock.adjust(timeout + 150);
-      expect(yield* Fiber.join(connection)).toBe(2 * hedge + 150);
+      const elapsed = yield* Fiber.join(connection);
+      expect(elapsed).toBe(2 * hedge + 150);
+      expect(elapsed).toBeLessThan(budgetMs ?? timeout);
       expect(attempts).toEqual([
         ["lan", 0],
         ["tailnet", hedge],

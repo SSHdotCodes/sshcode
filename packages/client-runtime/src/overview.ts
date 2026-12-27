@@ -6,6 +6,7 @@ import {
 } from "@t3tools/shared/serverSettings";
 import { accountStandingForModel, pickAccountForNewSession } from "@t3tools/shared/accountBalance";
 import {
+  activeProviderFailure,
   DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
   isOverviewThreadId,
   OVERVIEW_THREAD_ID_PREFIX,
@@ -130,8 +131,12 @@ export function overviewAskModel(
   const limitedProvider = signedIn.find((provider) => quota(provider) !== null);
   const limited = limitedProvider ? quota(limitedProvider) : null;
   if (limited?.outOfCredit) return { unavailable: "Asking is paused: Claude is out of credit." };
-  if (limited) {
-    const resetAt = limitedProvider?.recentFailure?.resetAt;
+  if (limited && limitedProvider) {
+    const resetAt = activeProviderFailure(
+      limitedProvider,
+      now,
+      OVERVIEW_MODEL_SELECTION.model,
+    )?.resetAt;
     return {
       unavailable: resetAt
         ? `Asking is paused until ${formatProviderResetTime(resetAt, now)}: Claude is at its usage limit.`
@@ -157,7 +162,9 @@ export function overviewFailure(
   if (thread.providerRetryAt !== undefined)
     return `No answer yet. ${why}. Trying again on its own.`;
   const reset =
-    thread.lastErrorClass === "usage_limit" && thread.usageLimitResetAt
+    thread.lastErrorClass === "usage_limit" &&
+    thread.usageLimitResetAt &&
+    Date.parse(thread.usageLimitResetAt) > now
       ? ` Try again after ${formatProviderResetTime(thread.usageLimitResetAt, now)}.`
       : "";
   return `Couldn't answer. ${why}.${reset}`;

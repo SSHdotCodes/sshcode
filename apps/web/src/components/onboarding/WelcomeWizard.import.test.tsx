@@ -4,6 +4,7 @@ import {
   AuthOrchestrationReadScope,
   EnvironmentId,
   ProjectId,
+  projectFolderFailureMessage,
   type AgentSessionProjectCandidate,
   type AuthEnvironmentScope,
   type AuthSessionState,
@@ -31,11 +32,13 @@ const state = vi.hoisted(() => ({
   /** A second computer, whose projects are still being looked for while this is null. */
   second: undefined as Atom.Writable<AgentSessionProjectCandidate[] | null> | undefined,
   hideNames: false,
+  scanError: null as string | null,
   createProject: vi.fn(),
   importThreads: vi.fn(),
   refreshProviders: vi.fn(),
   connectPairing: vi.fn(),
   completeOnboarding: vi.fn(),
+  toast: vi.fn(),
   onDone: vi.fn(),
   scan: vi.fn(),
   refreshScan: vi.fn(),
@@ -121,7 +124,7 @@ vi.mock("../../onboarding/useProjectScans", async () => {
           environmentId,
           data: candidates && { candidates, truncated: false },
           isPending: candidates === null,
-          error: null,
+          error: state.scanError,
           refresh: state.refreshScan,
         };
       });
@@ -170,7 +173,9 @@ vi.mock("../ui/collapsible", () => ({
   CollapsiblePanel: "div",
   CollapsibleTrigger: "button",
 }));
-vi.mock("../ui/toast", () => ({ toastManager: { add: vi.fn(), close: vi.fn(), update: vi.fn() } }));
+vi.mock("../ui/toast", () => ({
+  toastManager: { add: state.toast, close: vi.fn(), update: vi.fn() },
+}));
 
 import { WelcomeWizard } from "./WelcomeWizard";
 
@@ -258,9 +263,14 @@ async function mountImport(remote = false) {
 
 beforeEach(() => {
   state.hideNames = false;
+  state.scanError = null;
   state.second = undefined;
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  vi.stubGlobal("document", { activeElement: null, body: {}, getElementById: () => null });
+  vi.stubGlobal("window", new EventTarget());
+  vi.stubGlobal(
+    "document",
+    Object.assign(new EventTarget(), { activeElement: null, body: {}, getElementById: () => null }),
+  );
   state.registry = AtomRegistry.make();
   for (const id of [primaryId, remoteId, EnvironmentId.make("second")]) {
     state.sessions.set(
@@ -284,6 +294,7 @@ beforeEach(() => {
   state.connectPairing.mockReset().mockResolvedValue(AsyncResult.success(remoteId));
   state.completeOnboarding.mockReset().mockResolvedValue(undefined);
   state.onDone.mockReset();
+  state.toast.mockReset();
   state.scan.mockReset();
   state.refreshScan.mockReset();
 });
@@ -426,6 +437,87 @@ it("stays open and says why when none of the projects could be added", async () 
   await click("Import 2 projects");
   expect(state.onDone).toHaveBeenCalledOnce();
   expect(text(renderer!.root)).not.toContain("Could not add the projects.");
+});
+
+it.each([true, false])("respects privacy in a failed project scan (hidden: %s)", async (hidden) => {
+  state.hideNames = hidden;
+  state.scanError = "Cannot read /projects/private.";
+  await mountImport();
+  expect(text(renderer!.root)).toContain("Could not check projects.");
+  expect(text(renderer!.root).includes(state.scanError)).toBe(!hidden);
+  await click("Try again");
+  expect(state.refreshScan).toHaveBeenCalledOnce();
+});
+
+it("keeps an unreadable project folder hidden in the error too", async () => {
+  state.hideNames = true;
+  state.createProject.mockImplementation(async ({ input }: CreateProjectInput) =>
+    AsyncResult.failure(
+      Cause.fail(
+        new Error(projectFolderFailureMessage("workspace_root_stat_failed", input.workspaceRoot)),
+      ),
+    ),
+  );
+  await mountImport();
+  await click("Import 2 projects");
+  expect(text(renderer!.root)).toContain("Could not add the projects.");
+  expect(text(renderer!.root)).not.toContain("/projects/");
+  expect(state.onDone).not.toHaveBeenCalled();
+});
+
+it("lets the user fix one unreadable folder and retry without importing the others twice", async () => {
+  const failure = projectFolderFailureMessage("workspace_root_stat_failed", "/projects/first");
+  state.createProject.mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error(failure))));
+  await mountImport();
+  await click("Import 2 projects");
+  expect(state.onDone).not.toHaveBeenCalled();
+  expect(text(renderer!.root)).toContain("Could not add 1 of 2 projects.");
+  expect(text(renderer!.root)).toContain(failure);
+  expect(state.importThreads).toHaveBeenCalledOnce();
+
+  await click("Import 2 projects");
+  expect(state.createProject.mock.calls.map(([request]) => request.input.workspaceRoot)).toEqual([
+    "/projects/first",
+    "/projects/second",
+    "/projects/first",
+  ]);
+  expect(state.importThreads).toHaveBeenCalledTimes(2);
+  expect(state.toast).toHaveBeenCalledWith({ type: "success", title: "Imported 2 chats" });
+  expect(state.onDone).toHaveBeenCalledExactlyOnceWith({
+    environmentId: primaryId,
+    projectId: state.createProject.mock.calls[2]![0].input.projectId,
+  });
+});
+
+it("can open the projects already added when the rest could not be added", async () => {
+  state.hideNames = true;
+  state.createProject.mockResolvedValueOnce(
+    AsyncResult.failure(Cause.fail(new Error("Cannot open /projects/first."))),
+  );
+  await mountImport();
+  await click("Import 2 projects");
+  expect(text(renderer!.root)).not.toContain("/projects/");
+  expect(text(renderer!.root)).toContain("Could not add 1 of 2 projects.");
+  await click("Continue with added projects");
+  expect(state.importThreads).toHaveBeenCalledOnce();
+  expect(state.toast).toHaveBeenCalledWith({ type: "success", title: "Imported 1 chat" });
+  expect(state.onDone).toHaveBeenCalledExactlyOnceWith({
+    environmentId: primaryId,
+    projectId: state.createProject.mock.calls[1]![0].input.projectId,
+  });
+});
+
+it("reuses the original request when a project creation reply never arrived", async () => {
+  state.createProject.mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()));
+  await mountImport();
+  await click("Import 2 projects");
+  expect(state.onDone).not.toHaveBeenCalled();
+  expect(text(renderer!.root)).toContain("The computer did not answer.");
+  await click("Import 2 projects");
+  expect(state.createProject).toHaveBeenCalledTimes(3);
+  expect(state.createProject.mock.calls[2]).toEqual(state.createProject.mock.calls[0]);
+  expect(state.importThreads).toHaveBeenCalledTimes(2);
+  expect(state.onDone).toHaveBeenCalledOnce();
 });
 
 it("ticks the active projects of a computer that answers after something was unticked", async () => {

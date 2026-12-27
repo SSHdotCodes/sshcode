@@ -82,6 +82,7 @@ export const VcsProcessExitFailureKind = Schema.Literals([
 export type VcsProcessExitFailureKind = typeof VcsProcessExitFailureKind.Type;
 
 export interface VcsProcessExitFailure {
+  readonly unanswered?: boolean;
   readonly exitCode: number;
   readonly stderr: string;
   readonly stderrTruncated: boolean;
@@ -121,6 +122,8 @@ export class VcsProcessExitError extends Schema.TaggedError<VcsProcessExitError>
     failureKind: Schema.optional(VcsProcessExitFailureKind),
     /** Process-boundary hint for a recognized transient failure; absence is not retryable. */
     retryable: Schema.optional(Schema.Boolean),
+    /** A code host did not answer the CLI. Never retain the raw command output. */
+    unanswered: Schema.optional(Schema.Boolean),
     stderrLength: Schema.optional(NonNegativeInt),
     stderrTruncated: Schema.optional(Schema.Boolean),
   },
@@ -154,6 +157,7 @@ export class VcsProcessExitError extends Schema.TaggedError<VcsProcessExitError>
       detail,
       failureKind,
       ...(retryable === true ? { retryable: true } : {}),
+      ...(error.unanswered ? { unanswered: true } : {}),
       stderrLength: error.stderr.length,
       stderrTruncated: error.stderrTruncated,
     });

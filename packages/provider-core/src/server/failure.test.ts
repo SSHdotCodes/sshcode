@@ -14,6 +14,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
 import {
+  acpRequestErrorMessage,
   knownProviderFailureMessage,
   isModelGoneFailure,
   isProviderBusyMessage,
@@ -22,6 +23,7 @@ import {
   MAX_PROVIDER_FAILURE_CODE_LENGTH,
   MAX_PROVIDER_FAILURE_MESSAGE_LENGTH,
   ContextHandoffBudgetError,
+  providerFailureReport,
   providerFailureRootCause,
   UNREADABLE_OUTPUT,
 } from "./failure.ts";
@@ -100,6 +102,28 @@ it.each([
     "provider_error",
     false,
   ],
+  // MiniMax's words.
+  [
+    "400 context window exceeds limit (2013)",
+    null,
+    "This conversation exceeds the model’s context limit, so shorten it or choose a model with a larger context window.",
+    "provider_error",
+    false,
+  ],
+  ...[
+    "Model declined the request (stop_reason: refusal; category: cyber): Flagged.",
+    "400 input new_sensitive (1026)",
+    '400: {"message":"Input data may contain inappropriate content.","code":"data_inspection_failed"}',
+  ].map(
+    (message) =>
+      [
+        message,
+        null,
+        "The provider flagged this request under its usage policy, so change it before you try again.",
+        "provider_error",
+        false,
+      ] as const,
+  ),
   [
     "failed to write the session: No space left on device (os error 28)",
     "other",
@@ -187,6 +211,66 @@ it.each([
   else assert.isTrue(failure.summary?.startsWith(start), failure.summary);
 });
 
+it.each([
+  [
+    "Internal error: Model stream ended without a finish reason.",
+    undefined,
+    "Model stream ended without a finish reason.",
+  ],
+  ["Internal error", { base_resp: { status_code: 1004, status_msg: "login fail" } }, "login fail"],
+  ["Internal error", { detail: "The session is busy" }, "The session is busy"],
+  ["Internal error", { reason: "queue_paused", retry: false }, "Internal error: queue_paused"],
+  ["Internal error", {}, "Internal error"],
+  ["Internal error", undefined, "Internal error"],
+])("keeps the reason of an ACP error %s %j", (errorMessage, data, expected) => {
+  assert.equal(acpRequestErrorMessage({ errorMessage, data }), expected);
+});
+
+it("does not point to error details that hold no reason", () => {
+  const failure = makeProviderFailure({
+    message: "Internal error",
+    code: "-32603",
+    class: "provider_error",
+  });
+  assert.equal(
+    failure.summary,
+    "The agent’s program failed and gave no reason. Try again; if it fails the same way, use another model or provider.",
+  );
+});
+
+it.each([
+  [
+    { message: "401 login fail: auth info not found (1004)" },
+    "401 login fail: auth info not found (1004)\nSigned out. Sign in again. Until then this model fails here, follow-ups too: switch the subagent's model or use another provider.",
+  ],
+  [
+    { message: "Invalid API key provided", code: "401" },
+    "Invalid API key provided\nAPI key refused. Replace it. Until then this model fails here, follow-ups too: switch the subagent's model or use another provider.",
+  ],
+  [
+    { message: "402 insufficient balance (1008)" },
+    "402 insufficient balance (1008)\nBudget exhausted. Add credits or raise the spending limit. Until then this model fails here, follow-ups too: switch the subagent's model or use another provider.",
+  ],
+  [
+    { message: "This model is not supported with your current subscription.", code: "403" },
+    "This model is not supported with your current subscription.\nModel not in plan. Change model or subscription.",
+  ],
+  [
+    { message: "429 usage limit reached, resets at 2026-12-27 15:00 UTC" },
+    "429 usage limit reached, resets at 2026-12-27 15:00 UTC\nThe limit ends at 2026-12-27T15:00:00.000Z. Use another provider until then.",
+  ],
+  [
+    { message: "429 Too many requests" },
+    "429 Too many requests\nThe provider’s rate limit was reached, so wait before you try again.",
+  ],
+  [{ message: "The queue is paused." }, "The queue is paused."],
+])("tells a lead what went wrong and what to do: %o", (input, expected) => {
+  assert.equal(
+    providerFailureReport(makeProviderFailure({ class: "provider_error", ...input })),
+    expected,
+  );
+});
+
 it("does not show a mistake in the code by its variables", () => {
   const failure = makeProviderFailure({
     message: "Cannot read properties of undefined (reading 'id')",
@@ -226,6 +310,10 @@ it.each([
   ["401", "Unauthorized", "authentication_error"],
   ["invalid_api_key", "Invalid API key", "authentication_error"],
   ["auth_required", "Not authenticated. Please login.", "authentication_error"],
+  // Tencent's and MiniMax's words for a key they do not know.
+  ["provider", "auth info not found", "authentication_error"],
+  ["provider", "login fail: Please carry the API secret key (1004)", "authentication_error"],
+  ["-32603", "upstream error: 401 login refused", "authentication_error"],
   ["provider", "You are logged out", "authentication_error"],
   // Claude Code's text when its login is gone; its result carries no status code.
   [
@@ -572,6 +660,23 @@ it.each([
   assert.equal(knownProviderFailureMessage(cause), expected);
 });
 
+it.each([
+  ["Codex exited unexpectedly with code 101.", "Try again to go on."],
+  ["Claude was killed by signal SIGKILL.", "Try again to go on."],
+  ["Step Code process exited unexpectedly.", "Try again to go on."],
+  ["Muse stopped sending responses.", "Try again to go on."],
+  ["Codex stopped unexpectedly (out of memory).", "Try again to go on."],
+  ["Codex stopped unexpectedly (sign-in expired).", "Sign in again, then try again."],
+  ["Claude gave up after repeated API errors.", "Try again to go on."],
+  ["Claude stopped: the model returned an error.", "Try again to go on."],
+])("says what to do after a program ended or gave up: %s", (message, step) => {
+  const failure = makeProviderFailure({ class: "transport_error", message });
+  assert.equal(failure.message, message);
+  assert.equal(failure.summary, `${message} ${step}`);
+  // A lead reads the same once, not the sentence twice.
+  assert.equal(providerFailureReport(failure), `${message} ${step}`);
+});
+
 it.each(["AcpProtocolParseError", "CodexAppServerProtocolParseError"])(
   "says that the program sent something unreadable: %s",
   (_tag) => {
@@ -774,6 +879,28 @@ it("titles a busy provider apart from a usage limit", () => {
   assert.equal(item("Too many requests", "429").title, "Usage limit reached");
   assert.isTrue(isProviderBusyMessage("status: RESOURCE_EXHAUSTED"));
   assert.isFalse(isProviderBusyMessage("Weekly limit reached, try again later"));
+});
+
+it("points to the folder when env cannot enter it to start the agent", () => {
+  const opening = (stderr: string) =>
+    makeProviderFailure({
+      cause: {
+        _tag: "ProviderAdapterOpenSessionError",
+        cause: { _tag: "AcpProcessExitedError", code: 125, stderr },
+      },
+    });
+  for (const reason of [
+    "Permission denied",
+    "Operation not permitted",
+    "No such file or directory",
+  ]) {
+    const failure = opening(`env: cannot change directory to '~/Desktop/Café Desk': ${reason}\n`);
+    assert.equal(
+      failure.message,
+      "The agent could not open the project folder. Check that it exists and SSHCode can access it, then try again.",
+    );
+  }
+  assert.include(opening("another launch error").message, "code 125");
 });
 
 it("names the ACP process exit and failure stage without exposing its output", () => {
@@ -1202,4 +1329,60 @@ it("says that OpenCode stopped while starting, without what it printed", () => {
   });
   assert.include(failure.message, "OpenCode stopped");
   assert.notInclude(failure.message, "secret");
+});
+
+it.each([
+  ["httpConnectionFailed", "Reconnecting... waiting for network"],
+  ["-32603", "Internal error: Connection error."],
+  ["-32603", "Connection error (ConnectError)."],
+  ["-32603", "APIConnectionError: Could not connect to the server."],
+  ["-32603", "Network unreachable — waiting for connectivity"],
+  ["other", "Post request failed: dial tcp: lookup provider.example: i/o timeout"],
+  ["other", "Failed to connect to provider.example port 443"],
+  ["NETWORK_ERROR", "Request failed"],
+  ["APIError", "Connection lost"],
+  [null, "temporary network failure"],
+  ["ERR_INTERNET_DISCONNECTED", "Request failed"],
+  ["UND_ERR_CONNECT_TIMEOUT", "Connect Timeout Error"],
+  ["other", "TypeError: Failed to fetch"],
+  ["other", "Unable to connect. Check your internet connection."],
+  ["other", "Network request failed"],
+  ["other", "WebSocket connection failed: DNS lookup failed"],
+])("recognizes a provider that cannot reach the internet (%s, %s)", (code, message) => {
+  const failure = makeProviderFailure({ class: "provider_error", code, message, retryable: false });
+  assert.equal(failure.class, "transport_error");
+  assert.isTrue(failure.retryable);
+});
+
+it.each(["ProviderAdapterEventStreamError", "ProviderAdapterTurnStartError"])(
+  "keeps a system network error inside %s without exposing the cause",
+  (_tag) => {
+    const failure = makeProviderFailure({
+      cause: {
+        _tag,
+        cause: new Error("private details", {
+          cause: Object.assign(new Error("private endpoint"), { code: "EAI_AGAIN" }),
+        }),
+      },
+    });
+    assert.equal(failure.class, "transport_error");
+    assert.isTrue(failure.retryable);
+    assert.notInclude(failure.message, "private");
+  },
+);
+
+it.each([
+  "Unknown model",
+  "Model not found",
+  "content_filter",
+  "request refused",
+  "HTTP 401",
+  "HTTP 429",
+])("a rejection still wins over a reported disconnect (%s)", (reason) => {
+  const failure = makeProviderFailure({
+    class: "provider_error",
+    message: reason + ": fetch failed",
+    retryable: true,
+  });
+  assert.isFalse(failure.retryable);
 });

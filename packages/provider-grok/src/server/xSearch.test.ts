@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as TestClock from "effect/testing/TestClock";
 import * as Path from "effect/Path";
+import * as AcpErrors from "effect-acp/errors";
 import { describe, expect } from "vite-plus/test";
 
 import {
@@ -14,11 +15,27 @@ import {
   grokSessionsDirectory,
   grokXSearchAnswer,
   grokXSearchEnvironment,
+  grokXSearchFailure,
   grokXSearchPrompt,
   grokXSearchPermission,
 } from "./xSearch.ts";
 
 describe("grok X search", () => {
+  it.each([
+    [
+      "bwrap: No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces.",
+      "Grok's strict sandbox does not work on this computer: bubblewrap may not create a namespace.",
+    ],
+    [
+      "error: unexpected argument '--sandbox' found",
+      "This version of Grok is too old, so update it in Settings › Providers.",
+    ],
+    ["thread 'main' panicked", "The Grok search process exited with code 1. Try once more."],
+  ])("says why the search process ended: %s", (stderr, detail) => {
+    const cause = new AcpErrors.AcpProcessExitedError({ code: 1, stderr });
+    expect(grokXSearchFailure(cause).detail).toBe(detail);
+  });
+
   it("asks for posts only and marks post text as data", () => {
     const prompt = grokXSearchPrompt("from:xai grok 5");
     expect(prompt).toContain("Request: from:xai grok 5");
@@ -211,6 +228,66 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         yield* grok.attempt;
         expect(yield* grok.launches).toBe(3);
       }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("runs the searches of one turn side by side once the account has answered", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const running = path.join(root, "running");
+      yield* fs.makeDirectory(running);
+      const grokHome = path.join(root, "grok-home");
+      yield* fs.makeDirectory(grokHome);
+      const search = yield* makeGrokXSearch({
+        grokSettings: {
+          // Answers a "together" search only while five others run.
+          binaryPath: writeFakeCli({
+            directory: path.join(root, "bin"),
+            name: "grok",
+            env: { RUNNING: running },
+            source: `
+import { readdirSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const send = (message) => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
+const answer = (id, text) => {
+  send({ method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+  send({ id, result: { stopReason: "end_turn" } });
+};
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === "initialize")
+    send({ id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [{ id: "cached_token", name: "Saved" }] } });
+  else if (method === "session/new") send({ id, result: { sessionId: "s" } });
+  else if (method === "session/prompt") {
+    if (!params.prompt[0].text.includes("Request: together")) return answer(id, "NO_MATCHES");
+    writeFileSync(process.env.RUNNING + "/" + process.pid, "");
+    const until = Date.now() + 10_000;
+    const look = () => {
+      if (readdirSync(process.env.RUNNING).length >= 6) return answer(id, "NO_MATCHES");
+      if (Date.now() > until) return answer(id, "SEARCH_FAILED");
+      setTimeout(look, 20);
+    };
+    look();
+  } else if (id !== undefined) send({ id, result: {} });
+});`,
+          }),
+          enabled: true,
+          homePath: "",
+          shareMainFolder: false,
+          customModels: [],
+        },
+        environment: { PATH: (yield* HostProcess.Environment).PATH, GROK_HOME: grokHome },
+        homeDirectory: root,
+        cwd: path.join(root, "search"),
+        usageLimits: Effect.succeed({ checkedAt: "2026-12-01T00:00:00Z", windows: [] }),
+      });
+      yield* search("alone");
+      const answers = yield* Effect.forEach(Array.from({ length: 6 }), () => search("together"), {
+        concurrency: "unbounded",
+      });
+      expect(answers).toEqual(Array(6).fill("No matching posts on X."));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 

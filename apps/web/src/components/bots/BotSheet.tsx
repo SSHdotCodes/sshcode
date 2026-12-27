@@ -107,6 +107,8 @@ function BotSheet({ environmentId, bot }: { environmentId: EnvironmentId; bot: B
 
   const save = async () => {
     if (!canSave || draft.target === null) return;
+    // Cancel can be followed by another edit of the very same bot.
+    const request = useBotSheetRequest.getState().request;
     setSaving(true);
     const personality = draft.personality.trim();
     if (bot === null) {
@@ -123,7 +125,7 @@ function BotSheet({ environmentId, bot }: { environmentId: EnvironmentId; bot: B
         "Couldn't create the bot",
       );
       setSaving(false);
-      if (!created.ok) return;
+      if (!created.ok || useBotSheetRequest.getState().request !== request) return;
       closeBotSheet();
       const threadId = created.result.bot?.threadId;
       if (threadId) {
@@ -134,21 +136,26 @@ function BotSheet({ environmentId, bot }: { environmentId: EnvironmentId; bot: B
       }
       return;
     }
+    const permissions = Object.fromEntries(
+      BOT_PERMISSION_ROWS.filter(
+        ({ key }) => draft.permissions[key] !== opened.permissions[key],
+      ).map(({ key }) => [key, draft.permissions[key]]),
+    );
     const updated = await runBotCommand(
       environmentId,
       {
         type: "update",
         botId: bot.id,
-        ...(name !== bot.name ? { name } : {}),
-        ...(draft.color !== botColor(bot.color) ? { color: draft.color } : {}),
+        ...(name !== opened.name ? { name } : {}),
+        ...(draft.color !== opened.color ? { color: draft.color } : {}),
         ...(draft.target !== opened.target ? { target: draft.target } : {}),
-        ...(personality !== (bot.personality ?? "") ? { personality } : {}),
-        permissions: draft.permissions,
+        ...(personality !== opened.personality ? { personality } : {}),
+        permissions,
       },
       "Couldn't save the bot",
     );
     setSaving(false);
-    if (updated.ok) closeBotSheet();
+    if (updated.ok && useBotSheetRequest.getState().request === request) closeBotSheet();
   };
 
   return (
@@ -172,6 +179,7 @@ function BotSheet({ environmentId, bot }: { environmentId: EnvironmentId; bot: B
                   role="radio"
                   aria-checked={draft.color === color}
                   aria-label={color}
+                  disabled={saving}
                   onClick={() => update({ color })}
                   className={cn(
                     "flex size-7 cursor-pointer items-center justify-center rounded-full border border-transparent outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
@@ -191,11 +199,17 @@ function BotSheet({ environmentId, bot }: { environmentId: EnvironmentId; bot: B
             <Input
               id={`${id}-name`}
               value={draft.name}
+              disabled={saving}
               maxLength={BOT_NAME_MAX}
               autoComplete="off"
               onChange={(event) => update({ name: event.target.value })}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.nativeEvent.isComposing) void save();
+                if (
+                  event.key === "Enter" &&
+                  !event.nativeEvent.isComposing &&
+                  event.keyCode !== 229
+                )
+                  void save();
               }}
             />
           </div>
@@ -218,6 +232,7 @@ function BotSheet({ environmentId, bot }: { environmentId: EnvironmentId; bot: B
             <Textarea
               id={`${id}-personality`}
               value={draft.personality}
+              disabled={saving}
               maxLength={BOT_PERSONALITY_MAX}
               placeholder={BOT_PERSONALITY_PLACEHOLDER}
               rows={2}
@@ -227,7 +242,7 @@ function BotSheet({ environmentId, bot }: { environmentId: EnvironmentId; bot: B
           <BotPermissionSwitches
             permissions={draft.permissions}
             disabled={saving}
-            onChange={(permissions) => update({ permissions })}
+            onChange={(changes) => update({ permissions: { ...draft.permissions, ...changes } })}
           />
         </DialogPanel>
         <DialogFooter>
@@ -247,7 +262,7 @@ function BotSheet({ environmentId, bot }: { environmentId: EnvironmentId; bot: B
 export function BotPermissionSwitches(props: {
   readonly permissions: BotPermissions;
   readonly disabled?: boolean;
-  readonly onChange: (permissions: BotPermissions) => void;
+  readonly onChange: (changes: Partial<BotPermissions>) => void;
 }) {
   const id = useId();
   return (
@@ -263,9 +278,7 @@ export function BotPermissionSwitches(props: {
             className="mt-0.5"
             checked={props.permissions[row.key]}
             disabled={props.disabled ?? false}
-            onCheckedChange={(checked) =>
-              props.onChange({ ...props.permissions, [row.key]: Boolean(checked) })
-            }
+            onCheckedChange={(checked) => props.onChange({ [row.key]: Boolean(checked) })}
           />
         </div>
       ))}

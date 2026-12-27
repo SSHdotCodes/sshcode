@@ -230,6 +230,8 @@ import { markLoad } from "@t3tools/client-runtime/load-marks";
 export interface ThreadDetailScreenProps {
   readonly pendingAccountMoveNotice?: React.ReactNode;
   readonly usageContext?: import("./ThreadUsageRows").ThreadUsageContext | null;
+  /** The accounts this chat has a conversation on, the latest first (`chatAccounts`). */
+  readonly usedInstanceIds?: ReadonlyArray<string> | undefined;
   readonly worktreeSetup?: WorktreeSetupCardProps | null;
   readonly setupWorkingStartedAt?: string | null;
   readonly canOperateThread: boolean;
@@ -2067,6 +2069,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                         }
                         canOperateThread={props.canOperateThread && !rewinding}
                         reportedModelSelection={reportedModelSelection}
+                        usedInstanceIds={props.usedInstanceIds}
                         reportedContext={
                           props.selectedThread.source.activeProviderThreadId
                             ? props.usageContext

@@ -27,6 +27,10 @@ import * as TestClock from "effect/testing/TestClock";
 import * as Statement from "effect/sql/Statement";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import {
+  shellDecorationChangesAfter,
+  shellDecorationCursor,
+} from "../sessionBoxes/boxNamerCache.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -136,6 +140,71 @@ const createRun = Effect.fn(function* (
   });
   return runId;
 });
+
+it.effect("restores other chats' working folders when one saved path is unreadable", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const good = yield* createThread("healthy", { worktreePath: "/work/tree" });
+    const bad = yield* createThread("unreadable");
+    yield* sql`UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.worktreePath', 42)
+      WHERE thread_id = ${bad}`;
+    assert.deepEqual(yield* projections.getThreadWorkspaces(), [
+      { id: good, projectId: ProjectId.make("project:recovery"), worktreePath: "/work/tree" },
+    ]);
+  }).pipe(Effect.provide(Layer.fresh(layerTest))),
+);
+
+it.effect.each(["succeed", "fail", "cancel"] as const)(
+  "shows a cut subagent starting until its continuation settles (%s)",
+  (outcome) =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const parent = yield* createThread("lead");
+      const threadId = yield* createThread("returning", {
+        createdBy: "agent",
+        lineage: { rootThreadId: parent, parentThreadId: parent, relationshipToParent: "subagent" },
+      });
+      const run = yield* createRun(threadId, "cancelled", { completedAt: yield* DateTime.now });
+      const effectId = `effect:restart-continuation:${run}`;
+      yield* outbox.enqueue([
+        {
+          id: effectId,
+          threadId,
+          commandId: CommandId.make("restart"),
+          request: { type: "provider-runtime.continue", sourceRunId: run },
+        },
+      ]);
+      const list = store.getShellSnapshot({ location: "active", omitIdleSubagents: "all" });
+      const pending = (yield* list).threads.find((thread) => thread.id === threadId);
+      assert.equal(pending?.activityRunStatus, "starting");
+      assert.equal(pending?.activeRunId, null);
+      assert.equal(pending?.status, "cancelled");
+
+      const workerId = "worker";
+      yield* outbox.claimNext({ workerId, leaseDurationMs: 30_000 });
+      assert.equal((yield* store.getThreadShell(threadId))?.activityRunStatus, "starting");
+      const cursor = shellDecorationCursor();
+      if (outcome === "cancel") {
+        const ids = yield* outbox.cancelUnsettled({
+          threadId,
+          effectTypes: ["provider-runtime.continue"],
+          reason: "Stopped",
+        });
+        yield* outbox.signalCancellations(ids, threadId);
+      } else if (outcome === "fail") {
+        yield* outbox.fail({ effectId, workerId, error: "No session" });
+      } else {
+        yield* outbox.succeed({ effectId, workerId });
+      }
+      // The worker can decline the restart without producing a new run event.
+      assert.include(shellDecorationChangesAfter(cursor)?.threadIds ?? [], threadId);
+      assert.isNull((yield* store.getThreadShell(threadId))?.activityRunStatus);
+      assert.isFalse((yield* list).threads.some((thread) => thread.id === threadId));
+    }).pipe(Effect.provide(Layer.fresh(layerTest))),
+);
 
 it.effect.each(["startup", "shutdown"] as const)(
   "%s cancels queued buffers and leaves durable messages eligible after a completed run",
@@ -317,6 +386,45 @@ it.effect.each(["startup", "shutdown"] as const)(
       assert.deepEqual(rows, [{ status: "stopped" }]);
       assert.deepEqual(yield* projections.getRecoveryThreadIds("runtime"), []);
     }).pipe(Effect.provide(layerRecoveryTest)),
+);
+
+it.effect("recovers only runs carrying results or consuming a current delivery in this chat", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = yield* createThread("result-recovery");
+    const taskId = NodeId.make("task:result-recovery");
+    const messageId = MessageId.make("message:current-delivery");
+    yield* createRun(threadId, "completed", {
+      delegatedCompletion: {
+        disposition: "open",
+        nextGeneration: 3,
+        delivery: { generation: 2, messageId, taskIds: [taskId] },
+      },
+    });
+    const previous = MessageId.make("message:previous-delivery");
+    yield* createRun(threadId, "completed", { ordinal: 2, userMessageId: previous });
+    yield* createRun(yield* createThread("other-lead"), "completed", {
+      delegatedCompletion: {
+        disposition: "open",
+        nextGeneration: 2,
+        delivery: { generation: 1, messageId: previous, taskIds: [] },
+      },
+    });
+    const delivery = yield* createRun(threadId, "cancelled", {
+      ordinal: 3,
+      userMessageId: messageId,
+    });
+    const carrier = yield* createRun(threadId, "completed", {
+      ordinal: 4,
+      carriedTaskIds: [taskId],
+    });
+    const selected = (recoveryRuns: "carriers" | "consumers") =>
+      projections
+        .getThreadRecords(threadId, ["runs"], { recoveryRuns })
+        .pipe(Effect.map(({ runs }) => runs.map((run) => run.id)));
+    assert.deepEqual(yield* selected("carriers"), [carrier]);
+    assert.deepEqual(yield* selected("consumers"), [delivery]);
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("selects unfinished recovery work without reading settled thread histories", () =>

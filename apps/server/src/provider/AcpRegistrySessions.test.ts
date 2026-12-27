@@ -16,6 +16,7 @@ import * as Option from "effect/Option";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as EventStore from "../orchestration-v2/EventStore.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -38,6 +39,30 @@ const stores = Layer.mergeAll(EventStore.layer, ProjectionStore.layer).pipe(
 const persistence = Layer.mergeAll(stores, EventSink.layer.pipe(Layer.provide(stores)));
 
 const makeSessions = Effect.gen(function* () {
+  const active = new Set(["chat", "background"]);
+  const changes: string[] = [];
+  const instance = {
+    driverKind: driver,
+    hasOpenSessions: Effect.sync(() => active.size > 0),
+    acpSessionManagement: {
+      listProviders: () =>
+        Effect.succeed({
+          providers: [
+            { providerId: "sample", supported: ["text"], required: false, current: null },
+          ],
+        }),
+      setProvider: () =>
+        Effect.sync(() => {
+          changes.push("set");
+        }),
+      disableProvider: () =>
+        Effect.sync(() => {
+          changes.push("disable");
+        }),
+    },
+    snapshot: { getSnapshot: Effect.succeed({ nativeSessions: { canLoad: true } }) },
+  };
+
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const sink = yield* EventSink.EventSinkV2;
   const projectionError = (threadId: ThreadId) => (cause: unknown) =>
@@ -121,7 +146,7 @@ const makeSessions = Effect.gen(function* () {
       });
       return { threadId } as never;
     }) as never;
-  return yield* AcpRegistrySessions.AcpRegistrySessions.pipe(
+  const sessions = yield* AcpRegistrySessions.AcpRegistrySessions.pipe(
     Effect.provide(
       AcpRegistrySessions.layer.pipe(
         Layer.provide(
@@ -131,14 +156,19 @@ const makeSessions = Effect.gen(function* () {
               getById: () => Effect.succeedSome({ workspaceRoot: "/workspace" } as never),
             }),
             Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
-              getInstance: () =>
-                Effect.succeed({
-                  driverKind: driver,
-                  acpSessionManagement: {},
-                  snapshot: { getSnapshot: Effect.succeed({ nativeSessions: { canLoad: true } }) },
-                } as never),
+              getInstance: () => Effect.succeed(instance as never),
             }),
-            Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+            Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+              closeInstance: () => Effect.sync(() => active.clear()),
+              closeIdleInstance: () =>
+                Effect.sync(() => {
+                  active.delete("idle");
+                }),
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([]),
+              refreshInstance: () => Effect.succeed([]),
+            }),
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               getThreadShell: (id) =>
                 projections.getThreadShell(id).pipe(Effect.mapError(projectionError(id))),
@@ -157,13 +187,46 @@ const makeSessions = Effect.gen(function* () {
       ),
     ),
   );
+  return { sessions, active, changes };
 });
+
+it.effect.each(["set", "disable"] as const)(
+  "%s keeps a running chat and a background job, then succeeds when only idle sessions remain",
+  (action) =>
+    Effect.gen(function* () {
+      const { sessions, active, changes } = yield* makeSessions;
+      const input = { instanceId, projectId, providerId: "sample" };
+      const change =
+        action === "set"
+          ? Effect.asVoid(
+              sessions.setProvider({
+                ...input,
+                apiType: "text",
+                baseUrl: "https://example.invalid",
+              }),
+            )
+          : Effect.asVoid(sessions.disableProvider(input));
+      const result = yield* Effect.result(change);
+      expect([...active]).toEqual(["chat", "background"]);
+      expect(result._tag).toBe("Failure");
+      expect(changes).toEqual([]);
+      active.delete("chat");
+      expect((yield* Effect.flip(change)).message).toMatch(/wait/i);
+      expect([...active]).toEqual(["background"]);
+      expect(changes).toEqual([]);
+      active.clear();
+      active.add("idle");
+      yield* change;
+      expect(active.size).toBe(0);
+      expect(changes).toEqual([action]);
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
 
 it.effect("imports an agent's session again after its chat was deleted", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sink = yield* EventSink.EventSinkV2;
-    const sessions = yield* makeSessions;
+    const { sessions } = yield* makeSessions;
     const open = sessions.importSession({ instanceId, projectId, sessionId: "native-1" });
     const deleteChat = (threadId: ThreadId) =>
       Effect.gen(function* () {

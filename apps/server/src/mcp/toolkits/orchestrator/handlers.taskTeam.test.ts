@@ -259,8 +259,9 @@ it.effect("delegate_task starts a model Auto would not pick only with a reason",
               Effect.sync(() => {
                 noted.push(`${taskId}: ${input.modelReason}`);
               }),
-            delegateTask: (_scope, input) =>
-              Effect.sync(() => {
+            delegateTask: (_scope, input, beforeStart) =>
+              Effect.gen(function* () {
+                if (beforeStart) yield* beforeStart(false);
                 started.push(input.target?.model);
                 return {
                   taskId: NodeId.make("task-a"),

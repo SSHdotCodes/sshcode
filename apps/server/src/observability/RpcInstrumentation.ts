@@ -107,6 +107,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.serverGetThreadUsage]: "server",
   [WS_METHODS.serverGetAgentTokenCost]: "server",
   [WS_METHODS.serverRefreshUsageRates]: "server",
+  [WS_METHODS.wrappedRead]: "server",
   [WS_METHODS.serverSignalProcess]: "server",
   [WS_METHODS.serverReportClientActivity]: "server",
   [WS_METHODS.serverReportHostPowerState]: "server",

@@ -5,6 +5,7 @@ import {
   type ComponentProps,
   type CSSProperties,
   type MouseEvent,
+  type MouseEventHandler,
   type ReactNode,
 } from "react";
 
@@ -228,6 +229,7 @@ export function FileChip(props: {
   error?: boolean;
   unresolved?: boolean;
   onOpen?: (() => void) | undefined;
+  onContextMenu?: MouseEventHandler<HTMLElement> | undefined;
 }) {
   const content = <FileChipContent {...props} />;
   const state = props.unresolved
@@ -250,6 +252,7 @@ export function FileChip(props: {
             <ContextChip
               render={<button type="button" disabled={props.disabled} />}
               onClick={props.onOpen}
+              onContextMenu={props.onContextMenu}
               {...attributes}
             >
               {content}

@@ -634,6 +634,37 @@ it.effect("waits for an emulator that takes half a minute to stop", () =>
   }).pipe(Effect.scoped),
 );
 
+it.effect("keeps the device open for a second power-off attempt after a timeout", () =>
+  Effect.gen(function* () {
+    let attempts = 0;
+    const { service } = yield* fixture(
+      Effect.void,
+      undefined,
+      false,
+      undefined,
+      false,
+      undefined,
+      Effect.suspend(() => (++attempts === 1 ? Effect.never : Effect.void)),
+    );
+    yield* service.configure({ enabled: true });
+    const threadId = ThreadId.make("retry-shutdown");
+    const session = yield* service.open({
+      threadId,
+      deviceId: "Pixel_API_35",
+      platform: "android",
+    });
+    const powerOff = service.close({ threadId, deviceId: session.deviceId, shutdown: true });
+    const first = yield* Effect.forkScoped(Effect.flip(powerOff));
+    yield* TestClock.adjust("45 seconds");
+    expect((yield* Fiber.join(first))._tag).toBe("DeviceOperationError");
+    const afterFailure = yield* service.state;
+    yield* powerOff;
+    expect(attempts).toBe(2);
+    expect(afterFailure.sessions).toEqual([session]);
+    expect((yield* service.state).sessions).toEqual([]);
+  }).pipe(Effect.scoped),
+);
+
 it.effect("keeps shutdown successful when subsequent discovery fails", () =>
   Effect.gen(function* () {
     const { service } = yield* fixture(Effect.void, undefined, true);
@@ -1156,6 +1187,7 @@ it.effect("discovers and boots never-booted iOS simulators that expo-device-hub 
     const settings = yield* Ref.make({ ...DEFAULT_SERVER_SETTINGS, enableDeviceSupport: true });
     const requests: string[] = [];
     let booted = false;
+    let acceptStream = true;
     const freshUdid = "68995BB1-9011-4D30-9059-8ABBFFC289E5";
     const existingUdid = "E4840CAF-231B-4A97-8EAC-D62309E9EA44";
     const watchUdid = "11111111-2222-3333-4444-555555555555";
@@ -1256,7 +1288,7 @@ it.effect("discovers and boots never-booted iOS simulators that expo-device-hub 
               );
             }
             if (request.url.endsWith("/grid/api/start")) {
-              return HttpClientResponse.fromWeb(request, Response.json({ ok: true }));
+              return HttpClientResponse.fromWeb(request, Response.json({ ok: acceptStream }));
             }
             return HttpClientResponse.fromWeb(
               request,
@@ -1310,5 +1342,25 @@ it.effect("discovers and boots never-booted iOS simulators that expo-device-hub 
     expect(requests.filter((url) => url.endsWith("/api/devices/boot"))).toHaveLength(1);
     expect(requests.filter((url) => url.endsWith("/grid/api/start"))).toHaveLength(1);
     expect((yield* service.state).devices.find((d) => d.id === freshUdid)?.booted).toBe(true);
+
+    // Whether freshly started or already running, the simulator can refuse screen capture.
+    yield* service.close({ threadId: session.threadId });
+    booted = false;
+    acceptStream = false;
+    const reopen = service.open({
+      threadId: session.threadId,
+      deviceId: session.deviceId,
+      platform: "ios",
+    });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(yield* Effect.flip(reopen)).toMatchObject({
+        operation: "attach stream",
+        reason: "hub_rejected",
+      });
+      expect((yield* service.state).sessions).toEqual([]);
+    }
+    acceptStream = true;
+    expect((yield* reopen).deviceId).toBe(freshUdid);
+    expect(requests.filter((url) => url.endsWith("/api/devices/boot"))).toHaveLength(2);
   }).pipe(Effect.scoped),
 );

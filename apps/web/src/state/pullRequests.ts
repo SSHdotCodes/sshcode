@@ -34,6 +34,7 @@ import {
   type EnvironmentPullRequestStat,
   type MergedPullRequestList,
 } from "../components/pullRequest/pullRequestList.logic";
+import { displayLabelsAtom } from "./environmentLabels";
 import { environmentPresentations } from "./presentation";
 import { formatEnvironmentQueryError } from "./query";
 import { environmentThreadShells } from "./threads";
@@ -264,12 +265,14 @@ interface MergedEnvironmentQueryView<A> {
   readonly observations: ReadonlyArray<readonly [EnvironmentId, A, number]>;
 }
 
-/** The own name of a computer whose connection failed and is being tried again, or null. */
+/** The displayed name of a computer whose connection is being retried, or null. */
 const awayComputerAtom = Atom.family((environmentId: EnvironmentId) =>
   Atom.make((get) => {
     const presentation = get(environmentPresentations.presentationAtom(environmentId));
     const phase = presentation?.connection.phase;
-    return phase === "reconnecting" || phase === "error" ? presentation!.entry.target.label : null;
+    return phase === "reconnecting" || phase === "error"
+      ? (get(displayLabelsAtom).get(environmentId) ?? presentation!.entry.target.label)
+      : null;
   }),
 );
 

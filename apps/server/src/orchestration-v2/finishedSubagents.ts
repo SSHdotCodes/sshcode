@@ -1,6 +1,7 @@
 import type { OrchestrationV2Subagent, ThreadId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import type * as SqlClient from "effect/sql/SqlClient";
 
 import { decodeSubagentPayload, withoutUnreadable } from "./ProjectionStore.ts";
@@ -39,8 +40,8 @@ export const readFinishedSubagents = Effect.fn("finishedSubagents.read")(functio
   sql: SqlClient.SqlClient,
   threadId: ThreadId,
 ) {
-  const rows = yield* sql<{ readonly payload_json: string }>`
-    SELECT json_set(
+  const rows = yield* sql<{ readonly record: number; readonly payload_json: string }>`
+    SELECT task.rowid AS record, json_set(
       CASE WHEN json_type(task.payload_json, '$.workflow') = 'object'
         THEN json_set(task.payload_json, '$.workflow.agents', json('[]'))
         ELSE task.payload_json END,
@@ -52,13 +53,18 @@ export const readFinishedSubagents = Effect.fn("finishedSubagents.read")(functio
   `.pipe(NodeSqliteClient.readOnly);
   // One that was woken again is recorded again.
   const newest = new Map<ThreadId, OrchestrationV2Subagent>();
+  const records = new Map<ThreadId, number>();
   for (const row of rows) {
     const decoded = yield* decodeSubagentPayload(row.payload_json).pipe(
       withoutUnreadable(threadId),
     );
-    if (decoded._tag === "None" || decoded.value.childThreadId === null) continue;
-    newest.delete(decoded.value.childThreadId);
-    newest.set(decoded.value.childThreadId, projectSubagentForWire(decoded.value));
+    const childThreadId = Option.getOrUndefined(decoded)?.childThreadId;
+    if (Option.isNone(decoded) || childThreadId == null) continue;
+    // By the order they were saved in: a clock set back dates the newer one earlier.
+    if ((records.get(childThreadId) ?? 0) > row.record) continue;
+    records.set(childThreadId, row.record);
+    newest.delete(childThreadId);
+    newest.set(childThreadId, projectSubagentForWire(decoded.value));
   }
   return [...newest.values()];
 });

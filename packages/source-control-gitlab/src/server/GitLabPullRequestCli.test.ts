@@ -57,15 +57,14 @@ function diffPage(firstIndex: number, count = 100): string {
 }
 
 /** A page of merge request notes, which is what the flat conversation is read from. */
-function notes(count: number, firstId: number): string {
-  return JSON.stringify(
-    Array.from({ length: count }, (_, index) => ({
-      id: firstId + index,
-      body: `note ${firstId + index}`,
-      author: { username: "bilal" },
-      created_at: "2026-07-01T00:00:00Z",
-    })),
-  );
+function notes(count: number, firstId: number, order: "asc" | "desc" = "asc"): string {
+  const list = Array.from({ length: count }, (_, index) => ({
+    id: firstId + index,
+    body: `note ${firstId + index}`,
+    author: { username: "bilal" },
+    created_at: "2026-07-01T00:00:00Z",
+  }));
+  return JSON.stringify(order === "asc" ? list : list.toReversed());
 }
 
 /** Who opened the merge request, and somebody already reviewing it. */
@@ -927,10 +926,11 @@ layer("GitLabPullRequestCli.layer", (it) => {
     }),
   );
 
-  it.effect("walks the notes until GitLab answers with a short page", () =>
+  it.effect("walks the notes from the newest until GitLab answers with a short page", () =>
     Effect.gen(function* () {
-      mockedExecute.mockReturnValueOnce(Effect.succeed(output(notes(100, 1))));
-      mockedExecute.mockReturnValueOnce(Effect.succeed(output(notes(2, 101))));
+      mockedExecute.mockReturnValueOnce(Effect.succeed(output(notes(100, 3, "desc"))));
+      // A note written in between moved note 3 onto the next page too.
+      mockedExecute.mockReturnValueOnce(Effect.succeed(output(notes(3, 1, "desc"))));
       const cli = yield* GitLabPullRequestCli.GitLabPullRequestCli;
 
       const { comments, truncated } = yield* cli.listNotes({
@@ -941,7 +941,11 @@ layer("GitLabPullRequestCli.layer", (it) => {
 
       expect(argsOfCall(0).join(" ")).toContain("page=1");
       expect(argsOfCall(1).join(" ")).toContain("page=2");
-      assert.strictEqual(comments.length, 102);
+      expect(argsOfCall(0).join(" ")).toContain("sort=desc");
+      assert.deepStrictEqual(
+        comments.map((comment) => comment.id),
+        Array.from({ length: 102 }, (_, index) => String(index + 1)),
+      );
       assert.isFalse(truncated);
     }),
   );

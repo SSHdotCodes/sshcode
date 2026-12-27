@@ -8,6 +8,7 @@ import {
   resolveBrowserDefaults,
 } from "~/browser/browserDefaults";
 import { isWebUrl, resolveBrowserLinkTargetPreference } from "~/browser/browserLinkTarget";
+import { resolveDiscoveredServerUrl } from "~/browser/browserTargetResolver";
 import type { OpenPreviewMutation } from "~/browser/openFileInPreview";
 import { isPreviewAvailableFor, previewRuntimeFor } from "~/browser/previewRuntime";
 import { recordVisitForThread } from "~/browserHistoryStore";
@@ -34,7 +35,7 @@ interface OpenTerminalLinkInPreviewInput<E> {
   readonly url: string;
   readonly threadRef: ScopedThreadRef;
   readonly openPreview: OpenPreviewMutation<E>;
-  readonly fallbackToBrowser: () => void;
+  readonly fallbackToBrowser: (url: string) => void;
   /** Cmd/Ctrl-click bypasses the preference and opens in the system browser. */
   readonly forceBrowser: boolean;
 }
@@ -46,6 +47,9 @@ interface OpenTerminalLinkInPreviewInput<E> {
 export async function openTerminalLinkInPreview<E>(
   input: OpenTerminalLinkInPreviewInput<E>,
 ): Promise<void> {
+  // A dev server printed by the shell runs on the terminal's computer. Only a browser
+  // running there can use its loopback link directly.
+  const clientUrl = () => resolveDiscoveredServerUrl(input.threadRef.environmentId, input.url);
   const supportsPreview =
     !input.forceBrowser &&
     isWebUrl(input.url) &&
@@ -54,7 +58,7 @@ export async function openTerminalLinkInPreview<E>(
     (await resolveBrowserLinkTargetPreference()) === "app";
 
   if (!supportsPreview) {
-    input.fallbackToBrowser();
+    input.fallbackToBrowser(clientUrl());
     return;
   }
 
@@ -70,7 +74,7 @@ export async function openTerminalLinkInPreview<E>(
     environmentId: input.threadRef.environmentId,
     input: {
       threadId: input.threadRef.threadId,
-      url: input.url,
+      url: runtime === "server" ? input.url : clientUrl(),
       // Same reason as `openUrlInPreview`: this path handles its own result
       // mapping, so the configured defaults are applied explicitly.
       viewport: browserDefaultOpenViewport(defaults),
@@ -88,7 +92,7 @@ export async function openTerminalLinkInPreview<E>(
         cause: result.cause,
       }),
     );
-    input.fallbackToBrowser();
+    input.fallbackToBrowser(clientUrl());
     return;
   }
   recordVisitForThread(input.threadRef, input.url);

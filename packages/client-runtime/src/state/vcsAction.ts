@@ -1,6 +1,7 @@
 import {
   EnvironmentId,
   type EnvironmentId as EnvironmentIdType,
+  GIT_COMMIT_MESSAGE_MAX_LENGTH,
   GitActionProgressPhase,
   type GitActionProgressEvent,
   GitCommandError,
@@ -78,9 +79,17 @@ export interface BeginVcsActionInput {
   readonly actionId?: string;
 }
 
+/** Empty messages ask the server to generate one. Both dialogs send the trimmed text. */
+export function commitMessageError(message: string): string | null {
+  return message.trim().length > GIT_COMMIT_MESSAGE_MAX_LENGTH
+    ? `Shorten the commit message to ${GIT_COMMIT_MESSAGE_MAX_LENGTH.toLocaleString("en-US")} characters or fewer.`
+    : null;
+}
+
 export interface RunVcsStackedActionInput {
   readonly actionId: string;
   readonly action: GitStackedAction;
+  readonly expectedBranch?: string | null;
   readonly commitMessage?: string;
   readonly featureBranch?: boolean;
   readonly filePaths?: ReadonlyArray<string>;
@@ -531,6 +540,7 @@ export function createVcsActionManager<R, E>(
           actionId: transportActionId,
           cwd: target.cwd,
           action: input.action,
+          ...(input.expectedBranch !== undefined ? { expectedBranch: input.expectedBranch } : {}),
           ...(input.commitMessage ? { commitMessage: input.commitMessage } : {}),
           ...(input.featureBranch ? { featureBranch: true } : {}),
           ...(input.filePaths?.length ? { filePaths: [...input.filePaths] } : {}),
@@ -539,7 +549,7 @@ export function createVcsActionManager<R, E>(
         };
         const clearOwnedState = Effect.sync(() => {
           const current = registry.get(stateAtom);
-          if (current.actionId === input.actionId) {
+          if (current.actionId === input.actionId && current.isRunning) {
             registry.set(stateAtom, EMPTY_VCS_ACTION_STATE);
           }
         });
@@ -572,7 +582,6 @@ export function createVcsActionManager<R, E>(
               createCommandPermissions(runtime, method).authorize(registry, id, payload),
           }),
           Effect.ensuring(invalidateVcsRefsAndFiles(registry, target)),
-          Effect.tap(() => clearOwnedState),
           Effect.tapError((error) =>
             Effect.sync(() => {
               const current = registry.get(stateAtom);
@@ -584,7 +593,9 @@ export function createVcsActionManager<R, E>(
               }
             }),
           ),
-          Effect.onInterrupt(() => clearOwnedState),
+          // Encoding or decoding can die outside the typed failure channel.
+          // Release the running state on every exit, preserving a reported failure.
+          Effect.ensuring(clearOwnedState),
         );
       },
     });

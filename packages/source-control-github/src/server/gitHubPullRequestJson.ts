@@ -487,17 +487,18 @@ const RawPullRequestHeadsSchema = Schema.Struct({
   }),
 });
 
+/** Where a connection read back from its newest entry carries on from. */
+const RawOlderPageInfoSchema = Schema.Struct({
+  hasPreviousPage: Schema.optional(Schema.Boolean),
+  startCursor: Schema.optional(Schema.NullOr(Schema.String)),
+});
+
 const RawActivityConnection = <S extends Schema.Top>(node: S) =>
   Schema.optional(
     Schema.NullOr(
       Schema.Struct({
         totalCount: Schema.optional(Schema.Int),
-        pageInfo: Schema.optional(
-          Schema.Struct({
-            hasPreviousPage: Schema.optional(Schema.Boolean),
-            startCursor: Schema.optional(Schema.NullOr(Schema.String)),
-          }),
-        ),
+        pageInfo: Schema.optional(RawOlderPageInfoSchema),
         nodes: Schema.Array(node),
       }),
     ),
@@ -601,7 +602,7 @@ const RawReviewThreadsSchema = Schema.Struct({
       pullRequest: Schema.Struct({
         reviewThreads: Schema.Struct({
           totalCount: Schema.optional(Schema.Int),
-          pageInfo: Schema.optional(RawPageInfoSchema),
+          pageInfo: Schema.optional(RawOlderPageInfoSchema),
           nodes: Schema.Array(
             Schema.Struct({
               id: Schema.optional(Schema.NullOr(Schema.String)),
@@ -1044,8 +1045,8 @@ function pullRequestRowSelection(includeStacks: boolean, includeStats: boolean):
 
 /**
  * One page of review threads with their comments, and the people on the review. `$cursor` is
- * null for the first page and the last page's `endCursor` after that, so a pull request with
- * more threads than one page holds is walked rather than cut off at the first fifty.
+ * null for the newest page and that page's `startCursor` after that, so a pull request with
+ * more threads than are read loses its oldest ones, never the ones just written.
  *
  * Only ten comments ride with each thread. A hundred threads times a hundred comments made
  * GitHub reserve 10,000 nested rows and charge 104 points; unfinished threads are paged from
@@ -1069,9 +1070,9 @@ export const REVIEW_THREADS_GRAPHQL_QUERY = `query($owner: String!, $name: Strin
   viewer { login }
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      reviewThreads(first: ${GRAPHQL_PAGE_SIZE}, after: $cursor) {
+      reviewThreads(last: ${GRAPHQL_PAGE_SIZE}, before: $cursor) {
         totalCount
-        pageInfo { hasNextPage endCursor }
+        pageInfo { hasPreviousPage startCursor }
         nodes {
           id
           isResolved
@@ -1446,11 +1447,8 @@ function nextCursorOf(
 
 /** `nextCursorOf` for a connection read back from its newest entry. */
 function olderCursorOf(
-  connection: Schema.Schema.Type<typeof RawActivitySchema>["data"]["repository"]["pullRequest"][
-    | "comments"
-    | "reviews"],
+  pageInfo: Schema.Schema.Type<typeof RawOlderPageInfoSchema> | undefined,
 ): string | null {
-  const pageInfo = connection?.pageInfo;
   return pageInfo?.hasPreviousPage === true ? trimmed(pageInfo.startCursor) : null;
 }
 
@@ -2555,8 +2553,8 @@ export function decodePullRequestActivityJson(
     }),
     readCount: (pr.comments?.nodes.length ?? 0) + (pr.reviews?.nodes.length ?? 0),
     totalCount: (pr.comments?.totalCount ?? 0) + (pr.reviews?.totalCount ?? 0),
-    olderCommentsCursor: olderCursorOf(pr.comments),
-    olderReviewsCursor: olderCursorOf(pr.reviews),
+    olderCommentsCursor: olderCursorOf(pr.comments?.pageInfo),
+    olderReviewsCursor: olderCursorOf(pr.reviews?.pageInfo),
   });
 }
 
@@ -2711,8 +2709,8 @@ export interface GitHubReviewThreadEntry {
 
 export interface GitHubReviewThreadPage {
   readonly threads: ReadonlyArray<GitHubReviewThreadEntry>;
-  /** Where the next page of threads starts, or null once the host has handed them all over. */
-  readonly nextCursor: string | null;
+  /** Where the page of older threads starts, or null once the host has handed them all over. */
+  readonly olderCursor: string | null;
   /** The pull request's own reactions, which sit on its description. */
   readonly reactions: ReadonlyArray<PullRequestReaction>;
   /**
@@ -2932,7 +2930,7 @@ export function decodeReviewThreadsJson(
   }
   return Result.succeed({
     threads: entries,
-    nextCursor: nextCursorOf(threads.pageInfo),
+    olderCursor: olderCursorOf(threads.pageInfo),
     reactions: toReactions(pullRequest.reactionGroups, viewer),
     reactionsById,
     editedAtById,

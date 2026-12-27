@@ -1,4 +1,4 @@
-import type { ServerProviderModel } from "@t3tools/contracts";
+import type { ServerProviderModel, ServerProviderSlashCommand } from "@t3tools/contracts";
 import { MuseSettings } from "../settings.ts";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as DateTime from "effect/DateTime";
@@ -41,6 +41,15 @@ export const withMuseSignInRequired = (provider: ServerProviderDraft): ServerPro
   message: "Muse isn't signed in on this computer. Sign in from its card in Settings › Providers.",
 });
 
+const MUSE_SLASH_COMMANDS: ReadonlyArray<ServerProviderSlashCommand> = [
+  COMPACT_SLASH_COMMAND,
+  {
+    name: "goal",
+    description: "Set a goal Muse keeps working toward until it is done",
+    input: { hint: "Objective, or pause, resume, clear" },
+  },
+];
+
 export const makePendingMuseProvider = Effect.fn("makePendingMuseProvider")(function* (
   settings: MuseSettings,
 ) {
@@ -49,7 +58,7 @@ export const makePendingMuseProvider = Effect.fn("makePendingMuseProvider")(func
     enabled: settings.enabled,
     checkedAt: DateTime.formatIso(yield* DateTime.now),
     models: providerModelsFromSettings([], settings.customModels, FALLBACK_CAPABILITIES),
-    slashCommands: settings.enabled ? [COMPACT_SLASH_COMMAND] : [],
+    slashCommands: settings.enabled ? MUSE_SLASH_COMMANDS : [],
     probe: {
       installed: false,
       version: null,
@@ -142,7 +151,7 @@ export const checkMuseProviderStatus = Effect.fn("checkMuseProviderStatus")(func
       enabled: true,
       checkedAt,
       models: providerModelsFromSettings(models, settings.customModels, FALLBACK_CAPABILITIES),
-      slashCommands: [COMPACT_SLASH_COMMAND],
+      slashCommands: MUSE_SLASH_COMMANDS,
       probe,
     });
   const checked = yield* checkMuseBinaryVersion(settings, museEnvironment, cwd);

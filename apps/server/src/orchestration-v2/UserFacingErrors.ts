@@ -112,6 +112,17 @@ export function userFacingDispatchErrorMessage(cause: unknown): string | undefin
   return dispatchErrorMessages(cause).at(-1);
 }
 
+/** What an interrupt of a turn that has ended is refused with. */
+const NOTHING_TO_INTERRUPT =
+  /Run \S+ (?:is not (?:currently )?interruptible|has no active attempt to interrupt)|^No running provider turn found/;
+const ALREADY_STOPPED = "The agent had already stopped.";
+/** Current servers put that into words. Older ones sent the run error itself. */
+export const isAlreadyStoppedMessage = (message: string): boolean =>
+  message === ALREADY_STOPPED ||
+  message === "Command produced no domain events." ||
+  message === "Run is not interruptible." ||
+  NOTHING_TO_INTERRUPT.test(message);
+
 /**
  * Refusals a person meets when another window, or the agent, was faster. Phones already
  * installed recognize the two about answers by these exact words (`isClosedRuntimeRequestMessage`).
@@ -121,10 +132,7 @@ const OVERTAKEN: ReadonlyArray<readonly [RegExp, string]> = [
     /No orchestration projection exists for thread|^Thread \S+ was not found/,
     "This chat is gone. It may have been deleted in another window.",
   ],
-  [
-    /Run \S+ (?:is not (?:currently )?interruptible|has no active attempt to interrupt)|^No running provider turn found/,
-    "The agent had already stopped.",
-  ],
+  [NOTHING_TO_INTERRUPT, ALREADY_STOPPED],
   [
     /(?:Run|Queued run|Queue target) \S+ is not queued/,
     "This message is no longer waiting. It was sent or removed.",
@@ -154,6 +162,10 @@ const REWORDED: ReadonlyArray<readonly [RegExp, string]> = [
   [
     /no completed run to mark unread/,
     "This chat has no finished answer yet, so it cannot be marked unread.",
+  ],
+  [
+    /^Background work still runs on the chat's previous account/,
+    "This chat changed accounts, and its background work still runs on the old one. Press Stop to end that work, or pick the old account again, then send.",
   ],
   [
     /^Wait for background work or press Stop/,

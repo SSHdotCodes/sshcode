@@ -13,7 +13,11 @@ import * as TestClock from "effect/testing/TestClock";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import {
+  devinPermissionDisposition,
+  devinPlanFile,
   devinStepUsage,
+  extractDevinPlanReview,
+  isDevinBackgroundCommand,
   normalizeDevinToolCall,
   steerDevinTurn,
   withDevinLightningSpeed,
@@ -248,5 +252,135 @@ describe("withoutDevinEffortSuffix", () => {
       model("d", "Model D", "Shared"),
     ];
     assert.deepStrictEqual(withoutDevinEffortSuffix(variants), variants);
+  });
+});
+
+describe("Devin plan review and background commands", () => {
+  const fullAccess = {
+    runtimeMode: "full-access" as const,
+    interactionMode: "default" as const,
+    cwd: "/workspace",
+  };
+  const exitPlanOptions = [
+    {
+      optionId: "plan_bypass",
+      name: "Yes, implement plan and bypass permissions",
+      kind: "allow_once" as const,
+    },
+    { optionId: "plan_normal", name: "Yes, implement plan", kind: "allow_once" as const },
+    { optionId: "reject_once", name: "No, plan needs changes", kind: "reject_once" as const },
+  ];
+
+  it("does not turn an ordinary edit into a plan just because Devin offers a plan option", () => {
+    for (const optionId of ["plan_normal", "plan_accept_edits", "plan_bypass"]) {
+      const edit = {
+        sessionId: "s",
+        toolCall: {
+          toolCallId: "edit",
+          kind: "edit" as const,
+          content: [
+            {
+              type: "content" as const,
+              content: { type: "text" as const, text: "This is a diff." },
+            },
+          ],
+        },
+        options: [
+          { optionId, name: "Approve", kind: "allow_once" as const },
+          { optionId: "reject_once", name: "Decline", kind: "reject_once" as const },
+        ],
+      };
+      assert.isUndefined(extractDevinPlanReview(edit));
+      assert.equal(devinPermissionDisposition(fullAccess, edit), "allow");
+      assert.equal(
+        devinPermissionDisposition({ ...fullAccess, interactionMode: "plan" }, edit),
+        "deny",
+      );
+    }
+  });
+
+  it("extracts plan markdown from rawInput or content and answers reject_once", () => {
+    const fromInput = extractDevinPlanReview({
+      sessionId: "s",
+      toolCall: {
+        toolCallId: "t1",
+        kind: "switch_mode",
+        rawInput: { plan: "# Plan\n- Step 1" },
+        _meta: { "cognition.ai/isExitPlan": true },
+      },
+      options: exitPlanOptions,
+    });
+    assert.deepEqual(fromInput, { markdown: "# Plan\n- Step 1", optionId: "reject_once" });
+
+    const fromContent = extractDevinPlanReview({
+      sessionId: "s",
+      toolCall: {
+        toolCallId: "t2",
+        kind: "switch_mode",
+        content: [{ type: "content", content: { type: "text", text: "Plan body" } }],
+        _meta: { "cognition.ai/inferenceToolName": "exit_plan_mode" },
+      },
+      options: exitPlanOptions,
+    });
+    assert.deepEqual(fromContent, { markdown: "Plan body", optionId: "reject_once" });
+  });
+
+  it("never auto-approves exit_plan_mode in Full access even when plan markdown is absent", () => {
+    const request = {
+      sessionId: "s",
+      toolCall: {
+        toolCallId: "t3",
+        kind: "switch_mode" as const,
+        _meta: { "cognition.ai/isExitPlan": true },
+      },
+      options: exitPlanOptions,
+    };
+    assert.isUndefined(extractDevinPlanReview(request));
+    assert.equal(devinPermissionDisposition(fullAccess, request), "ask");
+    assert.equal(
+      devinPermissionDisposition(fullAccess, {
+        sessionId: "s",
+        toolCall: { toolCallId: "t4", kind: "execute" },
+        options: [{ optionId: "allow_once", name: "Allow", kind: "allow_once" }],
+      }),
+      "allow",
+    );
+  });
+
+  it("recognizes Devin plan-file edits and running background commands", () => {
+    assert.deepEqual(
+      devinPlanFile({
+        toolCallId: "w1",
+        kind: "edit",
+        status: "completed",
+        data: {
+          meta: { "cognition.ai/isPlanFileEdit": true },
+          locations: [{ path: "/tmp/plan.md" }],
+          content: [{ type: "diff", path: "/tmp/plan.md", newText: "# Saved plan" }],
+        },
+      }),
+      { markdown: "# Saved plan" },
+    );
+
+    assert.isTrue(
+      isDevinBackgroundCommand({
+        toolCallId: "bg1",
+        kind: "execute",
+        status: "inProgress",
+        data: {
+          meta: { "cognition.ai/background": true, "cognition.ai/backgroundShellId": "sh1" },
+        },
+      }),
+    );
+    assert.isFalse(
+      isDevinBackgroundCommand({
+        toolCallId: "bg1",
+        kind: "execute",
+        status: "completed",
+        data: {
+          meta: { "cognition.ai/background": true, "cognition.ai/backgroundShellId": "sh1" },
+        },
+      }),
+    );
   });
 });

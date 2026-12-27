@@ -51,24 +51,36 @@ export function useGuideDiffFiles({
   });
   const current: LoadedDiff =
     loaded.key === key ? loaded : { key, cursor: null, done: false, files: NO_FILES };
-  const missing = wantedPaths.some((path) => !current.files.has(path));
-  const loading = missing && !current.done;
+  const loading = !current.done && wantedPaths.some((path) => !current.files.has(path));
+  // Keep the excerpts on screen until we need another page. After a push its cursor
+  // may skip a file that moved earlier, and its lines count in a different commit.
+  const restart =
+    loading &&
+    currentHeadSha !== null &&
+    current.readHeadSha !== undefined &&
+    current.readHeadSha !== currentHeadSha;
+  const cursor = restart ? null : current.cursor;
   const query = useEnvironmentQuery(
     loading
       ? pullRequestEnvironment.diff({
           environmentId,
-          input: { ...reference, ...(current.cursor === null ? {} : { cursor: current.cursor }) },
+          input: {
+            ...reference,
+            ...(cursor === null ? {} : { cursor }),
+            cacheHeadSha: currentHeadSha ?? headSha,
+          },
         })
       : null,
   );
 
   const data = query.data;
-  const cursor = current.cursor;
   useEffect(() => {
     if (data === null) return;
     setLoaded((previous) => {
       const base =
-        previous.key === key ? previous : { key, cursor: null, done: false, files: NO_FILES };
+        previous.key === key && !restart
+          ? previous
+          : { key, cursor: null, done: false, files: NO_FILES };
       // A page is absorbed once; the query hands the same answer back on every render.
       if (base.cursor !== cursor || base.done) return base;
       const parsed = getRenderablePatch(
@@ -87,7 +99,7 @@ export function useGuideDiffFiles({
         readHeadSha: base.readHeadSha ?? currentHeadSha ?? headSha,
       };
     });
-  }, [currentHeadSha, cursor, data, headSha, key]);
+  }, [currentHeadSha, cursor, data, headSha, key, restart]);
 
   return {
     files: current.files,

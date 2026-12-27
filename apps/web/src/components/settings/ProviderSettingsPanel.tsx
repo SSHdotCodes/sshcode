@@ -32,13 +32,13 @@ import {
   resolveProviderInstanceEnabled,
 } from "@t3tools/contracts";
 import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts/settings";
+import { providerInstanceEdit } from "@t3tools/shared/serverSettings";
 import {
   getBackgroundActivityPresetSettings,
   resolveServerBackgroundActivitySettings,
 } from "@t3tools/shared/backgroundActivitySettings";
 import * as Arr from "effect/Array";
 import * as Duration from "effect/Duration";
-import * as Equal from "effect/Equal";
 import * as Result from "effect/Result";
 import { PlusIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -944,7 +944,12 @@ export function EnvironmentProviderSettings({
       textGenerationModelSelection: options?.textGenerationModelSelection,
     });
     const result = await persistProviderInstance(
-      { operation: "upsert", instanceId: row.instanceId, instance: next },
+      providerInstanceEdit(
+        row.instanceId,
+        row.instance,
+        next,
+        settings.providerInstances[row.instanceId] !== undefined,
+      ),
       patch,
     );
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
@@ -1039,6 +1044,8 @@ export function EnvironmentProviderSettings({
     const representativeProjectId = projectIds[0];
     const writeProjectOverride = (next: boolean | undefined) => {
       updateSettings({
+        projectSettingsOverrideKeys: ["providerInstances"],
+        projectProviderInstanceId: row.instanceId,
         projectSettingsOverrides: buildProviderInstanceOverridePatch(
           settings,
           projectIds,
@@ -1430,11 +1437,9 @@ export function EnvironmentProviderSettings({
                   label="provider health check interval"
                   onClick={() =>
                     updateSettings(
-                      backgroundActivityOverrideSettings(
-                        settings.backgroundActivity,
-                        resolvedBackgroundActivity,
-                        { providerHealthRefreshInterval: undefined },
-                      ),
+                      backgroundActivityOverrideSettings(settings, {
+                        providerHealthRefreshInterval: undefined,
+                      }),
                     )
                   }
                 />
@@ -1456,11 +1461,9 @@ export function EnvironmentProviderSettings({
                 step={PROVIDER_HEALTH_INTERVAL_STEP_SECONDS}
                 onCommit={(seconds) =>
                   updateSettings(
-                    backgroundActivityOverrideSettings(
-                      settings.backgroundActivity,
-                      resolvedBackgroundActivity,
-                      { providerHealthRefreshInterval: Duration.seconds(seconds) },
-                    ),
+                    backgroundActivityOverrideSettings(settings, {
+                      providerHealthRefreshInterval: Duration.seconds(seconds),
+                    }),
                   )
                 }
               />

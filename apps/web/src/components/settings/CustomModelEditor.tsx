@@ -16,12 +16,12 @@ import {
   type EditorChoice,
   type EditorDescriptor,
   choiceFromPreset,
-  definitionFromDraft,
   descriptorFromPreset,
   descriptorsFromCapabilities,
   draftFromDefinition,
   emptyEditorChoice,
   emptyEditorDescriptor,
+  resolveCustomModelEdit,
   validateDraft,
 } from "./customModelEditor.logic";
 
@@ -51,7 +51,8 @@ export function CustomModelEditor({
   onSave,
   onCancel,
 }: CustomModelEditorProps) {
-  const [draft, setDraft] = useState<CustomModelDraft>(() => draftFromDefinition(entry));
+  const [opened] = useState(() => ({ entry, draft: draftFromDefinition(entry) }));
+  const [draft, setDraft] = useState<CustomModelDraft>(opened.draft);
   const [error, setError] = useState<string | null>(null);
   const presets = useMemo(
     () => (driverKind ? (DESCRIPTOR_PRESETS_BY_KIND[driverKind] ?? []) : []),
@@ -142,7 +143,12 @@ export function CustomModelEditor({
       setError(problem);
       return;
     }
-    onSave(definitionFromDraft(draft));
+    const next = resolveCustomModelEdit(draft, opened, entry);
+    if (!next) {
+      setError("This model changed in another window. Copy your edits, then cancel and reopen it.");
+      return;
+    }
+    onSave(next);
   };
 
   const idSelectValue = (descriptor: EditorDescriptor) =>

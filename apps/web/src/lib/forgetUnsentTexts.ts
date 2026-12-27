@@ -6,6 +6,8 @@ import { useRecoveredQueuedEdits } from "../components/chat/recoveredQueuedEdits
 import { forgetRewinds } from "../components/chat/rewindBackup";
 import { useDiffCommentDrafts } from "../components/diffs/diffCommentDrafts";
 import { usePullRequestReviewStore } from "../components/pullRequest/pullRequestReviewStore";
+import { forgetMissingWorkflowProposals } from "../components/workflows/workflowProposals";
+import { forgetDiffFolders } from "./diffFolders";
 import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { keptTextTarget } from "../hooks/useKeptText";
 import { usePendingUserInputDraftStore } from "../pendingUserInputDraftStore";
@@ -66,6 +68,8 @@ export function forgetUnsentTextsOfChat({ environmentId, threadId }: ScopedThrea
 
 /** The same for a removed computer: all its chats, and its boxes outside of them. */
 export function forgetUnsentTextsOfComputer(environmentId: EnvironmentId): void {
+  forgetMissingWorkflowProposals(environmentId, []);
+  forgetDiffFolders((key) => key.startsWith(`pull-request:${environmentId}:`));
   const id = JSON.stringify(environmentId);
   forgetTexts({
     chats: `${environmentId}:`,
@@ -84,6 +88,7 @@ export function forgetUnsentTextsOfProject(
   for (const threadRef of threadRefs) forgetUnsentTextsOfChat(threadRef);
   // A pull request's key starts with its project.
   const reviews = `[${JSON.stringify(projectId)},`;
+  forgetDiffFolders((key) => key.startsWith(`pull-request:${environmentId}:${reviews}`));
   forgetDrafts(
     (key) => key.startsWith(`${BOX}pull-request-`) && key.includes(`:${environmentId}:${reviews}`),
   );

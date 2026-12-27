@@ -1,5 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it as one } from "@effect/vitest";
 import {
   CommandId,
   ProjectId,
@@ -14,6 +14,10 @@ import * as Duration from "effect/Duration";
 import * as MonitorDelivery from "./MonitorDelivery.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import {
+  createScriptedThread,
+  makeScriptedAdapter,
+} from "../orchestration-v2/testkit/LeadTrace.testkit.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -30,6 +34,9 @@ import * as ServerConfig from "../config.ts";
 import { makeNeedsYouTracker, NeedsYouTracker } from "../overview/NeedsYouTracker.ts";
 import { linuxGroupStartTime } from "../process/processGroup.ts";
 import * as MonitorService from "./MonitorService.ts";
+import { sideBySide } from "../testUtils/sideBySide.ts";
+
+const it = sideBySide(one);
 
 const threadId = ThreadId.make("thread:monitor-restart-test");
 
@@ -163,7 +170,7 @@ describe("monitors across a server restart", () => {
   );
 
   // The group of process 1 is `kill(-1)`: every process of this user, this server too.
-  it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  one.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
     "starts a watcher again whose saved shell is process 1, and ends nothing for it",
     () =>
       Effect.gen(function* () {
@@ -658,6 +665,46 @@ describe("monitors across a server restart", () => {
     }),
   );
 
+  it.live.each([{ durable: true, wakeOn: "after" }, {}, { silenceMs: 2_000 }])(
+    "tells of output and silence at once although the clock was set back: %j",
+    (options) =>
+      Effect.gen(function* () {
+        if ((yield* HostProcess.Platform) === "win32") return;
+        const fs = yield* FileSystem.FileSystem;
+        const clock = yield* Clock.Clock;
+        let setBack = 0;
+        const now = () => clock.currentTimeMillisUnsafe() - setBack;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-set-back-" });
+        const go = `${baseDir}/go`;
+        yield* serverRun(baseDir)((service) =>
+          Effect.gen(function* () {
+            const next = service.events.pipe(Stream.take(1), Stream.runCollect);
+            const { monitorId } = yield* start(service, {
+              command: `echo before after; until test -e '${go}'; do sleep 0.1; done; ${"silenceMs" in options ? "" : "echo right after; "}sleep 600`,
+              persistent: true,
+              ...options,
+            });
+            yield* next;
+            setBack = 3 * 60 * 60 * 1_000;
+            yield* fs.writeFileString(go, "").pipe(Effect.orDie);
+            const [event] = yield* next.pipe(Effect.timeout("20 seconds"));
+            expect(event?.text).toContain(
+              "silenceMs" in options ? "no output for 2 s" : "right after",
+            );
+            yield* service.stop(threadId, monitorId);
+          }),
+        ).pipe(
+          Effect.provideService(
+            Clock.Clock,
+            Object.assign(Object.create(clock) as Clock.Clock, {
+              currentTimeMillisUnsafe: now,
+              currentTimeMillis: Effect.sync(now),
+            }),
+          ),
+        );
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.live("does not count the hours a laptop slept as the command being quiet", () =>
     Effect.gen(function* () {
       if ((yield* HostProcess.Platform) === "win32") return;
@@ -896,4 +943,85 @@ it.live("an unacknowledged match survives a relaunch that exits and another rest
     }
     expect(yield* readJournal(baseDir)).toEqual([]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live.each([false, true])(
+  "delivers bundled output once across a crash (exit accepted = %s)",
+  (accepted) =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-exit-accepted-" });
+      const gate = (yield* Path.Path).join(baseDir, "finish");
+      const engine = yield* Orchestrator.OrchestratorV2;
+      yield* createScriptedThread(threadId, "Monitor exit", baseDir);
+      for (const restarted of [false, true]) {
+        yield* serverRun(baseDir)((service) =>
+          Effect.gen(function* () {
+            // Let the watcher exit as soon as its first batch reaches the delivery stream.
+            const events = restarted
+              ? service.events
+              : service.events.pipe(
+                  Stream.tap((event) =>
+                    event.notification.outcome === "updated"
+                      ? fs.writeFileString(gate, "done\n").pipe(Effect.orDie)
+                      : Effect.void,
+                  ),
+                );
+            const done = yield* Deferred.make<void>();
+            const delivery = MonitorDelivery.layer.pipe(
+              Layer.provide(Layer.succeed(Orchestrator.OrchestratorV2, engine)),
+              Layer.provide(
+                Layer.succeed(MonitorService.MonitorService, {
+                  ...service,
+                  events,
+                  acknowledge: (event) =>
+                    Effect.gen(function* () {
+                      // Crash between the chat commit and the journal acknowledgement.
+                      if (restarted) yield* service.acknowledge(event);
+                      if (event.notification.outcome === "completed")
+                        yield* Deferred.succeed(done, undefined);
+                    }),
+                }),
+              ),
+            );
+            if (!restarted)
+              yield* start(service, {
+                command: `mkfifo '${gate}' && echo milestone && read -r line < '${gate}'`,
+                restartable: true,
+              });
+            if (!restarted && !accepted) return yield* events.pipe(Stream.take(2), Stream.runDrain);
+            yield* Deferred.await(done).pipe(Effect.provide(delivery));
+          }),
+        );
+        const { messages } = yield* engine.getThreadProjection(threadId);
+        if (!restarted && !accepted) {
+          expect(messages).toEqual([]);
+          continue;
+        }
+        expect(messages.flatMap((message) => message.notification?.detail ?? [])).toEqual([
+          "milestone",
+        ]);
+        expect(
+          messages.filter((message) => message.notification?.outcome === "completed"),
+        ).toHaveLength(1);
+      }
+      expect(yield* readJournal(baseDir)).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "monitor-exit-accepted" },
+          ProviderAdapterRegistry.layerFromAdapters([
+            makeScriptedAdapter({
+              leadThreadId: threadId,
+              onInput: () => {},
+              script: () => Effect.die("No turn should run"),
+            }),
+          ]),
+          { runEffectWorker: false },
+        ),
+      ),
+      Effect.scoped,
+      Effect.provide(NodeServices.layer),
+    ),
 );

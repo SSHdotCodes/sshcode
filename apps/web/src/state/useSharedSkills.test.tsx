@@ -69,3 +69,34 @@ it("keeps trying while the list has never been read", async () => {
   await act(async () => vi.advanceTimersByTimeAsync(4_000));
   expect(listSkills).toHaveBeenCalledTimes(3);
 });
+
+it("shares an in-flight read on one computer and retries it for a pane that stays open", async () => {
+  const first = EnvironmentId.make("first");
+  const second = EnvironmentId.make("second");
+  let fail!: () => void;
+  const pending = new Promise<{ _tag: "Failure" }>((resolve) => {
+    fail = () => resolve({ _tag: "Failure" });
+  });
+  listSkills.mockImplementation(({ environmentId }) =>
+    environmentId === first ? pending : Promise.resolve({ _tag: "Success" }),
+  );
+  await show(first);
+  await runIdle();
+  await act(async () =>
+    root.render(
+      <>
+        <Probe environmentId={first} />
+        <Probe key="staying" environmentId={first} />
+        <Probe environmentId={second} />
+      </>,
+    ),
+  );
+  await runIdle();
+  const computers = () => listSkills.mock.calls.map(([request]) => request.environmentId);
+  expect(computers()).toEqual([first, second]);
+
+  await act(async () => root.render(<Probe key="staying" environmentId={first} />));
+  await act(async () => fail());
+  await act(async () => vi.advanceTimersByTimeAsync(2_000));
+  expect(computers()).toEqual([first, second, first]);
+});

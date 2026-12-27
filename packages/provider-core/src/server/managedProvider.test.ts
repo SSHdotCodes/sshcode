@@ -26,7 +26,11 @@ import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 
 import * as ProviderHost from "./ProviderHost.ts";
-import { makeManagedServerProvider } from "./managedProvider.ts";
+import {
+  INTERNET_RECHECK_MS,
+  makeManagedServerProvider,
+  NO_INTERNET_MESSAGE,
+} from "./managedProvider.ts";
 
 const emptyCapabilities = createModelCapabilities({ optionDescriptors: [] });
 const fastModeCapabilities = createModelCapabilities({
@@ -107,8 +111,9 @@ const refreshedSnapshotSecond: ServerProvider = {
 
 /** A host whose settings never change and whose background demand is fixed. */
 function layerProviderHost(input: {
-  readonly runBackgroundWork: boolean;
+  readonly runBackgroundWork: boolean | Effect.Effect<boolean>;
   readonly initialProbeReady?: Effect.Effect<void>;
+  readonly internetReachable?: Effect.Effect<boolean>;
   readonly settings?: Pick<ProviderHost.ProviderHost["Service"], "settings">["settings"];
 }) {
   return Layer.succeed(
@@ -128,7 +133,11 @@ function layerProviderHost(input: {
         subscribe: Effect.succeed(Stream.empty),
       },
       ...(input.initialProbeReady ? { initialProbeReady: input.initialProbeReady } : {}),
-      shouldRunBackgroundWork: () => Effect.succeed(input.runBackgroundWork),
+      ...(input.internetReachable ? { internetReachable: input.internetReachable } : {}),
+      shouldRunBackgroundWork: () =>
+        Effect.isEffect(input.runBackgroundWork)
+          ? input.runBackgroundWork
+          : Effect.succeed(input.runBackgroundWork),
       resolveAttachmentPath: () => null,
       credentials: () => Effect.die("unused"),
     }),
@@ -567,6 +576,129 @@ describe("makeManagedServerProvider", () => {
         assert.strictEqual(yield* Ref.get(checkCalls), 1);
       }),
     ).pipe(Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer()))),
+  );
+
+  it.effect("makes a check nobody was there for soon after someone is back", () =>
+    Effect.gen(function* () {
+      const inFront = yield* Ref.make(true);
+      let calls = 0;
+      yield* makeManagedServerProvider<TestSettings>({
+        resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+        getSettings: Effect.succeed({ enabled: true }),
+        streamSettings: Stream.empty,
+        haveSettingsChanged: () => false,
+        initialSnapshot: () => Effect.succeed(initialSnapshot),
+        checkProvider: Effect.sync(() => {
+          calls++;
+          return refreshedSnapshot;
+        }),
+        refreshInterval: "5 minutes",
+      }).pipe(Effect.provide(layerProviderHost({ runBackgroundWork: Ref.get(inFront) })));
+
+      // Checks that find nothing new come up to 30 minutes apart.
+      yield* TestClock.adjust("2 hours");
+      const whileInFront = calls;
+      yield* Ref.set(inFront, false);
+      yield* TestClock.adjust("3 hours");
+      assert.strictEqual(calls, whileInFront);
+
+      yield* Ref.set(inFront, true);
+      yield* TestClock.adjust("30 seconds");
+      assert.strictEqual(calls, whileInFront + 1);
+      yield* TestClock.adjust("4 minutes");
+      assert.strictEqual(calls, whileInFront + 1);
+    }).pipe(Effect.scoped, Effect.provideService(HostProcess.Environment, {})),
+  );
+
+  const outageFixture = Effect.fnUntraced(function* (input: {
+    readonly answers: ReadonlyArray<ServerProvider>;
+    readonly online: Ref.Ref<boolean>;
+    readonly refreshInterval?: "1 minute" | 0;
+  }) {
+    const calls = yield* Ref.make(0);
+    const provider = yield* makeManagedServerProvider<TestSettings>({
+      resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+      getSettings: Effect.succeed({ enabled: true }),
+      streamSettings: Stream.empty,
+      haveSettingsChanged: () => false,
+      initialSnapshot: () => Effect.succeed(initialSnapshot),
+      checkProvider: Ref.getAndUpdate(calls, (count) => count + 1).pipe(
+        Effect.map((count) => input.answers[Math.min(count, input.answers.length - 1)]!),
+      ),
+      refreshInterval: input.refreshInterval ?? 0,
+    }).pipe(
+      Effect.provide(
+        layerProviderHost({
+          runBackgroundWork: false,
+          internetReachable: Ref.get(input.online),
+        }),
+      ),
+    );
+    return { provider, calls };
+  });
+
+  const signedOutSnapshot: ServerProvider = {
+    ...refreshedSnapshot,
+    status: "error",
+    auth: { status: "unauthenticated" },
+    checkedAt: "2026-04-10T00:10:00.000Z",
+    message: "Codex is signed out.",
+  };
+
+  it.effect("keeps the account and models through an outage, then checks again", () =>
+    Effect.gen(function* () {
+      const online = yield* Ref.make(true);
+      const { provider, calls } = yield* outageFixture({
+        online,
+        answers: [enrichedSnapshot, signedOutSnapshot, enrichedSnapshot],
+      });
+      yield* TestClock.adjust("1 second");
+      assert.strictEqual((yield* provider.getSnapshot).status, "ready");
+
+      yield* Ref.set(online, false);
+      const held = yield* provider.refresh;
+      assert.deepStrictEqual(held, {
+        ...enrichedSnapshot,
+        status: "warning",
+        checkedAt: signedOutSnapshot.checkedAt,
+        message: NO_INTERNET_MESSAGE,
+      });
+
+      // No agent program starts while the internet is out.
+      yield* TestClock.adjust("30 minutes");
+      assert.strictEqual(yield* Ref.get(calls), 2);
+
+      yield* Ref.set(online, true);
+      yield* TestClock.adjust(INTERNET_RECHECK_MS);
+      assert.strictEqual(yield* Ref.get(calls), 3);
+      assert.deepStrictEqual(yield* provider.getSnapshot, enrichedSnapshot);
+
+      // Back on the usual timers, which this provider has turned off.
+      yield* TestClock.adjust("30 minutes");
+      assert.strictEqual(yield* Ref.get(calls), 3);
+    }).pipe(Effect.scoped, Effect.provideService(HostProcess.Environment, {})),
+  );
+
+  it.effect("believes a sign-out found with a working connection, and once it is back", () =>
+    Effect.gen(function* () {
+      const online = yield* Ref.make(true);
+      const { provider } = yield* outageFixture({
+        online,
+        answers: [refreshedSnapshot, signedOutSnapshot],
+      });
+      yield* TestClock.adjust("1 second");
+      assert.deepStrictEqual(yield* provider.refresh, signedOutSnapshot);
+
+      yield* Ref.set(online, false);
+      const offline = yield* provider.refresh;
+      // Signed out before the outage: nothing working to keep, and no new claim either.
+      assert.deepStrictEqual(offline.auth, { status: "unknown" });
+      assert.strictEqual(offline.message, NO_INTERNET_MESSAGE);
+
+      yield* Ref.set(online, true);
+      yield* TestClock.adjust(INTERNET_RECHECK_MS);
+      assert.deepStrictEqual(yield* provider.getSnapshot, signedOutSnapshot);
+    }).pipe(Effect.scoped),
   );
 
   it.effect("disables periodic provider refreshes when the explicit interval is zero", () =>
@@ -1008,6 +1140,36 @@ describe("makeManagedServerProvider", () => {
     ).pipe(Effect.provide(layerAlwaysRunTest)),
   );
 
+  it.effect("accepts fresh limits after the computer's clock is set back", () =>
+    Effect.gen(function* () {
+      const usage = yield* Ref.make(100);
+      const provider = yield* makeManagedServerProvider<TestSettings>({
+        resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+        getSettings: Effect.succeed({ enabled: true }),
+        streamSettings: Stream.empty,
+        haveSettingsChanged: () => false,
+        initialSnapshot: () => Effect.succeed(initialSnapshot),
+        checkProvider: Effect.gen(function* () {
+          const checkedAt = DateTime.formatIso(yield* DateTime.now);
+          const usedPercent = yield* Ref.get(usage);
+          return {
+            ...refreshedSnapshot,
+            checkedAt,
+            usageLimits: {
+              checkedAt,
+              windows: [{ id: "seven_day", kind: "weekly" as const, label: "Weekly", usedPercent }],
+            },
+          };
+        }),
+      });
+      yield* TestClock.setTime(3_600_000);
+      assert.strictEqual((yield* provider.refresh).usageLimits?.windows[0]?.usedPercent, 100);
+      yield* TestClock.setTime(0);
+      yield* Ref.set(usage, 3);
+      assert.strictEqual((yield* provider.refresh).usageLimits?.windows[0]?.usedPercent, 3);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer()))),
+  );
+
   it.effect("keeps every limit when a reply reports some of them during the first check", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1330,6 +1492,64 @@ describe("makeManagedServerProvider", () => {
         assert.strictEqual(yield* Ref.get(fixture.statCalls), 0);
         assert.strictEqual(yield* Ref.get(fixture.checkCalls), 1);
         assert.strictEqual(yield* Ref.get(fixture.openCalls), 0);
+      }),
+    ).pipe(Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer()))),
+  );
+
+  it.effect("notices a sign-out during a limits check even without periodic status checks", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const signedIn = yield* Ref.make(true);
+        const checking = yield* Deferred.make<void>();
+        const finish = yield* Deferred.make<void>();
+        const provider = yield* makeManagedServerProvider<TestSettings>({
+          resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+          getSettings: Effect.succeed({ enabled: true }),
+          streamSettings: Stream.empty,
+          haveSettingsChanged: () => false,
+          initialSnapshot: () => Effect.succeed(initialSnapshot),
+          checkProvider: Ref.get(signedIn).pipe(
+            Effect.map((present) =>
+              present
+                ? refreshedSnapshot
+                : { ...refreshedSnapshot, auth: { status: "unauthenticated" as const } },
+            ),
+          ),
+          checkUsageLimits: Effect.gen(function* () {
+            yield* Deferred.succeed(checking, undefined);
+            yield* Deferred.await(finish);
+            return { checkedAt: refreshedSnapshot.checkedAt, windows: [] };
+          }),
+          refreshOnInterval: false,
+          signInFiles: ["/provider-home/auth.json"],
+        }).pipe(
+          Effect.provideService(
+            FileSystem.FileSystem,
+            FileSystem.makeNoop({
+              stat: (path) =>
+                Ref.get(signedIn).pipe(
+                  Effect.flatMap((present) =>
+                    present
+                      ? Effect.succeed(signInFileInfo({ size: 3, mtimeMs: 1_000 }))
+                      : Effect.fail(
+                          PlatformError.systemError({
+                            _tag: "NotFound",
+                            module: "FileSystem",
+                            method: "stat",
+                            pathOrDescriptor: path,
+                          }),
+                        ),
+                  ),
+                ),
+            }),
+          ),
+        );
+        yield* Deferred.await(checking);
+        yield* Ref.set(signedIn, false);
+        yield* Deferred.succeed(finish, undefined);
+        assert.strictEqual((yield* provider.refreshUsageLimits!).auth.status, "authenticated");
+        yield* TestClock.adjust("30 seconds");
+        assert.strictEqual((yield* provider.getSnapshot).auth.status, "unauthenticated");
       }),
     ).pipe(Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer()))),
   );

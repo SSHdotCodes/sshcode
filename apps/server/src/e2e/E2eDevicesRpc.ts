@@ -82,7 +82,7 @@ export const listE2eDevices = (
     }
     if (!context.directOwner) {
       return yield* new EnvironmentAuthorizationError({
-        message: "Use a direct owner connection for this action.",
+        message: "This only works in SSHCode on the computer itself, or on a phone you added.",
         ...authScopeRequiredResponse(AuthAccessReadScope),
       });
     }
@@ -124,7 +124,7 @@ export const removeE2eDevice = (
     }
     if (!context.directOwner) {
       return yield* new EnvironmentAuthorizationError({
-        message: "Use a direct owner connection for this action.",
+        message: "This only works in SSHCode on the computer itself, or on a phone you added.",
         ...authScopeRequiredResponse(AuthAccessWriteScope),
       });
     }

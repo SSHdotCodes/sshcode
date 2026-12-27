@@ -2,7 +2,7 @@ import { modelMentionTransaction } from "./components/composerModelPlugin";
 import { getSchemaByResolvedExtensions, Node, resolveExtensions } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { TaskList } from "@tiptap/extension-task-list";
-import { Node as ProseMirrorNode } from "@tiptap/pm/model";
+import { Node as ProseMirrorNode, Slice } from "@tiptap/pm/model";
 import { EditorState, TextSelection } from "@tiptap/pm/state";
 import { splitBlockKeepMarks } from "@tiptap/pm/commands";
 import { describe, expect, it } from "vite-plus/test";
@@ -19,6 +19,7 @@ import {
   collapsedToFlat,
   ComposerCodeExtension,
   ComposerTaskItemExtension,
+  ComposerUnderscoreExtension,
   flatToCollapsed,
   flatToMarkdown,
   flatToPm,
@@ -54,6 +55,7 @@ const schema = getSchemaByResolvedExtensions(
       code: false,
     }),
     ComposerCodeExtension,
+    ComposerUnderscoreExtension,
     stubAtom("composer-github-link", { label: { default: "" }, source: { default: "" } }),
     stubAtom("composer-model", {
       instanceId: { default: "" },
@@ -977,14 +979,14 @@ describe("pasting into a path query", () => {
     expect(boldText(doc)).toEqual(["this", "that"]);
     expect(doc.lastChild!.type.name).toBe("taskList");
     expect(serializeEditorDoc(doc).value).toBe(
-      "Open @src/__test__.tsx and **this**\n- [ ] then **that**",
+      "Open @src/__test__.tsx and **this**\n- [ ] then __that__",
     );
   });
 
   it("parses markdown after Escape dismisses the path query", () => {
     const doc = paste("Open @", "__hello__ world", false);
     expect(boldText(doc)).toEqual(["hello"]);
-    expect(serializeEditorDoc(doc).value).toBe("Open @**hello** world");
+    expect(serializeEditorDoc(doc).value).toBe("Open @__hello__ world");
   });
 
   it("keeps the rest of the path's line on that line", () => {
@@ -1112,7 +1114,7 @@ describe("caret stops at styled edges", () => {
 });
 
 it("round trips GitHub atoms exactly for drafts, send and clipboard selection", () => {
-  const url = "https://github.com/BetterWright/betterwright.git?q=One%20Two#readme";
+  const url = "https://github.com/SilverBridge/silverbridge.git?q=One%20Two#readme";
   const map = roundTrip(`see ${url} next`);
   expect(map.value).toBe(`see ${url} next`);
   expect(map.runs.filter((run) => run.nodeName === "composer-github-link")).toHaveLength(1);
@@ -1196,5 +1198,30 @@ describe("markdown model mentions", () => {
     expect(map.value).toBe(value);
     expect(map.runs.filter((run) => run.nodeName === "composer-model")).toHaveLength(1);
     expect(map.runs.filter((run) => run.nodeName === "composer-mention")).toHaveLength(1);
+  });
+});
+
+describe("the marker a style was typed with", () => {
+  it.each([
+    "run __init__ in pkg/__init__.py",
+    "_one_ and *two*, __three__ and **four**",
+    "__a _b_ c__",
+    "___both___ or ***both***",
+    "- [ ] __todo__",
+    "_[note](notes.md) here_",
+  ])("keeps %s", (value) => {
+    expect(roundTrip(value).value).toBe(value);
+  });
+
+  it("falls back to asterisks where underscores would no longer mark anything", () => {
+    const { value } = roundTrip("call __init__ now");
+    const doc = ProseMirrorNode.fromJSON(
+      schema,
+      buildDocJson(value, (name) => ({ label: name, description: null })),
+    );
+    // The space after the word is deleted.
+    const joined = doc.replace(10, 11, Slice.empty);
+    expect(joined.textContent).toBe("call initnow");
+    expect(serializeEditorDoc(joined).value).toBe("call **init**now");
   });
 });

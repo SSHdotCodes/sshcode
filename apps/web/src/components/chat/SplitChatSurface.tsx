@@ -43,6 +43,7 @@ import {
   keptChatViewCapacity,
   type KeptChatView,
 } from "./keptChatViews";
+import { usePreparedChat } from "./usePreparedChat";
 import { usePreloadedPanels } from "./lazyPanels";
 import { ReadyDraftPreparer, ReadyDraftWarmUp, useReadyDraft } from "./readyDraft";
 import { useWorkspaceControlsRoom } from "./useWorkspaceControlsWidth";
@@ -178,7 +179,7 @@ function useSplitHeaderRoom(overlap: SplitHeaderOverlap): string | undefined {
   return overlap === "details" ? "1.5rem" : undefined;
 }
 
-function CollapsedSplitHeaderControl({
+export function CollapsedSplitHeaderControl({
   otherRef,
   overlap,
   onShowOther,
@@ -196,15 +197,15 @@ function CollapsedSplitHeaderControl({
     <div
       data-split-controls
       data-split-collapsed-control
-      className="flex min-w-0 shrink items-center [-webkit-app-region:no-drag]"
+      className="flex min-w-0 max-w-[min(12rem,30%)] shrink items-center [-webkit-app-region:no-drag]"
       style={{ marginRight }}
     >
       <Tooltip>
         <TooltipTrigger
           render={
-            <Button variant="ghost" size="xs" className="max-w-48" onClick={onShowOther}>
+            <Button variant="ghost" size="xs" className="min-w-0 max-w-full" onClick={onShowOther}>
               <ArrowLeftRightIcon />
-              <span className="truncate">{label}</span>
+              <span className="truncate max-sm:sr-only">{label}</span>
             </Button>
           }
         />
@@ -387,6 +388,7 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
   // is on screen, and once it was sent a kept view carries its key.
   const keepReadyDraft = target.kind === "server" && !memoryShort;
   usePreloadedPanels();
+  const prepared = usePreparedChat(nextKeptViews);
   // One keyed list in mount order, so showing or hiding a view never moves another.
   const paneViews: ReadonlyArray<{ key: string; target: ThreadRouteTarget; index: number }> = [
     ...nextKeptViews
@@ -398,6 +400,11 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
           (pane) => pane.kind === "server" && scopedThreadKey(pane.threadRef) === view.threadKey,
         ),
       })),
+    ...(prepared &&
+    !memoryShort &&
+    !nextKeptViews.some((view) => view.threadKey === prepared.threadKey)
+      ? [{ ...prepared, index: -1 }]
+      : []),
     ...panes.flatMap((pane, index) =>
       pane.kind === "draft" ? [{ key: pane.draftId, target: pane, index }] : [],
     ),

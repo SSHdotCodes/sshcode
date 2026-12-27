@@ -514,6 +514,25 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
     }).pipe(Effect.provide(layerKeybindings())),
   );
 
+  it.effect("a late shortcut change cannot add a second binding, and a retry keeps priority", () =>
+    Effect.gen(function* () {
+      const { keybindingsConfigPath } = yield* ServerConfig.ServerConfig;
+      const service = yield* Keybindings.Keybindings;
+      const replace = { key: "mod+j", command: "terminal.toggle" } as const;
+      const first = { key: "mod+alt+v", command: replace.command } as const;
+      const other = { key: first.key, command: "script.other.run" } as const;
+      yield* writeKeybindingsConfig(keybindingsConfigPath, [replace]);
+      yield* service.upsertKeybindingRule({ ...first, replace });
+      yield* service.upsertKeybindingRule(other);
+      const stale = yield* service
+        .upsertKeybindingRule({ ...first, key: "mod+alt+x", replace })
+        .pipe(Effect.result);
+      assert.equal(stale._tag, "Failure");
+      yield* service.upsertKeybindingRule({ ...first, replace });
+      assert.deepEqual(yield* readKeybindingsConfig(keybindingsConfigPath), [first, other]);
+    }).pipe(Effect.provide(layerKeybindings())),
+  );
+
   it.effect("replacing with a rule that already exists elsewhere does not duplicate it", () =>
     Effect.gen(function* () {
       const { keybindingsConfigPath } = yield* ServerConfig.ServerConfig;
@@ -679,6 +698,33 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
         const persistedView = persisted.map(({ key, command }) => ({ key, command }));
         assert.deepEqual(persistedView, [{ key: "mod+j", command: "terminal.toggle" }]);
       }).pipe(Effect.provide(layerKeybindings())),
+  );
+
+  it.effect(
+    "a foreground check finds new shortcuts and tells every window once without reports",
+    () =>
+      Effect.gen(function* () {
+        const { keybindingsConfigPath } = yield* ServerConfig.ServerConfig;
+        const service = yield* Keybindings.Keybindings;
+        yield* service.start;
+        const changes = yield* service.subscribeChanges;
+        yield* writeKeybindingsConfig(keybindingsConfigPath, [
+          { key: "mod+r", command: "script.outside.run" },
+        ]);
+        const current = yield* service.loadConfigState;
+        assert.isTrue(current.keybindings.some((rule) => rule.command === "script.outside.run"));
+        yield* service.loadConfigState;
+        const next = yield* service.upsertKeybindingRule({
+          key: "mod+alt+t",
+          command: "script.second.run",
+        });
+        const events = yield* changes.pipe(
+          Stream.map((value) => value.keybindings),
+          Stream.take(2),
+          Stream.runCollect,
+        );
+        assert.deepEqual(events, [current.keybindings, next]);
+      }).pipe(Effect.scoped, Effect.provide(layerKeybindings())),
   );
 
   it.effect("caches loaded resolved config across repeated reads", () =>

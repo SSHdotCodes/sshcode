@@ -85,10 +85,12 @@ interface EnvironmentQueryAtomOptions<Input, A, E, R> extends Omit<
   /**
    * `emit` shows a provisional value while the query keeps waiting. The settled
    * result replaces it, so catch failures that should keep it on screen.
+   * `previous` is the value already shown for this computer and input, if any.
    */
   readonly execute: (
     input: Input,
     emit: (value: A) => Effect.Effect<void>,
+    previous: Option.Option<NoInfer<A>>,
   ) => Effect.Effect<A, E, R>;
   readonly persistence?: QueryPersistence<A>;
   readonly staleTimeMs?: number;
@@ -859,7 +861,9 @@ export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
         const runFetch = (session: RpcSession.RpcSession) =>
           runInEnvironment(
             target.environmentId,
-            options.execute(target.input, emit).pipe(pendingOnceSessionReplaced(session)),
+            options
+              .execute(target.input, emit, Option.flatMap(self, AsyncResult.value))
+              .pipe(pendingOnceSessionReplaced(session)),
           ).pipe(
             Effect.tap((value) =>
               Clock.monotonicTimeNanos.pipe(
@@ -1097,6 +1101,7 @@ export function createEnvironmentRpcQueryAtomFamily<
     readonly execute?: (
       input: EnvironmentRpcInput<TTag>,
       emit: (value: EnvironmentRpcSuccess<TTag>) => Effect.Effect<void>,
+      previous: Option.Option<EnvironmentRpcSuccess<TTag>>,
     ) => Effect.Effect<
       EnvironmentRpcSuccess<TTag>,
       EnvironmentRpcFailure<TTag> | EnvironmentRpcUnavailableError,
@@ -1141,7 +1146,8 @@ export function createEnvironmentRpcQueryAtomFamily<
     execute: (
       input: EnvironmentRpcInput<TTag>,
       emit: (value: EnvironmentRpcSuccess<TTag>) => Effect.Effect<void>,
-    ) => options.execute?.(input, emit) ?? request(options.tag, input),
+      previous: Option.Option<EnvironmentRpcSuccess<TTag>>,
+    ) => options.execute?.(input, emit, previous) ?? request(options.tag, input),
   });
 }
 

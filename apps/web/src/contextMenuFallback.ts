@@ -360,8 +360,32 @@ export function showContextMenuFallback<T extends string>(
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const menuStack: HTMLDivElement[] = [];
     const submenuTriggerStack: Array<HTMLButtonElement | undefined> = [];
+    const rootPosition = { left: position?.x ?? 0, top: position?.y ?? 0 };
     let isDisposed = false;
     let canDismissFromPointer = false;
+
+    const positionMenuAtLevel = (level: number) => {
+      const menu = menuStack[level];
+      if (!menu) return;
+      const parentTrigger = submenuTriggerStack[level];
+      if (!parentTrigger) {
+        clampMenuPosition(menu, rootPosition.left, rootPosition.top);
+        return;
+      }
+      const triggerRect = parentTrigger.getBoundingClientRect();
+      const menuRect = menu.getBoundingClientRect();
+      const rightEdgeLeft = triggerRect.right + 4;
+      const fitsRight = rightEdgeLeft + menuRect.width + 4 <= window.innerWidth;
+      const flippedLeft = triggerRect.left - menuRect.width - 4;
+      const targetLeft = fitsRight ? rightEdgeLeft : flippedLeft;
+      clampMenuPosition(menu, targetLeft, triggerRect.top);
+    };
+
+    const onResize = () => {
+      for (let level = 0; level < menuStack.length; level += 1) {
+        positionMenuAtLevel(level);
+      }
+    };
 
     const dismiss = () => cleanup(null);
 
@@ -376,6 +400,7 @@ export function showContextMenuFallback<T extends string>(
       document.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("contextmenu", onContextMenu, true);
+      window.removeEventListener?.("resize", onResize);
       const shouldRestoreFocus = isNodeWithinMenuStack(document.activeElement, menuStack);
       for (const menu of menuStack) {
         menu.remove();
@@ -611,18 +636,12 @@ export function showContextMenuFallback<T extends string>(
           if (hasChildren) {
             const openSubmenu = (focusFirstItem = false) => {
               const rect = button.getBoundingClientRect();
-              const nextLeft = rect.right + 4;
-              const nextTop = rect.top;
-              openMenu(item.children!, nextLeft, nextTop, level + 1, button);
+              openMenu(item.children!, rect.right + 4, rect.top, level + 1, button);
               button.setAttribute("aria-expanded", "true");
 
               const childMenu = menuStack[level + 1];
               if (!childMenu) {
                 return;
-              }
-              const childRect = childMenu.getBoundingClientRect();
-              if (childRect.right > window.innerWidth) {
-                clampMenuPosition(childMenu, rect.left - childRect.width - 4, rect.top);
               }
               if (focusFirstItem) {
                 [...childMenu.querySelectorAll<HTMLButtonElement>("button")]
@@ -659,15 +678,19 @@ export function showContextMenuFallback<T extends string>(
       document.body.appendChild(menu);
       menuStack[level] = menu;
       submenuTriggerStack[level] = parentTrigger;
+      positionMenuAtLevel(level);
 
       requestAnimationFrame(() => {
-        clampMenuPosition(menu, preferredLeft, preferredTop);
+        if (!isDisposed && menuStack[level] === menu) {
+          positionMenuAtLevel(level);
+        }
       });
     };
 
     document.addEventListener("keydown", onKeyDown);
     document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("contextmenu", onContextMenu, true);
+    window.addEventListener?.("resize", onResize);
     openMenu(items, position?.x ?? 0, position?.y ?? 0, 0);
     activeContextMenuDismiss = dismiss;
     [...menuStack[0]!.querySelectorAll("button")].find((button) => !button.disabled)?.focus();

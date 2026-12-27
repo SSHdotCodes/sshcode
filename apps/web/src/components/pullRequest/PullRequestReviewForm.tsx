@@ -63,6 +63,7 @@ export function PullRequestReviewForm({
   environmentId,
   reference,
   headSha,
+  baseBranch,
   verdicts,
   requestChangesSummaryRequired,
   textareaRef,
@@ -75,6 +76,7 @@ export function PullRequestReviewForm({
   reference: PullRequestRef;
   /** The commit the page shows, which is the one the review is about. */
   headSha: string | undefined;
+  baseBranch?: string;
   verdicts: ReadonlyArray<PullRequestReviewVerdict>;
   requestChangesSummaryRequired: boolean;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
@@ -83,7 +85,11 @@ export function PullRequestReviewForm({
   onSubmitted: () => void;
   onRefused: () => void;
 }) {
-  const [requestedVerdict, setRequestedVerdict] = useState<PullRequestReviewVerdict>("comment");
+  const [choice, setChoice] = useState<{
+    value: PullRequestReviewVerdict;
+    headSha: string | undefined;
+    baseBranch: string | undefined;
+  } | null>(null);
   const comments = usePendingReviewComments(reference);
   const reviewKey = pullRequestReviewKey(reference);
   // The panel stays mounted while the selected pull request changes. Keeping summaries beside
@@ -98,8 +104,16 @@ export function PullRequestReviewForm({
   });
 
   const offered = VERDICTS.filter((verdict) => verdicts.includes(verdict.value));
+  // A refresh can change the comparison under an open review. Keep the words, but
+  // do not submit a verdict on different code or silently turn it into a comment.
+  const needsChoice =
+    choice !== null &&
+    choice.value !== "comment" &&
+    (choice.headSha !== headSha || choice.baseBranch !== baseBranch);
   const selectedVerdict =
-    offered.find((verdict) => verdict.value === requestedVerdict) ?? offered[0];
+    needsChoice && offered.length > 1
+      ? undefined
+      : (offered.find((verdict) => verdict.value === choice?.value) ?? offered[0]);
 
   // Line numbers count in the commit they were read in, so comments written before a push are sent
   // for that commit and the host carries them over. An approval is about what is there now.
@@ -145,6 +159,7 @@ export function PullRequestReviewForm({
       submittedComments.map((comment) => comment.id),
     );
     clearSummary(reviewKey, submittedBody);
+    setChoice(null);
     toastManager.add({ type: "success", title: verdict.sent });
     onSubmitted();
   };
@@ -178,13 +193,13 @@ export function PullRequestReviewForm({
             value={selectedVerdict?.value ?? null}
             disabled={pending}
             onValueChange={(value) => {
-              if (value !== null) setRequestedVerdict(value);
+              if (value !== null) setChoice({ value, headSha, baseBranch });
             }}
           >
             <SelectTrigger size="xs" className="mr-auto w-auto min-w-0" aria-label="Review verdict">
               <span className="flex items-center gap-1.5">
                 {selectedVerdict?.icon}
-                {selectedVerdict?.label}
+                {selectedVerdict?.label ?? "Choose verdict"}
               </span>
             </SelectTrigger>
             <SelectPopup side="top" alignItemWithTrigger={false}>

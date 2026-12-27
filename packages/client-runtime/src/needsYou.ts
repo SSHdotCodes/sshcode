@@ -3,6 +3,7 @@ import {
   isHelperThreadId,
   isProviderNativeSubagentThread,
   SCHEDULE_PAUSED_CHAT_DELETED,
+  SECRET_REQUEST_TURN_ITEM_ID_PREFIX,
   type CommandId,
   type EnvironmentId,
   type NeedsYouItem,
@@ -12,6 +13,7 @@ import {
   type ProviderApprovalDecision,
   type ProviderInstanceId,
   type ScheduledTask,
+  type ScopedThreadRef,
   type ServerProvider,
   type ThreadId,
   type UserInputImage,
@@ -20,7 +22,7 @@ import { isDiskFullMessage } from "@t3tools/shared/diskFull";
 import { isRefusedKey } from "@t3tools/shared/refusedKey";
 import * as DateTime from "effect/DateTime";
 
-import { resolveChatStatus } from "./state/chatOrder.ts";
+import { isChatOnSettledShelf, resolveChatStatus } from "./state/chatOrder.ts";
 import type { EnvironmentThreadShell } from "./state/models.ts";
 import { displayThreadTitle } from "./privacy.ts";
 import { formatProviderResetTime, signedOutByRun } from "./providerHealth.ts";
@@ -88,6 +90,8 @@ export interface NeedsYouRow {
   /** The chat this row is about, and the one Open goes to. */
   readonly threadId: ThreadId | null;
   readonly openThreadId: ThreadId | null;
+  /** Where to open a delegated question when its lead is on another computer. */
+  readonly remoteLead?: ScopedThreadRef;
   /** Chat or subagent title, task name, provider or agent name. */
   readonly title: string;
   /** For a subagent: its lead chat's title, shown muted. */
@@ -134,7 +138,12 @@ export function needsYouPlanThreadIds(
 ): ReadonlyArray<ThreadId> {
   const ids: ThreadId[] = [];
   for (const shell of shells) {
-    if (shell.hasActionableProposedPlan && shell.archivedAt === null && shell.deletedAt === null)
+    if (
+      shell.hasActionableProposedPlan &&
+      shell.archivedAt === null &&
+      shell.deletedAt === null &&
+      !isChatOnSettledShelf(shell)
+    )
       ids.push(shell.id);
     if (ids.length === 100) break;
   }
@@ -242,28 +251,38 @@ function isSubagent(shell: EnvironmentThreadShell): boolean {
 function questionIsForLead(shell: EnvironmentThreadShell): boolean {
   return (
     isSubagent(shell) &&
-    shell.forkedFrom?.type === "node" &&
+    (shell.forkedFrom?.type === "node" || shell.lineage.parentEnvironmentId !== undefined) &&
     !isProviderNativeSubagentThread(shell.source)
+  );
+}
+
+function indexShells(environments: ReadonlyArray<NeedsYouEnvironment>) {
+  return new Map(
+    environments.map(
+      ({ environmentId, shells }) =>
+        [environmentId, new Map(shells.map((shell) => [String(shell.id), shell]))] as const,
+    ),
   );
 }
 
 /** The lead chat above a subagent: the nearest ancestor that is not a subagent. */
 function leadShell(
   shell: EnvironmentThreadShell,
-  byId: ReadonlyMap<string, EnvironmentThreadShell>,
+  index: ReturnType<typeof indexShells>,
 ): EnvironmentThreadShell | null {
   let current: EnvironmentThreadShell | undefined = shell;
   for (let depth = 0; current && isSubagent(current) && depth < 16; depth++) {
     const parentId: ThreadId | null = current.lineage.parentThreadId;
-    current = parentId === null ? undefined : byId.get(parentId);
+    const computer: EnvironmentId = current.lineage.parentEnvironmentId ?? current.environmentId;
+    current = parentId === null ? undefined : index.get(computer)?.get(parentId);
   }
-  return current && current !== shell ? current : null;
+  return current && current !== shell && !isSubagent(current) ? current : null;
 }
 
 function isLive(
   shell: EnvironmentThreadShell | undefined,
   nowIso: string,
-  byId: ReadonlyMap<string, EnvironmentThreadShell>,
+  index: ReturnType<typeof indexShells>,
 ): shell is EnvironmentThreadShell {
   if (
     shell === undefined ||
@@ -274,7 +293,7 @@ function isLive(
   )
     return false;
   if (isSubagent(shell)) {
-    const lead = leadShell(shell, byId);
+    const lead = leadShell(shell, index);
     if (
       lead !== null &&
       (lead.archivedAt !== null ||
@@ -386,12 +405,13 @@ function providerTitle(providers: ReadonlyArray<ServerProvider>, instanceId: Pro
 export function needsYouEnvironmentRows(
   environment: NeedsYouEnvironment,
   now: number,
+  index = indexShells([environment]),
 ): ReadonlyArray<NeedsYouRow> {
   const { environmentId } = environment;
   const nowIso = DateTime.formatIso(DateTime.makeUnsafe(now));
-  const byId = new Map(environment.shells.map((shell) => [String(shell.id), shell]));
+  const byId = index.get(environmentId)!;
   const live = (shell: EnvironmentThreadShell | undefined): shell is EnvironmentThreadShell =>
-    isLive(shell, nowIso, byId);
+    isLive(shell, nowIso, index);
   const rows: NeedsYouRow[] = [];
   const base = {
     environmentId,
@@ -405,9 +425,9 @@ export function needsYouEnvironmentRows(
   const chatRow = (
     shell: EnvironmentThreadShell,
     row: Pick<NeedsYouRow, "key" | "kind" | "text" | "since" | "actions"> &
-      Partial<Pick<NeedsYouRow, "item" | "resetsAt" | "openThreadId">>,
+      Partial<Pick<NeedsYouRow, "item" | "resetsAt" | "openThreadId" | "remoteLead">>,
   ): NeedsYouRow => {
-    const lead = isSubagent(shell) ? leadShell(shell, byId) : null;
+    const lead = isSubagent(shell) ? leadShell(shell, index) : null;
     return {
       ...base,
       openThreadId: shell.id,
@@ -501,12 +521,48 @@ export function needsYouEnvironmentRows(
     }
   }
 
-  for (const item of environment.items ?? []) {
+  // The shell can get here before the detailed requests, or the computer can
+  // disconnect between the two. Offer only Open until the real choices arrive.
+  const items = [...(environment.items ?? [])];
+  const listed = new Set(items.map((item) => item.id));
+  for (const shell of environment.shells) {
+    const request = shell.source.pendingRuntimeRequest;
+    if (!request || request.kind === "auth_refresh" || request.kind === "dynamic_tool_call")
+      continue;
+    const secret = request.id.startsWith(SECRET_REQUEST_TURN_ITEM_ID_PREFIX);
+    const id = `${secret ? "secret" : "request"}:${request.id}`;
+    if (listed.has(id)) continue;
+    items.push({
+      id,
+      kind: secret ? "secret" : request.kind === "user_input" ? "question" : "approval",
+      at: request.createdAt,
+      threadId: shell.id,
+      requestKind: request.kind,
+      ...(request.kind === "user_input" && !secret ? { text: "Open the chat to answer" } : {}),
+      ...(request.id.startsWith(`${SECRET_REQUEST_TURN_ITEM_ID_PREFIX}api-key:`)
+        ? { detail: "API key" }
+        : {}),
+    });
+  }
+
+  for (const item of items) {
     if (!KIND_RANK.has(item.kind) && item.kind !== "board-question") continue;
     const shell = byId.get(String(item.threadId));
     if (!live(shell)) continue;
+    if (
+      (item.kind === "plan" || item.kind === "monitor-died" || item.kind === "restart-stopped") &&
+      isChatOnSettledShelf(shell)
+    )
+      continue;
     const since = DateTime.toEpochMillis(item.at);
     const key = `${environmentId}:${item.id}`;
+    // An idle chat's visit can arrive from another computer without refreshing the list.
+    // Follow the server's trackedEntryCleared while the cached list catches up.
+    if (
+      (item.kind === "monitor-died" || item.kind === "restart-stopped") &&
+      (epochMs(shell.lastVisitedAt) ?? 0) >= since
+    )
+      continue;
     switch (item.kind) {
       case "approval":
         rows.push(
@@ -521,8 +577,21 @@ export function needsYouEnvironmentRows(
         );
         break;
       case "question": {
+        // An async question on a local subagent whose run already ended is no longer
+        // blocking its parent, matching `subagentWaitsOn` in the sidebar and chat view.
+        const latestStatus = shell.latestRun?.status;
+        if (
+          isSubagent(shell) &&
+          shell.lineage.parentEnvironmentId === undefined &&
+          shell.runtime?.activeRunId === null &&
+          (latestStatus === "completed" ||
+            latestStatus === "failed" ||
+            latestStatus === "cancelled" ||
+            latestStatus === "interrupted")
+        )
+          break;
         const forLead = questionIsForLead(shell);
-        const lead = forLead ? leadShell(shell, byId) : null;
+        const lead = forLead ? leadShell(shell, index) : null;
         rows.push(
           chatRow(shell, {
             key,
@@ -531,7 +600,11 @@ export function needsYouEnvironmentRows(
             since,
             item,
             actions: forLead ? [OPEN] : [...answerActions(item), OPEN],
-            ...(lead ? { openThreadId: lead.id } : {}),
+            ...(lead === null
+              ? {}
+              : lead.environmentId === environmentId
+                ? { openThreadId: lead.id }
+                : { remoteLead: { environmentId: lead.environmentId, threadId: lead.id } }),
           }),
         );
         break;
@@ -561,8 +634,8 @@ export function needsYouEnvironmentRows(
         );
         break;
       case "plan":
-        // The agent is at work again, as `chatNeedsYou` has it.
-        if (resolveChatStatus(shell) === "working") break;
+        // A cached plan can outlast a switch to Code or a new turn.
+        if (shell.interactionMode !== "plan" || resolveChatStatus(shell) === "working") break;
         rows.push(
           chatRow(shell, {
             key,
@@ -575,6 +648,8 @@ export function needsYouEnvironmentRows(
         );
         break;
       case "restart-stopped":
+        if (item.runId !== undefined && shell.latestRun && shell.latestRun.runId !== item.runId)
+          break;
         rows.push(
           chatRow(shell, {
             key,
@@ -605,10 +680,9 @@ export function needsYouEnvironmentRows(
   }
 
   // Older servers do not list plans; the shell still says one is ready.
-  const listedPlans =
-    environment.items === null
-      ? null
-      : new Set(environment.items.filter((item) => item.kind === "plan").map((i) => i.threadId));
+  const listedPlans = new Set(
+    environment.items?.filter((item) => item.kind === "plan").map((i) => i.threadId),
+  );
   const signedOut = environment.providers.filter(
     (provider) =>
       provider.enabled &&
@@ -620,10 +694,10 @@ export function needsYouEnvironmentRows(
     signedOut.map((provider) => [provider.instanceId, { chats: 0, lastAt: 0 }]),
   );
   for (const shell of environment.shells) {
-    if (!live(shell)) continue;
+    if (!live(shell) || isChatOnSettledShelf(shell)) continue;
     const failed =
       failureNeedsYou(shell, now) ||
-      (isSubagent(shell) && subagentFailureNeedsYou(shell, leadShell(shell, byId), now));
+      (isSubagent(shell) && subagentFailureNeedsYou(shell, leadShell(shell, index), now));
     const stopped =
       shell.runtime?.lastErrorClass === "authentication_error" &&
       !isRefusedKey(shell.runtime.lastError ?? "")
@@ -651,7 +725,6 @@ export function needsYouEnvironmentRows(
     if (
       shell.hasActionableProposedPlan &&
       resolveChatStatus(shell) !== "working" &&
-      listedPlans !== null &&
       !listedPlans.has(shell.id)
     ) {
       // The server's list is behind the shell for a moment; show the plan anyway.
@@ -768,7 +841,12 @@ export function needsYouKindLabel(row: Pick<NeedsYouRow, "kind" | "item">): stri
 
 /** The row's muted detail line: its kind, then its text. A Link pause's text says it all. */
 export function needsYouDetailText(row: Pick<NeedsYouRow, "kind" | "item" | "text">): string {
-  return row.kind === "link-paused" ? row.text : `${needsYouKindLabel(row)} · ${row.text}`;
+  if (row.kind === "link-paused") return row.text;
+  const text =
+    row.kind === "failed"
+      ? row.text.replace(/^Stopped:\s*(\S)/u, (_, first: string) => first.toUpperCase())
+      : row.text;
+  return `${needsYouKindLabel(row)} · ${text}`;
 }
 
 /** When a limited row's allowance is back; a weekly limit's names its day. */
@@ -816,7 +894,10 @@ export function buildNeedsYouRows(
   environments: ReadonlyArray<NeedsYouEnvironment>,
   now: number,
 ): ReadonlyArray<NeedsYouRow> {
-  const rows = environments.flatMap((environment) => needsYouEnvironmentRows(environment, now));
+  const index = indexShells(environments);
+  const rows = environments.flatMap((environment) =>
+    needsYouEnvironmentRows(environment, now, index),
+  );
   // Copy before sorting: phones run engines without Array.prototype.toSorted.
   return [...rows].sort(compareNeedsYouRows);
 }

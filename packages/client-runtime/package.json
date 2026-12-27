@@ -339,6 +339,22 @@
       "types": "./src/state/usageContributors.ts",
       "default": "./src/state/usageContributors.ts"
     },
+    "./wrapped/report": {
+      "types": "./src/wrapped/report.ts",
+      "default": "./src/wrapped/report.ts"
+    },
+    "./wrapped/story": {
+      "types": "./src/wrapped/story.ts",
+      "default": "./src/wrapped/story.ts"
+    },
+    "./wrapped/season": {
+      "types": "./src/wrapped/season.ts",
+      "default": "./src/wrapped/season.ts"
+    },
+    "./state/wrapped": {
+      "types": "./src/state/wrapped.ts",
+      "default": "./src/state/wrapped.ts"
+    },
     "./state/usage": {
       "types": "./src/state/usage.ts",
       "default": "./src/state/usage.ts"

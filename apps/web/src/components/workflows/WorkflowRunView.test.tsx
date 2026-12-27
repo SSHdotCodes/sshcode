@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 const mocks = vi.hoisted(() => ({
   runs: [] as unknown[],
+  workflows: [] as unknown[],
   href: "/",
   navigate: vi.fn(),
   start: vi.fn(),
@@ -35,7 +36,7 @@ vi.mock("./workflowModels", () => ({
 vi.mock("./useWorkflows", () => ({
   useWorkflowCommands: () => ({ start: mocks.start }),
   useWorkflowsState: () => ({
-    state: { version: 1, workflows: [], runs: mocks.runs },
+    state: { version: 1, workflows: mocks.workflows, runs: mocks.runs },
     canEdit: true,
   }),
 }));
@@ -75,6 +76,7 @@ beforeEach(() => {
     },
   );
   mocks.runs = [run];
+  mocks.workflows = [snapshot];
   root = createRoot(document.body.appendChild(document.createElement("div")));
   act(() => root.render(<WorkflowRunPage environmentId={environmentId} runId={run.id} />));
 });
@@ -162,4 +164,63 @@ it.each([
   mocks.href = href;
   await act(async () => answer({ ok: true, value: { runId: "next" } }));
   expect(mocks.navigate).toHaveBeenCalledTimes(opens);
+});
+
+it("keeps the original drawing in history but starts the current workflow by name", async () => {
+  mocks.runs = [{ ...run, status: "completed", origin: "workflows" }];
+  mocks.workflows = [{ ...snapshot, name: "New team" }];
+  const show = () =>
+    act(async () => root.render(<WorkflowRunPage environmentId={environmentId} runId={run.id} />));
+  const action = (label: string) =>
+    [...document.querySelectorAll("button")].find((button) => button.textContent === label);
+  await show();
+  expect(document.querySelector("h1")?.textContent).toBe(snapshot.name);
+  await act(async () => action("Run again")!.click());
+  expect(document.querySelector('[role="dialog"] h2')?.textContent).toBe("Start New team");
+
+  // Another window deletes the workflow while the task is open.
+  mocks.workflows = [];
+  mocks.start.mockClear();
+  await show();
+  const task = document.querySelector("textarea")!;
+  expect(task.value).toBe(run.task);
+  await act(async () => task.form!.requestSubmit());
+  expect(mocks.start).not.toHaveBeenCalled();
+  expect(action("Edit workflow")).toBeUndefined();
+  expect(action("Run again")).toBeUndefined();
+  expect(action("Open lead chat")).toBeDefined();
+});
+
+it("shows the current drawing's problems before asking for another task", async () => {
+  mocks.runs = [{ ...run, status: "completed", origin: "workflows" }];
+  mocks.workflows = [
+    {
+      ...snapshot,
+      nodes: snapshot.nodes.map((node) =>
+        node.id === snapshot.rootNodeId ? { ...node, label: "Reviewer", model: null } : node,
+      ),
+    },
+  ];
+  mocks.start.mockClear();
+  mocks.navigate.mockClear();
+  const click = (label: string) =>
+    act(async () =>
+      [...document.querySelectorAll("button")]
+        .find((button) => button.textContent === label)!
+        .click(),
+    );
+  await act(async () =>
+    root.render(<WorkflowRunPage environmentId={environmentId} runId={run.id} />),
+  );
+  await click("Run again");
+  const dialog = document.querySelector('[role="dialog"]')!;
+  expect(dialog.textContent).toContain("Fix these first");
+  expect(dialog.textContent).toContain("Reviewer: Choose a model.");
+  expect(dialog.querySelector("textarea")).toBeNull();
+  await click("Show on canvas");
+  expect(mocks.start).not.toHaveBeenCalled();
+  expect(mocks.navigate).toHaveBeenCalledWith({
+    to: "/workflows/$environmentId/$workflowId",
+    params: { environmentId, workflowId: snapshot.id },
+  });
 });

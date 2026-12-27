@@ -328,6 +328,23 @@ it.effect(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect(
+  "checks a reading from before the clock was corrected instead of waiting to catch up",
+  () =>
+    Effect.gen(function* () {
+      const ahead = provider("codex", "1970-01-01T01:00:00.000Z");
+      const current = provider("codex");
+      yield* withRegistry(
+        [{ provider: ahead, refresh: Effect.succeed(current) }],
+        Effect.gen(function* () {
+          const registry = yield* ProviderRegistry.ProviderRegistry;
+          const [checked] = yield* registry.getProvidersForUsageLimits();
+          expect(checked?.usageLimits?.checkedAt).toBe(current.checkedAt);
+        }),
+      );
+    }),
+);
+
 it.effect("does not refresh a fresh reading even when provider health is old", () =>
   Effect.gen(function* () {
     const calls = yield* Ref.make(0);
@@ -494,6 +511,40 @@ it.effect("a check that hangs holds up nobody once its three seconds are over", 
         yield* Fiber.join(asked);
         yield* registry.getProvidersForUsageLimits();
         expect((yield* Clock.currentTimeMillis) - start).toBe(1000);
+      }),
+    );
+  }),
+);
+
+it.effect("setting the clock back cannot extend a limit check or its retry delay", () =>
+  Effect.gen(function* () {
+    const account = provider("codex");
+    let attempts = 0;
+    const refresh = Effect.suspend(() =>
+      ++attempts === 1 ? Effect.succeed(account) : Effect.never,
+    );
+    yield* TestClock.setTime(60 * 60_000);
+    yield* withRegistry(
+      [{ provider: account, refresh }],
+      Effect.gen(function* () {
+        const registry = yield* ProviderRegistry.ProviderRegistry;
+        yield* registry.getProvidersForUsageLimits();
+        expect(attempts).toBe(1);
+        // The first check put this account on a one-minute backoff.
+        yield* TestClock.setTime(30 * 60_000);
+        const second = yield* registry
+          .getProvidersForUsageLimits()
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("3 seconds");
+        yield* Fiber.join(second);
+        expect(attempts).toBe(2);
+        // A caller joining the second check should never wait longer than three seconds.
+        yield* TestClock.setTime(15 * 60_000);
+        const joined = yield* registry
+          .getProvidersForUsageLimits()
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("3 seconds");
+        expect(joined.pollUnsafe()).toBeDefined();
       }),
     );
   }),
@@ -1122,6 +1173,41 @@ it.effect("the limits of one maker's plan say nothing about another maker's refu
         });
         expect(yield* afterReading(opencode(9, goPlan))).toBeUndefined();
       }),
+    );
+  }),
+);
+
+it.effect("a stuck status check releases the account and its waiters for a fresh check", () =>
+  Effect.gen(function* () {
+    const account = provider("codex");
+    const thaw = yield* Deferred.make<void>();
+    const started = yield* Deferred.make<void>();
+    const returned = yield* Deferred.make<void>();
+    let attempts = 0;
+    const refresh = Effect.gen(function* () {
+      if (++attempts > 1) return { ...account, version: "2.0.0" };
+      yield* Deferred.succeed(started, undefined);
+      yield* Deferred.await(thaw).pipe(Effect.uninterruptible);
+      yield* Deferred.succeed(returned, undefined);
+      return { ...account, version: "1.0.0" };
+    });
+    yield* withRegistry(
+      [{ provider: account, refresh }],
+      Effect.gen(function* () {
+        const registry = yield* ProviderRegistry.ProviderRegistry;
+        const check = registry.refreshInstance(account.instanceId);
+        const first = yield* check.pipe(Effect.forkChild);
+        yield* Deferred.await(started);
+        const second = yield* check.pipe(Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("3 minutes");
+        expect(first.pollUnsafe()).toBeDefined();
+        expect(second.pollUnsafe()).toBeDefined();
+        expect(attempts).toBe(1);
+        expect((yield* check)[0]?.version).toBe("2.0.0");
+        yield* Deferred.succeed(thaw, undefined);
+        yield* Deferred.await(returned);
+        expect((yield* registry.getProviders)[0]?.version).toBe("2.0.0");
+      }).pipe(Effect.ensuring(Deferred.succeed(thaw, undefined))),
     );
   }),
 );

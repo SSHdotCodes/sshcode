@@ -31,6 +31,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef, scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { environmentThreadDetails, createdChatShellAtom } from "../../state/threads";
 import * as DateTime from "effect/DateTime";
+import { Atom } from "effect/reactivity";
 import {
   resolveHandoffEndpoints,
   type HandoffEndpoints,
@@ -51,6 +52,7 @@ import {
   subagentActivityLine,
   subagentChatsNeedingYou,
   subagentLine,
+  subagentOutcome,
   formatSubagentDisplayTitle,
   subagentCardDetail,
   SUBAGENT_SPEED_LABELS,
@@ -125,6 +127,7 @@ export function V2LifecycleRow(props: {
   readonly renderSubagentImages?: (paths: ReadonlyArray<string>) => ReactNode;
   /** A member of an opened team: one line instead of a card. */
   readonly subagentLayout?: "card" | "line" | undefined;
+  readonly inherited?: boolean;
 }) {
   const { item } = props;
   if (item.type === "run_interrupt_request") {
@@ -209,7 +212,9 @@ export function V2LifecycleRow(props: {
     return (
       <SubagentTimelineLink
         parentRef={scopeThreadRef(props.environmentId, item.threadId)}
+        findEntryId={item.id}
         subagentId={item.subagentId}
+        inherited={props.inherited}
         providerInstanceId={item.providerInstanceId}
         origin={item.origin}
         status={item.status}
@@ -401,9 +406,13 @@ export function SubagentReports(props: {
 }
 
 const SUBAGENT_REPORTS_SHOWN = 6;
+const NO_LIVE_PARENT = Atom.make(null);
 
 function SubagentTimelineLink(props: {
   readonly parentRef: ScopedThreadRef;
+  readonly inherited?: boolean | undefined;
+  /** The item find in chat finds this card by. Notices about a subagent have none. */
+  readonly findEntryId?: string | undefined;
   readonly subagentId: NodeId;
   readonly providerInstanceId: ProviderInstanceId;
   readonly origin: OrchestrationV2Subagent["origin"];
@@ -429,7 +438,7 @@ function SubagentTimelineLink(props: {
   };
 }) {
   const agent = useAtomValue(
-    environmentThreadDetails.threadAtom(props.parentRef),
+    props.inherited ? NO_LIVE_PARENT : environmentThreadDetails.threadAtom(props.parentRef),
     (thread) => findProjectedSubagent(thread?.projection.subagents, props.subagentId) ?? null,
   );
   const threadId = props.threadId;
@@ -449,6 +458,7 @@ function SubagentTimelineLink(props: {
   // (token use High) also rides on its chat's shell.
   const childShell = useThreadShell(
     threadId &&
+      !props.inherited &&
       props.event === undefined &&
       pause === undefined &&
       isActiveSubagentStatus(liveStatus)
@@ -456,11 +466,12 @@ function SubagentTimelineLink(props: {
         scopeThreadRef(agent?.remote?.environmentId ?? props.parentRef.environmentId, threadId)
       : null,
   );
-  const asking = useChildThreadInputs(props.event === undefined ? props.parentRef : null);
+  const canAsk = !props.inherited && props.event === undefined && liveStatus !== "completed";
+  const asking = useChildThreadInputs(canAsk ? props.parentRef : null);
   const waitsOn = childShell === null ? null : subagentWaitsOn(childShell.source);
   // Its own question, or one from a subagent under it.
   const needsYou =
-    threadId === null || props.event !== undefined
+    threadId === null || !canAsk
       ? null
       : subagentNeedsYou(childShell?.source, {
           approval: asking.some((child) => child.id === threadId && child.hasPendingApprovals),
@@ -481,10 +492,10 @@ function SubagentTimelineLink(props: {
     props.provider;
   const liveProgress = childShell?.source.liveProgress;
   const waitingLabel =
-    childShell === null || liveStatus !== "running"
-      ? null
-      : waitsOn === "lead"
-        ? SUBAGENT_WAITS_ON_LEAD
+    waitsOn === "lead"
+      ? SUBAGENT_WAITS_ON_LEAD
+      : childShell === null || liveStatus !== "running"
+        ? null
         : subagentBackgroundWaitLabel({
             runtimeStatus: childShell.runtime?.status ?? null,
             longRunningWork: childShell.longRunningWork,
@@ -521,6 +532,8 @@ function SubagentTimelineLink(props: {
       : waitingLabel !== null || needsYou !== null
         ? (subagentActivityLine(childShell?.source) ?? subagentCardDetail(rawDetail))
         : line.detail;
+  const outcome = subagentOutcome({ status: liveStatus, progress, result });
+  const detailEntryId = detail !== null && detail === outcome ? props.findEntryId : undefined;
   const timing = {
     status: liveStatus,
     startedAt: isoOrNull(agent?.startedAt ?? props.startedAt),
@@ -548,6 +561,7 @@ function SubagentTimelineLink(props: {
         driver={props.driver}
         provider={provider}
         title={title}
+        titleEntryId={props.findEntryId}
         status={liveStatus}
         imageCount={imagePaths.length}
         elapsed={<SubagentElapsed agent={timing} />}
@@ -611,6 +625,8 @@ function SubagentTimelineLink(props: {
       <SubagentTeamRow
         title={title}
         line={line}
+        titleEntryId={props.findEntryId}
+        detailEntryId={detailEntryId}
         status={pause ? null : (status ?? liveStatus)}
         statusLabel={statusLabel}
         model={model}
@@ -652,6 +668,7 @@ function SubagentTimelineLink(props: {
               driver={props.driver}
               provider={provider}
               title={title}
+              titleEntryId={props.findEntryId}
               status={liveStatus}
               statusLabel={waitingLabel ?? subagentStatusLabel(liveStatus, true)}
               modelLabel={[
@@ -687,11 +704,13 @@ function SubagentTimelineLink(props: {
           <SubagentCard
             model={model}
             title={title}
+            titleEntryId={props.findEntryId}
             status={status}
             statusLabel={statusLabel}
             usageLimitPause={pause}
             needsYou={needsYou !== null}
             detail={detail}
+            detailEntryId={detailEntryId}
             driver={props.driver}
             provider={provider}
             modelLabel={
@@ -811,7 +830,7 @@ function SubagentTimelineTooltip(
   const privateLabel = usePrivacyLabel();
   const parent = useThreadShell(parentRef)?.source;
   const child = useLinkedThreadShell(
-    props.threadId ? scopeThreadRef(childEnvironmentId, props.threadId) : null,
+    !props.inherited && props.threadId ? scopeThreadRef(childEnvironmentId, props.threadId) : null,
   )?.source;
   const parentProject = useProject(
     parent ? scopeProjectRef(parentRef.environmentId, parent.projectId) : null,

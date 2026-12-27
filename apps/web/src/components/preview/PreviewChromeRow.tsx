@@ -33,7 +33,8 @@ interface Props {
   onBack: () => void;
   onForward: () => void;
   onRefresh: () => void;
-  onSubmit: (url: string) => void;
+  /** False keeps a rejected address in the field for correction. */
+  onSubmit: (url: string) => boolean;
   /** When provided, renders an "Open in browser" affordance to the right. */
   onOpenInBrowser?: (() => void) | undefined;
   onCapture?: ((record: boolean) => void) | undefined;
@@ -107,8 +108,7 @@ export function PreviewChromeRow({
     event?.preventDefault();
     const next = draft.trim();
     if (next.length === 0) return;
-    onSubmit(next);
-    inputRef.current?.blur();
+    if (onSubmit(next)) inputRef.current?.blur();
   };
 
   return (

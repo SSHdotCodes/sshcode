@@ -50,10 +50,13 @@ export function SidebarChatTabs({
   selected,
   dropTarget,
   renaming,
+  creatingTabName = null,
   onSelect,
   onContextMenu,
   onRename,
   onRenameEnd,
+  onCreateTab,
+  onCreateTabCancel,
 }: {
   readonly ref: Ref<HTMLDivElement>;
   readonly enabled: boolean;
@@ -61,10 +64,13 @@ export function SidebarChatTabs({
   readonly selected: string;
   readonly dropTarget: string | null;
   readonly renaming: string | null;
+  readonly creatingTabName?: string | null;
   readonly onSelect: (key: string) => void;
   readonly onContextMenu: (tab: ChatTabView, position: { x: number; y: number }) => void;
   readonly onRename: (tab: ChatTabView, name: string) => void;
   readonly onRenameEnd: () => void;
+  readonly onCreateTab?: (name: string) => void;
+  readonly onCreateTabCancel?: () => void;
 }) {
   const privateLabel = usePrivacyLabel();
   const privacy = usePrivacyMode();
@@ -80,7 +86,7 @@ export function SidebarChatTabs({
       current.start === next.start && current.end === next.end ? current : next,
     );
   }, []);
-  useLayoutEffect(measure, [measure, tabs, renaming]);
+  useLayoutEffect(measure, [measure, tabs, renaming, creatingTabName]);
   useEffect(() => {
     const scroller = scrollerRef.current;
     if (!scroller) return;
@@ -185,6 +191,14 @@ export function SidebarChatTabs({
               />
             ),
           )}
+          {creatingTabName !== null ? (
+            <ChatTabInlineInput
+              key={`new:${creatingTabName}`}
+              initialValue={creatingTabName}
+              onSubmit={(name) => onCreateTab?.(name)}
+              onCancel={() => onCreateTabCancel?.()}
+            />
+          ) : null}
         </div>
       </div>
     </TooltipProvider>
@@ -255,14 +269,31 @@ function ChatTabRenameInput(props: {
   readonly onRename: (tab: ChatTabView, name: string) => void;
   readonly onDone: () => void;
 }) {
-  const [value, setValue] = useState(props.tab.name);
-  const [finished, setFinished] = useState(false);
+  return (
+    <ChatTabInlineInput
+      initialValue={props.tab.name}
+      onSubmit={(name) => {
+        if (name !== props.tab.name) props.onRename(props.tab, name);
+        props.onDone();
+      }}
+      onCancel={props.onDone}
+    />
+  );
+}
+
+function ChatTabInlineInput(props: {
+  readonly initialValue: string;
+  readonly onSubmit: (name: string) => void;
+  readonly onCancel: () => void;
+}) {
+  const [value, setValue] = useState(props.initialValue);
+  const finishedRef = useRef(false);
   const finish = (save: boolean) => {
-    if (finished) return;
-    setFinished(true);
+    if (finishedRef.current) return;
+    finishedRef.current = true;
     const name = value.trim();
-    if (save && name.length > 0 && name !== props.tab.name) props.onRename(props.tab, name);
-    props.onDone();
+    if (save && name.length > 0) props.onSubmit(name);
+    else props.onCancel();
   };
   return (
     <input
@@ -276,7 +307,7 @@ function ChatTabRenameInput(props: {
       onBlur={() => finish(true)}
       onKeyDown={(event) => {
         // Enter and Escape that end a word in an input method belong to that word.
-        if (event.nativeEvent.isComposing) return;
+        if (event.nativeEvent.isComposing || event.keyCode === 229) return;
         if (event.key === "Enter") finish(true);
         else if (event.key === "Escape") finish(false);
       }}

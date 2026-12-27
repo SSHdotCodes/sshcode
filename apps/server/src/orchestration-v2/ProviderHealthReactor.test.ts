@@ -28,6 +28,7 @@ import {
 import * as Orchestrator from "./Orchestrator.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { makeModelFailureTracker, modelFailureNote } from "../provider/modelFailures.ts";
+import { providerHealthNotice } from "@t3tools/client-runtime/providerHealth";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { modelRankingSelectionKey } from "@t3tools/shared/modelRankings";
 
@@ -754,6 +755,23 @@ describe("providerHealthUpdate", () => {
       "2026-11-03T20:05:00.000Z",
     );
   });
+  it.each([undefined, "2026-11-03T19:59:59.000Z"])(
+    "expires an unconfirmed limit without telling the picker it resets in five minutes (%s)",
+    (resetAt) => {
+      const update = providerHealthUpdate(
+        errorItem({
+          class: "usage_limit",
+          message: "Too many requests",
+          ...(resetAt ? { resetAt } : {}),
+        }),
+      );
+      const snapshot = { recentFailure: update!.failure! };
+      const now = DateTime.toEpochMillis(at);
+      expect(providerHealthNotice(snapshot, now)?.title).toBe("At its usage limit");
+      expect(providerHealthNotice(snapshot, now + 5 * 60_000)).toBeNull();
+    },
+  );
+
   it("marks a provider whose run hit a usage limit, with its reset", () => {
     expect(
       providerHealthUpdate(

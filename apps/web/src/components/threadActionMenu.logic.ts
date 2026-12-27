@@ -93,6 +93,8 @@ export interface ThreadActionMenuState {
   readonly hasProject: boolean;
   readonly isPinned: boolean;
   readonly isSettled: boolean;
+  /** A settled chat that still works or needs an answer stays off the shelf, and can be unread. */
+  readonly isOnSettledShelf?: boolean;
   /** False while the user has turned automatic settlement off for this thread. */
   readonly autoSettleEnabled: boolean;
   readonly isSnoozed: boolean;
@@ -130,6 +132,14 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
     "copy-branch",
     "copy-thread-id",
   ].includes(action);
+}
+
+export function markUnreadMenuItem(isSettled: boolean, count?: number) {
+  return {
+    id: "mark-unread" as const,
+    label: count ? `Mark unread (${count})` : "Mark unread",
+    ...(isSettled ? { disabled: true, sublabel: "Un-settle first to mark unread." } : {}),
+  };
 }
 
 /**
@@ -223,7 +233,7 @@ export function buildThreadActionMenuItems(
           },
         ]
       : []),
-    { id: "mark-unread", label: "Mark unread", icon: "mail-open" },
+    { ...markUnreadMenuItem(state.isOnSettledShelf ?? state.isSettled), icon: "mail-open" },
     ...(state.projectFilter
       ? [
           {

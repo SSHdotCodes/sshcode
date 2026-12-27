@@ -3,6 +3,7 @@ import type {
   ServerProvider,
   ServerProviderUsageLimits,
 } from "@t3tools/contracts";
+import { USAGE_CLOCK_SKEW_MS } from "@t3tools/provider-core/server/usageLimits";
 import { isUsageWindowLimited } from "@t3tools/shared/usageLimits";
 
 // Two default health checks leave room for an in-flight probe.
@@ -19,6 +20,7 @@ export function isUsageLimitReadingStale(
   const checkedAt = Date.parse(limits.checkedAt);
   return (
     !Number.isFinite(checkedAt) ||
+    checkedAt > now + USAGE_CLOCK_SKEW_MS ||
     now - checkedAt > USAGE_LIMIT_STALE_AFTER_MS ||
     limits.windows.some(
       (window) => window.resetsAt !== undefined && Date.parse(window.resetsAt) <= now,

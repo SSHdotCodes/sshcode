@@ -34,6 +34,41 @@ describe("scheduleDraftForTask", () => {
     expect(scheduleFromDraft(scheduleDraftForTask({ schedule }))).toEqual(schedule);
   });
 
+  it.each([
+    { type: "interval", everyMs: 65_000, weekdays: [1, 5], hours: "22:00-02:00" },
+    { type: "fixed_time", timeOfDay: "08:00", weekdays: [2], runMissed: true },
+  ] as const)("opens and restores a saved $type schedule with its limits", (schedule) => {
+    const draft = scheduleDraftForTask({ schedule });
+    expect(scheduleFromDraft(JSON.parse(JSON.stringify(draft)))).toEqual(schedule);
+  });
+
+  it("distinguishes clearing limits from leaving them alone", () => {
+    const initial = createDraft(null, null);
+    const draft = scheduleDraftForTask({
+      schedule: { type: "interval", everyMs: 60_000, weekdays: [2], hours: "08:00-17:00" },
+    });
+    const cleared = { ...draft, intervalDays: [0, 1, 2, 3, 4, 5, 6], limitHours: false };
+    expect(scheduleFromDraft(cleared)).toEqual({
+      type: "interval",
+      everyMs: 60_000,
+      weekdays: [],
+      hours: null,
+    });
+    for (const patch of [{ limitHours: false }, { intervalDays: [5] }, { intervalEnd: "04:00" }]) {
+      expect(
+        hasScheduledTaskDraftChanges(
+          { ...initial, schedule: draft },
+          { ...initial, schedule: { ...draft, ...patch } },
+        ),
+      ).toBe(true);
+    }
+    expect(scheduleFromDraft({ ...draft, intervalEnd: "08:00" })).toBeNull();
+    expect(scheduleFromDraft({ ...draft, intervalDays: [] })).toBeNull();
+    const catchUp = { ...initial.schedule, runMissed: true };
+    expect(hasScheduledTaskDraftChanges(initial, { ...initial, schedule: catchUp })).toBe(true);
+    expect(scheduleFromDraft({ ...catchUp, runMissed: false })).toMatchObject({ runMissed: false });
+  });
+
   it("round-trips a webhook schedule without a signature", () => {
     const draft = scheduleDraftForTask({ schedule: { type: "webhook", signature: null } });
     expect(draft.mode).toBe("webhook");
@@ -448,8 +483,236 @@ describe("scheduledTaskInput", () => {
     ).toBe(true);
   });
 
+  it("keeps a Mac edit to the hours when the phone changes only the days", () => {
+    const schedule = {
+      type: "interval",
+      everyMs: 60_000,
+      weekdays: [2],
+      hours: "08:00-17:00",
+    } as const;
+    const draft = editDraft({ ...legacyTask, schedule, editMark: "original" });
+    const task = {
+      ...legacyTask,
+      schedule: { ...schedule, hours: "09:00-12:00" },
+      editMark: "hours",
+    };
+    const edited = { ...draft, schedule: { ...draft.schedule, intervalDays: [3] } };
+    const result = scheduledTaskInput(edited, {
+      ...now,
+      task,
+      config: { scheduledTaskIntervalLimits: true },
+    });
+    expect("input" in result && result.input.schedule).toEqual({
+      type: "interval",
+      everyMs: 60_000,
+      weekdays: [3],
+    });
+    expect(result).toMatchObject({ input: { expectedEditMark: "hours" } });
+  });
+
+  it("keeps a changed signature and a rotated URL while editing the age limit", () => {
+    const original = {
+      ...legacyTask,
+      editMark: "opened",
+      schedule: { type: "webhook", signature: null },
+      webhook: { path: "/old", url: null, hasSecret: false },
+    } as const;
+    const draft = editDraft(original);
+    const signature = { header: "x-signature", encoding: "hex", prefix: "" } as const;
+    const task = {
+      ...original,
+      editMark: "rotated",
+      schedule: { ...original.schedule, signature },
+      webhook: { path: "/new", url: null, hasSecret: true },
+    };
+    const result = scheduledTaskInput(
+      {
+        ...draft,
+        schedule: { ...draft.schedule, maxDeliveryAgeMinutes: "25" },
+      },
+      { ...now, task },
+    );
+    expect(result).toMatchObject({
+      input: {
+        expectedEditMark: "rotated",
+        schedule: { type: "webhook", signature, maxDeliveryAgeMinutes: 25 },
+      },
+    });
+  });
+
+  it("allows editing a signed webhook when the server omits webhook URL metadata", () => {
+    const signature = {
+      header: "x-hub-signature-256",
+      encoding: "hex",
+      prefix: "sha256=",
+    } as const;
+    const signed = {
+      ...legacyTask,
+      editMark: "signed-remote",
+      schedule: { type: "webhook", signature },
+      webhook: undefined,
+    } as const;
+    const draft = editDraft(signed);
+    const result = scheduledTaskInput(
+      { ...draft, prompt: "Updated prompt" },
+      { ...now, task: signed },
+    );
+    expect(result).toMatchObject({
+      input: {
+        expectedEditMark: "signed-remote",
+        prompt: "Updated prompt",
+        schedule: { type: "webhook", signature, maxDeliveryAgeMinutes: null },
+      },
+    });
+  });
+
+  it("merges a pause, model and interval with a local rename and identical prompt edits", () => {
+    const draft = editDraft({ ...legacyTask, editMark: "opened" });
+    const task = {
+      ...legacyTask,
+      editMark: "paused",
+      enabled: false,
+      prompt: "Same",
+      modelSelection,
+      accountPinned: true,
+      interactionMode: "plan",
+      schedule: { type: "interval", everyMs: 120_000 },
+    } as const;
+    const result = scheduledTaskInput(
+      { ...draft, title: "My name", prompt: "Same" },
+      { ...now, task },
+    );
+    expect(result).toMatchObject({
+      input: {
+        expectedEditMark: "paused",
+        title: "My name",
+        prompt: "Same",
+        enabled: false,
+        modelSelection,
+        accountPinned: true,
+        interactionMode: "plan",
+        schedule: task.schedule,
+      },
+    });
+  });
+
+  it("keeps the exact instant of a one-time message moved elsewhere", () => {
+    const draft = editDraft({ ...legacyTask, editMark: "opened" });
+    const task = {
+      ...legacyTask,
+      editMark: "once",
+      schedule: { type: "once", runAt: "2037-01-02T12:34:56.789Z" },
+    } as const;
+    const result = scheduledTaskInput(
+      { ...draft, title: "Mine" },
+      { ...now, task, config: { scheduledMessages: true } },
+    );
+    expect(result).toMatchObject({
+      input: { title: "Mine", expectedEditMark: "once", schedule: task.schedule },
+    });
+  });
+
+  it("keeps the branch chosen elsewhere when only the origin switch changed here", () => {
+    const draft = editDraft({ ...legacyTask, editMark: "opened" });
+    const task = {
+      ...legacyTask,
+      editMark: "branch",
+      workspaceStrategy: { type: "worktree", baseRef: "stable" },
+    } as const;
+    expect(scheduledTaskInput({ ...draft, startFromOrigin: true }, { ...now, task })).toMatchObject(
+      {
+        input: {
+          expectedEditMark: "branch",
+          workspaceStrategy: { baseRef: "stable", startFromOrigin: true },
+        },
+      },
+    );
+  });
+
+  it("warns about conflicting weekdays and accepts a local edit that matches the other one", () => {
+    const draft = editDraft({ ...legacyTask, editMark: "opened" });
+    const task = {
+      ...legacyTask,
+      editMark: "days",
+      schedule: { type: "interval", everyMs: 60_000, weekdays: [2, 3] },
+    } as const;
+    const save = (intervalDays: number[]) =>
+      scheduledTaskInput(
+        {
+          ...draft,
+          schedule: { ...draft.schedule, intervalDays },
+        },
+        { ...now, task, config: { scheduledTaskIntervalLimits: true } },
+      );
+    expect(save([4])).toMatchObject({ problem: { message: expect.stringMatching(/days/i) } });
+    expect(save([3, 2])).toMatchObject({ input: { expectedEditMark: "days" } });
+  });
+
+  it.each([
+    { type: "interval", everyMs: 60_000 },
+    { type: "fixed_time", timeOfDay: "09:00" },
+  ] as const)("omits switched-off options on older computers for $type", (schedule) => {
+    const task = { ...legacyTask, schedule };
+    const draft = editDraft(task);
+    const edited = {
+      ...draft,
+      schedule: { ...draft.schedule, limitHours: false, runMissed: false },
+    };
+    const result = scheduledTaskInput(edited, { ...now, task, config: {} });
+    expect("input" in result && result.input.schedule).toStrictEqual(schedule);
+  });
+
+  it("omits cleared interval limits only on older computers", () => {
+    const task = {
+      ...legacyTask,
+      schedule: {
+        type: "interval" as const,
+        everyMs: 60_000,
+        hours: "09:00-17:00",
+        weekdays: [1],
+      },
+    };
+    const draft = editDraft(task);
+    const schedule = { ...draft.schedule, intervalDays: [0, 1, 2, 3, 4, 5, 6], limitHours: false };
+    const send = (scheduledTaskIntervalLimits: boolean) => {
+      const result = scheduledTaskInput(
+        { ...draft, schedule },
+        { ...now, task, config: { scheduledTaskIntervalLimits } },
+      );
+      return "input" in result && result.input.schedule;
+    };
+    expect(send(false)).toStrictEqual({ type: "interval", everyMs: 60_000 });
+    expect(send(true)).toStrictEqual({
+      type: "interval",
+      everyMs: 60_000,
+      hours: null,
+      weekdays: [],
+    });
+  });
+
+  it("points to missing days even with an hours limit", () => {
+    const schedule = {
+      ...ready.schedule,
+      mode: "interval" as const,
+      limitHours: true,
+      intervalDays: [],
+    };
+    expect(scheduledTaskInput({ ...ready, schedule }, now)).toEqual({
+      problem: { title: "Invalid schedule", message: "Choose at least one day." },
+    });
+  });
+
+  it("does not send a limited draft to a computer too old to honor it", () => {
+    const limited = scheduleDraftForTask({
+      schedule: { type: "interval", everyMs: 60_000, weekdays: [2] },
+    });
+    expect(problem({ ...ready, schedule: limited })).toBe("Update required");
+    const catchUp = { ...ready.schedule, runMissed: true };
+    expect(problem({ ...ready, schedule: catchUp })).toBe("Update required");
+  });
+
   it("leaves a task paused that was paused elsewhere while it was edited", () => {
-    const task = { id: ScheduledTaskId.make("task"), enabled: true } as ScheduledTask;
+    const task = { ...legacyTask, id: ScheduledTaskId.make("task"), enabled: true };
     const saved = (draft: { enabled: boolean; enabledChosen?: boolean }, live: boolean) => {
       const result = scheduledTaskInput(
         { ...ready, task, ...draft },

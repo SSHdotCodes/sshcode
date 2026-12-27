@@ -121,6 +121,8 @@ export const repairSettingsFile = Effect.fn("desktop.repairSettingsFile")(functi
   );
   const kept: Document = { ...recovered, ...Option.getOrElse(intact, () => ({})) };
 
+  const repaired = file.decode(kept);
+  const contents = `${encodeDocumentJson(kept)}\n`;
   const time = DateTime.formatIso(yield* DateTime.now).replace(/[:.]/g, "-");
   const damagedPath = path.join(
     path.dirname(file.path),
@@ -131,7 +133,8 @@ export const repairSettingsFile = Effect.fn("desktop.repairSettingsFile")(functi
   yield* fileSystem.copyFile(file.path, damagedPath).pipe(
     Effect.catch(() => fileSystem.rename(file.path, damagedPath)),
     Effect.andThen(fileSystem.chmod(damagedPath, 0o600).pipe(Effect.ignore)),
-    Effect.andThen(writePrivately(file.path, `${encodeDocumentJson(kept)}\n`)),
+    Effect.andThen(writePrivately(file.path, contents)),
+    Effect.andThen(Option.isSome(repaired) ? keepLastGood(file.path, contents) : Effect.void),
     Effect.catch((cause) => Effect.logWarning("Could not put a settings file right.", cause)),
     Effect.annotateLogs({ settingsPath: file.path }),
   );
@@ -146,7 +149,7 @@ export const repairSettingsFile = Effect.fn("desktop.repairSettingsFile")(functi
         : "They are back to their defaults."
     } The damaged file is kept as ${damagedPath}.`,
   ]);
-  return file.decode(kept);
+  return repaired;
 });
 
 /** Reads a settings file, puts it right when it is damaged, and keeps a copy of a good one. */

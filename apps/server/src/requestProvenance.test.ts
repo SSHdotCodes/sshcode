@@ -136,6 +136,8 @@ it("pins the direct-local checks to §9.2's rows", () => {
   expect(using(/isDirectLocalRequest\(/)).toEqual([
     // Row 4 only while require is off (ruling 4 of review 1); OwnerSession under require.
     "cloud/CloudLink.ts",
+    // Relayed MCP command servers require the session's bearer token and a direct loopback caller.
+    "mcp/CommandRelay.ts",
     "orchestration-v2/TerminalHandoffService.ts",
     "orchestration-v2/WorkingThreadsHttp.ts",
     "secrets/ApiKeyHttp.ts",

@@ -5,6 +5,7 @@ import {
   ThreadId,
   type ScopedThreadRef,
   type PullRequestDetailView,
+  PullRequestOperationError,
   type ThreadPullRequestLink,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
@@ -66,13 +67,6 @@ vi.mock("~/lib/sourceControlActions", () => ({
   usePreparePullRequestThreadAction: () => ({ run: prepareThread, isAllowed: true, error: null }),
 }));
 vi.mock("~/state/use-atom-command", () => ({ useAtomCommand: () => runCommand }));
-// The second press that confirms a merge listens on the real document.
-vi.mock("./useInlineActionConfirm", () => ({
-  useInlineActionConfirm: () => ({
-    isArmed: () => false,
-    props: (_action: string, onConfirm: () => void) => ({ onClick: onConfirm }),
-  }),
-}));
 vi.mock("~/state/pullRequests", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/state/pullRequests")>()),
   pullRequestEnvironment: {
@@ -91,7 +85,7 @@ vi.mock("~/state/query", () => ({
     data: query === "detail" ? currentDetail : null,
     isPending: false,
     isSuccess: true,
-    error: null,
+    error: query === "detail" ? refreshError : null,
     refresh,
   }),
 }));
@@ -143,16 +137,23 @@ vi.mock("./PullRequestSummaryTab", () => ({
     scrollerRef,
   }: ComponentProps<typeof import("./PullRequestSummaryTab").PullRequestSummaryTab>) => (
     <div ref={scrollerRef} data-test-scroll="summary">
-      <button
-        onClick={() =>
-          onFixFinding?.({
-            kind: "check",
-            check: { name: "Unit tests", status: "failure", description: "Test failed", url: null },
-          })
-        }
-      >
-        Fix check
-      </button>
+      {onFixFinding ? (
+        <button
+          onClick={() =>
+            onFixFinding({
+              kind: "check",
+              check: {
+                name: "Unit tests",
+                status: "failure",
+                description: "Test failed",
+                url: null,
+              },
+            })
+          }
+        >
+          Fix check
+        </button>
+      ) : null}
     </div>
   ),
 }));
@@ -253,12 +254,19 @@ const threadRef: ScopedThreadRef = {
 const draftId = DraftId.make("draft-1");
 const newDraftId = DraftId.make("new-draft");
 let currentDetail: PullRequestDetailView = detail;
+let refreshError: string | null = null;
 let renderer: ReactTestRenderer;
 
 beforeEach(() => {
   currentDetail = detail;
+  refreshError = null;
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+  vi.stubGlobal("HTMLElement", EventTarget);
+  vi.stubGlobal(
+    "window",
+    Object.assign(new EventTarget(), { setTimeout, clearTimeout, HTMLElement }),
+  );
+  vi.stubGlobal("document", new EventTarget());
   useComposerDraftStore.setState({ draftsByThreadKey: {} });
   newThread
     .mockReset()
@@ -285,6 +293,7 @@ async function click(label: string) {
   await act(async () =>
     button!.props.onClick({
       nativeEvent: new Event("click"),
+      currentTarget: button,
       preventDefault() {},
       stopPropagation() {},
     }),
@@ -389,6 +398,39 @@ describe.each([
   });
 });
 
+it("says that a refresh failed while it goes on showing the pull request from before", async () => {
+  const panel = () => (
+    <PullRequestDetailPanel
+      environmentId={threadRef.environmentId}
+      reference={detail}
+      context="page"
+      shortcutsEnabled={false}
+      getShortcutContext={() => ({
+        terminalFocus: false,
+        terminalOpen: false,
+        previewFocus: false,
+        previewOpen: false,
+        isWeb: true,
+        isDesktop: false,
+      })}
+    />
+  );
+  const notice = () =>
+    renderer.root.findAll(
+      (node) => node.props.role === "status" && node.children.join("").includes("out of date"),
+    );
+  await act(async () => {
+    renderer = create(panel());
+  });
+  expect(notice()).toHaveLength(0);
+  refreshError = "GitHub did not answer.";
+  await act(async () => renderer.update(panel()));
+  expect(notice()[0]!.children.join("")).toBe(
+    "GitHub did not answer. What you see here may be out of date.",
+  );
+  expect(renderer.root.findByProps({ "aria-label": "Edit title" })).toBeDefined();
+});
+
 it("saves the title once Enter no longer only picks a word in an input method", async () => {
   runCommand.mockReset().mockResolvedValue({ _tag: "Success", value: detail });
   await act(async () => {
@@ -426,35 +468,113 @@ it("saves the title once Enter no longer only picks a word in an input method", 
   );
 });
 
+const openTitlePanel = () =>
+  act(async () => {
+    renderer = create(
+      <PullRequestDetailPanel
+        environmentId={threadRef.environmentId}
+        reference={detail}
+        context="page"
+        shortcutsEnabled={false}
+        getShortcutContext={() => ({
+          terminalFocus: false,
+          terminalOpen: false,
+          previewFocus: false,
+          previewOpen: false,
+          isWeb: true,
+          isDesktop: false,
+        })}
+      />,
+    );
+  });
+
+it("retires a title edit once the host confirms it after a lost reply", async () => {
+  runCommand
+    .mockReset()
+    .mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("Offline"))));
+  const fields = () => renderer.root.findAllByProps({ "aria-label": "Pull request title" });
+  await openTitlePanel();
+  await click("Edit title");
+  await act(async () => fields()[0]!.props.onChange({ target: { value: " Saved remotely " } }));
+  await click("Save");
+  expect(fields()[0]!.props.value).toBe(" Saved remotely ");
+  for (const title of ["Saved remotely", "Another author's title"]) {
+    await act(async () => renderer.unmount());
+    currentDetail = { ...detail, title };
+    await openTitlePanel();
+    expect(fields()).toHaveLength(0);
+  }
+});
+
+it("keeps a rewritten title when an older save finishes after reopening", async () => {
+  let posted!: () => void;
+  runCommand.mockReset().mockReturnValueOnce(
+    new Promise((resolve) => {
+      posted = () => resolve(AsyncResult.success(undefined));
+    }),
+  );
+  const field = () => renderer.root.findByProps({ "aria-label": "Pull request title" });
+  await openTitlePanel();
+  await click("Edit title");
+  await act(async () => field().props.onChange({ target: { value: "First rewrite" } }));
+  await click("Save");
+  expect(runCommand).toHaveBeenCalledOnce();
+  await act(async () => renderer.unmount());
+  await openTitlePanel();
+  await act(async () => field().props.onChange({ target: { value: "Next rewrite" } }));
+  await act(async () => posted());
+  await act(async () => renderer.unmount());
+  currentDetail = { ...detail, title: "First rewrite" };
+  await openTitlePanel();
+  expect(field().props.value).toBe("Next rewrite");
+  await click("Cancel");
+});
+
+it("preserves the original title across a remote change until the reader chooses to replace it", async () => {
+  runCommand
+    .mockReset()
+    .mockResolvedValueOnce(
+      AsyncResult.failure(
+        Cause.fail(
+          new PullRequestOperationError({
+            operation: "update",
+            reason: "changed",
+            detail: "The title changed. Save again to replace it.",
+          }),
+        ),
+      ),
+    )
+    .mockResolvedValueOnce(AsyncResult.success(undefined));
+  const field = () => renderer.root.findByProps({ "aria-label": "Pull request title" });
+  await openTitlePanel();
+  await click("Edit title");
+  await act(async () => field().props.onChange({ target: { value: "Half written" } }));
+  await act(async () => renderer.unmount());
+  currentDetail = { ...detail, title: "Changed elsewhere" };
+  await openTitlePanel();
+  expect(field().props.value).toBe("Half written");
+  await act(async () => field().props.onChange({ target: { value: "Finished" } }));
+  await click("Save");
+  expect(runCommand.mock.lastCall?.[0].input.expectedTitle).toBe(detail.title);
+  expect(field().props.value).toBe("Finished");
+  expect(toastManager.add).toHaveBeenCalledWith(
+    expect.objectContaining({ description: expect.stringContaining("Save again") }),
+  );
+  await click("Save");
+  expect(runCommand.mock.lastCall?.[0].input.expectedTitle).toBeUndefined();
+  expect(runCommand.mock.lastCall?.[0].input.title).toBe("Finished");
+});
+
 it("keeps a half-written title while another tab or chat is open", async () => {
   runCommand.mockReset().mockResolvedValue({ _tag: "Success", value: detail });
-  const open = () =>
-    act(async () => {
-      renderer = create(
-        <PullRequestDetailPanel
-          environmentId={threadRef.environmentId}
-          reference={detail}
-          context="page"
-          shortcutsEnabled={false}
-          getShortcutContext={() => ({
-            terminalFocus: false,
-            terminalOpen: false,
-            previewFocus: false,
-            previewOpen: false,
-            isWeb: true,
-            isDesktop: false,
-          })}
-        />,
-      );
-    });
   const fields = () => renderer.root.findAllByProps({ "aria-label": "Pull request title" });
-  await open();
+  await openTitlePanel();
   await click("Edit title");
   expect(fields()[0]!.props.autoFocus).toBe(true);
   await act(async () => fields()[0]!.props.onChange({ target: { value: "A better ti" } }));
 
   await act(async () => renderer.unmount());
-  await open();
+  await openTitlePanel();
   expect(fields()[0]!.props.value).toBe("A better ti");
   // The reader may be typing a message by now.
   expect(fields()[0]!.props.autoFocus).toBe(false);
@@ -463,7 +583,7 @@ it("keeps a half-written title while another tab or chat is open", async () => {
     fields()[0]!.props.onKeyDown({ key: "Escape", nativeEvent: {}, preventDefault() {} }),
   );
   await act(async () => renderer.unmount());
-  await open();
+  await openTitlePanel();
   expect(fields()).toHaveLength(0);
 });
 
@@ -594,6 +714,44 @@ it("changes the title only for the active tab's main scroller", async () => {
   expect(code.scrollTop).toBe(900);
 });
 
+it("asks again if a push lands between Merge and confirmation", async () => {
+  currentDetail = {
+    ...detail,
+    headSha: "seen",
+    mergeability: "mergeable",
+    mergeCapabilities: { merge: true, squash: false, rebase: false },
+    capabilities: { ...detail.capabilities, actions: ["merge"], mergeMethods: ["merge"] },
+    viewerPermissions: { ...detail.viewerPermissions, actions: ["merge"] },
+  };
+  const panel = () => (
+    <PullRequestDetailPanel
+      environmentId={threadRef.environmentId}
+      reference={detail}
+      context="page"
+      shortcutsEnabled={false}
+      getShortcutContext={() => ({
+        terminalFocus: false,
+        terminalOpen: false,
+        previewFocus: false,
+        previewOpen: false,
+        isWeb: true,
+        isDesktop: false,
+      })}
+    />
+  );
+  runCommand.mockReset().mockResolvedValue(AsyncResult.success(undefined));
+  await act(async () => {
+    renderer = create(panel());
+  });
+  await click("Merge");
+  currentDetail = { ...currentDetail, headSha: "pushed" };
+  await act(async () => renderer.update(panel()));
+  await click("Merge");
+  expect(runCommand).not.toHaveBeenCalled();
+  await click("Confirm merge?");
+  expect(runCommand.mock.lastCall?.[0].input.expectedHeadSha).toBe("pushed");
+});
+
 it("merges the commits it shows, and reads the pull request again when that is refused", async () => {
   currentDetail = {
     ...detail,
@@ -627,6 +785,7 @@ it("merges the commits it shows, and reads the pull request again when that is r
   refresh.mockClear();
   refreshStack.mockClear();
   await click("Merge");
+  await click("Confirm merge?");
 
   expect(runCommand).toHaveBeenCalledWith({
     environmentId: threadRef.environmentId,
@@ -698,6 +857,7 @@ it("approves the workflows of the commit it shows, and reads again once refused"
   });
   refresh.mockClear();
   await click("Approve workflows to run");
+  await click("Confirm approve?");
 
   expect(runCommand).toHaveBeenCalledWith({
     environmentId: threadRef.environmentId,
@@ -737,6 +897,7 @@ it.each([true, false])("tells the list a merge is done, queue %s", async (mergeQ
     );
   });
   await click("Merge");
+  await click("Confirm merge?");
 
   // A queue leaves it open, so naming the merge would draw its row as merged.
   expect(onActed.mock.lastCall).toEqual(mergeQueueEnabled ? [] : ["merge", "done"]);
@@ -781,8 +942,11 @@ it("sends a revert again under the same id when its answer was lost", async () =
     );
   });
   await click("Revert changes");
+  await click("Confirm revert?");
   await click("Revert changes");
+  await click("Confirm revert?");
   await click("Revert changes");
+  await click("Confirm revert?");
 
   const ids = runCommand.mock.calls.map(([call]) => call.input.clientRequestId);
   expect(ids).toHaveLength(3);
@@ -860,3 +1024,39 @@ it("hides worktree handoff actions when the pull request has no local checkout r
     buttons.filter((node) => buttonText(node).includes("Fix findings in a chat")),
   ).toHaveLength(0);
 });
+
+it.each(["merged", "closed"] as const)(
+  "hides Fix actions when the pull request is %s",
+  async (state) => {
+    currentDetail = { ...detail, state };
+    await act(async () => {
+      renderer = create(
+        <PullRequestDetailPanel
+          environmentId={threadRef.environmentId}
+          reference={currentDetail}
+          context="thread"
+          composerDraftTarget={threadRef}
+          shortcutsEnabled={false}
+          getShortcutContext={() => ({
+            terminalFocus: false,
+            terminalOpen: false,
+            previewFocus: false,
+            previewOpen: false,
+            isWeb: true,
+            isDesktop: false,
+          })}
+        />,
+      );
+    });
+
+    const buttonText = (node: ReturnType<typeof renderer.root.findAllByType>[number]): string =>
+      node.children
+        .map((child) => (typeof child === "string" ? child : buttonText(child)))
+        .join("");
+    const buttons = renderer.root.findAllByType("button");
+    expect(
+      buttons.filter((node) => buttonText(node).includes("Fix findings in this chat")),
+    ).toHaveLength(0);
+    expect(buttons.filter((node) => buttonText(node).includes("Fix check"))).toHaveLength(0);
+  },
+);

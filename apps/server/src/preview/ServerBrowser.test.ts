@@ -54,7 +54,20 @@ vi.mock("./ServerBrowserContexts.ts", () => ({
       return deadContexts.has(context);
     }
     async scratchPage() {
-      return makeContext().page as unknown as Page;
+      const scratch = {
+        ...makeContext().page,
+        evaluate: vi.fn(async (fn: unknown) => {
+          const source = typeof fn === "function" ? fn.toString() : "";
+          if (source.includes(".stop()")) {
+            return { mimeType: "video/webm", fullAfterMs: null, bytes: 3, count: 1 };
+          }
+          if (source.includes(".chunk(")) {
+            return "AQID";
+          }
+          return true;
+        }),
+      };
+      return scratch as unknown as Page;
     }
     async connectDesktopPage(endpoint: string) {
       const context = makeContext();
@@ -143,6 +156,7 @@ function makeContext(onClose?: (context: BrowserContext) => void) {
     reload: vi.fn(async () => {}),
     emulateMedia: vi.fn(async () => {}),
     waitForLoadState: vi.fn(async () => {}),
+    waitForEvent: vi.fn(async () => {}),
     evaluate: vi.fn(async () => ({
       ...viewport,
       pixelRatio: 2,
@@ -155,7 +169,11 @@ function makeContext(onClose?: (context: BrowserContext) => void) {
     ariaSnapshot: vi.fn(async () => '- button "delete" [ref=e1]'),
     // Snapshots read the page's hidden fields; this page has none. Actions stub their own.
     locator: vi.fn((selector: string) => {
-      if (selector === "input, textarea") return { evaluateAll: async () => [] };
+      if (selector === "input, textarea")
+        return {
+          evaluateAll: async (fn: (elements: unknown[], arg: unknown) => unknown, arg?: unknown) =>
+            fn([], arg),
+        };
       throw new Error("Unexpected locator action");
     }),
     isClosed: () => closed,
@@ -1539,6 +1557,67 @@ it.live("a copy key works while a frame of another site hangs", () =>
   ).pipe(Effect.provide(layer)),
 );
 
+it("attack: CLIPBOARD_SCRIPT never copies values from password inputs", async () => {
+  const vm = await import("node:vm");
+  const listeners = new Map<string, Array<(event: unknown) => void>>();
+  class FakeHTMLInputElement {
+    type: string;
+    value: string;
+    selectionStart: number;
+    selectionEnd: number;
+    constructor(type: string, value: string) {
+      this.type = type;
+      this.value = value;
+      this.selectionStart = 0;
+      this.selectionEnd = value.length;
+    }
+  }
+  class FakeHTMLTextAreaElement {
+    value: string;
+    selectionStart: number;
+    selectionEnd: number;
+    constructor(value: string) {
+      this.value = value;
+      this.selectionStart = 0;
+      this.selectionEnd = value.length;
+    }
+  }
+  const active: { current: unknown } = { current: null };
+  const sandbox: Record<string, unknown> = {
+    HTMLInputElement: FakeHTMLInputElement,
+    HTMLTextAreaElement: FakeHTMLTextAreaElement,
+    document: {
+      get activeElement() {
+        return active.current;
+      },
+      getSelection: () => "fallback-selection",
+    },
+    addEventListener: (type: string, fn: (event: unknown) => void, capture?: boolean) => {
+      const key = `${type}:${capture ? "capture" : "bubble"}`;
+      const list = listeners.get(key) ?? [];
+      list.push(fn);
+      listeners.set(key, list);
+    },
+    setTimeout: () => 0,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(ServerBrowser.CLIPBOARD_SCRIPT, sandbox);
+  const dispatchCopy = (field: unknown) => {
+    active.current = field;
+    for (const fn of listeners.get("keydown:capture") ?? []) {
+      fn({ isTrusted: true, altKey: false, ctrlKey: false, metaKey: true, key: "c" });
+    }
+    for (const fn of listeners.get("copy:capture") ?? []) {
+      fn({ isTrusted: true, defaultPrevented: false });
+    }
+    return (sandbox.takeCopy as () => string)();
+  };
+
+  expect(dispatchCopy(new FakeHTMLInputElement("text", "visible"))).toBe("visible");
+  expect(dispatchCopy(new FakeHTMLInputElement("password", "hunter2-secret"))).toBe("");
+  expect(dispatchCopy(new FakeHTMLInputElement("PASSWORD", "hunter2-secret"))).toBe("");
+});
+
 /** A download still arriving, which Chrome ends when it is cancelled. */
 function makeDownload(url: string) {
   const ended = Promise.withResolvers<string | null>();
@@ -1923,6 +2002,45 @@ it.live("control updates replace a stalled viewer backlog in the order they happ
       );
       expect(controls[0]).toBe("you");
       expect(controls.at(-1)).not.toBe("you");
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.live("an immediate retry waits for Chrome's error page to finish navigating", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker, tabId } = yield* ready;
+      const { page } = contexts[0]!;
+      const committed = Promise.withResolvers<void>();
+      yield* Effect.addFinalizer(() => Effect.sync(() => committed.resolve()));
+      page.waitForEvent.mockImplementationOnce(() => committed.promise);
+      const url = "http://localhost:5173/";
+      const failed = {
+        url: () => url,
+        method: () => "GET",
+        frame: () => page,
+        isNavigationRequest: () => true,
+        failure: () => ({ errorText: "net::ERR_CONNECTION_REFUSED" }),
+      };
+      page.goto.mockImplementationOnce(async () => {
+        page.emit("request", failed);
+        page.emit("requestfailed", failed);
+        throw new Error("page.goto: net::ERR_CONNECTION_REFUSED");
+      });
+      const navigate = broker.invoke<PreviewAutomationStatus>({
+        scope,
+        tabId,
+        operation: "navigate",
+        input: { url },
+      });
+      expect((yield* Effect.flip(navigate)).message).toContain("ERR_CONNECTION_REFUSED");
+      const retry = yield* navigate.pipe(Effect.forkScoped);
+      // A status read can pass the pending navigation on this same browser connection.
+      yield* broker.invoke({ scope, tabId, operation: "status", input: {} });
+      expect(page.goto).toHaveBeenCalledTimes(1);
+      committed.resolve();
+      expect((yield* Fiber.join(retry)).url).toBe(url);
+      expect(page.goto).toHaveBeenCalledTimes(2);
     }),
   ).pipe(Effect.provide(layer)),
 );
@@ -2486,6 +2604,32 @@ it.live("an agent tab keeps throwaway storage when no client reported profiles",
   ).pipe(Effect.provide(layer)),
 );
 
+it.live("reading the page after an action leaves the viewer's video running", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { browser, broker, tabId } = yield* ready;
+      yield* browser.attachViewer(viewerInput(tabId, false));
+      const viewer = contexts[0]!.sessions.at(-1)!;
+      const sent = () => viewer.send.mock.calls.map(([method]) => method);
+      expect(sent()).toContain("Page.startScreencast");
+      viewer.send.mockClear();
+      const snapshot = (captureScreenshot: boolean) =>
+        broker.invoke<PreviewAutomationSnapshot>({
+          scope,
+          tabId,
+          operation: "snapshot",
+          input: { captureScreenshot },
+        });
+      expect((yield* snapshot(false)).visibleText).toBe("delete");
+      expect(sent()).not.toContain("Page.stopScreencast");
+      // A scaled image still has to be kept out of the viewer's stream.
+      expect((yield* snapshot(true)).screenshot.data).toBe("ZnJhbWU=");
+      expect(sent()).toContain("Page.stopScreencast");
+      expect(sent().at(-1)).toBe("Page.startScreencast");
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
 it.live("a recording of a page that paints nothing does not hold up later screenshots", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -2506,6 +2650,83 @@ it.live("a recording of a page that paints nothing does not hold up later screen
         timeoutMs: 2_000,
       });
       expect(page.visibleText).toBe("delete");
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.live("a recording start that times out does not silently leave the tab recording", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker, tabId } = yield* ready;
+      const context = contexts[0]!;
+      const origNewCDPSession = context.newCDPSession.bind(context);
+      const screencasting = Promise.withResolvers<void>();
+      const finishScreencast = Promise.withResolvers<void>();
+      context.newCDPSession = async (target) => {
+        const session = await origNewCDPSession(target);
+        const send = session.send.getMockImplementation()!;
+        session.send.mockImplementation(async (method, input) => {
+          if (method === "Page.startScreencast") {
+            screencasting.resolve();
+            await finishScreencast.promise;
+          }
+          return send(method, input);
+        });
+        return session;
+      };
+      const start = yield* broker
+        .invoke<void>({ scope, tabId, operation: "recordingStart", input: {}, timeoutMs: 50 })
+        .pipe(Effect.flip, Effect.forkScoped);
+      yield* Effect.promise(() => screencasting.promise);
+      const error = yield* Fiber.join(start);
+      expect(error._tag).toBe("PreviewAutomationTimeoutError");
+
+      // Queued before the late screencast settles, so it runs right after the start settles.
+      const stop = yield* broker
+        .invoke({ scope, tabId, operation: "recordingStop", input: {} })
+        .pipe(Effect.exit, Effect.forkScoped({ startImmediately: true }));
+      finishScreencast.resolve();
+      const firstStop = yield* Fiber.join(stop);
+      const laterStop = yield* broker
+        .invoke({ scope, tabId, operation: "recordingStop", input: {} })
+        .pipe(Effect.exit);
+      expect(Exit.isSuccess(firstStop) || Exit.isSuccess(laterStop)).toBe(false);
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.live("a stop sent while the recording start is still queued stops that recording", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker, tabId } = yield* ready;
+      const cdp = contexts[0]!.sessions[0]!;
+      const send = cdp.send.getMockImplementation()!;
+      const busy = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<void>();
+      cdp.send.mockImplementation(async (method, input) => {
+        if (
+          method === "Runtime.evaluate" &&
+          (input as { expression?: string }).expression?.includes("busy()")
+        ) {
+          busy.resolve();
+          await finish.promise;
+        }
+        return send(method, input);
+      });
+      const invoke = (operation: "evaluate" | "recordingStart" | "recordingStop", input = {}) =>
+        broker
+          .invoke({ scope, tabId, operation, input })
+          .pipe(Effect.exit, Effect.forkScoped({ startImmediately: true }));
+      const evaluate = yield* invoke("evaluate", { expression: "busy()" });
+      yield* Effect.promise(() => busy.promise);
+      const start = yield* invoke("recordingStart");
+      const stop = yield* invoke("recordingStop");
+      // Status is answered outside the queue, once the requests sent before it have arrived.
+      yield* broker.invoke({ scope, tabId, operation: "status", input: {} });
+      finish.resolve();
+      yield* Fiber.join(evaluate);
+      expect(Exit.isSuccess(yield* Fiber.join(start))).toBe(true);
+      expect(Exit.isSuccess(yield* Fiber.join(stop))).toBe(true);
     }),
   ).pipe(Effect.provide(layer)),
 );

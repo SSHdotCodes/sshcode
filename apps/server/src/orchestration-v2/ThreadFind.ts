@@ -4,10 +4,15 @@ import {
   OrchestrationV2SearchThreadInput,
   type OrchestrationV2SearchThreadResult,
   type OrchestrationV2TurnItem,
+  OrchestrationV2TurnItemStatus,
   RunId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import {
+  formatSubagentDisplayTitle,
+  subagentOutcome,
+} from "@t3tools/client-runtime/state/subagent-display";
 import { searchableMessageSegments, searchablePlanSegments } from "@t3tools/shared/threadFindText";
 import { countThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -17,6 +22,7 @@ import * as Effect from "effect/Effect";
 import * as FiberMap from "effect/FiberMap";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import type * as SqlError from "effect/sql/SqlError";
 import * as SqlClient from "effect/sql/SqlClient";
 import {
   ProjectionStoreReadError,
@@ -24,19 +30,26 @@ import {
   type ProjectionStoreV2Error,
 } from "./ProjectionStore.ts";
 
-/** The items with text a search can find, and the question cards that show answers. */
+/**
+ * The items with text a search can find, and the question cards that show answers. Subagents'
+ * cards count only for a client that asks for them.
+ */
 export const SEARCHED_ITEM_TYPES = [
   "user_message",
   "assistant_message",
   "proposed_plan",
   "user_input_request",
+  "subagent",
 ] as const satisfies ReadonlyArray<OrchestrationV2TurnItem["type"]>;
 
 interface FindRow {
   readonly sourceThreadId: ThreadId;
   readonly sourceItemId: TurnItemId;
 }
-/** One message of a searched chat, kept between searches. Its text is worked out when needed. */
+/**
+ * One message or subagent's card of a searched chat, kept between searches. Its text is worked
+ * out when needed.
+ */
 interface FindItem {
   readonly type: OrchestrationV2TurnItem["type"];
   readonly entryId: string;
@@ -78,6 +91,23 @@ const StoredText = Schema.Struct({
   context: Schema.optional(Schema.Unknown),
 });
 
+/** The fields of a subagent's stored item that decide what its card says. */
+const StoredSubagent = Schema.Struct({
+  title: Schema.NullOr(Schema.String),
+  status: OrchestrationV2TurnItemStatus,
+  progress: Schema.optional(Schema.String),
+  result: Schema.NullOr(Schema.String),
+});
+
+/** The name on a subagent's card and what came of it, in the card's own words. */
+function subagentSegments(item: typeof StoredSubagent.Type): readonly string[] {
+  const outcome = subagentOutcome(item);
+  return [
+    formatSubagentDisplayTitle(item.title ?? "Subagent"),
+    ...(outcome === null ? [] : [outcome]),
+  ];
+}
+
 function textKey(
   type: OrchestrationV2TurnItem["type"],
   item: typeof StoredText.Type,
@@ -111,10 +141,10 @@ function parseText(key: TextKey): readonly string[] {
 
 type FoundItem = Extract<
   OrchestrationV2TurnItem,
-  { readonly type: "user_message" | "assistant_message" | "proposed_plan" }
+  { readonly type: "user_message" | "assistant_message" | "proposed_plan" | "subagent" }
 >;
 
-function searchableItems(items: readonly OrchestrationV2ProjectedTurnItem[]) {
+function searchableItems(items: readonly OrchestrationV2ProjectedTurnItem[], subagents: boolean) {
   const foldedAnswers = new Set(
     items.flatMap(({ item }) =>
       item.type === "user_input_request" && item.questionAnswer
@@ -128,6 +158,7 @@ function searchableItems(items: readonly OrchestrationV2ProjectedTurnItem[]) {
       (item): item is FoundItem =>
         item.type === "assistant_message" ||
         item.type === "proposed_plan" ||
+        (item.type === "subagent" && subagents) ||
         (item.type === "user_message" && !foldedAnswers.has(item.messageId)),
     );
 }
@@ -170,10 +201,15 @@ export function findProjectedThreadItems(
   snapshotSequence: number,
   cwd?: string,
 ): OrchestrationV2SearchThreadResult {
-  const docs = searchableItems(items).map((item): FindDocument => ({
-    entryId: item.type === "proposed_plan" ? item.id : item.messageId,
+  const docs = searchableItems(items, input.subagents === true).map((item): FindDocument => ({
+    entryId: item.type === "proposed_plan" || item.type === "subagent" ? item.id : item.messageId,
     runId: item.runId,
-    count: countSegments(parseText(textKey(item.type, item, cwd, input.skills ?? [])), input.query),
+    count: countSegments(
+      item.type === "subagent"
+        ? subagentSegments(item)
+        : parseText(textKey(item.type, item, cwd, input.skills ?? [])),
+      input.query,
+    ),
   }));
   return resultForSelection(selectMatch(docs, input), docs, snapshotSequence);
 }
@@ -242,10 +278,12 @@ const charactersOf = (chat: ChatTexts) => {
 export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
   readIndex: (
     threadId: ThreadId,
-  ) => Effect.Effect<
-    readonly (FindRow & { readonly item: Pick<OrchestrationV2TurnItem, "type"> })[],
-    ProjectionStoreV2Error
-  >,
+    options: {
+      /** The chat shows what it was forked from as well. */
+      readonly inherited: boolean;
+      readonly types: ReadonlyArray<(typeof SEARCHED_ITEM_TYPES)[number]>;
+    },
+  ) => Effect.Effect<readonly FindRow[], SqlError.SqlError | ProjectionStoreV2Error>,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const encodeChatKey = Schema.encodeEffect(
@@ -254,6 +292,7 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
         threadId: ThreadId,
         cwd: Schema.optional(Schema.String),
         skills: OrchestrationV2SearchThreadInput.fields.skills,
+        subagents: Schema.Boolean,
       }),
     ),
   );
@@ -263,6 +302,7 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
   );
   const decodeItem = Schema.decodeUnknownEffect(Schema.fromJsonString(OrchestrationV2TurnItemJson));
   const decodeText = Schema.decodeUnknownEffect(Schema.fromJsonString(StoredText));
+  const decodeSubagent = Schema.decodeUnknownEffect(Schema.fromJsonString(StoredSubagent));
   const isSnapshotError = Schema.is(
     Schema.Union([ProjectionStoreReadError, ProjectionStoreThreadNotFoundError]),
   );
@@ -359,23 +399,27 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
   const readChat = Effect.fn("ThreadFind.readChat")(
     function* (input: OrchestrationV2SearchThreadInput) {
       const { threadId } = input;
-      const active = yield* sql<{ cwd: string | null }>`
-      SELECT COALESCE(json_extract(t.payload_json, '$.worktreePath'), p.workspace_root) AS cwd
+      const active = yield* sql<{ cwd: string | null; fork_type: string | null }>`
+      SELECT COALESCE(json_extract(t.payload_json, '$.worktreePath'), p.workspace_root) AS cwd,
+        json_extract(t.payload_json, '$.forkedFrom.type') AS fork_type
       FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id = t.project_id
       WHERE t.thread_id = ${threadId} AND t.deleted_at IS NULL AND p.deleted_at IS NULL
     `;
       if (!active[0]) return yield* new ProjectionStoreThreadNotFoundError({ threadId });
       const cwd = active[0].cwd ?? undefined;
-      const key = yield* encodeChatKey({ threadId, cwd, skills: input.skills ?? [] });
+      const subagents = input.subagents === true;
+      const key = yield* encodeChatKey({ threadId, cwd, skills: input.skills ?? [], subagents });
       const known = chats.get(key);
       if (known && known.sequence === (yield* readRevision(known.sourceThreadIds)))
         return { key, cwd, chat: known };
-      const index = yield* readIndex(threadId);
-      const sourceThreadIds = [...new Set([threadId, ...index.map((row) => row.sourceThreadId)])];
+      const candidates = yield* readIndex(threadId, {
+        inherited: active[0].fork_type === "run",
+        types: SEARCHED_ITEM_TYPES.filter((type) => subagents || type !== "subagent"),
+      });
+      const sourceThreadIds = [
+        ...new Set([threadId, ...candidates.map((row) => row.sourceThreadId)]),
+      ];
       const sequence = yield* readRevision(sourceThreadIds);
-      const candidates = index.filter((row) =>
-        SEARCHED_ITEM_TYPES.some((type) => type === row.item.type),
-      );
       const items = new Map<string, FindItem>();
       if (known) {
         const changed = yield* readChangedItems(known);
@@ -437,14 +481,18 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
         }
         const showing = Effect.fnUntraced(function* (item: FindItem) {
           if (item.segments !== undefined) return item.segments;
-          const text = yield* decodeText(item.payload).pipe(
+          const segments = yield* (
+            item.type === "subagent"
+              ? decodeSubagent(item.payload).pipe(Effect.map(subagentSegments))
+              : decodeText(item.payload).pipe(
+                  Effect.flatMap((text) =>
+                    Cache.get(parsedTexts, textKey(item.type, text, cwd, input.skills ?? [])),
+                  ),
+                )
+          ).pipe(
             Effect.mapError(
               (cause) => new ProjectionStoreReadError({ threadId: input.threadId, cause }),
             ),
-          );
-          const segments = yield* Cache.get(
-            parsedTexts,
-            textKey(item.type, text, cwd, input.skills ?? []),
           );
           item.segments = segments;
           item.payload = undefined;

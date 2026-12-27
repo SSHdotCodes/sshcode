@@ -23,6 +23,7 @@ import * as Scope from "effect/Scope";
 
 import type * as Electron from "electron";
 
+import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { DESKTOP_APP_ACTIVATION_REQUEST_CHANNEL } from "../ipc/channels.ts";
@@ -316,6 +317,7 @@ export const make = Effect.gen(function* () {
   const desktopEnvironment = yield* DesktopEnvironment.DesktopEnvironment;
   const desktopWindow = yield* DesktopWindow.DesktopWindow;
   const electronWindow = yield* ElectronWindow.ElectronWindow;
+  const app = yield* ElectronApp.ElectronApp;
   const path = yield* Path.Path;
   const userId = yield* HostProcess.UserId;
   const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
@@ -359,6 +361,9 @@ export const make = Effect.gen(function* () {
     broker.clearRenderer();
   };
 
+  const onReclaimError = (cause: unknown) =>
+    void runPromise(logWarning("failed to restore the desktop app control socket", { cause }));
+
   return DesktopAppActivation.of({
     start: Effect.acquireRelease(
       Effect.tryPromise({
@@ -368,10 +373,7 @@ export const make = Effect.gen(function* () {
             userId,
             handle: (request) => broker.request(request),
             cancel: (requestId) => broker.cancel(requestId),
-            onReclaimError: (cause) =>
-              void runPromise(
-                logWarning("failed to restore the desktop app control socket", { cause }),
-              ),
+            onReclaimError,
           }),
         catch: (cause) => new DesktopAppActivationStartError({ address: address.address, cause }),
       }),
@@ -382,7 +384,13 @@ export const make = Effect.gen(function* () {
           ),
           Effect.ensuring(Effect.sync(() => broker.close())),
         ),
-    ).pipe(Effect.asVoid),
+    ).pipe(
+      Effect.flatMap((server) =>
+        address.directory === null
+          ? Effect.void
+          : app.on("browser-window-focus", () => server.reclaim().catch(onReclaimError)),
+      ),
+    ),
     setRendererReady: Effect.fn("DesktopAppActivation.setRendererReady")(function* (ready) {
       if (!ready) {
         clearRegisteredRenderer();

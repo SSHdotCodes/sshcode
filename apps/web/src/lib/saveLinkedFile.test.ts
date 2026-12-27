@@ -132,6 +132,25 @@ it("says nothing when the dialog is closed", async () => {
   expect(mocks.environmentFetch).not.toHaveBeenCalled();
 });
 
+it("reports a read-only destination even when the picker calls it an abort", async () => {
+  const { dialog } = pickedFile();
+  dialog.mockRejectedValueOnce(
+    new DOMException(
+      "Failed to execute 'showSaveFilePicker' on 'Window': Failed to create or truncate file",
+      "AbortError",
+    ),
+  );
+  await saveLinkedFile(file);
+  expect(said()).toEqual({
+    type: "error",
+    title: "Could not save Q3_ plan.xlsx",
+    description: "Could not write to that location. Choose another folder or file name.",
+  });
+  expect(mocks.environmentFetch).not.toHaveBeenCalled();
+  await saveLinkedFile(file);
+  expect(said().type).toBe("success");
+});
+
 it("says in plain words that the dialog did not open", async () => {
   const { dialog } = pickedFile();
   dialog.mockRejectedValue(new DOMException("Must be handling a user gesture.", "SecurityError"));

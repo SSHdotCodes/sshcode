@@ -108,3 +108,89 @@ it.effect("the user's answer to an old question card brings an archived chat bac
     assert.deepEqual(yield* findStuckWork(server, { restarted: false }), []);
   }).pipe(Effect.scoped),
 );
+
+it.effect("archiving a chat also ends the tools of a process it settled away from", () =>
+  Effect.gen(function* () {
+    const server = yield* bootServer({
+      folder: yield* makeFaultFolder,
+      jobs: { one: [{ say: "one" }] },
+    });
+    const send = Effect.fn(function* (command: Parameters<typeof server.send>[0]) {
+      assert.isTrue(Exit.isSuccess(yield* server.send(command)));
+      yield* server.settle(5);
+    });
+    const detaches = (commandId: CommandId) =>
+      server.sql<{ readonly request: string }>`
+        SELECT payload_json AS request FROM orchestration_v2_effect_outbox
+        WHERE command_id = ${commandId} AND effect_type = 'provider-session.detach'
+      `.pipe(Effect.map((rows) => rows.map(({ request }) => JSON.parse(request))));
+    yield* createProject(server);
+    yield* send(createThread(chat));
+    yield* send(userMessage(chat, ask("one")));
+    const [providerThread] = (yield* server.projections.getThreadRecords(chat, ["providerThreads"]))
+      .providerThreads;
+    const providerSessionId = providerThread!.providerSessionId;
+    assert.isNotNull(providerSessionId);
+    const [settle, archive] = [CommandId.make("settle"), CommandId.make("archive")];
+    // Settled, the chat leaves its process, which can go on with what the chat left running.
+    yield* send({ type: "thread.settle", commandId: settle, threadId: chat });
+    assert.deepEqual(yield* detaches(settle), [
+      { type: "provider-session.detach", providerSessionId, detail: "Thread settled." },
+    ]);
+    yield* send({ type: "thread.archive", commandId: archive, threadId: chat });
+    assert.deepEqual(yield* detaches(archive), [
+      {
+        type: "provider-session.detach",
+        providerSessionId,
+        detail: "Thread archived.",
+        revokeMcpCredential: true,
+      },
+    ]);
+  }).pipe(Effect.scoped),
+);
+
+it.effect.each(["error", "stopped"])(
+  "archiving a chat also ends its tools in a process whose record says %s",
+  (status) =>
+    Effect.gen(function* () {
+      const server = yield* bootServer({
+        folder: yield* makeFaultFolder,
+        jobs: { one: [{ say: "one" }] },
+      });
+      yield* createProject(server);
+      for (const command of [createThread(chat), userMessage(chat, ask("one"))]) {
+        assert.isTrue(Exit.isSuccess(yield* server.send(command)));
+        yield* server.settle(5);
+      }
+      const { providerThreads } = yield* server.projections.getThreadRecords(chat, [
+        "providerThreads",
+      ]);
+      const providerSessionId = providerThreads[0]!.providerSessionId;
+      yield* server.sql`
+        UPDATE orchestration_v2_projection_provider_sessions
+        SET status = ${status}, payload_json = json_set(payload_json, '$.status', ${status})
+        WHERE provider_session_id = ${providerSessionId}
+      `;
+      const archive = CommandId.make("archive");
+      assert.isTrue(
+        Exit.isSuccess(
+          yield* server.send({ type: "thread.archive", commandId: archive, threadId: chat }),
+        ),
+      );
+      const detaches = yield* server.sql<{ readonly request: string }>`
+        SELECT payload_json AS request FROM orchestration_v2_effect_outbox
+        WHERE command_id = ${archive} AND effect_type = 'provider-session.detach'
+      `;
+      assert.deepEqual(
+        detaches.map(({ request }) => JSON.parse(request)),
+        [
+          {
+            type: "provider-session.detach",
+            providerSessionId,
+            detail: "Thread archived.",
+            revokeMcpCredential: true,
+          },
+        ],
+      );
+    }).pipe(Effect.scoped),
+);

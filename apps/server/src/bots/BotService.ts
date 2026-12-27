@@ -34,6 +34,8 @@ import {
   DEFAULT_BOT_PERMISSIONS,
   MessageId,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2ThreadShell,
+  type RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import {
@@ -56,6 +58,7 @@ import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -68,7 +71,9 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import * as ServerConfig from "../config.ts";
 import { registerEagerCardsCheck } from "../mcp/toolkits/cards/tools.ts";
+import { runReplyPreview } from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { makePostedOnce } from "../postedOnce.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import { SCHEDULE_MESSAGE_PREFIX } from "../scheduledTasks/scheduleMessageId.ts";
@@ -103,6 +108,8 @@ export const BOT_HELD_MAX = 50;
 const DEFAULT_WATCH_EVENTS: ReadonlyArray<BotWatchEvent> = ["finished", "failed", "question"];
 /** Ids written into a wake note's message, so the bot's reply can be told apart from the user's turns. */
 const WAKE_MESSAGE_PREFIX = "message:bot:";
+const wakeCommandId = (botId: string, noteId: string) =>
+  CommandId.make(`server:bot:${botId}:${noteId}`);
 const SAFE_ID = /^[a-z0-9][a-z0-9-]{0,47}$/u;
 /** Handled run and request ids per chat, so a repeated event can't wake twice. */
 const SEEN_PER_THREAD = 32;
@@ -121,6 +128,7 @@ export class BotService extends Context.Service<
       botThreadId: ThreadId,
       input: {
         readonly add?: string | undefined;
+        readonly expectedText?: string | undefined;
         readonly replace?: { readonly id: string; readonly text: string } | undefined;
         readonly remove?: string | undefined;
       },
@@ -237,6 +245,12 @@ const make = Effect.gen(function* () {
     const id = threadId === undefined ? undefined : byThread.get(threadId);
     return id === undefined ? undefined : runtimes.get(id);
   };
+  // A chat read or the wait for the lock can outlive the bot. Even a bot
+  // turned off and back on has a new copy of its files in memory.
+  const requireCurrent = (runtime: BotRuntime) =>
+    runtimes.get(runtime.bot.id) === runtime
+      ? Effect.void
+      : Effect.fail(fail("unavailable", "That bot is no longer available."));
 
   // Every lookup reads the live view, so turning Bots off takes effect at once.
   registerBotThreadCheck((threadId) => view.active && byThread.has(threadId));
@@ -301,23 +315,36 @@ const make = Effect.gen(function* () {
       Effect.retry({ times: 3, schedule: Schedule.spaced("100 millis") }),
     );
 
+  const readWatches = Effect.fnUntraced(function* (botId: string) {
+    const text = yield* readFile(botId, WATCHES_FILE);
+    const file = text === null ? EMPTY_WATCH_FILE : parseWatches(text);
+    // A crash can leave an accepted note on disk. Check before a new update
+    // joins it and gives the whole batch a fresh command id.
+    if (
+      file.noteId !== undefined &&
+      file.held.length > 0 &&
+      (yield* threads.hasReceipt(wakeCommandId(botId, file.noteId), { acceptedOnly: true }))
+    )
+      return { ...file, held: [] };
+    return file;
+  });
+
   /** Reads a watches file the start could not, and adds what came in since. Under the lock. */
   const readUnreadWatches = (runtime: BotRuntime) =>
     Effect.gen(function* () {
       if (!runtime.watchesUnread) return;
-      const text = yield* readFile(runtime.bot.id, WATCHES_FILE).pipe(
+      const file = yield* readWatches(runtime.bot.id).pipe(
         Effect.mapError(() =>
           fail("unavailable", "The bot's watched chats could not be read. Try again."),
         ),
       );
-      const file = text === null ? EMPTY_WATCH_FILE : parseWatches(text);
       const now = yield* nowMs;
       runtime.watchesUnread = false;
       runtime.watches = file.watches.filter((watch) => watchAlive(watch, now));
       if (runtime.held.length === 0 && file.noteId !== undefined) runtime.noteId = file.noteId;
       runtime.held = runtime.held.reduce(addItem, file.held.slice(-BOT_HELD_MAX));
     });
-  const saveWatches = (runtime: BotRuntime) =>
+  const saveWatches = (runtime: BotRuntime, watches?: ReadonlyArray<BotWatch>) =>
     readUnreadWatches(runtime).pipe(
       Effect.andThen(
         Effect.suspend(() =>
@@ -325,7 +352,7 @@ const make = Effect.gen(function* () {
             runtime.bot.id,
             WATCHES_FILE,
             formatWatches({
-              watches: runtime.watches,
+              watches: watches ?? runtime.watches,
               held: runtime.held,
               noteId: runtime.noteId,
             }),
@@ -344,17 +371,16 @@ const make = Effect.gen(function* () {
         );
       const memoryText = yield* readOrNull(MEMORY_FILE);
       let watchesUnread = false;
-      const watchesText = yield* readFile(bot.id, WATCHES_FILE).pipe(
+      const file = yield* readWatches(bot.id).pipe(
         Effect.catch((cause) => {
           watchesUnread = true;
           return Effect.logWarning("a bot's file could not be read", {
             botId: bot.id,
             name: WATCHES_FILE,
             cause,
-          }).pipe(Effect.as(null));
+          }).pipe(Effect.as(EMPTY_WATCH_FILE));
         }),
       );
-      const file = watchesText === null ? EMPTY_WATCH_FILE : parseWatches(watchesText);
       const now = yield* nowMs;
       return {
         bot,
@@ -386,7 +412,7 @@ const make = Effect.gen(function* () {
       const outcome = yield* threads
         .dispatch({
           type: "message.dispatch",
-          commandId: CommandId.make(`server:bot:${runtime.bot.id}:${id}`),
+          commandId: wakeCommandId(runtime.bot.id, id),
           threadId: runtime.bot.threadId,
           messageId: MessageId.make(`${WAKE_MESSAGE_PREFIX}${runtime.bot.id}:${id}`),
           text: botWakeText(items),
@@ -502,6 +528,17 @@ const make = Effect.gen(function* () {
     return true;
   };
 
+  /** A queued turn may already own the preview by the time the previous one is announced. */
+  const replyFor = Effect.fnUntraced(function* (shell: OrchestrationV2ThreadShell, runId: RunId) {
+    const previewRun = shell.activeRunId ?? shell.latestRunId;
+    if (!previewRun || previewRun === runId) return shell.replyPreview;
+    const { turnItems } = yield* threads.getThreadRecords(shell.id, ["turnItems"], {
+      turnItemRunIds: [runId],
+      turnItemTypes: ["assistant_message"],
+    });
+    return runReplyPreview(turnItems, runId);
+  });
+
   /** What a watched chat's event means, once per run, request or message. */
   const watchEventOf = (
     event: OrchestrationV2DomainEvent,
@@ -579,22 +616,24 @@ const make = Effect.gen(function* () {
       )
         return;
       if (!remember(threadId, meaning.key)) return;
-      const detail =
-        meaning.event === "finished" && shell.replyPreview
-          ? firstLine(shell.replyPreview)
-          : undefined;
+      const reply =
+        meaning.event === "finished" && event.type === "run.updated"
+          ? yield* replyFor(shell, event.payload.id).pipe(Effect.orElseSucceed(() => null))
+          : null;
       const item: BotWakeItem = {
         kind: "event",
         threadId,
         title: shell.title,
         event: meaning.event,
-        ...(detail === undefined ? {} : { detail }),
+        ...(reply ? { detail: firstLine(reply) } : {}),
       };
       yield* lock.withPermits(1)(
         Effect.forEach(
           recipients,
           (runtime) =>
-            enqueue(runtime, item, meaning.event === "question" || meaning.event === "failed"),
+            runtimes.get(runtime.bot.id) === runtime
+              ? enqueue(runtime, item, meaning.event === "question" || meaning.event === "failed")
+              : Effect.void,
           { discard: true },
         ),
       );
@@ -743,7 +782,8 @@ const make = Effect.gen(function* () {
   const dispatchFailure = () =>
     fail("unavailable", "The bot's chat could not be changed. Try again.");
 
-  const create = (operation: Extract<BotOperation, { type: "create" }>) =>
+  const makeOnce = makePostedOnce<BotsError, BotOperationResult>();
+  const create = makeOnce("create", (operation: Extract<BotOperation, { type: "create" }>) =>
     Effect.gen(function* () {
       yield* requireOn;
       const name = yield* cleanName(operation.name, view.list);
@@ -828,14 +868,14 @@ const make = Effect.gen(function* () {
         ),
       );
       return { bot } satisfies BotOperationResult;
-    });
+    }),
+  );
 
   const remove = (botId: string) =>
     Effect.gen(function* () {
       const runtime = runtimes.get(botId);
       const bot = runtime?.bot ?? view.list.find((candidate) => candidate.id === botId);
       if (bot === undefined) return yield* fail("notFound", "That bot no longer exists.");
-      if (runtime !== undefined) yield* stopTimer(runtime);
       const id = yield* uuid;
       yield* threads
         .dispatch({
@@ -843,7 +883,18 @@ const make = Effect.gen(function* () {
           commandId: CommandId.make(`server:bot-delete:${botId}:${id}`),
           threadId: bot.threadId,
         })
-        .pipe(Effect.catchCause(() => Effect.void));
+        .pipe(
+          Effect.catch(() =>
+            Effect.gen(function* () {
+              // A retry can find the chat already gone. Otherwise keep its bot and files.
+              const chat = yield* threads
+                .getThreadShell(bot.threadId)
+                .pipe(Effect.mapError(dispatchFailure));
+              if (chat !== null && chat.deletedAt === null) return yield* dispatchFailure();
+            }),
+          ),
+        );
+      if (runtime !== undefined) yield* stopTimer(runtime);
       // Its routines go with it; a schedule can't wake a chat that no longer exists.
       if (Option.isSome(scheduledTasks)) {
         const tasks = yield* scheduledTasks.value
@@ -940,6 +991,7 @@ const make = Effect.gen(function* () {
   const editMemory = (runtime: BotRuntime, input: Parameters<BotService["Service"]["memory"]>[1]) =>
     lock.withPermits(1)(
       Effect.gen(function* () {
+        yield* requireCurrent(runtime);
         // The file is the truth: the user may have edited it by hand, or it could not be read
         // when the server started.
         const saved = yield* readFile(runtime.bot.id, MEMORY_FILE).pipe(
@@ -947,26 +999,42 @@ const make = Effect.gen(function* () {
             fail("unavailable", "The bot's notes could not be read. Try again."),
           ),
         );
-        let memory = [...(saved === null ? runtime.memory : parseMemory(saved))];
+        const before = saved === null ? runtime.memory : parseMemory(saved);
+        let memory = [...before];
         const clean = (text: string) => clipText(text, BOT_MEMORY_ENTRY_MAX);
-        if (input.remove !== undefined)
+        const changed = (entry: BotMemoryEntry) =>
+          input.expectedText !== undefined && entry.text !== input.expectedText;
+        const conflict = () =>
+          fail("invalid", "This note changed. Read the latest note before trying again.");
+        if (input.remove !== undefined) {
+          if (memory.some((entry) => entry.id === input.remove && changed(entry)))
+            return yield* conflict();
           memory = memory.filter((entry) => entry.id !== input.remove);
+        }
         if (input.replace !== undefined) {
           const text = clean(input.replace.text);
-          if (!memory.some((entry) => entry.id === input.replace!.id))
-            return yield* fail("notFound", `No memory entry ${input.replace.id}.`);
-          memory = text
-            ? memory.map((entry) => (entry.id === input.replace!.id ? { ...entry, text } : entry))
-            : memory.filter((entry) => entry.id !== input.replace!.id);
+          if (!text) return yield* fail("invalid", "Give the note text or use remove.");
+          const current = memory.find((entry) => entry.id === input.replace!.id);
+          if (!current) return yield* fail("notFound", `No memory entry ${input.replace.id}.`);
+          if (changed(current) && current.text !== text) return yield* conflict();
+          memory = memory.map((entry) =>
+            entry.id === input.replace!.id ? { ...entry, text } : entry,
+          );
         }
         if (input.add !== undefined) {
           const text = clean(input.add);
-          if (text) memory.push({ id: `m${(yield* uuid).slice(0, 6)}`, at: yield* today, text });
+          if (!text) return yield* fail("invalid", "Give the note text.");
+          memory.push({ id: `m${(yield* uuid).slice(0, 6)}`, at: yield* today, text });
         }
         const next = memory.slice(-MEMORY_MAX_ENTRIES);
-        yield* writeFile(runtime.bot.id, MEMORY_FILE, formatMemory(next));
-        runtime.memory = next;
-        yield* publish;
+        // A read or replay must not reformat a file the user can edit by hand.
+        if (!Equal.equals(before, memory)) {
+          yield* writeFile(runtime.bot.id, MEMORY_FILE, formatMemory(next));
+        }
+        if (!Equal.equals(runtime.memory, next)) {
+          runtime.memory = next;
+          yield* publish;
+        }
         return runtime.memory;
       }),
     );
@@ -982,6 +1050,14 @@ const make = Effect.gen(function* () {
         ),
       );
     });
+
+  /** Start or stop watching only once the new list is on disk. Called under the lock. */
+  const changeWatches = (runtime: BotRuntime, watches: ReadonlyArray<BotWatch>) =>
+    Effect.gen(function* () {
+      yield* saveWatches(runtime, watches);
+      runtime.watches = watches;
+      yield* publish;
+    }).pipe(Effect.uninterruptible);
 
   const watch: BotService["Service"]["watch"] = (botThreadId, input) =>
     Effect.gen(function* () {
@@ -1013,6 +1089,7 @@ const make = Effect.gen(function* () {
       }
       yield* lock.withPermits(1)(
         Effect.gen(function* () {
+          yield* requireCurrent(runtime);
           yield* readUnreadWatches(runtime);
           const checkNow = yield* nowMs;
           const kept = runtime.watches.filter(
@@ -1028,9 +1105,7 @@ const make = Effect.gen(function* () {
               "invalid",
               `A bot watches at most ${BOT_WATCH_MAX} chats; unwatch some first.`,
             );
-          runtime.watches = [...kept, ...added];
-          yield* saveWatches(runtime);
-          yield* publish;
+          yield* changeWatches(runtime, [...kept, ...added]);
         }),
       );
       return yield* watchViews(runtime);
@@ -1039,13 +1114,13 @@ const make = Effect.gen(function* () {
   const unwatchFor = (runtime: BotRuntime, threadIds: ReadonlyArray<string>) =>
     lock.withPermits(1)(
       Effect.gen(function* () {
+        yield* requireCurrent(runtime);
         yield* readUnreadWatches(runtime);
         const now = yield* nowMs;
-        runtime.watches = runtime.watches.filter(
+        const watches = runtime.watches.filter(
           (watch) => watchAlive(watch, now) && !threadIds.includes(watch.threadId),
         );
-        yield* saveWatches(runtime);
-        yield* publish;
+        yield* changeWatches(runtime, watches);
       }),
     );
 
@@ -1072,6 +1147,7 @@ const make = Effect.gen(function* () {
         .pipe(Effect.orElseSucceed(() => null));
       const delivery = yield* lock.withPermits(1)(
         Effect.gen(function* () {
+          yield* requireCurrent(runtime);
           const now = yield* nowMs;
           const lastUrgent = runtime.urgentFrom.get(fromThreadId);
           // One urgent wake per source chat per min-wake gap prevents instant chat↔bot loops.

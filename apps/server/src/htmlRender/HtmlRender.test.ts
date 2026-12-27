@@ -384,7 +384,9 @@ describe("HtmlRender", () => {
   describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     "when the browser exits before rendering",
     () => {
-      it.live("reports its exit code and keeps what it printed out of the message", () =>
+      // On the test clock, so that only the exit itself ends the wait for it: the second a reader
+      // waits for the exit code at most can be over first on a busy computer.
+      it.effect("reports its exit code and keeps what it printed out of the message", () =>
         Effect.gen(function* () {
           const executable = yield* exitingBrowser(
             `process.stderr.write("[WARNING:bus.cc] Failed to connect to the bus\\n[FATAL:shared_memory.cc] Check failed: /dev/shm is not writable\\n"); process.exit(3);`,
@@ -398,7 +400,7 @@ describe("HtmlRender", () => {
         }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
       );
 
-      it.live("reports the signal that ended it", () =>
+      it.effect("reports the signal that ended it", () =>
         Effect.gen(function* () {
           const executable = yield* exitingBrowser(`process.kill(process.pid, "SIGKILL");`);
 

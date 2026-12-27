@@ -150,8 +150,10 @@ import {
   THREAD_DETAILS_PANEL_SPLIT_SEPARATOR_CLASS,
 } from "./threadDetailsPanelStyles";
 
-/** The live list shows about seven rows before it scrolls, so what finished stays in reach. */
+/** The live list shows about seven rows before it scrolls, or four when finished rows share the panel so the footer stays in reach. */
 const LIVE_LIST_CLASS = "max-h-[18.75rem] has-data-workflow-expanded:max-h-[min(28rem,55dvh)]";
+const LIVE_LIST_WITH_FINISHED_CLASS =
+  "max-h-[11.25rem] has-data-workflow-expanded:max-h-[min(28rem,55dvh)]";
 const FINISHED_LIST_CLASS = "max-h-[min(22.5rem,50dvh)] has-data-workflow-expanded:max-h-[55dvh]";
 /** The newest results show without opening the full list. */
 const LATEST_FINISHED_COUNT = 3;
@@ -1232,7 +1234,11 @@ export function ThreadRelationshipsPanel(props: {
               rows={shownLive}
               rowKey={rowEntryKey}
               rowHeight={SUBAGENT_LIST_ROW_HEIGHT}
-              className={LIVE_LIST_CLASS}
+              className={
+                shownFinished.length > 0 || olderCount > 0
+                  ? LIVE_LIST_WITH_FINISHED_CLASS
+                  : LIVE_LIST_CLASS
+              }
             >
               {subagentRow}
             </WindowedRows>

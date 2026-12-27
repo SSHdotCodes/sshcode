@@ -11,6 +11,7 @@ import {
   type EditorId,
   type EnvironmentId,
   type RunId,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { useCallback, useMemo } from "react";
 
@@ -19,6 +20,7 @@ import {
   revealInFileExplorerLabelForKind,
   revealInFileExplorerLabelForOs,
 } from "~/components/preview/fileExplorerLabel";
+import { canCopyFile, copyLinkedFile } from "./lib/copyFile";
 import { readLocalApi } from "./localApi";
 import { openPathOverSsh, useRemoteCapableEditors, useRemoteOpenState } from "./remoteOpen";
 import { serverEnvironment } from "./state/server";
@@ -32,12 +34,16 @@ export type FileContextMenuAction =
   | "reveal-in-folder"
   | "open"
   | "open-diff"
+  | "copy-file"
   /** Submenu parent; never the activated id. */
   | "open-with"
   | `editor:${EditorId}`;
 
 export interface FileContextMenuTarget {
   readonly environmentId: EnvironmentId | null;
+  /** The chat whose file this is. "Copy file" needs it. */
+  readonly threadId?: ThreadId | undefined;
+  readonly isDirectory?: boolean | undefined;
   /** Repo- or workspace-relative file path, as shown in diffs. */
   readonly filePath: string;
   readonly workspaceRoot: string | undefined;
@@ -109,6 +115,7 @@ export interface FileContextMenuCapabilities {
 export function buildFileContextMenuItems(input: {
   readonly hasAbsolutePath: boolean;
   readonly canOpenDiff?: boolean;
+  readonly canCopyFile?: boolean;
   readonly capabilities: FileContextMenuCapabilities;
 }): readonly ContextMenuItem<FileContextMenuAction>[] {
   const items: ContextMenuItem<FileContextMenuAction>[] = [];
@@ -135,6 +142,7 @@ export function buildFileContextMenuItems(input: {
       })),
     });
   }
+  if (input.canCopyFile) items.push({ id: "copy-file", label: "Copy file" });
   return items;
 }
 
@@ -181,6 +189,11 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
       if (action === "open-diff") return target.openDiff?.();
       const absolutePath = resolveFileContextMenuAbsolutePath(target);
       if (absolutePath === null || environmentId === null) return;
+      if (action === "copy-file") {
+        if (target.threadId)
+          await copyLinkedFile({ environmentId, threadId: target.threadId, absolutePath });
+        return;
+      }
 
       const reveal = action === "reveal-in-folder";
       const editor =
@@ -215,6 +228,10 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
       buildFileContextMenuItems({
         hasAbsolutePath: resolveFileContextMenuAbsolutePath(target) !== null,
         canOpenDiff: target.openDiff !== undefined,
+        canCopyFile:
+          target.threadId !== undefined &&
+          target.isDirectory !== true &&
+          canCopyFile(environmentId),
         capabilities,
       });
     const show = async (

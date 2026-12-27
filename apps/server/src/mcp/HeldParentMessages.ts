@@ -27,7 +27,12 @@ export interface HeldParentMessage {
   readonly messageId: MessageId;
   readonly commandId: CommandId;
   readonly text: string;
-  readonly recordAcceptance?: () => void;
+  /** Identifies the original words even after clipping, batching or forwarding to a new lead. */
+  readonly receipt?: {
+    readonly namespace: string;
+    readonly targetId: ThreadId;
+    readonly textDigest: string;
+  };
   /** Older updates this one pushed out: how many, and the chats that hold them. */
   readonly leftOut?: LeftOutUpdates;
 }

@@ -677,6 +677,7 @@ export const AntigravityDriver: ProviderDriver<
         mediaSpawner: spawner,
         instanceId,
         selfInvocation,
+        environment: processEnvironment,
         makeRuntime,
         withProcess: authFlow.withProcess,
         defaultModel,

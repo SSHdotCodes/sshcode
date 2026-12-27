@@ -1,3 +1,4 @@
+import { noPreviewText } from "@t3tools/client-runtime/file-save";
 import { filePreviewReadErrorMessage } from "@t3tools/client-runtime/file-read-error";
 import { useEnvironmentObjectUrl } from "~/assets/useEnvironmentObjectUrl";
 import {
@@ -5,6 +6,7 @@ import {
   type EditorId,
   type EnvironmentId,
   type ProjectReadFileError,
+  type ProjectReadFileResult,
   type ResolvedKeybindingsConfig,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
@@ -17,9 +19,7 @@ import {
 } from "@t3tools/shared/filePreview";
 import {
   DEFAULT_TOKENIZE_MAX_LENGTH,
-  VirtualizedFile,
   getFiletypeFromFileName,
-  type File as FileInstance,
   type FileContents,
   type PostRenderPhase,
   type SelectedLineRange,
@@ -39,7 +39,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { mediaFileReference } from "@t3tools/client-runtime/media-reference";
-import { DownloadIcon, FolderTree, Globe2, WrapTextIcon } from "lucide-react";
+import { CopyIcon, DownloadIcon, FolderTree, Globe2, WrapTextIcon } from "lucide-react";
 import { Check, Code2, Copy, Eye, Table2 } from "lucide";
 import * as Schema from "effect/Schema";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -49,8 +49,8 @@ import {
   openFileInPreview,
   opensAsEncryptedDownload,
 } from "~/browser/openFileInPreview";
+import { copiesFiles, copyLinkedFile } from "~/lib/copyFile";
 import { isEncryptedEnvironmentUrl } from "~/lib/environmentFetch";
-import { useAssetUrlRefresh, useAssetUrlState } from "~/assets/assetUrls";
 import { OpenInPicker } from "~/components/chat/OpenInPicker";
 import { useMediaSource } from "../media/useMediaSource";
 import { cancelDetachedImage } from "../media/cancelDetachedImage";
@@ -84,6 +84,7 @@ import { useAtomCommand } from "~/state/use-atom-command";
 import { useAtomQueryRunner } from "~/state/use-atom-query-runner";
 
 import { AttachmentFilePreview } from "./AttachmentFilePreview";
+import { useOpenFileReread } from "./useOpenFileReread";
 import { useWorkspaceMedia } from "./useWorkspaceMedia";
 import { AudioPreview } from "./AudioPreview";
 import { BrowserDocumentFrame, isPdfPreviewFile } from "./BrowserDocumentFrame";
@@ -153,6 +154,8 @@ export interface FilePreviewPanelProps {
   onPendingChange: (relativePath: string, pending: boolean) => void;
   selectedFilePending: boolean;
   workspaceMutationId: string | null;
+  /** Changes when Git counts the open file's lines anew (`openFileChange`). */
+  fileChange: string | null;
 }
 
 const FILE_EXPLORER_STORAGE_KEY = "t3code.fileExplorerOpen";
@@ -299,6 +302,25 @@ function WorkspaceHtmlPreview(props: WorkspaceBrowserPreviewProps) {
     props.environmentId,
     props.absolutePath,
   );
+  return (
+    <WorkspaceHtmlPage
+      key={String(scriptsAllowed)}
+      {...props}
+      scriptsAllowed={scriptsAllowed}
+      onScriptsAllowedChange={setScriptsAllowed}
+    />
+  );
+}
+
+/** An HTML page. It loads again only when it or a file it uses changed, so its reader keeps it. */
+function WorkspaceHtmlPage({
+  scriptsAllowed,
+  onScriptsAllowedChange,
+  ...props
+}: WorkspaceBrowserPreviewProps & {
+  readonly scriptsAllowed: boolean;
+  readonly onScriptsAllowedChange: (allowed: boolean) => void;
+}) {
   const resource = useMemo(() => {
     const asset = workspaceAssetResource({
       kind: "workspace-file",
@@ -311,36 +333,26 @@ function WorkspaceHtmlPreview(props: WorkspaceBrowserPreviewProps) {
       ? { ...asset, scriptsAllowed }
       : asset;
   }, [props.threadRef, props.draft, props.workspaceRoot, props.absolutePath, scriptsAllowed]);
-  const assetUrl = useAssetUrlState(props.environmentId, resource);
-  const refresh = useAssetUrlRefresh(props.environmentId, resource);
-  const [attempt, setAttempt] = useState(0);
-  const again = () =>
-    void refresh()
-      .catch(() => undefined)
-      .then(() => setAttempt((last) => last + 1));
-  const revision =
-    attempt === 0
-      ? props.workspaceMutationId
-      : JSON.stringify([props.workspaceMutationId, attempt]);
-  const revisionSuffix =
-    revision === null
-      ? ""
-      : `${assetUrl._tag === "Success" && assetUrl.url.includes("?") ? "&" : "?"}workspace-revision=${encodeURIComponent(revision)}`;
+  const {
+    src: latest,
+    revision,
+    failed,
+    again,
+  } = useWorkspaceMedia(props.environmentId, resource, props.workspaceMutationId);
+  const { src } = useMediaSource(latest, revision, { failed, holdPending: true });
 
-  if (assetUrl._tag === "Failure") return <FilePreviewFailed onRetry={again} />;
-  if (assetUrl._tag !== "Success") {
-    return <FileSurfaceLoading label="Loading file preview…" />;
-  }
+  if (failed) return <FilePreviewFailed onRetry={again} />;
+  if (src === null) return <FileSurfaceLoading label="Loading file preview…" />;
   return (
     <>
-      <WorkspaceHtmlScriptsBar allowed={scriptsAllowed} onChange={setScriptsAllowed} />
-      {isEncryptedEnvironmentUrl(assetUrl.url) ? (
+      <WorkspaceHtmlScriptsBar allowed={scriptsAllowed} onChange={onScriptsAllowedChange} />
+      {isEncryptedEnvironmentUrl(src) ? (
         <FileSurfaceNotice>
           Some files can’t load over an encrypted remote connection.
         </FileSurfaceNotice>
       ) : null}
       <BrowserDocumentFrame
-        src={`${assetUrl.url}${revisionSuffix}`}
+        src={src}
         title={props.title}
         pdf={false}
         scriptsAllowed={scriptsAllowed}
@@ -517,6 +529,7 @@ interface EditableFileSurfaceProps {
   relativePath: string;
   composerDraftTarget: ScopedThreadRef | DraftId;
   contents: string;
+  base: ProjectReadFileResult | null;
   resolvedTheme: "light" | "dark";
   revealRequestId: number;
   wordWrap: boolean;
@@ -541,6 +554,7 @@ function EditableFileSurface({
   relativePath,
   composerDraftTarget,
   contents,
+  base,
   resolvedTheme,
   revealRequestId,
   wordWrap,
@@ -663,7 +677,7 @@ function EditableFileSurface({
         return;
       }
       setEditedContents(file.contents);
-      setProjectFileQueryData(environmentId, cwd, relativePath, file.contents);
+      setProjectFileQueryData(environmentId, cwd, relativePath, file.contents, base);
       saveCoordinator.change(file.contents);
       if (!nextLineAnnotations) return;
       const remapped = remapFileCommentAnnotations(nextLineAnnotations);
@@ -688,6 +702,7 @@ function EditableFileSurface({
     },
     [
       addReviewComment,
+      base,
       composerDraftTarget,
       cwd,
       editedContents,
@@ -910,6 +925,7 @@ function RenderedMarkdownSurface({
   cwd,
   relativePath,
   contents,
+  base,
   threadRef,
   readOnly,
   placeKey,
@@ -951,7 +967,7 @@ function RenderedMarkdownSurface({
                   contents;
                 const nextContents = setMarkdownTaskChecked(currentContents, markerOffset, checked);
                 if (nextContents === currentContents) return;
-                setProjectFileQueryData(environmentId, cwd, relativePath, nextContents);
+                setProjectFileQueryData(environmentId, cwd, relativePath, nextContents, base);
                 saveCoordinator.change(nextContents);
               }
         }
@@ -1034,6 +1050,7 @@ export default function FilePreviewPanel({
   onPendingChange,
   selectedFilePending,
   workspaceMutationId,
+  fileChange,
 }: FilePreviewPanelProps) {
   const relativePath =
     attachment === undefined ? resolveFilePreviewPath(requestedPath, cwd) : requestedPath;
@@ -1133,14 +1150,18 @@ export default function FilePreviewPanel({
       : isHtml
         ? ("html" as const)
         : null;
+  // A failed read can retain the previous text even after the file became binary.
+  const isBinary = file.readError?.failure === "binary_file";
+  const canPreviewText = !isBinary && !isMedia && !isPdf;
   const canToggleRendered =
-    previewPath !== null && attachment === undefined && renderedMode !== null;
+    previewPath !== null && attachment === undefined && renderedMode !== null && !isBinary;
   const updateClientSettings = useUpdateClientSettings();
-  // Word wrap only reaches the text bodies. A rendered Markdown document, a table and the
-  // browser frame all lay themselves out, so the toggle stays hidden rather than inert.
+  // Word wrap only reaches the text bodies. Media previews, rendered Markdown documents,
+  // tables and browser frames all lay themselves out, so the toggle stays hidden rather than inert.
   const showsRawText =
     previewPath !== null &&
     file.data !== null &&
+    canPreviewText &&
     !(isMarkdown && renderMarkdown) &&
     !(tableDelimiter && renderTable) &&
     !renderBrowserFile;
@@ -1150,19 +1171,19 @@ export default function FilePreviewPanel({
     : tableDelimiter
       ? setRenderTablePreferred
       : setRenderBrowserFilePreferred;
-  const copyableContents = copyableFilePreviewContents(file.data, !isMedia && !isPdf);
+  const copyableContents = copyableFilePreviewContents(file.data, canPreviewText);
   const encrypted =
     environmentHttpBaseUrl !== null && isEncryptedEnvironmentUrl(environmentHttpBaseUrl);
   const absolutePath =
     relativePath && attachment === undefined ? resolvePathLinkTarget(relativePath, cwd) : null;
   // Only a file that is there: its contents came, or are nothing to read as text.
-  const isBinary = file.readError?.failure === "binary_file";
   const linkedFile = useSaveLinkedFile(
     threadRef,
     previewPath !== null && (isBinary || file.data !== null) ? absolutePath : null,
   );
+  const noPreviewBinary = isBinary && !isMedia && !renderBrowserFile;
   // Then the button stands in the place of the preview, and not in the bar as well.
-  const saveInstead = linkedFile !== null && isBinary && !isMedia && !renderBrowserFile;
+  const saveInstead = linkedFile !== null && noPreviewBinary;
   // Saving covers it where the computer knows how.
   const openAsDownload =
     encrypted &&
@@ -1177,17 +1198,28 @@ export default function FilePreviewPanel({
       (!encrypted && canOperatePreview && previewAvailable && isBrowserPreviewFile(previewPath)));
   const placeKey = JSON.stringify([environmentId, threadRef.threadId, cwd, relativePath]);
   const onFilePostRender = useFileLineReveal(relativePath, placeKey, revealLine, revealRequestId);
-  useWorkspaceMutationRefresh({
+  // Media and PDFs never show their contents, so re-reading them on every
+  // workspace mutation is waste. A folder named like one still re-reads, so
+  // it notices when the path becomes a file.
+  const rereads =
+    attachment === undefined &&
+    relativePath !== null &&
+    (isDirectory || (!isMedia && !isPdf)) &&
+    !selectedFilePending;
+  useOpenFileReread({
+    // A link can get here before the program creating the file has written it.
     enabled:
-      attachment === undefined &&
-      relativePath !== null &&
-      // Media and PDFs never show their contents, so re-reading them on every
-      // workspace mutation is waste. A folder named like one still re-reads, so
-      // it notices when the path becomes a file.
-      (isDirectory || (!isMedia && !isPdf)) &&
-      !selectedFilePending,
+      rereads &&
+      (file.data !== null || isBinary || file.readError?.operation === "realpath-target"),
+    busy: file.isPending,
+    byteLength: isBinary ? null : (file.data?.byteLength ?? 0),
+    refresh: file.refresh,
+  });
+  useWorkspaceMutationRefresh({
+    enabled: rereads,
     firstLoad: file.data === null && file.isPending,
-    mutationId: workspaceMutationId,
+    mutationId:
+      fileChange === null ? workspaceMutationId : JSON.stringify([workspaceMutationId, fileChange]),
     refresh: file.refresh,
     resourceKey: `file:${environmentId}:${cwd}:${relativePath ?? ""}`,
   });
@@ -1374,14 +1406,14 @@ export default function FilePreviewPanel({
       ) : null}
       {previewPath &&
       attachment === undefined &&
-      !isMedia &&
+      canPreviewText &&
       !renderBrowserFile &&
       file.data?.truncated ? (
         <div className="shrink-0 border-b border-warning/20 bg-warning-surface px-3 py-1.5 text-2xs text-warning-foreground">
           Preview limited to the first 1 MB of a {file.data.byteLength.toLocaleString()} byte file.
         </div>
       ) : null}
-      {previewPath && file.data !== null && file.readError !== null && !saveInstead ? (
+      {previewPath && file.data !== null && file.readError !== null && !noPreviewBinary ? (
         <div
           role="status"
           className="shrink-0 border-b border-warning/20 bg-warning-surface px-3 py-1.5 text-2xs text-warning-foreground"
@@ -1448,7 +1480,7 @@ export default function FilePreviewPanel({
               title={relativePath}
               workspaceMutationId={workspaceMutationId}
             />
-          ) : relativePath && saveInstead ? (
+          ) : relativePath && noPreviewBinary ? (
             // In a narrow panel the file explorer lies over the content. It must not hide the button.
             <div
               className={cn(
@@ -1456,16 +1488,40 @@ export default function FilePreviewPanel({
                 showExplorer && "@max-[34rem]/file-preview:pr-64",
               )}
             >
-              <FileSurfaceNoPreview name={relativePath}>
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={linkedFile.saving}
-                  onClick={linkedFile.save}
-                >
-                  <DownloadIcon />
-                  {linkedFile.saving ? "Saving…" : "Save file"}
-                </Button>
+              <FileSurfaceNoPreview
+                name={relativePath}
+                detail={
+                  linkedFile
+                    ? undefined
+                    : noPreviewText(relativePath).detail.replace(/^Save it to open/, "Open it")
+                }
+              >
+                {linkedFile !== null || (absolutePath !== null && copiesFiles()) ? (
+                  <div className="flex flex-wrap justify-center gap-2">
+                    {linkedFile ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={linkedFile.saving}
+                        onClick={linkedFile.save}
+                      >
+                        <DownloadIcon />
+                        {linkedFile.saving ? "Saving…" : "Save file"}
+                      </Button>
+                    ) : null}
+                    {absolutePath !== null && copiesFiles() ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void copyLinkedFile({ ...threadRef, absolutePath })}
+                      >
+                        <CopyIcon />
+                        Copy file
+                      </Button>
+                    ) : null}
+                  </div>
+                ) : null}
               </FileSurfaceNoPreview>
             </div>
           ) : relativePath && file.error && file.data === null ? (
@@ -1519,6 +1575,7 @@ export default function FilePreviewPanel({
                 relativePath={relativePath}
                 threadRef={threadRef}
                 contents={file.data.contents}
+                base={file.base}
                 // Saving a part of a long file would drop the rest of it.
                 readOnly={isHostFile || !canWriteFiles || file.data.truncated}
                 placeKey={placeKey}
@@ -1548,6 +1605,7 @@ export default function FilePreviewPanel({
                   relativePath={relativePath}
                   composerDraftTarget={composerDraftTarget}
                   contents={file.data.contents}
+                  base={file.base}
                   resolvedTheme={resolvedTheme}
                   revealRequestId={revealRequestId}
                   wordWrap={wordWrap}
@@ -1571,6 +1629,7 @@ export default function FilePreviewPanel({
               diffForFile={diffForFile}
               key={`${environmentId}:${cwd}`}
               environmentId={environmentId}
+              threadId={threadRef.threadId}
               cwd={cwd}
               projectName={projectName}
               selectedPath={relativePath}

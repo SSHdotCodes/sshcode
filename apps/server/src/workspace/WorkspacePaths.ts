@@ -16,8 +16,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
@@ -53,11 +55,14 @@ export class WorkspaceRootStatFailedError extends Schema.TaggedError<WorkspaceRo
   {
     workspaceRoot: Schema.String,
     normalizedWorkspaceRoot: Schema.String,
-    phase: Schema.Literals(["validate-existing", "verify-created"]),
+    phase: Schema.Literals(["validate-existing", "verify-created", "verify-readable"]),
     cause: Schema.Defect(),
   },
 ) {
   override get message(): string {
+    if (this.phase === "verify-readable") {
+      return `Failed to open workspace root '${this.normalizedWorkspaceRoot}' for reading.`;
+    }
     return `Failed to stat workspace root '${this.normalizedWorkspaceRoot}' during '${this.phase}'.`;
   }
 }
@@ -102,7 +107,7 @@ export class WorkspacePaths extends Context.Service<
     /** Normalize a user-provided workspace root and verify it exists as a directory. */
     readonly normalizeWorkspaceRoot: (
       workspaceRoot: string,
-      options?: { readonly createIfMissing?: boolean },
+      options?: { readonly createIfMissing?: boolean; readonly requireReadable?: boolean },
     ) => Effect.Effect<
       string,
       | WorkspaceRootNotExistsError
@@ -129,6 +134,48 @@ export class WorkspacePaths extends Context.Service<
     readonly getKnownMissingWorkspaceRoot?: (workspaceRoot: string) => Effect.Effect<string | null>;
   }
 >()("t3/workspace/WorkspacePaths") {}
+
+const PROJECT_FILE_TIMEOUT_MS = 10_000;
+// A started file call can't be cancelled: in a folder macOS blocks it holds one of libuv's 4 threads.
+// So one runs at a time and keeps the permit until it returns, also after its caller gave up. The
+// limit counts from when a call gets the permit: slow calls queue, all fail while one is overdue.
+const projectFilePermit = Semaphore.makeUnsafe(1);
+let projectFileCallStartedAt: number | undefined;
+
+export const projectFileProbe = Effect.fnUntraced(function* <A, E, R>(
+  call: Effect.Effect<A, E, R>,
+) {
+  const timedOut = PlatformError.systemError({
+    _tag: "TimedOut",
+    module: "FileSystem",
+    method: "projectFileProbe",
+  });
+  const overdue = Effect.gen(function* () {
+    while (true) {
+      const now = yield* Clock.currentTimeMillis;
+      const remaining = (projectFileCallStartedAt ?? now) + PROJECT_FILE_TIMEOUT_MS - now;
+      if (remaining <= 0) return yield* timedOut;
+      yield* Effect.sleep(remaining);
+    }
+  });
+  const held = Effect.gen(function* () {
+    projectFileCallStartedAt = yield* Clock.currentTimeMillis;
+    return yield* call;
+  }).pipe(
+    Effect.ensuring(
+      Effect.sync(() => {
+        projectFileCallStartedAt = undefined;
+      }),
+    ),
+    Effect.uninterruptible,
+    projectFilePermit.withPermit,
+  );
+  return yield* Effect.acquireUseRelease(
+    Effect.forkDetach(held),
+    (fiber) => Effect.raceFirst(Fiber.join(fiber), overdue),
+    (fiber) => Effect.sync(() => fiber.interruptUnsafe()),
+  );
+});
 
 const MAX_MISSING_ROOTS = 512;
 const MAX_MISSING_ROOT_WATCHERS = 32;
@@ -610,6 +657,21 @@ export const make = Effect.gen(function* () {
         workspaceRoot,
         normalizedWorkspaceRoot,
       });
+    }
+    // macOS can allow stat even after a person denies access to Desktop or Documents.
+    // Only check when choosing a project folder, so background lookups never prompt.
+    if (options?.requireReadable && platform === "darwin") {
+      yield* Effect.scoped(fileSystem.open(normalizedWorkspaceRoot, { flag: "r" })).pipe(
+        Effect.mapError(
+          (cause) =>
+            new WorkspaceRootStatFailedError({
+              workspaceRoot,
+              normalizedWorkspaceRoot,
+              phase: "verify-readable",
+              cause,
+            }),
+        ),
+      );
     }
     return normalizedWorkspaceRoot;
   });

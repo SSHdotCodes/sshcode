@@ -55,6 +55,7 @@ import {
 } from "./skills.ts";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import {
+  isSlashCommand,
   SubagentsEnabled,
   t3OrchestrationPromptForFirstRun,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
@@ -402,6 +403,22 @@ function cursorToolOutput(toolCall: ToolCall): unknown {
   return result.status === "success" ? result.value : result.error;
 }
 
+const CURSOR_ERROR_CONTEXT_KEYS = new Set(["command", "workingDirectory", "isReadonly", "path"]);
+
+/** The SDK sends `message`; the steps saved for a subagent hold `error` or `errorMessage`. */
+function cursorErrorReason(error: unknown): string | undefined {
+  const [reason, ...others] = Object.entries(unknownRecord(error) ?? {}).filter(
+    ([key]) => !CURSOR_ERROR_CONTEXT_KEYS.has(key),
+  );
+  if (reason === undefined || others.length > 0) return undefined;
+  const [key, text] = reason;
+  return ["message", "error", "errorMessage"].includes(key) &&
+    typeof text === "string" &&
+    text.trim().length > 0
+    ? text
+    : undefined;
+}
+
 function cursorToolOutputText(toolCall: ToolCall): string {
   if (toolCall.type === "shell" && toolCall.result?.status === "success") {
     return [toolCall.result.value.stdout, toolCall.result.value.stderr]
@@ -417,7 +434,13 @@ function cursorToolOutputText(toolCall: ToolCall): string {
   if (output === undefined) {
     return "";
   }
-  return typeof output === "string" ? output : stableJson(output);
+  if (typeof output === "string") {
+    return output;
+  }
+  return (
+    (toolCall.result?.status === "error" ? cursorErrorReason(output) : undefined) ??
+    stableJson(output)
+  );
 }
 
 function cursorToolName(toolCall: ToolCall): string {
@@ -967,6 +990,13 @@ function startsRepeatedCursorAnswer(context: ActiveCursorTurn, update: Interacti
     case "step-completed":
       if (context.stepAnswered || context.answerPasses > 0) context.answerPasses += 1;
       return false;
+    // The only sign of web searches and fetches that Cursor runs on its own servers.
+    case "tool-requests-listed":
+      if (update.callCount > 0) {
+        context.stepAnswered = false;
+        context.answerPasses = 0;
+      }
+      return false;
     case "turn-ended":
     case "user-message-appended":
     case "partial-tool-call":
@@ -1012,6 +1042,15 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
     ),
   });
   const adapterOptions = options;
+  const readMcpSession = (threadId: ThreadId, cwd: string | null) =>
+    mcpSessions.read(threadId).pipe(
+      Effect.flatMap((session) =>
+        McpProviderSession.withCommandsOnFirstUse(session, {
+          cwd: cwd ?? process.cwd(),
+          environment: adapterOptions.environment,
+        }),
+      ),
+    );
   const apiKey = adapterOptions.environment.CURSOR_API_KEY?.trim() || undefined;
 
   return ProviderAdapter.ProviderAdapterV2.of({
@@ -2315,7 +2354,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               modelSelection: openInput.modelSelection,
               runtimePolicy: openInput.runtimePolicy,
               threadId: openInput.threadId,
-              mcpSession: yield* mcpSessions.read(openInput.threadId),
+              mcpSession: yield* readMcpSession(openInput.threadId, openInput.runtimePolicy.cwd),
             }),
             threadId: openInput.threadId,
             providerSessionId: input.providerSessionId,
@@ -2365,7 +2404,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           // per opened agent and again after /compress: a handoff, restart or compaction
           // leaves no copy we can trust. Native slash commands (a rewritten skill mention
           // too) stay unadorned and do not acknowledge delivery.
-          const bootstrap = includeRuntimeInstructions && !prompt.trimStart().startsWith("/");
+          const bootstrap = includeRuntimeInstructions && !isSlashCommand(prompt);
           const userText = t3OrchestrationPromptForFirstRun({
             isSubagent: turnInput.appThread.lineage.relationshipToParent === "subagent",
             subagentsEnabled: yield* SubagentsEnabled,
@@ -2435,7 +2474,9 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               modelSelection: turnInput.modelSelection,
               runtimePolicy: turnInput.runtimePolicy,
             });
-            const mcpServers = cursorMcpServers(yield* mcpSessions.read(turnInput.threadId));
+            const mcpServers = cursorMcpServers(
+              yield* readMcpSession(turnInput.threadId, turnInput.runtimePolicy.cwd),
+            );
             const message = yield* resolveUserMessage(
               turnInput,
               mcpServers,

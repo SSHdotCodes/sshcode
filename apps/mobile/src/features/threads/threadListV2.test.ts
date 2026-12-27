@@ -2397,10 +2397,10 @@ describe("connection-aware thread status", () => {
 });
 
 it("interleaves loaded rows and archive hits in topic and activity order, including pinned chats", () => {
-  const searchQuery = "betterwright";
+  const searchQuery = "silverbridge";
   const title = makeThread({
     id: ThreadId.make("old-title"),
-    title: "Review and Fix BetterWright Issues",
+    title: "Review and Fix SilverBridge Issues",
     latestUserMessageAt: "2026-10-20T12:00:00.000Z",
     pinnedAt: NOW,
   });
@@ -2411,8 +2411,8 @@ it("interleaves loaded rows and archive hits in topic and activity order, includ
   });
   const newerTopic = makeThread({
     id: ThreadId.make("wanted"),
-    title: "Review Pi Prompt Parts Change",
-    worktreePath: "/work/https-github-com-betterwright-betterwright",
+    title: "Review Pi Prompt Layout Change",
+    worktreePath: "/work/https-github-com-silverbridge-silverbridge",
     latestUserMessageAt: "2026-11-25T12:00:00.000Z",
   });
   const matches = [
@@ -2426,7 +2426,7 @@ it("interleaves loaded rows and archive hits in topic and activity order, includ
     threadId: ThreadId.make(id),
     projectId: title.projectId,
     source: "user" as const,
-    snippet: "BetterWright",
+    snippet: "SilverBridge",
     messageCreatedAt: NOW,
   }));
   const layout = buildThreadListV2Items({

@@ -35,6 +35,102 @@ describe("mergeFileEdits", () => {
     expect(mergeFileEdits(base, `${base}mine\n`, `${base}theirs\n`)).toBeNull();
   });
 
+  it("keeps an edit in the middle of a file somebody changed at both ends", () => {
+    const theirs = "ONE\ntwo\nthree\nfour\nFIVE\nsix\n";
+    const mine = "one\ntwo\n3\nfour\nfive\n";
+    const both = "ONE\ntwo\n3\nfour\nFIVE\nsix\n";
+    expect(mergeFileEdits(base, mine, theirs)).toBe(both);
+    expect(mergeFileEdits(base, theirs, mine)).toBe(both);
+  });
+
+  it("counts a change both made once", () => {
+    expect(
+      mergeFileEdits(base, "ONE\ntwo\nthree\nfour\nfive\nsix\n", "ONE\ntwo\nthree\n4\nfive\n"),
+    ).toBe("ONE\ntwo\nthree\n4\nfive\nsix\n");
+  });
+
+  it("lets a kept edit win only where the two collide", () => {
+    const keepMine = { keepMine: true } as const;
+    expect(
+      mergeFileEdits(
+        base,
+        "one\nmine\nthree\nfour\nfive\n",
+        "zero\none\ntheirs\nthree\nfour\nFIVE\n",
+        keepMine,
+      ),
+    ).toBe("zero\none\nmine\nthree\nfour\nFIVE\n");
+    // Neighbouring lines do not collide once the person answered.
+    expect(
+      mergeFileEdits(
+        "a = 1\nnote\n",
+        "a = 1\nnote and more\n",
+        "// header\na = 100\nnote\n",
+        keepMine,
+      ),
+    ).toBe("// header\na = 100\nnote and more\n");
+    expect(mergeFileEdits(base, `${base}mine\n`, `${base}theirs\n`, keepMine)).toBe(
+      `${base}mine\n`,
+    );
+  });
+
+  it("keeps both neighbours when a single edit overlaps a block of line edits", () => {
+    const mine = "one\ntwo\nmine\nfour\nfive\n";
+    const theirs = "one\nTWO\nTHREE\nFOUR\nfive\n";
+    expect(mergeFileEdits(base, mine, theirs)).toBeNull();
+    expect(mergeFileEdits(base, mine, theirs, { keepMine: true })).toBe(
+      "one\nTWO\nmine\nFOUR\nfive\n",
+    );
+    expect(mergeFileEdits(base, mine, "one\nfive\n", { keepMine: true })).toBe("one\nmine\nfive\n");
+  });
+
+  it("keeps a new line in place between two lines the other editor rewrote", () => {
+    const mine = "one\ntwo\nmine\nthree\nfour\nfive\n";
+    const theirs = "one\nTWO\nTHREE\nfour\nfive\n";
+    expect(mergeFileEdits(base, mine, theirs, { keepMine: true })).toBe(
+      "one\nTWO\nmine\nTHREE\nfour\nfive\n",
+    );
+  });
+
+  it("never loses or invents a line, whatever the two changed", () => {
+    // A small fixed random sequence, so a failure can be repeated.
+    let seed = 7;
+    const random = (below: number) => {
+      seed = (seed * 48_271) % 2_147_483_647;
+      return seed % below;
+    };
+    const edit = (lines: ReadonlyArray<string>, who: string) => {
+      const next = [...lines];
+      for (let i = random(4); i >= 0; i -= 1) {
+        const at = random(next.length + 1);
+        next.splice(at, random(3), ...Array.from({ length: random(3) }, () => who + random(3)));
+      }
+      return next;
+    };
+    for (let round = 0; round < 3_000; round += 1) {
+      const lines = Array.from({ length: random(12) }, () => "abc"[random(3)]!);
+      const [text, mine, theirs] = [lines, edit(lines, "m"), edit(lines, "t")].map((all) =>
+        all.join("\n"),
+      ) as [string, string, string];
+      const both = mergeFileEdits(text, mine, theirs);
+      const kept = mergeFileEdits(text, mine, theirs, { keepMine: true });
+      const own = (value: string) => value.split("\n").filter((line) => line.startsWith("m"));
+      const other = (value: string) => value.split("\n").filter((line) => line.startsWith("t"));
+      expect([text, mine, theirs, own(kept)]).toEqual([text, mine, theirs, own(mine)]);
+      if (both === null) continue;
+      expect([text, mine, theirs, both]).toEqual([text, mine, theirs, kept]);
+      expect([text, mine, theirs, other(both)]).toEqual([text, mine, theirs, other(theirs)]);
+    }
+  });
+
+  it("stays quick for a long file rewritten in many places", () => {
+    const lines = Array.from({ length: 20_000 }, (_, index) => `line ${index % 700}`);
+    const mine = lines.with(10_020, "mine").join("\n");
+    const theirs = lines.map((line, index) => (index % 40 === 0 ? `${line}!` : line)).join("\n");
+    const both = mergeFileEdits(lines.join("\n"), mine, theirs)!.split("\n");
+    expect(both[10_020]).toBe("mine");
+    expect(both.filter((line) => line.endsWith("!"))).toHaveLength(500);
+  });
+
   it("takes the only change there is", () => {
     expect(mergeFileEdits(base, base, "theirs")).toBe("theirs");
     expect(mergeFileEdits(base, "mine", base)).toBe("mine");

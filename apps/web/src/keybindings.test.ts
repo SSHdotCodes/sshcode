@@ -1248,6 +1248,34 @@ describe("resolveShortcutCommand", () => {
     );
   });
 
+  it("takes a sign on a letter's key for that letter only when nothing else claims it", () => {
+    const press = (
+      key: string,
+      code: string,
+      shiftKey = false,
+      extra = DEFAULT_RESOLVED_KEYBINDINGS,
+    ) =>
+      resolveShortcutCommand(
+        { key, code, shiftKey, ctrlKey: true, metaKey: false, altKey: false },
+        extra,
+        { platform: "Linux", context: { terminalFocus: false } },
+      );
+    const letterW = press("w", "KeyW");
+    assert.isNotNull(letterW);
+    // Hebrew and Dvorak have a sign where W is.
+    assert.equal(press("'", "KeyW"), letterW);
+    assert.equal(press(",", "KeyW"), letterW);
+    // A shortcut on the sign itself comes first, wherever it is in the list.
+    const withComma = [
+      ...compileResolvedKeybindingsConfig([{ key: "mod+,", command: "commandPalette.toggle" }]),
+      ...DEFAULT_RESOLVED_KEYBINDINGS,
+    ];
+    assert.equal(press(",", "KeyW", false, withComma), "commandPalette.toggle");
+    // AZERTY types "?" on the M key. It opens the list of shortcuts, not what Mod+Shift+M does.
+    assert.isNull(press("?", "KeyM", true));
+    assert.isNotNull(press("M", "Semicolon", true));
+  });
+
   it("does not let a punctuation position shadow a Latin layout key", () => {
     const keybindings = compile([
       { shortcut: modShortcut("m"), command: "diff.toggle" },

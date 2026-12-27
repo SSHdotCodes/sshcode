@@ -1,4 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { preparedRepos } from "@t3tools/shared/testing/preparedRepos";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -50,15 +51,13 @@ function runGit(
 /** Workspace-relative path to file contents, committed with the initial README. */
 export type ReplayWorkspaceFiles = Readonly<Record<string, string>>;
 
-const makeCheckpointWorkspaceEffect = Effect.fn("makeCheckpointWorkspace")(function* (
+const initWorkspace = Effect.fnUntraced(function* (
+  cwd: string,
   fixtureName: string,
   files: ReplayWorkspaceFiles = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const cwd = yield* fs.makeTempDirectory({
-    prefix: `t3-orchestrator-v2-${fixtureName}-`,
-  });
   yield* runGit(cwd, ["init"]);
   yield* fs.writeFileString(
     path.join(cwd, ".git/config"),
@@ -73,6 +72,29 @@ const makeCheckpointWorkspaceEffect = Effect.fn("makeCheckpointWorkspace")(funct
   }
   yield* runGit(cwd, ["add", "README.md", ...Object.keys(files)]);
   yield* runGit(cwd, ["commit", "-m", "initial"]);
+});
+
+// By name, because two workspaces of different names must not start at the same commit.
+const plainWorkspaces = new Map<string, ReturnType<typeof preparePlainWorkspace>>();
+const preparePlainWorkspace = (fixtureName: string) =>
+  preparedRepos((cwd) => initWorkspace(cwd, fixtureName));
+const initPlainWorkspace = (cwd: string, fixtureName: string) => {
+  const init = plainWorkspaces.get(fixtureName) ?? preparePlainWorkspace(fixtureName);
+  plainWorkspaces.set(fixtureName, init);
+  return init(cwd);
+};
+
+const makeCheckpointWorkspaceEffect = Effect.fn("makeCheckpointWorkspace")(function* (
+  fixtureName: string,
+  files?: ReplayWorkspaceFiles,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const cwd = yield* fs.makeTempDirectory({
+    prefix: `t3-orchestrator-v2-${fixtureName}-`,
+  });
+  yield* files === undefined
+    ? initPlainWorkspace(cwd, fixtureName)
+    : initWorkspace(cwd, fixtureName, files);
   return cwd;
 });
 

@@ -21,6 +21,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -303,6 +304,14 @@ export const derive: IdAllocatorV2Derive = {
     TurnItemId.make(joinId("turn-item", "runtime-request", input.requestId)),
 };
 
+// SQLite indexes every event id. Putting long thread and session ids first scattered a single
+// commit across many pages. The clock groups nearby inserts, the UUID keeps them distinct even
+// if the clock repeats, and the database sequence still gives their order.
+const eventId = Effect.gen(function* () {
+  const time = yield* Clock.currentTimeMillis;
+  return EventId.make(`event:${time}:${yield* randomUuidV4}`);
+});
+
 export const layer: Layer.Layer<IdAllocatorV2> = Layer.succeed(
   IdAllocatorV2,
   IdAllocatorV2.of({
@@ -314,17 +323,7 @@ export const layer: Layer.Layer<IdAllocatorV2> = Layer.succeed(
           parts: ["fixture", input.fixtureName, input.commandName],
           make: CommandId.make,
         })(input),
-      // Drawing the random part cannot fail, so this skips what `randomId` sets up for that.
-      event: ({ threadId, commandId, providerSessionId }) =>
-        Effect.map(randomUuidV4, (uuid) => {
-          let id = "event";
-          if (threadId !== undefined) id += `:thread:${encodePart(threadId)}`;
-          if (commandId !== undefined) id += `:command:${encodePart(commandId)}`;
-          if (providerSessionId !== undefined) {
-            id += `:provider-session:${encodePart(providerSessionId)}`;
-          }
-          return EventId.make(`${id}:${uuid}`);
-        }),
+      event: () => eventId,
       rawEvent: (input) =>
         randomId<RawEventId, typeof input>({
           kind: "raw_event",

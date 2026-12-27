@@ -53,6 +53,7 @@ const threadShell = vi.hoisted(() => ({
   activeOrderKey: null as string | null,
   pinnedAt: null as string | null,
   archivedAt: null as string | null,
+  unsettledAt: null as string | null,
   snoozedUntil: null as string | null,
   projectId: "project",
   environmentId: "undo-env",
@@ -146,6 +147,7 @@ beforeEach(() => {
   router.state.matches[0]!.params = {};
   threadShell.pinnedAt = null;
   threadShell.archivedAt = null;
+  threadShell.unsettledAt = null;
   threadShell.snoozedUntil = null;
   threadShell.pullRequests = [];
   threadShell.limitRecovery = null;
@@ -353,6 +355,21 @@ describe("settle and snooze Undo", () => {
     await undo();
     expect(commands.unsettle).toHaveBeenCalledOnce();
   });
+
+  it.each([null, "2026-01-02T00:00:00.000Z"])(
+    "gives the chat back the time it had before, not now (%s)",
+    async (unsettledAt) => {
+      threadShell.unsettledAt = unsettledAt;
+      const actions = useThreadActions();
+      await actions.settleThread(target);
+      threadShell.unsettledAt = null;
+      await currentUndo()();
+      expect(commands.unsettle).toHaveBeenCalledExactlyOnceWith({
+        environmentId: target.environmentId,
+        input: { threadId: target.threadId, reason: "user", unsettledAt },
+      });
+    },
+  );
 
   it("re-pins and re-snoozes a thread that settling had cleared", async () => {
     const snoozedUntil = "2030-01-01T09:00:00.000Z";

@@ -1,16 +1,18 @@
 import { sendComparisonFollowUp } from "@t3tools/client-runtime/state/model-comparison";
-import type {
-  ChatTabsCommand,
-  MessageId,
-  ModelComparison,
-  ModelSelection,
-  ScopedThreadRef,
-  ServerProvider,
-  ThreadId,
+import {
+  type ChatTabsCommand,
+  type MessageId,
+  type ModelComparison,
+  type ModelSelection,
+  OrchestrationV2DispatchCommandError,
+  type ScopedThreadRef,
+  type ServerProvider,
+  type ThreadId,
 } from "@t3tools/contracts";
 import type { UnifiedSettings } from "@t3tools/contracts/settings";
 import { normalizeModelSlug } from "@t3tools/shared/model";
 import type { AnyRouter } from "@tanstack/react-router";
+import * as Schema from "effect/Schema";
 import { create } from "zustand";
 import { newMessageId } from "../lib/utils";
 import { getAppModelOptionsForInstance } from "../modelSelection";
@@ -152,7 +154,7 @@ interface FollowUpMessage {
 interface ComparisonFollowUp {
   readonly text: string;
   readonly sending: boolean;
-  /** The chats without it. Trying one again sends the same message, so none gets it twice. */
+  /** Reuse a message id whenever the first attempt could have reached the chat. */
   readonly missing: ReadonlyMap<ThreadId, FollowUpMessage>;
   readonly error: string | null;
 }
@@ -161,6 +163,8 @@ interface ComparisonFollowUp {
 export const useComparisonFollowUps = create<
   Readonly<Record<string, ComparisonFollowUp | undefined>>
 >(() => ({}));
+
+const isDispatchError = Schema.is(OrchestrationV2DispatchCommandError);
 
 /** Sends a follow-up to every compared chat, or only to those an earlier try did not reach. */
 export async function sendFollowUpToCompared<
@@ -173,29 +177,39 @@ export async function sendFollowUpToCompared<
 }): Promise<boolean> {
   const { key, text, members } = input;
   const earlier = useComparisonFollowUps.getState()[key];
-  if (earlier?.sending) return false;
+  if (earlier?.sending || members.length === 0) return false;
   const createdAt = new Date().toISOString();
   const missing =
     earlier?.text === text
       ? earlier.missing
       : new Map(members.map(({ id }) => [id, { messageId: newMessageId(), createdAt }]));
   useComparisonFollowUps.setState({ [key]: { text, sending: true, missing, error: null } });
+  const retry = new Map(missing);
   const results = await sendComparisonFollowUp(
     members.filter(({ id }) => missing.has(id)),
-    (member) => input.send(member, missing.get(member.id)!),
+    async (member) => {
+      const message = missing.get(member.id)!;
+      try {
+        await input.send(member, message);
+      } catch (error) {
+        // A refused command always replays its refusal. Its id comes from the message id.
+        if (isDispatchError(error) && error.notAccepted === true)
+          retry.set(member.id, { ...message, messageId: newMessageId() });
+        throw error;
+      }
+    },
   );
-  const failed = results.filter((result) => result.error !== null);
+  const errors: string[] = [];
+  for (const { member, error } of results) {
+    if (error === null) retry.delete(member.id);
+    else errors.push(`${member.modelSelection.model}: ${error}`);
+  }
+  if (results.length < missing.size)
+    errors.push("A compared chat is unavailable. Try again when it returns.");
   useComparisonFollowUps.setState({
-    [key]: failed.length
-      ? {
-          text,
-          sending: false,
-          missing: new Map(failed.map(({ member }) => [member.id, missing.get(member.id)!])),
-          error: failed
-            .map(({ member, error }) => `${member.modelSelection.model}: ${error}`)
-            .join("\n"),
-        }
+    [key]: retry.size
+      ? { text, sending: false, missing: retry, error: errors.join("\n") }
       : undefined,
   });
-  return failed.length === 0;
+  return retry.size === 0;
 }

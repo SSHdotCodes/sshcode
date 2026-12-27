@@ -1,3 +1,6 @@
+import { antigravityPromptStopFailure } from "../provider/acp/AntigravityProtocol.ts";
+import { InternetReach } from "../provider/internetReach.ts";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { CodexAppServerRequestError } from "effect-codex-app-server/errors";
 import { assert, it, vi } from "@effect/vitest";
 import {
@@ -600,7 +603,9 @@ it("routes only exact same-thread background items inherited from settled runs",
   };
   const initial = RunExecutionService.makeProviderEventRoutingState({
     identity,
-    inheritedBackgroundTurnItems: [{ id: itemId, runId: priorRunId }],
+    inheritedBackgroundTurnItems: [
+      { id: itemId, runId: priorRunId, nodeId: NodeId.make(`node:${itemId}`) },
+    ],
     providerTurnId: null,
   });
   const inheritedRunning = {
@@ -642,6 +647,27 @@ it("routes only exact same-thread background items inherited from settled runs",
     ...inheritedRunning,
     turnItem: { ...inheritedRunning.turnItem, status: "completed" as const },
   } as ProviderAdapter.ProviderAdapterV2Event;
+  const inheritedNodeCompleted = {
+    type: "node.updated",
+    driver,
+    node: {
+      id: NodeId.make(`node:${itemId}`),
+      threadId,
+      runId: priorRunId,
+      parentNodeId: null,
+      rootNodeId: NodeId.make("node:inherited-background-routing:root"),
+      kind: "tool_call",
+      status: "completed",
+      countsForRun: true,
+      providerThreadId: identity.providerThreadId,
+      providerTurnId: null,
+      nativeItemRef: null,
+      runtimeRequestId: null,
+      checkpointScopeId: null,
+      startedAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+      completedAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+    },
+  } as Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "node.updated" }>;
 
   const [runningAccepted, afterRunning] = RunExecutionService.routeProviderEvent(
     inheritedRunning,
@@ -660,10 +686,37 @@ it("routes only exact same-thread background items inherited from settled runs",
   );
   assert.isFalse(RunExecutionService.routeProviderEvent(ordinaryItem, identity, afterRunning)[0]);
 
+  const [nodeAccepted, afterNode] = RunExecutionService.routeProviderEvent(
+    inheritedNodeCompleted,
+    identity,
+    afterRunning,
+  );
+  assert.isTrue(nodeAccepted, "the item's node must not stay running after the item ends");
+  assert.isFalse(
+    RunExecutionService.routeProviderEvent(
+      {
+        ...inheritedNodeCompleted,
+        node: { ...inheritedNodeCompleted.node, id: NodeId.make("node:unlisted") },
+      },
+      identity,
+      afterRunning,
+    )[0],
+  );
+  assert.isFalse(
+    RunExecutionService.routeProviderEvent(
+      {
+        ...inheritedNodeCompleted,
+        node: { ...inheritedNodeCompleted.node, runId: RunId.make("run:inherited:other") },
+      },
+      identity,
+      afterRunning,
+    )[0],
+  );
+
   const [terminalAccepted, afterTerminal] = RunExecutionService.routeProviderEvent(
     inheritedTerminal,
     identity,
-    afterRunning,
+    afterNode,
   );
   assert.isTrue(terminalAccepted);
   assert.isFalse(
@@ -781,6 +834,7 @@ it("selects only live background items from non-completed settled prior runs", (
       id,
       threadId: itemThreadId,
       runId,
+      nodeId: NodeId.make(`node:${id}`),
       providerThreadId,
       type,
       status,
@@ -848,9 +902,13 @@ it("selects only live background items from non-completed settled prior runs", (
   });
 
   assert.deepEqual(selected, [
-    { id: inheritedItemId, runId: interruptedRunId },
-    { id: failedItemId, runId: failedRunId },
-    { id: cancelledItemId, runId: cancelledRunId },
+    {
+      id: inheritedItemId,
+      runId: interruptedRunId,
+      nodeId: NodeId.make(`node:${inheritedItemId}`),
+    },
+    { id: failedItemId, runId: failedRunId, nodeId: NodeId.make(`node:${failedItemId}`) },
+    { id: cancelledItemId, runId: cancelledRunId, nodeId: NodeId.make(`node:${cancelledItemId}`) },
   ]);
 });
 
@@ -1298,51 +1356,61 @@ it.effect("fails the run when a released session's interrupt exits interrupted",
   }),
 );
 
-it.effect("refreshes MCP credential liveness before calling the provider", () =>
+it.effect("binds active MCP run before calling the provider and clears it when the run ends", () =>
   Effect.gen(function* () {
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const order = yield* Ref.make<ReadonlyArray<string>>([]);
-    const threadId = ThreadId.make("thread:run-execution-mcp-liveness");
-    const touchActiveMcpThread = vi
-      .spyOn(McpSessionRegistry, "touchActiveMcpThread")
-      .mockImplementation((touchedThreadId) =>
-        Ref.update(order, (entries) => [...entries, `touch:${touchedThreadId}`]),
+    const cleared = yield* Deferred.make<void>();
+    const threadId = ThreadId.make("thread:run-execution-mcp-run-bind");
+    const runId = RunId.make("run:run-execution-mcp-run-bind");
+    const bindSpy = vi
+      .spyOn(McpSessionRegistry, "bindActiveMcpRun")
+      .mockImplementation((boundThreadId, boundRunId) =>
+        Ref.update(order, (entries) => [...entries, `bind:${boundThreadId}:${boundRunId}`]),
+      );
+    const clearSpy = vi
+      .spyOn(McpSessionRegistry, "clearActiveMcpRun")
+      .mockImplementation((clearedThreadId, clearedRunId) =>
+        Ref.update(order, (entries) => [
+          ...entries,
+          `clear:${clearedThreadId}:${clearedRunId}`,
+        ]).pipe(Effect.andThen(Deferred.succeed(cleared, undefined))),
       );
 
     yield* runExecution
       .startRootRun({
-        commandId: CommandId.make("command:run-execution-mcp-liveness"),
+        commandId: CommandId.make("command:run-execution-mcp-run-bind"),
         appThread: { id: threadId } as OrchestrationV2AppThread,
-        providerSessionId: ProviderSessionId.make("session:run-execution-mcp-liveness"),
+        providerSessionId: ProviderSessionId.make("session:run-execution-mcp-run-bind"),
         session: {
-          events: Stream.never,
+          events: Stream.empty,
           startTurn: () => Ref.update(order, (entries) => [...entries, "start-turn"]),
         } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime,
         run: {
-          id: RunId.make("run:run-execution-mcp-liveness"),
+          id: runId,
           threadId,
           ordinal: 1,
           providerInstanceId: ProviderInstanceId.make("codex"),
         } as OrchestrationV2Run,
         rootNode: {
-          id: NodeId.make("node:run-execution-mcp-liveness"),
+          id: NodeId.make("node:run-execution-mcp-run-bind"),
         } as OrchestrationV2ExecutionNode,
         checkpointScope: {
-          id: CheckpointScopeId.make("checkpoint-scope:run-execution-mcp-liveness"),
+          id: CheckpointScopeId.make("checkpoint-scope:run-execution-mcp-run-bind"),
         } as OrchestrationV2CheckpointScope,
         providerThread: {
-          id: ProviderThreadId.make("provider-thread:run-execution-mcp-liveness"),
+          id: ProviderThreadId.make("provider-thread:run-execution-mcp-run-bind"),
           driver,
         } as OrchestrationV2ProviderThread,
         attempt: {
-          id: RunAttemptId.make("attempt:run-execution-mcp-liveness"),
+          id: RunAttemptId.make("attempt:run-execution-mcp-run-bind"),
           providerTurnId: null,
         } as OrchestrationV2RunAttempt,
-        attemptId: RunAttemptId.make("attempt:run-execution-mcp-liveness"),
+        attemptId: RunAttemptId.make("attempt:run-execution-mcp-run-bind"),
         providerTurnOrdinal: 1,
         message: {
-          messageId: MessageId.make("message:run-execution-mcp-liveness"),
-          text: "Keep the MCP credential alive.",
+          messageId: MessageId.make("message:run-execution-mcp-run-bind"),
+          text: "Bind run to MCP credential.",
           attachments: [],
           createdBy: "user",
           creationSource: "web",
@@ -1363,9 +1431,21 @@ it.effect("refreshes MCP credential liveness before calling the provider", () =>
           },
         },
       })
-      .pipe(Effect.ensuring(Effect.sync(() => touchActiveMcpThread.mockRestore())));
+      .pipe(
+        Effect.andThen(Deferred.await(cleared)),
+        Effect.ensuring(
+          Effect.sync(() => {
+            bindSpy.mockRestore();
+            clearSpy.mockRestore();
+          }),
+        ),
+      );
 
-    assert.deepEqual(yield* Ref.get(order), [`touch:${threadId}`, "start-turn"]);
+    assert.deepEqual(yield* Ref.get(order), [
+      `bind:${threadId}:${runId}`,
+      "start-turn",
+      `clear:${threadId}:${runId}`,
+    ]);
   }).pipe(Effect.provide(layerRunExecutionTest)),
 );
 
@@ -2263,7 +2343,9 @@ it.effect("seeds inherited background items before their next update", () =>
       ],
       {
         loadInheritedBackgroundTurnItems: () =>
-          Effect.succeed([{ id: TurnItemId.make(`turn-item:${key}`), runId: priorRunId }]),
+          Effect.succeed([
+            { id: TurnItemId.make(`turn-item:${key}`), runId: priorRunId, nodeId: null },
+          ]),
       },
     );
 
@@ -2284,7 +2366,9 @@ it.effect("releases the live run after an inherited background item terminalizes
       ],
       {
         loadInheritedBackgroundTurnItems: () =>
-          Effect.succeed([{ id: TurnItemId.make(`turn-item:${key}`), runId: priorRunId }]),
+          Effect.succeed([
+            { id: TurnItemId.make(`turn-item:${key}`), runId: priorRunId, nodeId: null },
+          ]),
       },
     );
 
@@ -4399,7 +4483,7 @@ it.effect("does not refresh pull requests for auxiliary or stale provider termin
   }),
 );
 
-it.effect.each(["provider exit", "server release", "already stopped"] as const)(
+it.effect.each(["provider exit", "server release", "already stopped", "lost internet"] as const)(
   "ends only open commands on a mid-turn stream failure (%s)",
   (reason) =>
     Effect.gen(function* () {
@@ -4446,7 +4530,10 @@ it.effect.each(["provider exit", "server release", "already stopped"] as const)(
                   driver,
                   raisedByT3,
                   providerSessionId: ProviderSessionId.make("session:stream-error-running-command"),
-                  cause: "provider process exited",
+                  cause:
+                    reason === "lost internet"
+                      ? new TypeError("fetch failed")
+                      : "provider process exited",
                 }),
               ),
             ),
@@ -4471,6 +4558,11 @@ it.effect.each(["provider exit", "server release", "already stopped"] as const)(
           ),
       });
       assert.deepEqual(observed, ["run:failed", "pull-requests-refreshed"]);
+      const failed = finalEvents.find((event) => event.type === "run.updated");
+      assert.equal(
+        failed?.payload.automaticProviderRetry?.status,
+        reason === "lost internet" ? "scheduled" : undefined,
+      );
       const ids = backgroundScenarioIds("stream-error-running-command");
       const endedCommand = written.find(
         (item) => item.id === ids.itemId && item.status !== "running",
@@ -4885,6 +4977,225 @@ it.effect("keeps completed runs completed when pull request refresh fails", () =
     });
     assert.deepEqual(observed, ["run:waiting", "pull-requests-refreshed"]);
   }),
+);
+
+it.effect.each([
+  ["responseStreamDisconnected", "The response stream disconnected."],
+  ["httpConnectionFailed", "Reconnecting... waiting for network"],
+  ["other", "stream disconnected before completion: stream closed before response.completed"],
+  ["api_error", "Request timed out."],
+  ["-32603", "Internal error: Model stream ended without a finish reason."],
+  ["-32603", "fetch failed"],
+] as const)("waits through an outage after the harness gave up (%s: %s)", ([code, message]) =>
+  Effect.gen(function* () {
+    const result = yield* captureRootRunTermination({
+      key: "offline-" + code,
+      shouldFinalizeRun: () => Effect.succeed(true),
+      automaticProviderRetry: { attempt: 5, status: "started", scheduledAt: null },
+      events: (ids) =>
+        Stream.make({
+          ...rootTerminalEvent(ids, "failed"),
+          status: "failed",
+          failureItemOrdinal: 101,
+          failure: {
+            ...makeProviderFailure({ class: "provider_error", code, message }),
+            retryable: false,
+          },
+          retry: { attempt: 5, maxAttempts: 5, retryDelayMs: null },
+        } as ProviderAdapter.ProviderAdapterV2Event),
+    });
+    const run = result.finalEvents.find((event) => event.type === "run.updated");
+    const item = result.written.find((item) => item.type === "error");
+    assert.equal(run?.payload.automaticProviderRetry?.status, "scheduled");
+    assert.equal(run?.payload.automaticProviderRetry?.attempt, 1);
+    assert.isDefined(run?.payload.automaticProviderRetry?.networkDeadline);
+    assert.deepEqual(item?.automaticProviderRetry, run?.payload.automaticProviderRetry);
+  }).pipe(Effect.provideService(InternetReach, Effect.succeed(false))),
+);
+
+it.effect.each(["HTTP 401", "HTTP 429", "invalid request", "unknown model", "request refused"])(
+  "does not turn %s into a network wait",
+  (message) =>
+    Effect.gen(function* () {
+      const result = yield* captureRootRunTermination({
+        key: "rejected-offline-" + message,
+        shouldFinalizeRun: () => Effect.succeed(true),
+        events: (ids) =>
+          Stream.make({
+            ...rootTerminalEvent(ids, "failed"),
+            status: "failed",
+            failureItemOrdinal: 101,
+            failure: makeProviderFailure({
+              class: "provider_error",
+              message: message + ": fetch failed",
+            }),
+            retry: { attempt: 5, maxAttempts: 5, retryDelayMs: null },
+          } as ProviderAdapter.ProviderAdapterV2Event),
+      });
+      const run = result.finalEvents.find((event) => event.type === "run.updated");
+      assert.isUndefined(run?.payload.automaticProviderRetry);
+    }).pipe(Effect.provideService(InternetReach, Effect.die("a refusal is final"))),
+);
+
+it.effect.each([
+  { message: "Connection reset", statusCode: 400 },
+  { message: "Request timed out.", statusCode: 422 },
+  { message: "Unknown model: stream ended without a finish reason" },
+  { message: "fetch failed", code: "model_not_found" },
+])("a refused request stays final even with retry progress %j", (rejection) =>
+  Effect.gen(function* () {
+    const result = yield* captureRootRunTermination({
+      key: "refused-with-retries",
+      shouldFinalizeRun: () => Effect.succeed(true),
+      events: (ids) =>
+        Stream.make({
+          ...rootTerminalEvent(ids, "failed"),
+          status: "failed",
+          failureItemOrdinal: 101,
+          failure: makeProviderFailure({ class: "provider_error", ...rejection }),
+          retry: { attempt: 5, maxAttempts: 5, retryDelayMs: null },
+        } as ProviderAdapter.ProviderAdapterV2Event),
+    });
+    const run = result.finalEvents.find((event) => event.type === "run.updated");
+    assert.isUndefined(run?.payload.automaticProviderRetry);
+  }).pipe(Effect.provideService(InternetReach, Effect.succeed(false))),
+);
+
+it.effect.each([true, false])("a dropped stream at the limit (online=%s)", (online) =>
+  Effect.gen(function* () {
+    const result = yield* captureRootRunTermination({
+      key: "cut-at-limit",
+      shouldFinalizeRun: () => Effect.succeed(true),
+      automaticProviderRetry: { attempt: 5, status: "started", scheduledAt: null },
+      events: (ids) =>
+        Stream.make({
+          ...rootTerminalEvent(ids, "failed"),
+          status: "failed",
+          failureItemOrdinal: 101,
+          failure: makeProviderFailure({
+            class: "provider_error",
+            message: "stream closed before response.completed",
+          }),
+        } as ProviderAdapter.ProviderAdapterV2Event),
+    });
+    const run = result.finalEvents.find((event) => event.type === "run.updated");
+    assert.equal(run?.payload.automaticProviderRetry?.status, online ? "exhausted" : "scheduled");
+  }).pipe(Effect.provideService(InternetReach, Effect.succeed(online))),
+);
+
+it.effect.each([true, false])(
+  "an outage before Antigravity's first model reply (timeout=%s)",
+  (timeout) =>
+    Effect.gen(function* () {
+      const failure = antigravityPromptStopFailure({
+        reachedModel: false,
+        stopReason: "error",
+        error: {
+          code: -32603,
+          message: timeout
+            ? "request failed: stream idle timeout"
+            : "stream reading error: unexpected EOF",
+        },
+        replyText: undefined,
+        now: yield* DateTime.now,
+      });
+      assert.equal(failure?.class, "transport_error");
+      const result = yield* captureRootRunTermination({
+        key: "network-before-reply",
+        shouldFinalizeRun: () => Effect.succeed(true),
+        events: (ids) =>
+          Stream.make({
+            ...rootTerminalEvent(ids, "failed"),
+            driver: ProviderDriverKind.make("antigravity"),
+            status: "failed",
+            failureItemOrdinal: 101,
+            failure,
+          } as ProviderAdapter.ProviderAdapterV2Event),
+      });
+      const run = result.finalEvents.find((event) => event.type === "run.updated");
+      assert.equal(run?.payload.automaticProviderRetry?.status, "scheduled");
+      assert.isDefined(run?.payload.automaticProviderRetry?.networkDeadline);
+    }).pipe(Effect.provideService(InternetReach, Effect.succeed(false))),
+);
+
+it.effect.each([
+  "stream disconnected before completion: Incomplete response returned, reason: max_output_tokens",
+  "The provider rate-limited the request and the retry timed out.",
+  "Selected model is at capacity.",
+])("does not turn a Codex server response into an outage (%s)", (message) =>
+  Effect.gen(function* () {
+    const result = yield* captureRootRunTermination({
+      key: "provider-response",
+      shouldFinalizeRun: () => Effect.succeed(true),
+      events: (ids) =>
+        Stream.make({
+          ...rootTerminalEvent(ids, "failed"),
+          status: "failed",
+          failureItemOrdinal: 101,
+          retry: { attempt: 5, maxAttempts: 5, retryDelayMs: null },
+          failure: makeProviderFailure({
+            class: "provider_error",
+            code: "responseStreamDisconnected",
+            message,
+            retryable: false,
+          }),
+        } as ProviderAdapter.ProviderAdapterV2Event),
+    });
+    const run = result.finalEvents.find((event) => event.type === "run.updated");
+    assert.isUndefined(run?.payload.automaticProviderRetry);
+  }).pipe(Effect.provideService(InternetReach, Effect.succeed(false))),
+);
+
+it.effect.each([false, true])(
+  "a stream disconnect reaches a reconnected computer (stalled=%s)",
+  (stalled) =>
+    Effect.gen(function* () {
+      const result = yield* captureRootRunTermination({
+        key: "short-disconnect",
+        shouldFinalizeRun: () => Effect.succeed(true),
+        events: (ids) =>
+          Stream.make({
+            ...rootTerminalEvent(ids, "failed"),
+            status: "failed",
+            failureItemOrdinal: 101,
+            ...(stalled ? { retry: { attempt: 5, maxAttempts: 5, retryDelayMs: null } } : {}),
+            failure: makeProviderFailure({
+              class: stalled ? "transport_error" : "provider_error",
+              code: "responseStreamDisconnected",
+              message: "The response stream disconnected.",
+              ...(stalled ? { retryable: false } : {}),
+            }),
+          } as ProviderAdapter.ProviderAdapterV2Event),
+      });
+      const run = result.finalEvents.find((event) => event.type === "run.updated");
+      assert.equal(run?.payload.automaticProviderRetry?.status, "scheduled");
+      assert.isUndefined(run?.payload.automaticProviderRetry?.networkDeadline);
+    }).pipe(Effect.provideService(InternetReach, Effect.succeed(true))),
+);
+
+it.effect("a short outage ends while Codex is giving up its own retries", () =>
+  Effect.gen(function* () {
+    const result = yield* captureRootRunTermination({
+      key: "already-online",
+      shouldFinalizeRun: () => Effect.succeed(true),
+      events: (ids) =>
+        Stream.make({
+          ...rootTerminalEvent(ids, "failed"),
+          status: "failed",
+          failureItemOrdinal: 101,
+          retry: { attempt: 5, maxAttempts: 5, retryDelayMs: null },
+          failure: {
+            class: "transport_error",
+            code: "httpConnectionFailed",
+            message: "Connection failed: error sending request",
+            retryable: false,
+          },
+        } as ProviderAdapter.ProviderAdapterV2Event),
+    });
+    const run = result.finalEvents.find((event) => event.type === "run.updated");
+    assert.equal(run?.payload.automaticProviderRetry?.status, "scheduled");
+    assert.isDefined(run?.payload.automaticProviderRetry?.networkDeadline);
+  }).pipe(Effect.provideService(InternetReach, Effect.succeed(true))),
 );
 
 it.effect.each([0, 4, 5])(
@@ -5694,7 +6005,7 @@ function runBackgroundItemScenario(
   options?: {
     readonly keepEventStreamOpen?: boolean;
     readonly loadInheritedBackgroundTurnItems?: () => Effect.Effect<
-      ReadonlyArray<{ readonly id: TurnItemId; readonly runId: RunId }>
+      ReadonlyArray<ProjectionStore.InheritedBackgroundTurnItemRoute>
     >;
     readonly onSubscribe?: Effect.Effect<void>;
   },

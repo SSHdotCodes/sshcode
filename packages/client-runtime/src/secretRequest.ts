@@ -337,6 +337,9 @@ export function secretAnswerNoticeIds(
   return redundant;
 }
 
+export const SECRET_REQUEST_OWNER_HINT =
+  "Answer this in SSHCode on the computer itself, or on a phone you added.";
+
 /** Failures whose message is written for the user and never echoes the request payload. */
 const USER_FACING_FAILURE_TAGS = new Set(["SecretRequestError", "EnvironmentAuthorizationError"]);
 

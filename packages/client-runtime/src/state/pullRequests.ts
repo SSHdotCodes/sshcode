@@ -314,8 +314,11 @@ export function createPullRequestEnvironmentAtoms<R, E>(
       label: "environment-data:pull-requests:diff",
       persistence: persistQuery(PullRequestDiffResult),
       staleTimeMs: 60_000,
-      execute: (input: PullRequestDiffInput) =>
+      // A whole-PR page belongs to the head the reader saw. Keep it in the query key only:
+      // the host's commit parameter would return just that one commit's changes.
+      execute: (request: PullRequestDiffInput & { readonly cacheHeadSha?: string | undefined }) =>
         Effect.gen(function* () {
+          const { cacheHeadSha: _head, ...input } = request;
           const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
           const loader = yield* PullRequestDiffLoader.PullRequestDiffLoader;
           const prepared = yield* SubscriptionRef.get(supervisor.prepared);

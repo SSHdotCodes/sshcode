@@ -10,11 +10,15 @@ import {
 } from "./ProviderTextDeltaCoalescer.ts";
 
 const turnId = "turn-1";
-const collect = (beforeEmit: (update: ProviderTextDeltaUpdate) => Effect.Effect<void>) =>
+const collect = (
+  beforeEmit: (update: ProviderTextDeltaUpdate) => Effect.Effect<void>,
+  emitFirst?: "text" | "paragraph",
+) =>
   Effect.gen(function* () {
     const updates: Array<ProviderTextDeltaUpdate> = [];
     const deltas = yield* makeProviderTextDeltaCoalescer({
       flushIntervalMs: 50,
+      ...(emitFirst ? { emitFirst } : {}),
       emit: (update) =>
         Effect.andThen(
           beforeEmit(update),
@@ -25,6 +29,49 @@ const collect = (beforeEmit: (update: ProviderTextDeltaUpdate) => Effect.Effect<
   });
 const texts = (updates: ReadonlyArray<ProviderTextDeltaUpdate>) =>
   updates.map((update) => `${update.itemId}:${update.text}${update.completed ? "." : ""}`);
+
+it.effect("sends the first words and the first paragraph before the next tick", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { updates, deltas } = yield* collect(() => Effect.void, "text");
+      const write = (itemId: string, delta: string) => deltas.append({ turnId, itemId, delta });
+      yield* write("a", "One");
+      yield* write("a", " two");
+      yield* write("a", "\n");
+      assert.deepEqual(texts(updates), ["a:One"]);
+      yield* write("a", "\n");
+      yield* write("a", "Three\n\n");
+      yield* write("b", "Hello\n\n");
+      assert.deepEqual(texts(updates), ["a:One", "a:One two\n\n", "b:Hello\n\n"]);
+      yield* TestClock.adjust("50 millis");
+      assert.deepEqual(texts(updates).slice(3), ["a:One two\n\nThree\n\n"]);
+      yield* deltas.reset(turnId, "a");
+      yield* write("a", "Again");
+      yield* write("a", "!");
+      yield* deltas.complete({ turnId, itemId: "a" });
+      yield* TestClock.adjust("100 millis");
+      assert.deepEqual(texts(updates).slice(4), ["a:Again", "a:Again!."]);
+    }),
+  ),
+);
+
+it.effect(
+  "can hold a retractable fragment while sending the first complete paragraph at once",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { updates, deltas } = yield* collect(() => Effect.void, "paragraph");
+        yield* deltas.append({ turnId, itemId: "a", delta: "A draft" });
+        yield* deltas.reset(turnId, "a");
+        yield* deltas.append({ turnId, itemId: "a", delta: "A reply." });
+        assert.deepEqual(texts(updates), []);
+        yield* deltas.append({ turnId, itemId: "a", delta: "\n\nNext" });
+        assert.deepEqual(texts(updates), ["a:A reply.\n\nNext"]);
+        yield* TestClock.adjust("50 millis");
+        assert.lengthOf(updates, 1);
+      }),
+    ),
+);
 
 it.effect("sends the whole text so far once per interval", () =>
   Effect.scoped(

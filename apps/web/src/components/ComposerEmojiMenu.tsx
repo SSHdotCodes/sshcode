@@ -38,6 +38,7 @@ function readTrigger(editor: Editor): EmojiTrigger | null {
   const { selection, doc } = editor.state;
   if (
     !editor.isFocused ||
+    editor.view.composing ||
     !selection.empty ||
     editor.isActive("code") ||
     selection.$from.parent.type.spec.code
@@ -124,12 +125,24 @@ export function ComposerEmojiMenu({
         return next;
       });
     };
+    let settleTimer: number | undefined;
+    const onCompositionEnd = () => {
+      window.clearTimeout(settleTimer);
+      settleTimer = window.setTimeout(() => {
+        settleTimer = undefined;
+        if (!editor.isDestroyed) update();
+      }, 50);
+    };
+    const dom = editor.view.dom;
     editor.on("transaction", update);
     editor.on("focus", update);
+    dom.addEventListener("compositionend", onCompositionEnd);
     update();
     return () => {
+      window.clearTimeout(settleTimer);
       editor.off("transaction", update);
       editor.off("focus", update);
+      dom.removeEventListener("compositionend", onCompositionEnd);
     };
   }, [disabled, editor]);
   useEffect(() => {
@@ -170,6 +183,7 @@ export function ComposerEmojiMenu({
       event.ctrlKey ||
       event.metaKey ||
       event.shiftKey ||
+      event.keyCode === 229 ||
       ("isComposing" in event && event.isComposing) ||
       ("nativeEvent" in event && event.nativeEvent.isComposing)
     )

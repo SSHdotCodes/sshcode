@@ -1,6 +1,5 @@
 import {
   ClientSettingsSchema,
-  DEFAULT_SERVER_SETTINGS,
   type ClientSettingsPatch,
   type EnvironmentId,
   isNullableProjectSettingsOverride,
@@ -12,36 +11,37 @@ import {
   type T3ProjectFile,
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
-import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import {
   clearProjectSettingsOverrides,
   resolveProjectSettings,
   resolveWorktreeCleanup,
   type ProjectSettingSource,
 } from "@t3tools/shared/projectSettings";
-import { normalizeBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
+import {
+  getBackgroundActivityPresetSettings,
+  normalizeBackgroundActivitySettings,
+  normalizeServerBackgroundActivitySettings,
+  resolveServerBackgroundActivitySettings,
+} from "@t3tools/shared/backgroundActivitySettings";
+import { applyBackgroundActivityPatch } from "@t3tools/shared/serverSettings";
 import * as Equal from "effect/Equal";
 import * as Cause from "effect/Cause";
+import * as Struct from "effect/Struct";
 
-import type { ResolvedSettingsScope } from "./settingsScope";
+import {
+  isConnectedWithConfig,
+  type ResolvedSettingsScope,
+  type ScopedSettingsEnvironment,
+} from "./settingsScope";
 
 export type ScopedSettingsPatch = ServerSettingsPatch & ClientSettingsPatch;
 /** A function where a patch is built on what each computer has now, as one object replaces it whole. */
 export type ScopedSettingsUpdate =
   | ScopedSettingsPatch
-  | ((current: ServerSettings) => ServerSettingsPatch);
-
-interface ScopedSettingsEnvironment {
-  readonly environmentId: EnvironmentId;
-  readonly label: string;
-  readonly connection: { readonly phase: EnvironmentConnectionPhase };
-  readonly serverConfig: {
-    readonly settings: ServerSettings;
-    readonly environment?: {
-      readonly capabilities: { readonly projectSettingsOverrides?: boolean | undefined };
-    };
-  } | null;
-}
+  | ((
+      current: ServerSettings,
+      target: Pick<ScopedSettingsTarget, "environmentId" | "projectId">,
+    ) => ServerSettingsPatch);
 
 const SERVER_KEYS = new Set<string>(Object.keys(ServerSettings.fields));
 const CLIENT_KEYS = new Set<string>(Object.keys(ClientSettingsSchema.fields));
@@ -55,10 +55,30 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function isConnectedWithConfig(
-  environment: Pick<ScopedSettingsEnvironment, "connection" | "serverConfig">,
-) {
-  return environment.connection.phase === "connected" && environment.serverConfig !== null;
+/**
+ * Whether the scope's settings are still on their way to a window that just opened. The page waits
+ * for them, as the defaults would look like choices. It never waits for a computer that is away.
+ */
+export function scopedSettingsArriving(input: {
+  readonly environmentIds: readonly EnvironmentId[];
+  readonly environments: ReadonlyArray<
+    Pick<ScopedSettingsEnvironment, "environmentId" | "connection" | "serverConfig">
+  >;
+  readonly primaryEnvironmentId: EnvironmentId | null;
+  /** The list of computers is not read yet, or this computer is not on it yet. */
+  readonly listPending: boolean;
+}) {
+  return (
+    input.listPending ||
+    input.environments.some(
+      ({ environmentId, connection, serverConfig }) =>
+        input.environmentIds.includes(environmentId) &&
+        (connection.phase === "connecting" ||
+          // This computer connects by itself, right after it is listed.
+          (connection.phase === "available" && environmentId === input.primaryEnvironmentId) ||
+          (connection.phase === "connected" && serverConfig === null)),
+    )
+  );
 }
 
 /** The representative supplies display values, never the set of write targets. */
@@ -183,15 +203,19 @@ function projectOverrideWrites(
   scope: Extract<ResolvedSettingsScope, { kind: "project" | "checkout" }>,
   environments: readonly ScopedSettingsEnvironment[],
   update: (
-    current: ProjectSettingsOverrides,
     settings: ServerSettings,
     projectId: ProjectId,
-  ) => ProjectSettingsOverrides | null,
+    environmentId: EnvironmentId,
+  ) => {
+    keys: readonly ProjectScopedServerSettingKey[];
+    entry: ProjectSettingsOverrides | null;
+    edit?: ServerSettingsPatch;
+  } | null,
 ): ScopedServerWrite[] {
   const byId = new Map(environments.map((environment) => [environment.environmentId, environment]));
-  const writes = new Map<EnvironmentId, ScopedServerWrite>();
-  for (const member of scope.members) {
-    const environment = byId.get(member.environmentId);
+  const writes = new Map<string, ScopedServerWrite>();
+  for (const { environmentId, id } of scope.members) {
+    const environment = byId.get(environmentId);
     if (
       !environment?.serverConfig ||
       environment.connection.phase !== "connected" ||
@@ -199,22 +223,122 @@ function projectOverrideWrites(
     ) {
       continue;
     }
-    const settings = environment.serverConfig.settings;
-    const entry = update(settings.projectSettingsOverrides[member.id] ?? {}, settings, member.id);
-    const existing = writes.get(member.environmentId);
-    writes.set(member.environmentId, {
-      environmentId: member.environmentId,
+    const previous = environment.serverConfig.settings;
+    const change = update(previous, id, environmentId);
+    if (!change) continue;
+    const { keys, entry, edit } = change;
+    const styleKeys =
+      edit?.sourceControlWritingStyle && Struct.keys(edit.sourceControlWritingStyle);
+    const editedRules =
+      edit?.worktreeCleanup?.mode === "custom" ? Struct.keys(edit.worktreeCleanup.rules) : [];
+    // Without a rule it is the switch to Custom, which counts whatever the policy is by now.
+    const ruleKeys = editedRules.length > 0 ? editedRules : undefined;
+    // These instructions apply to every entry in one request. Only group like edits.
+    const group = JSON.stringify([environmentId, keys, styleKeys, ruleKeys]);
+    const existing = writes.get(group);
+    writes.set(group, {
+      environmentId,
       label: environment.label,
-      previous: settings,
+      previous,
       patch: {
+        projectSettingsOverrideKeys: keys,
+        ...(styleKeys ? { projectWritingStyleKeys: styleKeys } : {}),
+        ...(ruleKeys ? { projectWorktreeRuleKeys: ruleKeys } : {}),
         projectSettingsOverrides: {
           ...existing?.patch.projectSettingsOverrides,
-          [member.id]: entry,
+          [id]: entry,
         },
       },
     });
   }
-  return [...writes.values()];
+  return [...writes.values()].map((write) => {
+    const { projectWorktreeRuleKeys: ruleKeys, ...patch } = write.patch;
+    if (!ruleKeys) return write;
+    const ids = Struct.keys(patch.projectSettingsOverrides!);
+    const custom = ids.filter(
+      (id) => write.previous.projectSettingsOverrides[id]?.worktreeCleanup?.mode === "custom",
+    );
+    // Guard existing custom policies against stale edits. Other checkouts are entering
+    // Custom for the first time and need their own complete set of rules.
+    if (custom.length === ids.length) return write;
+    if (!custom.length) return { ...write, patch };
+    return {
+      ...write,
+      patch: {
+        ...patch,
+        projectWorktreeRuleKeysByProject: Object.fromEntries(custom.map((id) => [id, ruleKeys])),
+      },
+    };
+  });
+}
+
+function projectEntry(
+  settings: ServerSettings,
+  projectId: ProjectId,
+  effective: ServerSettings,
+  edit: ServerSettingsPatch,
+  keys: readonly ProjectScopedServerSettingKey[],
+): ProjectSettingsOverrides {
+  const next: Record<string, unknown> = { ...settings.projectSettingsOverrides[projectId] };
+  for (const key of keys) {
+    const value = edit[key];
+    if (key === "worktreeCleanup" && edit.worktreeCleanup?.mode === "custom") {
+      next[key] = {
+        mode: "custom",
+        rules: { ...resolveWorktreeCleanup(settings, projectId), ...edit.worktreeCleanup.rules },
+      };
+    } else if (value === null && !isNullableProjectSettingsOverride(key)) {
+      // Inherit removes a key unless null is itself a valid choice.
+      delete next[key];
+    } else if (
+      key.endsWith("ModelSelection") &&
+      isPlainObject(value) &&
+      "instanceId" in value &&
+      "model" in value
+    ) {
+      // Picking a model replaces its options, including when the new pick has none.
+      next[key] = value;
+    } else {
+      // Complete a partial edit from this checkout's own effective value for older servers.
+      const base = effective[key];
+      next[key] = isPlainObject(value) && isPlainObject(base) ? { ...base, ...value } : value;
+    }
+  }
+  return next as ProjectSettingsOverrides;
+}
+
+function environmentPatch(
+  previous: ServerSettings,
+  patch: ServerSettingsPatch,
+): ServerSettingsPatch {
+  const activity = patch.backgroundActivity;
+  if (activity?.edit) {
+    // Older computers ignore edit and replace the entire profile, including unrelated intervals.
+    patch = {
+      ...patch,
+      backgroundActivity: {
+        ...applyBackgroundActivityPatch(
+          normalizeServerBackgroundActivitySettings(previous),
+          activity,
+        ),
+        edit: activity.edit,
+      },
+    };
+  }
+  if (!previous.worktreeCleanup || !patch.storageCleanup) return patch;
+  const rules = Object.entries(patch.storageCleanup).filter(([key]) => key.startsWith("worktree"));
+  if (!rules.length) return patch;
+  return {
+    ...patch,
+    worktreeCleanup: {
+      mode: "custom",
+      rules: {
+        // Custom merges the edited rules on the computer. Off needs its disabled rules as the base.
+        ...(previous.worktreeCleanup.mode === "off" ? resolveWorktreeCleanup(previous, null) : {}),
+        ...Object.fromEntries(rules),
+      },
+    },
+  };
 }
 
 /**
@@ -228,103 +352,70 @@ export function planScopedSettingsPatch(
   update: ScopedSettingsUpdate,
 ) {
   const { connectedEnvironments } = selectScopedSettingsEnvironments(scope, environments, null);
-  const patch: ScopedSettingsPatch =
-    typeof update === "function"
-      ? update(connectedEnvironments[0]?.serverConfig?.settings ?? DEFAULT_SERVER_SETTINGS)
-      : update;
+  const patch = typeof update === "function" ? {} : update;
   const clientPatch = Object.fromEntries(
     Object.entries(patch).filter(([key]) => CLIENT_KEYS.has(key) && !SERVER_KEYS.has(key)),
   ) as ClientSettingsPatch;
   const serverPatch = Object.fromEntries(
     Object.entries(patch).filter(([key]) => SERVER_KEYS.has(key)),
   ) as ServerSettingsPatch;
-  const serverKeys = Object.keys(serverPatch);
   const isProjectScope = scope.kind === "project" || scope.kind === "checkout";
-  const unscopableKeys = isProjectScope
-    ? serverKeys.filter((key) => !isProjectScopedSettingKey(key))
-    : [];
-  const serverWrites: ScopedServerWrite[] =
-    serverKeys.length === 0
-      ? []
-      : isProjectScope
-        ? unscopableKeys.length > 0
-          ? []
-          : projectOverrideWrites(scope, environments, (current, settings, projectId) => {
-              // Object-valued keys arrive as partial patches (the writing style
-              // rows send one field); an override entry stores the whole value,
-              // so complete the patch from the target's effective value.
-              const effective = resolveProjectSettings(settings, projectId).settings;
-              const next: Record<string, unknown> = { ...current };
-              for (const [key, value] of Object.entries(serverPatch)) {
-                if (key === "worktreeCleanup" && serverPatch.worktreeCleanup?.mode === "custom") {
-                  next[key] = {
-                    mode: "custom",
-                    rules: {
-                      ...resolveWorktreeCleanup(settings, projectId),
-                      ...serverPatch.worktreeCleanup.rules,
-                    },
-                  };
-                  continue;
-                }
-                // A picker's "Inherit" sends null; for keys whose override
-                // cannot store null that means remove the override.
-                if (
-                  value === null &&
-                  !isNullableProjectSettingsOverride(key as ProjectScopedServerSettingKey)
-                ) {
-                  delete next[key];
-                  continue;
-                }
-                const base = effective[key as keyof ServerSettings];
-                next[key] =
-                  isPlainObject(value) && isPlainObject(base) ? { ...base, ...value } : value;
-              }
-              return next as ProjectSettingsOverrides;
-            })
-        : scope.kind === "all" || scope.kind === "environment"
-          ? connectedEnvironments.flatMap((environment) => {
-              const previous = environment.serverConfig?.settings;
-              if (!previous) return [];
-              return [
-                {
-                  environmentId: environment.environmentId,
-                  label: environment.label,
-                  previous,
-                  patch:
-                    previous.worktreeCleanup != null &&
-                    serverPatch.storageCleanup &&
-                    Object.keys(serverPatch.storageCleanup).some((key) =>
-                      key.startsWith("worktree"),
-                    )
-                      ? {
-                          ...serverPatch,
-                          worktreeCleanup: {
-                            mode: "custom",
-                            rules: {
-                              ...resolveWorktreeCleanup(previous, null),
-                              ...Object.fromEntries(
-                                Object.entries(serverPatch.storageCleanup).filter(([key]) =>
-                                  key.startsWith("worktree"),
-                                ),
-                              ),
-                            },
-                          },
-                        }
-                      : typeof update === "function"
-                        ? update(previous)
-                        : serverPatch,
-                },
-              ];
-            })
-          : [];
+  let unscopable = false;
+  let serverWrites: ScopedServerWrite[] = [];
+  let empty = typeof update !== "function" && Object.keys(patch).length === 0;
+  if (typeof update === "function" || Object.keys(serverPatch).length) {
+    if (isProjectScope) {
+      serverWrites = projectOverrideWrites(
+        scope,
+        connectedEnvironments,
+        (settings, projectId, environmentId) => {
+          const effective = resolveProjectSettings(settings, projectId).settings;
+          const edit =
+            typeof update === "function"
+              ? update(effective, { environmentId, projectId })
+              : serverPatch;
+          const keys = Object.keys(edit);
+          if (!keys.length) {
+            empty = true;
+            return null;
+          }
+          if (!keys.every(isProjectScopedSettingKey)) {
+            unscopable = true;
+            return null;
+          }
+          return { keys, edit, entry: projectEntry(settings, projectId, effective, edit, keys) };
+        },
+      );
+      if (unscopable) serverWrites = [];
+    } else if (scope.kind === "all" || scope.kind === "environment") {
+      for (const { environmentId, label, serverConfig } of connectedEnvironments) {
+        if (!serverConfig) continue;
+        const previous = serverConfig.settings;
+        const edit =
+          typeof update === "function"
+            ? update(previous, { environmentId, projectId: null })
+            : serverPatch;
+        if (!Object.keys(edit).length) {
+          empty = true;
+          continue;
+        }
+        serverWrites.push({
+          environmentId,
+          label,
+          previous,
+          patch: environmentPatch(previous, edit),
+        });
+      }
+    }
+  }
   const hasClientWrite = Object.keys(clientPatch).length > 0;
   const hasWrite = hasClientWrite || serverWrites.length > 0;
   const unavailableReason =
-    hasWrite || Object.keys(patch).length === 0
+    hasWrite || (empty && !unscopable)
       ? null
       : scope.kind === "unavailable"
         ? scope.message
-        : unscopableKeys.length > 0
+        : unscopable
           ? "This setting is for the whole computer, so a project can’t change it."
           : isProjectScope
             ? "Connect the selected checkouts, or update their computers, to save a project override."
@@ -340,9 +431,10 @@ export function planScopedSettingsClear(
 ) {
   const serverWrites =
     scope.kind === "project" || scope.kind === "checkout"
-      ? projectOverrideWrites(scope, environments, (_current, settings, projectId) =>
-          clearProjectSettingsOverrides(settings, projectId, keys),
-        )
+      ? projectOverrideWrites(scope, environments, (settings, projectId) => ({
+          keys,
+          entry: clearProjectSettingsOverrides(settings, projectId, keys),
+        }))
       : [];
   return {
     clientPatch: {} as ClientSettingsPatch,
@@ -400,6 +492,7 @@ export function planProjectOverridesClear(
       label: environment.label,
       previous: settings,
       patch: {
+        projectSettingsOverrideKeys: keys,
         projectSettingsOverrides: {
           ...existing?.patch.projectSettingsOverrides,
           [projectId]: clearProjectSettingsOverrides(settings, projectId, keys),
@@ -445,26 +538,36 @@ function writeWasDropped(value: unknown, before: unknown, saved: unknown): boole
  */
 function droppedSettingKeys(write: ScopedServerWrite, saved: ServerSettings | undefined) {
   if (saved === undefined) return [];
-  // The server leaves out what equals the profile's own values, which is not a lost change.
-  const patch =
-    write.patch.backgroundActivity === undefined
-      ? write.patch
-      : {
-          ...write.patch,
-          backgroundActivity: normalizeBackgroundActivitySettings({
-            ...write.previous.backgroundActivity,
-            ...write.patch.backgroundActivity,
-          }),
-        };
-  return Object.entries(patch).flatMap(([key, value]) =>
-    writeWasDropped(
-      value,
-      write.previous[key as keyof ServerSettings],
-      saved[key as keyof ServerSettings],
+  if (
+    (write.patch.projectWorktreeRuleKeys || write.patch.projectWorktreeRuleKeysByProject) &&
+    write.patch.projectSettingsOverrides &&
+    Struct.keys(write.patch.projectSettingsOverrides).some(
+      (id) => saved.projectSettingsOverrides[id]?.worktreeCleanup?.mode !== "custom",
     )
-      ? [key]
-      : [],
-  );
+  )
+    return ["worktreeCleanup"];
+  return Object.entries(write.patch).flatMap(([key, value]) => {
+    // Edit instructions are part of the request only.
+    if (!Object.hasOwn(ServerSettings.fields, key)) return [];
+    const activity = write.patch.backgroundActivity;
+    if (key === "backgroundActivity" && activity) {
+      // Another window may have changed the profile. A matching default has no stored override.
+      const edit = activity.edit;
+      if (edit) {
+        const actual = resolveServerBackgroundActivitySettings(saved);
+        if (edit === "baseProfile") return actual.profile === activity.baseProfile ? [] : [key];
+        const expected =
+          activity.overrides?.[edit] ?? getBackgroundActivityPresetSettings(actual.profile)[edit];
+        return Equal.equals(actual[edit], expected) ? [] : [key];
+      }
+      value = normalizeBackgroundActivitySettings({
+        ...write.previous.backgroundActivity,
+        ...activity,
+      });
+    }
+    const setting = key as keyof ServerSettings;
+    return writeWasDropped(value, write.previous[setting], saved[setting]) ? [key] : [];
+  });
 }
 
 /** Wait for every target so a failed environment does not hide successful or later writes. */
@@ -486,42 +589,43 @@ export async function persistScopedSettingsPatch(
       persistServer({ environmentId, input: { patch } }),
     ),
   );
-  const saved = (index: number) => {
-    const result = results[index];
-    return (
-      result?.status === "fulfilled" &&
-      result.value._tag === "Success" &&
-      droppedSettingKeys(plan.serverWrites[index]!, result.value.value).length === 0
-    );
-  };
-  const failedEnvironments = plan.serverWrites.flatMap((environment, index) => {
-    if (saved(index)) return [];
-    const result = results[index];
-    if (result?.status === "fulfilled" && result.value._tag === "Success") {
-      return [
-        {
+  // Different checkout edits can require separate requests to the same computer.
+  const saved = new Map<EnvironmentId, ScopedServerWrite>();
+  const failed = new Map<EnvironmentId, ScopedServerWrite & { message: string }>();
+  for (const [index, environment] of plan.serverWrites.entries()) {
+    const result = results[index]!;
+    const { environmentId, patch } = environment;
+    if (result.status === "fulfilled" && result.value._tag === "Success") {
+      if (droppedSettingKeys(environment, result.value.value).length === 0) {
+        saved.set(environmentId, environment);
+      } else {
+        failed.set(environmentId, {
           ...environment,
-          message: "Update SSHCode on this computer to use this setting.",
-        },
-      ];
+          message:
+            patch.projectWorktreeRuleKeys || patch.projectWorktreeRuleKeysByProject
+              ? "Worktree cleanup changed. Check this project's rules and try again."
+              : "Update SSHCode on this computer to use this setting.",
+        });
+      }
+      continue;
     }
     const error: unknown =
-      result?.status === "rejected"
+      result.status === "rejected"
         ? result.reason
-        : result?.status === "fulfilled" && result.value.cause
+        : result.value.cause
           ? Cause.squash(result.value.cause)
           : undefined;
-    return [
-      {
-        ...environment,
-        message:
-          error instanceof Error
-            ? error.message
-            : "The save failed. Try reconnecting and saving again.",
-      },
-    ];
-  });
-  const savedEnvironments = plan.serverWrites.filter((_, index) => saved(index));
+    failed.set(environmentId, {
+      ...environment,
+      message:
+        error instanceof Error
+          ? error.message
+          : "The save failed. Try reconnecting and saving again.",
+    });
+  }
+  for (const id of failed.keys()) saved.delete(id);
+  const failedEnvironments = [...failed.values()];
+  const savedEnvironments = [...saved.values()];
   return {
     failedEnvironments,
     savedEnvironments,

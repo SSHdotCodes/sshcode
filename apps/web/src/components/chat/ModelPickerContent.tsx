@@ -41,20 +41,25 @@ import {
 import { favoriteConfigsAtom } from "../../state/modelFavorites";
 import { environmentPresentations } from "../../state/presentation";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
-import { pickerFavoriteRefs, favoriteMovePeer } from "./modelPickerFavorites";
+import {
+  favoriteMoveAnswered,
+  favoriteMovePeer,
+  favoriteMoveStarted,
+  pickerFavoriteRefs,
+  shownFavoriteOrder,
+  type PendingFavoriteOrder,
+} from "./modelPickerFavorites";
 import { readPrimaryEnvironmentId } from "../../state/environments";
 import { readEnvironmentScope } from "../../state/session";
 import {
   createModelPickerCatalog,
   resolveModelPickerFavorites,
 } from "@t3tools/client-runtime/model-picker-catalog";
-import { effortPicked } from "@t3tools/shared/harnessDefaults";
 import { resolveSelectableModel } from "@t3tools/shared/model";
 import { useAtomValue } from "@effect/atom-react";
 import { providerHealthNotice } from "@t3tools/client-runtime/providerHealth";
 import { formatProviderUpdateRequiredNotice } from "@t3tools/client-runtime/providerUpdateRequiredModels";
 import { useNavigate } from "@tanstack/react-router";
-import { buildThreadRouteParams } from "../../threadRoutes";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import {
   closestCenter,
@@ -246,10 +251,7 @@ export function shouldOfferModelPickerSetup(
     entry.enabled &&
     entry.status !== "disabled" &&
     hasProviderSetup(entry.snapshot) &&
-    (!isProviderInstancePickerReady(entry) ||
-      !entry.installed ||
-      entry.snapshot.auth.status === "unauthenticated" ||
-      !options.some((option) => !option.isUnavailable))
+    (!isProviderInstancePickerReady(entry) || !options.some((option) => !option.isUnavailable))
   );
 }
 
@@ -259,6 +261,7 @@ type ModelPickerItem = {
   name: string;
   /** The instance's own name for the model, matched by search ("z-ai/glm-5.3-flash"). */
   listedName: string;
+  aliases?: ReadonlyArray<string> | undefined;
   subProvider?: string;
   badge?: "new";
   /** The maker's own row says Preview (`MakerModel.isPreview`), apart from New and Legacy. */
@@ -433,6 +436,11 @@ export function collectPickerRouteSources(input: {
       input.keptInstanceId !== null && entry.instanceId === input.keptInstanceId;
     const visible = isProviderInstancePickerVisible(entry);
     if ((!visible && !isKeptInstance) || !input.matchesLockedProvider(entry)) continue;
+    const providerProblem = !visible
+      ? `${entry.displayName} is disabled.`
+      : isProviderInstancePickerReady(entry)
+        ? null
+        : getProviderStatusMessage(entry.snapshot);
     const familyBySlug = indexModelFamilies(entry.models);
     const compactions = new Map(
       entry.snapshot.models.flatMap((m) =>
@@ -462,18 +470,10 @@ export function collectPickerRouteSources(input: {
       if (entry.driverKind === "antigravity" && option.slug === ANTIGRAVITY_DEFAULT_MODEL) {
         continue;
       }
-      const selectable =
-        visible &&
-        shouldIncludeModelPickerOption({
-          entry,
-          option,
-          activeInstanceId: input.activeInstanceId,
-          activeModel: input.activeModel,
-        });
-      const unavailableReason = selectable
-        ? null
-        : (getProviderStatusMessage(entry.snapshot) ??
-          (visible ? `${entry.displayName} is unavailable.` : `${entry.displayName} is disabled.`));
+      // A saved row keeps the model's name during a catalog gap, but it can't start a pick.
+      const unavailableReason =
+        providerProblem ??
+        (option.isUnavailable ? `${entry.displayName} doesn't list this model right now.` : null);
       const compaction = compactions.get(option.slug);
       out.push({
         ...(compaction ? { compaction } : {}),
@@ -556,6 +556,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
    * without its cache. Absent for pickers that set a default instead of starting work.
    */
   accountSession?: "new" | "running" | undefined;
+  /** The accounts a running chat has a conversation on, the latest first (`chatAccounts`). */
+  usedInstanceIds?: ReadonlyArray<string> | undefined;
   /** A new chat's model opens on the account with the most to spare, and says so. */
   balanceAccounts?: boolean | undefined;
   /** The user picked a new chat's account by name: it is kept while other models are tried. */
@@ -619,12 +621,14 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const countedFavoriteConfigs = useAtomValue(favoriteConfigsAtom(props.environmentId));
   const saveModelPreferences = useUpdateEnvironmentModelPreferences(props.environmentId);
   // A dragged favorite keeps its new place until the saved order arrives.
-  const [pendingFavoriteOrder, setPendingFavoriteOrder] = useState<{
-    readonly base: typeof favorites;
-    readonly order: typeof favorites;
-  } | null>(null);
-  const favoriteOrderShown =
-    pendingFavoriteOrder?.base === favorites ? pendingFavoriteOrder.order : favorites;
+  const [pendingFavoriteOrder, setPendingFavoriteOrder] = useState<PendingFavoriteOrder<
+    (typeof favorites)[number]
+  > | null>(null);
+  const favoriteOrderShown = shownFavoriteOrder(pendingFavoriteOrder, favorites);
+  const savedFavoritesRef = useRef(favorites);
+  useEffect(() => {
+    savedFavoritesRef.current = favorites;
+  }, [favorites]);
   // A star changes on the click, before every computer has saved it.
   const pendingFavorites = useAtomValue(pendingFavoritesAtom);
   const { configs: favoriteConfigs, favorites: orderedFavorites } = useMemo(
@@ -833,6 +837,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
               props.accountSession === "running" || props.accountPinned === true
                 ? props.activeInstanceId
                 : null,
+            usedInstanceIds: props.usedInstanceIds,
             balance: props.balanceAccounts === true,
           },
     [
@@ -843,6 +848,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       props.accountSession,
       props.activeInstanceId,
       props.balanceAccounts,
+      props.usedInstanceIds,
     ],
   );
   const accountStep = useMemo(
@@ -1099,6 +1105,9 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         slug: source.slug,
         name,
         listedName: source.name,
+        aliases: source.option.shortName
+          ? [source.option.shortName, ...(source.option.aliases ?? [])]
+          : source.option.aliases,
         ...(source.option.subProvider ? { subProvider: source.option.subProvider } : {}),
         ...(source.option.badge ? { badge: source.option.badge } : {}),
         ...(source.option.isLegacy ? { isLegacy: true } : {}),
@@ -1146,7 +1155,12 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           planGroup.flatMap((candidate) => [
             candidate.source.entry.displayName,
             candidate.label,
-            ...candidate.sources.flatMap((source) => [source.name, source.slug]),
+            ...candidate.sources.flatMap((source) => [
+              source.name,
+              source.slug,
+              source.option.shortName,
+              ...(source.option.aliases ?? []),
+            ]),
           ]),
         ),
       ].join(" ");
@@ -1158,7 +1172,12 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const flatModels = useMemo(() => {
     const out: ModelPickerItem[] = [];
     for (const source of routeSources) {
-      if (source.unavailableReason !== null && source.instanceId !== keptInstanceId) continue;
+      if (
+        source.unavailableReason !== null &&
+        source.instanceId !== keptInstanceId &&
+        !source.option.isUnavailable
+      )
+        continue;
       const hit = routeIndex.get(routeRefKey(source));
       if (!hit) continue;
       const isRouteSlug = hit.route.source === source;
@@ -1337,6 +1356,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         name: model.name,
         slug: model.slug,
         shortName: model.listedName,
+        aliases: model.aliases,
         ...(model.subProvider ? { subProvider: model.subProvider } : {}),
         driverKind: model.driverKind,
         providerDisplayName: `${model.instanceDisplayName} ${model.rowLabel} ${model.planSearchLabels ?? ""} ${model.makerLabel ?? ""}`,
@@ -1532,14 +1552,17 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         return;
       }
       const entry = entryByInstanceId.get(instanceId);
-      if (!entry || !isProviderInstancePickerVisible(entry)) {
+      if (!entry || !isProviderInstancePickerReady(entry)) {
         return;
       }
       // `resolveSelectableModel` uses the driver kind for normalization
       // (slug casing etc.). Custom instances share their driver's
       // normalization rules, so pass the driver kind here.
       const resolvedModel = resolveSelectableModel(entry.driverKind, modelSlug, options);
-      if (resolvedModel) {
+      if (
+        resolvedModel &&
+        !options.some((option) => option.slug === resolvedModel && option.isUnavailable)
+      ) {
         if (additive && onToggleModel) {
           onToggleModel(instanceId, resolvedModel);
         } else {
@@ -1708,7 +1731,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         providerModelKey(storedTo.instanceId as ProviderInstanceId, storedTo.slug),
       );
       if (!order) return;
-      setPendingFavoriteOrder({ base: favorites, order });
+      setPendingFavoriteOrder((pending) => favoriteMoveStarted(pending, favorites, order));
       const peer = favoriteMovePeer(
         props.environmentId,
         readPrimaryEnvironmentId(),
@@ -1724,11 +1747,12 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         },
       };
       void saveModelPreferences(patch).then((result) => {
-        if (!result || !AsyncResult.isSuccess(result)) {
-          setPendingFavoriteOrder((current) => (current?.order === order ? null : current));
-          return;
-        }
+        const saved = result && AsyncResult.isSuccess(result) ? result.value : null;
+        setPendingFavoriteOrder((pending) =>
+          favoriteMoveAnswered(pending, savedFavoritesRef.current, saved && saved.favorites),
+        );
         if (
+          saved &&
           peer &&
           appAtomRegistry.get(environmentPresentations.presentationsAtom).get(peer)?.connection
             .phase === "connected" &&
@@ -2155,6 +2179,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                 }
               }}
               onValueChange={(value, details) => {
+                // The picker can stay open for effort or for a second model.
+                if (details.event instanceof MouseEvent && details.event.detail > 1) return;
                 const modelKey = Array.isArray(value)
                   ? (value.find((key) => !selectedModelKeySet.has(key)) ??
                     [...selectedModelKeySet].find((key) => !value.includes(key)))
@@ -2269,7 +2295,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                       }
                       if (!confirmsText && rowKey) {
                         e.preventDefault();
-                        runRow(rowKey, e.shiftKey);
+                        if (!e.repeat) runRow(rowKey, e.shiftKey);
                       }
                     }
                     e.stopPropagation();
@@ -2377,7 +2403,10 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                                         Legacy models
                                       </div>
                                       <div className="mt-1 text-xs font-normal leading-snug text-muted-foreground">
-                                        {legacySection.legacyModels.length} models
+                                        {legacySection.legacyModels.length}{" "}
+                                        {legacySection.legacyModels.length === 1
+                                          ? "model"
+                                          : "models"}
                                       </div>
                                     </div>
                                     <ChevronRightIcon

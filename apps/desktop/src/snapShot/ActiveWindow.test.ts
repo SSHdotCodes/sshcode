@@ -1,4 +1,4 @@
-import { assert, beforeEach, it, vi } from "vite-plus/test";
+import { assert, beforeEach, expect, it, vi } from "vite-plus/test";
 
 const { execFileMock, loadWindowsForegroundApiMock } = vi.hoisted(() => ({
   execFileMock: vi.fn(),
@@ -82,6 +82,34 @@ it("resolves undefined when macOS has no frontmost window", async () => {
   stubMacLookup("\n");
 
   assert.isUndefined(await activeWindow("darwin"));
+});
+
+it("aborts a stalled macOS lookup with SIGKILL and unrefs the child", async () => {
+  const kill = vi.fn();
+  const unref = vi.fn();
+  execFileMock.mockImplementation(
+    (
+      _file: string,
+      _args: ReadonlyArray<string>,
+      options: { signal?: AbortSignal; timeout?: number },
+      callback: (error: NodeJS.ErrnoException | null, stdout: string) => void,
+    ) => {
+      assert.instanceOf(options.signal, AbortSignal);
+      assert.isUndefined(options.timeout);
+      const abortError: NodeJS.ErrnoException = Object.assign(
+        new Error("The operation was aborted"),
+        {
+          code: "ABORT_ERR",
+        },
+      );
+      queueMicrotask(() => callback(abortError, ""));
+      return { kill, unref };
+    },
+  );
+
+  await expect(activeWindow("darwin")).rejects.toThrow(/aborted/);
+  assert.deepEqual(kill.mock.calls, [["SIGKILL"]]);
+  assert.lengthOf(unref.mock.calls, 1);
 });
 
 it("composes the Windows foreground window from Win32 calls", async () => {

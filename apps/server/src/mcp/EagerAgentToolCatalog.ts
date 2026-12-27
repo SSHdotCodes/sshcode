@@ -146,7 +146,7 @@ export function deferredMcpHarness(
 }
 
 const descriptions: Readonly<Record<string, string>> = {
-  t3_mcp_servers_read: "MCP settings or projectId overrides (unshared/unlinked).",
+  t3_mcp_servers_read: "MCP settings or projectId overrides (unlinked).",
   t3_mcp_server_update:
     "Set command/args/env or url/headers/oauth (full-access/default, unlinked). ${ENV} for keys; null removes; projectId scopes; {enabled} toggles.",
   bot_memory: "Add, edit or remove dated notes.",
@@ -162,7 +162,7 @@ const descriptions: Readonly<Record<string, string>> = {
     AGENT_EFFORT_GUIDANCE,
   list_api_keys: "List project defaults and keys.",
   message_bot: "Tell the user's bot.",
-  list_scheduled_tasks: "List schedules (default this project); scheduledTaskId reads prompt.",
+  list_scheduled_tasks: "Project schedules. scheduledTaskId adds prompt.",
   model_preferences: "User model rankings for a task, resolved to current IDs.",
   monitor_list: "List thread monitors (includeOutput adds tail). Don't poll.",
   monitor_start:
@@ -188,7 +188,7 @@ const descriptions: Readonly<Record<string, string>> = {
   report_progress: "Update the user's progress card.",
   request_api_key: "Use project default or private key card; never ask in chat.",
   request_secret: "Private secret card; returns a file, never print it.",
-  schedule_task: "Create/edit/pause schedule (scheduledTaskId patches; enabled=false pauses).",
+  schedule_task: "Create. Patch with scheduledTaskId. enabled=false pauses.",
   show_card: "Show native card (text, chats, stats, progress, chart, image, actions, inputs).",
   t3_queue:
     "List/read/edit/cancel/reorder your queued sends on either computer; promote_to_steer delivers now.",
@@ -221,7 +221,7 @@ const descriptions: Readonly<Record<string, string>> = {
 // fields here once, and put tool-specific mechanics in the description above.
 const fieldGuidance: Readonly<Record<string, string>> = {
   attachmentPaths: "Workspace/attachment files, <=50 MiB total.",
-  bindToCurrentThread: "Default true; false starts a new thread per run.",
+  bindToCurrentThread: "Default true. False opens a chat per run.",
   grades: "[{taskId,score:1-6,note}] when below brief.",
   restartable: "Relaunch on restart; read-only checks only, not with durable.",
   silenceMs: "Wake once on silence (re-arms on output); not with durable.",
@@ -257,11 +257,11 @@ const toolFieldGuidance: Readonly<Record<string, Readonly<Record<string, string>
     save: "Save PNG and return screenshotPath.",
   },
   schedule_task: {
-    secretRef: "One-use secret from request_secret.",
-    signature: "Optional HMAC-SHA256 over raw body.",
+    secretRef: "One-use request_secret ref.",
+    signature: "HMAC-SHA256 of raw body.",
     schedule:
-      "interval: everyMs; fixed_time: timeOfDay (HH:mm); once: runAt (ISO); webhook: type only.",
-    weekdays: "0=Sun..6=Sat; omit for daily.",
+      "interval everyMs (hours 09:00-17:00), fixed_time timeOfDay (HH:mm, runMissed catches up once), once runAt (ISO), webhook.",
+    weekdays: "0=Sun..6=Sat, default daily.",
   },
   t3_link_files: {
     link: "Link id; omit with one link.",

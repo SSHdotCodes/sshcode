@@ -17,6 +17,7 @@ import {
   AlertDialogTitle,
 } from "./ui/alert-dialog";
 import { Button } from "./ui/button";
+import { restoreSidebarFocus } from "./sidebar/restoreSidebarFocus";
 
 type ConfirmationCopy = {
   readonly title: string;
@@ -63,6 +64,16 @@ function resolveConfirmDialogCopy(message: string): ConfirmationCopy {
   };
 }
 
+// The server can remove the row while the confirmation is still fading out.
+// Remember its list before the dialog takes focus, while both are still mounted.
+function rememberSidebarRow(popup: HTMLElement | null) {
+  if (!popup) return;
+  const row = document.activeElement?.closest("[data-sidebar-thread-row]");
+  if (!row) return;
+  const list = row.closest('[data-sidebar="content"]');
+  return () => restoreSidebarFocus(row, list);
+}
+
 export function ConfirmDialogHost() {
   const state = useSyncExternalStore(
     subscribeConfirmDialog,
@@ -88,7 +99,7 @@ export function ConfirmDialogHost() {
         if (!open) completeConfirmDialogClose();
       }}
     >
-      <AlertDialogPopup aboveMedia>
+      <AlertDialogPopup aboveMedia ref={rememberSidebarRow}>
         <AlertDialogHeader>
           <AlertDialogTitle>{copy.title}</AlertDialogTitle>
           {copy.description ? (

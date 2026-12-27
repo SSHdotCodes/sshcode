@@ -60,7 +60,7 @@ describe("kimi usage", () => {
     }
   });
 
-  it("reads legacy StatusUpdate request usage without inventing model attribution", () => {
+  it("reads legacy StatusUpdate request usage without inventing model attribution", async () => {
     const entry = {
       timestamp: 1_793_880_000.125,
       message: {
@@ -72,7 +72,9 @@ describe("kimi usage", () => {
         },
       },
     };
-    const state = kimiUsageFormat.state!.initial("/kimi/sessions/project/session-two/wire.jsonl");
+    const state = await kimiUsageFormat.state!.initial(
+      "/kimi/sessions/project/session-two/wire.jsonl",
+    );
     expect(kimiUsageFormat.parseProjected(entry, state)[0]).toMatchObject({
       sessionId: "session-two",
       model: "Kimi Code (model unknown)",

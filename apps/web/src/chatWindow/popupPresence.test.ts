@@ -41,3 +41,13 @@ it("says nothing more after goodbye, unless the browser brings the page back", (
   expect(types()).toEqual(["chat-popup"]);
   stop();
 });
+
+it("still tells the main window when a popup opens and closes with storage full", () => {
+  localStorage.setItem = () => {
+    throw new DOMException("Full", "QuotaExceededError");
+  };
+  const stop = tellPopupPresence(chat);
+  window.dispatchEvent(new Event("pagehide"));
+  expect(said.map(({ type }) => type)).toEqual(["chat-popup", "chat-popup-gone"]);
+  stop();
+});

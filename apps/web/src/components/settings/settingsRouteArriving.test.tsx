@@ -7,7 +7,18 @@ const state = vi.hoisted(() => ({
   chatsLoaded: false,
   scope: {} as Record<string, unknown>,
   phase: "connecting",
+  lastKnownSettings: null as object | null,
+  hideNames: false,
+  awaitingConfig: false,
 }));
+
+vi.mock("../../hooks/usePrivacyMode", async () => {
+  const { privacyLabel } = await import("@t3tools/client-runtime/privacy");
+  return {
+    usePrivacyLabel: () => (kind: "Computer", id: string, name: string) =>
+      privacyLabel(state.hideNames, kind, id, name),
+  };
+});
 
 vi.mock("@tanstack/react-router", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@tanstack/react-router")>()),
@@ -29,14 +40,23 @@ vi.mock("./SettingsScopeContext", () => ({
     search: {},
     scope: state.scope,
     environment: null,
-    connectedEnvironments: state.phase === "connected" ? [{}] : [],
+    connectedEnvironments: state.phase === "connected" && !state.awaitingConfig ? [{}] : [],
+    lastKnownSettings: state.lastKnownSettings,
   }),
 }));
 vi.mock("./ProviderSettingsPanel", () => ({ ProviderSettingsPanel: () => null }));
 vi.mock("../../state/environments", () => ({
+  usePrimaryEnvironmentId: () => "home",
   usePrimaryEnvironmentPending: () => !state.chatsLoaded,
   useEnvironments: () => ({
-    environments: [{ environmentId: "tower", connection: { phase: state.phase } }],
+    isReady: true,
+    environments: [
+      {
+        environmentId: "tower",
+        connection: { phase: state.phase },
+        serverConfig: state.awaitingConfig ? null : {},
+      },
+    ],
   }),
 }));
 vi.mock("../../state/entities", () => ({
@@ -71,6 +91,8 @@ const shown = async (change: Partial<typeof state>, Page = Layout) => {
 };
 
 beforeEach(() => {
+  state.hideNames = false;
+  state.awaitingConfig = false;
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   container = document.createElement("div");
   document.body.append(container);
@@ -93,14 +115,57 @@ it("says that a project is gone only once every computer's projects have arrived
 });
 
 it("asks to reconnect a computer only when it is not connecting already", async () => {
-  const scope = { kind: "environment", environmentId: "tower", label: "Tower" };
+  const scope = {
+    kind: "environment",
+    environmentId: "tower",
+    environmentIds: ["tower"],
+    label: "Tower",
+  };
   expect(await shown({ scope, phase: "connecting" })).not.toContain("Reconnect Tower");
   expect(await shown({ scope, phase: "offline" })).toContain("Reconnect Tower");
   expect(await shown({ scope, phase: "connected" })).toContain("The settings");
+});
+
+it("shows no defaults as the settings of all computers while they are on their way", async () => {
+  const scope = { kind: "all", environmentIds: ["tower"] };
+  expect(await shown({ scope, phase: "connecting" })).not.toContain("The settings");
+  expect(await shown({ scope, phase: "connected" })).toContain("The settings");
+  // Known from before, or not to be had: this device's own settings are on the page too.
+  expect(await shown({ scope, phase: "connecting", lastKnownSettings: {} })).toContain(
+    "The settings",
+  );
+  expect(await shown({ scope, phase: "offline", lastKnownSettings: null })).toContain(
+    "The settings",
+  );
 });
 
 it("asks for a computer to set up providers on only once the app has looked for its own", async () => {
   const scope = { kind: "all" };
   expect(await shown({ scope, chatsLoaded: false }, Providers)).toBe("");
   expect(await shown({ scope, chatsLoaded: true }, Providers)).toContain("Connect a computer");
+});
+
+it.each([Layout, Providers])("keeps a disconnected computer private in %s", async (Page) => {
+  const scope = {
+    kind: "environment",
+    environmentId: "tower",
+    environmentIds: ["tower"],
+    label: "Example desktop",
+  };
+  const text = await shown({ scope, chatsLoaded: true, phase: "offline", hideNames: true }, Page);
+  expect(text).not.toContain("Example desktop");
+  expect(text).toMatch(/Reconnect Computer \w+/);
+});
+
+it("waits for the settings after the computer connects instead of asking to reconnect", async () => {
+  const scope = {
+    kind: "environment",
+    environmentId: "tower",
+    environmentIds: ["tower"],
+    label: "Example desktop",
+  };
+  expect(await shown({ scope, phase: "connected", awaitingConfig: true })).toContain(
+    "Loading settings",
+  );
+  expect(await shown({ awaitingConfig: false })).toContain("The settings");
 });

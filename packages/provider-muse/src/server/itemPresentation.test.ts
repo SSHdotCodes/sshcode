@@ -133,6 +133,26 @@ describe("Muse item presentation", () => {
       });
   });
 
+  it.each([
+    ["update_goal", { status: "complete" }, "Marked the goal complete"],
+    ["report_progress", { percent_complete: 40, current_work: "Tests" }, "Goal 40% done: Tests"],
+    ["cron_create", { cron: "0 9 * * *", prompt: "Check it" }, "Scheduled a prompt: Check it"],
+    ["bash_input", { session_id: 1, chars: "y\n" }, "Typed into a running command: y"],
+    ["toString", {}, "toString"],
+  ])("says what Muse's %s did with %o", (tool, args, title) => {
+    expect(museToolPresentation(item({ tool, args: JSON.stringify(args) }))).toMatchObject({
+      type: "dynamic_tool",
+      toolName: tool,
+      title,
+    });
+  });
+
+  it("names a tool of Muse that failed", () => {
+    expect(
+      museToolPresentation(item({ tool: "get_goal", status: "failed", failureReason: "No goal" })),
+    ).toMatchObject({ title: "get_goal: No goal" });
+  });
+
   it("keeps the plain name of a call cut off by a lost connection", () => {
     const cut = item({ tool: "bash", status: "inProgress", visibleOutput: "half" });
     expect(museToolPresentation(cut, "failed")).toMatchObject({ title: "bash", output: "half" });

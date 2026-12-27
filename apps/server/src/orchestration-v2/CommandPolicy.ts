@@ -149,6 +149,10 @@ export function isNativeMaintenanceCommand(message: {
 export const isCompactionCommand = (message: Parameters<typeof isNativeMaintenanceCommand>[0]) =>
   isNativeMaintenanceCommand(message) && /^\/compact/iu.test(message.text.trim());
 
+/** A native /logout turn. Asked again later, it could end a sign-in made since. */
+export const isSignOutCommand = (message: Parameters<typeof isNativeMaintenanceCommand>[0]) =>
+  isNativeMaintenanceCommand(message) && !isCompactionCommand(message);
+
 /** Resolve client intent from the state serialized by the thread dispatch lock. */
 export function resolveMessageDispatchIntent(
   projection: OrchestrationV2ThreadProjection,

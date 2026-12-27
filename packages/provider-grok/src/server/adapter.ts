@@ -4,6 +4,7 @@ import {
   XAiPromptFailureText,
   isXAiTaskCompletedWakeNotification,
   isXAiWakeReportNotification,
+  xAiReplyStartsWork,
   xAiRateLimitedErrorCode,
 } from "./xaiAcpExtension.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -19,7 +20,6 @@ import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
-import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -59,12 +59,15 @@ import {
   registerXAiSessionUpdates,
   makeXAiAskUserQuestionCancelledResponse,
   makeXAiAskUserQuestionResponse,
-  makeXAiExitPlanModeCapturedResponse,
   normalizeXAiAcpToolCallState,
   registerXAiBackgroundTaskTracking,
   registerXAiMcpServerStatus,
   XAiAskUserQuestionRequest,
   XAiExitPlanModeRequest,
+  XAI_PLAN_TAKEN,
+  isXAiPlanHandIn,
+  unwrapExitPlanModeParams,
+  writesGrokPlanFile,
 } from "./xaiAcpExtension.ts";
 import { makeGrokEnvironment } from "./home.ts";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
@@ -175,7 +178,7 @@ const registerGrokAcpExtensions: NonNullable<AcpAdapterV2Flavor["registerExtensi
 
 /**
  * Grok intercepts exit_plan_mode and reverse-requests client approval. Capture
- * the plan into T3's proposed-plan card and abandon the native gate so the
+ * the plan into T3's proposed-plan card and send the native gate back so the
  * turn does not hang (#8358; mirrors the Claude ExitPlanMode pattern). Plan
  * content preference: the request payload, then the plan.md contents sniffed
  * from tool calls this turn, then the empty-state placeholder.
@@ -197,7 +200,15 @@ const registerGrokExitPlanModeExtensions = ({
           yield* captureProposedPlan({
             planMarkdown: extractXAiExitPlanMarkdown(params, fallback),
           });
-          return makeXAiExitPlanModeCapturedResponse();
+          // Grok can have gone into plan mode by itself. There it would refuse every edit of the
+          // next message, also when that one says to carry out the plan.
+          yield* runtime
+            .request("session/set_mode", {
+              sessionId: unwrapExitPlanModeParams(params).sessionId,
+              modeId: "default",
+            })
+            .pipe(Effect.timeout("5 seconds"), Effect.ignore);
+          return XAI_PLAN_TAKEN;
         }),
       ),
     { discard: true },
@@ -380,6 +391,11 @@ export function makeGrokAcpAdapterFlavor(
   options: GrokAdapterV2Options,
   homeDirectory: string,
 ): AcpAdapterV2Flavor {
+  const planPathHost = {
+    platform: options.hostPlatform,
+    environment: options.environment,
+    homeDirectory,
+  };
   return {
     driver: GROK_PROVIDER,
     runtimeHarness: "Grok",
@@ -480,9 +496,13 @@ export function makeGrokAcpAdapterFlavor(
       return created.pipe(Effect.flatMap(bindGrokSideChatRuntime));
     },
     // In its Auto mode Grok decides routine actions itself and only asks about
-    // what its classifier blocked, so every prompt it sends goes to the user.
-    permissionDisposition: (policy, request) =>
-      grokLaunchRuntimeMode(policy) === "auto" ? "ask" : acpPermissionDisposition(policy, request),
+    // what its classifier blocked, so every prompt it sends goes to the user
+    // unless Plan mode denies the edit outright.
+    permissionDisposition: (policy, request) => {
+      const base = acpPermissionDisposition(policy, request);
+      if (policy.interactionMode === "plan" && base === "deny") return "deny";
+      return grokLaunchRuntimeMode(policy) === "auto" ? "ask" : base;
+    },
     approvalOptions: grokApprovalOptions,
     promptFailure: (cause) =>
       makeProviderFailure({
@@ -509,15 +529,13 @@ export function makeGrokAcpAdapterFlavor(
     extractSubagentUpdate: extractXAiAcpSubagentUpdate,
     extractSubagentEndNotice: extractXAiAcpSubagentEndNotice,
     normalizeToolCall: normalizeXAiAcpToolCallState,
+    omitToolCall: isXAiPlanHandIn,
     todoListUpdatesAreSnapshots: true,
     // Show the plan while Grok is still writing it: plan.md writes under the
     // Grok session dir surface as the proposed-plan card before exit (#8358).
     extractProposedPlanMarkdown: (toolCall) =>
-      extractGrokPlanMarkdownFromToolCallData(toolCall.data, {
-        platform: options.hostPlatform,
-        environment: options.environment,
-        homeDirectory,
-      }),
+      extractGrokPlanMarkdownFromToolCallData(toolCall.data, planPathHost),
+    planFile: (toolCall) => (writesGrokPlanFile(toolCall, planPathHost) ? {} : undefined),
     isBackgroundCommandTool: (tool) => xAiBackgroundShellTaskId(tool) !== undefined,
     extractBackgroundTaskId: extractXAiMonitorTaskId,
     extractBackgroundToolMutation: extractXAiAcpBackgroundToolMutation,
@@ -528,6 +546,7 @@ export function makeGrokAcpAdapterFlavor(
     isPersistentBackgroundTool: isXAiPersistentMonitor,
     isProviderWakeNotification: isXAiTaskCompletedWakeNotification,
     isProviderWakeReport: isXAiWakeReportNotification,
+    replyStartsWork: xAiReplyStartsWork,
     wakeOnDetachedRequest: true,
     subagentsAskUnderOwnSession: true,
     deferFinalizeForBackgroundWork: true,
@@ -540,16 +559,12 @@ export function makeGrokAcpAdapterFlavor(
 export const makeGrokAdapterV2 = Effect.fn("makeGrokAdapterV2")(function* (
   options: GrokAdapterV2Options,
 ) {
+  const environment = yield* makeGrokEnvironment(options.settings, options.environment);
   const adapter = yield* makeAcpAdapterV2({
     instanceId: options.instanceId,
-    flavor: makeGrokAcpAdapterFlavor(
-      {
-        ...options,
-        environment: yield* makeGrokEnvironment(options.settings, options.environment),
-      },
-      yield* HostProcess.HomeDirectory,
-    ),
+    flavor: makeGrokAcpAdapterFlavor({ ...options, environment }, yield* HostProcess.HomeDirectory),
     selfInvocation: options.selfInvocation,
+    environment,
     ...(options.nativeLogging === undefined ? {} : { nativeLogging: options.nativeLogging }),
     ...(options.continuationRequests === undefined
       ? {}
@@ -617,40 +632,3 @@ export const GrokAdapterV2Driver: ProviderAdapterDriver<GrokSettings, GrokAdapte
       ),
   ),
 };
-
-const layer: Layer.Layer<
-  ProviderAdapter.ProviderAdapterV2,
-  never,
-  | Path.Path
-  | ChildProcessSpawner.ChildProcessSpawner
-  | Crypto.Crypto
-  | FileSystem.FileSystem
-  | IdAllocator.IdAllocatorV2
-  | McpProviderSessions.McpProviderSessions
-  | ProviderEventLoggers.ProviderEventLoggers
-  | ProviderHost.ProviderHost
-> = Layer.effect(
-  ProviderAdapter.ProviderAdapterV2,
-  Effect.gen(function* () {
-    const hostEnvironment = yield* HostProcess.Environment;
-    const hostPlatform = yield* HostProcess.Platform;
-    const selfInvocation = yield* resolveSelfInvocation();
-    const providerEventLoggers = yield* ProviderEventLoggers.ProviderEventLoggers;
-    const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
-    const makeNativeLogger = yield* makeAcpNativeLoggerFactory();
-    return yield* makeGrokAdapterV2({
-      instanceId: GROK_DEFAULT_INSTANCE_ID,
-      settings: DEFAULT_GROK_SETTINGS,
-      environment: hostEnvironment,
-      hostPlatform,
-      selfInvocation,
-      continuationRequests,
-      nativeLogging: (threadId) =>
-        makeNativeLogger({
-          nativeEventLogger: providerEventLoggers.native,
-          provider: GROK_PROVIDER,
-          threadId,
-        }),
-    });
-  }),
-);

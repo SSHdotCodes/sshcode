@@ -80,9 +80,9 @@ describe("V2 client presentation", () => {
   it("shows a title seeded from a chip-only message as the chip's label", () => {
     const shell = presentThreadShell(environmentId, {
       ...v2ThreadShell,
-      title: "[AI Garden Bot megathread](t3-context://v1/thread...",
+      title: "[AI Garden Log megathread](t3-context://v1/thread...",
     });
-    expect(shell.title).toBe("AI Garden Bot megathread");
+    expect(shell.title).toBe("AI Garden Log megathread");
     expect(presentThreadShell(environmentId, v2ThreadShell).title).toBe(v2ThreadShell.title);
   });
 

@@ -54,7 +54,7 @@ function setUp() {
       (error: Error) => error.message,
     );
   const library = NodePath.join(homeDir, ".agents", "skills");
-  return { root, homeDir, stateDir, library, write, commit, run };
+  return { root, homeDir, stateDir, library, write, git, commit, run };
 }
 
 describe("skill collections", () => {
@@ -192,6 +192,40 @@ describe("skill collections", () => {
         "/tmp/x",
       ),
     ).toContain("--branch");
+  });
+
+  it("adds a skill from a GitHub link to one commit, and keeps it there", async () => {
+    const { root, library, write, commit, git, run } = setUp();
+    write("repo/skills/pdf", "pdf", "First");
+    commit("repo");
+    const first = git("repo", "rev-parse", "HEAD").toString().trim();
+    write("repo/skills/pdf", "pdf", "Second");
+    commit("repo");
+    // A Git for which this address is the folder above.
+    const real = NodeChildProcess.execFileSync("sh", ["-c", "command -v git"]).toString().trim();
+    const program = NodePath.join(root, "bin", "git");
+    NodeFS.mkdirSync(NodePath.dirname(program));
+    NodeFS.writeFileSync(
+      program,
+      `#!/bin/sh\nexec '${real}' -c protocol.file.allow=always -c 'url.file://${root}/repo.insteadOf=https://github.com/acme/skills' "$@"\n`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv("PATH", `${NodePath.dirname(program)}${NodePath.delimiter}${process.env.PATH}`);
+    try {
+      const link = (commitId: string) =>
+        `https://github.com/acme/skills/blob/${commitId}/skills/pdf/SKILL.md`;
+      const description = () =>
+        NodeFS.readFileSync(NodePath.join(library, "pdf", "SKILL.md"), "utf8");
+      expect(await run({ type: "addGit", url: link("0".repeat(39) + "1") })).toBe(
+        "That repository no longer has that commit.",
+      );
+      expect(await run({ type: "addGit", url: link(first) })).toEqual(["pdf"]);
+      expect(description()).toContain("First");
+      expect(await run({ type: "update", name: "pdf" })).toEqual(["pdf"]);
+      expect(description()).toContain("First");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("keeps what is known of the skills while their file can't be opened", async () => {

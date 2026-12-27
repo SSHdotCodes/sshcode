@@ -572,6 +572,8 @@ describe("v2 thread shell lists", () => {
     show({ pendingRuntimeRequest: null });
     const release = [row, other].map((atom) => registry.mount(atom));
     release.push(registry.mount(inputs), registry.mount(list));
+    const alerts = threads.subagentAlertSourcesAtom(environmentId);
+    release.push(registry.mount(alerts));
     expect(registry.get(row)?.pendingSubagentRequest).toBeNull();
 
     show({
@@ -591,6 +593,23 @@ describe("v2 thread shell lists", () => {
       [remoteEnvironmentId, "Runs elsewhere"],
     ]);
 
+    const next = RuntimeRequestId.make("next-approval");
+    const remote = snapshotAtom(remoteEnvironmentId);
+    registry.set(
+      remote,
+      applyShellStreamEvent(registry.get(remote)!, {
+        kind: "thread.updated",
+        location: "active",
+        sequence: 1,
+        thread: {
+          ...away,
+          pendingRuntimeRequest: { id: next, kind: "permission", createdAt: v2Now },
+        },
+      }),
+    );
+    expect(registry.get(inputs)[0]?.source.pendingRuntimeRequest?.id).toBe(next);
+    expect(registry.get(alerts).get(lead.id)?.source.pendingRuntimeRequest?.id).toBe(next);
+
     // Its lead answers a plain question; the user gives a key.
     show({
       pendingRuntimeRequest: {
@@ -601,6 +620,7 @@ describe("v2 thread shell lists", () => {
     });
     expect(registry.get(row)?.pendingSubagentRequest).toBeNull();
     expect(registry.get(inputs)).toEqual([]);
+    expect(registry.get(alerts).size).toBe(0);
     show({
       pendingRuntimeRequest: {
         id: RuntimeRequestId.make(`${SECRET_REQUEST_TURN_ITEM_ID_PREFIX}key`),

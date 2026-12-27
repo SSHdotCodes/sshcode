@@ -51,7 +51,8 @@ const selectHeavySlots = (settings: UnifiedSettings) => settings.heavySlots;
  * The page opens locked so a stray click can't change every agent; Unlock lasts until you leave.
  */
 export function AgentsSettings() {
-  const { environment } = useSettingsScope();
+  const { environment, scope } = useSettingsScope();
+  const projectSelected = scope.kind === "project" || scope.kind === "checkout";
   const levels = agentBehaviorLevels(useScopedSettings(selectAgentBehavior));
   const heavySlots = useScopedSettings(selectHeavySlots);
   // Left alone, each computer uses a number that fits it.
@@ -75,7 +76,7 @@ export function AgentsSettings() {
   const changed = AGENT_BEHAVIOR_SLIDERS.some(
     (slider) => levels[slider.key] !== DEFAULT_AGENT_BEHAVIOR[slider.key],
   );
-  const locked = !unlocked || !canWrite;
+  const locked = !unlocked || !canWrite || projectSelected;
   const endNudge = () => {
     if (nudgeTimer.current !== null) clearTimeout(nudgeTimer.current);
     nudgeTimer.current = null;
@@ -103,15 +104,18 @@ export function AgentsSettings() {
             >
               {!canWrite
                 ? "Only the owner of this computer can change these."
-                : locked
-                  ? "Locked so a stray click can't change anything."
-                  : "Unlocked. Changes save right away and lock again when you leave this page."}
+                : projectSelected
+                  ? "Choose All projects to change these settings."
+                  : locked
+                    ? "Locked so a stray click can't change anything."
+                    : "Unlocked. Changes save right away and lock again when you leave this page."}
             </p>
             {canWrite ? (
               <Button
                 variant="outline"
                 size="xs"
                 aria-label={locked ? "Unlock agent settings" : "Lock agent settings"}
+                disabled={projectSelected}
                 attention={nudged}
                 // Same width locked and unlocked, so it doesn't shift when toggled.
                 className="min-w-[4.75rem] shrink-0"

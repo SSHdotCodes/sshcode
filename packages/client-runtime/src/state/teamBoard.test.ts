@@ -266,6 +266,29 @@ describe("team board view", () => {
     }),
   );
 
+  it.effect("tells about its members only when the board shows them differently", () =>
+    Effect.gen(function* () {
+      const { view, registry, setSubagents } = yield* harness();
+      const heard: Array<string> = [];
+      setSubagents(team);
+      const stop = registry.subscribe(view.membersAtom(ref), (members) => {
+        heard.push(members.map(({ title, status }) => `${title} ${status}`).join(", "));
+      });
+      try {
+        expect(registry.get(view.membersAtom(ref))).toEqual(team);
+        expect(heard.splice(0)).toEqual(["Sol running, Neon running, Opus running"]);
+        const working = (progress: string) => ({ ...task(sol, "Sol"), progress });
+        setSubagents([working("Reading"), ...team.slice(1)]);
+        setSubagents([working("Testing"), ...team.slice(1)]);
+        expect(heard).toEqual([]);
+        setSubagents([task(sol, "Sol", { status: "completed" }), ...team.slice(1)]);
+        expect(heard).toEqual(["Sol completed, Neon running, Opus running"]);
+      } finally {
+        stop();
+      }
+    }),
+  );
+
   it.effect("asks for a board somebody opens, also when the chat no longer lists its team", () =>
     Effect.gen(function* () {
       const { view, registry, calls, until } = yield* harness();

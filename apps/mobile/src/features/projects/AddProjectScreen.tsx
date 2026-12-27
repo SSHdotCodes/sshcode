@@ -78,6 +78,7 @@ import { SourceControlIcon } from "../../components/SourceControlIcon";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { ThemedSwitch } from "../../components/ThemedSwitch";
 import { uuidv4 } from "../../lib/uuid";
+import { sendOnceWithinMinutes } from "../../state/sendOnce";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useAtomQueryRunner } from "../../state/use-atom-query-runner";
 import {
@@ -1083,10 +1084,12 @@ export function AddProjectNewScreen(props: { readonly environmentId?: string | s
     setError(null);
     setIsSubmitting(true);
     try {
-      const result = await createNew({
-        environmentId: environment.environmentId,
-        input: { name: trimmedName },
-      });
+      const { environmentId } = environment;
+      const result = await sendOnceWithinMinutes(
+        ["new project", environmentId, trimmedName],
+        (clientRequestId) =>
+          createNew({ environmentId, input: { name: trimmedName, clientRequestId } }),
+      );
       if (AsyncResult.isFailure(result)) {
         setError(errorMessage(Cause.squash(result.cause)));
         return;

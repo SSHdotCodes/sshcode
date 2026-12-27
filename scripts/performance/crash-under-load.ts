@@ -113,7 +113,9 @@ function compare(dbPath: string, checkDir: string, after: number, heard: Heard) 
       const row = (type === "message.updated" ? message : item).get(id) as
         | { payload_json: string }
         | undefined;
-      if (row?.payload_json !== payload) problems.push(`row of ${id} is not its last event`);
+      // A row that grows keeps spare spaces at its end.
+      if (row?.payload_json.trimEnd() !== payload)
+        problems.push(`row of ${id} is not its last event`);
     }
     const [read] = all<{ last_sequence: number }>(
       `SELECT last_sequence FROM orchestration_v2_projection_metadata

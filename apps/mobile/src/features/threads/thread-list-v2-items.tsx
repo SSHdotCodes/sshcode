@@ -790,11 +790,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   }, [privacy, onRenameThread, thread]);
   const canOperateThread = useEnvironmentScope(thread.environmentId, AuthOrchestrationOperateScope);
   const changeReadState = useThreadReadAction();
-  const lastVisitedAt = thread.lastVisitedAt;
-  const readMenuAction = useMemo(
-    () => threadReadMenuAction({ lastVisitedAt }, isUnread),
-    [isUnread, lastVisitedAt],
-  );
+  const readMenuAction = useMemo(() => threadReadMenuAction(thread, isUnread), [isUnread, thread]);
   const handleRegenerateTitle = useCallback(
     () => onRegenerateThreadTitle(thread),
     [onRegenerateThreadTitle, thread],

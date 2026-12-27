@@ -297,6 +297,19 @@ describe("orchestrator MCP contracts", () => {
     expect(() => decodeThreadListInput({ limit: 0 })).toThrow();
   });
 
+  it("takes an empty target.models list some models fill in, and rejects oversized ones", () => {
+    expect(
+      decodeDelegateTaskInput({ task: "Work", target: { models: ["opus 5.6"] } }).target?.models,
+    ).toEqual(["opus 5.6"]);
+    expect(
+      decodeDelegateTaskInput({ task: "Work", target: { model: "opus", models: [] } }).target
+        ?.model,
+    ).toBe("opus");
+    expect(() =>
+      decodeDelegateTaskInput({ task: "Work", target: { models: ["a".repeat(201)] } }),
+    ).toThrow();
+  });
+
   it("decodes project-scoped thread orchestration requests", () => {
     expect(
       decodeThreadListInput({

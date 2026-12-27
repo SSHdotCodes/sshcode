@@ -20,7 +20,8 @@ import {
   type ServerConfigIssue,
 } from "@t3tools/contracts";
 import * as Array from "effect/Array";
-import * as Cache from "effect/Cache";
+import * as Equal from "effect/Equal";
+import * as Option from "effect/Option";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -314,7 +315,6 @@ const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const upsertSemaphore = yield* Semaphore.make(1);
-  const resolvedConfigCacheKey = "resolved" as const;
   const changesPubSub = yield* PubSub.unbounded<KeybindingsChangeEvent>();
   const startedRef = yield* Ref.make(false);
   const startedDeferred = yield* Deferred.make<void, KeybindingsConfigError>();
@@ -506,25 +506,31 @@ const make = Effect.gen(function* () {
     })),
   );
 
-  // A failed read is not kept: the next read retries instead of replaying the failure.
-  const resolvedConfigCache = yield* Cache.makeWith<
-    typeof resolvedConfigCacheKey,
-    KeybindingsConfigState,
-    KeybindingsConfigError
-  >(() => loadConfigStateFromDisk, {
-    capacity: 1,
-    timeToLive: (exit) => (Exit.isSuccess(exit) ? Duration.infinity : Duration.zero),
-  });
-
-  const loadConfigStateFromCacheOrDisk = Cache.get(resolvedConfigCache, resolvedConfigCacheKey);
-
-  const revalidateAndEmit = upsertSemaphore.withPermits(1)(
-    Effect.gen(function* () {
-      yield* Cache.invalidate(resolvedConfigCache, resolvedConfigCacheKey);
-      const configState = yield* loadConfigStateFromCacheOrDisk;
-      yield* emitChange(configState);
-    }),
+  // Read the stamp before the file. A replacement during the read then stays visible to the
+  // next check, even if no report comes. A failed read never advances the stamp.
+  const fileStamp = fs.stat(keybindingsConfigPath).pipe(
+    Effect.map(({ dev, ino, size, mtime }) =>
+      [dev, Option.getOrNull(ino), size, Option.getOrNull(mtime)?.getTime()].join(":"),
+    ),
+    Effect.orElseSucceed(() => null),
   );
+  let cached: KeybindingsConfigState | undefined;
+  let lastStamp: string | null = null;
+  const readConfig = (reported: boolean) =>
+    upsertSemaphore.withPermits(1)(
+      Effect.gen(function* () {
+        const stamp = yield* fileStamp;
+        if (!reported && cached && stamp !== null && stamp === lastStamp) return cached;
+        const previous = cached;
+        const next = yield* loadConfigStateFromDisk;
+        lastStamp = stamp;
+        cached = next;
+        if (previous && !Equal.equals(previous, next)) yield* emitChange(next);
+        return next;
+      }),
+    );
+
+  const loadConfigState = readConfig(false);
 
   const syncDefaultKeybindingsOnStartup = upsertSemaphore.withPermits(1)(
     Effect.gen(function* () {
@@ -541,7 +547,7 @@ const make = Effect.gen(function* () {
             ...LATE_DEFAULT_KEYBINDINGS.map((late) => late.id),
           ]);
         }
-        yield* Cache.invalidate(resolvedConfigCache, resolvedConfigCacheKey);
+        cached = undefined;
         return;
       }
 
@@ -554,7 +560,7 @@ const make = Effect.gen(function* () {
             issues: runtimeConfig.issues,
           },
         );
-        yield* Cache.invalidate(resolvedConfigCache, resolvedConfigCacheKey);
+        cached = undefined;
         return;
       }
       const customConfig = runtimeConfig.keybindings;
@@ -643,7 +649,7 @@ const make = Effect.gen(function* () {
           ...settledLateDefaults.map((late) => late.id),
         ]);
       }
-      yield* Cache.invalidate(resolvedConfigCache, resolvedConfigCacheKey);
+      cached = undefined;
     }),
   );
 
@@ -664,7 +670,7 @@ const make = Effect.gen(function* () {
       ),
     );
 
-    const revalidateAndEmitSafely = revalidateAndEmit.pipe(Effect.ignoreCause({ log: true }));
+    const revalidateAndEmitSafely = readConfig(true).pipe(Effect.ignoreCause({ log: true }));
 
     // Debounce watch events so the file is fully written before we read it.
     // Editors emit multiple events per save (truncate, write, rename) and
@@ -697,8 +703,7 @@ const make = Effect.gen(function* () {
     const startup = Effect.gen(function* () {
       yield* startWatcher;
       yield* syncDefaultKeybindingsOnStartup;
-      yield* Cache.invalidate(resolvedConfigCache, resolvedConfigCacheKey);
-      yield* loadConfigStateFromCacheOrDisk;
+      yield* loadConfigState;
     });
 
     const startupExit = yield* Effect.exit(startup);
@@ -714,8 +719,8 @@ const make = Effect.gen(function* () {
     start,
     ready: Deferred.await(startedDeferred),
     syncDefaultKeybindingsOnStartup,
-    loadConfigState: loadConfigStateFromCacheOrDisk,
-    getSnapshot: loadConfigStateFromCacheOrDisk,
+    loadConfigState,
+    getSnapshot: loadConfigState,
     get streamChanges() {
       return Stream.fromPubSub(changesPubSub);
     },
@@ -728,6 +733,23 @@ const make = Effect.gen(function* () {
           const customConfig = yield* loadWritableCustomKeybindingsConfig();
           const rule = keybindingRuleFromUpsertInput(input);
           const replaceTarget = replaceTargetFromUpsertInput(input);
+          if (replaceTarget) {
+            // A command without custom bindings still shows its defaults in Settings.
+            const bindings = customConfig.some((entry) => entry.command === replaceTarget.command)
+              ? customConfig
+              : DEFAULT_KEYBINDINGS;
+            if (!bindings.some((entry) => isSameKeybindingRule(entry, replaceTarget))) {
+              // A retry after a lost answer must not move this shortcut ahead of a newer one.
+              if (customConfig.some((entry) => isSameKeybindingRule(entry, rule))) {
+                return mergeWithDefaultKeybindings(compileResolvedKeybindingsConfig(customConfig));
+              }
+              return yield* new KeybindingsConfigError({
+                configPath: keybindingsConfigPath,
+                detail:
+                  "This shortcut changed in another window. Check the current shortcut and try again.",
+              });
+            }
+          }
           const nextConfig = [
             ...customConfig.filter((entry) => {
               if (replaceTarget) {
@@ -753,14 +775,9 @@ const make = Effect.gen(function* () {
           const nextResolved = mergeWithDefaultKeybindings(
             compileResolvedKeybindingsConfig(cappedConfig),
           );
-          yield* Cache.set(resolvedConfigCache, resolvedConfigCacheKey, {
-            keybindings: nextResolved,
-            issues: [],
-          });
-          yield* emitChange({
-            keybindings: nextResolved,
-            issues: [],
-          });
+          lastStamp = null;
+          cached = { keybindings: nextResolved, issues: [] };
+          yield* emitChange(cached);
           return nextResolved;
         }),
       ),
@@ -774,14 +791,9 @@ const make = Effect.gen(function* () {
           const nextResolved = mergeWithDefaultKeybindings(
             compileResolvedKeybindingsConfig(nextConfig),
           );
-          yield* Cache.set(resolvedConfigCache, resolvedConfigCacheKey, {
-            keybindings: nextResolved,
-            issues: [],
-          });
-          yield* emitChange({
-            keybindings: nextResolved,
-            issues: [],
-          });
+          lastStamp = null;
+          cached = { keybindings: nextResolved, issues: [] };
+          yield* emitChange(cached);
           return nextResolved;
         }),
       ),

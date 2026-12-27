@@ -1,6 +1,5 @@
 import { AGENT_EFFORT_GUIDANCE } from "./agentEffort.ts";
 import { routerActive } from "@t3tools/provider-core/server/orchestrationInstructions";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import { readT3McpDispatch, T3_MCP_DISPATCH_TOOL } from "@t3tools/shared/t3McpToolPresentation";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

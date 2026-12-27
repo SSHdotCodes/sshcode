@@ -18,7 +18,6 @@ import {
 } from "@t3tools/provider-core/server/usage";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
-import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
@@ -27,8 +26,6 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 /** Rows per statement: each row's JSON is parsed, so pages stay small and yield between them. */
 const PAGE_ROWS = 256;
-/** While Devin is writing, a re-read waits this long unless the caller asks to wait for fresh data. */
-const REFRESH_INTERVAL_MS = 60_000;
 
 const PAGE_QUERY = `SELECT row_id, session_id, node_id, created_at,
   json_extract(chat_message, '$.metadata.generation_model') AS model,
@@ -38,7 +35,7 @@ const PAGE_QUERY = `SELECT row_id, session_id, node_id, created_at,
   json_extract(chat_message, '$.metadata.metrics.cache_creation_tokens') AS cache_creation_tokens,
   json_extract(chat_message, '$.metadata.metrics.reasoning_tokens') AS reasoning_tokens
 FROM message_nodes
-WHERE row_id > ? AND created_at >= ?
+WHERE row_id > ? AND row_id <= ? AND created_at >= ?
 ORDER BY row_id
 LIMIT ?`;
 
@@ -93,11 +90,17 @@ interface DevinCursor {
   readonly sessionId: string;
   readonly nodeId: string;
   readonly createdAt: number;
+  readonly precedingRows: number;
+  readonly precedingRecords: number;
 }
 
-const ANCHOR_QUERY = `SELECT session_id, node_id, created_at FROM message_nodes WHERE row_id = ?`;
+// SQLite can count a whole table without visiting every row. Subtract just the new tail.
+const ANCHOR_QUERY = `SELECT session_id, node_id, created_at,
+  (SELECT COUNT(*) FROM message_nodes) -
+  (SELECT COUNT(*) FROM message_nodes WHERE row_id >= ?) AS preceding
+  FROM message_nodes WHERE row_id = ?`;
 
-/** Reads replies since `sinceMs` (or after `resumeFrom` when its anchor row still matches). */
+/** Reads replies since `sinceMs` (replaying the last row on an append). */
 export const readDevinUsage = Effect.fn("readDevinUsage")(function* (
   database: string,
   sinceMs: number,
@@ -111,33 +114,43 @@ export const readDevinUsage = Effect.fn("readDevinUsage")(function* (
     );
     if (tables.length === 0)
       return { records: [] as UsageRecord[], cursor: null as DevinCursor | null };
+    // Stop at the last row visible when we started, even while a writer keeps going.
+    const [end] = yield* sql.unsafe<{ last: number | null }>(
+      "SELECT MAX(row_id) AS last FROM message_nodes",
+    );
+    const through = end?.last ?? -1;
     const sinceSeconds = Math.floor(sinceMs / 1000);
+    let precedingRows = 0;
     let after = -1;
     let records: UsageRecord[] = [];
     let cursor: DevinCursor | null = null;
-    if (resumeFrom !== undefined && sinceSeconds <= 0) {
+    if (resumeFrom !== undefined && sinceSeconds <= 0 && through > resumeFrom.cursor.rowId) {
       const anchor = yield* sql
         .unsafe<{
           readonly session_id: unknown;
           readonly node_id: unknown;
           readonly created_at: unknown;
-        }>(ANCHOR_QUERY, [resumeFrom.cursor.rowId])
+          readonly preceding: number;
+        }>(ANCHOR_QUERY, [resumeFrom.cursor.rowId, resumeFrom.cursor.rowId])
         .pipe(Effect.withTracerEnabled(false));
       const row = anchor[0];
       if (
         row !== undefined &&
+        row.preceding === resumeFrom.cursor.precedingRows &&
         row.session_id === resumeFrom.cursor.sessionId &&
         String(row.node_id) === resumeFrom.cursor.nodeId &&
         row.created_at === resumeFrom.cursor.createdAt
       ) {
-        after = resumeFrom.cursor.rowId;
-        records = [...resumeFrom.records];
-        cursor = resumeFrom.cursor;
+        // A deleted chat can leave the last row intact. Check the prefix length
+        // too, and read the last reply again in case its metrics just landed.
+        precedingRows = row.preceding;
+        after = resumeFrom.cursor.rowId - 1;
+        records = resumeFrom.records.slice(0, resumeFrom.cursor.precedingRecords);
       }
     }
-    while (true) {
+    while (after < through) {
       const rows = yield* sql
-        .unsafe<DevinUsageRow>(PAGE_QUERY, [after, sinceSeconds, PAGE_ROWS])
+        .unsafe<DevinUsageRow>(PAGE_QUERY, [after, through, sinceSeconds, PAGE_ROWS])
         .pipe(Effect.withTracerEnabled(false));
       for (const row of rows) {
         if (
@@ -150,8 +163,11 @@ export const readDevinUsage = Effect.fn("readDevinUsage")(function* (
             sessionId: row.session_id,
             nodeId: String(row.node_id),
             createdAt: row.created_at,
+            precedingRows,
+            precedingRecords: records.length,
           };
         }
+        precedingRows++;
         const record = devinUsageRecord(row);
         if (record !== null) records.push(record);
       }
@@ -173,7 +189,7 @@ const MAX_DEVIN_CACHE_ENTRIES = 16;
 
 interface CachedRead {
   readonly fingerprint: string;
-  readonly readAtMs: number;
+  readonly identity: string;
   readonly minTimestampMs: number;
   readonly records: readonly UsageRecord[];
   readonly cursor: DevinCursor | null;
@@ -200,7 +216,8 @@ const statIdentity = (file: string) =>
   Effect.tryPromise(async () => {
     const stat = await NodeFSP.lstat(file, { bigint: true });
     if (!stat.isFile()) return null;
-    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    const identity = `${stat.dev}:${stat.ino}`;
+    return { identity, stamp: `${identity}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` };
   }).pipe(Effect.orElseSucceed(() => null));
 
 const fingerprintOf = (database: string) =>
@@ -209,7 +226,12 @@ const fingerprintOf = (database: string) =>
     { concurrency: 3 },
   ).pipe(
     Effect.map(([main, wal, journal]) =>
-      main === null ? null : `${main}/${wal ?? "-"}/${journal ?? "-"}`,
+      main === null
+        ? null
+        : {
+            identity: main.identity,
+            stamp: `${main.stamp}/${wal?.stamp ?? "-"}/${journal?.stamp ?? "-"}`,
+          },
     ),
   );
 
@@ -226,10 +248,7 @@ const devinDatabase = Effect.fn("devinDatabase")(function* (environment: NodeJS.
 
 export const makeDevinUsageReader = (): ProviderUsageReader<AcpRegistrySettings, Path.Path> => {
   const cache = new Map<string, CachedRead>();
-  const inFlight = new Map<
-    string,
-    Deferred.Deferred<Result.Result<readonly UsageRecord[], unknown>>
-  >();
+  const inFlight = new Map<string, Deferred.Deferred<Result.Result<CachedRead, unknown>>>();
   const remember = (database: string, entry: CachedRead) => {
     cache.delete(database);
     cache.set(database, entry);
@@ -239,37 +258,38 @@ export const makeDevinUsageReader = (): ProviderUsageReader<AcpRegistrySettings,
       cache.delete(oldest);
     }
   };
-  const refreshDatabase = (database: string, fingerprint: string) =>
+  const refreshDatabase = (database: string, fingerprint: { identity: string; stamp: string }) =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
-        const existing = inFlight.get(database);
+        const key = database + "\0" + fingerprint.identity;
+        const existing = inFlight.get(key);
         if (existing !== undefined) return yield* restore(Deferred.await(existing));
-        const deferred = Deferred.makeUnsafe<Result.Result<readonly UsageRecord[], unknown>>();
-        inFlight.set(database, deferred);
+        const deferred = Deferred.makeUnsafe<Result.Result<CachedRead, unknown>>();
+        inFlight.set(key, deferred);
         yield* Effect.gen(function* () {
           const previous = cache.get(database);
           const resumeFrom =
-            previous?.cursor != null
+            previous?.cursor != null && previous.identity === fingerprint.identity
               ? { cursor: previous.cursor, records: previous.records }
               : undefined;
           const read = yield* readDevinUsage(database, 0, resumeFrom).pipe(Effect.result);
           if (Result.isSuccess(read)) {
             const after = yield* fingerprintOf(database);
-            const now = yield* Clock.currentTimeMillis;
-            remember(database, {
-              fingerprint: after ?? fingerprint,
-              readAtMs: now,
+            const entry = {
+              ...read.success,
+              identity: fingerprint.identity,
+              fingerprint: fingerprint.stamp,
               minTimestampMs: minTimestampOf(read.success.records),
-              records: read.success.records,
-              cursor: read.success.cursor,
-            });
-            return Result.succeed(read.success.records);
+            };
+            // A commit between the SELECT and stat must not mark earlier rows current.
+            if (after?.stamp === fingerprint.stamp) remember(database, entry);
+            return Result.succeed(entry);
           }
           return Result.fail(read.failure);
         }).pipe(
           Effect.onExit((exit) =>
             Effect.suspend(() => {
-              inFlight.delete(database);
+              inFlight.delete(key);
               return Deferred.done(deferred, exit);
             }),
           ),
@@ -283,6 +303,7 @@ export const makeDevinUsageReader = (): ProviderUsageReader<AcpRegistrySettings,
     provider: "devin",
     scan: Effect.fn("devinUsageReader.scan")(function* ({
       instances,
+      filterInstanceIds,
       windowStartMs,
       awaitRefresh,
       settings,
@@ -297,15 +318,16 @@ export const makeDevinUsageReader = (): ProviderUsageReader<AcpRegistrySettings,
           settings.providerInstances?.[instance.instanceId]?.displayName?.trim() || "Devin";
         if (seen.has(database)) continue;
         seen.add(database);
+        if (filterInstanceIds && !filterInstanceIds.has(instance.instanceId)) continue;
         const fingerprint = yield* fingerprintOf(database);
         if (fingerprint === null) {
           cache.delete(database);
           scans.push({ dir, instanceId: instance.instanceId, displayName, files: null });
           continue;
         }
-        const now = yield* Clock.currentTimeMillis;
-        const cached = cache.get(database);
-        if (cached !== undefined && cached.fingerprint === fingerprint) {
+        const previous = cache.get(database);
+        const cached = previous?.identity === fingerprint.identity ? previous : undefined;
+        if (cached !== undefined && cached.fingerprint === fingerprint.stamp) {
           scans.push({
             dir,
             instanceId: instance.instanceId,
@@ -320,33 +342,22 @@ export const makeDevinUsageReader = (): ProviderUsageReader<AcpRegistrySettings,
           continue;
         }
         if (!awaitRefresh) {
-          if (cached !== undefined) {
-            const stale = now - cached.readAtMs >= REFRESH_INTERVAL_MS;
-            if (stale) {
-              yield* refreshDatabase(database, fingerprint).pipe(Effect.asVoid, Effect.forkDetach);
-            }
-            scans.push({
-              dir,
-              instanceId: instance.instanceId,
-              displayName,
-              ...(stale ? { refreshing: true as const } : {}),
-              files: [
-                {
-                  path: database,
-                  records: recordsSince(cached.records, cached.minTimestampMs, windowStartMs),
-                },
-              ],
-            });
-          } else {
-            yield* refreshDatabase(database, fingerprint).pipe(Effect.asVoid, Effect.forkDetach);
-            scans.push({
-              dir,
-              instanceId: instance.instanceId,
-              displayName,
-              refreshing: true as const,
-              files: [],
-            });
-          }
+          yield* refreshDatabase(database, fingerprint).pipe(Effect.asVoid, Effect.forkDetach);
+          scans.push({
+            dir,
+            instanceId: instance.instanceId,
+            displayName,
+            refreshing: true as const,
+            files:
+              cached === undefined
+                ? []
+                : [
+                    {
+                      path: database,
+                      records: recordsSince(cached.records, cached.minTimestampMs, windowStartMs),
+                    },
+                  ],
+          });
           continue;
         }
         const read = yield* refreshDatabase(database, fingerprint);
@@ -377,8 +388,8 @@ export const makeDevinUsageReader = (): ProviderUsageReader<AcpRegistrySettings,
             {
               path: database,
               records: recordsSince(
-                read.success,
-                cache.get(database)?.minTimestampMs ?? minTimestampOf(read.success),
+                read.success.records,
+                read.success.minTimestampMs,
                 windowStartMs,
               ),
             },

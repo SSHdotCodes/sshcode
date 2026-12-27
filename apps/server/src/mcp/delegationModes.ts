@@ -48,7 +48,7 @@ export function resolveRuntimeMode(
     return Effect.fail(
       failure(
         "runtime_mode_escalation_denied",
-        `Child runtime mode ${resolved} is broader than parent mode ${parentMode}.`,
+        `Child runtime mode ${resolved} is broader than parent mode ${parentMode}. Omit it to inherit.`,
       ),
     );
   }
@@ -81,7 +81,7 @@ export function resolveInteractionMode(
     ? Effect.fail(
         failure(
           "interaction_mode_escalation_denied",
-          `Child interaction mode ${resolved} is broader than parent mode ${parentMode}.`,
+          `Child interaction mode ${resolved} is broader than parent mode ${parentMode}. Omit it to inherit.`,
         ),
       )
     : Effect.succeed(resolved);

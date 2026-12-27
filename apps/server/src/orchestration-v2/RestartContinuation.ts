@@ -233,6 +233,8 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
     readonly threadId: ThreadId;
     readonly sourceRunId: RunId;
     readonly accountMove?: AccountMoveRequest | undefined;
+    /** A newer turn was cut too, before or after it began, and is about to go on itself. */
+    readonly overtaken?: boolean;
   }) {
     const settings = yield* ServerSettings.ServerSettingsService;
     const currentSettings = yield* settings.getSettings;
@@ -270,7 +272,11 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       return;
     // A newer turn takes precedence. Cancelling an unstarted queue entry does not.
     const latest = latestExecutedRun(projection.runs);
-    if (latest !== null && latest.id !== source.id && runRanAfter(latest, source)) return;
+    if (
+      input.overtaken === true ||
+      (latest !== null && latest.id !== source.id && runRanAfter(latest, source))
+    )
+      return;
     if (
       input.accountMove === undefined &&
       projection.thread.providerInstanceId !== source.providerInstanceId
@@ -354,7 +360,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         reason: continues ? "limit" : "setting",
         at: yield* DateTime.now,
       });
-      return;
+      return continues ? ("limit" as const) : undefined;
     }
     const startsOver = restartStartsOver(
       source,
@@ -372,6 +378,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       };
       readonly summary: string;
       readonly prepare: boolean;
+      readonly carriesRequestOfRunId?: RunId | undefined;
     };
     if (startsOver) {
       // Nothing reached the provider: send the original message again, after
@@ -391,6 +398,12 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         text: sourceMessage.text,
         context: sourceMessage.context,
         attachments: sourceMessage.attachments,
+        // Resume's own words only say to go on, so the request comes back as history.
+        carriesRequestOfRunId:
+          source.promptRecoveryOfRunId !== undefined &&
+          source.providerRetryContinuationOfRunId === undefined
+            ? undefined
+            : source.carriesRequestOfRunId,
         summary: "SSHCode restarted and started this again",
         prepare:
           source.workspacePreparation !== undefined &&
@@ -436,6 +449,9 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         threadId: input.threadId,
         messageId,
         ...(continuation.midTurnReplay ? { midTurnReplay: continuation.midTurnReplay } : {}),
+        ...(continuation.carriesRequestOfRunId === undefined
+          ? {}
+          : { carriesRequestOfRunId: continuation.carriesRequestOfRunId }),
         text: continuation.text,
         ...(continuation.context === undefined ? {} : { context: continuation.context }),
         // Shown as a work log row; the prompt the agent got is its detail.
@@ -482,11 +498,16 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
   // result. Once a continuation run exists this is a no-op; that run settles it.
   (effect, input) =>
     effect.pipe(
-      Effect.tap(
-        Effect.gen(function* () {
-          const threads = yield* ThreadManagementService.ThreadManagementService;
-          yield* threads.recoverDelegatedTask(input.threadId, input.sourceRunId, "restart");
-        }),
+      Effect.flatMap((result) =>
+        ThreadManagementService.ThreadManagementService.use((threads) =>
+          threads
+            .recoverDelegatedTask(
+              input.threadId,
+              input.sourceRunId,
+              result === "limit" ? "limit" : "restart",
+            )
+            .pipe(Effect.as(result === "limit" ? undefined : result)),
+        ),
       ),
     ),
 );

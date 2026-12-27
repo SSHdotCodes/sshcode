@@ -205,9 +205,10 @@ const beforeRewindRef = Effect.fnUntraced(function* (cwd: string) {
     .digest("SHA-256", new TextEncoder().encode(folder))
     .pipe(Effect.orDie);
   const name = folder.replace(/^.*[\\/]/, "").replace(/[^A-Za-z0-9_-]+/g, "-");
-  return CheckpointRef.make(
-    `${BEFORE_REWIND_REFS_PREFIX}/${name}-${Hex.encode(digest).slice(0, 8)}`,
-  );
+  const suffix = `-${Hex.encode(digest).slice(0, 8)}`;
+  // The ASCII filename must fit in 255 bytes even while Git holds its lock.
+  const label = name.slice(0, 255 - suffix.length - ".lock".length);
+  return CheckpointRef.make(`${BEFORE_REWIND_REFS_PREFIX}/${label}${suffix}`);
 });
 
 function checkpointIdForScopeOrdinal(

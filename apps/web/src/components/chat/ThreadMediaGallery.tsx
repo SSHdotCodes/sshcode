@@ -8,6 +8,7 @@ import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { FilmIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { cancelDetachedImage } from "../media/cancelDetachedImage";
+import { MediaActions } from "../media/MediaActions";
 import { mediaDownloadRef } from "../media/releaseDetachedMedia";
 import { useDesktopMedia } from "../media/useDesktopMedia";
 import { useAssetUrlState } from "../../assets/assetUrls";
@@ -72,72 +73,77 @@ function Tile(props: { item: ThreadMediaItem; environmentId: EnvironmentId; onOp
         : null;
   const { url: src, error: loadError } = useEnvironmentObjectUrl(source);
   return (
-    <button
-      ref={ref}
-      type="button"
-      onClick={props.onOpen}
-      draggable={desktop.enabled}
-      onDragStart={desktop.onDragStart}
-      onMouseEnter={() => {
-        if (desktop.enabled) void desktop.prepare();
-      }}
-      onFocus={() => {
-        if (desktop.enabled) void desktop.prepare();
-      }}
-      onMouseLeave={desktop.cancelPreparation}
-      onBlur={desktop.cancelPreparation}
-      onKeyDown={desktop.onKeyDown}
-      aria-label={
-        desktop.enabled
-          ? `Open ${props.item.name}; drag out or press Space for Quick Look`
-          : `Open ${props.item.name}`
-      }
-      className="relative aspect-square overflow-hidden rounded-lg bg-muted focus-visible:outline-2 focus-visible:outline-ring"
-    >
-      {src && !props.item.unavailable && !failed ? (
-        props.item.kind === "video" ? (
-          <video
-            ref={mediaDownloadRef}
-            src={src}
-            muted
-            playsInline
-            preload="metadata"
-            onError={() => setFailed(true)}
-            className="size-full object-cover"
+    <MediaActions source={actionSource}>
+      <button
+        ref={ref}
+        type="button"
+        onClick={props.onOpen}
+        draggable={desktop.enabled}
+        onDragStart={desktop.onDragStart}
+        onMouseEnter={() => {
+          if (desktop.enabled) void desktop.prepare();
+        }}
+        onFocus={() => {
+          if (desktop.enabled) void desktop.prepare();
+        }}
+        onMouseLeave={desktop.cancelPreparation}
+        onBlur={desktop.cancelPreparation}
+        onKeyDown={desktop.onKeyDown}
+        aria-label={
+          desktop.enabled
+            ? `Open ${props.item.name}; drag out or press Space for Quick Look`
+            : `Open ${props.item.name}`
+        }
+        className="relative aspect-square overflow-hidden rounded-lg bg-muted focus-visible:outline-2 focus-visible:outline-ring"
+      >
+        {src && !props.item.unavailable && !failed ? (
+          props.item.kind === "video" ? (
+            <video
+              ref={mediaDownloadRef}
+              src={src}
+              muted
+              playsInline
+              preload="metadata"
+              onError={() => setFailed(true)}
+              className="size-full object-cover"
+            />
+          ) : (
+            <img
+              ref={cancelDetachedImage}
+              src={src}
+              alt=""
+              loading="lazy"
+              onError={() => setFailed(true)}
+              className="size-full object-cover"
+            />
+          )
+        ) : null}
+        {desktop.status === "loading" ? (
+          <span className="absolute left-2 top-2 rounded bg-black/70 px-2 py-1 text-xs text-white">
+            Preparing…
+          </span>
+        ) : null}
+        {desktop.error ? (
+          <span
+            role="alert"
+            className="absolute bottom-0 left-0 right-0 bg-black/75 p-2 text-xs text-white"
+          >
+            {desktop.error}
+          </span>
+        ) : null}
+        {props.item.kind === "video" ? (
+          <FilmIcon
+            aria-hidden
+            className="absolute bottom-2 right-2 size-5 text-white drop-shadow"
           />
-        ) : (
-          <img
-            ref={cancelDetachedImage}
-            src={src}
-            alt=""
-            loading="lazy"
-            onError={() => setFailed(true)}
-            className="size-full object-cover"
-          />
-        )
-      ) : null}
-      {desktop.status === "loading" ? (
-        <span className="absolute left-2 top-2 rounded bg-black/70 px-2 py-1 text-xs text-white">
-          Preparing…
-        </span>
-      ) : null}
-      {desktop.error ? (
-        <span
-          role="alert"
-          className="absolute bottom-0 left-0 right-0 bg-black/75 p-2 text-xs text-white"
-        >
-          {desktop.error}
-        </span>
-      ) : null}
-      {props.item.kind === "video" ? (
-        <FilmIcon aria-hidden className="absolute bottom-2 right-2 size-5 text-white drop-shadow" />
-      ) : null}
-      {!src || props.item.unavailable || failed ? (
-        <span className="absolute inset-0 grid place-items-center p-2 text-xs text-muted-foreground">
-          {failed || loadError || props.item.unavailable ? "Media unavailable" : props.item.name}
-        </span>
-      ) : null}
-    </button>
+        ) : null}
+        {!src || props.item.unavailable || failed ? (
+          <span className="absolute inset-0 grid place-items-center p-2 text-xs text-muted-foreground">
+            {failed || loadError || props.item.unavailable ? "Media unavailable" : props.item.name}
+          </span>
+        ) : null}
+      </button>
+    </MediaActions>
   );
 }
 

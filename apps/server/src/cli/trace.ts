@@ -126,6 +126,9 @@ export function makeTraceSpanSummary(sinceMs = -Infinity) {
 const formatMs = (ms: number) =>
   ms < 1_000 ? `${Math.round(ms)}ms` : `${(ms / 1_000).toFixed(1)}s`;
 
+const skippedLines = (count: number) =>
+  count === 1 ? "Skipped 1 line that is not a span." : `Skipped ${count} lines that are not spans.`;
+
 function formatTraceSummary(
   summary: ReturnType<ReturnType<typeof makeTraceSpanSummary>["finish"]>,
   limit: number,
@@ -152,9 +155,7 @@ function formatTraceSummary(
   const formatIso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
   return [
     `${summary.spanCount} spans ended from ${formatIso(summary.firstEndMs)} to ${formatIso(summary.lastEndMs)} (${summary.minutes.toFixed(1)} min).`,
-    ...(summary.skippedLineCount > 0
-      ? [`Skipped ${summary.skippedLineCount} lines that are not spans.`]
-      : []),
+    ...(summary.skippedLineCount > 0 ? [skippedLines(summary.skippedLineCount)] : []),
     "",
     ...table.map((row) =>
       row
@@ -208,7 +209,7 @@ const traceSummaryCommand = Command.make("summary", {
 
       yield* Console.log(
         summary.spanCount === 0
-          ? `No spans found in ${traceFilePath} or its rotated files${sinceMs === undefined ? "" : " in that window"}.${summary.skippedLineCount > 0 ? ` Skipped ${summary.skippedLineCount} lines that are not spans.` : ""}`
+          ? `No spans found in ${traceFilePath} or its rotated files${sinceMs === undefined ? "" : " in that window"}.${summary.skippedLineCount > 0 ? ` ${skippedLines(summary.skippedLineCount)}` : ""}`
           : formatTraceSummary(summary, flags.limit),
       );
     }),

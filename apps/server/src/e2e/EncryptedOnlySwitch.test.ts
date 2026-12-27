@@ -18,7 +18,6 @@ import {
   AuthAdministrativeScopes,
   AuthOwnerConnectScopes,
   AuthSessionId,
-  AuthStandardClientScopes,
   EnvironmentHttpApi,
   EnvironmentId,
   ORCHESTRATION_PROTOCOL_VERSION,
@@ -33,7 +32,6 @@ import {
   DPOP_PLAINTEXT_CLAIM,
   type DpopPublicJwk,
 } from "@t3tools/shared/dpop";
-import * as ControlClient from "@t3tools/shared/e2e/controlClient";
 import { nodeNoisePrimitives } from "@t3tools/shared/e2e/node";
 import {
   createNoiseHandshake,
@@ -67,7 +65,6 @@ import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
 import * as Secrets from "../auth/ServerSecretStore.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as OwnerKeys from "../auth/TrustedOwnerKeys.ts";
-import { tryControlCreatePairingLink } from "../cli/auth.ts";
 import * as Config from "../config.ts";
 import * as ControlListener from "../control/ControlListener.ts";
 import * as Environment from "../environment/ServerEnvironment.ts";

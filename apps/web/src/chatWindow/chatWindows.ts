@@ -98,15 +98,27 @@ export function popupFeatures(saved: string | null, open: ReadonlyArray<PopupPla
 
 /** Remembers where this popup is, for the next one. */
 export function savePopupBounds(): void {
-  localStorage.setItem(
-    POPUP_BOUNDS_KEY,
-    JSON.stringify({
-      width: window.innerWidth,
-      height: window.innerHeight,
-      left: window.screenX,
-      top: window.screenY,
-    }),
-  );
+  try {
+    localStorage.setItem(
+      POPUP_BOUNDS_KEY,
+      JSON.stringify({
+        width: window.innerWidth,
+        height: window.innerHeight,
+        left: window.screenX,
+        top: window.screenY,
+      }),
+    );
+  } catch {
+    // Running out of space must not stop the popup announcing its arrival or departure.
+  }
+}
+
+function readPopupBounds(): string | null {
+  try {
+    return localStorage.getItem(POPUP_BOUNDS_KEY);
+  } catch {
+    return null;
+  }
 }
 
 const chatPath = (ref: ScopedThreadRef) =>
@@ -122,7 +134,7 @@ function openChatPopup(ref: ScopedThreadRef): boolean {
     "",
     name,
     popupFeatures(
-      localStorage.getItem(POPUP_BOUNDS_KEY),
+      readPopupBounds(),
       windows.flatMap((window) => window.place ?? []),
     ),
   );

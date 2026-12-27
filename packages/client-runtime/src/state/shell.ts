@@ -647,6 +647,36 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
       yield* Fiber.interruptAll(fibers);
     }
   });
+  const claimColdHttp = Effect.fnUntraced(function* (key: string) {
+    const claimed = prefetchedColdHttp.get(key);
+    if (claimed === undefined) {
+      yield* clearPrefetchedColdHttp();
+      return;
+    }
+    prefetchedColdHttp.delete(key);
+    // This download now belongs to the socket. Withdrawing it must stop
+    // the request even while closing the other routes.
+    return yield* clearPrefetchedColdHttp().pipe(
+      Effect.andThen(Fiber.join(claimed)),
+      Effect.onInterrupt(() => Fiber.interrupt(claimed)),
+    );
+  });
+  const loadHttpSnapshot = Effect.fnUntraced(function* (
+    prepared: PreparedConnection,
+    selection: Parameters<typeof snapshotLoader.load>[1],
+  ) {
+    const startedAt = performance.now();
+    const snapshot = yield* snapshotLoader.load(prepared, selection);
+    markLoad("shell.http", {
+      ms: Math.round(performance.now() - startedAt),
+      threads: Option.match(snapshot, {
+        onNone: () => 0,
+        onSome: (value) => value.threads.length,
+      }),
+    });
+    return snapshot;
+  });
+  const coldSelection = { omitIdleSubagents: true, omitIdleAppOwnedSubagents: true };
   const startColdHttpPrefetch = Effect.fnUntraced(function* () {
     if (snapshotLoader.resumeCachedSnapshot !== true || hasBootShellCursor) return;
     const current = yield* SubscriptionRef.get(state);
@@ -655,36 +685,27 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
       return;
     }
     const connState = yield* SubscriptionRef.get(supervisor.state);
-    if (connState.phase !== "connecting") {
-      yield* clearPrefetchedColdHttp();
+    const preparedOpt = yield* SubscriptionRef.get(supervisor.prepared);
+    if (connState.phase !== "connecting" || Option.isNone(preparedOpt)) {
+      // A fast handshake can publish the live socket before the subscription
+      // sees it opening. Keep only that route's download for it to claim.
+      yield* clearPrefetchedColdHttp(
+        connState.phase === "connected"
+          ? Option.getOrUndefined(preparedOpt)?.httpBaseUrl
+          : undefined,
+      );
       return;
     }
-    const preparedOpt = yield* SubscriptionRef.get(supervisor.prepared);
-    if (Option.isNone(preparedOpt)) return;
+    // Synchronizing publishes the same prepared address again, after the
+    // opening socket may already have taken its download out of the map.
+    if (connState.stage !== "opening") return;
     const prepared = preparedOpt.value;
     if (!canPrefetchColdHttpFor(prepared)) return;
     const key = prepared.httpBaseUrl;
     if (prefetchedColdHttp.has(key)) return;
-    const httpStartedAt = performance.now();
-    const fiber = yield* snapshotLoader
-      .load(prepared, {
-        omitIdleSubagents: true,
-        omitIdleAppOwnedSubagents: true,
-      })
-      .pipe(
-        Effect.tap((httpSnapshot) =>
-          Effect.sync(() =>
-            markLoad("shell.http", {
-              ms: Math.round(performance.now() - httpStartedAt),
-              threads: Option.match(httpSnapshot, {
-                onNone: () => 0,
-                onSome: (value) => value.threads.length,
-              }),
-            }),
-          ),
-        ),
-        Effect.forkIn(stateScope, { startImmediately: true }),
-      );
+    const fiber = yield* loadHttpSnapshot(prepared, coldSelection).pipe(
+      Effect.forkIn(stateScope, { startImmediately: true }),
+    );
     prefetchedColdHttp.set(key, fiber);
   });
   if (snapshotLoader.resumeCachedSnapshot === true && !hasBootShellCursor) {
@@ -849,27 +870,11 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
           const sessionRouteKey = sessionPrepared?.httpBaseUrl ?? session.httpBaseUrl;
           let httpSnapshot: Option.Option<DeferredShellSnapshot> = Option.none();
           if (sessionRouteKey !== undefined) {
-            const claimed = prefetchedColdHttp.get(sessionRouteKey);
+            const claimed = yield* claimColdHttp(sessionRouteKey);
             if (claimed !== undefined) {
-              prefetchedColdHttp.delete(sessionRouteKey);
-              yield* clearPrefetchedColdHttp();
-              httpSnapshot = yield* Fiber.join(claimed);
-            } else {
-              yield* clearPrefetchedColdHttp();
-              if (sessionPrepared !== undefined && canPrefetchColdHttpFor(sessionPrepared)) {
-                const httpStartedAt = performance.now();
-                httpSnapshot = yield* snapshotLoader.load(sessionPrepared, {
-                  omitIdleSubagents: true,
-                  omitIdleAppOwnedSubagents: true,
-                });
-                markLoad("shell.http", {
-                  ms: Math.round(performance.now() - httpStartedAt),
-                  threads: Option.match(httpSnapshot, {
-                    onNone: () => 0,
-                    onSome: (value) => value.threads.length,
-                  }),
-                });
-              }
+              httpSnapshot = claimed;
+            } else if (sessionPrepared !== undefined && canPrefetchColdHttpFor(sessionPrepared)) {
+              httpSnapshot = yield* loadHttpSnapshot(sessionPrepared, coldSelection);
             }
           }
           let resumedAfterSequence: number | undefined;
@@ -947,18 +952,14 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
           yield* Ref.set(synchronizedSnapshot, false);
           const preparedOpt = yield* resolveSessionPrepared(session);
           if (Option.isSome(preparedOpt)) {
-            const httpStartedAt = performance.now();
-            const httpSnapshot = yield* snapshotLoader.load(preparedOpt.value, {
-              omitIdleSubagents,
-              ...omission,
-            });
-            markLoad("shell.http", {
-              ms: Math.round(performance.now() - httpStartedAt),
-              threads: Option.match(httpSnapshot, {
-                onNone: () => 0,
-                onSome: (value) => value.threads.length,
-              }),
-            });
+            const claimed = Option.isNone(current.snapshot)
+              ? yield* claimColdHttp(preparedOpt.value.httpBaseUrl)
+              : undefined;
+            const httpSnapshot =
+              claimed === undefined ||
+              Option.exists(claimed, (snapshot) => !matchesSelection(snapshot))
+                ? yield* loadHttpSnapshot(preparedOpt.value, { omitIdleSubagents, ...omission })
+                : claimed;
             if (Option.isSome(httpSnapshot) && matchesSelection(httpSnapshot.value)) {
               yield* cancelActiveFill;
               const previous = yield* SubscriptionRef.get(state);

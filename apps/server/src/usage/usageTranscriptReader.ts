@@ -46,6 +46,8 @@ export interface TranscriptFile {
   readonly path: string;
   readonly size: number;
   readonly mtimeMs: number;
+  readonly ctimeMs: number;
+  readonly fileId: string;
 }
 
 /**
@@ -220,7 +222,13 @@ export async function listTranscriptFiles(
       try {
         const stats = await NodeFSP.stat(path);
         if (stats.mtimeMs >= (isCompressedTranscript(path) ? compressedSinceMs : sinceMs)) {
-          found[index] = { path, size: stats.size, mtimeMs: stats.mtimeMs };
+          found[index] = {
+            path,
+            size: stats.size,
+            mtimeMs: stats.mtimeMs,
+            ctimeMs: stats.ctimeMs,
+            fileId: `${stats.dev}:${stats.ino}`,
+          };
         }
       } catch (error) {
         if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
@@ -374,8 +382,6 @@ export async function readTranscriptRecords<State>(
     const codec = format.state;
     const decodeState = codec === undefined ? undefined : Schema.decodeUnknownOption(codec.schema);
     const encodeState = codec === undefined ? undefined : Schema.encodeSync(codec.schema);
-    // Stateless formats never read their state argument.
-    let state = codec === undefined ? (undefined as State) : codec.initial(filePath);
     let resumed = false;
     let start = 0;
     const compressed = isCompressedTranscript(filePath);
@@ -390,10 +396,18 @@ export async function readTranscriptRecords<State>(
       (codec === undefined || Option.isSome(savedState)) &&
       (await guardMatches(handle, resumeFrom))
     ) {
-      if (Option.isSome(savedState)) state = savedState.value;
       start = resumeFrom.resumeOffset;
       resumed = true;
     }
+
+    // Initializing a journal can read its snapshot and configuration. A
+    // verified resume already has the state, even if that snapshot was pruned.
+    const state: State =
+      codec === undefined
+        ? (undefined as State)
+        : resumed && Option.isSome(savedState)
+          ? savedState.value
+          : await codec.initial(filePath);
 
     const toLineString = (lineBuffer: Buffer): string => {
       const content =

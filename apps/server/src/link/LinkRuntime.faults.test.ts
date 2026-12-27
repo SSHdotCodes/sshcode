@@ -4,6 +4,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { LINK_LIMITS, type LinkFactsFrame } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
@@ -88,6 +89,123 @@ describe("LinkRuntime when something goes wrong", () => {
       const before = dials;
       for (let step = 0; step < 120; step++) yield* TestClock.adjust("1 second");
       expect(dials).toBeGreaterThan(before);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("a retry after interruption during a save takes one outbox slot after restart", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "link-faults-" });
+      let interruptSave = false;
+      const open = makeLinkRuntime({
+        stateDir,
+        transport: makeLiveLinkDialerTransport({ addressChecker: async () => undefined }),
+        messageSeam: { onMessage: () => Effect.succeed("delivered" as const) },
+      }).pipe(
+        Effect.provideService(ServerSecretStore.ServerSecretStore, makeMemorySecretStore().service),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          rename: (from, to) =>
+            fs.rename(from, to).pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  if (interruptSave) Fiber.getCurrent()?.interruptUnsafe();
+                }),
+              ),
+            ),
+        }),
+      );
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* open;
+          yield* runtime.notifyHostApproved("link-1");
+          const send = runtime.sendMessage("link-1", "hello", "m-1");
+          interruptSave = true;
+          const first = yield* send.pipe(Effect.forkChild);
+          expect((yield* Fiber.await(first))._tag).toBe("Failure");
+          interruptSave = false;
+          expect((yield* send).delivery).toBe("queued");
+        }),
+      );
+      const again = yield* open;
+      expect((yield* again.getLink("link-1"))?.outbox.map(({ id }) => id)).toEqual(["m-1"]);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("expiring old messages on reconnect keeps one being saved at that moment", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const welcome = yield* Deferred.make<void>();
+      const writing = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      const flushed = yield* Deferred.make<void>();
+      let holdWrite = false;
+      const dropped: number[] = [];
+      const runtime = yield* makeLinkRuntime({
+        stateDir: yield* fs.makeTempDirectoryScoped({ prefix: "link-faults-" }),
+        counterFlushIntervalMs: 0,
+        transport: makeLiveLinkDialerTransport({ addressChecker: async () => undefined }),
+        messageSeam: {
+          onMessage: () => Effect.succeed("delivered" as const),
+          onFacts: () => Deferred.succeed(flushed, undefined).pipe(Effect.asVoid),
+          onOutboxDropped: (_, count) => Effect.sync(() => void dropped.push(count)),
+        },
+      }).pipe(
+        Effect.provideService(ServerSecretStore.ServerSecretStore, makeMemorySecretStore().service),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          rename: (from, to) =>
+            Effect.gen(function* () {
+              if (holdWrite) {
+                holdWrite = false;
+                yield* Deferred.succeed(writing, undefined);
+                yield* Deferred.await(resume);
+              }
+              yield* fs.rename(from, to);
+            }),
+        }),
+      );
+      yield* runtime.notifyHostApproved("link-1");
+      yield* runtime.sendMessage("link-1", "old", "old");
+      yield* TestClock.adjust("8 days");
+      const pair = makeInMemoryWirePair();
+      yield* runtime.attachHostSocket({
+        linkId: "link-1",
+        initialState: "active",
+        socket: {
+          ...pair.a.socket,
+          // The flush starts while the new message holds the store lock.
+          send: (text) =>
+            pair.a.socket
+              .send(text)
+              .pipe(
+                Effect.andThen(() =>
+                  Deferred.succeed(welcome, undefined).pipe(
+                    Effect.andThen(Deferred.await(writing)),
+                  ),
+                ),
+              ),
+        },
+      });
+      yield* pair.b.socket.send(
+        JSON.stringify({
+          t: "hello",
+          proto: "sshcode-link",
+          versions: [1],
+          caps: [],
+          build: "test",
+        }),
+      );
+      yield* Deferred.await(welcome);
+      holdWrite = true;
+      const send = yield* runtime.sendMessage("link-1", "new", "new").pipe(Effect.forkChild);
+      yield* Deferred.await(writing);
+      yield* Deferred.succeed(resume, undefined);
+      yield* Fiber.join(send);
+      yield* pair.b.socket.send(JSON.stringify(LOCAL_FACTS));
+      yield* Deferred.await(flushed);
+      expect((yield* runtime.getLink("link-1"))?.outbox.map(({ id }) => id)).toEqual(["new"]);
+      expect(dropped).toEqual([1]);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

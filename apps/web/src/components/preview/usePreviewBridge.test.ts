@@ -78,6 +78,19 @@ describe("createPreviewStatusReporter", () => {
     ]);
   });
 
+  it("does not report a failed navigation again when the previous page's title timer fires", () => {
+    const { show, said } = setup();
+    show({ kind: "Success", url, title: "Settings" });
+    show({ kind: "Success", url, title: "Saved" });
+    show({ kind: "LoadFailed", url, title: "", code: -105, description: "Offline" });
+    vi.advanceTimersByTime(1_000);
+    expect(said().map((status) => (status as { _tag: string })._tag)).toEqual([
+      "Success",
+      "Success",
+      "LoadFailed",
+    ]);
+  });
+
   it("tells at most one title a second, and the last one always", () => {
     const { reporter, show, said } = setup();
     show({ kind: "Success", url, title: "0" });

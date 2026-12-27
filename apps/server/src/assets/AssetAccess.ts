@@ -397,7 +397,7 @@ const projectFaviconAsset = Effect.fn("AssetAccess.projectFaviconAsset")(functio
     return { kind: "file", path: filePath } satisfies ResolvedAsset;
   }
   const fileSystem = yield* FileSystem.FileSystem;
-  const bytes = yield* fileSystem.readFile(filePath).pipe(
+  const bytes = yield* WorkspacePaths.projectFileProbe(fileSystem.readFile(filePath)).pipe(
     Effect.tapError((cause) =>
       Effect.logError("Failed to read project icon image.", { filePath, cause }),
     ),
@@ -578,6 +578,61 @@ const lruSet = <V>(cache: Map<string, V>, key: string, value: V, maxSize: number
     if (oldest !== undefined) cache.delete(oldest);
   }
 };
+
+interface OpenPage {
+  readonly revision: string;
+  /** What the page loaded from its folder, with the state it had then; null when it was missing. */
+  readonly files: Map<string, string | null>;
+}
+const OPEN_PAGES_MAX = 128;
+/** A page that loads more is loaded again after every command, as one we know nothing of. */
+const OPEN_PAGE_FILES_MAX = 1_000;
+const openPages = new Map<string, OpenPage>();
+let lastPageRevision = 0;
+
+interface PageClaims {
+  readonly workspaceRoot: string;
+  readonly baseRelativePath: string;
+  readonly entryFileName?: string | undefined;
+}
+const openPageKey = (page: PageClaims) =>
+  JSON.stringify([page.workspaceRoot, page.baseRelativePath, page.entryFileName]);
+
+const pageFileState = (filePath: string) =>
+  lstatFilePath(filePath).pipe(
+    Effect.map(mediaRevisionFromStats),
+    Effect.orElseSucceed(() => null),
+  );
+
+const notePageFile = Effect.fnUntraced(function* (page: PageClaims, filePath: string) {
+  const files = lruGet(openPages, openPageKey(page))?.files;
+  // The first state stays: a file asked for again after a change means an outdated page.
+  if (files === undefined || files.has(filePath) || files.size > OPEN_PAGE_FILES_MAX) return;
+  const state = yield* pageFileState(filePath);
+  if (!files.has(filePath)) files.set(filePath, state);
+});
+
+/**
+ * The revision of an HTML page: another one once the page or anything it loaded from its folder
+ * changed. So a page somebody reads or fills in is not loaded again after every command.
+ */
+const pageRevision = Effect.fnUntraced(function* (page: PageClaims, entryPath: string) {
+  const key = openPageKey(page);
+  const open = lruGet(openPages, key);
+  if (open !== undefined && open.files.size <= OPEN_PAGE_FILES_MAX) {
+    const same = yield* Effect.forEach(
+      open.files,
+      ([filePath, state]) => Effect.map(pageFileState(filePath), (current) => current === state),
+      { concurrency: 8 },
+    );
+    if (same.every(Boolean)) return open.revision;
+  }
+  lastPageRevision = Math.max(lastPageRevision + 1, yield* Clock.currentTimeMillis);
+  const revision = `page:${lastPageRevision}`;
+  const files = new Map([[entryPath, yield* pageFileState(entryPath)]]);
+  lruSet(openPages, key, { revision, files }, OPEN_PAGES_MAX);
+  return revision;
+});
 
 // An image needs a fresh revision even when we cannot read its dimensions.
 // Use the same non-blocking handle for both so a FIFO swap cannot hang the request.
@@ -833,6 +888,11 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
           HEADER_IMAGE_EXTENSIONS.has(path.extname(resolved.relativePath).toLowerCase()),
         )
       : null;
+    const page = {
+      workspaceRoot: canonicalWorkspaceRoot,
+      baseRelativePath: path.dirname(resolved.relativePath),
+      entryFileName: path.basename(resolved.relativePath),
+    };
     return {
       claims: isImage
         ? {
@@ -845,9 +905,7 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
         : {
             version: 1 as const,
             kind: "workspace-file" as const,
-            workspaceRoot: canonicalWorkspaceRoot,
-            baseRelativePath: path.dirname(resolved.relativePath),
-            entryFileName: path.basename(resolved.relativePath),
+            ...page,
             ...((input.resource._tag === "workspace-file" ||
               input.resource._tag === "draft-workspace-file") &&
             input.resource.scriptsAllowed === true &&
@@ -858,7 +916,7 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
           },
       fileName: path.basename(resolved.relativePath),
       imageDimensions: image?.dimensions ?? null,
-      fileRevision: image?.fileRevision,
+      fileRevision: isImage ? image?.fileRevision : yield* pageRevision(page, canonicalFile),
     };
   },
 );
@@ -1248,7 +1306,9 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
           revision = cachedFavicon.revision;
         } else {
           const crypto = yield* Crypto.Crypto;
-          const faviconBytes = yield* fileSystem.readFile(canonicalFaviconPath).pipe(
+          const faviconBytes = yield* WorkspacePaths.projectFileProbe(
+            fileSystem.readFile(canonicalFaviconPath),
+          ).pipe(
             Effect.mapError(
               (cause) =>
                 new AssetProjectFaviconInspectionError({
@@ -1621,6 +1681,7 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
     previewFolder: claims.baseRelativePath,
     isEntry: decodedPath === (claims.entryFileName ?? claims.scriptsAllowedFile),
   });
+  yield* notePageFile(claims, workspaceFile ?? path.join(claims.workspaceRoot, joinedRelativePath));
   // A symlink may have been repointed since the URL was signed.
   return workspaceFile && PREVIEW_ASSET_EXTENSIONS.has(path.extname(workspaceFile).toLowerCase())
     ? ({

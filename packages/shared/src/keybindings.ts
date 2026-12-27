@@ -53,6 +53,10 @@ export const EVENT_CODE_SHORTCUT_KEYS: Readonly<Record<string, string>> = {
   Slash: "/",
 };
 
+function isPrintableAscii(value: string): boolean {
+  return value.length === 1 && value >= "!" && value <= "~";
+}
+
 export function isMacPlatform(platform: string): boolean {
   return /mac|iphone|ipad|ipod/i.test(platform);
 }
@@ -74,11 +78,24 @@ export function resolveEventKeys(event: ShortcutEventLike): Set<string> {
   const layoutKey = normalizeEventKey(event.key);
   const keys = new Set([layoutKey]);
   const letterCode = event.code?.match(/^Key([A-Z])$/)?.[1];
-  if (letterCode && !/^[a-z]$/.test(layoutKey)) {
+  // Only fall back to physical KeyA..KeyZ when Option/Alt transformed the key or the
+  // layout produced a non-ASCII/dead key (so French AZERTY "," / "?" on KeyM never fires "m").
+  if (letterCode && !/^[a-z]$/.test(layoutKey) && (event.altKey || !isPrintableAscii(layoutKey))) {
     keys.add(letterCode.toLowerCase());
   }
   keys.add(shortcutKeyFromEvent(event));
   return keys;
+}
+
+/**
+ * The letter on a US keyboard where this layout has a sign: Hebrew `'` and Dvorak `,` sit on W. Only
+ * for a press nothing else claims, so AZERTY's `,` and `?` never act as M while they have a shortcut.
+ */
+export function physicalLetterFallback(event: ShortcutEventLike): string | null {
+  const layoutKey = normalizeEventKey(event.key);
+  // Opens the list of shortcuts, in every layout.
+  if (layoutKey === "?" || !isPrintableAscii(layoutKey) || /^[a-z]$/.test(layoutKey)) return null;
+  return event.code?.match(/^Key([A-Z])$/)?.[1]?.toLowerCase() ?? null;
 }
 
 export function matchesKeybindingShortcutModifiers(
@@ -100,6 +117,8 @@ export function matchesKeybindingShortcutModifiers(
 export interface KeybindingShortcutMatcher {
   /** Every shortcut key this event can match; a shortcut with another key never matches. */
   readonly keys: ReadonlySet<string>;
+  /** Of these, the one to use only when no shortcut with another key matches. */
+  readonly fallbackKey: string | null;
   readonly matches: (shortcut: KeybindingShortcut) => boolean;
 }
 
@@ -109,12 +128,15 @@ export function createKeybindingShortcutMatcher(
   platform: string,
 ): KeybindingShortcutMatcher {
   const isMac = isMacPlatform(platform);
-  const keys =
-    !isMac && event.getModifierState?.("AltGraph") && !/^[a-z0-9]$/i.test(event.key)
-      ? new Set<string>()
-      : resolveEventKeys(event);
+  const typesText =
+    !isMac && event.getModifierState?.("AltGraph") && !/^[a-z0-9]$/i.test(event.key);
+  const keys = typesText ? new Set<string>() : resolveEventKeys(event);
+  const physicalLetter = typesText ? null : physicalLetterFallback(event);
+  const fallbackKey = physicalLetter !== null && !keys.has(physicalLetter) ? physicalLetter : null;
+  if (fallbackKey !== null) keys.add(fallbackKey);
   return {
     keys,
+    fallbackKey,
     matches: (shortcut) =>
       keys.has(shortcut.key) &&
       event.metaKey === (shortcut.metaKey || (shortcut.modKey && isMac)) &&

@@ -1,4 +1,4 @@
-import { useEffect, useInsertionEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useInsertionEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { environmentFetch, isEncryptedEnvironmentUrl } from "~/lib/environmentFetch";
 
@@ -28,9 +28,13 @@ function useOwnedObjectUrls(request: unknown) {
 }
 
 /** Lets native media elements and sandboxed frames display bytes read over the session. */
-export function useEnvironmentObjectUrl(source: string | null, mimeType?: string) {
+export function useEnvironmentObjectUrl(source: string | null, mimeType?: string, attempt = 0) {
   const encrypted = source !== null && isEncryptedEnvironmentUrl(source);
-  const request = useMemo(() => ({ source, encrypted, mimeType }), [source, encrypted, mimeType]);
+  // Retrying a media download can return the very same link.
+  const request = useMemo(
+    () => ({ source, encrypted, mimeType, attempt }),
+    [source, encrypted, mimeType, attempt],
+  );
   const [result, setResult] = useState<{
     request: typeof request;
     url: string | null;
@@ -68,42 +72,84 @@ export function useEnvironmentObjectUrl(source: string | null, mimeType?: string
   return { url: current?.url ?? null, error: current?.error ?? null, encrypted };
 }
 
-/** Downloads the signed URLs of a mounted attachment strip and releases them with the strip. */
+/**
+ * A strip gets its links a few at a time. Keep each download for as long as its
+ * exact link is present, even when another picture arrives or changes position.
+ */
 export function useEnvironmentObjectUrls(
   sources: ReadonlyArray<string | null>,
   encrypted: boolean,
 ) {
-  const unavailable = useMemo(
-    () => (encrypted ? sources.map(() => null) : sources),
-    [encrypted, sources],
-  );
-  const [result, setResult] = useState<{
-    sources: ReadonlyArray<string | null>;
-    urls: ReadonlyArray<string | null>;
-  } | null>(null);
-  const owned = useOwnedObjectUrls(sources);
-  useEffect(() => {
-    if (!encrypted || owned.current?.complete) return;
-    const controller = new AbortController();
-    const load = async (source: string | null) => {
-      if (source === null || !isEncryptedEnvironmentUrl(source)) return null;
-      const url = await readObjectUrl(source, controller.signal).catch(() => null);
-      if (url === null) return null;
-      if (controller.signal.aborted || owned.current?.request !== sources) {
-        URL.revokeObjectURL(url);
-        return null;
-      }
-      owned.current.urls.add(url);
-      return url;
+  const owned = useRef(new Map<string, string>());
+  const pending = useRef(new Map<string, AbortController>());
+  const [ready, setReady] = useState<ReadonlyMap<string, string>>(() => new Map());
+
+  useInsertionEffect(() => {
+    const urls = owned.current;
+    return () => {
+      for (const url of urls.values()) URL.revokeObjectURL(url);
+      urls.clear();
     };
-    void Promise.all(sources.map(load)).then((urls) => {
-      if (controller.signal.aborted || owned.current?.request !== sources) return;
-      // One that failed is tried again on the next return to the chat.
-      owned.current.complete = urls.every((url, index) => url !== null || sources[index] === null);
-      setResult({ sources, urls });
-    });
-    return () => controller.abort();
-  }, [encrypted, sources, owned]);
-  if (!encrypted) return sources;
-  return result?.sources === sources ? result.urls : unavailable;
+  }, []);
+
+  // Hiding a chat cancels unfinished downloads but keeps the pictures already there.
+  useLayoutEffect(() => {
+    const downloads = pending.current;
+    return () => {
+      for (const controller of downloads.values()) controller.abort();
+      downloads.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    const urls = owned.current;
+    const downloads = pending.current;
+    if ((!encrypted || !sources.length) && !urls.size && !downloads.size) return;
+    const wanted = new Set(encrypted ? sources : []);
+    for (const [source, controller] of downloads) {
+      if (wanted.has(source)) continue;
+      controller.abort();
+      downloads.delete(source);
+    }
+    const before = urls.size;
+    for (const [source, url] of urls) {
+      if (wanted.has(source)) continue;
+      URL.revokeObjectURL(url);
+      urls.delete(source);
+    }
+    if (urls.size !== before) setReady(new Map(urls));
+    for (const source of wanted) {
+      if (
+        source === null ||
+        urls.has(source) ||
+        downloads.has(source) ||
+        !isEncryptedEnvironmentUrl(source)
+      )
+        continue;
+      const controller = new AbortController();
+      downloads.set(source, controller);
+      void readObjectUrl(source, controller.signal).then(
+        (url) => {
+          if (url === null) return;
+          if (controller.signal.aborted) {
+            URL.revokeObjectURL(url);
+            return;
+          }
+          downloads.delete(source);
+          urls.set(source, url);
+          setReady(new Map(urls));
+        },
+        // Keep the failed request until the next return to the chat.
+        () => undefined,
+      );
+    }
+  }, [encrypted, sources]);
+
+  return useMemo(
+    () =>
+      encrypted
+        ? sources.map((source) => (source === null ? null : (ready.get(source) ?? null)))
+        : sources,
+    [encrypted, sources, ready],
+  );
 }

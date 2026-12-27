@@ -588,7 +588,9 @@ export function createBroadcast(input: {
     outcome: null,
   }));
 
-  const dispatch = async (entry: BroadcastSend, thread: EnvironmentThreadShell) => {
+  const dispatch = async (entry: BroadcastSend) => {
+    const thread = active(entry.target);
+    if (thread === null) return null;
     entry.unanswered = true;
     const result = await input.send({
       environmentId: entry.target.environmentId,
@@ -615,16 +617,16 @@ export function createBroadcast(input: {
   };
 
   const deliver = async (entry: BroadcastSend) => {
-    const thread = active(entry.target);
-    if (thread === null) {
-      entry.outcome = "finished";
-      return;
-    }
     const repeats = entry.unanswered;
-    let result = await dispatch(entry, thread);
-    // A repeat asks what became of the first try. When that was refused, this one can go out.
-    if (repeats && wasRefused(result)) result = await dispatch(entry, thread);
-    entry.outcome = result._tag === "Success" ? "sent" : { reason: failureReason(result) };
+    let result = await dispatch(entry);
+    // The chat can finish while we ask what became of the first try. Check it again on a refusal.
+    if (repeats && result !== null && wasRefused(result)) result = await dispatch(entry);
+    entry.outcome =
+      result === null
+        ? "finished"
+        : result._tag === "Success"
+          ? "sent"
+          : { reason: failureReason(result) };
   };
 
   const runOnce = async (): Promise<BroadcastResult> => {

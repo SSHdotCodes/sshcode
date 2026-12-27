@@ -3,10 +3,12 @@ import {
   ProviderInstanceId,
   ProviderDriverKind,
   type ProviderOptionDescriptor,
+  type ServerProviderModel,
 } from "@t3tools/contracts";
 import {
   buildTraitsAccessibleLabel,
   buildTraitsTriggerDisplay,
+  getTraitsSectionVisibility,
   traitsEmptyTriggerLabel,
   buildUnavailableModelOptionDescriptors,
 } from "./TraitsPicker";
@@ -531,5 +533,62 @@ describe("speedToggleChoice", () => {
 
   it("is not a switch for other settings", () => {
     expect(speedToggleChoice(claude, EFFORT)).toBeNull();
+  });
+});
+
+describe("ACP work mode visibility", () => {
+  const provider = ProviderDriverKind.make("acpRegistry");
+  const model: ServerProviderModel = {
+    slug: "acp-default",
+    name: "ACP Default",
+    isCustom: false,
+    capabilities: {
+      optionDescriptors: [
+        {
+          id: "mode",
+          label: "Mode",
+          type: "select",
+          acpSessionMode: true,
+          currentValue: "default",
+          options: [
+            { id: "default", label: "Default", isDefault: true },
+            { id: "plan", label: "Plan" },
+            { id: "bypassPermissions", label: "Bypass Permissions" },
+          ],
+        },
+      ],
+    },
+  };
+
+  it("hides ACP Work mode when Plan is the only alternative and planModeEnabled is false", () => {
+    const hidden = getTraitsSectionVisibility({
+      provider,
+      models: [model],
+      model: model.slug,
+      prompt: "",
+      modelOptions: [{ id: "mode", value: "plan" }],
+      planModeEnabled: false,
+      acpSection: "traits",
+      acpMode: { interactionMode: "default", onInteractionModeChange: () => {} },
+    });
+    expect(hidden.descriptors).toEqual([]);
+    expect(hidden.hasAnyControls).toBe(false);
+
+    const visible = getTraitsSectionVisibility({
+      provider,
+      models: [model],
+      model: model.slug,
+      prompt: "",
+      modelOptions: [{ id: "mode", value: "plan" }],
+      planModeEnabled: true,
+      acpSection: "traits",
+      acpMode: { interactionMode: "default", onInteractionModeChange: () => {} },
+    });
+    expect(visible.hasAnyControls).toBe(true);
+    expect(visible.descriptors).toHaveLength(1);
+    expect(visible.descriptors[0]).toMatchObject({
+      label: "Work mode",
+      currentValue: "default",
+    });
   });
 });

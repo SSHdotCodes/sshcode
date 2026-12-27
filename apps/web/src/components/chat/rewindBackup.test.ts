@@ -48,6 +48,83 @@ it("goes back to the rewind from before the reload when a second try is refused"
   expect(localStorage.length).toBe(0);
 });
 
+it("keeps the exact saved rewind when a window already open retries and is refused", async () => {
+  const first = await openPage();
+  const other = await openPage();
+  const original = { ...backup("first"), throughOrdinal: 2 };
+  first.backUpRewind(chat, original);
+  const retry = other.backUpRewind(chat, backup("retry"));
+  retry.refuse();
+  expect(other.leftRewind(chat)).toBeNull();
+  expect((await openPage()).leftRewind(chat)).toEqual(original);
+  expect(first.takeRewind(chat, original.requestId)).toBe(true);
+});
+
+it("leaves a recoverable copy if restoring a refused retry fails", async () => {
+  (await openPage()).backUpRewind(chat, backup("first"));
+  const retry = (await openPage()).backUpRewind(chat, backup("retry"));
+  vi.spyOn(localStorage, "setItem").mockImplementationOnce(() => {
+    throw new DOMException("No room", "QuotaExceededError");
+  });
+  expect(retry.refuse).toThrow(/save a copy/i);
+  expect((await openPage()).leftRewind(chat)).toEqual(retry.pending);
+});
+
+it("recognizes a completed first try after retrying and reloading before either reply", async () => {
+  const page = await openPage();
+  page.backUpRewind(chat, backup("other", "different-message"));
+  page.backUpRewind(chat, backup("first"));
+  page.backUpRewind(chat, backup("second"));
+  const next = await openPage();
+  const saved = next.leftRewind(chat)!;
+  const { thread } = makeThreadProjectionFixture();
+  const reconnect = (id: string) =>
+    next.rewindEnd(
+      {
+        thread: { ...thread, rollbackRequestId: CommandId.make(id) },
+        runs: [],
+        messages: [],
+      },
+      saved,
+    );
+  expect(reconnect("other")).toBeNull();
+  expect(reconnect("first")).toBe("gone");
+  expect(next.takeRewind(chat, saved.requestId)).toBe(true);
+  expect((await openPage()).leftRewind(chat)).toBeNull();
+});
+
+it("a late refusal cannot overwrite a newer rewind in another window", async () => {
+  (await openPage()).backUpRewind(chat, backup("first"));
+  const page = await openPage();
+  const other = await openPage();
+  const retry = page.backUpRewind(chat, backup("retry"));
+  const latest = backup("latest", "different-message");
+  other.backUpRewind(chat, latest);
+  retry.refuse();
+  expect((await openPage()).leftRewind(chat)).toEqual(latest);
+  expect(page.leftRewind(chat)).toBeNull();
+});
+
+it("a refused retry cannot restore a backup another window already took", async () => {
+  (await openPage()).backUpRewind(chat, backup("first"));
+  const page = await openPage();
+  const other = await openPage();
+  expect(other.takeRewind(chat, CommandId.make("first"))).toBe(true);
+  page.backUpRewind(chat, backup("retry")).refuse();
+  expect((await openPage()).leftRewind(chat)).toBeNull();
+});
+
+it("stops before removing a message when its backup cannot be saved", async () => {
+  (await openPage()).backUpRewind(chat, backup("first"));
+  const page = await openPage();
+  vi.spyOn(localStorage, "setItem").mockImplementationOnce(() => {
+    throw new DOMException("No room", "QuotaExceededError");
+  });
+  expect(() => page.backUpRewind(chat, backup("next"))).toThrow(/save a copy/i);
+  expect(page.leftRewind(chat)).toEqual(backup("first"));
+  expect((await openPage()).leftRewind(chat)).toEqual(backup("first"));
+});
+
 it("tells from the chat how the rewind ended", async () => {
   const { rewindEnd } = await openPage();
   const base = makeThreadProjectionFixture();

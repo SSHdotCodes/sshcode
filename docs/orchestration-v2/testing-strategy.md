@@ -67,6 +67,16 @@ A test that kills, stops or starves the server boots the real one from `testkit/
 
 Put `TMPDIR` on a fast disk. Not covered: real provider programs, account limits, and the look of a client. Its clients follow chats, not the sidebar.
 
+## Window days
+
+With Chrome installed, build the renderer with `cd apps/web && T3CODE_SINGLE_ORIGIN_DEV=1 ../../node_modules/.bin/vp build`. From the repository root, `node scripts/window-days/runWindowDays.ts SEED [COUNT]` plays the production UI in headless Chrome against a fresh, network-isolated benchmark server and its scripted agent. Even seeds use two windows. Set `WINDOW_BUILD` to use another build directory. The smoke tests in `scripts/window-days/day.test.ts` run when a build is present.
+
+In paired days the windows share a browser profile. Headless Chrome can report both as focused, so the player gives focus to one at a time. It checks the open chats and both lists before opening a fresh window, since visiting a chat can itself mark a reply read. It tries drafts, filters, terminal splits and settings across windows. Some snoozes end on a running clock, others while browser timers are suspended.
+
+Each day varies both the actions and what interrupts them. The player tracks numbered words from the keyboard to the draft, queue and transcript, compares the live view with a new window after the UI settles, and checks the disposable server's stored messages. It checks for retained listeners and heap growth after repeatedly closing the right panel and command palette. The browser panel gets a blank tab from the fixture. The old-server case removes one optional subscription. This exercises the renderer and its connection, leaving Electron's native controls and provider internals to their own tests.
+
+A failing day prints the two sides and writes its steps to a temporary JSON file. Pass that file instead of a seed to replay it after the generator changes. `WINDOW_LOG=1` prints each action. `WINDOW_SHRINK=0` skips trying shorter versions. A seed fixes the inputs, while the timing of network and rendering races can vary.
+
 ## Generic Replay Runtime
 
 Replay must be provider-neutral. Codex NDJSON fixtures are one provider's transcript format, not the framework itself.

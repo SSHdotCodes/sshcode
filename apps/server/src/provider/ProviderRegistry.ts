@@ -46,7 +46,6 @@ import {
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
-import { lastUpdate } from "./HarnessRollout.ts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -80,20 +79,8 @@ import {
   type UnavailableModel,
 } from "./unavailableModels.ts";
 import * as ModelManifest from "./ModelManifest.ts";
-import { makeModelDiscovery } from "./ModelDiscovery.ts";
-import { readCatalog } from "./PublisherModels.ts";
 import { applyProviderCompatibility } from "./providerCompatibility.ts";
 import * as ServerConfig from "../config.ts";
-import * as ServerSettings from "../serverSettings.ts";
-import { HttpClient } from "effect/http";
-import { ProviderLatestVersions } from "@t3tools/provider-core/server/ProviderLatestVersions";
-import {
-  configuredHarness,
-  installedVersion,
-  maintenanceForInstalled,
-  releaseUrl,
-  publisherVersion,
-} from "./InstalledHarness.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import {
   hydrateCachedProvider,
@@ -677,8 +664,11 @@ const canReuseCachedReadiness = (reading: UsageReadingAccount, current: UsageRea
 
 /** The failure while it counts: one of the account until something works, others to their reset. */
 const standingFailure = (recentFailure: ServerProviderRecentFailure, now: number) =>
-  lastingFailure({ recentFailure }) ??
-  activeProviderFailure({ recentFailure }, now, failureModels(recentFailure)?.[0]);
+  // Send the expiry too, so each client can stop showing the failure without a fresh snapshot.
+  lastingFailure({ recentFailure }) ||
+  activeProviderFailure({ recentFailure }, now, failureModels(recentFailure)?.[0])
+    ? recentFailure
+    : null;
 
 /** Which account a recent failure is about, as far as snapshots named it since. */
 interface FailureAccount extends UsageReadingAccount {
@@ -1711,6 +1701,35 @@ export const layer = Layer.effect(
       >
     >(new Map());
 
+    // The check belongs to the registry, independent of the window that asked for it.
+    // Stop waiting even for a driver that cannot be interrupted. Its own stream stays live,
+    // but a late return must not overwrite a newer check.
+    const startSourceRefresh = (
+      source: LiveProviderSnapshotSource,
+      check: Effect.Effect<ServerProvider>,
+      clear: Effect.Effect<void>,
+      completion: Deferred.Deferred<ReadonlyArray<ServerProvider>>,
+    ) =>
+      Effect.gen(function* () {
+        const probe = yield* check.pipe(
+          // A subscriber reacting to publication should get a new check.
+          Effect.ensuring(clear),
+          Effect.flatMap((snapshot) =>
+            Effect.gen(function* () {
+              if (yield* Deferred.isDone(completion)) return yield* Ref.get(providersRef);
+              const provider = yield* correlateSnapshotWithSource(source, snapshot);
+              return yield* syncProvider(source, provider);
+            }),
+          ),
+          Effect.forkIn(serviceScope, { startImmediately: true }),
+        );
+        const result = yield* Fiber.join(probe).pipe(Effect.timeoutOption(SOURCE_REFRESH_MAX_WAIT));
+        return Option.isSome(result) ? result.value : yield* Ref.get(providersRef);
+      }).pipe(
+        Effect.onExit((exit) => clear.pipe(Effect.andThen(Deferred.done(completion, exit)))),
+        Effect.forkIn(serviceScope, { startImmediately: true }),
+      );
+
     const refreshOneSource = Effect.fn("refreshOneSource")(function* (
       providerSource: LiveProviderSnapshotSource,
       options?: { readonly kind?: SourceRefreshKind },
@@ -1765,21 +1784,11 @@ export const layer = Layer.effect(
           next.delete(providerSource.instanceId);
           return next;
         });
-        // Fork into the registry scope so an interrupted caller cannot cancel
-        // a shared pass that other callers are awaiting. Clear the in-flight
-        // slot as soon as the probe finishes so callers reacting to the
-        // published snapshot start a fresh probe instead of joining a stale one.
-        yield* refreshEffect.pipe(
-          Effect.ensuring(clearInFlight),
-          Effect.flatMap((nextProvider) =>
-            correlateSnapshotWithSource(providerSource, nextProvider).pipe(
-              Effect.flatMap((provider) => syncProvider(providerSource, provider)),
-            ),
-          ),
-          Effect.onExit((exit) =>
-            clearInFlight.pipe(Effect.andThen(Deferred.done(decision.completion, exit))),
-          ),
-          Effect.forkIn(serviceScope, { startImmediately: true }),
+        yield* startSourceRefresh(
+          providerSource,
+          refreshEffect,
+          clearInFlight,
+          decision.completion,
         );
         return yield* Deferred.await(decision.completion);
       }
@@ -1829,31 +1838,11 @@ export const layer = Layer.effect(
           next.delete(providerSource.instanceId);
           return next;
         });
-        const probe = yield* usageRefresh.pipe(
-          Effect.ensuring(clearUsageInFlight),
-          Effect.flatMap((nextProvider) =>
-            correlateSnapshotWithSource(providerSource, nextProvider).pipe(
-              Effect.flatMap((provider) => syncProvider(providerSource, provider)),
-            ),
-          ),
-          Effect.onExit((exit) =>
-            clearUsageInFlight.pipe(Effect.andThen(Deferred.done(claimed.completion, exit))),
-          ),
-          Effect.forkIn(serviceScope, { startImmediately: true }),
-        );
-        // A check stuck in a driver leaves its slot, so the next refresh starts a new one
-        // instead of waiting with it. Its answer still counts if it comes after all.
-        yield* Fiber.await(probe).pipe(
-          Effect.timeoutOption(SOURCE_REFRESH_MAX_WAIT),
-          Effect.flatMap((exit) =>
-            Option.isSome(exit)
-              ? Effect.void
-              : clearUsageInFlight.pipe(
-                  Effect.andThen(Ref.get(providersRef)),
-                  Effect.flatMap((providers) => Deferred.succeed(claimed.completion, providers)),
-                ),
-          ),
-          Effect.forkIn(serviceScope),
+        yield* startSourceRefresh(
+          providerSource,
+          usageRefresh,
+          clearUsageInFlight,
+          claimed.completion,
         );
       }
       return yield* Deferred.await(claimed.completion);
@@ -2535,7 +2524,13 @@ export const layer = Layer.effect(
           }
           // Back off repeat stale/failed quota probes (1m -> 2m -> 4m -> 8m -> 15m cap)
           // so background callers do not re-probe failing sources every minute.
-          if (activeRetry !== undefined && now < activeRetry.nextRetryAt) return [];
+          // A clock correction can leave the retry farther away than the original delay.
+          if (
+            activeRetry !== undefined &&
+            now < activeRetry.nextRetryAt &&
+            activeRetry.nextRetryAt - now <= usageLimitRetryDelayMs(activeRetry.consecutiveStale)
+          )
+            return [];
           return [{ provider, source, previousConsecutive: activeRetry?.consecutiveStale ?? 0 }];
         });
         // Probes belong to the registry's scope. Timing out the caller's wait must not
@@ -2638,7 +2633,9 @@ export const layer = Layer.effect(
           const now = yield* Clock.currentTimeMillis;
           // From its start on, so a check that hangs holds up nobody after its three seconds.
           yield* Effect.forEach(
-            probes.filter(({ startedAt }) => now - startedAt < USAGE_PROBE_WAIT_MS),
+            probes.filter(
+              ({ startedAt }) => startedAt <= now && now - startedAt < USAGE_PROBE_WAIT_MS,
+            ),
             ({ startedAt, done }) =>
               Deferred.await(done).pipe(
                 Effect.timeoutOption(startedAt + USAGE_PROBE_WAIT_MS - now),

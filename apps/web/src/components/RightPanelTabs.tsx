@@ -79,6 +79,7 @@ import {
 import { useBrowserDefaults } from "~/browser/browserDefaults";
 import { ScrollArea } from "~/components/ui/scroll-area";
 import { PanelTabCloseButton } from "~/components/ui/panel-tab-close-button";
+import { canCopyFile } from "~/lib/copyFile";
 import { faviconUrlForOrigin } from "~/lib/favicon";
 import { useResolvedTheme } from "~/hooks/useTheme";
 import { useDeviceState } from "~/state/device";
@@ -138,6 +139,8 @@ interface RightPanelTabsProps {
   /** Tabs are draggable only when the owner can persist the new order. */
   onMoveSurface?: (surfaceId: string, toIndex: number) => void;
   onCopyFilePath: (relativePath: string) => void;
+  /** Copies the file of a tab itself. */
+  onCopyFile?: (surface: Extract<RightPanelSurface, { kind: "file" }>) => void;
   onAddBrowser: () => void;
   /**
    * Separate from `onAddBrowser` on purpose: that one is passed directly as a
@@ -227,6 +230,7 @@ const SURFACE_UNAVAILABLE_HINTS = {
 type TabContextMenuAction =
   | "rename"
   | "copy-path"
+  | "copy-file"
   | "toggle-mute"
   | "close"
   | "close-others"
@@ -1095,6 +1099,8 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
       if (surface.kind === "file" && surface.attachment === undefined) {
         items.push({ id: "copy-path", label: "Copy path" });
       }
+      if (surface.kind === "file" && props.onCopyFile && canCopyFile(props.environmentId))
+        items.push({ id: "copy-file", label: "Copy file" });
       const menuPreviewTabId = previewTabIdOf(surface, props.previewSessions);
       // Desktop overlay state only arrives once the preview manager has created
       // the tab. A server session id alone can still be ahead of that, and
@@ -1142,6 +1148,9 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
           if (surface.kind === "file" && surface.attachment === undefined) {
             props.onCopyFilePath(surface.relativePath);
           }
+          break;
+        case "copy-file":
+          if (surface.kind === "file") props.onCopyFile?.(surface);
           break;
         case "toggle-mute": {
           // menuOverlay repeats the disabled gate above: the desktop tab must

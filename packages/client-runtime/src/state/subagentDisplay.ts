@@ -344,7 +344,10 @@ export function resolveSubagentMetadata(input: {
 
 /** A failed task's result ends with this next step for its lead agent; people never need it. */
 const withoutLeadInstruction = (detail: string) =>
-  detail.replace(/\s*Continue this subagent with t3_thread_send\.\s*$/u, "");
+  detail.replace(
+    /\s*(?:Continue this subagent with|Fix access or switch before) t3_thread_send\.\s*$/u,
+    "",
+  );
 
 /** Live work leads with progress; settled work leads with its result. */
 export function subagentDetailPreview(input: {
@@ -428,6 +431,17 @@ export function subagentResultLine(result: string | null | undefined): string | 
   }
   const line = subagentCardDetail(opening.length > 0 ? opening.join("\n") : top);
   return line !== null && line.length > 280 ? `${line.slice(0, 280).trimEnd()}…` : line;
+}
+
+/** What came of a subagent that ended, as its card says it; null while it works or left nothing. */
+export function subagentOutcome(input: {
+  readonly status: OrchestrationV2TurnItemStatus;
+  readonly progress?: string | null | undefined;
+  readonly result?: string | null | undefined;
+}): string | null {
+  return isTerminalSubagentStatus(input.status)
+    ? (subagentResultLine(input.result?.trim()) ?? subagentCardDetail(input.progress?.trim()))
+    : null;
 }
 
 /**

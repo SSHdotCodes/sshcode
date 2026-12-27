@@ -277,6 +277,62 @@ it.live.each([
     }).pipe(Effect.scoped),
 );
 
+it.live.each([
+  { name: "another account", final: work, restart: false },
+  { name: "another provider after restart", final: other, restart: true },
+])(
+  "Continue on $name takes the queue past the failed account's limit",
+  ({ name, final, restart }) =>
+    Effect.gen(function* () {
+      const workspace = yield* checkpointWorkspace("continue-on-" + name);
+      const setup = yield* fixture("continue-on-" + name);
+      yield* Effect.gen(function* () {
+        const o = yield* limitedTurnWithQueue(
+          setup,
+          workspace,
+          send("next step", "queue_after_active", old),
+        );
+        if (restart) yield* o.resumeQueuedRuns;
+        const [failed, queued] = (yield* o.getThreadProjection(root)).runs;
+        assert.equal(queued?.queueHeld === true, restart);
+        const done = yield* watch(
+          (event) =>
+            event.type === "run.updated" &&
+            event.payload.id === queued!.id &&
+            event.payload.status === "completed",
+        );
+        yield* o.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("continue-on"),
+          threadId: root,
+          continueWorkOfRunId: failed!.id,
+          modelSelection: final,
+          text: "Continue.",
+          messageId: MessageId.make("continue-on"),
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          deliveryIntent: "auto",
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* Fiber.join(done).pipe(Effect.timeout("15 seconds"));
+        const after = yield* o.getThreadProjection(root);
+        assert.deepEqual(
+          (yield* Ref.get(setup.captured)).map((turn) => [
+            turn.text.split(/(?:User message|Then continue with the user's request):\n/).at(-1),
+            turn.modelSelection,
+          ]),
+          [
+            ["original work", old],
+            ["Continue.", final],
+            ["next step", final],
+          ],
+        );
+        assert.deepEqual(after.thread.modelSelection, final);
+      }).pipe(Effect.provide(setup.layer));
+    }).pipe(Effect.scoped),
+);
+
 it.live("a message queued with its own model keeps it across an idle selection change", () =>
   Effect.gen(function* () {
     const workspace = yield* checkpointWorkspace("account-move-review2-explicit");

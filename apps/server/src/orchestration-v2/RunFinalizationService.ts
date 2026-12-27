@@ -111,10 +111,11 @@ export const layerObserver = Layer.effect(
       refresh: ({ cwd, threadId, runId }) =>
         Effect.gen(function* () {
           const [, local] = yield* Effect.all(
-            [workspaceEntries.refresh(cwd), vcsStatus.refreshLocalStatus(cwd)],
+            [workspaceEntries.refresh(cwd), vcsStatus.refreshLocalStatusIfLoaded(cwd)],
             { concurrency: "unbounded" },
           );
-          if (runId === undefined || local.refName === null || local.isDefaultRef) return;
+          if (runId === undefined || local === null || local.refName === null || local.isDefaultRef)
+            return;
           const thread = yield* projections.getThreadShell(threadId);
           if (!thread || thread.branch !== local.refName) return;
           if (thread.activeRunId !== null && thread.activeRunId !== runId) return;

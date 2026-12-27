@@ -1,12 +1,12 @@
 import { PlusIcon } from "lucide-react";
-import type { ComponentProps, ReactNode } from "react";
+import { type ComponentProps, type ReactNode, useId } from "react";
 
 import { cn } from "../../lib/utils";
 import { THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS } from "./threadDetailsPanelStyles";
 
 /** Sections share header and content insets in both the sidebar and popover. */
 export function ThreadDetailsSection({
-  headingId,
+  headingId: headingPrefix,
   title,
   actions,
   separated = true,
@@ -20,6 +20,8 @@ export function ThreadDetailsSection({
   separated?: boolean;
   showHeading?: boolean;
 }) {
+  // Other chats' panels can stay mounted while this one is visible.
+  const headingId = `${headingPrefix}-${useId()}`;
   return (
     <section
       {...props}

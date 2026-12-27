@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as DebugLog from "../../../debug/DebugLog.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import { readCaller, refuseRestrictedCaller } from "../../threadAccess.ts";
 import { DebugToolkit, DebugLogInput } from "./tools.ts";
 
 const handle = Effect.fnUntraced(function* (input: typeof DebugLogInput.Type) {
@@ -12,6 +13,8 @@ const handle = Effect.fnUntraced(function* (input: typeof DebugLogInput.Type) {
       code: "capability_denied",
       message: "Debug logs need an agent thread.",
     });
+  const { caller, threads } = yield* readCaller();
+  yield* refuseRestrictedCaller(threads, caller, "Debug logs are not available in a linked chat.");
   const log = yield* DebugLog.DebugLog;
   if (input.action !== "start" && !input.sessionId)
     return yield* new OrchestratorMcpFailure({

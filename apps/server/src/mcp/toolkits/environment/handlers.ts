@@ -60,6 +60,7 @@ function mcpServersView(servers: { readonly [name: string]: McpServerEntry }) {
                 command: transport.command,
                 args: transport.args,
                 env: values(transport.env),
+                ...(transport.eager ? { eager: true } : {}),
               }
             : {
                 enabled,
@@ -88,6 +89,7 @@ interface McpServerInput {
   readonly command?: string;
   readonly args?: ReadonlyArray<string>;
   readonly env?: { readonly [name: string]: string };
+  readonly eager?: boolean;
   readonly url?: string;
   readonly headers?: { readonly [name: string]: string };
   readonly oauth?: { readonly clientId: string; readonly clientSecret?: string };
@@ -136,6 +138,7 @@ const mcpServerConfig = Effect.fn("EnvironmentToolkit.mcpServerConfig")(function
             command: server.command,
             args: server.args ?? [],
             env: variables,
+            ...(server.eager ? { eager: true } : {}),
           },
   } satisfies McpServerConfig;
   if (!isConfig(config))
@@ -191,7 +194,13 @@ const access = Effect.gen(function* () {
 export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
   t3_environment_read: McpToolAccess.reads(() =>
     Effect.gen(function* () {
-      const { descriptor, settings } = yield* access;
+      const { caller, threads, descriptor, settings } = yield* access;
+      yield* refuseRestrictedCaller(
+        threads,
+        caller,
+        "Environment details are not available in a linked chat.",
+      );
+      yield* settings.checkForFileChanges ?? Effect.void;
       const current = yield* settings.getSettings.pipe(Effect.mapError(unavailable));
       return {
         environmentId: descriptor.environmentId,
@@ -248,6 +257,7 @@ export const layerMcpServers = McpToolAccess.toLayer(McpServerManagementToolkit,
     Effect.gen(function* () {
       const { settings, caller, threads } = yield* access;
       yield* refuseRestrictedCaller(threads, caller, "A linked chat cannot read MCP settings.");
+      yield* settings.checkForFileChanges ?? Effect.void;
       const current = yield* settings.getSettings.pipe(Effect.mapError(unavailable));
       if (projectId === undefined) return mcpServersView(current.mcpServers);
       yield* requireProject(projectId);

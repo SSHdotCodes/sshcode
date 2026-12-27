@@ -38,6 +38,20 @@ describe("terminalModesAfter", () => {
     expect(terminalModesAfter(text)).toBe(modes);
   });
 
+  it("keeps the last valid grid across every cut, resets and full-screen switches", () => {
+    const mark = "\x1b]7770;1000;500\x07";
+    const start = "\x1b]7770;80;24\x07first" + mark + "\x1bc\x1b[?1049h\x1b[?2004h";
+    const output = start + "\x1b]7770;1;24\x07\x1b]7770;99;1001\x07\x1b]7770;2;501\x07last";
+    const expected = mark + "\x1b[?1049h\x1b[?2004h";
+    for (let cut = 0; cut <= output.length; cut++) {
+      expect(terminalModesAfter(output.slice(cut), terminalModesAfter(output.slice(0, cut)))).toBe(
+        expected,
+      );
+    }
+    expect(lacksStartOfFullScreen(expected + "last")).toBe(true);
+    expect(lacksStartOfFullScreen(start + "last")).toBe(false);
+  });
+
   it("gives the same answer wherever the output is cut", () => {
     const pieces = [
       "words",

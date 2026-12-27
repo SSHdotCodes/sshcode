@@ -117,7 +117,10 @@ export function resolveGitHubRepository(input: {
   return { host, locator: null };
 }
 
-/** `owner/name` or `host/owner/name`, as `gh --repo` and GH_REPO take them. */
+/**
+ * `owner/name` or `host/owner/name`, as `gh --repo` and GH_REPO take them, or the address of a
+ * clone. Null for the SSH address of a host that is not GitHub.
+ */
 export function parseGitHubRepositorySelector(
   selector: string,
   defaultHost: string,
@@ -133,6 +136,17 @@ export function parseGitHubRepositorySelector(
     } catch {
       return null;
     }
+  }
+  const scp = /^[^-@/\\:\s][^/\\:\s]*@([^@:/\s]+):(.+)$/.exec(trimmed);
+  if (scp !== null) {
+    const sshHost = scp[1]!.toLowerCase();
+    // Hostname characters, and the `_` SSH aliases such as `github.com-work_user` use.
+    if (!/^[a-z0-9._-]+$/.test(sshHost)) return null;
+    // GitHub Enterprise cannot be told by its name, only by being the host in use.
+    const host =
+      gitHubApiHostForRemote(trimmed) ?? (sshHost === defaultHost.toLowerCase() ? sshHost : null);
+    const [owner, name, ...rest] = scp[2]!.split("/").filter(Boolean);
+    return host !== null && owner && name && rest.length === 0 ? { host, owner, name } : null;
   }
   const parts = trimmed.split("/").filter(Boolean);
   if (parts.length === 2) return { host: defaultHost, owner: parts[0]!, name: parts[1]! };

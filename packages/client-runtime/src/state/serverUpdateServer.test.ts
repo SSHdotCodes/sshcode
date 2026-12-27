@@ -107,3 +107,80 @@ it.effect("says that the connection dropped while a computer was downloading its
     });
   }),
 );
+
+it.effect("stops waiting for a computer that is removed while it restarts into its update", () =>
+  Effect.gen(function* () {
+    const restarting = yield* Deferred.make<void>();
+    const session = {
+      client: {
+        [WS_METHODS.serverUpdateServerWithProgress]: () =>
+          Stream.make({
+            type: "complete",
+            result: { targetVersion: "2.0.0", method: "boot-service", updateId: "update" },
+          }),
+      } as unknown as WsRpcProtocolClient,
+    } as unknown as RpcSession;
+    const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+      target: TARGET,
+      state: yield* SubscriptionRef.make<SupervisorConnectionState>({
+        ...AVAILABLE_CONNECTION_STATE,
+        phase: "connected",
+      }),
+      session: yield* SubscriptionRef.make(Option.some(session)),
+      prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+      connect: Effect.void,
+      disconnect: Effect.void,
+      retryNow: Effect.void,
+    });
+    const entries = yield* SubscriptionRef.make(new Map([[environmentId, {}]]));
+    const config = {
+      environment: { serverVersion: "1.0.0", capabilities: { serverSelfUpdateProgress: true } },
+    } as unknown as ServerConfig;
+    const atoms = createServerEnvironmentAtoms(
+      Atom.runtime(
+        Layer.mergeAll(
+          Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
+            entries,
+            run: (_id: unknown, effect: Effect.Effect<unknown>) =>
+              Effect.provideService(
+                effect,
+                EnvironmentSupervisor.EnvironmentSupervisor,
+                supervisor,
+              ),
+            runStream: (_id: unknown, stream: Stream.Stream<unknown>) =>
+              Stream.provideService(
+                stream,
+                EnvironmentSupervisor.EnvironmentSupervisor,
+                supervisor,
+              ),
+            // As the registry does for a computer it no longer has: nothing comes, and no end.
+            followStream: () =>
+              Stream.fromEffect(Deferred.succeed(restarting, undefined)).pipe(
+                Stream.drain,
+                Stream.concat(Stream.never),
+              ),
+            stateChanges: () => SubscriptionRef.changes(supervisor.state),
+            retryNow: () => Effect.void,
+          } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+          Layer.succeed(
+            Persistence.EnvironmentCacheStore,
+            {} as Persistence.EnvironmentCacheStore["Service"],
+          ),
+        ),
+      ),
+      { initialConfigValueAtom: () => Atom.make(config) },
+    );
+    const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (registry) =>
+      Effect.sync(() => registry.dispose()),
+    );
+    const update = yield* Effect.promise(() =>
+      atoms.updateServer.run(registry, { environmentId, input: { targetVersion: "2.0.0" } }),
+    ).pipe(Effect.forkChild({ startImmediately: true }));
+    yield* Deferred.await(restarting);
+    yield* SubscriptionRef.set(entries, new Map());
+
+    expect((yield* Fiber.join(update))._tag).toBe("Failure");
+    // Nothing old waits for the computer should it be added again.
+    expect(registry.get(atoms.updateStateAtom(environmentId))).toEqual({ status: "idle" });
+  }),
+);

@@ -156,7 +156,8 @@ it.effect("reads the same digest without reading every idle subagent", () =>
       chat("has a working subagent", null, {}),
       chat("working", "has a working subagent", working),
       chat("has a failed subagent", null, {}),
-      chat("failed", "has a failed subagent", { status: "failed", lastError: "No network" }),
+      chat("failed", "has a failed subagent", { status: "failed", lastError: "No disk" }),
+      chat("failed by itself", null, { status: "failed", lastError: "No network" }),
       chat("has a subagent with a question", null, {}),
       chat("stopped", "has a subagent with a question", { status: "interrupted" }),
       chat("has old subagents", null, {}),
@@ -211,6 +212,8 @@ it.effect("reads the same digest without reading every idle subagent", () =>
     assert.deepEqual(digest, overviewSummaryDigest(all, items, now));
     for (const expected of ["its subagents are done", "No network", "Stopped"])
       assert.include(digest.text, expected);
+    // Its lead hears of a failed subagent; one nobody has seen is among the items.
+    assert.notInclude(digest.text, "No disk");
     assert.equal(digest.text.split("its subagents are done").length - 1, 2);
     assert.isFalse([...read].some((id) => id.startsWith("old ")));
   }),

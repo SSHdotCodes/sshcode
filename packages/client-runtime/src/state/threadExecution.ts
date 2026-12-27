@@ -772,7 +772,7 @@ export interface ProviderGoalPresentation {
   readonly objective: string;
   /** "12k / 50k tokens · 4m" for Codex, "2 checks" for Claude; null when nothing is reported. */
   readonly usage: string | null;
-  /** Only Codex stops a goal short of done, and only a stopped goal can resume. */
+  /** All but Claude stop a goal short of done, and only a stopped goal can resume. */
   readonly canResume: boolean;
 }
 

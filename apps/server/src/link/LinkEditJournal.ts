@@ -28,7 +28,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
-import { linkById } from "../orchestration-v2/ThreadLinks.ts";
+import { linkById, mergeLinkedEdits } from "../orchestration-v2/ThreadLinks.ts";
 import {
   LinkFolderError,
   type LinkFolderEdit,
@@ -480,17 +480,14 @@ export const make = (stateDir: string, writer: LinkFolderReaderShape) =>
           change: (thread) => {
             if (thread.deletedAt !== null) return Effect.succeed(undefined);
             applied = true;
-            const pending = thread.linkedEditNote;
-            const paths = [...new Set([...(pending?.paths ?? []), entry.path])];
             return Effect.succeed({
               thread: {
                 ...thread,
-                linkedEditNote: {
+                linkedEditNote: mergeLinkedEdits(thread.linkedEditNote, {
                   editId: entry.editId,
-                  peer: pending !== undefined && pending.peer !== entry.peer ? "" : entry.peer,
-                  paths: paths.slice(0, 8),
-                  ...(paths.length > 8 || pending?.more ? { more: true } : {}),
-                },
+                  peer: entry.peer,
+                  paths: [entry.path],
+                }),
               },
               items: [
                 {

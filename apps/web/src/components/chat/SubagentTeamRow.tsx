@@ -16,6 +16,7 @@ import {
   SubagentInlinePanel,
   useSubagentInlineOpen,
 } from "./SubagentCard";
+import { threadFindEntryProps } from "./threadFindHighlights";
 import { ThreadRelationshipIcon } from "./ThreadRelationshipIcon";
 
 /**
@@ -26,6 +27,9 @@ import { ThreadRelationshipIcon } from "./ThreadRelationshipIcon";
 export function SubagentTeamRow(props: {
   readonly title: string;
   readonly line: SubagentLine;
+  /** What find in chat counts the title for, and the line's detail once that is the result. */
+  readonly titleEntryId?: string | undefined;
+  readonly detailEntryId?: string | undefined;
   readonly status: OrchestrationV2TurnItemStatus | null;
   readonly statusLabel: string;
   readonly model: string | null;
@@ -58,7 +62,10 @@ export function SubagentTeamRow(props: {
         />
       </span>
       {/* A narrow row keeps the name whole and one word of state; its card has the rest. */}
-      <span className="w-2/5 min-w-0 shrink-0 truncate font-medium text-foreground/90 @max-sm/team:w-auto @max-sm/team:flex-1">
+      <span
+        className="w-2/5 min-w-0 shrink-0 truncate font-medium text-foreground/90 @max-sm/team:w-auto @max-sm/team:flex-1"
+        {...threadFindEntryProps(props.titleEntryId)}
+      >
         {props.title}
       </span>
       <span
@@ -77,7 +84,9 @@ export function SubagentTeamRow(props: {
             {line.detail === null ? null : <span className="@max-sm/team:hidden"> · </span>}
           </span>
         )}
-        <span className="@max-sm/team:hidden">{line.detail}</span>
+        <span className="@max-sm/team:hidden" {...threadFindEntryProps(props.detailEntryId)}>
+          {line.detail}
+        </span>
       </span>
       <span className="hidden max-w-40 shrink-0 truncate text-2xs text-muted-foreground @lg/team:inline">
         {props.facts}

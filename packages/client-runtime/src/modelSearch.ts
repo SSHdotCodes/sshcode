@@ -11,8 +11,9 @@ export type ModelPickerSearchableModel = {
   providerDisplayName: string;
   name: string;
   shortName?: string;
+  aliases?: ReadonlyArray<string> | undefined;
   subProvider?: string;
-  /** Matched only by words with a `/` ("tencent/hy4"), so plain searches stay as they were. */
+  /** Full IDs always match. Only fragments with a slash ("tencent/hy4") search inside IDs. */
   slug?: string;
   isFavorite?: boolean;
 };
@@ -65,11 +66,19 @@ function scoreFuzzyFieldMatch(field: string, token: string, fieldBase: number): 
   return best;
 }
 
-const collapseSearchWhitespace = (value: string) => value.replace(/\s+/gu, " ");
+// The whole name can be typed without separators. Keep decimal points in versions.
+const joinedName = (value: string) => value.replace(/[\s_-]+/gu, "");
 
 export function buildModelPickerSearchText(model: ModelPickerSearchableModel): string {
   return normalizeSearchQuery(
-    [model.name, model.shortName, model.subProvider, model.driverKind, model.providerDisplayName]
+    [
+      model.name,
+      model.shortName,
+      ...(model.aliases ?? []),
+      model.subProvider,
+      model.driverKind,
+      model.providerDisplayName,
+    ]
       .filter((value): value is string => typeof value === "string" && value.length > 0)
       .join(" "),
   );
@@ -79,20 +88,38 @@ function parseModelPickerQuery(query: string) {
   const tokens = normalizeSearchQuery(query)
     .split(/\s+/u)
     .filter((token) => token.length > 0);
-  return tokens.length === 0 ? null : { tokens, normalizedQuery: tokens.join(" ") };
+  if (tokens.length === 0) return null;
+  const normalizedQuery = tokens.join(" ");
+  return { tokens, normalizedQuery, wholeName: joinedName(normalizedQuery) };
 }
 
 function scoreParsedModelPickerSearch(
   model: ModelPickerSearchableModel,
-  parsed: { tokens: string[]; normalizedQuery: string },
+  parsed: NonNullable<ReturnType<typeof parseModelPickerQuery>>,
 ): number | null {
   const name = normalizeSearchQuery(model.name);
   const shortName = model.shortName ? normalizeSearchQuery(model.shortName) : "";
   if (
-    parsed.normalizedQuery === collapseSearchWhitespace(name) ||
-    parsed.normalizedQuery === collapseSearchWhitespace(shortName)
+    parsed.normalizedQuery === name.replace(/\s+/gu, " ") ||
+    parsed.normalizedQuery === shortName.replace(/\s+/gu, " ")
   ) {
     return MODEL_PICKER_EXACT_NAME_SCORE;
+  }
+  if (
+    parsed.wholeName &&
+    (parsed.wholeName === joinedName(name) || parsed.wholeName === joinedName(shortName))
+  ) {
+    return MODEL_PICKER_EXACT_NAME_SCORE + 1;
+  }
+  if (
+    parsed.wholeName &&
+    model.aliases?.some((alias) => parsed.wholeName === joinedName(normalizeSearchQuery(alias)))
+  ) {
+    return MODEL_PICKER_EXACT_NAME_SCORE + 2;
+  }
+
+  if (model.slug && parsed.normalizedQuery === normalizeSearchQuery(model.slug)) {
+    return MODEL_PICKER_EXACT_NAME_SCORE + 3;
   }
 
   const fields = getModelPickerSearchFields(model, name, shortName);
@@ -244,13 +271,4 @@ export function listMakerRoutesFirst<T>(
     byKey.delete(key);
   }
   return [...own, ...byKey.values()];
-}
-
-/** A model line without its version: "Muse Glimmer 1.5 30B" → "muse glimmer 30b". */
-function modelLine(name: string): string {
-  return name
-    .toLowerCase()
-    .split(/[\s:/()-]+/u)
-    .filter((word) => word && !/^v?\d+(?:\.\d+)*$/u.test(word))
-    .join(" ");
 }

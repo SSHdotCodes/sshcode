@@ -5,7 +5,7 @@ import { Blockquote } from "@tiptap/extension-blockquote";
 import { CodeBlock } from "@tiptap/extension-code-block";
 import { Heading } from "@tiptap/extension-heading";
 import { HorizontalRule } from "@tiptap/extension-horizontal-rule";
-import { type Command, type Editor, mergeAttributes } from "@tiptap/core";
+import { type Command, type Editor, Extension, markInputRule, mergeAttributes } from "@tiptap/core";
 import { BulletList, ListItem, OrderedList } from "@tiptap/extension-list";
 import { TaskItem } from "@tiptap/extension-task-item";
 import { TaskList } from "@tiptap/extension-task-list";
@@ -19,7 +19,12 @@ import {
 
 import { splitPromptIntoComposerSegments } from "~/composer-editor-mentions";
 import { nextOrderedMarkerText } from "~/composer-list-continuation";
-import { parseInlineMarkdown, RICH_TEXT_DELIMITERS, type RichTextMark } from "~/composer-rich-text";
+import {
+  parseInlineMarkdown,
+  richTextDelimiter,
+  RULE_LINE,
+  type RichTextMark,
+} from "~/composer-rich-text";
 import { collectInlineContextIds } from "~/lib/composerContextReferences";
 
 /**
@@ -71,6 +76,48 @@ export const ComposerCodeExtension = Code.extend({
 });
 
 /**
+ * Bold and italic remember that they were typed with underscores, so `__init__` is sent as it was
+ * written. Tiptap's own rules for underscores make the same marks without that.
+ */
+export const ComposerUnderscoreExtension = Extension.create({
+  name: "composer-underscores",
+  // Before the rules of the marks themselves.
+  priority: 1000,
+  addGlobalAttributes() {
+    return [
+      {
+        types: ["bold", "italic"],
+        attributes: { underscored: { default: false, rendered: false } },
+      },
+    ];
+  },
+  addInputRules() {
+    const { bold, italic } = this.editor.schema.marks;
+    const getAttributes = { underscored: true };
+    return [
+      ...(bold
+        ? [
+            markInputRule({
+              find: /(?:^|\s)(__(?!\s+__)([^_]+)__(?!\s+__))$/,
+              type: bold,
+              getAttributes,
+            }),
+          ]
+        : []),
+      ...(italic
+        ? [
+            markInputRule({
+              find: /(?:^|\s)(_(?!\s+_)([^_]+)_(?!\s+_))$/,
+              type: italic,
+              getAttributes,
+            }),
+          ]
+        : []),
+    ];
+  },
+});
+
+/**
  * Tiptap's block extensions each bind a chord that turns the current block
  * into their node (Mod-Shift-8 for a list, Mod-Alt-c for a fence, and so on).
  * The composer does not offer them, and they are not harmless: run inside a
@@ -112,8 +159,8 @@ const LIST_NESTING_KEYS = ["Tab", "Shift-Tab"];
 
 /**
  * Task list items keep their exact source indent in an attribute so nesting
- * round-trips byte-identically. Checkbox case (`[X]`) normalizes to `[x]` —
- * the same fixed-point deal as `__bold__` becoming `**bold**`.
+ * round-trips byte-identically. Checkbox case (`[X]`) normalizes to `[x]`,
+ * which reads back the same.
  */
 export const ComposerTaskItemExtension = TaskItem.extend({
   content: LIST_ITEM_CONTENT,
@@ -140,8 +187,7 @@ export const ComposerTaskItemExtension = TaskItem.extend({
  * inside a fence — the same deal as a checkbox marker.
  *
  * An empty block written with a blank line (```` ```\n\n``` ````) canonicalizes
- * to the blank-free form, the same fixed-point deal as `__bold__` becoming
- * `**bold**`.
+ * to the blank-free form, which reads back the same.
  */
 export const ComposerCodeBlockExtension = CodeBlock.extend({
   addAttributes() {
@@ -291,8 +337,7 @@ const ComposerBlockquoteExtension = Blockquote.extend({
  *
  * A rule cannot hold the caret, so a document never ends in one: an empty
  * line follows it, which the draft does not write (see `isTrailingLineAfterRule`).
- * A draft ending in `---\n` reads back the same way and so loses that newline,
- * the same fixed-point deal as `__bold__` becoming `**bold**`.
+ * A draft ending in `---\n` reads back the same way and so loses that newline.
  */
 const ComposerHorizontalRuleExtension = HorizontalRule.extend({
   addAttributes() {
@@ -542,12 +587,19 @@ function listJson(list: PendingList): InlineJson {
   return { type: "bulletList", content: items };
 }
 
-function textJsonForSpan(text: string, marks: RichTextMark[]): Record<string, unknown> {
+function textJsonForSpan(
+  text: string,
+  marks: RichTextMark[],
+  underscored: RichTextMark[] = [],
+): Record<string, unknown> {
   const json: Record<string, unknown> = { type: "text", text };
   if (marks.length > 0) {
     json.marks = [...marks]
       .sort((a, b) => MARK_NESTING_ORDER.indexOf(a) - MARK_NESTING_ORDER.indexOf(b))
-      .map((mark) => ({ type: MARK_TO_TIPTAP[mark] }));
+      .map((mark) => ({
+        type: MARK_TO_TIPTAP[mark],
+        ...(underscored.includes(mark) ? { attrs: { underscored: true } } : {}),
+      }));
   }
   return json;
 }
@@ -606,15 +658,17 @@ export function buildTiptapContent(
     .join("");
   let atomIndex = 0;
   const buildInline = (content: string): InlineJson[] => {
-    const spans = styling ? parseInlineMarkdown(content) : [{ text: content, marks: [] }];
+    const spans: ReturnType<typeof parseInlineMarkdown> = styling
+      ? parseInlineMarkdown(content)
+      : [{ text: content, marks: [] }];
     const inline: InlineJson[] = [];
     for (const span of spans) {
       span.text.split(sentinel).forEach((piece, index) => {
         if (index > 0) {
           const atom = atoms[atomIndex++]!;
-          inline.push({ ...atom, marks: textJsonForSpan("", span.marks).marks });
+          inline.push({ ...atom, marks: textJsonForSpan("", span.marks, span.underscored).marks });
         }
-        if (piece) inline.push(textJsonForSpan(piece, span.marks));
+        if (piece) inline.push(textJsonForSpan(piece, span.marks, span.underscored));
       });
     }
     return inline;
@@ -656,7 +710,7 @@ export function buildTiptapContent(
     if (!opening) {
       // A thematic break outranks a list: `- - -` and `* * *` are rules, and
       // `***` on its own line is a rule rather than an empty bold span.
-      if (blockSyntax && /^([-*_])(?:[ \t]*\1){2,}[ \t]*\r?$/.test(line)) {
+      if (blockSyntax && RULE_LINE.test(line)) {
         entries.push({ rule: line });
         continue;
       }
@@ -992,6 +1046,30 @@ function appendInlineRuns(
     }
     if (!settled) orderedMarks = orderMarks(children);
   }
+  const sourceOf = (child: ProseMirrorNode | undefined) =>
+    child === undefined || child.type.name === "hardBreak"
+      ? ""
+      : child.isText
+        ? child.text!
+        : readAtomSource(child);
+  // What each open style was opened with; it closes with the same.
+  const written = new Map<RichTextMark, string>();
+  const openMark = (mark: RichTextMark, index: number) => {
+    const depth = orderedMarks[index]!.indexOf(mark) + 1;
+    const path = orderedMarks[index]!.slice(0, depth);
+    let end = index + 1;
+    while (end < children.length && commonLength(path, orderedMarks[end]) === depth) end += 1;
+    const delimiter = richTextDelimiter(
+      mark,
+      children[index]!.marks.some(
+        ({ type, attrs }) => TIPTAP_TO_MARK[type.name] === mark && attrs.underscored === true,
+      ),
+      sourceOf(children[index - 1]),
+      sourceOf(children[end]),
+    );
+    written.set(mark, delimiter);
+    return delimiter;
+  };
   let inlineOffset = 0;
   children.forEach((child, index) => {
     const pmPos = contentStart + inlineOffset;
@@ -1003,14 +1081,14 @@ function appendInlineRuns(
     const marks = orderedMarks[index]!;
     const open = marks
       .slice(commonLength(marks, orderedMarks[index - 1]))
-      .map((mark) => RICH_TEXT_DELIMITERS[mark])
+      .map((mark) => openMark(mark, index))
       .join("");
     const close = marks
       .slice(commonLength(marks, orderedMarks[index + 1]))
       .toReversed()
-      .map((mark) => RICH_TEXT_DELIMITERS[mark])
+      .map((mark) => written.get(mark)!)
       .join("");
-    const source = child.isText ? child.text! : readAtomSource(child);
+    const source = sourceOf(child);
     const docLen = child.isText ? source.length : 1;
     const mdText = open + source + close;
     const collapsedLen = open.length + docLen + close.length;

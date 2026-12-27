@@ -12,6 +12,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { resolveServerBackgroundActivitySettings } from "./backgroundActivitySettings.ts";
 import { createModelSelection } from "./model.ts";
 import { resolveProjectScripts, projectScriptsInheritDefaults } from "./projectScripts.ts";
+import { resolveWorktreeCleanup } from "./projectSettings.ts";
 import {
   applyServerSettingsPatch,
   fallbackTextGenerationModelSelection,
@@ -122,6 +123,16 @@ describe("fallbackTextGenerationModelSelection", () => {
 });
 
 describe("serverSettings helpers", () => {
+  it("keeps the shown host list of a save out of the settings", () => {
+    const host = { id: "one", label: "First", target: "first.invalid" };
+    const next = applyServerSettingsPatch(FOLDED_SERVER_SETTINGS, {
+      deviceHosts: [host],
+      expectedDeviceHosts: [],
+    });
+    expect(next.deviceHosts).toEqual([host]);
+    expect(next).not.toHaveProperty("expectedDeviceHosts");
+  });
+
   it("merges a legacy device’s partial list of closed tips", () => {
     const closed = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
       accountTipDismissedThreads: ["thread-a", "thread-b"],
@@ -136,6 +147,20 @@ describe("serverSettings helpers", () => {
       applyServerSettingsPatch(closed, { accountTipDismissedThreads: ["thread-c"] })
         .accountTipDismissedThreads,
     ).toEqual(["thread-a", "thread-b", "thread-c"]);
+  });
+
+  it("drops the previous handoff writer's options when replacing its model", () => {
+    const id = ProviderInstanceId.make("codex");
+    const current = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      handoffBriefModelSelection: createModelSelection(id, "first", [
+        { id: "effort", value: "high" },
+      ]),
+    });
+    const replacement = createModelSelection(id, "second");
+    expect(
+      applyServerSettingsPatch(current, { handoffBriefModelSelection: replacement })
+        .handoffBriefModelSelection,
+    ).toEqual(replacement);
   });
 
   it("changes a cleanup rule without replacing the machine's other rules", () => {
@@ -156,6 +181,30 @@ describe("serverSettings helpers", () => {
       browserArtifactsAfterDays: null,
       logsAfterDays: 30,
     });
+  });
+  it("merges a rule on the latest custom checkout while another checkout enters Custom", () => {
+    const custom = ProjectId.make("custom");
+    const inherited = ProjectId.make("inherited");
+    const rules = resolveWorktreeCleanup(DEFAULT_SERVER_SETTINGS, null);
+    const entry = (changes: Partial<typeof rules>) => ({
+      worktreeCleanup: { mode: "custom" as const, rules: { ...rules, ...changes } },
+    });
+    const current = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      projectSettingsOverrides: { [custom]: entry({ worktreeAfterDays: 12 }) },
+    });
+    const saved = applyServerSettingsPatch(current, {
+      projectSettingsOverrideKeys: ["worktreeCleanup"],
+      projectWorktreeRuleKeysByProject: { [custom]: ["worktreeOnMerge"] },
+      projectSettingsOverrides: {
+        [custom]: entry({ worktreeAfterDays: 5, worktreeOnMerge: true }),
+        [inherited]: entry({ worktreeOnMerge: true }),
+      },
+    });
+    expect(saved.projectSettingsOverrides).toEqual({
+      [custom]: entry({ worktreeAfterDays: 12, worktreeOnMerge: true }),
+      [inherited]: entry({ worktreeOnMerge: true }),
+    });
+    expect(saved).not.toHaveProperty("projectWorktreeRuleKeysByProject");
   });
   it("replaces a source control host's patched field so a cleared account pin does not survive", () => {
     const pinned = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {

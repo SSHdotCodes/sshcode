@@ -183,20 +183,17 @@ const bootstrap = (shellEnvironmentFiber: Fiber.Fiber<void> | null) =>
       if (settings.wslOnly === true && settings.wslBackendEnabled === true) {
         yield* desktopWindow.showConnectingSplash;
       }
-      // Ensure the macOS login-shell PATH/locale/CA environment is installed
-      // before spawning the local server so the backend and its agents inherit it.
-      if (shellEnvironmentFiber !== null) {
-        yield* Fiber.join(shellEnvironmentFiber);
-      }
+      // The renderer needs the configured endpoint to identify its saved list.
+      // Only the child process needs the login shell, so the pool waits at spawn.
       yield* primaryBackend.start;
       yield* logBootstrapInfo("bootstrap backend start requested");
-      yield* Effect.forkScoped((yield* DesktopServerWatch.DesktopServerWatch).run);
       // The renderer is bundled and shows the saved chat list while the server
       // starts, so on macOS the window opens now rather than once it is ready.
       if (
         environment.platform === "darwin" &&
         !environment.isDevelopment &&
-        settings.wslOnly !== true
+        settings.wslOnly !== true &&
+        Option.isSome(yield* primaryBackend.currentConfig)
       ) {
         yield* desktopWindow.ensureMain.pipe(
           Effect.tap(() => logBootstrapInfo("main window opened while the backend starts")),
@@ -207,6 +204,10 @@ const bootstrap = (shellEnvironmentFiber: Fiber.Fiber<void> | null) =>
           ),
         );
       }
+      if (shellEnvironmentFiber !== null) {
+        yield* Fiber.join(shellEnvironmentFiber);
+      }
+      yield* Effect.forkScoped((yield* DesktopServerWatch.DesktopServerWatch).run);
       yield* appActivation.start.pipe(
         Effect.tap(() => logBootstrapInfo("desktop app control socket ready")),
         Effect.catch((error) =>

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - runs inside the Vitest process, outside any Effect runtime.
+// @effect-diagnostics nodeBuiltinImport:off globalDate:off - runs inside the Vitest process, outside any Effect runtime.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -8,33 +8,8 @@ import type { Plugin } from "vite-plus";
 
 const repoRoot = NodeURL.fileURLToPath(new URL("../..", import.meta.url));
 
-/**
- * Compiled code kept between local runs; CI starts clean. Spread into `test`.
- * Vitest keeps the transforms of this repo's modules; Node keeps the bytecode of
- * everything it loads itself (dependencies, and the processes tests start). Both
- * live in the folder Vitest empties when the lockfile changes.
- */
-export const persistentTestCaches: {
-  fsModuleCache?: boolean;
-  env?: Record<string, string>;
-} =
-  // oxlint-disable-next-line t3code/no-global-process-runtime -- Vite config runs on the test host.
-  process.platform === "linux" && !process.env.CI
-    ? {
-        fsModuleCache: true,
-        env: {
-          NODE_COMPILE_CACHE:
-            process.env.NODE_COMPILE_CACHE ??
-            NodePath.join(repoRoot, "node_modules/.vitest-cache/node-compile"),
-        },
-      }
-    : {};
-const MODULE_EXTENSIONS = [".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx", ".json", ".cjs", ".cts"];
-/** A quoted relative or `~/` path: imports, `vi.mock`, `new URL(…, import.meta.url)`. */
-const PATH_SPECIFIER = /["'`](\.\.?(?:\/[^"'`\n\\]*)?|~\/[^"'`\n\\]+)["'`]/g;
-/** Vite expands these into the list of matching files, which no key here can follow. */
-const FILE_LIST_IMPORT = /(?:\bimport\s*\(|\bnew\s+URL\s*\()\s*`[^`]*\$\{/;
-const MANIFEST = /^(?:package\.json|tsconfig.*\.json|babel\.config\..*|\.babelrc.*)$/;
+const MANIFEST =
+  /^(?:package\.json|pnpm-lock\.yaml|tsconfig.*\.json|babel\.config\..*|\.babelrc.*)$/;
 
 function entries(directory: string): ReadonlySet<string> {
   try {
@@ -43,6 +18,84 @@ function entries(directory: string): ReadonlySet<string> {
     return new Set();
   }
 }
+
+/** Package exports, path aliases and Babel settings all change what an unchanged module means. */
+export function workspaceManifestDigest(root: string): string {
+  const directories = [
+    root,
+    ...["apps", "packages"].flatMap((group) =>
+      [...entries(NodePath.join(root, group))].map((name) => NodePath.join(root, group, name)),
+    ),
+    NodePath.join(root, "scripts"),
+  ].toSorted();
+  const hash = NodeCrypto.createHash("sha1");
+  for (const directory of directories) {
+    for (const name of [...entries(directory)].filter((entry) => MANIFEST.test(entry)).toSorted()) {
+      const file = NodePath.join(directory, name);
+      hash.update(`${NodePath.relative(root, file)}\0${NodeFS.readFileSync(file, "utf8")}\0`);
+    }
+  }
+  return hash.digest("hex");
+}
+
+const cachesRoot = NodePath.join(repoRoot, "node_modules/.vitest-cache");
+const manifests = workspaceManifestDigest(repoRoot);
+const cacheFolder = NodePath.join(cachesRoot, manifests);
+
+/**
+ * Compiled code kept between local runs; CI starts clean. Spread into `test`.
+ * Vitest keeps the transforms of this repo's modules; Node keeps the bytecode of
+ * everything it loads itself (dependencies, and the processes tests start). Both
+ * live in a folder that a changed manifest or lockfile replaces, see `dropUnusedCaches`.
+ */
+export const persistentTestCaches: {
+  fsModuleCache?: boolean;
+  fsModuleCachePath?: string;
+  env?: Record<string, string>;
+} =
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Vite config runs on the test host.
+  process.platform !== "win32" && !process.env.CI
+    ? {
+        fsModuleCache: true,
+        fsModuleCachePath: cacheFolder,
+        env: {
+          NODE_COMPILE_CACHE:
+            process.env.NODE_COMPILE_CACHE ?? NodePath.join(cacheFolder, "node-compile"),
+        },
+      }
+    : {};
+
+const UNUSED_AFTER_MS = 2 * 60 * 60_000;
+
+/**
+ * Makes `current` the folder in use and removes those no run used for two hours. After each
+ * changed manifest all code is stored anew, some 500 MB, and nothing else would ever remove it.
+ * A folder used a moment ago stays, as a run from before the change may still read it.
+ */
+export function dropUnusedCaches(root: string, current: string, now = Date.now()) {
+  const folder = NodePath.join(root, current);
+  NodeFS.mkdirSync(folder, { recursive: true });
+  NodeFS.utimesSync(folder, now / 1000, now / 1000);
+  for (const name of entries(root)) {
+    if (name === current) continue;
+    const unused = NodePath.join(root, name);
+    const doomed = NodePath.join(root, `removing-${process.pid}-${name}`);
+    try {
+      if (now - NodeFS.statSync(unused).mtimeMs < UNUSED_AFTER_MS) continue;
+      // The parts of a split run start together: only one of them gets to remove it.
+      NodeFS.renameSync(unused, doomed);
+    } catch {
+      continue;
+    }
+    NodeFS.rmSync(doomed, { recursive: true, force: true });
+  }
+}
+
+const MODULE_EXTENSIONS = [".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx", ".json", ".cjs", ".cts"];
+/** A quoted relative or `~/` path: imports, `vi.mock`, `new URL(…, import.meta.url)`. */
+const PATH_SPECIFIER = /["'`](\.\.?(?:\/[^"'`\n\\]*)?|~\/[^"'`\n\\]+)["'`]/g;
+/** Vite expands these into the list of matching files, which no key here can follow. */
+const FILE_LIST_IMPORT = /(?:\bimport\s*\(|\bnew\s+URL\s*\()\s*`[^`]*\$\{/;
 
 /** The files that exist and could answer each path this module names. */
 export function resolvedPaths(file: string, sourceCode: string, webSource: string): string {
@@ -79,25 +132,6 @@ export function resolvedPaths(file: string, sourceCode: string, webSource: strin
   return key;
 }
 
-/** Package exports, path aliases and Babel settings all change what an unchanged module means. */
-export function workspaceManifestDigest(root: string): string {
-  const directories = [
-    root,
-    ...["apps", "packages"].flatMap((group) =>
-      [...entries(NodePath.join(root, group))].map((name) => NodePath.join(root, group, name)),
-    ),
-    NodePath.join(root, "scripts"),
-  ].toSorted();
-  const hash = NodeCrypto.createHash("sha1");
-  for (const directory of directories) {
-    for (const name of [...entries(directory)].filter((entry) => MANIFEST.test(entry)).toSorted()) {
-      const file = NodePath.join(directory, name);
-      hash.update(`${NodePath.relative(root, file)}\0${NodeFS.readFileSync(file, "utf8")}\0`);
-    }
-  }
-  return hash.digest("hex");
-}
-
 /**
  * Vitest keys a cached module on its own source and the Vite config, but the cached
  * code also holds where each import resolved to. Without this, renaming `foo.ts` to
@@ -108,7 +142,7 @@ export function moduleCacheKeyPlugin(): Plugin {
   return {
     name: "t3code:test-module-cache-key",
     configureVitest({ defineCacheKeyGenerator }) {
-      const manifests = workspaceManifestDigest(repoRoot);
+      if (persistentTestCaches.fsModuleCache) dropUnusedCaches(cachesRoot, manifests);
       const webSource = NodePath.join(repoRoot, "apps/web/src");
       defineCacheKeyGenerator(({ id, sourceCode }) => {
         const file = id.split("?", 1)[0]!;

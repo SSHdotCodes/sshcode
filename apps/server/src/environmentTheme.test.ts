@@ -176,6 +176,43 @@ it.layer(NodeServices.layer)("environment theme", (it) => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("lets go of a theme that came and went within ten seconds, its end unreported", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const reports = yield* Queue.unbounded<FileSystem.WatchEvent>();
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-environment-theme-" });
+      const layer = EnvironmentTheme.layer.pipe(
+        Layer.provide(
+          Layer.succeed(
+            FileSystem.FileSystem,
+            FileSystem.FileSystem.of({ ...fs, watch: () => Stream.fromQueue(reports) }),
+          ),
+        ),
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), baseDir)),
+      );
+      yield* Effect.gen(function* () {
+        const environmentTheme = yield* EnvironmentTheme.EnvironmentThemeService;
+        const { environmentThemesDir } = yield* ServerConfig.ServerConfig;
+        const file = `${environmentThemesDir}/nightfall.json`;
+        const seen = yield* Queue.unbounded<number>();
+        yield* environmentTheme.streamChanges.pipe(
+          Stream.runForEach((themes) => Queue.offer(seen, themes.length)),
+          Effect.forkScoped,
+        );
+        assert.equal(yield* Queue.take(seen), 0);
+
+        yield* fs.writeFileString(file, encodeThemeFile(NIGHTFALL_THEME));
+        yield* Queue.offer(reports, { _tag: "Create", path: "nightfall.json" });
+        yield* TestClock.adjust("1 second");
+        assert.equal(yield* Queue.take(seen), 1);
+
+        yield* fs.remove(file);
+        yield* TestClock.adjust("10 seconds");
+        assert.equal(yield* Queue.take(seen), 0);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("streams the current set first", () =>
     withEnvironmentThemes(
       { "nightfall.json": encodeThemeFile(NIGHTFALL_THEME) },

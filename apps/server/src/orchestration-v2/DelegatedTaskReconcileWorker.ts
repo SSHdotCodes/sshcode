@@ -33,13 +33,14 @@ export const sweep = Effect.fn("DelegatedTaskReconcileWorker.sweep")(function* (
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
     const scheduler = yield* Scheduler.Scheduler;
-    const nextSweepAt = yield* Ref.make(0);
+    const lastSweepAt = yield* Ref.make(Number.NEGATIVE_INFINITY);
     yield* scheduler.register(
       "delegated-task-reconcile",
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
-        if (now < (yield* Ref.get(nextSweepAt))) return;
-        yield* Ref.set(nextSweepAt, now + SWEEP_INTERVAL_MS);
+        const last = yield* Ref.get(lastSweepAt);
+        if (!Scheduler.intervalPassed(last, now, SWEEP_INTERVAL_MS)) return;
+        yield* Ref.set(lastSweepAt, now);
         yield* sweep();
       }),
     );

@@ -31,9 +31,19 @@ const Credentials = Schema.Struct({
 });
 const Config = Schema.Struct({
   oauthAccount: Schema.optional(
-    Schema.Struct({ organizationUuid: Schema.optional(Schema.String) }),
+    Schema.Struct({
+      organizationUuid: Schema.optional(Schema.String),
+      accountUuid: Schema.optional(Schema.Unknown),
+    }),
   ),
+  cachedUsageUtilization: Schema.optional(Schema.Unknown),
 });
+const decodeSavedUsage = Schema.decodeUnknownOption(
+  Schema.Struct({
+    accountUuid: Schema.NonEmptyString,
+    fetchedAtMs: Schema.Int.check(Schema.isGreaterThan(0)),
+  }),
+);
 const Grant = Schema.Struct({
   id: Schema.String.check(Schema.isPattern(GRANT_ID)),
   resets_left: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
@@ -188,14 +198,24 @@ export const readClaudeResetCredits = Effect.fn("readClaudeResetCredits")(
   Effect.orElseSucceed(() => undefined),
 );
 
-/** The CLI keeps the account record beside its settings, or in the home directory by default. */
-/** The organization the login is signed in to; one email can belong to several. */
-export const readClaudeOrganizationId = (accountConfigPath: string) =>
+/**
+ * What the CLI keeps about the login: the organization it is signed in to (one email can belong
+ * to several), and when it last read this account's plan usage.
+ */
+export const readClaudeAccount = (accountConfigPath: string) =>
   readJson(Config, accountConfigPath).pipe(
-    Effect.map((config) => config.oauthAccount?.organizationUuid?.trim() || undefined),
-    Effect.orElseSucceed(() => undefined),
+    Effect.map((config) => {
+      const saved = Option.getOrUndefined(decodeSavedUsage(config.cachedUsageUtilization));
+      return {
+        workspaceId: config.oauthAccount?.organizationUuid?.trim() || undefined,
+        usageSavedAt:
+          saved?.accountUuid === config.oauthAccount?.accountUuid ? saved?.fetchedAtMs : undefined,
+      };
+    }),
+    Effect.orElseSucceed(() => ({ workspaceId: undefined, usageSavedAt: undefined })),
   );
 
+/** The CLI keeps the account record beside its settings, or in the home directory by default. */
 export const claudeAccountConfigPath = Effect.fn("claudeAccountConfigPath")(function* (
   configDir: string | undefined,
 ) {

@@ -27,6 +27,7 @@ import * as ServerConfig from "../config.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as EventLogCompaction from "./EventLogCompaction.ts";
+import * as EventLogRetention from "./EventLogRetention.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -438,6 +439,33 @@ it("reads every cursor field and treats anything else as empty", () => {
   expect(EventLogCompaction.parseCursor('{"retainedFrom":-1}')).toEqual(empty);
 });
 
+it.effect("a second sweep cannot delete events below a floor that failed to save", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchestrationEventStore.OrchestrationEventStore;
+    const stored = yield* store.appendAgentEvents({
+      events: [1, 2, 3].map((index) => subagentItem(index, "Unchanged prompt")),
+    });
+    yield* writeCursor({ retainedFrom: 1 });
+    const context = yield* Layer.build(EventLogCompaction.layerCursor);
+    const cursor = Context.get(context, EventLogCompaction.EventLogCursor);
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const { stateDir } = yield* ServerConfig.ServerConfig;
+    // Block the temporary file, leaving the last good cursor in place.
+    yield* fs.makeDirectory(path.join(stateDir, `${EventLogCompaction.CURSOR_FILE}.tmp`));
+    const sweep = EventLogRetention.retainRecentEvents({
+      cutoffMillis: Date.parse("2026-11-01T00:00:00.000Z"),
+      floor: cursor.get.pipe(Effect.map((state) => state.retainedFrom)),
+      raiseFloor: (retainedFrom) => cursor.save({ retainedFrom }),
+      sweep: true,
+    });
+    yield* Effect.flip(sweep);
+    yield* Effect.result(sweep);
+    expect(yield* readCursor).toEqual({ retainedFrom: 1 });
+    expect(yield* store.readAgentEvents().pipe(Stream.runCollect)).toEqual(stored);
+  }).pipe(Effect.scoped, Effect.provide(layerCompaction)),
+);
+
 it.effect("deletes expired events in the background, saving the floor first", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse("2026-11-20T00:00:00.000Z"));
@@ -464,6 +492,9 @@ it.effect("deletes expired events in the background, saving the floor first", ()
           agedThrough: 0,
           shortenedThrough: 0,
         });
+        // The server itself follows right after the disk, before it deletes anything.
+        for (let attempt = 0; attempt < 100 && (yield* canReplayAfter(2)); attempt += 1)
+          yield* TestClock.withLive(Effect.sleep("10 millis"));
         expect(yield* canReplayAfter(2)).toBe(false);
         expect(yield* canReplayAfter(3)).toBe(true);
         let left = stored;

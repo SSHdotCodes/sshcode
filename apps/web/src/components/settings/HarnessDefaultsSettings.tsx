@@ -128,7 +128,7 @@ function EnvironmentHarnessDefaults({
       <SettingsRow
         id="default-harness"
         title="Default harness"
-        description="What new chats start with, here and on your phone. Anything not set here uses what you picked last."
+        description="New chats in every project on this computer use these defaults, even from your phone. Unset choices use your last pick."
         resetAction={
           state?.defaultHarness ? (
             <SettingResetButton

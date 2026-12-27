@@ -100,6 +100,15 @@ describe("Overview agent", () => {
       }),
       "/compact",
     );
+    // A path at the start is a question about it, no command.
+    assert.include(
+      overviewPromptText({
+        threadId: ThreadId.make("overview-1"),
+        appContext,
+        message: message("/var/log/app.log keeps growing. Why?"),
+      }),
+      "2 chats working.",
+    );
     assert.strictEqual(
       overviewPromptText({
         threadId: ThreadId.make("thread-1"),

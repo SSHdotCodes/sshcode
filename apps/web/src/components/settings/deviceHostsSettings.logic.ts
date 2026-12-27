@@ -9,7 +9,7 @@ export function updateDeviceHosts(
   hosts: ReadonlyArray<SshDeviceHostConfig>,
   host: SshDeviceHostConfig,
   remove: boolean,
-  original = host,
+  original?: SshDeviceHostConfig,
 ): ReadonlyArray<SshDeviceHostConfig> {
   const sameDestination = (candidate: SshDeviceHostConfig, other: SshDeviceHostConfig) =>
     candidate.target === other.target &&
@@ -26,16 +26,28 @@ export function updateDeviceHosts(
   };
   // A retry can encounter the updated destination on an environment that
   // already saved, including one with a different environment-local host ID.
+  const shown = original ?? host;
   const existing =
-    hosts.find((candidate) => candidate.id === original.id) ??
-    findDestination(original) ??
-    (remove ? undefined : findDestination(host));
-  if (remove) return hosts.filter((candidate) => candidate.id !== existing?.id);
-  return existing
-    ? hosts.map((candidate) =>
-        candidate.id === existing.id ? { ...host, id: existing.id } : candidate,
-      )
-    : [...hosts, host];
+    hosts.find((candidate) => candidate.id === shown.id) ??
+    findDestination(shown) ??
+    (original && !remove ? findDestination(host) : undefined);
+  // Only Add creates a missing host. Editing its name on one computer must not
+  // copy the connection details to another computer.
+  if (!existing) return remove || original ? hosts : [...hosts, host];
+  if (remove) return hosts.filter((candidate) => candidate !== existing);
+  const port = original && original.port === host.port ? existing.port : host.port;
+  const identityFile =
+    original && original.identityFile === host.identityFile
+      ? existing.identityFile
+      : host.identityFile;
+  const updated = {
+    id: existing.id,
+    label: original?.label === host.label ? existing.label : host.label,
+    target: original?.target === host.target ? existing.target : host.target,
+    ...(port === undefined ? {} : { port }),
+    ...(identityFile === undefined ? {} : { identityFile }),
+  };
+  return hosts.map((candidate) => (candidate === existing ? updated : candidate));
 }
 
 /** One line for each computer that did not take a change, with the reason it gave. */

@@ -1,3 +1,4 @@
+import { isChatOnSettledShelf } from "@t3tools/client-runtime/state/chat-order";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -15,14 +16,21 @@ import { useAtomCommand } from "../../state/use-atom-command";
 export type ThreadReadAction = "mark-read" | "mark-unread";
 
 export function threadReadMenuAction(
-  thread: Pick<EnvironmentThreadShell, "lastVisitedAt">,
+  thread: EnvironmentThreadShell | Pick<EnvironmentThreadShell, "lastVisitedAt">,
   unread: boolean,
 ) {
   // This field is absent on servers that predate visited tracking.
   if (thread.lastVisitedAt === undefined) return null;
   return unread
     ? { id: "mark-read" as const, title: "Mark read", image: "envelope.open" }
-    : { id: "mark-unread" as const, title: "Mark unread", image: "envelope.badge" };
+    : {
+        id: "mark-unread" as const,
+        title: "Mark unread",
+        image: "envelope.badge",
+        ...("settledOverride" in thread && isChatOnSettledShelf(thread)
+          ? { subtitle: "Un-settle first to mark unread.", attributes: { disabled: true } }
+          : {}),
+      };
 }
 
 export function useThreadReadAction() {

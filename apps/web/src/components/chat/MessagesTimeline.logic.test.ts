@@ -36,6 +36,7 @@ import {
   timelineTurnFoldRunIdsByEntryId,
   timelineSelectionSpanRowIds,
   timelineMessageLengthBucket,
+  openingTimelineRowHeight,
   deriveMessagesTimelineRowsWithState,
   openingBriefMessageId,
   shouldCollapseUserMessage,
@@ -2150,6 +2151,98 @@ describe("deriveMessagesTimelineRows", () => {
         runId: run2,
         label: restarted ? "Worked for 47s before restart" : "You stopped after 47s",
       }),
+    ]);
+  });
+
+  it("labels a restart-cancelled turn with no continuation run as before restart, not You stopped", () => {
+    const runId = RunId.make("run-approval-cut");
+    const noticeId = TurnItemId.make(
+      `turn-item:run:${encodeURIComponent(runId)}:signal:server-restart`,
+    );
+    const now = DateTime.makeUnsafe("2026-01-01T00:06:47.000Z");
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries: [
+        {
+          id: "u1",
+          kind: "message",
+          createdAt: "2026-01-01T00:06:00.000Z",
+          message: {
+            id: MessageId.make("u1"),
+            role: "user",
+            text: "Run cleanup",
+            createdAt: "2026-01-01T00:06:00.000Z",
+            updatedAt: "2026-01-01T00:06:00.000Z",
+            streaming: false,
+            runId,
+          },
+        },
+        {
+          id: "tool-1",
+          kind: "work",
+          createdAt: "2026-01-01T00:06:10.000Z",
+          entry: {
+            id: "tool-1",
+            createdAt: "2026-01-01T00:06:10.000Z",
+            label: "Approval expired",
+            tone: "tool",
+            runId,
+          },
+        },
+        {
+          id: noticeId,
+          kind: "work",
+          createdAt: "2026-01-01T00:06:47.000Z",
+          entry: {
+            id: noticeId,
+            createdAt: "2026-01-01T00:06:47.000Z",
+            label: "The server restarted before this turn finished.",
+            tone: "info",
+            itemType: "system_notice",
+            runId,
+            projectedItem: {
+              position: 2,
+              visibility: "local",
+              sourceThreadId: ThreadId.make("thread-1"),
+              sourceItemId: noticeId,
+              item: {
+                id: noticeId,
+                type: "system_notice",
+                threadId: ThreadId.make("thread-1"),
+                runId,
+                nodeId: null,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 2,
+                status: "completed",
+                title: null,
+                message: "The server restarted before this turn finished.",
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+              },
+            },
+          },
+        },
+      ],
+      runs: [
+        {
+          id: runId,
+          status: "cancelled",
+          startedAt: DateTime.makeUnsafe("2026-01-01T00:06:00.000Z"),
+          completedAt: now,
+        },
+      ],
+      isWorking: false,
+      activeTurnStartedAt: null,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+
+    const folds = rows.filter((row) => row.kind === "turn-fold");
+    expect(folds).toEqual([
+      expect.objectContaining({ runId, label: "Worked for 47s before restart" }),
     ]);
   });
 
@@ -5578,6 +5671,21 @@ describe("linked timeline resources", () => {
     expect(rows[1]).toMatchObject({ subagents: [{ item: { id: "a" } }, { item: { id: "b" } }] });
   });
 
+  it("keeps a fork's inherited team separate from the current chat's live roster", () => {
+    const rows = deriveMessagesTimelineRows({
+      ...common,
+      timelineEntries: (["inherited", "inherited", "local"] as const).map((visibility, index) => {
+        const entry = event(`member-${index}`, "subagent");
+        return { ...entry, projectedItem: { ...entry.projectedItem, visibility } };
+      }),
+      expandedRunIds: new Set([runId]),
+    });
+    expect(rows.filter((row) => row.kind === "event").map((row) => row.id)).toEqual([
+      "member-0",
+      "member-2",
+    ]);
+  });
+
   it("ends a burst of sibling subagents at a reply or unrelated work", () => {
     const message = (id: string, role: "user" | "assistant") => ({
       kind: "message" as const,
@@ -6963,6 +7071,28 @@ describe("shouldCollapseUserMessage", () => {
 });
 
 describe("timeline message size estimates", () => {
+  it("starts with fewer rows for multiline replies without letting an old or enormous answer dominate", () => {
+    const answer = (text: string) => {
+      const { visibleTurnItems } = makeStreamingTimelineFixture(text);
+      return deriveMessagesTimelineRows({
+        timelineEntries: deriveTimelineEntriesFromVisibleTurnItems({
+          visibleTurnItems,
+          optimisticMessages: [],
+        }),
+        isWorking: false,
+        turnDiffSummaries: [],
+        supportsConversationRollback: false,
+      });
+    };
+    const short = answer("OK");
+    const code = answer("\nconst line = 1;".repeat(30));
+    expect(openingTimelineRowHeight(short)).toBe(90);
+    expect(openingTimelineRowHeight(code)).toBeGreaterThan(90);
+    expect(openingTimelineRowHeight([...code, ...short, ...short, ...short])).toBe(90);
+    expect(openingTimelineRowHeight(answer("\nline".repeat(50_000)))).toEqual(
+      openingTimelineRowHeight(code),
+    );
+  });
   it("separates long replies from short replies in doubling length buckets", () => {
     expect(
       [0, 999, 1_999, 2_000, 4_000, 64_000].map((length) =>

@@ -13,6 +13,9 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 const state = vi.hoisted(() => ({
   settings: {} as typeof DEFAULT_SERVER_SETTINGS,
   run: vi.fn(),
+  update: vi.fn(),
+  worktreesDirectory: false,
+  other: null as typeof DEFAULT_SERVER_SETTINGS | null,
   report: null as StorageCleanupReport | null,
   maintenanceSupported: true,
   computers: ["env"],
@@ -50,14 +53,16 @@ vi.mock("./SettingsScopeContext", () => ({
       environmentId,
       label: environmentId === "env" ? "Machine" : environmentId,
       serverConfig: {
-        settings: state.settings,
+        settings: environmentId === "other" && state.other ? state.other : state.settings,
         environment: {
           capabilities: {
             storageCleanup: true,
             storageCleanupRun: true,
             ...(state.maintenanceSupported ? { storageMaintenance: true } : {}),
             settledWorktreeCleanup: true,
+            ...(state.worktreesDirectory ? { worktreesDirectory: true } : {}),
           },
+          platform: { os: "darwin", arch: "arm64" },
         },
       },
     }));
@@ -65,7 +70,10 @@ vi.mock("./SettingsScopeContext", () => ({
       scope: { kind: "environment" },
       environments: computers,
       connectedEnvironments: computers,
-      targets: [],
+      targets: computers.map(({ serverConfig }) => ({
+        settings: serverConfig.settings,
+        sources: { worktreeCleanup: "environment" },
+      })),
       target: null,
     };
   },
@@ -73,7 +81,7 @@ vi.mock("./SettingsScopeContext", () => ({
 vi.mock("./useScopedSettings", () => ({
   useScopedSettings: () => state.settings,
   useScopedSettingsMixed: () => false,
-  useUpdateScopedSettings: () => vi.fn(),
+  useUpdateScopedSettings: () => state.update,
   useClearScopedSettings: () => vi.fn(),
 }));
 vi.mock("./settingsLayout", () => ({
@@ -82,15 +90,18 @@ vi.mock("./settingsLayout", () => ({
   SettingsRow: ({
     title,
     description,
+    status,
     control,
   }: {
     title: ReactNode;
     description: ReactNode;
+    status?: ReactNode;
     control: ReactNode;
   }) => (
     <div>
       <h3>{title}</h3>
       {description}
+      {status}
       {control}
     </div>
   ),
@@ -102,6 +113,7 @@ vi.mock("./settingsLayout", () => ({
 vi.mock("../ui/toast", () => ({ toastManager: { add: vi.fn() } }));
 
 import { toastManager } from "../ui/toast";
+import { RefusedSettings } from "./refusedSettings";
 import { StorageSettingsPanel, worktreesLocationDescription } from "./StorageSettings";
 
 let root: Root;
@@ -127,7 +139,10 @@ beforeEach(() => {
   state.maintenanceSupported = true;
   state.computers = ["env"];
   state.namesHidden = false;
+  state.worktreesDirectory = false;
   state.run.mockReset();
+  state.update.mockReset();
+  state.other = null;
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -139,11 +154,13 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function render() {
+async function render(scopeKey?: string) {
   await act(async () =>
     root.render(
       <RegistryProvider>
-        <StorageSettingsPanel />
+        <RefusedSettings>
+          <StorageSettingsPanel key={scopeKey} />
+        </RefusedSettings>
       </RegistryProvider>,
     ),
   );
@@ -151,6 +168,75 @@ async function render() {
     (button) => button.textContent === "Delete now",
   )!;
 }
+
+it.each([true, false])(
+  "shows mixed cleanup switches in either computer order (first enabled: %s)",
+  async (first) => {
+    state.computers = ["env", "other"];
+    const enabled = {
+      ...state.settings,
+      storageCleanup: {
+        ...state.settings.storageCleanup,
+        worktreeOnMerge: true,
+        worktreeOnDelete: true,
+        worktreeUnchanged: true,
+        worktreeSettledAfterDays: 0,
+        worktreeAfterDays: 30,
+        logsAfterDays: 8,
+        browserArtifactsAfterDays: 2,
+      },
+    };
+    state.other = first ? state.settings : enabled;
+    if (first) state.settings = enabled;
+    await render();
+    const switches = [...container.querySelectorAll<HTMLButtonElement>('[role="switch"]')];
+    expect(switches).toHaveLength(7);
+    expect(switches.map((el) => el.getAttribute("aria-checked"))).toEqual(Array(7).fill("mixed"));
+    expect(container.textContent).not.toContain("Off");
+    await act(async () =>
+      switches.find((el) => el.getAttribute("aria-label") === "Delete settled worktrees")!.click(),
+    );
+    expect(state.update).toHaveBeenCalledExactlyOnceWith({
+      storageCleanup: { worktreeSettledAfterDays: null },
+    });
+  },
+);
+
+it("shows that cleanup is on with different day counts and never copies the first on blur", async () => {
+  state.computers = ["env", "other"];
+  state.settings = {
+    ...state.settings,
+    storageCleanup: { ...state.settings.storageCleanup, logsAfterDays: 14 },
+  };
+  state.other = {
+    ...state.settings,
+    storageCleanup: { ...state.settings.storageCleanup, logsAfterDays: 90 },
+  };
+  await render();
+  const field = container.querySelector<HTMLInputElement>(
+    '[aria-label="Delete old rotated logs in days"]',
+  )!;
+  await act(async () => field.focus());
+  await act(async () => field.blur());
+  expect(state.update).not.toHaveBeenCalled();
+  expect(field.value).toBe("");
+  expect(field.placeholder).toBe("Mixed");
+  expect(
+    container.querySelector('[aria-label="Delete old rotated logs"]')?.getAttribute("aria-checked"),
+  ).toBe("true");
+});
+
+it("does not promise to keep ignored files when another computer deletes them", async () => {
+  state.computers = ["env", "other"];
+  state.other = state.settings;
+  state.settings = {
+    ...state.settings,
+    storageCleanup: { ...state.settings.storageCleanup, worktreeKeepWhen: "any-local-files" },
+  };
+  await render();
+  expect(container.textContent).not.toContain("Includes ignored files");
+  expect(container.textContent).toContain("Some computers can delete ignored files");
+});
 
 it.each(["machine-wide immediate", "project custom"])(
   "runs cleanup when only %s settled retention is enabled",
@@ -493,3 +579,65 @@ it("shows no chat title or folder of a worktree while names are hidden", async (
   expect(JSON.stringify(vi.mocked(toastManager.add).mock.calls)).toContain("Its chats and branch");
   expect(JSON.stringify(vi.mocked(toastManager.add).mock.calls)).not.toContain("secret");
 });
+
+it("takes only the full path of a folder for new worktrees, and keeps a wrong one to be corrected", async () => {
+  state.worktreesDirectory = true;
+  await render();
+  const input = container.querySelector<HTMLInputElement>("[aria-label='Worktree location']")!;
+  const type = (text: string) =>
+    act(async () => {
+      input.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, text);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.blur();
+    });
+
+  for (const wrong of ["worktrees", "../worktrees", "$HOME/worktrees", "/", "D:\\"]) {
+    await type(wrong);
+    expect(container.querySelector("[role=alert]")!.textContent).toBe(
+      "Not saved. Enter the full path of a folder, such as ~/worktrees.",
+    );
+    expect(input.value).toBe(wrong);
+  }
+  expect(state.update).not.toHaveBeenCalled();
+
+  for (const right of ["~/worktrees", "/data/worktrees ", "D:\\worktrees"]) {
+    await type(right);
+    expect(container.querySelector("[role=alert]")).toBeNull();
+    expect(state.update).toHaveBeenLastCalledWith({ worktreesDirectory: right.trim() });
+  }
+
+  await type("worktrees");
+  await type("");
+  expect(container.querySelector("[role=alert]")).toBeNull();
+});
+
+it.each([true, false])(
+  "keeps refused worktree folders on their own computer (remount: %s)",
+  async (remount) => {
+    state.worktreesDirectory = true;
+    const location = () =>
+      container.querySelector<HTMLInputElement>("[aria-label='Worktree location']")!;
+    await render(remount ? state.computers[0] : undefined);
+    await act(async () => {
+      const input = location();
+      input.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        input,
+        "relative",
+      );
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.blur();
+    });
+    state.computers = ["other"];
+    state.settings = { ...state.settings, worktreesDirectory: "/other" };
+    await render(remount ? state.computers[0] : undefined);
+    expect(location().value).toBe("/other");
+    expect(container.querySelector("[role=alert]")).toBeNull();
+    state.computers = ["env"];
+    await render(remount ? state.computers[0] : undefined);
+    expect(location().value).toBe("relative");
+    expect(container.querySelector("[role=alert]")).not.toBeNull();
+    expect(state.update).not.toHaveBeenCalled();
+  },
+);

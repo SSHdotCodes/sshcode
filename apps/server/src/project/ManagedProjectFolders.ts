@@ -49,6 +49,18 @@ export class ScratchUnavailableError extends Schema.TaggedError<ScratchUnavailab
   }
 }
 
+function folderAccessProblem(cause: unknown) {
+  if (!PlatformError.isPlatformError(cause)) return;
+  // The Node file system tags EACCES as PermissionDenied but leaves EPERM and EROFS as Unknown.
+  const code = (cause.reason.cause as NodeJS.ErrnoException | undefined)?.code;
+  if (code === "EROFS") {
+    return "This location is read-only. Add an existing folder you can write to as a project.";
+  }
+  if (cause.reason._tag === "PermissionDenied" || code === "EPERM") {
+    return "SSHCode needs permission to write here. Check folder access or add an existing folder as a project.";
+  }
+}
+
 export class ScratchFolderError extends Schema.TaggedError<ScratchFolderError>()(
   "ScratchFolderError",
   {
@@ -57,7 +69,10 @@ export class ScratchFolderError extends Schema.TaggedError<ScratchFolderError>()
   },
 ) {
   override get message(): string {
-    return "The folder for chats without a project could not be created. Check that the disk is not full.";
+    return (
+      folderAccessProblem(this.cause) ??
+      "The folder for chats without a project could not be created. Check that the disk is not full."
+    );
   }
 }
 
@@ -83,7 +98,10 @@ export class NamedProjectFolderError extends Schema.TaggedError<NamedProjectFold
   },
 ) {
   override get message(): string {
-    return "The folder for the project could not be created. Check that the disk is not full.";
+    return (
+      folderAccessProblem(this.cause) ??
+      "The folder for the project could not be created. Check that the disk is not full."
+    );
   }
 }
 

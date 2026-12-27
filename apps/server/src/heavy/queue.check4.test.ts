@@ -33,7 +33,7 @@ const cliEnv = (root: string): NodeJS.ProcessEnv => {
  */
 const slowStopper = (log: string, { ignoreInt = false, signals = 1 } = {}) =>
   `const fs=require("fs");const log=${JSON.stringify(log)};let left=${signals};
-   const stop=(s)=>{fs.appendFileSync(log,s+"\\n");if(--left===0)setTimeout(()=>{fs.appendFileSync(log,"done\\n");process.exit(0)},1000)};
+   const stop=(s)=>{fs.appendFileSync(log,s+"\\n");console.log(s);if(--left===0)setTimeout(()=>{fs.appendFileSync(log,"done\\n");process.exit(0)},1000)};
    process.on("SIGTERM",()=>stop("TERM"));process.on("SIGHUP",()=>stop("HUP"));
    process.on("SIGINT",()=>stop(${ignoreInt ? '"INT ignored"' : '"INT"'}));
    console.log("ready "+process.ppid);setInterval(()=>{},1000)`;
@@ -44,11 +44,13 @@ const startWrapper = (root: string, script: string) => {
     [BIN, "heavy", "--", process.execPath, "-e", script],
     { env: cliEnv(root), stdio: ["ignore", "pipe", "ignore"], detached: true },
   );
+  const firstTerm = Promise.withResolvers<void>();
   const stage2 = new Promise<number>((resolve) => {
     let seen = "";
     wrapper.stdout.on("data", (bytes: Buffer) => {
       seen += bytes.toString("utf8");
-      const match = /ready (\d+)/.exec(seen);
+      const match = /ready (\d+)\n/.exec(seen);
+      if (seen.includes("TERM\n")) firstTerm.resolve();
       if (match !== null) resolve(Number(match[1]));
     });
   });
@@ -56,7 +58,7 @@ const startWrapper = (root: string, script: string) => {
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
     wrapper.once("exit", (code, signal) => resolve({ code, signal })),
   );
-  return { wrapper, stage2, exited };
+  return { wrapper, stage2, exited, firstTerm: firstTerm.promise };
 };
 
 const logAt = (log: string) => (NodeFS.existsSync(log) ? NodeFS.readFileSync(log, "utf8") : "");
@@ -106,18 +108,8 @@ describe("t3 heavy check 4: the wrapper outlives the command it started", () => 
       await run.stage2;
       process.kill(run.wrapper.pid!, "SIGTERM");
       // The first forward has reached the command before the second signal is sent.
-      await new Promise<void>((resolve) => {
-        const watcher = NodeFS.watch(root, () => {
-          if (logAt(log).includes("TERM")) {
-            watcher.close();
-            resolve();
-          }
-        });
-        if (logAt(log).includes("TERM")) {
-          watcher.close();
-          resolve();
-        }
-      });
+      await run.firstTerm;
+      expect(logAt(log)).toContain("TERM");
       process.kill(run.wrapper.pid!, "SIGTERM");
       const exit = await run.exited;
       const seen = logAt(log);
@@ -135,19 +127,10 @@ describe("t3 heavy check 4: the wrapper outlives the command it started", () => 
       const log = NodePath.join(root, "log");
       const run = startWrapper(root, slowStopper(log, { signals: 2 }));
       const stage2 = await run.stage2;
+      expect(stage2).toBeGreaterThan(1);
       process.kill(stage2, "SIGTERM");
-      await new Promise<void>((resolve) => {
-        const watcher = NodeFS.watch(root, () => {
-          if (logAt(log).includes("TERM")) {
-            watcher.close();
-            resolve();
-          }
-        });
-        if (logAt(log).includes("TERM")) {
-          watcher.close();
-          resolve();
-        }
-      });
+      await run.firstTerm;
+      expect(logAt(log)).toContain("TERM");
       process.kill(stage2, "SIGTERM");
       const exit = await run.exited;
       const seen = logAt(log);

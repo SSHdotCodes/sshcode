@@ -65,6 +65,8 @@ export const McpStdioTransport = Schema.Struct({
   command: TrimmedNonEmptyString.check(publicField),
   args: Schema.Array(publicArgument).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   env: Schema.Array(McpServerVariable).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  /** Starts with every chat instead of with the first call, for one that watches files or opens a port. */
+  eager: Schema.optionalKey(Schema.Boolean),
 });
 export type McpStdioTransport = typeof McpStdioTransport.Type;
 

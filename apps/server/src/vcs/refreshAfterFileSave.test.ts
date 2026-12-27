@@ -17,8 +17,9 @@ it.effect("files saved in the app's editor refresh the changes once every two se
         saveFails ? Effect.fail({ _tag: "WorkspacePathOutsideRootError" }) : Effect.succeed({}),
     },
     vcsStatus: {
-      refreshLocalStatus: (cwd: string) =>
+      refreshLocalStatus: (cwd: string, options?: { readonly filesSaved: boolean }) =>
         Effect.suspend(() => {
+          assert.isTrue(options?.filesSaved);
           read.push(cwd);
           return read.length === 1 ? Effect.fail({ message: "Git is busy" }) : Effect.succeed({});
         }),

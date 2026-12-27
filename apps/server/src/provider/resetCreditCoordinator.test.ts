@@ -57,12 +57,16 @@ describe("ResetCreditCoordinator", () => {
     Effect.gen(function* () {
       const { redeem } = yield* ResetCreditCoordinator.ResetCreditCoordinator;
       const release = yield* Deferred.make<void>();
+      const started = yield* Deferred.make<void>();
+      const claims: string[] = [];
       const inFlight = yield* Ref.make(0);
       const peak = yield* Ref.make(0);
-      const consume = () =>
+      const consume = (key: string) =>
         Effect.gen(function* () {
+          claims.push(key);
           const now = yield* Ref.updateAndGet(inFlight, (n) => n + 1);
           yield* Ref.update(peak, (p) => Math.max(p, now));
+          yield* Deferred.succeed(started, undefined);
           yield* Deferred.await(release);
           yield* Ref.update(inFlight, (n) => n - 1);
           return "reset" as const;
@@ -70,13 +74,18 @@ describe("ResetCreditCoordinator", () => {
 
       // Two instances of the same account redeem at once.
       const a = yield* redeem("acct", consume).pipe(Effect.forkChild);
-      const b = yield* redeem("acct", consume).pipe(Effect.forkChild);
-      yield* Effect.yieldNow;
+      yield* Deferred.await(started);
+      const b = yield* redeem("acct", consume).pipe(Effect.forkChild({ startImmediately: true }));
       yield* Deferred.succeed(release, undefined);
-      yield* Fiber.join(a);
-      yield* Fiber.join(b);
+      assert.strictEqual(yield* Fiber.join(a), "reset");
+      assert.strictEqual(yield* Fiber.join(b), "reset");
 
       assert.strictEqual(yield* Ref.get(peak), 1);
+      assert.strictEqual(claims.length, 1);
+      // A later confirmation can still use the next credit.
+      yield* redeem("acct", consume);
+      assert.strictEqual(claims.length, 2);
+      assert.notStrictEqual(claims[0], claims[1]);
     }).pipe(Effect.provide(ResetCreditCoordinator.layerTest)),
   );
 

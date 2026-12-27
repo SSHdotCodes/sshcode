@@ -212,6 +212,8 @@ function parseGrokRecord(parsed: unknown): readonly UsageRecord[] {
 }
 
 export const grokUsageFormat: TranscriptUsageFormat<void> = {
+  // A moved session can also be present in the saved history at its old path.
+  sharedSessionsAcrossFiles: true,
   selectFields: {
     timestamp: true,
     params: {

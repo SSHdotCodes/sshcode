@@ -12,7 +12,7 @@ Use Claude Code, Codex, Cursor, and more with your own accounts. Give agents a t
   <img src="docs/pictures/panorama-dawn.png" alt="" width="100%">
 </picture>
 
-**0.7.1 · Apple silicon only · [Not notarized](#install) · MIT**
+**0.7.3 · Apple silicon, macOS 13 or later · [Not notarized](#install) · MIT**
 
 SSHCode is an unofficial fork of [T3 Code](https://github.com/pingdotgg/t3code).
 It is not made, endorsed, or supported by T3 Tools Inc.
@@ -20,7 +20,7 @@ It is not made, endorsed, or supported by T3 Tools Inc.
 ## What’s different from T3 Code?
 
 Both apps let you split work across models, give each agent a separate copy of a project, review
-changes, and open pull requests. Both support remote access. Here’s how SSHCode 0.7.1 compares
+changes, and open pull requests. Both support remote access. Here’s how SSHCode 0.7.3 compares
 with [T3 Code on December 25, 2026](https://github.com/pingdotgg/t3code/tree/5c6524073417bfa8456eb7e0cd3c0f6e41f031fd).
 
 ### Adds
@@ -82,15 +82,16 @@ SSHCode 0.7.0 with fictional projects and a scripted agent. The silent film is e
 
 1. Download the **Apple silicon** disk image (`.dmg`) from [Releases](https://github.com/SSHdotCodes/sshcode/releases/latest). The `.sha256` file beside it is a checksum for verifying the download.
 2. Open the disk image, drag **SSHCode** to **Applications**, and try to open it.
-3. The app is ad hoc signed. Apple hasn’t notarized it, so macOS may block the first launch. If you trust the download, click **Done**, then go to **System Settings → Privacy & Security → Open Anyway**. Confirm and click **Open**. See [Apple’s guide](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac).
+3. The app is ad hoc signed. Apple hasn’t notarized it, so macOS may block the first launch. If you trust the download, click **Done**. Go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. macOS asks once more: click **Open Anyway** again, not **Move to Trash**, and enter an administrator’s password or use Touch ID. See [Apple’s guide](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac).
 
 After an update, macOS may ask for your login password to allow keychain access again.
 Each ad hoc signed build counts as a new app.
 
 ### Set up your agents
 
-You need at least one working agent. In a new chat, choose **Set up an agent** for Claude Code or
-Codex. You can also use **Settings → Providers**. Pick the computer that will run the agent.
+You need at least one working agent. The first launch opens a short setup with your Mac already
+selected as **This computer**. Click **Continue** and choose Codex or Claude Code. **Finish** closes
+the setup. You can do this later under **Set up an agent** in a new chat or in **Settings → Providers**.
 
 SSHCode is free. Your provider’s subscription or usage fees still apply.
 
@@ -156,6 +157,16 @@ In **Settings → General → About**, choose **Install** next to **sshcode comm
 With the app running, type `sshcode app` in a project folder. Choose **Remove** in the
 same settings to uninstall the command.
 
+### Remove SSHCode
+
+1. If you installed the `sshcode` command, choose **Remove** next to it in **Settings → General → About**.
+2. Hold **Cmd+Q** to quit, then move **SSHCode** from Applications to the Trash.
+
+Your chats and settings stay in `~/.sshcode` and `~/Library/Application Support/sshcode-shared`, so
+you can install SSHCode again and go on. **Look inside before you delete `~/.sshcode`.** Projects you
+created by name are in `projects`, and files from chats without a project are in `scratch`. Agents you
+installed, such as Claude Code, are separate programs and stay too.
+
 ## Limits
 
 - The only desktop download is for macOS on Apple silicon. There’s no standalone server download, so the built-in SSH setup and background service installer aren’t available yet.
@@ -217,7 +228,7 @@ link. Use `vp run dev:desktop` for the desktop app.
 
 ```bash
 node scripts/build-desktop-artifact.ts --platform mac --target dmg --arch arm64 \
-  --build-version 0.7.1 --output-dir release
+  --build-version 0.7.3 --output-dir release
 ```
 
 Open the disk image in `release/` and drag SSHCode to Applications.

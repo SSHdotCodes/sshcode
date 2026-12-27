@@ -19,7 +19,8 @@ This copy is not notarized by Apple, so macOS blocks the first launch.
      Click Done (not Move to Trash).
   b. Open System Settings > Privacy & Security, scroll to Security, and
      click "Open Anyway" next to the message about SSHCode.
-  c. Confirm with your password or Touch ID, then click Open.
+  c. macOS asks once more. Click "Open Anyway" again (not Move to Trash)
+     and enter your password or use Touch ID.
 
 Or do it in one step in Terminal:
 

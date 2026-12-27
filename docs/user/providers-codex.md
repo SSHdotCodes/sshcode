@@ -4,9 +4,11 @@ Use your ChatGPT plan or an existing Codex CLI login to code in SSHCode.
 
 ## Connect with ChatGPT
 
-Connect during onboarding or in **Settings → Providers**. For a remote machine,
-select that environment first. SSHCode handles Codex installation; sign in on
-OpenAI and allow sharing of your ChatGPT plan.
+During setup, choose the computer that runs Codex and select **Continue with
+ChatGPT**. Later, the same button is under **Settings → Providers → Add provider**.
+SSHCode handles installation.
+Sign in on OpenAI and allow sharing of your ChatGPT plan. If the browser
+can't start sign-in, use the desktop app or [sign in with the CLI](#use-an-existing-codex-login).
 
 Manage shared usage and credits in ChatGPT through **Manage usage** in SSHCode.
 If a request uses a feature that ChatGPT sharing does not support, use another
@@ -45,7 +47,8 @@ mkdir -p ~/.codex_personal
 CODEX_HOME=~/.codex_personal codex login
 ```
 
-Then add a second Codex instance in **Settings > Providers**:
+In **Settings → Providers → Add provider**, select Codex, choose **Configure manually**
+and set up the second instance.
 
 | Instance       | CODEX_HOME path | Shadow home path    |
 | -------------- | --------------- | ------------------- |
@@ -99,7 +102,7 @@ for command and file approvals.
 ## Codex says I hit a usage limit
 
 When Codex stops on a usage limit, the thread names the window that ran out and
-when it resets, when Codex reports them. Send the message again after the reset. On a workspace plan the
+when it resets, when Codex reports them. Choose **Resume at reset** when offered, or resume manually after the reset. On a workspace plan the
 message also says whether your workspace owner needs to add credits or raise the
 spend limit to continue sooner.
 

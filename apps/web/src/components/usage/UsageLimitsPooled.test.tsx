@@ -218,3 +218,47 @@ it("does not send someone to sign in when a disconnected computer has a cached c
   await show({ laptop });
   expect(text()).toContain("Sign in to an agent");
 });
+
+it("shows weekly use alongside an actual earlier reading, including zero, once per account", async () => {
+  const weekly = plan("codex", "codex", "Atlas");
+  const window = weekly.usageLimits.windows[0]!;
+  const withReading = (lastWeekUsedPercent: number | undefined, refreshing = false) =>
+    computer("Desk", [
+      {
+        ...weekly,
+        usageLimits: {
+          ...weekly.usageLimits,
+          refreshing,
+          windows: [
+            { ...window, lastWeekUsedPercent },
+            { ...window, id: "other-week", lastWeekUsedPercent: undefined },
+          ],
+        },
+      },
+    ]);
+  await show({ desk: withReading(26) });
+  expect(text().match(/Last week by now: 74% left/g)).toHaveLength(1);
+  await show({ desk: withReading(undefined) });
+  expect(text()).not.toContain("Last week by now");
+  await show({ desk: withReading(26, true) });
+  expect(text()).not.toContain("Last week by now");
+
+  await show({
+    desk: computer("Desk", [
+      {
+        ...weekly,
+        usageLimits: {
+          ...weekly.usageLimits,
+          windows: [
+            {
+              ...window,
+              lastWeekUsedPercent: 26,
+              restartedAt: "2026-12-25T10:00:00Z",
+            },
+          ],
+        },
+      },
+    ]),
+  });
+  expect(text()).not.toContain("Last week by now");
+});

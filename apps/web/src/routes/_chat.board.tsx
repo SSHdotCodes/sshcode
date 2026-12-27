@@ -165,7 +165,7 @@ function BoardPage() {
                 {GROUP_LABELS[group]}
                 <span className="ml-1.5 font-normal">{groups[group].length}</span>
               </h2>
-              <ul className="grid grid-cols-[repeat(auto-fill,minmax(118px,1fr))] gap-2.5">
+              <ul className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,11rem,204px),1fr))] gap-x-3">
                 {entries.map(({ thread, box }) => {
                   const ref = scopeThreadRef(thread.environmentId, thread.id);
                   const provider = providerFor(thread);
@@ -178,7 +178,7 @@ function BoardPage() {
                             <button
                               type="button"
                               aria-label={title}
-                              className="group/sidebar-row block w-full cursor-pointer rounded-xl text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+                              className="group/sidebar-row block h-full w-full cursor-pointer text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
                               onClick={() =>
                                 void router.navigate({
                                   to: "/$environmentId/$threadId",

@@ -8,7 +8,9 @@ import {
   type OrchestrationV2TurnItem,
   MessageId,
   ProjectId,
+  PlanId,
   ProviderInstanceId,
+  ProviderDriverKind,
   NodeId,
   ProviderThreadId,
   ProviderTurnId,
@@ -16,12 +18,16 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import { deriveSteerWait } from "./steerWait.ts";
+import { deriveThreadQueueWorkflowState } from "./threadWorkflows.ts";
+import { planItemTime } from "./proposedPlan.ts";
 import * as DateTime from "effect/DateTime";
 
 import {
   applyOrchestrationV2ProjectionEvent,
   findLatestProjectedSubagent,
   findProjectedSubagent,
+  backgroundWorkCandidates,
   visibleTurnItemsRevision,
 } from "./orchestrationV2Projection.ts";
 
@@ -595,6 +601,115 @@ it("does not scan every row against every run for a streaming item update", () =
   expect(next?.visibleTurnItems.at(-1)?.item).toBe(payload);
   expect(next?.visibleTurnItems[0]).toBe(projection.visibleTurnItems[0]);
   expect(runReads).toBeLessThanOrEqual(100);
+});
+
+it("does not recheck completed work for steers or stops when a command arrives", () => {
+  let reads = 0;
+  const command = {
+    ...commandItem("earlier"),
+    get type() {
+      reads++;
+      return "command_execution" as const;
+    },
+  };
+  const first = {
+    ...emptyProjection,
+    runs: [{ ...run, status: "running" as const }],
+    turnItems: [command],
+  };
+  const queue = deriveThreadQueueWorkflowState(first);
+  expect(deriveSteerWait(first.turnItems)).toBeNull();
+  const next = applyOrchestrationV2ProjectionEvent(first, {
+    id: "update",
+    type: "turn-item.updated",
+    threadId,
+    occurredAt: now,
+    payload: commandItem("new", "", 2),
+  } as OrchestrationV2DomainEvent)!;
+  reads = 0;
+  expect(deriveSteerWait(next.turnItems)).toBeNull();
+  expect(deriveThreadQueueWorkflowState(next)).toEqual(queue);
+  expect(reads).toBe(0);
+});
+
+it("keeps a plan lookup across unrelated output and refreshes its timestamp when it changes", () => {
+  let reads = 0;
+  const item = {
+    ...commandItem("plan"),
+    type: "todo_list" as const,
+    planId: PlanId.make("steps"),
+    steps: [],
+  };
+  const command = {
+    ...commandItem("other", "", 2),
+    get type() {
+      reads++;
+      return "command_execution" as const;
+    },
+  };
+  const first = { ...emptyProjection, turnItems: [item, command] };
+  const update = (projection: OrchestrationV2ThreadProjection, payload: OrchestrationV2TurnItem) =>
+    applyOrchestrationV2ProjectionEvent(projection, {
+      id: "update",
+      type: "turn-item.updated",
+      threadId,
+      occurredAt: now,
+      payload,
+    } as OrchestrationV2DomainEvent)!;
+  expect(planItemTime(first, item.planId)).toBe(DateTime.formatIso(now));
+  const next = update(first, commandItem("new", "", 3));
+  reads = 0;
+  expect(planItemTime(next, item.planId)).toBe(DateTime.formatIso(now));
+  expect(reads).toBe(0);
+  const updatedAt = DateTime.add(now, { minutes: 1 });
+  expect(planItemTime(update(next, { ...item, updatedAt }), item.planId)).toBe(
+    DateTime.formatIso(updatedAt),
+  );
+  expect(planItemTime(first, item.planId)).toBe(DateTime.formatIso(now));
+});
+
+it("retains active work in item order across text, a reopened tool and a late child result", () => {
+  const idle = commandItem("first");
+  const active = { ...commandItem("second", "", 2), status: "running" as const };
+  const child = {
+    ...commandItem("child", "", 3),
+    type: "subagent" as const,
+    subagentId: NodeId.make("child"),
+    origin: "app_owned" as const,
+    childThreadId: ThreadId.make("child-thread"),
+    driver: ProviderDriverKind.make("codex"),
+    providerInstanceId: ProviderInstanceId.make("test"),
+    prompt: "Check",
+    result: null,
+  };
+  const initial = { ...emptyProjection, turnItems: [idle, active, child] };
+  const update = (projection: OrchestrationV2ThreadProjection, payload: OrchestrationV2TurnItem) =>
+    applyOrchestrationV2ProjectionEvent(projection, {
+      id: "update",
+      type: "turn-item.updated",
+      threadId,
+      occurredAt: now,
+      payload,
+    } as OrchestrationV2DomainEvent)!;
+  const before = backgroundWorkCandidates(initial.turnItems);
+  expect(before).toEqual([active, child]);
+  const text = update(initial, {
+    ...commandItem("answer", "", 4),
+    type: "assistant_message",
+    messageId: MessageId.make("reply"),
+    text: "Answer",
+    streaming: true,
+    status: "running",
+  });
+  expect(backgroundWorkCandidates(text.turnItems)).toBe(before);
+  const reopened = { ...idle, status: "running" as const };
+  const both = update(text, reopened);
+  expect(backgroundWorkCandidates(both.turnItems)).toEqual([reopened, active, child]);
+  const done = update(both, { ...active, status: "completed" });
+  expect(backgroundWorkCandidates(done.turnItems)).toEqual([reopened, child]);
+  const result = { ...child, result: "Done" };
+  expect(backgroundWorkCandidates(update(done, result).turnItems)).toEqual([reopened, result]);
+  expect(backgroundWorkCandidates(text.turnItems)).toEqual([active, child]);
 });
 
 it("describes a same-position replacement without retaining previous snapshots", () => {

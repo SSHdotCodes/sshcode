@@ -2,6 +2,11 @@ export function isWindowsDrivePath(value: string): boolean {
   return /^[a-zA-Z]:([/\\]|$)/.test(value);
 }
 
+/** Whether a following backslash separates path segments, even before Markdown punctuation. */
+export function endsInWindowsDrivePath(text: string): boolean {
+  return /(?:^|\W)[A-Za-z]:(?:[\\/]\S*)?$/.test(text);
+}
+
 export function isUncPath(value: string): boolean {
   return value.startsWith("\\\\");
 }

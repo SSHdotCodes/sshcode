@@ -31,7 +31,8 @@ export function PinnedMessagesControl({
   readonly threadId: ThreadId;
   readonly discord?: boolean;
 }) {
-  const thread = useThreadShell(scopeThreadRef(environmentId, threadId));
+  // An archived chat opened from search has its pins in the loaded conversation only.
+  const thread = useThreadShell(scopeThreadRef(environmentId, threadId), true);
   const pins = thread?.pinnedMessages;
   if (!thread || !pins || pins.length === 0) return null;
   return (

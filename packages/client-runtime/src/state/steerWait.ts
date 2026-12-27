@@ -9,6 +9,7 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
+import { projectedUserActions } from "./orchestrationV2Projection.ts";
 import {
   type AtomCommandResult,
   isAtomCommandInterrupted,
@@ -83,7 +84,7 @@ export function deriveSteerWait(
   turnItems: ReadonlyArray<OrchestrationV2TurnItem>,
 ): SteerWait | null {
   let steer: Extract<OrchestrationV2TurnItem, { type: "user_message" }> | null = null;
-  for (const item of turnItems) {
+  for (const item of projectedUserActions(turnItems)) {
     if (
       item.type === "user_message" &&
       (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer") &&

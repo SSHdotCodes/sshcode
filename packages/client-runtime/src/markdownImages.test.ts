@@ -56,6 +56,20 @@ describe("classifyMarkdownImageSource", () => {
     });
   });
 
+  it("asks for a picture beside a file outside the chat's folder as any other file there", () => {
+    const image = (folder: string) =>
+      classifyMarkdownImageSource("charts/a.png", folder, "/workspace/project");
+    expect(image("/tmp/report")).toEqual({
+      _tag: "WorkspaceFile",
+      path: "/tmp/report/charts/a.png",
+    });
+    expect(image("/workspace/project/docs")).toEqual({
+      _tag: "WorkspaceFile",
+      path: "/workspace/project/docs/charts/a.png",
+      relative: true,
+    });
+  });
+
   it.each([
     null,
     "",

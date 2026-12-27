@@ -1,6 +1,10 @@
 import { remapComposerContextAttachments } from "@t3tools/shared/composerContextReferences";
 import { appendUserInputAttachmentPaths } from "../provider/userInputAttachments.ts";
-import type { ChatAttachment, OrchestrationV2Command } from "@t3tools/contracts";
+import {
+  type ChatAttachment,
+  type OrchestrationV2Command,
+  OrchestrationV2DispatchCommandError,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { resolveAttachmentOriginalPathById, resolveAttachmentPath } from "../attachmentStore.ts";
@@ -10,6 +14,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as AttachmentClaims from "./AttachmentClaims.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import { plainDispatchFailure } from "./UserFacingErrors.ts";
 
 // These dispatcher failures occur in receipt validation or planning, before
 // commitCommand. Generic dispatch errors can follow a commit and remain uncertain.
@@ -43,6 +48,23 @@ const isThreadManagementError = Schema.is(ThreadManagement.ThreadManagementError
 export const commandWasNotAccepted = (error: unknown) =>
   isAttachmentClaimError(error) ||
   ((isOrchestratorError(error) || isThreadManagementError(error)) && dispatchWasNotAccepted(error));
+
+export function dispatchError(command: OrchestrationV2Command, cause: unknown) {
+  const message = plainDispatchFailure(
+    cause,
+    "SSHCode could not do this. Look at the chat, then try again.",
+  );
+  return new OrchestrationV2DispatchCommandError({
+    commandId: command.commandId,
+    commandType: command.type,
+    message,
+    detail: message,
+    ...(command.type === "message.dispatch" && commandWasNotAccepted(cause)
+      ? { notAccepted: true as const }
+      : {}),
+    cause,
+  });
+}
 
 /** A projection read or preparation failure can follow acceptance of the initial message. */
 export const launchMessageWasNotAccepted = (error: ThreadLaunch.ThreadLaunchError) =>

@@ -85,6 +85,22 @@ describe("an edit whose message another device changed", () => {
     });
   });
 
+  it.each([
+    ["older words", "\tolder words\t"],
+    ["if ready:\n    go()", "    if ready:\n    go()"],
+  ])(
+    "keeps an edit to the outer cells or indentation of %j when another device saves",
+    (originalText, edited) => {
+      expect(
+        queuedEditFromNewerMessage({ ...entry, originalText }, typed(edited), newer),
+      ).toBeNull();
+    },
+  );
+
+  it("takes the newer words when only blank space around the older ones changed", () => {
+    expect(queuedEditFromNewerMessage(entry, typed("older words \n\n"), newer)).not.toBeNull();
+  });
+
   it("keeps an edit that was typed in, lost a file, or still matches", () => {
     expect(queuedEditFromNewerMessage(entry, typed("older words, mine"), newer)).toBeNull();
     const removed = { ...entry, existingAttachments: [file("a")] };

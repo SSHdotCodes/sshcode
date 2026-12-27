@@ -103,6 +103,7 @@ async function mountEditor(edit: ServerSettingsPatch = patch) {
 }
 
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   state.registry = AtomRegistry.make();
   state.settings = Atom.make<ServerSettings | null>(DEFAULT_SERVER_SETTINGS);
@@ -129,8 +130,15 @@ beforeEach(() => {
 afterEach(async () => {
   await act(() => renderer?.unmount());
   renderer = undefined;
-  state.registry?.dispose();
-  vi.unstubAllGlobals();
+  try {
+    // The fake server answers writes without sending a settings snapshot. Expire
+    // the pending edits while the registry they update is still alive.
+    await vi.runOnlyPendingTimersAsync();
+  } finally {
+    state.registry?.dispose();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
 });
 
 describe("shared settings writes", () => {

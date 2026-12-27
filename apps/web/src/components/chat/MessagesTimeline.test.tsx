@@ -1,3 +1,10 @@
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
 import { expandDebugCommand } from "@t3tools/shared/debugCommand";
 // @vitest-environment jsdom
 
@@ -37,6 +44,7 @@ import { shouldUseRestingComposerLayout } from "../composerFooterLayout";
 import { useComposerFocusState } from "./useComposerFocusState";
 import { KeptChatPane } from "./KeptChatPane";
 import { ThreadFindTimelineContext } from "./ThreadFindProvider";
+import { collectThreadFindRanges } from "./threadFindHighlights";
 import { TIMELINE_ARRIVAL_MS } from "./timelineArrivals";
 import { rememberTimelinePosition } from "./timelineScrollAnchoring";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -900,6 +908,37 @@ describe("MessagesTimeline", () => {
     }
   });
 
+  it("keeps a second Discord reply's date and time in its author line, clear of the avatar", async () => {
+    vi.unstubAllGlobals();
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(MESSAGE_CREATED_AT));
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    const entries = ["First reply", "Next reply"].map((id) => {
+      const entry = buildAssistantTimelineEntry(id);
+      return { ...entry, id, message: { ...entry.message, id: MessageId.make(id) } };
+    });
+    setUiModePreference("discord");
+    try {
+      await act(() =>
+        root.render(<MessagesTimeline {...buildProps()} timelineEntries={entries} />),
+      );
+      const times = [...host.querySelectorAll("[data-dc-message-header] time")].map(
+        (time) => time.textContent,
+      );
+      expect(times).toEqual([
+        expect.stringContaining("Today at"),
+        expect.stringContaining("Today at"),
+      ]);
+    } finally {
+      await act(() => root.unmount());
+      setUiModePreference("default");
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.each(["default", "discord"] as const)(
     "moves an open chat's days and times on at midnight in %s mode",
     async (uiMode) => {
@@ -1227,6 +1266,124 @@ describe("MessagesTimeline", () => {
     }
   });
 
+  it("opens a cited reply beyond the loaded turns, even with a later page in flight", async () => {
+    vi.unstubAllGlobals();
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("requestAnimationFrame", () => 0);
+    vi.stubGlobal("cancelAnimationFrame", () => {});
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    const props = buildProps();
+    const source = buildAssistantTimelineEntry("The amber toolkit was held at the gate.");
+    const last = buildAssistantTimelineEntry("Today's delivery is complete.");
+    const recent = {
+      ...last,
+      id: "last",
+      message: { ...last.message, id: MessageId.make("last") },
+    };
+    const request = {
+      key: "from-another-chat",
+      citation: {
+        version: 1 as const,
+        environmentId: ACTIVE_THREAD_ENVIRONMENT_ID,
+        threadId: ThreadId.make("thread-1"),
+        messageId: source.message.id,
+        text: "amber toolkit",
+        start: 4,
+        end: 17,
+        prefix: "The ",
+        suffix: " was held at the gate.",
+      },
+    };
+    const reads: Array<string | undefined> = [];
+    function Chat({ loading }: { loading: boolean }) {
+      const [entries, show] = useState<TimelineEntry[]>([recent]);
+      return (
+        <MessagesTimeline
+          {...props}
+          timelineEntries={entries}
+          citationRequest={request}
+          historyControls={{
+            hasMoreHistory: true,
+            historyCursor: "middle",
+            error: null,
+            loading,
+            onLoadEarlier: (target) => {
+              reads.push(target);
+              if (target === source.message.id) show([source, recent]);
+            },
+          }}
+        />
+      );
+    }
+    try {
+      await act(() => root.render(<Chat loading />));
+      expect(reads).toEqual([]);
+      await act(() => root.render(<Chat loading={false} />));
+      expect(host.textContent).toContain(source.message.text);
+      expect(reads).toEqual([source.message.id]);
+    } finally {
+      await act(() => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("lands on the requested message when run history opens a chat before its first layout", async () => {
+    vi.unstubAllGlobals();
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("requestAnimationFrame", () => 0);
+    vi.stubGlobal("cancelAnimationFrame", () => {});
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    const props = buildProps();
+    const viewport = document.createElement("div");
+    const item = {
+      sourceThreadId: ThreadId.make("thread-1"),
+      sourceItemId: "scheduled" as TurnItemId,
+    };
+    const scheduled = {
+      ...buildUserTimelineEntry("Saved edit"),
+      projectedItem: { ...item, item: { id: item.sourceItemId, type: "user_message" } } as never,
+    };
+    let measured = false;
+    let animatedJump: boolean | undefined;
+    props.listRef.current = {
+      getScrollableNode: () => viewport,
+      getState: () => ({
+        data: [],
+        scroll: 900_000,
+        scrollLength: 900,
+        positionAtIndex: () => 1000,
+      }),
+      scrollToIndex: async ({ index, animated }: { index: number; animated: boolean }) => {
+        animatedJump = animated;
+        viewport.scrollTop = measured ? index * 1000 : 0;
+      },
+    } as unknown as LegendListRef;
+    try {
+      await act(() =>
+        root.render(
+          <MessagesTimeline
+            {...props}
+            timelineEntries={[EARLIER_PROMPT, scheduled]}
+            mediaJump={{ item, sequence: 1, highlight: true }}
+          />,
+        ),
+      );
+      expect(host.querySelector("[data-search-jump-highlight]")).toBeNull();
+      measured = true;
+      await act(() => legendListTestState.onLoad?.());
+      expect(viewport.scrollTop).toBe(1000);
+      expect(animatedJump).toBe(false);
+      expect(host.querySelector("[data-search-jump-highlight]")?.textContent).toContain(
+        "Saved edit",
+      );
+    } finally {
+      await act(() => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("opens an imported turn to show the picture a jump asks for", async () => {
     vi.unstubAllGlobals();
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -1504,7 +1661,7 @@ describe("MessagesTimeline", () => {
   it("names the file of a lone read from the project folder, as a group of reads does", async () => {
     const runId = RunId.make("lone-read");
     const root = "/home/me/worktrees/shop";
-    const read = (id: string): TimelineEntry => ({
+    const read = (id: string, running = false): TimelineEntry => ({
       kind: "work",
       id,
       createdAt: MESSAGE_CREATED_AT,
@@ -1515,7 +1672,7 @@ describe("MessagesTimeline", () => {
         label: "Read",
         tone: "tool",
         itemType: "dynamic_tool",
-        toolLifecycleStatus: "completed",
+        toolLifecycleStatus: running ? "inProgress" : "completed",
         structuredPayload: {
           type: "dynamic_tool",
           toolName: "Read",
@@ -1539,7 +1696,30 @@ describe("MessagesTimeline", () => {
     };
     const timeline = createLiveTimeline({ workspaceRoot: root });
     try {
+      // Browser Find cannot join text across flex items. Exclude decorative copies.
+      const labels = (excludeSelector = "[inert]") => {
+        const walker = document.createTreeWalker(timeline.host, NodeFilter.SHOW_TEXT);
+        const found: string[] = [];
+        while (walker.nextNode()) {
+          const node = walker.currentNode;
+          if (
+            node.textContent?.includes("cart.ts") &&
+            !node.parentElement?.closest(excludeSelector)
+          )
+            found.push(node.textContent);
+        }
+        return found;
+      };
+      await timeline.render(runId, [read("read", true)]);
+      expect(labels()).toEqual(["Read shop/src/cart.ts…"]);
+      expect(labels('[aria-hidden="true"]')).toEqual(["Read shop/src/cart.ts…"]);
+      expect(timeline.slot().textContent).not.toContain(root);
       await timeline.render(runId, [read("read"), reply]);
+      expect(labels()).toEqual(["Read shop/src/cart.ts"]);
+      expect(labels('[aria-hidden="true"]')).toEqual(["Read shop/src/cart.ts"]);
+      expect(timeline.host.querySelector('[inert][aria-hidden="true"]')?.className).not.toContain(
+        "contents",
+      );
       expect(timeline.host.textContent).toContain("Read shop/src/cart.ts");
       expect(timeline.host.textContent).not.toContain(root);
     } finally {
@@ -1963,6 +2143,62 @@ describe("MessagesTimeline", () => {
     },
   );
 
+  it("recognizes the end when a folded answer is measured after the settling frames", async () => {
+    vi.unstubAllGlobals();
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (frame: FrameRequestCallback) => frames.push(frame));
+    const flushFrame = () =>
+      act(async () => {
+        for (const frame of frames.splice(0)) frame(0);
+      });
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    const props = { ...buildProps(), routeThreadKey: "environment-local:delayed-answer" };
+    const entry = buildUserTimelineEntry("Which one?\nThe first one");
+    const message = { ...entry.message, id: MessageId.make("async-answer:delayed") };
+    const reachedEnd = vi.fn();
+    let measured = 112;
+    const row = document.createElement("div");
+    row.getBoundingClientRect = () => ({ height: 36 }) as DOMRect;
+    props.listRef.current = {
+      getScrollableNode: () => host,
+      getState: () => ({
+        isAtEnd: measured === 36,
+        indexByKey: () => 0,
+        elementAtIndex: () => row,
+        sizeAtIndex: () => measured,
+      }),
+    } as unknown as LegendListRef;
+    const toggle = () =>
+      host.querySelector<HTMLElement>('[aria-label^="Answered question"]')!.click();
+    try {
+      await act(async () =>
+        root.render(
+          <MessagesTimeline
+            {...props}
+            onToolOutputCollapsedAtEnd={reachedEnd}
+            timelineEntries={[{ ...entry, message }]}
+          />,
+        ),
+      );
+      await act(async () => toggle());
+      await flushFrame();
+      await flushFrame();
+      await act(async () => toggle());
+      await flushFrame();
+      await flushFrame();
+      expect(reachedEnd).not.toHaveBeenCalled();
+      measured = 36;
+      await flushFrame();
+      await flushFrame();
+      expect(reachedEnd).toHaveBeenCalledOnce();
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
   it("restores the composer when closing a turn's steps brings the end into view", async () => {
     const frames = new Map<number, FrameRequestCallback>();
     let nextFrame = 0;
@@ -2205,6 +2441,54 @@ describe("MessagesTimeline", () => {
     },
   );
 
+  it("does not pull a keyboard-focused earlier message back to the live end on remeasure", async () => {
+    const { readTimelinePosition } = await import("./timelineScrollAnchoring");
+    const timeline = stubFollowTimeline("environment-local:keyboard-scroll");
+    const { props } = timeline;
+    const viewport = props.listRef.current!.getScrollableNode()!;
+    const button = { matches: (selector: string) => selector === ":focus-visible" };
+    Object.assign(viewport, {
+      clientHeight: 600,
+      scrollHeight: 2000,
+      contains: (node: unknown) => node === button,
+    });
+    function ChatProbe() {
+      const [following, setFollowing] = useState(true);
+      return (
+        <MessagesTimeline
+          {...props}
+          timelineEntries={[buildUserTimelineEntry("First prompt")]}
+          liveFollowEnabled={following}
+          onManualNavigation={() => setFollowing(false)}
+        />
+      );
+    }
+    let renderer: ReactTestRenderer | undefined;
+    try {
+      await act(() => {
+        renderer = create(<ChatProbe />);
+      });
+      await timeline.flushFrame();
+      const focus = () =>
+        renderer!.root
+          .findByProps({ "data-assistant-citation-viewport": "true" })
+          .props.onFocusCapture?.({ target: button });
+      await act(() => focus());
+      await timeline.flushFrame();
+      expect(readTimelinePosition(props.routeThreadKey)?.atEnd).toBe(true);
+      // Tab scrolls the control into view before the list gets its scroll event.
+      timeline.scrollTop = 350;
+      await act(() => focus());
+      await timeline.flushFrame();
+      expect(readTimelinePosition(props.routeThreadKey)).toMatchObject({
+        atEnd: false,
+        scrollOffset: 350,
+      });
+    } finally {
+      await act(() => renderer?.unmount());
+    }
+  });
+
   it("remembers a manual reading position when the chat closes before the next frame", async () => {
     const { readTimelinePosition } = await import("./timelineScrollAnchoring");
     const timeline = stubFollowTimeline("environment-local:manual-departure");
@@ -2307,6 +2591,29 @@ describe("MessagesTimeline", () => {
     } finally {
       await act(() => renderer?.unmount());
     }
+  });
+
+  // Only a chat's first message is held at the top, over an empty screen. A long turn can fill all
+  // loaded rows, which makes a later message look like the first.
+  it("holds a sent message at the top only when the chat has no earlier messages", async () => {
+    const { MessagesTimeline } = await import("./MessagesTimeline");
+    const heldAt = (hasMoreHistory: boolean) =>
+      renderToStaticMarkup(
+        <MessagesTimeline
+          {...buildProps()}
+          historyControls={{
+            hasMoreHistory,
+            historyCursor: null,
+            loading: false,
+            error: null,
+            onLoadEarlier: vi.fn(),
+          }}
+          timelineEntries={[buildUserTimelineEntry("Go on")]}
+          anchorMessageId={MessageId.make("message-1")}
+        />,
+      ).match(/data-anchor-index="(\d+)"/)?.[1];
+    expect(heldAt(false)).toBe("0");
+    expect(heldAt(true)).toBeUndefined();
   });
 
   it("preserves arbitrary XML-like tags and comparisons in rendered user messages", async () => {
@@ -2797,6 +3104,11 @@ describe("MessagesTimeline", () => {
         '[aria-label^="File attachment, photo.jpg,"]',
       );
       expect(chip).not.toBeNull();
+      expect(collectThreadFindRanges(host, "photo").map(({ range }) => range.toString())).toEqual([
+        "photo",
+      ]);
+      expect(collectThreadFindRanges(host, "70 B")).toHaveLength(0);
+      expect(collectThreadFindRanges(host, "photo.jpg.")).toHaveLength(0);
       await act(async () => chip!.click());
       expect(onFileOpen).toHaveBeenCalledExactlyOnceWith(attachment);
     } finally {
@@ -3216,6 +3528,73 @@ describe("MessagesTimeline", () => {
       host.remove();
     }
   });
+
+  it.each([
+    [
+      "loaded question card",
+      {
+        id: MessageId.make("async-answer:links-card"),
+        questionAnswer: {
+          requestId: ApprovalRequestId.make("req-links"),
+          answers: {
+            scope:
+              "See [Other chat](t3-thread://v1/other) and https://example.com/docs, keep <em>this</em>",
+          },
+          questionTextById: { scope: "Check [Guide](https://example.com/guide)?" },
+          attachmentsByQuestionId: {},
+        },
+      },
+    ],
+    [
+      "unloaded fallback text",
+      {
+        id: MessageId.make("async-answer:links-fallback"),
+      },
+    ],
+  ])(
+    "renders links inside an expanded answered question (%s) instead of raw markdown",
+    async (label, overrides) => {
+      vi.unstubAllGlobals();
+      vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+      const host = document.body.appendChild(document.createElement("div"));
+      const root = createRoot(host);
+      const props = { ...buildProps(), routeThreadKey: `environment-local:links-${label}` };
+      const entry = buildUserTimelineEntry(
+        "Check [Guide](https://example.com/guide)?\nSee [Other chat](t3-thread://v1/other) and https://example.com/docs, keep <em>this</em>",
+      );
+      const folded = { ...entry, message: { ...entry.message, ...overrides } };
+      const rootRoute = createRootRoute({
+        component: () => <MessagesTimeline {...props} timelineEntries={[folded]} />,
+      });
+      const router = createRouter({
+        routeTree: rootRoute.addChildren([
+          createRoute({ getParentRoute: () => rootRoute, path: "/$" }),
+        ]),
+        history: createMemoryHistory({ initialEntries: ["/environment-local/thread-1"] }),
+      });
+      try {
+        await act(async () => root.render(<RouterProvider router={router as never} />));
+        await act(async () =>
+          host.querySelector<HTMLElement>('[data-question-answer] [role="button"]')!.click(),
+        );
+        const container = host.querySelector("[data-question-answer]")!;
+        expect(container.textContent).not.toContain("t3-thread://v1/other");
+        expect(container.textContent).not.toContain("[Other chat]");
+        expect(container.textContent).toContain("Other chat");
+        // Typed words stay as typed, as in any message of theirs.
+        expect(container.textContent).toContain("keep <em>this</em>");
+        const links = [...container.querySelectorAll<HTMLAnchorElement>("a")];
+        expect(links.some((a) => a.textContent?.includes("Other chat"))).toBe(true);
+        expect(links.some((a) => a.getAttribute("href") === "https://example.com/docs")).toBe(true);
+        expect(links.some((a) => a.getAttribute("href") === "https://example.com/guide")).toBe(
+          true,
+        );
+      } finally {
+        await act(async () => root.unmount());
+        host.remove();
+      }
+    },
+  );
 
   it.each([
     [
@@ -4442,7 +4821,7 @@ describe("MessagesTimeline", () => {
     },
   );
 
-  it.each(["paged", "inherited", "retry", "later question"] as const)(
+  it.each(["paged", "inherited", "retry", "later question", "mixed tasks"] as const)(
     "shows the saved team and its results when a child has newer work (%s)",
     async (scenario) => {
       activityTestState.expandedRuns = true;
@@ -4454,6 +4833,8 @@ describe("MessagesTimeline", () => {
       vi.stubGlobal("cancelAnimationFrame", () => {});
       const inherited = scenario === "inherited";
       const retry = scenario === "retry";
+      const titles =
+        scenario === "mixed tasks" ? ["Review totals", "Test payments", "Check receipts"] : null;
       if (scenario === "later question") {
         entityTestState.childThreadInputs = [
           { id: "child-0", lineage: { parentThreadId: "thread-1" } },
@@ -4475,7 +4856,7 @@ describe("MessagesTimeline", () => {
             providerTurnId: "turn-1",
             ordinal: index,
             status: retry && index === 0 ? "failed" : "completed",
-            title: "Package audit",
+            title: titles?.[index] ?? "Package audit",
             startedAt: null,
             completedAt: null,
             type: "subagent",
@@ -4523,7 +4904,7 @@ describe("MessagesTimeline", () => {
           (node) => node.type === "button" && node.props["aria-label"]?.startsWith("3 subagents:"),
         );
         expect(group.props["aria-label"]).toBe(
-          `3 subagents: Package audit, ${retry ? "1 working · 2 done" : "3 done"}`,
+          `3 subagents: ${titles?.join(", ") ?? "Package audit"}, ${retry ? "1 working · 2 done" : "3 done"}`,
         );
         expect(group.props["aria-expanded"]).toBe(false);
         await act(() => group.props.onClick({ nativeEvent: new Event("click") }));
@@ -4533,6 +4914,13 @@ describe("MessagesTimeline", () => {
           .join("");
         expect(text).toContain(retry ? "Later work" : "Saved result 0");
         if (!retry) expect(text).not.toContain("Later work");
+        if (titles) {
+          // The expanded roster already gives each task a line of its own.
+          for (const title of titles) expect(text).toContain(title);
+          expect(text).not.toContain(titles.join(", "));
+          await act(() => group.props.onClick({ nativeEvent: new Event("click") }));
+          expect(group.props["aria-label"]).toContain(titles.join(", "));
+        }
       } finally {
         await act(() => renderer?.unmount());
         roster.mockRestore();
@@ -4585,6 +4973,7 @@ describe("MessagesTimeline", () => {
           findOpen: found !== null,
           findExpanded: found !== null,
           findPositionReaderRef: { current: null },
+          findSelectionReaderRef: { current: null },
           findQuery: found === null ? "" : "audit",
           activeFindMatch:
             found === null
@@ -5376,5 +5765,49 @@ describe("team board note icon", () => {
     };
     expect(note("team-board:n1")).toBe("messages-square");
     expect(note("other-system-note")).toBe("t3-code");
+  });
+});
+
+describe("compaction summary disclosure", () => {
+  it("opens a keyboard-scrollable compaction summary from the chat divider", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("requestAnimationFrame", () => 0);
+    vi.stubGlobal("cancelAnimationFrame", () => {});
+    let renderer: ReactTestRenderer | undefined;
+    try {
+      await act(() => {
+        renderer = create(
+          <MessagesTimeline
+            {...buildProps()}
+            timelineEntries={[
+              {
+                id: "entry-compaction",
+                kind: "work",
+                createdAt: MESSAGE_CREATED_AT,
+                entry: {
+                  id: "work-compaction",
+                  createdAt: MESSAGE_CREATED_AT,
+                  label: "Context compacted 899K → 19K tokens",
+                  detail: "Summary line 1\nSummary line 2",
+                  tone: "info",
+                  sourceActivityKind: "context-compaction",
+                  toolLifecycleStatus: "completed",
+                },
+              },
+            ]}
+          />,
+        );
+      });
+      const toggle = renderer!.root.findByProps({
+        "aria-label": "Context compacted 899K → 19K tokens. Show summary",
+      });
+      await act(() => toggle.props.onClick());
+      const panel = renderer!.root.findByProps({ "aria-label": "Compaction summary" });
+      expect(panel.props.tabIndex).toBe(0);
+      expect(panel.children.join("")).toContain("Summary line 1");
+    } finally {
+      await act(() => renderer?.unmount());
+      vi.unstubAllGlobals();
+    }
   });
 });

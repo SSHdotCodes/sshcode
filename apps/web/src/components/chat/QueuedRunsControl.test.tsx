@@ -1,5 +1,9 @@
 // @vitest-environment jsdom
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
+import { formatInlineContextReference } from "../../lib/composerContextReferences";
+import { threadContextRecord, threadContextReference } from "../../lib/composerContextRecords";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -15,6 +19,7 @@ const state = vi.hoisted(() => ({
 }));
 
 vi.mock("../ui/toast", () => ({ toastManager: { add: state.toast } }));
+vi.mock("../../hooks/usePrivacyMode", () => ({ usePrivacyMode: () => true }));
 
 vi.mock("@t3tools/client-runtime/environment", () => ({
   scopeThreadRef: () => ({}) as never,
@@ -53,6 +58,56 @@ import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 
 import { QueuedRunsControl } from "./QueuedRunsControl";
+
+it("masks chat mentions in pending and saved queue previews while recording", async () => {
+  const environmentId = EnvironmentId.make("local");
+  const chat = threadContextRecord(
+    { environmentId, threadId: ThreadId.make("other") },
+    "Project notes",
+  );
+  const text = `Compare ${formatInlineContextReference(threadContextReference(chat))}`;
+  state.projection = { projection: { messages: [] } };
+  state.workflow = {
+    queuedRuns: [
+      {
+        run: { id: "run", userMessageId: "saved" },
+        text,
+        attachments: [],
+        context: { version: 1, records: [chat] },
+      },
+    ],
+  };
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        <QueuedRunsControl
+          environmentId={environmentId}
+          threadId={ThreadId.make("current")}
+          optimisticMessages={[
+            { id: "pending" as never, inputIntent: "queued_turn", text: `Pending: ${text}` },
+          ]}
+          editingRunId={null}
+          onEditQueuedRun={vi.fn()}
+          onCancelEdit={vi.fn()}
+          onImageExpand={vi.fn()}
+        />,
+      ),
+    );
+    expect(host.textContent).not.toContain(chat.title);
+    expect(host.textContent).toContain(
+      `Compare ${privacyLabel(true, "Chat", chat.threadId, chat.title)}`,
+    );
+    expect(host.textContent).toContain("Pending: Compare Chat");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
 
 describe("QueuedRunsControl refused actions", () => {
   const queuedRun = {
@@ -132,7 +187,7 @@ describe("QueuedRunsControl refused actions", () => {
     },
   );
 
-  it("removes one message, not the one that moves up, on a double click", async () => {
+  function setupQueue() {
     const run = (id: string) => ({
       run: { id: `run:${id}`, userMessageId: `message:${id}` },
       text: id,
@@ -144,11 +199,11 @@ describe("QueuedRunsControl refused actions", () => {
         canPromoteToSteer: false,
         canSendNow: false,
         isHeld: false,
+        canReorder: true,
         queuedRuns: ids.map(run),
       };
       state.projection = { projection: { messages: ids.map((id) => ({ id: `message:${id}` })) } };
     };
-    show("one", "two");
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     const host = document.body.appendChild(document.createElement("div"));
     const root = createRoot(host);
@@ -164,6 +219,62 @@ describe("QueuedRunsControl refused actions", () => {
           onImageExpand={() => undefined}
         />,
       );
+    return {
+      host,
+      show: (...ids: string[]) =>
+        act(async () => {
+          show(...ids);
+          render();
+        }),
+      cleanup: async () => {
+        await act(async () => root.unmount());
+        host.remove();
+        vi.unstubAllGlobals();
+        state.other.mockClear();
+      },
+    };
+  }
+
+  it("moves the chosen message as the queue changes under the menu and ignores a departed one", async () => {
+    const { host, show, cleanup } = setupQueue();
+    const open = (index: number) =>
+      act(async () => {
+        host.querySelectorAll<HTMLElement>('[aria-label^="Reorder queued"]')[index]!.click();
+        // The browser menu ignores the opening click until the next frame.
+        await new Promise(requestAnimationFrame);
+      });
+    const choose = (label: string) =>
+      act(async () =>
+        [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
+          .find((button) => button.textContent === label)!
+          .click(),
+      );
+    try {
+      await show("one", "two", "three", "four");
+      await open(2);
+      await show("two", "three", "four");
+      await choose("Move to front");
+      expect(state.other.mock.lastCall?.[0]).toMatchObject({
+        input: { runId: "run:three", toFront: true, beforeRunId: "run:two" },
+      });
+      await show("three", "two", "four");
+      await open(1);
+      await show("three", "four");
+      await choose("Move to back");
+      expect(state.other).toHaveBeenCalledOnce();
+      await open(0);
+      await show("three", "four", "five");
+      await choose("Move to back");
+      expect(state.other.mock.lastCall?.[0]).toMatchObject({
+        input: { runId: "run:three", beforeRunId: null },
+      });
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("removes one message, not the one that moves up, on a double click", async () => {
+    const { host, show, cleanup } = setupQueue();
     const removeFirst = (detail: number) =>
       act(async () => {
         host
@@ -173,19 +284,15 @@ describe("QueuedRunsControl refused actions", () => {
     const removed = () =>
       state.other.mock.calls.map(([call]) => (call as { input: { runId: string } }).input.runId);
     try {
-      await act(async () => render());
+      await show("one", "two");
       await removeFirst(1);
-      show("two");
-      await act(async () => render());
+      await show("two");
       await removeFirst(2);
       expect(removed()).toEqual(["run:one"]);
       await removeFirst(1);
       expect(removed()).toEqual(["run:one", "run:two"]);
     } finally {
-      await act(async () => root.unmount());
-      host.remove();
-      vi.unstubAllGlobals();
-      state.other.mockClear();
+      await cleanup();
     }
   });
 

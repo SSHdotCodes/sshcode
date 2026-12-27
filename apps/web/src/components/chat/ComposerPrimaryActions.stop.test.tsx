@@ -18,7 +18,13 @@ const resume = vi.fn();
 async function render(
   summary: string | null,
   canOperateThread = true,
-  run: { canInterrupt?: boolean; runId?: string | null; draft?: boolean; ended?: boolean } = {},
+  run: {
+    waitingForConnection?: boolean;
+    canInterrupt?: boolean;
+    runId?: string | null;
+    draft?: boolean;
+    ended?: boolean;
+  } = {},
 ) {
   await act(async () =>
     root.render(
@@ -30,6 +36,7 @@ async function render(
         canResume={run.ended === true}
         onResume={resume}
         canInterrupt={run.canInterrupt ?? true}
+        waitingForConnection={run.waitingForConnection ?? false}
         runId={run.runId ?? "run-1"}
         showPlanFollowUpPrompt={false}
         promptHasText={false}
@@ -96,6 +103,17 @@ it.each([false, true])(
     });
     expect(stop).toHaveBeenCalledOnce();
     expect(document.activeElement).toBe(editor);
+  },
+);
+it.each([false, true])(
+  "offers Cancel retry during a connection wait, also with a draft (%s)",
+  async (draft) => {
+    await render(null, true, { waitingForConnection: true, ended: true, draft });
+    const button = container.querySelector<HTMLButtonElement>('[aria-label="Cancel retry"]');
+    expect(button).not.toBeNull();
+    await act(async () => button!.click());
+    expect(stop).toHaveBeenCalledOnce();
+    expect(button!.disabled).toBe(true);
   },
 );
 it("stops immediately when there are no helpers", async () => {

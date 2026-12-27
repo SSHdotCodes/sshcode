@@ -196,6 +196,24 @@ describe("DesktopPreReadyPlatform", () => {
     ).pipe(Effect.ensuring(Effect.sync(() => vi.unstubAllEnvs())));
   });
 
+  it.effect(
+    "drops the name an AppImage gives itself, which zsh would give to every command",
+    () => {
+      vi.stubEnv("APPIMAGE", "/Applications/current.AppImage");
+      vi.stubEnv("ARGV0", "/Applications/current.AppImage");
+      getSwitchValueMock.mockReturnValue("");
+
+      return DesktopPreReadyPlatform.make.pipe(
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.map(() => {
+          assert.isFalse("ARGV0" in process.env);
+          assert.equal(process.env.APPIMAGE, "/Applications/current.AppImage");
+        }),
+        Effect.ensuring(Effect.sync(() => vi.unstubAllEnvs())),
+      );
+    },
+  );
+
   it.effect("keeps startup available when the early desktop entry cannot be written", () => {
     getSwitchValueMock.mockReturnValue("");
     mkdirSyncMock.mockImplementation(() => {

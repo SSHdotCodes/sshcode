@@ -199,17 +199,24 @@ export function BranchPicker({
           onKeyDown={(event) => {
             if (event.key !== "Enter" || event.nativeEvent.isComposing || event.keyCode === 229)
               return;
-            const waits = isLoading && query.trim().length > 0;
-            const highlightedValue = highlightedValueRef.current;
-            if (!waits && (highlightedValue === null || !filteredItems.includes(highlightedValue)))
+            if (isLoading) {
+              // Kept rows from the previous search stay visible while loading; never pick one.
+              (
+                event as typeof event & { preventBaseUIHandler?: () => void }
+              ).preventBaseUIHandler?.();
+              event.preventDefault();
+              event.stopPropagation();
+              enterWaitsRef.current = query.trim().length > 0;
               return;
+            }
+            const highlightedValue = highlightedValueRef.current;
+            if (highlightedValue === null || !filteredItems.includes(highlightedValue)) return;
             (
               event as typeof event & { preventBaseUIHandler?: () => void }
             ).preventBaseUIHandler?.();
             event.preventDefault();
             event.stopPropagation();
-            enterWaitsRef.current = waits;
-            if (waits || highlightedValue === null) return;
+            enterWaitsRef.current = false;
             highlightedValueRef.current = null;
             onSelectItem(highlightedValue);
           }}

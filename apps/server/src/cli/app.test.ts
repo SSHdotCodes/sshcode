@@ -14,7 +14,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-import { Command } from "effect/cli";
+import { type CliError, Command } from "effect/cli";
 import { afterEach, beforeEach, describe, expect, vi } from "vite-plus/test";
 
 import { makeCli } from "../binCli.ts";
@@ -31,6 +31,18 @@ const runCli = (args: ReadonlyArray<string>, env: Record<string, string> = {}) =
         ConfigProvider.layer(ConfigProvider.fromEnv({ env })),
       ),
     ),
+  );
+
+/** The refusal behind the plain sentence `sshcode app` and `sshcode open` print. */
+const runCliRefused = (args: ReadonlyArray<string>, env: Record<string, string> = {}) =>
+  runCli(args, env).pipe(
+    Effect.flip,
+    Effect.map((error) => {
+      expect(error).toMatchObject({ _tag: "UserError" });
+      const refusal = (error as CliError.UserError).cause as Error;
+      expect(error).toMatchObject({ userMessage: refusal.message });
+      return refusal;
+    }),
   );
 
 const pathExists = (path: string) =>
@@ -141,6 +153,7 @@ describe("sshcode server command safety", () => {
             Effect.flip,
           );
           expect(String(error)).toContain(`Unknown command "${word}"`);
+          expect(String(error)).toContain("sshcode ./my-project");
           expect(yield* pathExists(word)).toBe(word === "package.json");
           expect(yield* pathExists(baseDir)).toBe(false);
         }
@@ -225,9 +238,9 @@ describe("sshcode app", () => {
     withTempDirectory("t3-app-ssh-test-", (root) =>
       Effect.gen(function* () {
         const baseDir = NodePath.join(root, "missing-t3-home");
-        const error = yield* runCli(["app", "--base-dir", baseDir], {
+        const error = yield* runCliRefused(["app", "--base-dir", baseDir], {
           SSH_CONNECTION: "client server",
-        }).pipe(Effect.flip);
+        });
 
         expect(error).toMatchObject({
           _tag: "DesktopAppSshUnsupportedError",
@@ -243,9 +256,8 @@ describe("sshcode app", () => {
     withTempDirectory("t3-app-platform-test-", (root) =>
       Effect.gen(function* () {
         const baseDir = NodePath.join(root, "missing-t3-home");
-        const error = yield* runCli(["app", "--base-dir", baseDir]).pipe(
+        const error = yield* runCliRefused(["app", "--base-dir", baseDir]).pipe(
           Effect.provideService(HostProcess.Platform, "freebsd"),
-          Effect.flip,
         );
 
         expect(error).toMatchObject({
@@ -262,7 +274,7 @@ describe("sshcode app", () => {
     withTempDirectory("t3-app-missing-test-", (root) =>
       Effect.gen(function* () {
         const baseDir = NodePath.join(root, "missing-t3-home");
-        const error = yield* runCli(["app", "--base-dir", baseDir]).pipe(Effect.flip);
+        const error = yield* runCliRefused(["app", "--base-dir", baseDir]);
 
         expect(error).toMatchObject({
           _tag: "DesktopAppUnreachableError",
@@ -295,6 +307,31 @@ describe("sshcode app", () => {
         expect(desktop.received.every((request) => request.platform === platform)).toBe(true);
       }).pipe(Effect.scoped),
     ),
+  );
+
+  it.effect(
+    "open asks the local desktop for an existing chat by ID or the latest in this directory",
+    () =>
+      withTempDirectory("open-", (baseDir) =>
+        Effect.gen(function* () {
+          const desktop = yield* fakeDesktop({ baseDir });
+          yield* runCli(["open", "chat-7", "--computer", "desk"], { T3CODE_HOME: baseDir });
+          yield* runCli(["open", ".", "--base-dir", baseDir]);
+          expect(desktop.received).toMatchObject([
+            { type: "open-chat", threadId: "chat-7", environmentId: "desk" },
+            {
+              type: "open-chat",
+              threadId: null,
+              workspaceRoot: yield* HostProcess.WorkingDirectory,
+            },
+          ]);
+          yield* runCliRefused(["open", "chat-7"], {
+            T3CODE_HOME: baseDir,
+            SSH_CONNECTION: "client server",
+          });
+          expect(desktop.received).toHaveLength(2);
+        }).pipe(Effect.scoped),
+      ),
   );
 
   it.effect("prefers the installed desktop app when a dev desktop is also running", () =>
@@ -333,8 +370,8 @@ describe("sshcode app", () => {
         const baseDir = NodePath.join(root, ".sshcode");
         const development = yield* fakeDesktop({ baseDir, stateSubdirectory: "dev" });
 
-        const flagError = yield* runCli(["app", "--base-dir", baseDir]).pipe(Effect.flip);
-        const envError = yield* runCli(["app"], { T3CODE_HOME: baseDir }).pipe(Effect.flip);
+        const flagError = yield* runCliRefused(["app", "--base-dir", baseDir]);
+        const envError = yield* runCliRefused(["app"], { T3CODE_HOME: baseDir });
 
         expect(flagError).toMatchObject({ _tag: "DesktopAppUnreachableError" });
         expect(envError).toMatchObject({ _tag: "DesktopAppUnreachableError" });
@@ -364,7 +401,7 @@ describe("sshcode app", () => {
           });
           const development = yield* fakeDesktop({ baseDir, stateSubdirectory: "dev" });
 
-          const error = yield* runCli(["app"]).pipe(Effect.flip);
+          const error = yield* runCliRefused(["app"]);
 
           expect(desktop.received).toHaveLength(1);
           expect(development.received).toHaveLength(0);

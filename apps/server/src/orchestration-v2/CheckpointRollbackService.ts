@@ -7,6 +7,7 @@ import {
   ProviderThreadId,
   ThreadId,
 } from "@t3tools/contracts";
+import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -28,6 +29,7 @@ import {
   SHARED_WORKSPACE_RESTORE_MESSAGE,
 } from "./CheckpointRestoreSafety.ts";
 import { CheckpointServiceV2, OTHER_FOLDER_RESTORE_MESSAGE } from "./CheckpointService.ts";
+import { usageLimitOn } from "./DelegatedTaskProgress.ts";
 import type { EffectOutboxError } from "./EffectOutbox.ts";
 import { EventSinkV2 } from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -690,6 +692,38 @@ export const layer: Layer.Layer<
                 payload: { ...staleCheckpoint, status: "stale" },
               }),
             );
+          }
+          // Messages wait behind a turn that reached a usage limit. Taking that turn back must not
+          // send them while the person still edits its message, so they wait to be sent or resumed.
+          const limited = latestExecutedRun(projection.runs);
+          if (limited?.status === "failed" && undoneRunIds.has(limited.id)) {
+            const waiting = yield* projections.getThreadRecords(
+              input.threadId,
+              ["runs", "turnItems", "providerSessions"],
+              {
+                activeRunsOnly: true,
+                turnItemRunIds: [limited.id],
+                turnItemTypes: ["error"],
+                turnItemStatuses: ["failed"],
+              },
+            );
+            if (
+              waiting.runs.every((run) => run.status === "queued") &&
+              usageLimitOn(limited.providerInstanceId, [limited], waiting) !== null
+            )
+              for (const run of waiting.runs) {
+                if (run.queueHeld === true) continue;
+                events.push(
+                  yield* makeEvent({
+                    type: "run.updated",
+                    threadId: input.threadId,
+                    runId: run.id,
+                    providerInstanceId: run.providerInstanceId,
+                    occurredAt: now,
+                    payload: { ...run, queueHeld: true, queueHoldReason: { kind: "manual" } },
+                  }),
+                );
+              }
           }
           for (const run of runsToRollback) {
             const rootNode = run.rootNodeId === null ? undefined : rootsById.get(run.rootNodeId);

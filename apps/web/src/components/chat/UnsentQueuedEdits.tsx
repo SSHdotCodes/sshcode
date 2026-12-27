@@ -1,9 +1,10 @@
-import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { PencilIcon } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useComposerDraftStore } from "../../composerDraftStore";
+import { usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { Button } from "../ui/button";
 import { ComposerBanner } from "./ComposerBanner";
+import { promptWithVisibleLabels } from "./composerPromptHistory";
 import { isUnchangedQueuedEdit, type RecoveredQueuedEdit } from "./recoveredQueuedEdits";
 
 interface UnsentQueuedEditsProps {
@@ -34,6 +35,7 @@ export function UnsentQueuedEdits({
   onRestore,
   onDiscard,
 }: UnsentQueuedEditsProps) {
+  const privacy = usePrivacyMode();
   const drafts = useComposerDraftStore(
     useShallow((store) => entries.map((entry) => store.getComposerDraft(entry.draftId))),
   );
@@ -47,9 +49,10 @@ export function UnsentQueuedEdits({
     if (isUnchangedQueuedEdit(entry, draft, attachments)) return [];
     // Restoring a still-queued message's edit would send it twice, so it reopens in place.
     const queued = projection.runs.some((run) => run.id === entry.runId && run.status === "queued");
-    const preview = replaceComposerContextReferences(
+    const preview = promptWithVisibleLabels(
       draft?.prompt ?? "",
-      (reference) => reference.label,
+      [...(entry.context?.records ?? []), ...(draft?.threadContexts ?? [])],
+      privacy,
     ).trim();
     return [
       <ComposerBanner.Row key={entry.draftId}>

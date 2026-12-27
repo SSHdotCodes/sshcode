@@ -1,4 +1,5 @@
 import { fromLinkedChat } from "@t3tools/provider-core/server/linkedPeerText";
+import { turnItemIsWithdrawnReply } from "@t3tools/client-runtime/state/turn-item-presentation";
 import { linkedPeerPrompt } from "./ThreadLinks.ts";
 import {
   type ChatAttachment,
@@ -285,7 +286,7 @@ function summarizeDeltaItem(item: HandoffItem): string | null {
     case "notification":
       return item.promptText === undefined ? null : `- User: ${compactText(item.promptText)}`;
     case "assistant_message":
-      return `- Assistant: ${compactText(item.text)}`;
+      return turnItemIsWithdrawnReply(item) ? null : `- Assistant: ${compactText(item.text)}`;
     case "command_execution":
       return `- Command: ${compactText(item.input)}`;
     case "file_change":
@@ -340,7 +341,7 @@ function makeLegacyImportSummary(items: ReadonlyArray<OrchestrationV2TurnItem>):
       case "notification":
         return item.promptText === undefined ? [] : [{ label: "User", body: item.promptText }];
       case "assistant_message":
-        return [{ label: "Assistant", body: item.text }];
+        return turnItemIsWithdrawnReply(item) ? [] : [{ label: "Assistant", body: item.text }];
       default:
         return [];
     }

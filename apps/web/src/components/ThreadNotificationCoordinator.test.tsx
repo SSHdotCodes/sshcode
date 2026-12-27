@@ -14,6 +14,8 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
 import * as Option from "effect/Option";
 import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
@@ -44,6 +46,10 @@ const state = vi.hoisted(() => ({
   limited: false,
   retryAt: null as string | null,
   helper: false,
+  overview: false,
+  onOverview: false,
+  overviewEnabled: true,
+  primary: "env-1",
   subagent: false,
   bot: false,
   background: [] as ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
@@ -81,7 +87,7 @@ const SHELL_NOW = DateTime.makeUnsafe("2026-09-13T09:00:00.000Z");
 
 function mockThreadShell() {
   return {
-    id: state.helper ? "models:saved" : "thread-1",
+    id: state.overview ? "overview-test" : state.helper ? "models:saved" : "thread-1",
     projectId: "project-1",
     title: "Fix the login form",
     providerInstanceId: "codex",
@@ -208,7 +214,10 @@ vi.mock("@effect/atom-react", () => ({
 vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => state.navigate,
   useParams: () => state.active,
+  useLocation: ({ select }: { select: (location: { pathname: string }) => unknown }) =>
+    select({ pathname: state.onOverview ? "/overview" : "/elsewhere" }),
 }));
+vi.mock("../hooks/useOverview", () => ({ useOverviewEnabled: () => [state.overviewEnabled] }));
 vi.mock("../hooks/useSettings", () => ({
   useClientSettingsHydrated: () => state.hydrated,
   useClientSettings: (
@@ -235,6 +244,7 @@ vi.mock("../hooks/useSettings", () => ({
 }));
 vi.mock("../state/environments", () => ({
   useEnvironmentIds: () => ["env-1"],
+  usePrimaryEnvironmentId: () => state.primary,
 }));
 vi.mock("../state/shell", () => ({
   environmentShell: { stateValueAtom: () => "shell" },
@@ -325,6 +335,10 @@ beforeEach(() => {
     turnError: false,
     limited: false,
     helper: false,
+    overview: false,
+    onOverview: false,
+    overviewEnabled: true,
+    primary: "env-1",
     subagent: false,
     bot: false,
     background: [],
@@ -343,7 +357,10 @@ beforeEach(() => {
   state.respondToUserInput.mockResolvedValue({ _tag: "Success" });
   state.showNative.mockResolvedValue(true);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  vi.stubGlobal("window", Object.assign(new EventTarget(), { focus: vi.fn() }));
+  vi.stubGlobal(
+    "window",
+    Object.assign(new EventTarget(), { focus: vi.fn(), setTimeout, clearTimeout }),
+  );
   vi.stubGlobal("document", {
     get visibilityState() {
       return state.visible;
@@ -750,6 +767,58 @@ describe("thread notifications", () => {
     },
   );
 
+  it("alerts once for an Overview answer and opens Overview from the alert", async () => {
+    state.overview = true;
+    state.onOverview = true;
+    await render();
+    state.onOverview = false;
+    await complete();
+    await render();
+    expect(state.add).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        title: "Answer ready",
+        description: "Overview",
+      }),
+    );
+    state.add.mock.calls[0]![0].actionProps.onClick();
+    expect(state.navigate).toHaveBeenCalledExactlyOnceWith({ to: "/overview" });
+  });
+
+  it.each(["reading", "disabled", "secondary", "muted", "stopped", "old"])(
+    "keeps Overview quiet when %s",
+    async (condition) => {
+      state.overview = true;
+      state.mode = "notifications-and-sound";
+      state.soundEvents = "all";
+      if (condition === "reading") state.onOverview = true;
+      if (condition === "disabled") state.overviewEnabled = false;
+      if (condition === "secondary") state.primary = "env-2";
+      if (condition === "muted") state.muted = true;
+      if (condition === "old") state.completedAt = "2026-09-13T10:00:00.000Z";
+      await render();
+      if (condition === "stopped") {
+        state.turnError = true;
+        await render();
+      } else {
+        await complete();
+      }
+      state.onOverview = false;
+      await render();
+      await advance();
+      expect(state.add).not.toHaveBeenCalled();
+      expect(state.sound).not.toHaveBeenCalled();
+    },
+  );
+
+  it("withdraws the Overview alert when the user opens Overview separately", async () => {
+    state.overview = true;
+    await render();
+    await complete();
+    state.onOverview = true;
+    await render();
+    expect(state.close).toHaveBeenCalledExactlyOnceWith("toast-1");
+  });
+
   it("alerts once with system alerts off and opens the completed thread", async () => {
     await render();
     await complete();
@@ -1032,6 +1101,73 @@ describe("thread notifications", () => {
     expect(state.close).toHaveBeenCalledExactlyOnceWith("toast-1");
   });
 
+  describe("when a snooze runs out", () => {
+    const WAKE = 60 * 60_000;
+    beforeEach(() => {
+      Object.assign(state, { mode: "notifications", focused: false });
+      vi.setSystemTime("2026-09-13T09:00:00.000Z");
+    });
+    const snooze = () => {
+      state.snoozedUntil = new Date(Date.now() + WAKE).toISOString();
+      return render();
+    };
+    const titles = () => state.notification.mock.calls.map(([title]) => title);
+
+    it.each([
+      ["question", "input", "Question"],
+      ["approval", "approval", "Approval needed"],
+    ] as const)("tells of a %s that came meanwhile", async (_, request, title) => {
+      await render();
+      await snooze();
+      state[request] = true;
+      await render();
+      await advance(WAKE - 1_000);
+      expect(titles()).toEqual([]);
+      await advance(2_000);
+      expect(titles()).toEqual([title]);
+      await advance(WAKE);
+      expect(titles()).toEqual([title]);
+    });
+
+    it("tells again of a question put off until then", async () => {
+      await render();
+      state.input = true;
+      await render();
+      await snooze();
+      expect(titles()).toEqual(["Question"]);
+      await advance(WAKE + 1_000);
+      expect(titles()).toEqual(["Question", "Question"]);
+    });
+
+    it("tells it once the other computer is back, when it ran out meanwhile", async () => {
+      await render();
+      await snooze();
+      state.input = true;
+      await render();
+      state.live = false;
+      await render();
+      await advance(WAKE + 1_000);
+      expect(titles()).toEqual([]);
+      state.live = true;
+      await render();
+      expect(titles()).toEqual(["Question"]);
+    });
+
+    it.each([
+      ["was answered", { input: false }],
+      ["was woken by hand", { snoozedUntil: null }],
+      ["is muted", { muted: true }],
+    ] as const)("stays quiet for a chat that %s", async (_, change) => {
+      await render();
+      state.input = true;
+      await snooze();
+      Object.assign(state, change);
+      await render();
+      await advance(WAKE + 1_000);
+      expect(titles()).toEqual([]);
+    });
+  });
+
   it("takes back Finished when a question arrives after confirmation", async () => {
     await render();
     await complete();
@@ -1136,6 +1272,21 @@ async function nativeResponse(
 }
 
 describe("mac notification responses", () => {
+  it("opens Overview on a Mac click without exposing the question or answer", async () => {
+    enableNative();
+    state.overview = true;
+    state.onOverview = true;
+    await render();
+    await complete();
+    expect(state.showNative).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        title: "Answer ready",
+        body: "Overview",
+      }),
+    );
+    await nativeResponse({ type: "click" });
+    expect(state.navigate).toHaveBeenCalledExactlyOnceWith({ to: "/overview" });
+  });
   it.each(["user_input", "command"] as const)(
     "drops a %s answered on another device before its details arrive",
     async (kind) => {
@@ -1340,6 +1491,14 @@ describe("mac notification responses", () => {
     });
     expect(state.respondToUserInput).not.toHaveBeenCalled();
     expect(state.respondToApproval).not.toHaveBeenCalled();
+    if (condition === "resolved") {
+      expect(state.add).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "This request is closed.",
+          description: "Your answer wasn't sent.",
+        }),
+      );
+    }
     expect(state.focusNative).toHaveBeenCalledOnce();
     expect(state.navigate).toHaveBeenCalledWith({
       to: "/$environmentId/$threadId",
@@ -1498,6 +1657,24 @@ describe("mac notification responses", () => {
     );
   });
 
+  it("warns when another device beats a reply from a Mac alert", async () => {
+    enableNative();
+    await render();
+    state.input = true;
+    await render();
+    state.respondToUserInput.mockResolvedValue(
+      AsyncResult.failure(Cause.fail(new Error("This was already answered."))),
+    );
+    await nativeResponse({ type: "reply", reply: "my answer" });
+    expect(state.add).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        title: "This was already answered.",
+        description: "Your answer wasn't sent.",
+      }),
+    );
+    expect(state.navigate).toHaveBeenCalledOnce();
+  });
+
   it("opens the original chat if submitting the answer fails", async () => {
     enableNative();
     await render();
@@ -1505,7 +1682,9 @@ describe("mac notification responses", () => {
     await render();
     state.active = { environmentId: "different", threadId: "different" };
     await render();
-    state.respondToUserInput.mockResolvedValue({ _tag: "Failure" });
+    state.respondToUserInput.mockResolvedValue(
+      AsyncResult.failure(Cause.fail(new Error("Offline"))),
+    );
     await nativeResponse({ type: "action", actionIndex: 0 });
     expect(state.navigate).toHaveBeenCalledWith({
       to: "/$environmentId/$threadId",

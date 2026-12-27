@@ -1129,26 +1129,31 @@ function settledPrHoverColorClass(state: NonNullable<ThreadPr>["state"], isDraft
 export function ThreadSearchPullRequestNumber({
   thread,
   query,
+  fallbackToFirst = false,
   enabled = true,
   settled = false,
 }: {
   thread: SidebarThreadSummary;
   query: string;
+  fallbackToFirst?: boolean;
   enabled?: boolean;
   settled?: boolean;
 }) {
-  const matchedLink = visibleThreadPullRequests(thread.pullRequests).find((pr) =>
-    pullRequestMatchesSearchQuery({ pullRequests: [pr] }, query),
-  );
+  const links = visibleThreadPullRequests(thread.pullRequests);
   const fallbackCandidates =
     thread.pullRequests.length === 0
       ? [thread.linkedPullRequest, thread.branchPullRequest]
       : [thread.branchPullRequest];
+  const matchingReference = fallbackCandidates.find(
+    (pr) => pr != null && pullRequestMatchesSearchQuery({ linkedPullRequest: pr }, query),
+  );
+  const matchedLink =
+    links.find((pr) => pullRequestMatchesSearchQuery({ pullRequests: [pr] }, query)) ??
+    (fallbackToFirst && !matchingReference ? links[0] : undefined);
   const legacyReference = matchedLink
     ? undefined
-    : fallbackCandidates.find(
-        (pr) => pr != null && pullRequestMatchesSearchQuery({ linkedPullRequest: pr }, query),
-      );
+    : (matchingReference ??
+      (fallbackToFirst ? fallbackCandidates.find((pr) => pr != null) : undefined));
   const legacyStatus = useLinkedThreadPullRequest(
     thread.environmentId,
     legacyReference,

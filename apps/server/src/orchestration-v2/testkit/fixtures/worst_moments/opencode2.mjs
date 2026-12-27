@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - A plain program, started by the code under test.
 /** OpenCode 2's server. Shapes recorded from 2.0.18 (`opencode2_simple`, `opencode2_permission`). */
 import * as NodeHttp from "node:http";
-import { playTurn, unique } from "./moments.mjs";
+import { playTurn, unique, waitForSummary } from "./moments.mjs";
 
 const version = "2.5.1";
 if (process.argv.includes("--version")) {
@@ -132,7 +132,35 @@ async function run(sessionID, inboxID, text) {
   });
 }
 
+async function compact(sessionID, inputID) {
+  const emit = emitTo(sessionID);
+  active.set(sessionID, { type: "running" });
+  await emit("session.execution.started", {});
+  await emit("session.compaction.started", { reason: "manual", inputID });
+  await waitForSummary();
+  await emit("session.compaction.ended", { reason: "manual", model, text: "Checked." });
+  active.delete(sessionID);
+  await emit("session.execution.succeeded", {});
+}
+
 const routes = [
+  [
+    "POST",
+    /^\/api\/session\/([^/]+)\/compact$/u,
+    ({ id }, sessionID) => {
+      setImmediate(() => void compact(sessionID, id));
+      return {
+        data: {
+          id,
+          sessionID,
+          time: { created: 1790656585859 },
+          type: "compaction",
+          payload: {},
+          delivery: "steer",
+        },
+      };
+    },
+  ],
   [
     "GET",
     /^\/api\/info$/u,

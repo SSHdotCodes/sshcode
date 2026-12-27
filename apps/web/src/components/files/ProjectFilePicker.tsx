@@ -8,7 +8,7 @@ import { primaryServerKeybindingsAtom } from "~/state/server";
 
 import { PierreEntryIcon } from "../chat/PierreEntryIcon";
 import { CommandPaletteContent } from "../CommandPaletteContent";
-import { type CommandPaletteActionItem } from "../CommandPalette.logic";
+import type { CommandPaletteActionItem, CommandPaletteSubmenuItem } from "../CommandPalette.logic";
 import { CommandPaletteResults } from "../CommandPaletteResults";
 import {
   getProjectFilePickerMatches,
@@ -114,7 +114,17 @@ function OpenProjectFilePicker(props: ProjectFilePickerProps & { target: ActiveP
     [hasMatchedQuery, matches, resolvedTheme, target.threadRef],
   );
 
+  // Rows kept from the last search raise no highlight event, so the first one is marked here.
+  const markedItemValue = items.some((item) => item.value === highlightedItemValue)
+    ? highlightedItemValue
+    : (items[0]?.value ?? null);
+
   const emptyStateMessage = getEmptyStateMessage(query, result.error, result.isPending);
+  const openItem = (item: CommandPaletteActionItem | CommandPaletteSubmenuItem) => {
+    if (item.kind !== "action" || result.isPending) return;
+    props.setOpen(false);
+    void item.run();
+  };
 
   return (
     <CommandPaletteContent
@@ -122,7 +132,20 @@ function OpenProjectFilePicker(props: ProjectFilePickerProps & { target: ActiveP
       autoHighlight="always"
       escapeLabel="Back"
       footerActionLabel="Open file"
-      inputProps={{ placeholder: "Search files…" }}
+      inputProps={{
+        placeholder: "Search files…",
+        // Base UI clicks its own highlighted row, and it has none when the first rows arrive only
+        // after the typing. Enter opens the row that is marked.
+        onKeyDown: (event) => {
+          if (event.key !== "Enter" || event.nativeEvent.isComposing || event.keyCode === 229)
+            return;
+          const marked = items.find((item) => item.value === markedItemValue);
+          if (!marked) return;
+          (event as typeof event & { preventBaseUIHandler?: () => void }).preventBaseUIHandler?.();
+          event.preventDefault();
+          openItem(marked);
+        },
+      }}
       mode="none"
       onItemHighlighted={(value) => {
         setHighlightedItemValue(typeof value === "string" ? value : null);
@@ -139,14 +162,10 @@ function OpenProjectFilePicker(props: ProjectFilePickerProps & { target: ActiveP
         groups={
           items.length > 0 ? [{ value: "project-files", label: target.projectName, items }] : []
         }
-        highlightedItemValue={highlightedItemValue}
+        highlightedItemValue={markedItemValue}
         isActionsOnly={false}
         keybindings={keybindings}
-        onExecuteItem={(item) => {
-          if (item.kind !== "action") return;
-          props.setOpen(false);
-          void item.run();
-        }}
+        onExecuteItem={openItem}
         emptyStateMessage={emptyStateMessage}
       />
     </CommandPaletteContent>

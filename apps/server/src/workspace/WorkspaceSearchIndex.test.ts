@@ -59,6 +59,26 @@ it.live("keeps leading file filters in case-insensitive regex searches", () =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.live("finds a file in a folder whose name has square brackets", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-search-brackets-" });
+    for (const folder of ["app/users/[id]", "app/[...slug]", "app/i"]) {
+      yield* fileSystem.makeDirectory(path.join(cwd, folder), { recursive: true });
+      yield* fileSystem.writeFileString(path.join(cwd, folder, "page.tsx"), "x\n");
+    }
+    const searchIndex = yield* WorkspaceSearchIndex.make(cwd, "paths");
+    const first = (query: string) =>
+      searchIndex
+        .search(query, 10, undefined, false)
+        .pipe(Effect.map((result) => result.entries[0]?.path));
+    expect(yield* first("[id]/page")).toBe("app/users/[id]/page.tsx");
+    expect(yield* first("users/[id")).toBe("app/users/[id]");
+    expect(yield* first("[...slug]/pa")).toBe("app/[...slug]/page.tsx");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("lists the shortest of the names that fit equally well first", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
@@ -138,6 +158,48 @@ it.effect("filters image searches before applying the result limit", () =>
   ),
 );
 
+it.effect.each(["scanning", "finishing"])(
+  "refresh includes a new file while the previous scan is %s",
+  (phase) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const ok = <A>(value: A) => ({ ok: true as const, value });
+        let state = "idle";
+        let indexed = [fileItem("before.ts")];
+        vi.spyOn(FileFinder, "create").mockReturnValueOnce(
+          ok({
+            destroy: vi.fn(),
+            getScanProgress: () =>
+              ok({
+                isScanning: state === "scanning" || state === "started",
+                isWarmupComplete: true,
+              }),
+            waitForIndexReady: async () => {
+              if (state === "started") indexed = [fileItem("after.ts")];
+              state = "idle";
+              return ok(true);
+            },
+            scanFiles: () => {
+              // The native finder can acknowledge the request without starting a scan.
+              state = state === "idle" ? "started" : "idle";
+              return ok(undefined);
+            },
+            fileSearch: () =>
+              ok({ items: indexed, scores: [], totalMatched: indexed.length, totalFiles: 1 }),
+          } as unknown as FileFinder),
+        );
+        const index = yield* WorkspaceSearchIndex.make("/project");
+        state = phase;
+        const refresh = yield* index.refresh().pipe(Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("1 second");
+        yield* Fiber.join(refresh);
+        expect((yield* index.search("", 10, "file")).entries).toEqual([
+          { kind: "file", path: "after.ts" },
+        ]);
+      }),
+    ),
+);
+
 it.effect("scans again before the next search once the library may have missed a change", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -146,14 +208,20 @@ it.effect("scans again before the next search once the library may have missed a
       const ok = <A>(value: A) => ({ ok: true as const, value });
       let report: WatchBatchCallback = () => {};
       let watcherIsUp = false;
+      let scanning = false;
       const scanFiles = vi.fn(() => {
+        scanning = true;
         indexed = [...onDisk];
         return ok(undefined);
       });
       vi.spyOn(FileFinder, "create").mockReturnValueOnce(
         ok({
           destroy: vi.fn(),
-          waitForIndexReady: async () => ok(true),
+          waitForIndexReady: async () => {
+            scanning = false;
+            return ok(true);
+          },
+          getScanProgress: () => ok({ isScanning: scanning, isWarmupComplete: true }),
           scanFiles,
           watch: (callback: WatchBatchCallback) => {
             if (!watcherIsUp) return { ok: false as const, error: "no watcher yet" };
@@ -224,6 +292,8 @@ it.effect("answers from the previous scan while a slow one takes in missed chang
         ok({
           destroy: vi.fn(),
           waitForIndexReady: () => ready(),
+          getScanProgress: () =>
+            ok({ isScanning: scanFiles.mock.calls.length > 0, isWarmupComplete: true }),
           scanFiles,
           watch: (callback: WatchBatchCallback) => {
             report = callback;
@@ -451,6 +521,7 @@ it.effect("preserves search and refresh failures with operation context", () =>
         grep: vi.fn(() => {
           throw contentSearchCause;
         }),
+        getScanProgress: () => ({ ok: true, value: { isScanning: false, isWarmupComplete: true } }),
         scanFiles: vi.fn(() => {
           throw refreshCause;
         }),
@@ -508,6 +579,7 @@ it.effect("keeps returned search diagnostics out of the cause chain", () =>
         destroy: vi.fn(),
         waitForIndexReady: vi.fn(async () => ({ ok: true as const, value: true })),
         mixedSearch: vi.fn(() => ({ ok: false, error: "native query rejected" })),
+        getScanProgress: () => ({ ok: true, value: { isScanning: false, isWarmupComplete: true } }),
         scanFiles: vi.fn(() => ({ ok: false, error: "native refresh rejected" })),
       } as unknown as FileFinder;
       vi.spyOn(FileFinder, "create").mockReturnValueOnce({ ok: true, value: finder });

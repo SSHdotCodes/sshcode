@@ -52,6 +52,69 @@ describe("fuzzy chat title search", () => {
     expect(search([recent, exact], "planner garden")[0]?.value).toBe("exact");
   });
 
+  it("puts a matching chat title above settings found only through hidden aliases", () => {
+    const groups = (title: string, section: string, chatTitle: string) =>
+      filterCommandPaletteGroups({
+        activeGroups: [],
+        isInSubmenu: false,
+        query: "checkout",
+        projectSearchItems: [],
+        settingsSearchItems: [
+          { ...item("setting:pull", title, 0), searchTerms: [title, section, "checkout"] },
+        ],
+        threadSearchItems: [item("thread:shop", chatTitle, 1, "checkout")],
+      }).map((group) => group.label);
+    expect(groups("Automatically pull", "Source control", "Fix checkout")).toEqual([
+      "Chats",
+      "Settings",
+    ]);
+    expect(groups("Checkout location", "Storage", "Fix checkout")).toEqual(["Settings", "Chats"]);
+    expect(groups("Location", "Checkout", "Fix checkout")).toEqual(["Settings", "Chats"]);
+    expect(groups("Automatically pull", "Source control", "Fix totals")).toEqual([
+      "Settings",
+      "Chats",
+    ]);
+  });
+
+  it("keeps chats above hidden aliases when a message match overtakes the chat title", () => {
+    const threads = [
+      { ...item("thread:shop", "Fix checkout", 1), threadSearchKey: "shop" },
+      { ...item("thread:totals", "Fix totals", 2), threadSearchKey: "totals" },
+    ];
+    const labels = (threadSearchItems: CommandPaletteActionItem[]) =>
+      filterCommandPaletteGroups({
+        activeGroups: [],
+        isInSubmenu: false,
+        query: "checkout",
+        projectSearchItems: [],
+        settingsSearchItems: [
+          {
+            ...item("setting:pull", "Automatically pull", 0),
+            searchTerms: ["Pull", "Source control", "checkout"],
+          },
+        ],
+        threadSearchItems,
+      }).map((group) => [group.label, group.items[0]?.value]);
+    expect(labels(threads)[0]).toEqual(["Chats", "thread:shop"]);
+    const answered = threads.map((thread) =>
+      thread.threadSearchKey === "shop"
+        ? thread
+        : {
+            ...thread,
+            threadContentMatch: {
+              environmentId: EnvironmentId.make("local"),
+              threadId: ThreadId.make("totals"),
+              query: "checkout",
+              snippet: "checkout, checkout and checkout",
+              about: true,
+              literal: true,
+              matchStrength: 9,
+            } as unknown as NonNullable<CommandPaletteActionItem["threadContentMatch"]>,
+          },
+    );
+    expect(labels(answered)[0]).toEqual(["Chats", "thread:totals"]);
+  });
+
   it("ranks literal titles, fuzzy titles and partial project context in that order", () => {
     const items = [
       item("context", "Fix spacing", 100, "kbnav project"),
@@ -1124,6 +1187,18 @@ describe("filterPinnedBrowseEntries", () => {
         caseSensitive: true,
       }),
     ).toEqual({ visibleEntries: entries, exactEntry: entries[0] });
+  });
+
+  it("matches a folder whose accents a Mac stored apart from their letters", () => {
+    const stored = { name: "U\u0308bung", fullPath: "/work/U\u0308bung" };
+    expect(
+      filterPinnedBrowseEntries({
+        browseEntries: [stored],
+        filterQuery: "\u00dcbung",
+        pinnedDirectoryName: "repo",
+        caseSensitive: true,
+      }),
+    ).toEqual({ visibleEntries: [stored], exactEntry: stored });
   });
 
   it("matches an existing pinned destination without Windows casing", () => {

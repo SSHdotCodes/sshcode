@@ -15,6 +15,8 @@ import {
   type SideChatState,
 } from "@t3tools/contracts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -73,6 +75,7 @@ const makeHarness = Effect.fnUntraced(function* (
       providerSessionId: sessionId,
     } as ProviderAdapter.ProviderAdapterV2SessionRuntime;
   };
+  let deleted = false;
   let opens = 0;
   let closes = 0;
   const held = new Set<ThreadId>();
@@ -165,6 +168,7 @@ const makeHarness = Effect.fnUntraced(function* (
           turnItems: [...turnItems],
           thread: {
             id,
+            deletedAt: deleted && id === threadId ? "2026-01-01T00:00:00Z" : null,
             activeProviderThreadId: ProviderThreadId.make("provider-thread"),
             modelSelection: { instanceId: ProviderInstanceId.make(driver), model },
             runtimeMode: "full-access",
@@ -187,6 +191,9 @@ const makeHarness = Effect.fnUntraced(function* (
   );
   return {
     openService,
+    deleteParent: () => {
+      deleted = true;
+    },
     questions,
     interrupted,
     opening,
@@ -822,6 +829,71 @@ it.effect("a side chat whose agent goes away while it answers fails instead of w
     yield* Deferred.succeed(again.finish, "recovered");
     expect((yield* settled(service))?.messages.at(-1)?.text).toBe("recovered");
   }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.effect(
+  "deleting the parent removes a live side chat and its saved answer, including after restart",
+  () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness("codex");
+      const service = yield* harness.openService;
+      const keep = ThreadId.make("keep");
+      const other = yield* service.open({ threadId: keep, prompt: "keep this" });
+      yield* Queue.take(harness.questions);
+      yield* service.close(other);
+      const opened = yield* service.open({ threadId, prompt: "erase this" });
+      const question = yield* Queue.take(harness.questions);
+      harness.deleteParent();
+      yield* service.removeDeleted(threadId);
+      expect(yield* snapshot(service)).toBeNull();
+      expect(harness.closes()).toBe(2);
+      yield* question.onUpdate({ type: "text", text: "late reply" });
+      yield* TestClock.adjust("1 second");
+      expect(yield* snapshot(service)).toBeNull();
+      expect((yield* service.open({ threadId, prompt: "again" }).pipe(Effect.result))._tag).toBe(
+        "Failure",
+      );
+      expect(
+        (yield* service
+          .send({ sideChatId: opened.sideChatId, prompt: "again" })
+          .pipe(Effect.result))._tag,
+      ).toBe("Failure");
+      const restored = yield* harness.openService;
+      expect(yield* snapshot(restored)).toBeNull();
+      expect((yield* snapshot(restored, { threadId: keep }))?.messages[0]?.text).toBe("keep this");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.merge(NodeSqliteClient.layer({ filename: ":memory:" }), testLayer)),
+    ),
+);
+
+it.effect(
+  "storage cleanup finds a deletion missed during a restart and preserves archived parents",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const harness = yield* makeHarness("claudeAgent");
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const service = yield* harness.openService;
+          for (const id of [threadId, ThreadId.make("archive")]) {
+            const opened = yield* service.open({ threadId: id, prompt: "question" });
+            yield* Queue.take(harness.questions);
+            yield* service.close(opened);
+          }
+        }),
+      );
+      yield* sql`CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT,deleted_at TEXT,archived_at TEXT)`;
+      yield* sql`INSERT INTO orchestration_v2_projection_threads(thread_id,deleted_at,archived_at) VALUES(${threadId},'gone',NULL),('archive',NULL,'archived')`;
+      const restored = yield* harness.openService;
+      yield* restored.removeDeleted();
+      expect(yield* snapshot(restored)).toBeNull();
+      expect(yield* snapshot(restored, { threadId: ThreadId.make("archive") })).not.toBeNull();
+      expect(yield* snapshot(yield* harness.openService)).toBeNull();
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.merge(NodeSqliteClient.layer({ filename: ":memory:" }), testLayer)),
+    ),
 );
 
 it.effect("one saved side chat with an unknown word does not cost the others", () =>

@@ -228,7 +228,7 @@ const fieldGuidance: Readonly<Record<string, string>> = {
   wakeOn: "Line regex + exit; false for exit only.",
   expectMinutes: "Wake if running well past this.",
   withEdits: "Include dirty edits in worktree.",
-  userNamedModel: "User named this exact legacy/custom model.",
+  userNamedModel: "Only when the user named this exact model.",
   userNamedAccount: "Exact user-named account.",
 };
 

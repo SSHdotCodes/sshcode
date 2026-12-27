@@ -1301,7 +1301,7 @@ export default function DiffPanel({
         )
       ) : (
         <>
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
+          <div className="@container/changes flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
             {isSelectedPatchTruncated && !lazySource && (
               <p className="shrink-0 border-b border-border/70 bg-muted/40 px-3 py-1.5 text-2xs text-muted-foreground">
                 This preview exceeds the size limit. Changes shown are incomplete.
@@ -1336,7 +1336,7 @@ export default function DiffPanel({
                 </div>
               )
             ) : lazySource || isWritingComment || renderablePatch?.kind === "files" ? (
-              <div className="flex min-h-0 flex-1 overflow-hidden">
+              <div className="flex min-h-0 flex-1 flex-col-reverse overflow-hidden @min-[48rem]/changes:flex-row">
                 <div
                   className="min-h-0 min-w-0 flex-1"
                   onClickCapture={(event) => {
@@ -1476,8 +1476,9 @@ export default function DiffPanel({
                   />
                 </div>
                 {fileTreeOpen ? (
-                  <aside className="flex w-[min(16rem,40%)] min-w-40 shrink-0 border-l border-border/60">
+                  <aside className="flex min-h-0 min-w-0 shrink-0 basis-[38%] border-b border-border @min-[48rem]/changes:basis-[min(22rem,40%)] @min-[48rem]/changes:border-b-0 @min-[48rem]/changes:border-l @min-[48rem]/changes:border-border/60">
                     <DiffFileTree
+                      searchable
                       ariaLabel={`${reviewSectionTitle} files`}
                       entries={fileTreeEntries}
                       // The chat's and not the scope's: what is closed stays so in all its diffs.

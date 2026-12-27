@@ -22,7 +22,7 @@ import * as Schema from "effect/Schema";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import { parse as parseYamlDocument } from "yaml";
-import { quoteColonPlainScalars } from "./skillFrontmatter.ts";
+import { quoteColonPlainScalars, quoteSpecialValues } from "./skillFrontmatter.ts";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 
@@ -32,7 +32,6 @@ const FRONTMATTER_PATTERN = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
 
 type SkillFrontmatter =
   | { readonly kind: "missing" }
-  | { readonly kind: "malformed" }
   | {
       readonly kind: "parsed";
       readonly description?: string;
@@ -70,6 +69,24 @@ function parseFrontmatterBoolean(value: unknown): boolean | undefined {
   }
 }
 
+/**
+ * Reads a header the way Claude does: a repeated key takes its last value, and a header YAML
+ * refuses is tried again with its values quoted. Undefined when nothing helps; Claude offers
+ * such a skill under its directory name.
+ */
+function parseLenientFrontmatter(frontmatter: string): unknown {
+  const repaired = () =>
+    quoteColonPlainScalars(frontmatter.replace(/^\t+/gm, (tabs) => "  ".repeat(tabs.length)));
+  for (const source of [() => frontmatter, repaired, () => quoteSpecialValues(repaired())]) {
+    try {
+      return parseYamlDocument(source(), { uniqueKeys: false });
+    } catch {
+      // The next form may be readable.
+    }
+  }
+  return undefined;
+}
+
 function parseSkillFrontmatter(contents: string): SkillFrontmatter {
   const match = FRONTMATTER_PATTERN.exec(contents);
   if (!match) {
@@ -77,19 +94,9 @@ function parseSkillFrontmatter(contents: string): SkillFrontmatter {
   }
 
   const frontmatter = match[1] ?? "";
-  let parsed: unknown;
-  try {
-    parsed = parseYamlDocument(frontmatter);
-  } catch {
-    const repaired = quoteColonPlainScalars(frontmatter);
-    try {
-      parsed = parseYamlDocument(repaired);
-    } catch {
-      return { kind: "malformed" };
-    }
-  }
+  const parsed = parseLenientFrontmatter(frontmatter);
   if (typeof parsed !== "object" || parsed === null) {
-    return { kind: "malformed" };
+    return { kind: "missing" };
   }
 
   const record = parsed as Record<string, unknown>;
@@ -385,12 +392,6 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
       }
 
       const frontmatter = parseSkillFrontmatter(contents);
-      // Malformed frontmatter means the skill won't load in Claude Code
-      // either — skip it rather than surfacing a broken entry under its
-      // directory name.
-      if (frontmatter.kind === "malformed") {
-        continue;
-      }
 
       // Claude Code identifies a skill by its directory, not by the
       // frontmatter `name`: verified against the CLI, a skill in `probe-alias/`

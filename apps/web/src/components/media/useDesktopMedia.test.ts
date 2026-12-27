@@ -80,4 +80,23 @@ describe("desktop media download", () => {
       expect(cancel).toHaveBeenCalledOnce();
     },
   );
+  it("cancels the body reader when aborted after headers arrive", async () => {
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1, 2]));
+      },
+      cancel,
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(body, { headers: { "content-type": "video/mp4" } })),
+    );
+    const abort = new AbortController();
+    const reading = readBoundedDesktopMedia("https://example.test/clip.mp4", abort.signal);
+    await Promise.resolve();
+    abort.abort();
+    await expect(reading).rejects.toThrow();
+    expect(cancel).toHaveBeenCalledOnce();
+  });
 });

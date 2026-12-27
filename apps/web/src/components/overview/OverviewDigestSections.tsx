@@ -10,11 +10,19 @@ import {
   type OverviewScopedStuckRow,
 } from "@t3tools/client-runtime/overview-digest";
 import { failedRunContinuation, NEEDS_YOU_CONTINUE_TEXT } from "@t3tools/client-runtime/needsYou";
-import { AuthOrchestrationReadScope, type ThreadCatchUp } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  type ModelSelection,
+  type ThreadCatchUp,
+} from "@t3tools/contracts";
 import { privacyLabel } from "@t3tools/client-runtime/privacy";
 import * as DateTime from "effect/DateTime";
 import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
-import { type ReactNode, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
+import { useAtomValue } from "@effect/atom-react";
+import { rowProviderEntriesAtom, type RowProviderEntry } from "../../state/rowProviders";
+import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 
 import { useUiStateStore } from "../../uiStateStore";
 import { useNowSecond } from "../../hooks/useNowSecond";
@@ -54,11 +62,27 @@ const MARK_TONES = {
  */
 export function OverviewStateMark(props: {
   readonly tone: keyof typeof MARK_TONES;
-  readonly children?: ReactNode;
+  readonly entry?: RowProviderEntry | undefined;
+  readonly modelSelection?: ModelSelection | undefined;
 }) {
+  const { entry, tone, modelSelection } = props;
   return (
-    <span aria-hidden className="flex h-5 w-3.5 shrink-0 items-center justify-center self-start">
-      {props.children ?? <span className={cn("size-2 rounded-full", MARK_TONES[props.tone])} />}
+    <span aria-hidden className="isolate flex h-5 w-3.5 shrink-0 items-center justify-center">
+      {entry ? (
+        <ProviderInstanceIcon
+          model={entry.instanceId === modelSelection?.instanceId ? modelSelection.model : undefined}
+          driverKind={entry.driverKind}
+          displayName={entry.displayName}
+          accentColor={entry.accentColor}
+          acpRegistryAgentId={entry.acpRegistryAgentId}
+          acpRegistryIconUrl={entry.acpRegistryIconUrl}
+          iconClassName="size-3.5"
+          statusDotClassName={cn("size-1.5", MARK_TONES[tone])}
+          indicatorBackground="var(--background)"
+        />
+      ) : (
+        <span className={cn("size-2 rounded-full", MARK_TONES[tone])} />
+      )}
     </span>
   );
 }
@@ -79,22 +103,26 @@ export function OverviewDigestSection(props: {
   const [showAll, setShowAll] = useState(props.initiallyShowAll ?? false);
   const hidden = usePrivacyMode();
   const projects = useProjects();
+  const providers = useAtomValue(rowProviderEntriesAtom);
+  const projectName = useMemo(() => {
+    const names = new Map(
+      projects.map((project) => [
+        project.environmentId + ":" + project.id,
+        privacyLabel(hidden, "Project", project.id, project.title),
+      ]),
+    );
+    return (row: OverviewScopedRow) => names.get(row.environmentId + ":" + row.shell.projectId);
+  }, [hidden, projects]);
+  const provider = ({ shell, environmentId }: OverviewScopedRow) =>
+    providers
+      .get(environmentId)
+      ?.get(shell.activeRunProviderInstanceId ?? shell.providerInstanceId);
   // Many chats at work read as a table: one line each, under the project they belong to.
   const dense = title === "In progress" && rows.length >= OVERVIEW_DENSE_FROM;
   const groups = useMemo(
     () =>
-      dense
-        ? groupOverviewRowsByProject(rows, (row) => {
-            const project = projects.find(
-              (entry) =>
-                entry.environmentId === row.environmentId && entry.id === row.shell.projectId,
-            );
-            return project
-              ? privacyLabel(hidden, "Project", project.id, project.title)
-              : "No project";
-          })
-        : [],
-    [dense, hidden, projects, rows],
+      dense ? groupOverviewRowsByProject(rows, (row) => projectName(row) ?? "No project") : [],
+    [dense, projectName, rows],
   );
   if (!rows.length) return null;
   if (dense) {
@@ -103,10 +131,12 @@ export function OverviewDigestSection(props: {
         <h2
           tabIndex={-1}
           data-overview-jump="working"
-          className="scroll-mt-14 text-sm font-medium text-muted-foreground"
+          className="scroll-mt-14 text-sm font-semibold"
         >
           {title}
-          <span className="ml-1.5 font-normal">{rows.length}</span>
+          <span className="ml-2 text-xs font-normal text-muted-foreground tabular-nums">
+            {rows.length}
+          </span>
         </h2>
         {groups.map((group) => (
           <div key={group.project} className="flex flex-col">
@@ -121,6 +151,7 @@ export function OverviewDigestSection(props: {
                 <OverviewJob
                   key={row.environmentId + ":" + row.shell.id}
                   row={row}
+                  entry={provider(row)}
                   working
                   dense
                   now={now}
@@ -146,15 +177,20 @@ export function OverviewDigestSection(props: {
       <h2
         tabIndex={-1}
         data-overview-jump={title === "In progress" ? "working" : "finished"}
-        className="scroll-mt-14 text-sm font-medium text-muted-foreground"
+        className="scroll-mt-14 text-sm font-semibold"
       >
         {title}
+        <span className="ml-2 text-xs font-normal text-muted-foreground tabular-nums">
+          {rows.length}
+        </span>
       </h2>
       <ul className={OVERVIEW_LIST_CLASS}>
         {(limited ? rows.slice(0, OVERVIEW_FINISHED_LIMIT) : rows).map((row, index) => (
           <OverviewJob
             key={row.environmentId + ":" + row.shell.id}
             row={row}
+            entry={provider(row)}
+            project={projectName(row)}
             working={title === "In progress"}
             now={now}
             since={since}
@@ -177,6 +213,8 @@ export function OverviewDigestSection(props: {
 
 function OverviewJob({
   row,
+  entry,
+  project,
   working,
   dense = false,
   now,
@@ -186,6 +224,8 @@ function OverviewJob({
   readHistory,
 }: {
   row: OverviewScopedRow;
+  entry: RowProviderEntry | undefined;
+  project?: string | undefined;
   working: boolean;
   /** One line: name, what it is doing now and how long. Its words and history open below. */
   dense?: boolean;
@@ -241,7 +281,14 @@ function OverviewJob({
     localLastVisitedAt,
   );
   const title = privacyLabel(hidden, "Chat", shell.id, shell.title);
-  const footer = job.source !== "" || job.expandable;
+  const footer = job.note !== "" || job.expandable;
+  const mark = (
+    <OverviewStateMark
+      tone={working ? "working" : "finished"}
+      entry={entry}
+      modelSelection={shell.modelSelection}
+    />
+  );
   const earlier =
     expanded && job.earlier.length ? (
       <ol className="mb-2 ml-5.5 grid gap-3 border-t border-border/50 pt-3 text-sm">
@@ -263,9 +310,7 @@ function OverviewJob({
             onClick={() => open(row)}
             className="group/open flex h-full min-w-0 flex-1 items-center gap-2 rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
-            <span aria-hidden className="flex w-3.5 shrink-0 justify-center">
-              <span className="size-2 rounded-full bg-info-foreground" />
-            </span>
+            {mark}
             <span
               className={cn(
                 "shrink-0 truncate font-medium group-hover/open:underline group-hover/open:underline-offset-4",
@@ -323,25 +368,38 @@ function OverviewJob({
     );
   }
   return (
-    <li className={cn("min-w-0 px-3 pt-3", footer ? "pb-1" : "pb-3")}>
+    <li className={cn("min-w-0 px-3 pt-2.5 hover:bg-accent/40", footer ? "pb-1" : "pb-2.5")}>
       <button
         type="button"
         onClick={() => open(row)}
-        className="group/open flex w-full min-w-0 flex-col gap-1 rounded-sm text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        className="group/open flex w-full min-w-0 flex-col gap-0.5 rounded-sm text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       >
-        <span className="flex w-full min-w-0 items-baseline gap-2">
-          <OverviewStateMark tone={working ? "working" : "finished"} />
-          <span className="min-w-0 flex-1 truncate font-medium group-hover/open:underline group-hover/open:underline-offset-4">
+        <span className="flex w-full min-w-0 items-center gap-2">
+          {mark}
+          <span className="min-w-0 truncate font-medium group-hover/open:underline group-hover/open:underline-offset-4">
             {title}
           </span>
-          <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{job.time}</span>
+          {project ? (
+            <span className="max-w-[32%] min-w-0 truncate text-xs text-muted-foreground">
+              · {project}
+            </span>
+          ) : null}
+          <span className="ml-auto flex shrink-0 items-center gap-2 text-xs tabular-nums text-muted-foreground">
+            {job.isNew ? <span className="font-medium text-info-foreground">New</span> : null}
+            {job.time}
+          </span>
           <ChevronRightIcon
             aria-hidden
             className="size-3.5 shrink-0 self-center text-muted-foreground group-hover/open:text-foreground"
           />
         </span>
         {job.latest ? (
-          <span className="break-words pl-5.5 leading-relaxed">
+          <span
+            className={cn(
+              "pl-5.5 wrap-anywhere",
+              expanded ? "leading-relaxed" : "text-xs leading-5 text-muted-foreground",
+            )}
+          >
             {expanded ? job.latest.text : job.excerpt}
           </span>
         ) : null}
@@ -352,7 +410,7 @@ function OverviewJob({
       {/* Where it runs and when it last spoke; a row with neither keeps no empty line. */}
       {footer ? (
         <div className="flex min-h-8 items-center justify-between gap-2 pl-5.5 text-xs text-muted-foreground">
-          <span className="min-w-0 flex-1 break-words py-1">{job.source}</span>
+          <span className="min-w-0 flex-1 break-words py-1">{job.note}</span>
           {job.expandable ? (
             <button
               type="button"
@@ -385,8 +443,12 @@ export function OverviewStuckChat({
   const start = useOrchestrationCommand(threadEnvironment.startTurn);
   const [busy, setBusy] = useState(false);
   const { shell, environmentId, kind } = row;
+  const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const entry = useAtomValue(rowProviderEntriesAtom)
+    .get(environmentId)
+    ?.get(shell.activeRunProviderInstanceId ?? shell.providerInstanceId);
   const change = async () => {
-    if (busy) return;
+    if (busy || !canOperate) return;
     setBusy(true);
     try {
       if (kind === "no-progress" && shell.activeRunId !== null) {
@@ -426,7 +488,11 @@ export function OverviewStuckChat({
     <li className="flex items-center justify-between gap-2 px-3 py-3">
       <div className="flex min-w-0 flex-1 gap-2 text-sm">
         {/* A quiet or stuck chat is the owner's call; a stop is only a state. */}
-        <OverviewStateMark tone={kind === "failed" ? "stopped" : "act"} />
+        <OverviewStateMark
+          tone={kind === "failed" ? "stopped" : "act"}
+          entry={entry}
+          modelSelection={shell.modelSelection}
+        />
         <div className="min-w-0 flex-1">
           <p className="flex min-w-0 items-baseline gap-2">
             <span className="min-w-0 truncate font-medium">{shell.title}</span>
@@ -439,7 +505,7 @@ export function OverviewStuckChat({
       </div>
       <div className="flex shrink-0 gap-1">
         {kind === "failed" ? (
-          <Button size="sm" disabled={busy} onClick={() => void change()}>
+          <Button size="sm" disabled={busy || !canOperate} onClick={() => void change()}>
             Try again
           </Button>
         ) : null}
@@ -447,7 +513,12 @@ export function OverviewStuckChat({
           Open
         </Button>
         {kind === "no-progress" && shell.activeRunId !== null ? (
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => void change()}>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy || !canOperate}
+            onClick={() => void change()}
+          >
             Stop
           </Button>
         ) : null}

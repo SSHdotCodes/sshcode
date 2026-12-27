@@ -70,7 +70,7 @@ export function FoldedSettingsSection({
 
   return (
     <section id={id} ref={targetRef} tabIndex={-1} className="outline-none">
-      <Collapsible open={open} onOpenChange={setOpen} render={<SettingsGroup divided={false} />}>
+      <Collapsible open={open} onOpenChange={setOpen} render={<SettingsGroup />}>
         <div className="flex flex-wrap items-center gap-x-4 px-3 sm:px-4">
           <CollapsibleTrigger className="flex min-h-11 min-w-44 flex-1 items-center gap-2 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring rounded-md">
             <ChevronRightIcon
@@ -88,9 +88,7 @@ export function FoldedSettingsSection({
           {control ? <div className="flex min-h-11 shrink-0 items-center">{control}</div> : null}
         </div>
         <CollapsiblePanel>
-          <div className="border-t border-border/50 *:not-first:border-t *:not-first:border-border/50">
-            {children}
-          </div>
+          <div className="*:not-first:border-t *:not-first:border-border/50">{children}</div>
         </CollapsiblePanel>
       </Collapsible>
     </section>

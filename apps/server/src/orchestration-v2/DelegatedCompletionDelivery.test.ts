@@ -1937,6 +1937,18 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
       }),
     );
 
+    it.effect("does not wait for a reset already past when the subagent failed", () =>
+      Effect.gen(function* () {
+        const task = yield* setup("expired-reset");
+        yield* task.fail((yield* task.read()).runs[0]!, -1);
+        assert.isUndefined((yield* task.shell())?.limitRecovery?.delegated);
+        assert.equal(
+          (yield* task.parent()).subagents.find((row) => row.id === task.taskId)?.status,
+          "failed",
+        );
+      }),
+    );
+
     it.effect("does not arm a reset beyond a day", () =>
       Effect.gen(function* () {
         const task = yield* setup("late-reset");

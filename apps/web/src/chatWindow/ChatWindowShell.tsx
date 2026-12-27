@@ -23,6 +23,8 @@ import { undoLatestThreadAction } from "../hooks/showThreadUndoNotice";
 import { useWindowControlsInset } from "../hooks/useWindowControlsInset";
 import { isShortcutTaken, resolveWindowShortcutCommand } from "../keybindings";
 import { isCommandPaletteOpen } from "../commandPaletteBus";
+import { ShowStage } from "../components/fun/shows";
+import { installDesktopEditHistory } from "../lib/desktopEditHistory";
 import { installDesktopPasteAsText } from "../lib/desktopPasteAsText";
 import { isEditableFocused } from "../lib/editableFocus";
 import { isTerminalFocused } from "../lib/terminalFocus";
@@ -98,6 +100,7 @@ function ChatWindow({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
   } as CSSProperties;
 
   useEffect(() => installDesktopPasteAsText(window.desktopBridge, window), []);
+  useEffect(() => installDesktopEditHistory(window.desktopBridge), []);
   useEffect(() => markServerReached(), []);
 
   return (
@@ -111,6 +114,7 @@ function ChatWindow({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
         {isElectron ? null : <PopupPresence threadRef={threadRef} />}
         <ScreenReaderAnnouncer />
         <AppDialogHosts />
+        <ShowStage />
         <ReopenClosedViewShortcut />
         <ChatWindowShortcuts />
         <CommandPalette>

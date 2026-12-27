@@ -8,6 +8,7 @@ import {
   compactDynamicToolOutput,
   MAX_TOOL_OUTPUT_IMAGES,
   omitToolOutputImageData,
+  mcpToolResultOutput,
   toolOutputImages,
   toolOutputIndicatesFailure,
 } from "./toolOutput.ts";
@@ -227,6 +228,21 @@ describe("toolOutputIndicatesFailure", () => {
     ]) {
       expect(toolOutputIndicatesFailure(text)).toBe(false);
     }
+  });
+});
+
+describe("mcpToolResultOutput", () => {
+  it("keeps pictures beside structured data, and otherwise one copy of the result", () => {
+    const structuredContent = { url: "https://example.com" };
+    const text = { type: "text", text: JSON.stringify(structuredContent) };
+    const picture = { type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" };
+    expect(mcpToolResultOutput({ content: [text, picture], structuredContent })).toEqual({
+      content: [text, picture],
+      structuredContent,
+    });
+    expect(mcpToolResultOutput({ content: [text], structuredContent })).toBe(structuredContent);
+    expect(mcpToolResultOutput({ content: [picture], structuredContent: null })).toEqual([picture]);
+    expect(mcpToolResultOutput({ content: null })).toBeUndefined();
   });
 });
 

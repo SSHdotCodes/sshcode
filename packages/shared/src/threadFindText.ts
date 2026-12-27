@@ -18,6 +18,7 @@ import {
   isMarkdownFileLinkLabel,
   extractMarkdownLinkHrefs,
   extractInlineCodeSpans,
+  fileLinkRange,
   inlineCodeFilePathCandidate,
   resolveMarkdownFileLinkTarget,
 } from "./markdownLinks.ts";
@@ -97,9 +98,14 @@ interface TextTree {
   readonly properties?: {
     readonly href?: unknown;
     readonly src?: unknown;
+    readonly alt?: unknown;
     readonly dataInlineCode?: unknown;
   };
   readonly children?: ReadonlyArray<TextTree>;
+}
+
+function labelText(node: TextTree): string {
+  return node.value ?? (node.children ?? []).map(labelText).join("");
 }
 
 /** Uses the renderer's Markdown transforms, without mounting folded/virtualized rows. */
@@ -150,8 +156,16 @@ function markdownThreadFindText(
   };
   const visit = (node: TextTree, inPre = false, inlineSkills = false) => {
     const href = node.properties?.href ?? node.properties?.src;
-    if (userMessage && typeof href === "string" && parseComposerContextHref(href)) {
+    const reference =
+      userMessage && typeof href === "string" ? parseComposerContextHref(href) : null;
+    if (reference) {
       flush();
+      // Only the filename is searchable, separately from the words on either side.
+      if (reference.kind === "file" || reference.kind === "image") {
+        const label =
+          typeof node.properties?.alt === "string" ? node.properties.alt : labelText(node);
+        if (label) segments.push(label);
+      }
       return;
     }
     const citation =
@@ -176,10 +190,11 @@ function markdownThreadFindText(
       }
       const target = candidate ? resolveMarkdownFileLinkTarget(candidate, cwd) : null;
       if (target) {
-        const labelText = (node: TextTree): string =>
-          node.value ?? (node.children ?? []).map(labelText).join("");
         const label = labelText(node);
-        const file = splitFilePathPosition(target);
+        const file = {
+          ...splitFilePathPosition(target),
+          ...fileLinkRange(candidate ?? ""),
+        };
         const calledBy = node.tagName === "a" ? label : undefined;
         if (
           calledBy !== undefined &&

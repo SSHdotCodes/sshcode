@@ -1,5 +1,5 @@
 import type { Processor } from "unified";
-import { isWindowsAbsolutePath } from "./path.ts";
+import { isWindowsAbsolutePath, endsInWindowsDrivePath } from "./path.ts";
 import type { PluggableList } from "unified";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
@@ -11,7 +11,12 @@ import {
   CODEX_ARTIFACT_TEMPLATE_HAST_PROPERTIES,
   remarkCodexDirectives,
 } from "./codexMarkdownDirectives.ts";
-import { inlineCodeUrlHref, isWindowsDrivePathHref } from "./markdownLinks.ts";
+import {
+  bareUrlLength,
+  inlineCodeUrlHref,
+  isFileNameWithLineHref,
+  isWindowsDrivePathHref,
+} from "./markdownLinks.ts";
 import { MODEL_LINK_PROTOCOL } from "./modelLinks.ts";
 import { placeholderFragments } from "./placeholderTags.ts";
 import { THREAD_LINK_PROTOCOL } from "./threadLinks.ts";
@@ -173,12 +178,13 @@ const CHAT_MARKDOWN_SANITIZE_SCHEMA = {
     href: [
       ...(defaultSchema.protocols?.href ?? []),
       "file",
+      "sandbox",
       "t3-citation",
       "t3-context",
       THREAD_LINK_PROTOCOL,
       MODEL_LINK_PROTOCOL,
     ],
-    src: [...(defaultSchema.protocols?.src ?? []), "file", "t3-context"],
+    src: [...(defaultSchema.protocols?.src ?? []), "file", "sandbox", "t3-context"],
   },
 } satisfies Parameters<typeof rehypeSanitize>[0];
 
@@ -250,9 +256,106 @@ export function remarkCjkEmphasis(this: Processor) {
   (data.micromarkExtensions ??= []).push({ text: { [ASTERISK]: cjkEmphasis } });
 }
 
+const WRITTEN_LIST_NUMBER = /[ \t]*(\d{1,9})[.)]/y;
+
+/**
+ * Markdown numbers a list from its first item on, so answers to questions 3 and 5 would show as
+ * 3 and 4. This keeps every number as it was typed. For what people write: agents often number
+ * all items `1.` and leave the counting to the reader. Goes before the other plugins, while
+ * positions still point into the text.
+ */
+export function remarkKeepListNumbers() {
+  return (tree: MarkdownAstNode, file: { toString(): string }) => {
+    const source = String(file);
+    const visit = (node: MarkdownAstNode) => {
+      if (node.type === "list" && node.ordered) {
+        let expected = node.start ?? 1;
+        for (const item of node.children ?? []) {
+          const at = (item.position as { start?: { offset?: number } } | undefined)?.start?.offset;
+          WRITTEN_LIST_NUMBER.lastIndex = at ?? 0;
+          const digits = at === undefined ? undefined : WRITTEN_LIST_NUMBER.exec(source)?.[1];
+          const value = digits === undefined ? expected : Number(digits);
+          if (value !== expected) {
+            item.data = {
+              ...item.data,
+              hProperties: { ...item.data?.hProperties, value: String(value) },
+            };
+          }
+          expected = value + 1;
+        }
+      }
+      node.children?.forEach(visit);
+    };
+    visit(tree);
+  };
+}
+
+const BARE_URL_START = /https?:\/\/|www\./i;
+
+/** GFM trimmed the end of the whole run. An earlier address may have punctuation of its own. */
+function bareAddress(text: string): string {
+  const cut = bareUrlLength(text);
+  if (cut === text.length) return text;
+  const address = text.slice(0, cut).replace(/[.,;:!?'"*_~]+$/, "");
+  if (!address.endsWith(")")) return address;
+  let extra = address.split(")").length - address.split("(").length;
+  let end = address.length;
+  while (extra-- > 0 && address[end - 1] === ")") end--;
+  return address.slice(0, end);
+}
+
+/** A pasted list with no spaces can put thousands of addresses in one GFM link. */
+function splitBareUrl(text: string): MarkdownAstNode[] {
+  const parts: MarkdownAstNode[] = [];
+  let rest = text;
+  while (rest) {
+    const start = rest.search(BARE_URL_START);
+    if (start < 0) break;
+    const address = bareAddress(rest.slice(start));
+    if (!/^(?:https?:\/\/|www\.)[^/?#]/i.test(address)) break;
+    if (start > 0) parts.push({ type: "text", value: rest.slice(0, start) });
+    parts.push({
+      type: "link",
+      url: /^www\./i.test(address) ? `http://${address}` : address,
+      children: [{ type: "text", value: address }],
+    });
+    rest = rest.slice(start + address.length);
+  }
+  if (rest) parts.push({ type: "text", value: rest });
+  return parts;
+}
+
+/**
+ * GFM ends a bare address only at a space, so „https://e.com“ or 见https://e.com/a。 would open a
+ * page that does not exist. Links written as `[text](address)` or `<address>` stay as they are.
+ */
+function remarkEndBareUrls() {
+  return (tree: MarkdownAstNode) => {
+    const visit = (node: MarkdownAstNode) => {
+      if (!node.children) return;
+      node.children = node.children.flatMap((child): MarkdownAstNode[] => {
+        const text = child.type === "link" ? child.children?.[0]?.value : undefined;
+        if (typeof text !== "string" || (child.url !== text && child.url !== `http://${text}`)) {
+          visit(child);
+          return [child];
+        }
+        const position = child.position as
+          | { start: { offset: number }; end: { offset: number } }
+          | undefined;
+        const written = position ? position.end.offset - position.start.offset : text.length;
+        if (written !== text.length) return [child];
+        const parts = splitBareUrl(text);
+        return parts.length === 1 ? [child] : parts;
+      });
+    };
+    visit(tree);
+  };
+}
+
 export const CHAT_MARKDOWN_REMARK_PLUGINS: PluggableList = [
   // Chat strikes through only `~~double~~` text, so "~$10" or "~/repo" stays literal.
   [remarkGfm, { singleTilde: false }],
+  remarkEndBareUrls,
   remarkCjkEmphasis,
   remarkKeepWindowsPaths,
   remarkGithubAlerts,
@@ -264,6 +367,7 @@ export const CHAT_MARKDOWN_REMARK_PLUGINS: PluggableList = [
 
 export const CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS: PluggableList = [
   [remarkGfm, { singleTilde: false }],
+  remarkEndBareUrls,
   remarkCjkEmphasis,
   remarkKeepWindowsPaths,
   remarkGithubAlerts,
@@ -286,6 +390,8 @@ type MarkdownAstNode = {
   meta?: unknown;
   url?: string;
   value?: unknown;
+  ordered?: boolean | null;
+  start?: number | null;
   position?: unknown;
   data?: {
     hProperties?: Record<string, unknown>;
@@ -313,7 +419,8 @@ function remarkPreserveCodeMeta() {
 }
 
 /**
- * Preserve Windows drive links as allowed `file:` URLs before sanitization.
+ * Preserve Windows drive links as allowed `file:` URLs before sanitization, and
+ * a file named with its line (`package.json:3`) as a path.
  * The same traversal tags inline code while it can still be distinguished
  * from fenced code. Code inside links stays untagged to avoid nested anchors;
  * URL-shaped inline code becomes a link to that address.
@@ -321,12 +428,10 @@ function remarkPreserveCodeMeta() {
 function remarkNormalizeLinksAndTagInlineCode() {
   return (tree: MarkdownAstNode) => {
     const visit = (node: MarkdownAstNode, insideLink: boolean) => {
-      if (
-        (node.type === "link" || node.type === "definition") &&
-        typeof node.url === "string" &&
-        /^[A-Za-z]:[\\/]/.test(node.url)
-      ) {
-        node.url = `file:///${node.url.replaceAll("\\", "/")}`;
+      if ((node.type === "link" || node.type === "definition") && typeof node.url === "string") {
+        if (/^[A-Za-z]:[\\/]/.test(node.url))
+          node.url = `file:///${node.url.replaceAll("\\", "/")}`;
+        else if (isFileNameWithLineHref(node.url)) node.url = `./${node.url}`;
       }
       if (node.type === "inlineCode" && !insideLink) {
         node.data = {
@@ -368,8 +473,6 @@ function keepWindowsPathDestination(this: DestinationCompileContext, token: unkn
     node.url = isWindowsAbsolutePath(authored) && !authored.includes("&") ? authored : decoded;
 }
 
-const UNFINISHED_DRIVE_PATH = /(?:^|\W)[A-Za-z]:(?:[\\/]\S*)?$/;
-
 interface EscapeCompileContext {
   readonly stack: ReadonlyArray<{
     readonly type: string;
@@ -381,7 +484,7 @@ function keepWindowsPathEscape(this: EscapeCompileContext) {
   const text = this.stack.at(-1)?.children?.at(-1);
   if (text?.type !== "text" || text.value === undefined) return;
   const before = text.value.slice(0, -1);
-  if (UNFINISHED_DRIVE_PATH.test(before)) text.value = `${before}\\${text.value.slice(-1)}`;
+  if (endsInWindowsDrivePath(before)) text.value = `${before}\\${text.value.slice(-1)}`;
 }
 
 /**

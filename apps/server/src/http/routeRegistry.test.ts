@@ -346,7 +346,7 @@ const readSources = (root: string, prefix: string) =>
     .filter(
       (file) =>
         /\.(ts|tsx|mts)$/.test(file) &&
-        !/\.(?:test|fixture)\.(ts|tsx|mts)$/.test(file) &&
+        !/\.test\.(ts|tsx|mts)$/.test(file) &&
         !file.split(NodePath.sep).includes("node_modules"),
     )
     .map((file) => file.split(NodePath.sep).join("/"))

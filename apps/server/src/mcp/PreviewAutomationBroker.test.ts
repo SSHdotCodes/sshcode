@@ -1630,6 +1630,54 @@ it.effect("never opens a loopback QA app on a desktop host", () =>
   ),
 );
 
+it.effect("one call the server's browser never answers leaves the other chats' calls alone", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const broker = yield* makeBroker;
+      const clientId = SERVER_BROWSER_AUTOMATION_CLIENT_ID;
+      const requests = requestsFrom(yield* broker.connect(makeHost({ clientId })));
+      const slowArrived = yield* Deferred.make<void>();
+      const bothArrived = yield* Deferred.make<void>();
+      const answer = (request: { readonly connectionId: string; readonly requestId: string }) =>
+        Effect.sleep("20 seconds").pipe(
+          Effect.andThen(
+            broker.respond({
+              clientId,
+              connectionId: request.connectionId,
+              requestId: request.requestId,
+              ok: true,
+              result: { done: true },
+            }),
+          ),
+        );
+      yield* Stream.runForEach(
+        requests,
+        Effect.fnUntraced(function* (request) {
+          if (request.operation === "snapshot")
+            return yield* Deferred.succeed(slowArrived, undefined);
+          yield* Deferred.succeed(bothArrived, undefined);
+          yield* Effect.forkScoped(answer(request));
+        }),
+      ).pipe(Effect.forkScoped);
+      yield* Effect.yieldNow;
+      const unanswered = yield* broker
+        .invoke<void>({ scope, operation: "snapshot", input: {}, timeoutMs: 1_000 })
+        .pipe(Effect.flip, Effect.forkScoped);
+      yield* Deferred.await(slowArrived);
+      const other = yield* broker
+        .invoke({ scope, operation: "evaluate", input: {}, timeoutMs: 60_000 })
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(bothArrived);
+      yield* TestClock.adjust("2 seconds");
+      expect(yield* Fiber.join(unanswered)).toMatchObject({
+        _tag: "PreviewAutomationTimeoutError",
+      });
+      yield* TestClock.adjust("20 seconds");
+      expect(yield* Fiber.join(other)).toEqual({ done: true });
+    }),
+  ),
+);
+
 it.effect("routes loopback QA apps to the environment's browser", () =>
   Effect.scoped(
     Effect.gen(function* () {

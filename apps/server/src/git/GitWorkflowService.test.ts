@@ -1,3 +1,4 @@
+import * as ServerSettings from "../serverSettings.ts";
 import { assert, expect, it, vi } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -31,7 +32,8 @@ function layer(input: {
   );
 }
 
-it.layer(NodeServices.layer)("GitWorkflowService", (it) => {
+const base = Layer.merge(NodeServices.layer, ServerSettings.layerTest());
+it.layer(base)("GitWorkflowService", (it) => {
   it.effect("reports a non-Git VCS repository as not a Git repository", () =>
     Effect.gen(function* () {
       const workflow = yield* GitWorkflowService.GitWorkflowService;
@@ -258,6 +260,92 @@ it.layer(NodeServices.layer)("GitWorkflowService", (it) => {
     ),
   );
 
+  const realWorkflow = GitWorkflowService.layer.pipe(
+    Layer.provide(ServerSettings.layerTest({ storageCleanup: { keptPaths: ".env" } })),
+    Layer.provide(
+      Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({
+        resolve: () => Effect.succeed({ kind: "git" } as VcsDriverRegistry.VcsDriverHandle),
+      }),
+    ),
+    Layer.provide(Layer.mock(GitManager.GitManager)({})),
+    Layer.provideMerge(GitVcsDriver.layer),
+    Layer.provideMerge(VcsProcess.layer),
+    Layer.provideMerge(
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-ref-named-" }).pipe(
+        Layer.provide(NodeServices.layer),
+      ),
+    ),
+    Layer.provideMerge(NodeServices.layer),
+  );
+
+  it.effect("names ignored entries and refuses even a forced removal with a kept file", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* fs.makeTempDirectoryScoped();
+      const workflow = yield* GitWorkflowService.GitWorkflowService;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const target = `${cwd}/checkout`;
+      for (const args of [
+        ["init", "-b", "main"],
+        ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-m", "init"],
+        ["worktree", "add", "--detach", target],
+      ])
+        yield* driver.execute({ operation: "test.setupRepo", cwd, args });
+      yield* fs.writeFileString(`${cwd}/.git/info/exclude`, ".env\ndist/\nnode_modules/\n");
+      yield* fs.writeFileString(`${target}/.env`, "private");
+      yield* fs.makeDirectory(`${target}/dist`);
+      yield* fs.writeFileString(`${target}/dist/build`, "output");
+      // Installed packages of a big repository must not crowd out the file worth reading about.
+      for (let index = 0; index < 12; index += 1) {
+        yield* fs.makeDirectory(`${target}/a${index}/node_modules`, { recursive: true });
+        yield* fs.writeFileString(`${target}/a${index}/node_modules/one.js`, "");
+        yield* fs.makeDirectory(`${target}/a${index}/dist`);
+        yield* fs.writeFileString(`${target}/a${index}/dist/build`, "");
+        yield* fs.writeFileString(`${target}/a${index}/index.js`, "");
+      }
+      yield* fs.makeDirectory(`${target}/web`);
+      yield* fs.writeFileString(`${target}/web/.env`, "private");
+      yield* fs.writeFileString(`${target}/web/index.js`, "");
+      const losses = yield* workflow.worktreeLosses({ cwd: target });
+      expect(losses.ignoredEntries?.slice(0, 3)).toEqual([".env", "web/.env", "a0/dist/"]);
+      expect(losses.ignoredEntries).toHaveLength(8);
+      expect(losses.moreIgnored).toBe(true);
+      expect(losses.keptPath).toBe(".env");
+      const refusal = yield* workflow
+        .removeWorktree({ cwd, path: target, force: true })
+        .pipe(Effect.flip);
+      expect(refusal.detail).toContain("kept file");
+      expect(yield* fs.readFileString(`${target}/.env`)).toBe("private");
+      // Given up while it was being made: nothing of a person's is in it yet.
+      yield* workflow.removeWorktree({ cwd, path: target, force: true }, { abandon: true });
+      expect(yield* fs.exists(target)).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(realWorkflow)),
+  );
+
+  it.effect("still reports kept and ignored files on an unborn worktree branch", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* fs.makeTempDirectoryScoped();
+      const workflow = yield* GitWorkflowService.GitWorkflowService;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const target = `${cwd}/orphan`;
+      for (const args of [
+        ["init", "-b", "main"],
+        ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-m", "init"],
+        ["worktree", "add", "--orphan", "-b", "empty", target],
+      ])
+        yield* driver.execute({ operation: "test.setupRepo", cwd, args });
+      yield* fs.writeFileString(`${cwd}/.git/info/exclude`, ".env\ndist/\n");
+      yield* fs.writeFileString(`${target}/.env`, "private");
+      yield* fs.makeDirectory(`${target}/dist`);
+      yield* fs.writeFileString(`${target}/dist/build`, "output");
+      const losses = yield* workflow.worktreeLosses({ cwd: target });
+      expect(losses.looseCommits).toBe(0);
+      expect(losses.keptPath).toBe(".env");
+      expect(losses.ignoredEntries).toEqual([".env", "dist/"]);
+    }).pipe(Effect.scoped, Effect.provide(realWorkflow)),
+  );
+
   it.effect("finds a name among the refs of every namespace", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -278,26 +366,6 @@ it.layer(NodeServices.layer)("GitWorkflowService", (it) => {
         (refName) => workflow.hasRefNamed({ cwd, refName }),
       );
       assert.deepEqual(found, [true, true, true, true, false, false]);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        GitWorkflowService.layer.pipe(
-          Layer.provide(
-            Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({
-              resolve: () => Effect.succeed({ kind: "git" } as VcsDriverRegistry.VcsDriverHandle),
-            }),
-          ),
-          Layer.provide(Layer.mock(GitManager.GitManager)({})),
-          Layer.provideMerge(GitVcsDriver.layer),
-          Layer.provideMerge(VcsProcess.layer),
-          Layer.provideMerge(
-            ServerConfig.layerTest(process.cwd(), { prefix: "t3-ref-named-" }).pipe(
-              Layer.provide(NodeServices.layer),
-            ),
-          ),
-          Layer.provideMerge(NodeServices.layer),
-        ),
-      ),
-    ),
+    }).pipe(Effect.scoped, Effect.provide(realWorkflow)),
   );
 });

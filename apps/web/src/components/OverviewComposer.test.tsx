@@ -2,11 +2,14 @@
 
 import type { Editor } from "@tiptap/core";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { serializeEditorDoc } from "../composer-rich-text-doc";
 import { useComposerDraftStore } from "../composerDraftStore";
+import { __setClientSettingsForTests } from "../hooks/useSettings";
 import { overviewDraftTarget, returnOverviewQuestion } from "../lib/overviewComposer";
 import { OverviewComposer } from "./OverviewComposer";
 
@@ -54,6 +57,7 @@ vi.mock("./ThreadContextChip", () => ({
 let root: Root;
 let container: HTMLDivElement;
 beforeEach(() => {
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("CSS", { escape: (value: string) => value.replace(/[:"\\]/g, "\\$&") });
   vi.stubGlobal(
@@ -106,6 +110,20 @@ async function press(key: string, options: KeyboardEventInit = {}) {
     editor().view.props.handleKeyDown?.(editor().view, event);
   });
 }
+
+it("shows chat aliases in suggestions but inserts the original reference", async () => {
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: true });
+  await act(async () =>
+    root.render(<OverviewComposer environmentId={env} onSend={vi.fn()} autoFocus={false} />),
+  );
+  await type("How is @");
+  expect(container.textContent).not.toContain("Login");
+  expect(container.textContent).toContain(privacyLabel(true, "Chat", "working", "Login working"));
+  await press("Enter");
+  expect(serializeEditorDoc(editor().state.doc).value).toBe(
+    "How is [Login working](t3-context://v1/thread/thread_working) ",
+  );
+});
 
 it("offers working chats at @, filters titles, picks with the keyboard and sends structured context", async () => {
   const onSend = vi.fn();
@@ -249,4 +267,39 @@ it("keeps an unfinished question in Overview while dictating", async () => {
   await submit();
   expect(send).toHaveBeenCalledOnce();
   expect(send.mock.calls[0]?.[0]).toBe("What is next?");
+});
+
+it("offers Stop in Send's place while an answer is at work, and keeps the next question", async () => {
+  const onSend = vi.fn();
+  const onStop = vi.fn();
+  const render = (stop: (() => void) | null) =>
+    act(async () =>
+      root.render(
+        <OverviewComposer
+          environmentId={env}
+          onSend={onSend}
+          autoFocus={false}
+          busy={stop !== null}
+          onStop={stop}
+        />,
+      ),
+    );
+  const button = (label: string) =>
+    container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
+  await render(onStop);
+  await type("And the next one?");
+  await press("Enter");
+  expect(button("Send")).toBeNull();
+  // The second click of a double click on Send is no wish to stop.
+  await act(async () =>
+    button("Stop")!.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 2 })),
+  );
+  expect(onStop).not.toHaveBeenCalled();
+  await act(async () => button("Stop")!.click());
+  expect(onStop).toHaveBeenCalledOnce();
+
+  await render(null);
+  expect(button("Stop")).toBeNull();
+  await act(async () => button("Send")!.click());
+  expect(onSend).toHaveBeenCalledWith("And the next one?", undefined);
 });

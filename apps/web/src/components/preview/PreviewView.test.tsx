@@ -390,17 +390,41 @@ class TestNode {
     return child;
   }
 
+  readonly attributes = new Map<string, string>();
+
+  insertBefore(child: TestNode, before: TestNode | null) {
+    child.parentNode = this;
+    const index = before ? this.childNodes.indexOf(before) : -1;
+    if (index >= 0) this.childNodes.splice(index, 0, child);
+    else this.childNodes.push(child);
+    return child;
+  }
+
   createElement(name: string) {
+    return new TestNode(name, this);
+  }
+  createElementNS(_namespace: string, name: string) {
     return new TestNode(name, this);
   }
 
   addEventListener() {}
   removeEventListener() {}
-  setAttribute() {}
+  focus() {}
+  select() {}
+  setAttribute(name: string, value: string) {
+    this.attributes.set(name, value);
+  }
+  removeAttribute(name: string) {
+    this.attributes.delete(name);
+  }
+  querySelector() {
+    return null;
+  }
 }
 
 function installTestDom() {
   const document = new TestNode("#document", null, 9);
+  const events = new EventTarget();
   const window = {
     document,
     HTMLIFrameElement: TestNode,
@@ -408,8 +432,9 @@ function installTestDom() {
     clearInterval: globalThis.clearInterval,
     setTimeout: globalThis.setTimeout,
     clearTimeout: globalThis.clearTimeout,
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener: events.addEventListener.bind(events),
+    removeEventListener: events.removeEventListener.bind(events),
+    dispatchEvent: events.dispatchEvent.bind(events),
   };
   vi.stubGlobal("document", document);
   vi.stubGlobal("window", window);
@@ -962,5 +987,33 @@ describe("PreviewView navigation", () => {
     await vi.waitFor(() => expect(onSendAnnotation).toHaveBeenCalledWith(sent, null));
     expect(mocks.addPreviewAnnotation).toHaveBeenCalledWith(TEST_THREAD_REF, sent);
     expect(mocks.addImage).not.toHaveBeenCalled();
+  });
+
+  it("closes the find bar when switching to another tab so returning does not reopen it", async () => {
+    const document = installTestDom();
+    vi.stubGlobal("CSS", { escape: (value: string) => value });
+    const { createRoot } = await import("react-dom/client");
+    const host = document.createElement("div");
+    const root = createRoot(host as unknown as Element);
+    const hasSearch = (node: TestNode): boolean =>
+      node.attributes.get("role") === "search" || node.childNodes.some(hasSearch);
+    const show = (tabId: string) =>
+      act(async () =>
+        root.render(<PreviewView threadRef={TEST_THREAD_REF} tabId={tabId} visible />),
+      );
+    try {
+      await show("tab-1");
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent("t3code:preview-action", { detail: "find" }));
+      });
+      expect(hasSearch(host)).toBe(true);
+      await show("tab-2");
+      expect(hasSearch(host)).toBe(false);
+      await show("tab-1");
+      expect(hasSearch(host)).toBe(false);
+    } finally {
+      await act(async () => root.unmount());
+      vi.unstubAllGlobals();
+    }
   });
 });

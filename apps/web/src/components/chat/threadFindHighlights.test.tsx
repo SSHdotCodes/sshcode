@@ -391,6 +391,20 @@ function row(html: string) {
 }
 
 describe("collectThreadFindRanges", () => {
+  it("marks the name when the matching part of a filename was shortened away", () => {
+    const host = document.createElement("div");
+    host.innerHTML = `
+      <div data-timeline-row-id="file" data-thread-find-text>
+        <span data-thread-find-ignore data-thread-find-attachment="inventory-south-dock-December.csv">
+          <span data-slot="context-chip-label">inventory…December.csv</span><span>1 KB</span>
+        </span>
+      </div>`;
+    expect(
+      collectThreadFindRanges(host, "south-dock").map(({ range }) => range.toString()),
+    ).toEqual(["inventory…December.csv"]);
+    expect(collectThreadFindRanges(host, "KB")).toHaveLength(0);
+  });
+
   it("keeps occurrence counts and jump targets separate across message kinds", () => {
     const container = document.createElement("div");
     container.innerHTML = `

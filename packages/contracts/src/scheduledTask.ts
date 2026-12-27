@@ -488,6 +488,8 @@ export const ScheduledTaskRunRecord = Schema.Struct({
   messageId: MessageId,
   runId: Schema.NullOr(RunId),
   runStatus: Schema.NullOr(OrchestrationV2Run.fields.status),
+  /** A cancelled queue entry that still has a message to open in the chat. */
+  retainQueuedMessage: Schema.optionalKey(Schema.Literal(true)),
   finishedAt: Schema.NullOr(IsoDateTime),
 });
 export type ScheduledTaskRunRecord = typeof ScheduledTaskRunRecord.Type;

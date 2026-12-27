@@ -32,6 +32,7 @@ export function MarkdownThreadLink(props: {
     thread === null ? null : scopeProjectRef(props.environmentId, thread.projectId),
   );
   const title = thread?.title.trim() || props.label;
+  const firstLetter = [...title][0] ?? "";
   return (
     <Tooltip>
       <TooltipTrigger
@@ -47,17 +48,21 @@ export function MarkdownThreadLink(props: {
             params={{ environmentId: props.environmentId, threadId }}
             data-markdown-copy={formatThreadLink(threadId, title)}
           >
-            <span
-              className="ms-[0.25em] me-[0.2em] inline-flex size-[14px] [vertical-align:-0.125em]"
-              aria-hidden
-            >
-              {project === null ? (
-                <MessageSquareTextIcon className="block size-full shrink-0" />
-              ) : (
-                <ProjectFavicon project={project} className="size-full" />
-              )}
+            {/* A line may end before the icon, not between it and the title. */}
+            <span className="whitespace-nowrap">
+              <span
+                className="ms-[0.25em] me-[0.2em] inline-flex size-[14px] [vertical-align:-0.125em]"
+                aria-hidden
+              >
+                {project === null ? (
+                  <MessageSquareTextIcon className="block size-full shrink-0" />
+                ) : (
+                  <ProjectFavicon project={project} className="size-full" />
+                )}
+              </span>
+              {firstLetter}
             </span>
-            {title}
+            {title.slice(firstLetter.length)}
           </Link>
         }
       />

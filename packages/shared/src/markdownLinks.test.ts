@@ -13,6 +13,7 @@ import { startCpuTimer } from "./testing/cpuTime.ts";
 
 import {
   inlineCodeFilePathCandidate,
+  repositoryRootHref,
   inlineCodeUrlHref,
   linkInlineCodeUrls,
   isMarkdownFileLinkLabel,
@@ -55,6 +56,11 @@ describe("inlineCodeFilePathCandidate", () => {
     ["\\\\server\\share\\image.png", "\\\\server\\share\\image.png"],
     ["conf.d/nginx.conf", "conf.d/nginx.conf"],
     ["script.pl:10", "script.pl:10"],
+    ["src/a.ts:12-20", "src/a.ts:12-20"],
+    ["app/(auth)/page.tsx:12:3-14:5", "app/(auth)/page.tsx:12:3-14:5"],
+    ["Dockerfile:3–9", "Dockerfile:3–9"],
+    ["127.0.0.1:80-90", null],
+    ["src/a.ts:12-", null],
     ["node.meta", null],
     ["Recorded evidence here: /tmp/image.png", null],
     ["origin/main", null],
@@ -114,6 +120,29 @@ describe("inlineCodeFilePathCandidate", () => {
     ["clips/<name>.mp4", null],
   ])("distinguishes file paths from code and hostnames in %s", (source, candidate) => {
     expect(inlineCodeFilePathCandidate(source)).toBe(candidate);
+  });
+});
+
+describe("repositoryRootHref", () => {
+  it.each([
+    ["/docs/setup.md#install", "/home/me/My%20Shop/docs/setup.md#install"],
+    ["/assets/logo.svg", "/home/me/My%20Shop/assets/logo.svg"],
+    // Places every computer has, and the project's own full path, are meant as they stand.
+    ["/tmp/report/chart.png", "/tmp/report/chart.png"],
+    ["/home/me/My Shop/docs/a.md", "/home/me/My Shop/docs/a.md"],
+    ["//cdn.example.com/logo.svg", "//cdn.example.com/logo.svg"],
+    ["docs/setup.md", "docs/setup.md"],
+    ["https://example.com/docs", "https://example.com/docs"],
+    ["#install", "#install"],
+    ["/", "/"],
+  ])("reads %s in a file of the repository as %s", (href, expected) => {
+    expect(repositoryRootHref(href, "/home/me/My Shop")).toBe(expected);
+  });
+
+  it("reads one from a repository on Windows", () => {
+    expect(repositoryRootHref("/docs/a.md", String.raw`C:\work\shop`)).toBe(
+      "C:/work/shop/docs/a.md",
+    );
   });
 });
 
@@ -186,6 +215,26 @@ describe("parseMarkdownFileLink", () => {
     ["file://localhost/home/me/notes.md", "/home/me/notes.md"],
     ["apps/mobile/src/index.ts:10", "apps/mobile/src/index.ts"],
     ["docs/My%20Folder/checklist.xml", "docs/My Folder/checklist.xml"],
+    ["odd/hash#file.txt", "odd/hash#file.txt"],
+    ["odd/question?mark.txt", "odd/question?mark.txt"],
+    ["odd/question%3Fmark.txt", "odd/question?mark.txt"],
+    ["odd/build#2.ts:7", "odd/build#2.ts"],
+    ["odd/build#2.ts:7:3", "odd/build#2.ts"],
+    ["odd/ask?why.ts:12", "odd/ask?why.ts"],
+    ["odd/a#b#c.txt", "odd/a#b#c.txt"],
+    ["odd/what?is#this.md", "odd/what?is#this.md"],
+    ["odd/build#2.ts#notes.txt", "odd/build#2.ts"],
+    ["c#/program.cs", "c#/program.cs"],
+    ["dir#1/notes.md", "dir#1/notes.md"],
+    ["dir?1/notes.md:4", "dir?1/notes.md"],
+    ["/Users/me/odd/build#2.ts:7", "/Users/me/odd/build#2.ts"],
+    ["/tmp/c#/program.cs", "/tmp/c#/program.cs"],
+    ["report#2.txt", "report#2.txt"],
+    ["next?steps.md", "next?steps.md"],
+    ["guide.md#notes.txt", "guide.md"],
+    ["guide.md?download=copy.txt", "guide.md"],
+    ["odd/view?file=notes.txt", "odd/view"],
+    ["Makefile#notes.txt", "Makefile"],
     ["Updated%20cutover%20checklist.md", "Updated cutover checklist.md"],
     ["./scripts/deploy", "./scripts/deploy"],
     ["~/notes/today.md", "~/notes/today.md"],
@@ -217,6 +266,18 @@ describe("parseMarkdownFileLink", () => {
     "/chat/settings",
     "/chat/settings#L3",
     "/app#L1",
+    "/app#/files/index.html",
+    "/docs#/guide/intro.md",
+    "/docs/api#next.js",
+    "/docs/release#v1.2",
+    "/docs/api#https://example.com",
+    "/search?index.html",
+    "/chat/settings#user.email",
+    "/chat/settings?file=notes.md",
+    "guide#https://example.com",
+    "release#v1.2",
+    "?download.md",
+    "https://example.com/report#draft.pdf",
     "readme",
     "TODO:12",
   ])("does not treat %s as a file", (href) => {
@@ -234,6 +295,10 @@ describe("parseMarkdownFileLink", () => {
       path: "/Users/julius/project/src/main.ts",
       line: 42,
       column: 7,
+    });
+    expect(parseMarkdownFileLink("sandbox:/tmp/report/guide.md:7")).toEqual({
+      path: "/tmp/report/guide.md",
+      line: 7,
     });
     expect(parseMarkdownFileLink("file://server/share/src/main.ts#L42C7")).toMatchObject({
       path: "\\\\server\\share\\src\\main.ts",
@@ -420,6 +485,18 @@ describe("resolveMarkdownFileLinkTarget", () => {
   it("maps #L line anchors to editor line suffixes", () => {
     expect(resolveMarkdownFileLinkTarget("/Users/julius/project/src/main.ts#L42C7")).toBe(
       "/Users/julius/project/src/main.ts:42:7",
+    );
+  });
+
+  it("keeps both the literal filename and the line anchor in a relative file link", () => {
+    expect(resolveMarkdownFileLinkTarget("../odd/build#2.ts#L7C3", "/repo", "/repo/docs")).toBe(
+      "/repo/odd/build#2.ts:7:3",
+    );
+    expect(resolveMarkdownFileLinkTarget("../odd/build#2.ts:7:3", "/repo", "/repo/docs")).toBe(
+      "/repo/odd/build#2.ts:7:3",
+    );
+    expect(resolveMarkdownFileLinkTarget("c#/program.cs:14", "/repo")).toBe(
+      "/repo/c#/program.cs:14",
     );
   });
 

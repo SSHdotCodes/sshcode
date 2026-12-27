@@ -213,13 +213,14 @@ export function subagentResultForRun(
   readonly failureClass?: OrchestrationV2ProviderFailureClass;
   readonly priorReport?: { readonly itemId: OrchestrationV2TurnItem["id"]; readonly text: string };
 } {
-  // Messages that ended in the same millisecond, such as all of them when their turn ends,
-  // are told apart by their place in the chat.
-  const placeOf = (message: OrchestrationV2ConversationMessage) =>
-    projection.turnItems.find(
-      (item) => item.type === "assistant_message" && item.messageId === message.id,
-    )?.ordinal ?? 0;
-  const message =
+  // The last message is the one furthest down the chat. One that was cut off can close long
+  // after the report was written, so its time says little.
+  const places = new Map(
+    projection.turnItems.flatMap((item) =>
+      item.type === "assistant_message" ? [[item.messageId, item.ordinal] as const] : [],
+    ),
+  );
+  const latestMessage =
     projection.messages
       .filter(
         (candidate) =>
@@ -229,8 +230,8 @@ export function subagentResultForRun(
       )
       .sort(
         (left, right) =>
-          DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt) ||
-          placeOf(right) - placeOf(left),
+          (places.get(right.id) ?? -1) - (places.get(left.id) ?? -1) ||
+          DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt),
       )[0] ?? null;
   const turnItem =
     projection.turnItems
@@ -243,6 +244,15 @@ export function subagentResultForRun(
           candidate.text.trim().length > 0,
       )
       .sort((left, right) => right.ordinal - left.ordinal)[0] ?? null;
+  // The row and its message are separate records. Never pair the final row's ID
+  // with text from a known earlier message when only the row survived.
+  const message =
+    latestMessage &&
+    turnItem?.status === "completed" &&
+    !turnItem.streaming &&
+    (places.get(latestMessage.id) ?? turnItem.ordinal) < turnItem.ordinal
+      ? null
+      : latestMessage;
   const failure =
     run.status === "failed"
       ? projection.turnItems
@@ -335,7 +345,7 @@ export interface DelegatedTaskResultContext {
   readonly runs: ReadonlyArray<OrchestrationV2Run>;
   readonly messages: ReadonlyArray<
     Pick<OrchestrationV2ConversationMessage, "id" | "notification" | "delegatedCompletion"> &
-      Partial<Pick<OrchestrationV2ConversationMessage, "runId">>
+      Partial<Pick<OrchestrationV2ConversationMessage, "runId" | "role" | "createdBy">>
   >;
 }
 
@@ -370,6 +380,40 @@ function reportBeforeNews(
   return { text: text ?? before.text, messageId: before.messageId, turnItemId: before.id };
 }
 
+// The server gives an automatic continuation its own prompt. A short answer
+// after recovery may still be acknowledging the news that woke the original run.
+function wakePrompt(run: OrchestrationV2Run, context: DelegatedTaskResultContext) {
+  const previous = (step: OrchestrationV2Run) =>
+    step.providerRetryContinuationOfRunId ??
+    step.delegatedLimitContinuationOfRunId ??
+    step.restartContinuationOfRunId;
+  let source = run;
+  let id = previous(source);
+  if (id !== undefined) {
+    const runs = new Map(context.runs.map((candidate) => [candidate.id, candidate]));
+    while (id !== undefined) {
+      const parent = runs.get(id);
+      if (!parent) return undefined;
+      runs.delete(id);
+      source = parent;
+      id = previous(parent);
+    }
+  }
+  return context.messages.find((message) => message.id === source.userMessageId);
+}
+
+function isRequestPrompt(
+  message: DelegatedTaskResultContext["messages"][number] | undefined,
+): boolean {
+  return (
+    message !== undefined &&
+    message.notification === undefined &&
+    message.delegatedCompletion === undefined &&
+    message.role === "user" &&
+    (message.createdBy === "agent" || message.createdBy === "user")
+  );
+}
+
 /**
  * Earlier completed runs of the task whose reply may be the real report: a
  * completed result run that an automatic wake started (a watch or subagent
@@ -381,7 +425,7 @@ export function delegatedTaskEarlierRuns(
   context: DelegatedTaskResultContext,
 ): ReadonlyArray<OrchestrationV2Run> {
   if (run.status !== "completed") return [];
-  const message = context.messages.find((candidate) => candidate.id === run.userMessageId);
+  const message = wakePrompt(run, context);
   if (message?.notification === undefined && message?.delegatedCompletion === undefined) return [];
   return context.runs.filter(
     (candidate) =>
@@ -421,6 +465,7 @@ export function delegatedTaskResult(
     RunId,
     {
       prompt: MessageId;
+      followUp: boolean;
       notices: number;
       messages: Array<OrchestrationV2ConversationMessage>;
       turnItems: Array<OrchestrationV2TurnItem>;
@@ -428,17 +473,22 @@ export function delegatedTaskResult(
   >(
     [run, ...earlierRuns].map((candidate) => [
       candidate.id,
-      { prompt: candidate.userMessageId, notices: 0, messages: [], turnItems: [] },
+      {
+        prompt: candidate.userMessageId,
+        followUp: isRequestPrompt(wakePrompt(candidate, context)),
+        notices: 0,
+        messages: [],
+        turnItems: [],
+      },
     ]),
   );
   for (const message of context.messages) {
-    if (
-      message.runId == null ||
-      (message.notification === undefined && message.delegatedCompletion === undefined)
-    )
-      continue;
+    if (message.runId == null) continue;
     const record = records.get(message.runId);
-    if (record && message.id !== record.prompt) record.notices++;
+    if (!record) continue;
+    if (message.notification !== undefined || message.delegatedCompletion !== undefined) {
+      if (message.id !== record.prompt) record.notices++;
+    }
   }
   for (const message of projection.messages)
     if (message.runId !== null) records.get(message.runId)?.messages.push(message);
@@ -446,11 +496,22 @@ export function delegatedTaskResult(
     if (item.runId !== null) records.get(item.runId)?.turnItems.push(item);
   const result = subagentResultForRun(records.get(run.id)!, run);
   let earlier = reportBeforeNews(records.get(run.id)!, run);
-  for (const candidate of earlierRuns) {
+  let earlierFromFollowUp = false;
+  // A lead can ask for a correction that takes fewer words. Choose the
+  // longest report since the last answered request, newest first on a tie.
+  // A held queue can execute out of submission order.
+  const ordered = [...earlierRuns].sort((a, b) =>
+    runRanAfter(a, b) ? -1 : runRanAfter(b, a) ? 1 : 0,
+  );
+  for (const [index, candidate] of ordered.entries()) {
     const record = records.get(candidate.id)!;
     const reply = reportBeforeNews(record, candidate) ?? subagentResultForRun(record, candidate);
     if (reply.turnItemId === null && reply.messageId === null) continue;
-    if (reply.text.length > (earlier?.text.length ?? 0)) earlier = reply;
+    if (reply.text.length > (earlier?.text.length ?? 0)) {
+      earlier = reply;
+      earlierFromFollowUp = record.followUp && index < ordered.length - 1;
+    }
+    if (record.followUp) break;
   }
   if (earlier === undefined) return result;
   const earlierReply = {
@@ -461,7 +522,15 @@ export function delegatedTaskResult(
   };
   if (result.turnItemId === null && result.messageId === null)
     return { ...result, text: earlier.text, earlierReply };
-  if (earlier.text.length <= result.text.length) return result;
+  if (
+    earlier.text.length <= result.text.length &&
+    !(
+      earlierFromFollowUp &&
+      result.text.length < REPORT_CHARS &&
+      result.text.trim() !== earlier.text.trim()
+    )
+  )
+    return result;
   return {
     ...result,
     text: `${result.text}${EARLIER_REPLY_SEPARATOR}${earlier.text}`,

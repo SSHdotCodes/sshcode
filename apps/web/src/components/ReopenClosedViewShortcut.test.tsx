@@ -325,11 +325,21 @@ describe("root reopen shortcut", () => {
     expect(forwardedCommands()).not.toContain("view.reopenClosed");
   });
 
-  it("always forwards the layout toggles out of a focused desktop browser", async () => {
+  it("always takes the layout and panel shortcuts back from a focused desktop browser", async () => {
     await render();
-    expect(state.setShortcuts).toHaveBeenLastCalledWith([
-      expect.objectContaining({ command: "sidebar.toggle" }),
-      expect.objectContaining({ command: "rightPanel.toggle" }),
-    ]);
+    // Not its reload, which the page does itself.
+    expect(state.setShortcuts).toHaveBeenLastCalledWith(
+      [
+        { command: "sidebar.toggle" },
+        { command: "rightPanel.toggle" },
+        { command: "rightPanel.close" },
+        { command: "preview.find", shortcut: expect.objectContaining({ key: "f", modKey: true }) },
+        { command: "preview.focusUrl" },
+        { command: "preview.zoomIn" },
+        { command: "preview.zoomIn" },
+        { command: "preview.zoomOut" },
+        { command: "preview.resetZoom" },
+      ].map((shortcut) => expect.objectContaining(shortcut)),
+    );
   });
 });

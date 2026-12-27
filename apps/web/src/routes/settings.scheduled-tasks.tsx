@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { validateScheduledTasksSearch } from "../components/settings/scheduledTasksSettings.logic";
+import { validateScheduledTasksSearch } from "../components/settings/settingsScopeNavigation";
 
 import { ScheduledTasksSettings } from "../components/settings/ScheduledTasksSettings";
 

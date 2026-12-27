@@ -1,5 +1,7 @@
 "use client";
 
+import { sanitizeDiagnosticText } from "@t3tools/shared/secretText";
+import { usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { useNowMinuteMs } from "../../hooks/useNowMinute";
 
 import { Spinner } from "~/components/ui/spinner";
@@ -854,6 +856,23 @@ interface ProjectOverrideControl {
   readonly onReset: () => void;
 }
 
+// A deep link or a new account can select a row outside the list's viewport.
+// Only scroll the list, leaving the settings page and its search target alone.
+function revealProvider(row: HTMLDivElement | null) {
+  const list = row?.closest<HTMLElement>('[data-slot="scroll-area-viewport"]');
+  if (!row || !list) return;
+  const viewport = list.getBoundingClientRect();
+  const account = row.getBoundingClientRect();
+  const above = account.top - viewport.top;
+  const below = account.bottom - viewport.bottom;
+  if (above >= 0 && below <= 0) return;
+  // A click can choose an account cut off at an edge. Moving it only until it is whole keeps it
+  // under the pointer; further, and a second click would choose another account.
+  const inSight = account.bottom > viewport.top && account.top < viewport.bottom;
+  if (inSight) list.scrollTop += above < 0 ? above : Math.min(below, above);
+  else list.scrollTop += above - Math.max(0, (viewport.height - account.height) / 2);
+}
+
 interface ProviderInstanceCardProps {
   readonly instanceId: ProviderInstanceId;
   readonly instance: ProviderInstanceConfig;
@@ -911,6 +930,15 @@ interface ProviderInstanceCardProps {
 }
 
 const EMPTY_ACP_PROJECTS: NonNullable<ProviderInstanceCardProps["acpProjects"]> = [];
+
+function FailedUpdateOutput({ output }: { readonly output: string }) {
+  if (usePrivacyMode()) return null;
+  return (
+    <pre className="max-h-32 min-w-0 overflow-auto whitespace-pre-wrap text-2xs [overflow-wrap:anywhere]">
+      {sanitizeDiagnosticText(output)}
+    </pre>
+  );
+}
 
 /**
  * Renders one provider instance as either a compact selectable list row or
@@ -1013,6 +1041,7 @@ export function ProviderInstanceCard({
     !isUpdating && (updateState?.status === "failed" || updateState?.status === "unchanged")
       ? updateState.message
       : null;
+  const failedUpdate = !isUpdating && updateState?.status === "failed" ? updateState : null;
   const hasCompatibilityWarning =
     compatibility !== undefined &&
     compatibility.status !== "supported" &&
@@ -1337,57 +1366,68 @@ export function ProviderInstanceCard({
   ) : null;
 
   if (mode === "list") {
+    const diagnostic = needsAttention && !updateProgress ? summary.detail : null;
     return (
       <div
+        ref={selected ? revealProvider : undefined}
         data-slot="settings-row"
         className={cn(
-          "group flex min-h-18 items-center gap-3 px-3 py-3 transition-colors sm:px-4",
-          // The Settings nav's selected row, on the sidebar surface the list column uses.
-          selected ? "bg-sidebar-row-selected" : "hover:bg-sidebar-row-hover",
+          "group relative flex min-h-12 min-w-0 items-center gap-2 px-3 py-1.5 transition-colors",
+          selected
+            ? "bg-sidebar-row-selected before:absolute before:inset-y-2 before:left-0 before:w-0.5 before:bg-foreground"
+            : "hover:bg-sidebar-row-hover",
         )}
       >
         <div
           className={cn(
-            "pointer-events-none relative flex min-w-0 flex-1 items-center gap-3 rounded-md text-left transition-opacity",
+            "pointer-events-none relative flex min-w-0 flex-1 items-center gap-2 rounded-md text-left transition-opacity",
             !enabled && !selected && "opacity-60 group-hover:opacity-100",
           )}
         >
-          <button
-            type="button"
-            className="pointer-events-auto absolute inset-0 cursor-pointer rounded-md outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-            onClick={onSelect}
-            aria-label={`Select ${displayName}`}
-            aria-pressed={selected}
-          />
+          {/* Switched off rather than left out: a wrapper that comes and goes with the state
+              would rebuild the button and take the keyboard off it. */}
+          <Tooltip disabled={!diagnostic}>
+            <TooltipTrigger
+              render={
+                <button
+                  type="button"
+                  className="pointer-events-auto absolute -inset-1 cursor-pointer rounded-md outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  onClick={onSelect}
+                  aria-label={`Select ${displayName}`}
+                  aria-pressed={selected}
+                />
+              }
+            />
+            <TooltipPopup side="top">{diagnostic}</TooltipPopup>
+          </Tooltip>
           {titleIconNode}
           <span className="min-w-0 flex-1">
             <span className="flex min-w-0 items-center gap-2">
               {/* The version lives in the detail header: in this narrow column it pushed
                   names off ("Qwen4 · Cla…"). An available update still shows here. */}
-              <span className="truncate text-sm font-medium text-foreground">{displayName}</span>
+              <span className="text-sm font-medium leading-tight wrap-anywhere text-foreground">
+                {displayName}
+              </span>
               {versionAdvisoryNode}
             </span>
-            <span className="mt-0.5 flex items-start gap-1.5 text-xs leading-normal text-muted-foreground">
+            <span className="mt-0.5 flex items-start gap-1.5 text-xs leading-tight text-muted-foreground">
               {/* The dot describes provider health, not the update in progress. */}
               {statusDotNode && !updateProgress ? (
                 <span className="flex h-[1.45em] shrink-0 items-center">{statusDotNode}</span>
               ) : null}
-              <ProviderStatusDiagnostic detail={statusDiagnostic}>
-                <span
-                  tabIndex={statusDiagnostic ? 0 : undefined}
-                  aria-live="polite"
-                  className="pointer-events-auto line-clamp-2 [overflow-wrap:anywhere]"
-                >
-                  {updateProgress ? (
-                    `Updating · ${updateProgress}`
-                  ) : (
-                    <>
-                      {"plan" in summary ? summary.plan : summary.headline}
-                      {needsAttention && inlineStatusDetail ? ` · ${inlineStatusDetail}` : null}
-                    </>
-                  )}
-                </span>
-              </ProviderStatusDiagnostic>
+              <span aria-live="polite" className="line-clamp-2 min-w-0 wrap-anywhere">
+                {updateProgress ? (
+                  `Updating · ${updateProgress}`
+                ) : (
+                  <>
+                    {"plan" in summary ? summary.plan : summary.headline}
+                    {/* Keep failure reasons in the list. Setup instructions live in the editor. */}
+                    {needsAttention && !isUnconfiguredModelScope && inlineStatusDetail
+                      ? ` · ${inlineStatusDetail}`
+                      : null}
+                  </>
+                )}
+              </span>
             </span>
           </span>
         </div>
@@ -1476,11 +1516,21 @@ export function ProviderInstanceCard({
         <SettingsRow
           title="Display name"
           status={
-            editorStatusNode || (urlAuthAction && onAcceptUrlAuth) ? (
+            editorStatusNode || failedUpdate || (urlAuthAction && onAcceptUrlAuth) ? (
               <>
                 {editorStatusNode ? (
                   <div className="flex min-w-0 flex-wrap items-baseline gap-x-3">
                     {editorStatusNode}
+                  </div>
+                ) : null}
+                {failedUpdate ? (
+                  <div className="grid min-w-0 gap-1 pt-1">
+                    <p className="text-warning-foreground [overflow-wrap:anywhere]">
+                      {failedUpdate.message ?? "Update failed."}
+                    </p>
+                    {!readOnly && canWriteSettings && failedUpdate.output?.trim() ? (
+                      <FailedUpdateOutput output={failedUpdate.output} />
+                    ) : null}
                   </div>
                 ) : null}
                 {urlAuthAction && onAcceptUrlAuth ? (

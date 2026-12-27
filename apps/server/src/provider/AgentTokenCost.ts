@@ -270,8 +270,9 @@ function fixedTextNow(input: Parameters<typeof agentFixedText>[0]): FixedText | 
       );
       // Codex defers MCP tools behind its own tool search; the catalog entry is their index.
       return {
-        rulesBytes: Object.values(turn.additionalContext ?? {}).reduce(
-          (sum, entry) => sum + utf8Bytes(entry.value),
+        // The access line stands in for a longer text of Codex's own, so it adds nothing.
+        rulesBytes: Object.entries(turn.additionalContext ?? {}).reduce(
+          (sum, [key, entry]) => (key === "t3_code_access" ? sum : sum + utf8Bytes(entry.value)),
           0,
         ),
         toolBytes: 0,

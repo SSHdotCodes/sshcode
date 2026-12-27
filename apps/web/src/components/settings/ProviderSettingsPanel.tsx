@@ -1349,16 +1349,15 @@ export function EnvironmentProviderSettings({
           <div className="border-b border-border/60 bg-sidebar @min-[48rem]/providers:flex @min-[48rem]/providers:min-h-0 @min-[48rem]/providers:flex-col @min-[48rem]/providers:border-r @min-[48rem]/providers:border-b-0">
             <ScrollArea
               scrollFade
-              scrollFadeSize="lg"
               chainVerticalScroll
-              className="@min-[48rem]/providers:min-h-0 @min-[48rem]/providers:flex-1"
+              className="@max-[48rem]/providers:h-auto @max-[48rem]/providers:max-h-[min(20rem,46dvh)] @min-[48rem]/providers:min-h-0 @min-[48rem]/providers:flex-1"
             >
-              <div className="divide-y divide-border/50 pb-2">
+              <div className="grid grid-cols-1 divide-y divide-border/50 @min-[30rem]/providers:grid-cols-2 @min-[48rem]/providers:grid-cols-1">
                 {rows.map((row) => renderProviderInstance(row, "list"))}
                 {!readOnly ? (
                   <button
                     type="button"
-                    className="flex w-full cursor-pointer items-center gap-3 px-3 py-3 text-left text-sm text-muted-foreground transition-colors outline-none hover:bg-sidebar-row-hover hover:text-foreground focus-visible:bg-sidebar-row-hover focus-visible:text-foreground sm:px-4"
+                    className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-sm text-muted-foreground transition-colors outline-none odd:col-span-full hover:bg-sidebar-row-hover hover:text-foreground focus-visible:bg-sidebar-row-hover focus-visible:text-foreground"
                     onClick={() => setIsAddInstanceDialogOpen(true)}
                   >
                     {/* As wide as a provider's logo, so the words start under the names. */}
@@ -1374,7 +1373,12 @@ export function EnvironmentProviderSettings({
 
           <div className="min-w-0 @min-[48rem]/providers:min-h-0">
             {selectedRow ? (
-              <ScrollArea scrollFade chainVerticalScroll className="@min-[48rem]/providers:h-full">
+              <ScrollArea
+                key={selectedRow.instanceId}
+                scrollFade
+                chainVerticalScroll
+                className="@min-[48rem]/providers:h-full"
+              >
                 <div className="divide-y divide-border/50 px-2 pb-6 sm:px-3 [&>*]:py-4 [&>*:first-child]:pt-3 [&>*:last-child]:pb-4">
                   {renderProviderInstance(selectedRow, "editor")}
                 </div>

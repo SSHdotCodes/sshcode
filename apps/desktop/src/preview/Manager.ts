@@ -27,7 +27,7 @@ import type {
   PreviewForwardedShortcut,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { matchesKeybindingShortcut } from "@t3tools/shared/keybindings";
+import { fixedShortcutKey, matchesKeybindingShortcut } from "@t3tools/shared/keybindings";
 import { normalizePreviewUrl } from "@t3tools/shared/preview";
 import {
   BrowserWindow,
@@ -64,7 +64,11 @@ import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
-import { MENU_ACTION_CHANNEL, PREVIEW_PICTURE_IN_PICTURE_FRAME_CHANNEL } from "../ipc/channels.ts";
+import {
+  MENU_ACTION_CHANNEL,
+  PAGE_UNSEEN_CHANNEL,
+  PREVIEW_PICTURE_IN_PICTURE_FRAME_CHANNEL,
+} from "../ipc/channels.ts";
 import * as DesktopBrowserHost from "./DesktopBrowserHost.ts";
 import * as PreviewPasskeys from "./Passkeys.ts";
 import * as BrowserSession from "./BrowserSession.ts";
@@ -151,6 +155,14 @@ const PICTURE_IN_PICTURE_MIN_WIDTH = 240;
 const PICTURE_IN_PICTURE_MIN_HEIGHT = 160;
 const PICTURE_IN_PICTURE_ASPECT_RATIO_EPSILON = 0.002;
 const MAX_ARTIFACT_SITE_SLUG_LENGTH = 80;
+/** Undefined for a page that crashed or closed: its frame can't be read. */
+const pageVisibility = (contents: Electron.WebContents) => {
+  try {
+    return contents.mainFrame.visibilityState;
+  } catch {
+    return undefined;
+  }
+};
 const requestRecordingCaptureExpression = (tabId: string): string =>
   `globalThis[${JSON.stringify(DESKTOP_PREVIEW_RECORDING_CAPTURE_TRIGGER)}]?.(${JSON.stringify(tabId)}) === true`;
 const DEFAULT_ANNOTATION_THEME: DesktopPreviewAnnotationTheme = {
@@ -536,7 +548,7 @@ const keepNavigationOnWeb = (details: {
 
 export const isPreviewRefreshShortcut = (input: Electron.Input): boolean =>
   input.type === "keyDown" &&
-  input.key.toLowerCase() === "r" &&
+  fixedShortcutKey(input) === "r" &&
   (input.meta || input.control) &&
   !input.shift &&
   !input.alt;
@@ -548,7 +560,7 @@ export const isPreviewEditingShortcut = (
   const isMac = platform === "darwin";
   if (isMac ? !input.meta || input.control : !input.control || input.meta) return false;
 
-  const key = input.key.toLowerCase();
+  const key = fixedShortcutKey(input);
   // Option changes the DOM key for macOS Paste and Match Style (for example, to ◊).
   if (isMac && input.alt && input.shift && input.code === "KeyV") return true;
   if (key === "v" && input.shift) return input.alt === isMac;
@@ -562,6 +574,18 @@ export const isPreviewEditingShortcut = (
     key === "x" ||
     (key === "y" && platform === "win32")
   );
+};
+
+/** Hide Others, and Cmd with one of `keys`: H hides, M minimizes and W closes any Mac window. */
+const isMacWindowShortcut = (
+  input: Electron.Input,
+  platform: NodeJS.Platform,
+  keys: string,
+): boolean => {
+  if (platform !== "darwin" || !input.meta || input.control || input.shift) return false;
+  // Option changes the key's character, so Hide Others goes by the key itself.
+  if (input.alt) return input.code === "KeyH";
+  return input.key.length === 1 && keys.includes(input.key.toLowerCase());
 };
 
 const isPreviewInputSignal = (value: unknown): value is PreviewInputSignal => {
@@ -728,14 +752,30 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         ),
       );
     });
+  // An unthrottled page reads as visible. One whose window nobody can see is told so first, or
+  // each screenshot would mark its open chat as read and refresh everything in it.
   const setWindowBackgroundThrottling = Effect.fnUntraced(function* (
     window: BrowserWindow,
     enabled: boolean,
   ) {
     if (window.isDestroyed()) return;
-    yield* attempt({ operation: "frameCapture.setBackgroundThrottling" }, () =>
-      window.webContents.setBackgroundThrottling(enabled),
-    );
+    const contents = window.webContents;
+    yield* attempt({ operation: "frameCapture.setBackgroundThrottling" }, () => {
+      const hid = !enabled && pageVisibility(contents) === "hidden";
+      if (hid) contents.send(PAGE_UNSEEN_CHANNEL, true);
+      try {
+        contents.setBackgroundThrottling(enabled);
+      } catch (error) {
+        if (hid) contents.send(PAGE_UNSEEN_CHANNEL, false);
+        throw error;
+      }
+      // If unthrottling kept visibility hidden, Chromium will not emit a later hidden event to
+      // clear unseen, so clear it now while the page is already hidden.
+      if (hid && pageVisibility(contents) === "hidden") contents.send(PAGE_UNSEEN_CHANNEL, false);
+      // Still visible once throttled again: the window came back meanwhile.
+      if (enabled && pageVisibility(contents) === "visible")
+        contents.send(PAGE_UNSEEN_CHANNEL, false);
+    });
   });
   const setFrameCaptureBackgroundThrottling = Effect.fnUntraced(function* (enabled: boolean) {
     const mainWindow = yield* Ref.get(mainWindowRef);
@@ -1623,14 +1663,18 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         }).pipe(Effect.ignore),
       );
     };
-    const syncMenuShortcuts = (contents: Electron.WebContents, input: Electron.Input): void => {
+    const syncMenuShortcuts = (
+      contents: Electron.WebContents,
+      input: Electron.Input,
+      windowKeys: string,
+    ): void => {
       if (input.type !== "keyDown") return;
-      // Native editing roles must remain available after the page handles the key.
+      // Native editing and window roles must remain available after the page handles the key.
       // Background automation must not edit whichever other renderer has focus.
-      contents.setIgnoreMenuShortcuts(
-        !isPreviewEditingShortcut(input, hostPlatform) ||
-          webContents.getFocusedWebContents() !== contents,
-      );
+      const native =
+        isPreviewEditingShortcut(input, hostPlatform) ||
+        isMacWindowShortcut(input, hostPlatform, windowKeys);
+      contents.setIgnoreMenuShortcuts(!native || webContents.getFocusedWebContents() !== contents);
     };
     // A popup opens with Electron's default handler, so the page inside it could
     // otherwise spawn native windows without limit. Nothing in an OAuth flow
@@ -1641,11 +1685,12 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       window.webContents.on("will-navigate", keepNavigationOnWeb);
       window.webContents.on("will-redirect", keepNavigationOnWeb);
       window.webContents.on("before-input-event", (_event, input) => {
-        syncMenuShortcuts(window.webContents, input);
+        // A popup is a window of its own, so Cmd+W closes it. In a tab that would close the app's.
+        syncMenuShortcuts(window.webContents, input, "hmw");
       });
     };
     const beforeInput = (event: Electron.Event, input: Electron.Input): void => {
-      syncMenuShortcuts(wc, input);
+      syncMenuShortcuts(wc, input, "hm");
       const host = wc.hostWebContents;
       const forwarded =
         input.type === "keyDown" &&
@@ -1714,7 +1759,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     );
     const install = Effect.fn("PreviewManager.installWebContentsListeners")(function* () {
       yield* attempt({ operation: "attachListeners", tabId, webContentsId: wc.id }, () => {
-        // Only focused native editing shortcuts may reach the application menu.
+        // Only focused native editing and window shortcuts may reach the application menu.
         // Other preview input, including CDP keys, belongs to the page.
         wc.setIgnoreMenuShortcuts(true);
         wc.on("did-start-navigation", navigationStarted);
@@ -2119,6 +2164,11 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     wc: Electron.WebContents,
   ) {
     const webContentsId = wc.id;
+    // Electron sends every console message of a guest through this process to the app page,
+    // which reads none of them. A page that logs in a loop makes this process grow without end.
+    yield* attempt({ operation: "prepareWebview.dropConsoleForwarding", webContentsId }, () =>
+      wc.removeAllListeners("console-message"),
+    ).pipe(Effect.ignore);
     // The guest is already loading its src, and Electron's default handler
     // would give its page unguarded native popups. Deny them until
     // registerWebview installs the tab's own handler.
@@ -2268,6 +2318,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       if (wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward();
     });
   const refresh = (tabId: string) => withWebContents("refresh", tabId, (wc) => wc.reload());
+  const stopLoading = (tabId: string) => withWebContents("stopLoading", tabId, (wc) => wc.stop());
   const hardReload = (tabId: string) =>
     withWebContents("hardReload", tabId, (wc) => wc.reloadIgnoringCache());
 
@@ -3637,6 +3688,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     prepareWebview,
     reapplyZoom,
     refresh,
+    stopLoading,
     registerWebview,
     resetZoom: (tabId: string) => applyZoom(tabId, () => DEFAULT_ZOOM_FACTOR),
     setZoomFactor: (tabId: string, zoomFactor: number) =>
@@ -3836,6 +3888,7 @@ export class PreviewManager extends Context.Service<
     readonly goBack: (tabId: string) => Effect.Effect<void, PreviewManagerError>;
     readonly goForward: (tabId: string) => Effect.Effect<void, PreviewManagerError>;
     readonly refresh: (tabId: string) => Effect.Effect<void, PreviewManagerError>;
+    readonly stopLoading: (tabId: string) => Effect.Effect<void, PreviewManagerError>;
     readonly zoomIn: (tabId: string) => Effect.Effect<void, PreviewManagerError>;
     readonly zoomOut: (tabId: string) => Effect.Effect<void, PreviewManagerError>;
     readonly resetZoom: (tabId: string) => Effect.Effect<void, PreviewManagerError>;
@@ -4033,6 +4086,7 @@ export const make = Effect.gen(function* PreviewManagerMake() {
     goBack: operations.goBack,
     goForward: operations.goForward,
     refresh: operations.refresh,
+    stopLoading: operations.stopLoading,
     zoomIn: operations.zoomIn,
     zoomOut: operations.zoomOut,
     resetZoom: operations.resetZoom,

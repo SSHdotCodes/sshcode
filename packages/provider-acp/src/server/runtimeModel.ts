@@ -1558,7 +1558,8 @@ export interface SessionLoadGate {
   readonly active: boolean;
   /** Only notifications for this session refresh load-replay idle activity. */
   readonly sessionId: string;
-  readonly lastActivityAtMillis: number | undefined;
+  /** Monotonic time of the last replayed update. */
+  readonly lastActivityAtNanos: bigint | undefined;
   readonly idleGap: Duration.Duration;
   readonly initializeResult: EffectAcpSchema.InitializeResponse;
   readonly candidateConfigOptions?: ReadonlyArray<EffectAcpSchema.SessionConfigOption>;
@@ -1574,11 +1575,10 @@ export const waitForSessionLoadReplayIdle = (input: {
       if (
         Option.isSome(gate) &&
         gate.value.active &&
-        gate.value.lastActivityAtMillis !== undefined
+        gate.value.lastActivityAtNanos !== undefined
       ) {
-        const idleGapMillis = Duration.toMillis(gate.value.idleGap);
-        const nowMillis = yield* Clock.currentTimeMillis;
-        if (nowMillis - gate.value.lastActivityAtMillis >= idleGapMillis) {
+        const now = yield* Clock.monotonicTimeNanos;
+        if (now - gate.value.lastActivityAtNanos >= Duration.toNanosUnsafe(gate.value.idleGap)) {
           return syntheticLoadSessionResponseFromInitialize(gate.value.initializeResult);
         }
       }

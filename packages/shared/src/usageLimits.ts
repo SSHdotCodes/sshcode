@@ -554,10 +554,20 @@ function sameResetPeriod(
   return Math.abs(leftAt - rightAt) <= RESET_PERIOD_TOLERANCE_MS;
 }
 
+function sameIncludedBudget(
+  left: ServerProviderUsageWindow["includedBudget"],
+  right: ServerProviderUsageWindow["includedBudget"],
+): boolean {
+  if (left === undefined && right === undefined) return true;
+  if (left === undefined || right === undefined) return false;
+  return left.amount === right.amount && left.currency === right.currency;
+}
+
 /**
  * Two live computers reading one account can see different history depth (e.g.
- * one restarted recently). Keep pace history and mid-period restarts from the
- * runner-up when the fresher live read is from the same period and lacks them.
+ * one restarted recently). Keep pace history, last-week comparison, and mid-period
+ * restarts from the runner-up when the fresher live read is from the same period
+ * and lacks them.
  */
 function mergeLiveWindowHistory(
   winner: LimitAccount,
@@ -591,11 +601,38 @@ function mergeLiveWindowHistory(
     const copyComparison = !hasPace && fallback.recentPaceComparison !== undefined;
     const copyDailyRise = window.dailyRise === undefined && fallback.dailyRise !== undefined;
     const copyRestarted = window.restartedAt === undefined && fallback.restartedAt !== undefined;
-    if (!copyFlat && !copyRate && !copyComparison && !copyDailyRise && !copyRestarted) {
+    const restarted = copyRestarted || window.restartedAt !== undefined;
+    const clearLastWeek = restarted && window.lastWeekUsedPercent !== undefined;
+    const copyLastWeek =
+      !restarted &&
+      window.lastWeekUsedPercent === undefined &&
+      fallback.lastWeekUsedPercent !== undefined &&
+      !winner.limits.refreshing &&
+      !loser.limits.refreshing &&
+      !winner.limits.unavailable &&
+      !loser.limits.unavailable &&
+      window.windowDurationMins === fallback.windowDurationMins &&
+      sameIncludedBudget(window.includedBudget, fallback.includedBudget) &&
+      (winner.plan === undefined || loser.plan === undefined || winner.plan === loser.plan) &&
+      window.usedPercent >= fallback.usedPercent - 5;
+    if (
+      !copyFlat &&
+      !copyRate &&
+      !copyComparison &&
+      !copyDailyRise &&
+      !copyRestarted &&
+      !clearLastWeek &&
+      !copyLastWeek
+    ) {
       return window;
     }
+    const { lastWeekUsedPercent: existingLastWeek, ...rest } = window;
     return {
-      ...window,
+      ...rest,
+      ...(!clearLastWeek && existingLastWeek !== undefined
+        ? { lastWeekUsedPercent: existingLastWeek }
+        : {}),
+      ...(copyLastWeek ? { lastWeekUsedPercent: fallback.lastWeekUsedPercent } : {}),
       ...(copyRate ? { recentPercentPerHour: fallback.recentPercentPerHour } : {}),
       ...(copyFlat ? { recentUsageFlat: true as const } : {}),
       ...(copyComparison ? { recentPaceComparison: fallback.recentPaceComparison } : {}),

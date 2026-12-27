@@ -1483,6 +1483,34 @@ const ACTIVE_ELEMENT = `(() => {
   return element;
 })()`;
 
+// Ghostty forwards the text and empties its IME textarea in the input handler.
+// Read the trusted insertion in capture phase, before the terminal consumes it.
+const typeTerminalInput = async (page: Page, element: ElementHandle, text: string) => {
+  const receipt = await element.evaluateHandle((field) => {
+    const root = field.getRootNode() as { readonly activeElement?: typeof field | null };
+    const { matches } = field as unknown as { matches(selector: string): boolean };
+    if (root.activeElement !== field || !matches.call(field, "textarea.t3-ghostty-input")) {
+      throw new Error("Terminal input lost focus before typing. No text was sent.");
+    }
+    let received = "";
+    const capture = (event: Event) => {
+      if (event.isTrusted) received = (field as unknown as { value: string }).value;
+    };
+    field.addEventListener("input", capture, true);
+    return () => {
+      field.removeEventListener("input", capture, true);
+      return received;
+    };
+  });
+  let received: string;
+  try {
+    await page.keyboard.insertText(text);
+  } finally {
+    received = await receipt.evaluate((stop) => stop()).finally(() => receipt.dispose());
+  }
+  return received;
+};
+
 /** The element that has the keyboard, also inside a frame: `:focus` finds nothing in the page then. */
 const focusedElement = async (page: Page): Promise<Locator> => {
   let scope = page.mainFrame();
@@ -1498,6 +1526,9 @@ const focusedElement = async (page: Page): Promise<Locator> => {
 export const type = async (page: Page, input: PreviewAutomationTypeInput) => {
   const timeout = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const locator = targetLocator(page, input);
+  // Older Chromium builds keep CRLF in the field. Use the same line endings for insertion and readback.
+  const normalizeLineBreaks = (value: string) => value.replace(/\r\n?/g, "\n");
+  const text = normalizeLineBreaks(input.text);
   const readValue = (element: unknown) => {
     const control = element as {
       value?: string;
@@ -1511,19 +1542,33 @@ export const type = async (page: Page, input: PreviewAutomationTypeInput) => {
     const placeholder = contentEditable && value === "\n" && control.textContent === "";
     return { value, contentEditable, placeholder };
   };
+  const target = locator ?? (await focusedElement(page));
+  const hasTarget = locator !== null || (await target.count()) > 0;
+  const terminal =
+    hasTarget &&
+    (await target.evaluate((field) => field.matches("textarea.t3-ghostty-input"), undefined, {
+      timeout,
+    }));
+  // Clearing the IME textarea cannot replace text already sent to the terminal.
+  if (terminal && input.clear) {
+    throw new ServerBrowserOperationError(
+      "PreviewAutomationExecutionError",
+      "Cannot clear a terminal's input line as a text field. No text was sent.",
+    );
+  }
   const verify = (after: ReturnType<typeof readValue>, expected: string | undefined) => {
     if (expected === "" && after.placeholder) return;
-    // A text field turns every line break into "\n". Chromium may preserve a rich-text space as
-    // NBSP while editing inline nodes, and reads the gap between two paragraphs as two breaks.
+    // Chromium may preserve a rich-text space as NBSP while editing inline nodes,
+    // and reads the gap between two paragraphs as two breaks.
     // Passwords and ordinary inputs still require the exact literal value.
     const normalize = (value: string) => {
-      const lines = value.replace(/\r\n?/g, "\n");
+      const lines = normalizeLineBreaks(value);
       return after.contentEditable ? lines.replace(/\u00a0/g, " ").replace(/\n+/g, "\n") : lines;
     };
     if (
       expected !== undefined
         ? normalize(after.value) !== normalize(expected)
-        : input.text.length > 0 && !normalize(after.value).includes(normalize(input.text))
+        : text.length > 0 && !normalize(after.value).includes(normalize(text))
     ) {
       throw new ServerBrowserOperationError(
         "PreviewAutomationExecutionError",
@@ -1532,19 +1577,18 @@ export const type = async (page: Page, input: PreviewAutomationTypeInput) => {
     }
   };
   if (locator !== null && input.clear) {
-    await locator.fill(input.text, { timeout });
+    await locator.fill(text, { timeout });
     const after = await locator.evaluate(readValue, undefined, { timeout }).catch((cause) => {
       throw new ServerBrowserOperationError(
         "PreviewAutomationExecutionError",
         `The text was typed, but the field could not be read back: ${toOperationError(cause).message}`,
       );
     });
-    verify(after, input.text);
+    verify(after, text);
     return;
   }
-  const target = locator ?? (await focusedElement(page));
   const focused =
-    (locator !== null || (await target.count()) > 0) &&
+    hasTarget &&
     (await target.evaluate(
       (element) => {
         // Like the desktop host: an enabled text control or contenteditable
@@ -1597,6 +1641,11 @@ export const type = async (page: Page, input: PreviewAutomationTypeInput) => {
     );
   }
   try {
+    if (terminal) {
+      const received = await typeTerminalInput(page, element, input.text);
+      verify({ value: received, contentEditable: false, placeholder: false }, input.text);
+      return;
+    }
     if (input.clear) {
       await page.keyboard.press("ControlOrMeta+A");
       await page.keyboard.press("Delete");
@@ -1646,15 +1695,13 @@ export const type = async (page: Page, input: PreviewAutomationTypeInput) => {
         "The page moved focus before typing. Inspect the field and try again; no text was inserted.",
       );
     }
-    await page.keyboard.insertText(input.text);
+    await page.keyboard.insertText(text);
     // Pin readback to the original field: input handlers may move focus to the next field.
     const after = await element.evaluate(readValue);
     const expected = input.clear
-      ? input.text
+      ? text
       : typeof selection.start === "number" && typeof selection.end === "number"
-        ? selection.value.slice(0, selection.start) +
-          input.text +
-          selection.value.slice(selection.end)
+        ? selection.value.slice(0, selection.start) + text + selection.value.slice(selection.end)
         : undefined;
     verify(after, expected);
   } finally {
@@ -1733,7 +1780,9 @@ export const drag = async (
   await pointer(await targetPoint(page, source, {}, timeout), "move");
   // The cursor travels with the drag; the page sees one continuous gesture. Observe the drag's
   // outcome as it starts: a rejection nobody handles while the cursor moves exits the server.
-  const dragFailure = source.dragTo(target, { timeout }).then(
+  // Sortable lists use the first motion to start dragging and later moves to
+  // locate the drop target. A single jump to the destination can drop in place.
+  const dragFailure = source.dragTo(target, { timeout, steps: 8 }).then(
     () => null,
     (error: unknown) => ({ error }),
   );
@@ -1769,12 +1818,42 @@ const KEYS = new Map([
   ["option", "Alt"],
 ]);
 
+// Search the main document with Chromium's native selection and scrolling. A page
+// may replace window.find, so keep the person's query in an isolated world.
+export async function findInPage(cdp: CDPSession, text: string, backwards: boolean) {
+  const { frameTree } = await cdp.send("Page.getFrameTree");
+  const { executionContextId } = await cdp.send("Page.createIsolatedWorld", {
+    frameId: frameTree.frame.id,
+    worldName: "t3-preview-find",
+  });
+  const { result } = await cdp.send("Runtime.callFunctionOn", {
+    executionContextId,
+    functionDeclaration:
+      "function(text, backwards) { return window.find(text, false, backwards, true); }",
+    arguments: [{ value: text }, { value: backwards }],
+    returnByValue: true,
+  });
+  return typeof result.value === "boolean" ? result.value : null;
+}
+
+// Chromium's injected key events skip the browser's own fullscreen shortcut.
+// Consume that Escape so it doesn't also dismiss a dialog on the page.
+export const exitFullscreen = (page: Page) =>
+  withDeadline(
+    page.evaluate<boolean>(
+      "document.fullscreenElement ? document.exitFullscreen().then(() => true) : false",
+    ),
+    1_000,
+    () => new Error("This page is busy."),
+  ).catch(() => false);
+
 export const press = async (page: Page, input: PreviewAutomationPressInput) => {
   // A "+" separates keys, except where it is the key itself.
   const named = Array.from(input.key.matchAll(/(\+|[^+]+)(?:\+|$)/g), (match) => match[1] ?? "");
   const keys = [...(input.modifiers ?? []), ...named].map(
     (key) => KEYS.get(key.toLowerCase()) ?? key,
   );
+  if (keys.length === 1 && keys[0] === "Escape" && (await exitFullscreen(page))) return;
   try {
     await page.keyboard.press(keys.join("+"));
   } catch (cause) {

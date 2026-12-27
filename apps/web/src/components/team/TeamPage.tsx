@@ -31,7 +31,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { useNavigate } from "@tanstack/react-router";
 import { Atom } from "effect/reactivity";
 import { UsersRoundIcon } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { isElectron } from "../../env";
 import { usePrivacyMode } from "../../hooks/usePrivacyMode";
@@ -237,6 +237,7 @@ export function TeamPage(props: {
         working,
         paused: agent.usageLimitPause !== undefined,
         failed: agent.status === "failed",
+        stopped: agent.status === "interrupted" || agent.status === "cancelled",
         startedAt: Date.parse(agent.startedAt ?? agent.firstSeenAt) || 0,
         finishedAt: Date.parse(finishedAtText ?? "") || 0,
       });
@@ -310,7 +311,7 @@ export function TeamPage(props: {
         )}
       </WorkspacePageHeader>
       <div className="min-h-0 flex-1 overflow-y-auto px-5 pt-3 pb-10 scrollbar-gutter-both">
-        <div className="@container/team-page mx-auto w-full max-w-6xl">
+        <div data-team-list className="@container/team-page mx-auto w-full max-w-6xl">
           {summary ? (
             <p className="mb-1 px-2 text-xs text-muted-foreground @2xl/team:hidden">{summary}</p>
           ) : null}
@@ -353,8 +354,7 @@ export function TeamPage(props: {
                     group === "needsYou" ? "text-warning-foreground" : "text-muted-foreground",
                   )}
                 >
-                  {label}
-                  <span className="ml-1.5 font-normal">{groups[group].length}</span>
+                  {label} <span className="ml-1.5 font-normal">{groups[group].length}</span>
                 </h2>
                 <ul className="divide-y divide-border/60 border-t border-border/60">
                   {groups[group].map((row) => (
@@ -394,6 +394,26 @@ export function TeamPage(props: {
   );
 }
 
+// Moving between sections replaces the button even though the subagent is the same.
+function keepTeamRowFocus(button: HTMLButtonElement | null) {
+  if (!button) return;
+  return () => {
+    if (document.activeElement !== button) return;
+    const list = button.closest("[data-team-list]");
+    const id = button.dataset.teamRow;
+    queueMicrotask(() => {
+      if (
+        !list?.isConnected ||
+        !id ||
+        button.isConnected ||
+        document.activeElement !== document.body
+      )
+        return;
+      list.querySelector<HTMLElement>(`[data-team-row="${CSS.escape(id)}"]`)?.focus();
+    });
+  };
+}
+
 function TeamRowButton(props: {
   readonly row: TeamRow;
   /** What the subagent asks, once its computer has said; until then the row says that it waits. */
@@ -402,6 +422,7 @@ function TeamRowButton(props: {
   readonly onOpen: () => void;
 }) {
   const { row, hidden } = props;
+  const activityId = useId();
   const lead = props.ask?.kind ?? row.line.lead;
   const detail = props.ask === null ? row.line.detail : props.ask.text;
   const title = privacyLabel(hidden, "Chat", row.threadId, row.title);
@@ -409,7 +430,10 @@ function TeamRowButton(props: {
   return (
     <button
       type="button"
+      ref={keepTeamRowFocus}
+      data-team-row={row.threadId}
       aria-label={`Open ${title}`}
+      aria-describedby={activityId}
       onClick={props.onOpen}
       className={cn(
         COLUMNS,
@@ -424,7 +448,10 @@ function TeamRowButton(props: {
         needsYou={row.needsYou}
       />
       <span className="min-w-0 font-medium wrap-anywhere">{title}</span>
-      <span className="col-start-2 col-end-4 row-start-2 min-w-0 line-clamp-2 text-xs wrap-anywhere text-muted-foreground empty:hidden @xl/team-page:col-end-3 @3xl/team-page:col-auto @3xl/team-page:row-auto @3xl/team-page:empty:block">
+      <span
+        id={activityId}
+        className="col-start-2 col-end-4 row-start-2 min-w-0 line-clamp-2 text-xs wrap-anywhere text-muted-foreground empty:hidden @xl/team-page:col-end-3 @3xl/team-page:col-auto @3xl/team-page:row-auto @3xl/team-page:empty:block"
+      >
         {lead === null ? null : (
           <span
             className={cn(

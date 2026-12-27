@@ -9,9 +9,11 @@ import {
 import * as DateTime from "effect/DateTime";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import {
+  createSwarmFinishWatcher,
   createSwarmWatcher,
   SWARM_GATHER_MAX_MS,
   SWARM_GATHER_MS,
+  SWARM_OVER_MS,
   swarmHerd,
   workingSwarmAgents,
   type SwarmAgent,
@@ -156,6 +158,75 @@ describe("createSwarmWatcher", () => {
     watcher.dispose();
     expect(vi.getTimerCount()).toBe(0);
     expect(swarms()).toEqual([]);
+  });
+});
+
+describe("createSwarmFinishWatcher", () => {
+  const onFinish = vi.fn<(agents: ReadonlyArray<SwarmAgent>) => void>();
+  let watcher: ReturnType<typeof createSwarmFinishWatcher>;
+  const finished = () => onFinish.mock.calls.map(([agents]) => agents.map(({ id }) => id));
+  const done = (...ids: ReadonlyArray<string>) =>
+    ids.map((id) => subagent(id, { status: "completed" }));
+  const failed = (id: string) => subagent(id, { status: "failed" });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    onFinish.mockClear();
+    watcher = createSwarmFinishWatcher(onFinish);
+  });
+  afterEach(() => {
+    watcher.dispose();
+    vi.useRealTimers();
+  });
+
+  it("reports a swarm once, when the last of it is done", () => {
+    watcher.update(working("a", "b", "c"));
+    watcher.update([...done("a", "b"), ...working("c")]);
+    vi.advanceTimersByTime(SWARM_OVER_MS);
+    expect(finished()).toEqual([]);
+    watcher.update(done("a", "b", "c"));
+    vi.advanceTimersByTime(SWARM_OVER_MS);
+    expect(finished()).toEqual([["a", "b", "c"]]);
+    watcher.update(done("a", "b", "c"));
+    vi.advanceTimersByTime(SWARM_OVER_MS);
+    expect(finished()).toHaveLength(1);
+  });
+
+  it("goes on with a swarm whose agent sends more right after the last finished", () => {
+    watcher.update(working("a", "b", "c"));
+    watcher.update(done("a", "b", "c"));
+    vi.advanceTimersByTime(SWARM_OVER_MS - 1);
+    watcher.update([...done("a", "b", "c"), ...working("d")]);
+    vi.advanceTimersByTime(SWARM_OVER_MS);
+    expect(finished()).toEqual([]);
+    watcher.update([...done("a", "b", "c"), failed("d")]);
+    vi.advanceTimersByTime(SWARM_OVER_MS);
+    expect(finished()).toEqual([["a", "b", "c"]]);
+  });
+
+  it("does not celebrate a swarm that mostly failed, nor one or two subagents", () => {
+    watcher.update(working("a", "b", "c", "d"));
+    watcher.update([...done("a", "b"), failed("c"), failed("d")]);
+    vi.advanceTimersByTime(SWARM_OVER_MS);
+    watcher.update(working("e", "f"));
+    watcher.update(done("e", "f"));
+    vi.advanceTimersByTime(SWARM_OVER_MS);
+    expect(finished()).toEqual([]);
+  });
+
+  it("counts the agents of a workflow", () => {
+    const workflow = (state: "running" | "completed") =>
+      subagent("flow", {
+        status: state,
+        workflow: {
+          phases: [],
+          agents: [0, 1, 2].map((index) => ({ index, label: `${index}`, state })),
+        },
+      });
+    watcher.update([workflow("running")]);
+    watcher.update([workflow("completed")]);
+    vi.advanceTimersByTime(SWARM_OVER_MS);
+    expect(finished()).toEqual([["flow:agent:0", "flow:agent:1", "flow:agent:2"]]);
   });
 });
 

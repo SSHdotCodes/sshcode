@@ -45,6 +45,13 @@ describe("resolveSnoozePresets", () => {
     expect(nextWeek!.whenLabel).toMatch(/Mon/);
   });
 
+  it("says which day Tomorrow is after midnight", () => {
+    const tomorrow = resolveSnoozePresets(localDate(2026, 4, 8, 1, 21), "24-hour").find(
+      (preset) => preset.id === "tomorrow",
+    );
+    expect(tomorrow!.whenLabel).toBe("Thu 09:00");
+  });
+
   it("drops the evening preset once evening is near or past", () => {
     expect(
       resolveSnoozePresets(localDate(2026, 4, 8, 17, 30), "locale").map((preset) => preset.id),

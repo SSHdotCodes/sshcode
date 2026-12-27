@@ -76,10 +76,13 @@ export function PullRequestSpeedActions<Entry extends PullRequestSpeedActionEntr
   const actions = pullRequestQuickActions(entry, hostActions);
   const busy = actionPending || closing || sweeping;
   if (actions.length === 0) return null;
+  // In the narrow list, borrow the metadata line. Shrinking the title to fit these
+  // buttons can hide which change would be closed, and reflow moves the drag targets.
   return (
     <div
-      className="shrink-0 items-center gap-1 pr-3"
+      className="shrink-0 items-center gap-1 pr-3 @max-[36rem]/pr-list:absolute @max-[36rem]/pr-list:right-0 @max-[36rem]/pr-list:bottom-0.5"
       style={{ display: visible || busy ? "flex" : "none" }}
+      data-quick-actions-visible={visible || busy || undefined}
       role="group"
       aria-label={`Quick actions for pull request #${entry.number}`}
       data-pull-request-action-pending={actionPending || closing}
@@ -106,7 +109,7 @@ export function PullRequestSpeedActions<Entry extends PullRequestSpeedActionEntr
               }
             >
               {busy ? <Spinner size="xs" /> : <Icon aria-hidden className="size-3" />}
-              {label}
+              <span className="@max-[17rem]/pr-list:sr-only">{label}</span>
             </TooltipTrigger>
             <TooltipPopup>
               {action === "merge" && entry.stack

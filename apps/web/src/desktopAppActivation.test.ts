@@ -22,12 +22,17 @@ function dependencies(
   overrides: Partial<DesktopAppActivationDependencies> = {},
 ): DesktopAppActivationDependencies {
   return {
+    chats: () => [],
+    showChat: vi.fn(async () => undefined),
     getTarget: () => ({ environmentId, platform: "linux" }),
-    findProject: () => ({
-      id: existingProjectId,
-      environmentId,
-      workspaceRoot: request.workspaceRoot,
-    }),
+    findProject: (_, path) =>
+      path !== request.workspaceRoot
+        ? null
+        : {
+            id: existingProjectId,
+            environmentId,
+            workspaceRoot: request.workspaceRoot,
+          },
     createProject: vi.fn(async () => createdProjectId),
     waitForProject: vi.fn(async () => undefined),
     openThread: vi.fn(async () => ({ threadId })),
@@ -103,5 +108,61 @@ describe("desktop app activation", () => {
       message: "Project path is not available.",
     });
     expect(openThread).not.toHaveBeenCalled();
+  });
+});
+
+describe("open an existing chat", () => {
+  const open = { ...request, type: "open-chat", threadId: null } as const;
+  const row = (name: string, day: number) => ({
+    id: ThreadId.make(name),
+    environmentId,
+    projectId: existingProjectId,
+    worktreePath: null,
+    createdAt: `2026-01-0${day}T00:00:00Z`,
+    deletedAt: null,
+    archivedAt: null,
+    workspaceRoot: request.workspaceRoot,
+  });
+
+  it("uses the actual checkout, newest creation date and local computer for a folder", async () => {
+    const deps = dependencies({
+      chats: () => [
+        row("old", 1),
+        row("new", 2),
+        { ...row("unrelated", 4), worktreePath: "/elsewhere" },
+        { ...row("other", 5), environmentId: EnvironmentId.make("remote") },
+        { ...row("archive", 6), archivedAt: "2026-01-07" },
+      ],
+    });
+    expect(await handleDesktopAppActivationRequest(open, deps)).toMatchObject({
+      ok: true,
+      threadId: "new",
+    });
+    expect(deps.showChat).toHaveBeenCalledWith({ environmentId, threadId: "new" });
+    expect(
+      await handleDesktopAppActivationRequest({ ...open, workspaceRoot: "/elsewhere" }, deps),
+    ).toMatchObject({ ok: true, threadId: "unrelated" });
+    expect(
+      await handleDesktopAppActivationRequest({ ...open, workspaceRoot: "/missing" }, deps),
+    ).toMatchObject({ ok: false });
+    expect(deps.createProject).not.toHaveBeenCalled();
+    expect(deps.openThread).not.toHaveBeenCalled();
+  });
+
+  it("refuses an ambiguous ID and opens the selected computer even across platforms", async () => {
+    const remote = EnvironmentId.make("remote");
+    const deps = dependencies({
+      chats: () => [row("same", 1), { ...row("same", 2), environmentId: remote }],
+    });
+    const byId = { ...open, threadId: ThreadId.make("same"), platform: "darwin" as const };
+    expect(await handleDesktopAppActivationRequest(byId, deps)).toMatchObject({
+      ok: false,
+      code: "ambiguous-chat",
+    });
+    expect(deps.showChat).not.toHaveBeenCalled();
+    expect(
+      await handleDesktopAppActivationRequest({ ...byId, environmentId: remote }, deps),
+    ).toMatchObject({ ok: true, threadId: "same" });
+    expect(deps.showChat).toHaveBeenCalledWith({ environmentId: remote, threadId: "same" });
   });
 });

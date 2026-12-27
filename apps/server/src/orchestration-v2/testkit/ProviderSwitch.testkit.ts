@@ -76,6 +76,8 @@ export function makeTestAdapter(input: {
   /** The runs whose turns each rewind was told its session holds. */
   readonly rewoundTurns?: Ref.Ref<ReadonlyArray<ReadonlyArray<number>>>;
   readonly failedRunOrdinals?: ReadonlySet<number>;
+  /** What failed runs report instead of a made-up failure. */
+  readonly failure?: { readonly code: string; readonly message: string };
   readonly limitedRunOrdinals?: ReadonlySet<number>;
   readonly capturedCompactions?: Ref.Ref<ReadonlyArray<ModelSelection>>;
   readonly stickyNativeThread?: boolean;
@@ -368,6 +370,7 @@ export function makeTestAdapter(input: {
                         failure: makeProviderFailure({
                           message: "Simulated provider failure.",
                           code: "simulated_failure",
+                          ...input.failure,
                           class: input.limitedRunOrdinals?.has(turnInput.runOrdinal)
                             ? "usage_limit"
                             : "provider_error",

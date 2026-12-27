@@ -121,6 +121,50 @@ it.effect("editing the prompt keeps the provider account the user pinned", () =>
   }).pipe(Effect.provide(layer)),
 );
 
+it.effect("a schedule retry survives a provider restart but belongs to the calling chat", () =>
+  Effect.gen(function* () {
+    const schedules = yield* Schedules.ScheduledTaskService;
+    const threads = Layer.mock(Threads.ThreadManagementService)({
+      getThreadRecords: (id) => Effect.succeed(idleThreadProjection(liveThreadShell(id)) as never),
+      getThreadShell: (id) => Effect.succeed(liveThreadShell(id)),
+      mayHaveThreadLink: () => Effect.succeed(false),
+    });
+    const schedule = (id: string, session: string, prompt = "Review") =>
+      Mcp.OrchestratorMcpService.pipe(
+        Effect.flatMap((mcp) =>
+          mcp.scheduleTask(
+            {
+              ...client,
+              client: undefined,
+              requestNamespace: session,
+              thread: {
+                threadId: ThreadId.make(id),
+                providerSessionId: session,
+                providerInstanceId: ProviderInstanceId.make("codex"),
+              },
+            },
+            {
+              prompt,
+              schedule: { type: "interval", everyMs: 60_000 },
+              clientRequestId: "nightly",
+            },
+          ),
+        ),
+        Effect.provide(Mcp.layer.pipe(Layer.provide(threads))),
+        Effect.provideService(Projects.ProjectService, {
+          getById: (id: ProjectId) => Effect.succeed(Option.some({ id })),
+        } as never),
+      );
+    const first = yield* schedule("left", "session-1");
+    expect((yield* schedule("left", "session-2")).scheduledTaskId).toBe(first.scheduledTaskId);
+    expect((yield* schedule("left", "session-3", "Change").pipe(Effect.flip)).code).toBe(
+      "invalid_request",
+    );
+    expect((yield* schedule("right", "session-4")).scheduledTaskId).not.toBe(first.scheduledTaskId);
+    expect((yield* schedules.list()).tasks).toHaveLength(2);
+  }).pipe(Effect.provide(layer)),
+);
+
 it.effect("a second schedule under a used clientRequestId says it was not saved", () =>
   Effect.gen(function* () {
     const schedules = yield* Schedules.ScheduledTaskService;
@@ -246,7 +290,9 @@ it.effect(
       WHERE task_id IN ${sql.in([old, recent, late])}
     `;
       yield* sql`
-      UPDATE scheduled_tasks SET last_run_at = '1970-01-02T20:00:00.000Z' WHERE task_id = ${late}
+      UPDATE scheduled_tasks SET last_run_at = '1970-01-02T20:00:00.000Z',
+        schedule_json = json_set(schedule_json, '$.countedOnceRuns."1970-01-01T03:00:00.000Z"', 1)
+      WHERE task_id = ${late}
     `;
       yield* TestClock.adjust("2 days");
       const list = (input: { finished?: boolean; scheduledTaskId?: ScheduledTaskId }) =>

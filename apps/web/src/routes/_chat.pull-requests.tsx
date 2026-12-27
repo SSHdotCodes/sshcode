@@ -7,6 +7,7 @@ import { SidebarPointerSensor } from "~/components/Sidebar.pointer";
 import { resolveSidebarSweepKeys } from "~/components/Sidebar.logic";
 import { sortProjectsByGroupOrder } from "@t3tools/client-runtime/state/project-grouping";
 import { pullRequestHostOf, resolveEnvironmentMachineKind } from "@t3tools/contracts";
+import { fixedShortcutKey } from "@t3tools/shared/keybindings";
 import type {
   EnvironmentId,
   ProjectId,
@@ -2130,7 +2131,7 @@ function PullRequestsRouteView() {
   const sortMenu = (
     <CompactFilterMenu
       label="Sort pull requests"
-      triggerIcon={<ArrowDownUpIcon aria-hidden className="size-4" />}
+      triggerIcon={<ArrowDownUpIcon aria-hidden className="size-4 @max-[21rem]/pr-list:hidden" />}
       triggerLabel="Sort"
       outlined
       value={sort}
@@ -2714,7 +2715,7 @@ function PullRequestsColumn({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
-      if (event.key.toLowerCase() !== "f" || !(event.metaKey || event.ctrlKey)) return;
+      if (fixedShortcutKey(event) !== "f" || !(event.metaKey || event.ctrlKey)) return;
       if (event.altKey || event.shiftKey) return;
       event.preventDefault();
       if (condensed) {
@@ -2829,7 +2830,10 @@ function PullRequestsColumn({
         {/* The top padding is the shared fade band's height, the same pairing the
             settings page makes: at rest the controls sit fully below the mask, and only
             content actually passing under the chrome fades. */}
-        <WorkspacePageContainer width="expanded" className="min-h-full gap-4">
+        <WorkspacePageContainer
+          width="expanded"
+          className="min-h-full gap-4 @max-[36rem]/pr-list:gap-2 @max-[36rem]/pr-list:px-2"
+        >
           <div className="flex flex-col gap-3">
             <div ref={inFlowSearchRef} className="flex flex-wrap items-center gap-2">
               <div className="min-w-0 basis-full @lg/pr-list:basis-0 @lg/pr-list:flex-1">

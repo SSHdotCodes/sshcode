@@ -1,16 +1,8 @@
-import { lazy, Suspense, type ComponentProps } from "react";
-
-import { trackRequiredChunkLoad } from "../../lib/chunkReloadGuard";
-import { loadPullRequestDetailPanel } from "../chat/rightPanelSurfacePreload";
+import { lazyWithPreload } from "../../lib/lazyWithPreload";
 import { PullRequestDetailGhost } from "./PullRequestGhosts";
 
-const DetailPanel = lazy(() => trackRequiredChunkLoad(loadPullRequestDetailPanel));
-
-/** The panel already uses this full-size loading surface while its data loads. */
-export function PullRequestDetailPanel(props: ComponentProps<typeof DetailPanel>) {
-  return (
-    <Suspense fallback={<PullRequestDetailGhost />}>
-      <DetailPanel {...props} />
-    </Suspense>
-  );
-}
+/** Loads in the full-size surface the panel already uses while its data loads. */
+export const PullRequestDetailPanel = lazyWithPreload(
+  () => import("./PullRequestDetailPanel").then((module) => module.PullRequestDetailPanel),
+  () => <PullRequestDetailGhost />,
+);

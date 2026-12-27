@@ -21,11 +21,13 @@ import {
 const harness = vi.hoisted(() => ({
   request: vi.fn(),
   answer: vi.fn(),
+  notify: vi.fn(),
   load: vi.fn(),
   helper: null as ScopedThreadRef | null,
   projection: null as OrchestrationV2ThreadProjection | null,
   listeners: new Set<() => void>(),
 }));
+vi.mock("../ui/toast", () => ({ toastManager: { add: harness.notify } }));
 vi.mock("@effect/atom-react", () => ({ useAtomValue: () => harness.helper }));
 vi.mock("../../state/server", () => ({ serverEnvironment: { requestModelChange: {} } }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => harness.request }));
@@ -222,6 +224,21 @@ it("restores an existing helper and answers its question without opening a threa
     },
   });
   expect(harness.request).not.toHaveBeenCalled();
+});
+
+it("warns about a competing answer instead of suggesting a retry", async () => {
+  harness.helper = { environmentId, threadId: modelManagerTestThreadId };
+  harness.projection = modelManagerTestQuestion();
+  harness.answer.mockResolvedValueOnce(
+    AsyncResult.failure(Cause.fail(new Error("This was already answered."))),
+  );
+  act(() => render());
+  act(() => host.querySelector<HTMLInputElement>('input[type="radio"]')!.click());
+  await act(async () => button("Answer").click());
+  expect(harness.notify).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ title: "This was already answered." }),
+  );
+  expect(host.textContent).not.toContain("Try again.");
 });
 
 it("keeps a failed reply draft and the assistant transcript available for retry", async () => {

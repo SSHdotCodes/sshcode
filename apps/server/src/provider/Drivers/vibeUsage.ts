@@ -10,12 +10,13 @@
  * time; the journal never names the model, so a file's state starts from the
  * snapshot it follows. Only a new journal needs to read that snapshot.
  */
-import * as NodeFSP from "node:fs/promises";
+import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { parse as parseToml } from "smol-toml";
 import type { AcpRegistrySettings } from "@t3tools/provider-acp-registry/settings";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
@@ -59,16 +60,63 @@ const CompletionInput = Schema.Struct({
 });
 const decodeCompletionInput = Schema.decodeUnknownOption(CompletionInput);
 
-async function readText(filePath: string) {
+const MAX_VIBE_METADATA_BYTES = 1_048_576;
+const MACOS_UNKNOWN_UID = 99n;
+
+const defaultCurrentUid = (): bigint | undefined =>
+  typeof process.getuid === "function" ? BigInt(process.getuid()) : undefined;
+
+const ownedByCurrentUser = (stat: { readonly uid: bigint }, currentUid: bigint | undefined) =>
+  currentUid === undefined ||
+  currentUid === 0n ||
+  stat.uid === currentUid ||
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- TranscriptUsageFormat.state.initial runs outside Effect.
+  (process.platform === "darwin" && stat.uid === MACOS_UNKNOWN_UID);
+
+interface VibeReadOptions {
+  readonly allowSymlink?: boolean;
+  readonly currentUid?: bigint | undefined;
+}
+
+async function readText(filePath: string, options: VibeReadOptions = {}) {
+  const allowSymlink = options.allowSymlink === true;
+  const currentUid = options.currentUid;
+  let handle: NodeFS.promises.FileHandle | undefined;
   try {
-    return await NodeFSP.readFile(filePath, "utf8");
+    const link = await NodeFS.promises.lstat(filePath, { bigint: true });
+    if (!ownedByCurrentUser(link, currentUid)) return undefined;
+    if (!allowSymlink && !link.isFile()) return undefined;
+    handle = await NodeFS.promises.open(
+      filePath,
+      NodeFS.constants.O_RDONLY |
+        (NodeFS.constants.O_NONBLOCK ?? 0) |
+        (allowSymlink ? 0 : (NodeFS.constants.O_NOFOLLOW ?? 0)),
+    );
+    const stat = await handle.stat({ bigint: true });
+    if (
+      !stat.isFile() ||
+      stat.size > BigInt(MAX_VIBE_METADATA_BYTES) ||
+      !ownedByCurrentUser(stat, currentUid)
+    )
+      return undefined;
+    const buffer = Buffer.allocUnsafe(MAX_VIBE_METADATA_BYTES + 1);
+    let bytes = 0;
+    while (bytes < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, bytes, buffer.length - bytes, bytes);
+      if (bytesRead === 0) break;
+      bytes += bytesRead;
+    }
+    if (bytes > MAX_VIBE_METADATA_BYTES) return undefined;
+    return buffer.toString("utf8", 0, bytes);
   } catch {
     return undefined;
+  } finally {
+    await handle?.close().catch(() => undefined);
   }
 }
 
-async function readJsonFile(filePath: string): Promise<unknown> {
-  const text = await readText(filePath);
+async function readJsonFile(filePath: string, options?: VibeReadOptions): Promise<unknown> {
+  const text = await readText(filePath, options);
   if (text === undefined) return undefined;
   try {
     return JSON.parse(text);
@@ -80,11 +128,12 @@ async function readJsonFile(filePath: string): Promise<unknown> {
 async function sessionActiveModel(
   sessionDir: string,
   beforeGeneration: number,
+  currentUid: bigint | undefined,
   parentHops = 0,
 ): Promise<string | undefined> {
   let generations: number[];
   try {
-    generations = (await NodeFSP.readdir(NodePath.join(sessionDir, "generations")))
+    generations = (await NodeFS.promises.readdir(NodePath.join(sessionDir, "generations")))
       .filter((name) => /^\d+$/.test(name))
       .map(Number)
       .toSorted((left, right) => right - left);
@@ -102,6 +151,7 @@ async function sessionActiveModel(
       String(generation).padStart(16, "0"),
       "runtime-state.json",
     ),
+    { currentUid },
   )) as
     | {
         readonly session_metadata?: {
@@ -120,6 +170,7 @@ async function sessionActiveModel(
     ? sessionActiveModel(
         NodePath.join(NodePath.dirname(sessionDir), parent),
         Infinity,
+        currentUid,
         parentHops + 1,
       )
     : undefined;
@@ -130,15 +181,28 @@ interface VibeConfig {
   readonly models: ReadonlyMap<string, { readonly name: string; readonly provider: string }>;
 }
 
-/** The two `config.toml` settings usage needs, read without a TOML parser. */
+/** Vibe accepts both inline models and separate [[models]] tables. */
 export function parseVibeConfig(toml: string): VibeConfig {
-  const activeModel = /^\s*active_model\s*=\s*"([^"]*)"/m.exec(toml)?.[1]?.trim() || undefined;
   const models = new Map<string, { name: string; provider: string }>();
-  for (const [table] of toml.matchAll(/\{[^{}]*\}/g)) {
-    const field = (key: string) => new RegExp(`\\b${key}\\s*=\\s*"([^"]*)"`).exec(table)?.[1];
-    const alias = field("alias");
-    const name = field("name");
-    if (alias && name) models.set(alias, { name, provider: field("provider") || "mistral" });
+  let config;
+  try {
+    config = parseToml(toml);
+  } catch {
+    // A concurrent config rewrite must not interrupt a usage scan.
+    return { activeModel: undefined, models };
+  }
+  const activeModel =
+    typeof config.active_model === "string" ? config.active_model.trim() || undefined : undefined;
+  if (Array.isArray(config.models)) {
+    for (const model of config.models) {
+      const { alias, name, provider } = model as VibeModelConfig;
+      if (typeof alias === "string" && alias && typeof name === "string" && name) {
+        models.set(alias, {
+          name,
+          provider: (typeof provider === "string" && provider) || "mistral",
+        });
+      }
+    }
   }
   return { activeModel, models };
 }
@@ -188,15 +252,22 @@ export function parseVibeExperiments(document: unknown): VibeConfig {
 }
 
 /** A journal's starting state: its session and the model that session ran on. */
-export async function vibeJournalState(filePath: string): Promise<VibeScanState> {
+export async function vibeJournalState(
+  filePath: string,
+  options?: { readonly currentUid?: () => bigint | undefined },
+): Promise<VibeScanState> {
   // <VIBE_HOME>/logs/session/unified/<session>/journal/<generation>.jsonl
+  const currentUid = (options?.currentUid ?? defaultCurrentUid)();
   const sessionDir = NodePath.dirname(NodePath.dirname(filePath));
   const home = NodePath.resolve(sessionDir, "..", "..", "..", "..");
   const generation = Number.parseInt(NodePath.basename(filePath, ".jsonl"), 10) - 1;
   const [toml, evaluations, activeModel] = await Promise.all([
-    readText(NodePath.join(home, "config.toml")),
-    readJsonFile(NodePath.join(home, "experiment_eval_cache.json")),
-    sessionActiveModel(sessionDir, Number.isFinite(generation) ? generation : Infinity),
+    readText(NodePath.join(home, "config.toml"), { allowSymlink: true, currentUid }),
+    readJsonFile(NodePath.join(home, "experiment_eval_cache.json"), {
+      allowSymlink: true,
+      currentUid,
+    }),
+    sessionActiveModel(sessionDir, Number.isFinite(generation) ? generation : Infinity, currentUid),
   ]);
   const config = parseVibeConfig(toml ?? "");
   const experiments = parseVibeExperiments(evaluations);
@@ -271,24 +342,15 @@ export const vibeUsageReader: ProviderUsageReader<AcpRegistrySettings, never> = 
   kind: "transcripts",
   provider: "vibe",
   format: vibeUsageFormat,
-  directories: Effect.fn("vibeUsageReader.directories")(function* ({
-    instanceId,
-    config,
-    environment,
-  }) {
+  directories: Effect.fn("vibeUsageReader.directories")(function* ({ config, environment }) {
     if (config?.agentId !== "mistral-vibe") return [];
     const home = yield* HostProcess.HomeDirectory;
     const vibeHome = environment.VIBE_HOME?.trim();
+    const resolvedHome = vibeHome ? expandHomePath(vibeHome, home) : NodePath.join(home, ".vibe");
+    if (!NodePath.isAbsolute(resolvedHome) || resolvedHome.includes("\0")) return [];
     return [
       {
-        dir: NodePath.join(
-          vibeHome
-            ? NodePath.resolve(expandHomePath(vibeHome, home))
-            : NodePath.join(home, ".vibe"),
-          "logs",
-          "session",
-          "unified",
-        ),
+        dir: NodePath.join(NodePath.normalize(resolvedHome), "logs", "session", "unified"),
       },
     ];
   }),

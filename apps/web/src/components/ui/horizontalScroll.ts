@@ -1,4 +1,11 @@
-import { type WheelEvent, useCallback, useEffect, useLayoutEffect, useState } from "react";
+import {
+  type FocusEvent,
+  type WheelEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useState,
+} from "react";
 
 import { observeResize } from "~/lib/observeResize";
 
@@ -60,6 +67,22 @@ export function handleHorizontalWheel(event: WheelEvent<HTMLElement>): void {
   applyHorizontalWheelScroll(event.currentTarget, event.deltaX, event.deltaY);
 }
 
+// Browsers can leave a partially visible tab stop clipped. Keep its ring
+// clear of the 16px edge fades without moving the surrounding page.
+function revealFocusedControl({ currentTarget: strip, target }: FocusEvent<HTMLElement>) {
+  if (!strip.contains(target) || !target.matches(":focus-visible")) return;
+  const limit = strip.scrollWidth - strip.clientWidth;
+  if (limit <= 1) return;
+  const bounds = strip.getBoundingClientRect();
+  const item = target.getBoundingClientRect();
+  const edge = Math.max(0, Math.min(16, (bounds.width - item.width) / 2));
+  if (item.left < bounds.left + edge) {
+    strip.scrollLeft = Math.max(0, strip.scrollLeft + item.left - bounds.left - edge);
+  } else if (item.right > bounds.right - edge) {
+    strip.scrollLeft = Math.min(limit, strip.scrollLeft + item.right - bounds.right + edge);
+  }
+}
+
 /** Tracks left/right horizontal overflow edges for edge-fade masks on a scrollable strip. */
 export function useHorizontalScrollEdges() {
   const [scroller, setScroller] = useState<HTMLElement | null>(null);
@@ -92,6 +115,7 @@ export function useHorizontalScrollEdges() {
     edges,
     measure,
     fadeClassName: horizontalScrollFadeClassName(edges),
+    onFocusCapture: revealFocusedControl,
     onWheel: handleHorizontalWheel,
   };
 }

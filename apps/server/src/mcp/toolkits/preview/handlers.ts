@@ -175,7 +175,7 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
     readonly updateCurrentTab?: false;
   },
 ): Effect.fn.Return<
-  { result: A; url?: string; targetTabId?: PreviewTabId | undefined },
+  { result: A; url?: string; notice?: string; targetTabId?: PreviewTabId | undefined },
   import("@t3tools/contracts").PreviewAutomationError | OrchestratorMcpFailure,
   | McpInvocationContext.McpInvocationContext
   | ThreadManagementService.ThreadManagementService
@@ -204,7 +204,12 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
   yield* qa.touch(scope);
   const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
   let targetTabId = tabId;
+  const reload: { notice?: string } = {};
   const rawResult = yield* broker.invoke<A>({
+    onReload: () => {
+      reload.notice =
+        "Page reloaded after restart. Scroll, form text and in-memory logins were lost.";
+    },
     onTargetTab: (resolvedTabId) => {
       targetTabId = resolvedTabId;
     },
@@ -221,20 +226,27 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
       ? (sanitizeRestrictedStatus(rawResult) as A)
       : rawResult;
   if (operation === "snapshot" && typeof result === "object" && result !== null) {
-    return { result: { ...result, ...(targetTabId === undefined ? {} : { tabId: targetTabId }) } };
+    return {
+      result: {
+        ...result,
+        ...reload,
+        ...(targetTabId === undefined ? {} : { tabId: targetTabId }),
+      },
+    };
   }
   // status, open, navigate, and dialog already return PreviewAutomationStatus (including url).
   if (["status", "open", "navigate", "dialog"].includes(operation)) {
-    return { result };
+    return { result, ...reload };
   }
   const statusTabId =
     (operation !== "evaluate" && typeof result === "object" && result !== null
       ? (result as { tabId?: PreviewTabId }).tabId
       : undefined) ?? targetTabId;
-  if (options?.skipStatusUrl) return { result, targetTabId: tabId ?? statusTabId };
+  if (options?.skipStatusUrl) return { result, ...reload, targetTabId: tabId ?? statusTabId };
   const { url } = yield* readPage(scope, restrictedCaller, statusTabId);
   return {
     result,
+    ...reload,
     ...(url === undefined ? {} : { url }),
   };
 });
@@ -253,8 +265,9 @@ const invokeTargeted = <A extends object>(
 ) => {
   const { tabId, ...operationInput } = input;
   return invoke<A>(operation, operationInput, timeoutMs, tabId, options).pipe(
-    Effect.map(({ result, url }) => ({
+    Effect.map(({ result, url, notice }) => ({
       ...result,
+      ...(notice ? { notice } : {}),
       ...(url === undefined ? {} : { url }),
     })),
   );
@@ -422,8 +435,9 @@ const handlers = {
   }),
   preview_evaluate: McpToolAccess.actsAsCaller(({ tabId, ...input }, caller) =>
     invoke<unknown>("evaluate", input, undefined, tabId, { caller }).pipe(
-      Effect.map(({ result, url }) => ({
+      Effect.map(({ result, url, notice }) => ({
         value: result ?? null,
+        ...(notice ? { notice } : {}),
         ...(url === undefined ? {} : { url }),
       })),
     ),
@@ -550,7 +564,11 @@ const previewActWithPageChange = (
       const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
       const access = yield* resolvePreviewAccess(scope, caller);
       // A popup or concurrent call can change the current tab before the snapshot.
-      const { result, targetTabId: target } = yield* runPreviewAct(payload, {
+      const {
+        result,
+        notice,
+        targetTabId: target,
+      } = yield* runPreviewAct(payload, {
         caller,
         access,
       }).pipe(
@@ -591,7 +609,7 @@ const previewActWithPageChange = (
           ),
         ),
       );
-      return page === undefined ? { ...result } : { ...result, page };
+      return { ...result, ...(notice ? { notice } : {}), ...(page === undefined ? {} : { page }) };
     }),
   );
 

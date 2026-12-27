@@ -30,6 +30,8 @@ import {
   type VcsStatusResult,
 } from "@t3tools/contracts";
 
+import * as Settings from "../serverSettings.ts";
+import { keptWorktreePath } from "./keptWorktreePath.ts";
 import * as GitActionRuns from "./GitActionRuns.ts";
 import * as GitManager from "./GitManager.ts";
 import * as WarmWorktreePool from "../project/WarmWorktreePool.ts";
@@ -119,9 +121,15 @@ export class GitWorkflowService extends Context.Service<
       input: VcsRemoveWorktreeInput,
       options?: { readonly abandon?: boolean },
     ) => Effect.Effect<void, GitCommandError>;
-    readonly countLooseCommits: (input: {
-      readonly cwd: string;
-    }) => Effect.Effect<number, GitCommandError>;
+    readonly worktreeLosses: (input: { readonly cwd: string }) => Effect.Effect<
+      {
+        looseCommits: number;
+        ignoredEntries?: string[];
+        moreIgnored?: boolean;
+        keptPath?: string;
+      },
+      GitCommandError
+    >;
     readonly pruneWorktrees: GitVcsDriver.GitVcsDriver["Service"]["pruneWorktrees"];
     readonly deleteLocalBranch: (
       input: GitVcsDriver.GitDeleteLocalBranchInput,
@@ -191,6 +199,25 @@ export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const warm = yield* Effect.serviceOption(WarmWorktreePool.WarmWorktreePool);
+
+  const settings = yield* Settings.ServerSettingsService;
+  const keptPath = Effect.fn("GitWorkflowService.keptPath")(function* (cwd: string) {
+    const current = yield* settings.getSettings.pipe(
+      Effect.mapError(
+        (cause) =>
+          new GitCommandError({
+            operation: "GitWorkflowService.keptPath",
+            command: "git worktree remove",
+            cwd,
+            detail: "Could not check which files to keep.",
+            cause,
+          }),
+      ),
+    );
+    return yield* keptWorktreePath(cwd, current.storageCleanup.keptPaths).pipe(
+      Effect.provideService(Path.Path, path),
+    );
+  });
 
   const actionRuns = yield* GitActionRuns.make;
 
@@ -457,6 +484,15 @@ export const make = Effect.gen(function* () {
           withCheckoutLease(
             path.resolve(input.cwd, input.path),
             Effect.gen(function* () {
+              // A checkout given up while it was being made holds only copies.
+              if (!options?.abandon && (yield* keptPath(path.resolve(input.cwd, input.path)))) {
+                return yield* new GitCommandError({
+                  operation: "GitWorkflowService.removeWorktree",
+                  command: "git worktree remove",
+                  cwd: input.cwd,
+                  detail: "This worktree contains a kept file. Check Settings → Storage.",
+                });
+              }
               // Git checks for edits on an ordinary removal, but only the app
               // knows whether another chat has started using the checkout.
               if (!options?.abandon && Option.isSome(warm)) {
@@ -473,15 +509,52 @@ export const make = Effect.gen(function* () {
                     detail: "A chat or a running task still uses this worktree.",
                   });
               }
-              yield* git.removeWorktree(input);
+              yield* git.removeWorktree({ ...input, path: path.resolve(input.cwd, input.path) });
             }),
           ),
         ),
       ),
-    countLooseCommits: (input) =>
-      ensureGitCommand("GitWorkflowService.countLooseCommits", input.cwd).pipe(
-        Effect.andThen(git.countLooseCommits(input)),
-      ),
+    worktreeLosses: Effect.fn("GitWorkflowService.worktreeLosses")(function* (input) {
+      yield* ensureGitCommand("GitWorkflowService.worktreeLosses", input.cwd);
+      const [looseCommits, ignored, kept] = yield* Effect.all(
+        [
+          git.countLooseCommits(input).pipe(Effect.orElseSucceed(() => 0)),
+          git
+            .execute({
+              operation: "GitWorkflowService.ignoredFiles",
+              cwd: input.cwd,
+              args: [
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+                "-z",
+              ],
+              maxOutputBytes: 256 * 1024,
+            })
+            .pipe(Effect.orElseSucceed(() => null)),
+          keptPath(input.cwd),
+        ],
+        { concurrency: "unbounded" },
+      );
+      // Installed packages come back by themselves. Files such as .env don't, so they go first.
+      const entries = ignored?.stdout
+        .split("\0")
+        .slice(0, -1)
+        .filter((entry) => !/(^|\/)node_modules\/$/.test(entry))
+        .sort((a, b) => Number(a.endsWith("/")) - Number(b.endsWith("/")));
+      return {
+        looseCommits,
+        ...(entries
+          ? {
+              ignoredEntries: entries.slice(0, 8),
+              moreIgnored: ignored?.stdoutTruncated === true || entries.length > 8,
+            }
+          : {}),
+        ...(kept ? { keptPath: kept } : {}),
+      };
+    }),
     pruneWorktrees: (input) =>
       ensureGitCommand("GitWorkflowService.pruneWorktrees", input.cwd).pipe(
         Effect.andThen(git.pruneWorktrees(input)),

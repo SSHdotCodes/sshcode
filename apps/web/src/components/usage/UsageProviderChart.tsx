@@ -11,7 +11,7 @@ import {
   formatUsd,
 } from "@t3tools/shared/usageFormat";
 import { cn } from "~/lib/utils";
-import { UsageDitherAreas } from "./UsageDither";
+import { UsageDitherBars } from "./UsageDither";
 import { PROVIDER_ORDER, PROVIDER_PRESENTATION } from "./usageProviders";
 import { observeResize } from "~/lib/observeResize";
 
@@ -19,10 +19,14 @@ const VIEW_WIDTH = 960;
 const VIEW_HEIGHT = 260;
 const TICK_COUNT = 4;
 const PLOT_TOP = 8;
+/** The top gridline's height as a share of the plot. */
+const PLOT_SHARE = (VIEW_HEIGHT - PLOT_TOP) / VIEW_HEIGHT;
+/** Up to this many bars each have their own label; more name the first, middle and last. */
+const LABEL_EACH = 8;
 const NONE_LOADING: ReadonlySet<UsageProviderKind> = new Set();
 
 export type UsageChartMetric = "tokens" | "cost";
-/** "provider" is one line per provider. "total" is their sum. */
+/** "provider" stacks the providers, so a day stands as high as all of them. "total" is one color. */
 export type UsageChartSeries = "provider" | "total";
 
 interface UsageProviderChartProps {
@@ -40,18 +44,13 @@ interface UsageProviderChartProps {
   readonly timeZone: string;
 }
 
-/** One day's per-provider values, shared by the paths and the hover readout. */
+/** One day's per-provider values, shared by the bars and the hover readout. */
 export interface DayColumn {
   readonly bands: readonly {
     readonly provider: UsageProviderKind;
     readonly value: number;
   }[];
   readonly total: number;
-}
-
-interface Point {
-  readonly x: number;
-  readonly y: number;
 }
 
 function valueFor(
@@ -89,88 +88,6 @@ export function shownPeriodTotal(
 ): number {
   const shown = new Set(providers);
   return column.bands.reduce((sum, band) => (shown.has(band.provider) ? sum + band.value : sum), 0);
-}
-
-/** Shape-preserving cubic tangents that cannot overshoot spiky usage data. */
-function monotoneTangents(points: readonly Point[]): readonly number[] {
-  const count = points.length;
-  if (count < 2) return [0];
-
-  const slopes: number[] = [];
-  for (let index = 0; index < count - 1; index += 1) {
-    const dx = (points[index + 1]?.x ?? 0) - (points[index]?.x ?? 0);
-    const dy = (points[index + 1]?.y ?? 0) - (points[index]?.y ?? 0);
-    slopes.push(dx === 0 ? 0 : dy / dx);
-  }
-
-  const tangents: number[] = Array.from({ length: count }, () => 0);
-  tangents[0] = slopes[0] ?? 0;
-  tangents[count - 1] = slopes[count - 2] ?? 0;
-  for (let index = 1; index < count - 1; index += 1) {
-    const previous = slopes[index - 1] ?? 0;
-    const next = slopes[index] ?? 0;
-    tangents[index] = previous * next <= 0 ? 0 : (previous + next) / 2;
-  }
-
-  for (let index = 0; index < count - 1; index += 1) {
-    const slope = slopes[index] ?? 0;
-    if (slope === 0) {
-      tangents[index] = 0;
-      tangents[index + 1] = 0;
-      continue;
-    }
-    const a = (tangents[index] ?? 0) / slope;
-    const b = (tangents[index + 1] ?? 0) / slope;
-    const magnitude = a * a + b * b;
-    if (magnitude > 9) {
-      const scale = 3 / Math.sqrt(magnitude);
-      tangents[index] = scale * a * slope;
-      tangents[index + 1] = scale * b * slope;
-    }
-  }
-
-  return tangents;
-}
-
-interface CurveSegment {
-  readonly from: Point;
-  readonly c1: Point;
-  readonly c2: Point;
-  readonly to: Point;
-}
-
-function smoothCurve(points: readonly Point[]): readonly CurveSegment[] {
-  if (points.length < 2) return [];
-  const tangents = monotoneTangents(points);
-  const segments: CurveSegment[] = [];
-
-  for (let index = 0; index < points.length - 1; index += 1) {
-    const from = points[index];
-    const to = points[index + 1];
-    if (from === undefined || to === undefined) continue;
-    const dx = to.x - from.x;
-    segments.push({
-      from,
-      c1: { x: from.x + dx / 3, y: from.y + ((tangents[index] ?? 0) * dx) / 3 },
-      c2: { x: to.x - dx / 3, y: to.y - ((tangents[index + 1] ?? 0) * dx) / 3 },
-      to,
-    });
-  }
-  return segments;
-}
-
-function curvePath(segments: readonly CurveSegment[]): string {
-  const first = segments[0];
-  if (first === undefined) return "";
-  let path = `M${first.from.x.toFixed(2)},${first.from.y.toFixed(2)}`;
-  for (const segment of segments) {
-    path += ` C${segment.c1.x.toFixed(2)},${segment.c1.y.toFixed(2)} ${segment.c2.x.toFixed(2)},${segment.c2.y.toFixed(2)} ${segment.to.x.toFixed(2)},${segment.to.y.toFixed(2)}`;
-  }
-  return path;
-}
-
-function areaPath(line: string) {
-  return line === "" ? "" : `${line} L${VIEW_WIDTH},${VIEW_HEIGHT} L0,${VIEW_HEIGHT} Z`;
 }
 
 /**
@@ -214,84 +131,41 @@ export function axisTickLabels(
 const PLACEHOLDER_TICKS = Array.from({ length: TICK_COUNT + 1 }, (_, index) => index);
 
 /**
- * Provider lines scale to the largest single series, because each one measures
- * from zero. The total line scales to the summed peak so it stays inside the
- * plot. With nothing to show yet while providers load, unlabeled placeholder
- * gridlines hold their usual spacing so nothing shifts on arrival.
+ * Scales to the highest sum of the providers on screen. With nothing to show yet
+ * while providers load, unlabeled placeholder gridlines hold their usual spacing
+ * so nothing shifts on arrival.
  */
 export function chartScale(
   columns: readonly DayColumn[],
   loadingProviders: ReadonlySet<UsageProviderKind>,
-  series: UsageChartSeries = "provider",
   providers?: readonly UsageProviderKind[],
 ) {
-  const peak =
-    series === "total"
-      ? columns.reduce(
-          (max, column) =>
-            Math.max(
-              max,
-              providers === undefined ? column.total : shownPeriodTotal(column, providers),
-            ),
-          0,
-        )
-      : columns.reduce(
-          (max, column) => column.bands.reduce((inner, band) => Math.max(inner, band.value), max),
-          0,
-        );
+  const peak = columns.reduce(
+    (max, column) =>
+      Math.max(max, providers === undefined ? column.total : shownPeriodTotal(column, providers)),
+    0,
+  );
   return peak === 0 && loadingProviders.size > 0
     ? { max: TICK_COUNT, ticks: PLACEHOLDER_TICKS, labeled: false }
     : { ...niceScale(peak, TICK_COUNT), labeled: true };
 }
 
-// Leave room above the top gridline so the constant-width stroke is not
-// clipped when a series reaches the peak.
+// Leaves room above the top gridline for half of its label.
 function valueToY(value: number, max: number) {
   return max === 0 ? VIEW_HEIGHT : VIEW_HEIGHT - (value / max) * (VIEW_HEIGHT - PLOT_TOP);
 }
 
-interface ChartPath {
+interface ChartSeries {
   readonly key: string;
   readonly loading: boolean;
-  readonly total: number;
-  readonly line: string;
-  readonly area: string;
-  readonly stroke: string;
-  /** The combined series uses the foreground colour, not a provider colour. */
-  readonly foreground: boolean;
+  readonly color: string;
   readonly values: readonly number[];
 }
 
-function chartPath(
-  key: string,
-  values: readonly number[],
-  stepX: number,
-  max: number,
-  loading: boolean,
-  stroke: string,
-  foreground: boolean,
-): ChartPath {
-  const line = curvePath(
-    smoothCurve(
-      values.map((value, periodIndex) => ({
-        x: periodIndex * stepX,
-        y: valueToY(value, max),
-      })),
-    ),
-  );
-  return {
-    key,
-    loading,
-    total: values.reduce((sum, value) => sum + value, 0),
-    line,
-    area: areaPath(line),
-    stroke,
-    foreground,
-    values,
-  };
-}
-
-/** Paths for the series on screen. Provider lines are painted heaviest first. */
+/**
+ * The blocks of each period's bar, from the baseline up. The provider with the most stands at
+ * the bottom, where its blocks are easiest to compare.
+ */
 export function buildChart(
   periods: readonly string[],
   byPeriod: ReadonlyMap<string, DailyTotals | HourlyTotals>,
@@ -299,45 +173,33 @@ export function buildChart(
   providers: readonly UsageProviderKind[],
   loadingProviders: ReadonlySet<UsageProviderKind>,
   series: UsageChartSeries = "provider",
-) {
+): {
+  readonly columns: readonly DayColumn[];
+  readonly scale: ReturnType<typeof chartScale>;
+  readonly blocks: readonly ChartSeries[];
+} {
   const columns = buildPeriodColumns(periods, byPeriod, metric);
-  const scale = chartScale(columns, loadingProviders, series, providers);
-  const stepX = periods.length < 2 ? 0 : VIEW_WIDTH / (periods.length - 1);
-
+  const scale = chartScale(columns, loadingProviders, providers);
   if (series === "total") {
-    return {
-      columns,
-      scale,
-      stepX,
-      paths: [
-        chartPath(
-          "total",
-          columns.map((column) => shownPeriodTotal(column, providers)),
-          stepX,
-          scale.max,
-          providers.some((provider) => loadingProviders.has(provider)),
-          "currentColor",
-          true,
-        ),
-      ],
+    const total: ChartSeries = {
+      key: "total",
+      loading: providers.some((provider) => loadingProviders.has(provider)),
+      color: "var(--foreground)",
+      values: columns.map((column) => shownPeriodTotal(column, providers)),
     };
+    return { columns, scale, blocks: [total] };
   }
-
-  const paths = providers.map((provider) => {
+  const blocks = providers.map((provider): ChartSeries => {
     const slot = PROVIDER_ORDER.indexOf(provider);
-    return chartPath(
-      provider,
-      columns.map((column) => column.bands[slot]?.value ?? 0),
-      stepX,
-      scale.max,
-      loadingProviders.has(provider),
-      PROVIDER_PRESENTATION[provider].color,
-      false,
-    );
+    return {
+      key: provider,
+      loading: loadingProviders.has(provider),
+      color: PROVIDER_PRESENTATION[provider].color,
+      values: columns.map((column) => column.bands[slot]?.value ?? 0),
+    };
   });
-
-  // Paint the heavier series first so the lighter one is not buried.
-  return { columns, scale, stepX, paths: paths.toSorted((a, b) => b.total - a.total) };
+  const sum = (entry: ChartSeries) => entry.values.reduce((total, value) => total + value, 0);
+  return { columns, scale, blocks: blocks.toSorted((a, b) => sum(b) - sum(a)) };
 }
 
 export function UsageProviderChart({
@@ -366,26 +228,22 @@ export function UsageProviderChart({
   const tooltipRef = useRef<HTMLDivElement | null>(null);
   const hoverPositionRef = useRef<{ x: number; y: number } | null>(null);
 
-  const { columns, scale, paths, stepX } = useMemo(
+  const { columns, scale, blocks } = useMemo(
     () => buildChart(periods, byPeriod, metric, providers, loadingProviders, series),
     [byPeriod, loadingProviders, metric, periods, providers, series],
   );
   const toY = (value: number) => valueToY(value, scale.max);
   const wipeKey = `${metric}:${series}:${resolution}:${periods.length}`;
-  // Each series is its own mosaic-dithered area, heaviest at the back: the tiles are the
-  // fill and their bright top row is the line.
-  const ditherAreas = useMemo(
+  const bars = useMemo(
     () =>
-      periods.length < 2 || scale.max === 0
+      scale.max === 0
         ? []
-        : paths
-            .filter((path) => path.area !== "")
-            .map((path) => ({
-              path: path.area,
-              color: path.foreground ? "var(--foreground)" : path.stroke,
-              faded: path.loading,
-            })),
-    [paths, periods.length, scale.max],
+        : blocks.map((block) => ({
+            shares: block.values.map((value) => (value / scale.max) * PLOT_SHARE),
+            color: block.color,
+            faded: block.loading,
+          })),
+    [blocks, scale.max],
   );
   const format = metric === "tokens" ? formatTokens : formatUsd;
 
@@ -434,10 +292,10 @@ export function UsageProviderChart({
       const localX = Math.min(bounds.width, Math.max(0, event.clientX - bounds.left));
       const localY = Math.min(bounds.height, Math.max(0, event.clientY - bounds.top));
       const fraction = localX / bounds.width;
-      const index = Math.round(fraction * (periods.length - 1));
+      const index = Math.floor(fraction * periods.length);
       hoverPositionRef.current = { x: localX, y: localY };
       positionTooltip();
-      setHoverIndex(Math.min(periods.length - 1, Math.max(0, index)));
+      setHoverIndex(Math.min(periods.length - 1, index));
     },
     [periods.length, positionTooltip],
   );
@@ -488,12 +346,7 @@ export function UsageProviderChart({
                 : "No usage in this range"}
             </p>
           ) : null}
-          <UsageDitherAreas
-            areas={ditherAreas}
-            viewWidth={VIEW_WIDTH}
-            viewHeight={VIEW_HEIGHT}
-            revealKey={wipeKey}
-          />
+          <UsageDitherBars series={bars} revealKey={wipeKey} />
           <svg
             className="absolute inset-0 h-full w-full"
             viewBox={`0 0 ${VIEW_WIDTH} ${VIEW_HEIGHT}`}
@@ -518,16 +371,14 @@ export function UsageProviderChart({
               );
             })}
 
-            {hoverIndex === null ? null : (
-              <line
-                x1={hoverIndex * stepX}
-                x2={hoverIndex * stepX}
-                y1={PLOT_TOP}
-                y2={VIEW_HEIGHT}
-                stroke="currentColor"
-                strokeWidth={1}
-                className="text-muted-foreground"
-                vectorEffect="non-scaling-stroke"
+            {hoverIndex === null || hoveredPeriod === undefined ? null : (
+              <rect
+                x={(hoverIndex / periods.length) * VIEW_WIDTH}
+                width={VIEW_WIDTH / periods.length}
+                y={PLOT_TOP}
+                height={VIEW_HEIGHT - PLOT_TOP}
+                fill="currentColor"
+                className="text-foreground/8"
               />
             )}
           </svg>
@@ -606,18 +457,20 @@ export function UsageProviderChart({
         </div>
       </div>
 
-      <div className="flex justify-between pl-16 text-3xs text-muted-foreground uppercase">
-        <span>{periods[0] === undefined ? "" : formatPeriod(periods[0])}</span>
-        <span>
-          {periods[Math.floor(periods.length / 2)] === undefined
-            ? ""
-            : formatPeriod(periods[Math.floor(periods.length / 2)] ?? "")}
-        </span>
-        <span>
-          {periods[periods.length - 1] === undefined
-            ? ""
-            : formatPeriod(periods[periods.length - 1] ?? "")}
-        </span>
+      <div className="flex pl-16 text-3xs text-muted-foreground uppercase">
+        {periods.length <= LABEL_EACH ? (
+          periods.map((period) => (
+            <span key={period} className="min-w-0 flex-1 truncate text-center">
+              {formatPeriod(period)}
+            </span>
+          ))
+        ) : (
+          <div className="flex min-w-0 flex-1 justify-between">
+            {[0, Math.floor(periods.length / 2), periods.length - 1].map((index) => (
+              <span key={index}>{formatPeriod(periods[index]!)}</span>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

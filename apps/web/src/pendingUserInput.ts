@@ -13,13 +13,20 @@ export {
 export function projectPendingUserInputAnswer(
   answer: unknown,
   threadContexts: ReadonlyArray<ThreadContextRecord>,
+  options: UserInputQuestion["options"] = [],
 ) {
-  if (typeof answer !== "string" || threadContexts.length === 0) return answer;
+  if (threadContexts.length === 0) return answer;
+  // resolvePendingUserInputAnswer puts any typed addition after the option IDs.
+  const text: unknown = Array.isArray(answer) ? answer.at(-1) : answer;
+  if (typeof text !== "string" || options.some((option) => (option.value ?? option.label) === text))
+    return answer;
   const recordsById = new Map(threadContexts.map((record) => [record.contextId, record]));
-  return replaceComposerContextReferences(answer, (reference) => {
+  const projected = replaceComposerContextReferences(text, (reference) => {
     const record = reference.kind === "thread" ? recordsById.get(reference.contextId) : undefined;
     return record ? formatThreadLink(record.threadId, reference.label) : reference.source;
   });
+  if (projected === text) return answer;
+  return Array.isArray(answer) ? [...answer.slice(0, -1), projected] : projected;
 }
 
 export interface PendingUserInputDraftAnswer {
@@ -123,6 +130,12 @@ export function setPendingUserInputCustomAnswer(
   };
 }
 
+/** The chat's chips point at records the question does not own. Only its words can be adopted. */
+export function questionDraftText(prompt: string): string {
+  const words = stripInlineContextReferences(prompt);
+  return words !== prompt && !words.trim() ? "" : words;
+}
+
 /** Adopt only on arrival; navigating to another question must not copy the previous answer. */
 export function initializePendingUserInputDraft(
   questions: ReadonlyArray<UserInputQuestion>,
@@ -132,10 +145,11 @@ export function initializePendingUserInputDraft(
 ): Record<string, PendingUserInputDraftAnswer> {
   if (drafts !== undefined) return drafts;
   const question = questions[Math.max(0, Math.min(questionIndex, questions.length - 1))];
-  return question && question.allowCustomAnswer !== false && prompt.length > 0
+  const text = questionDraftText(prompt);
+  return question && question.allowCustomAnswer !== false && text.length > 0
     ? {
         [question.id]: {
-          ...setPendingUserInputCustomAnswer(undefined, prompt, question),
+          ...setPendingUserInputCustomAnswer(undefined, text, question),
           ...(question.initialAnswer !== undefined ? { keepComposerEditor: true } : {}),
         },
       }
@@ -187,7 +201,11 @@ export function holdsText(prompt: string, text: string): boolean {
 }
 
 /** Answers carry text; retain chips and their normal-draft payloads for a later message. */
-export function promptAfterPendingUserInputSubmit(prompt: string, submitted: string): string {
+export function promptAfterPendingUserInputSubmit(
+  prompt: string,
+  submitted: string,
+  draftThreads: ReadonlyArray<ThreadContextRecord> = [],
+): string {
   // Compared by words: a code comment added while the answer was on its way is one more chip.
   if (
     stripInlineContextReferences(prompt).trim() !== stripInlineContextReferences(submitted).trim()
@@ -195,6 +213,14 @@ export function promptAfterPendingUserInputSubmit(prompt: string, submitted: str
     return prompt;
   const chips = splitPromptIntoComposerSegments(prompt)
     .filter((segment) => segment.type !== "text" && segment.type !== "github-link")
+    // A chat mentioned in the answer belongs to the question's own draft. Only
+    // keep a mention here if the chat draft itself holds the matching record.
+    .filter(
+      (segment) =>
+        segment.type !== "context-reference" ||
+        segment.kind !== "thread" ||
+        draftThreads.some((record) => record.contextId === segment.contextId),
+    )
     .map((segment) => segment.source);
   return chips.length > 0 ? `${chips.join(" ")} ` : "";
 }
@@ -212,6 +238,7 @@ export function togglePendingUserInputOptionSelection(
 
     return {
       ...(draft?.keepComposerEditor ? { keepComposerEditor: true } : {}),
+      ...(draft?.displacedAnswers ? { displacedAnswers: draft.displacedAnswers } : {}),
       customAnswer: draft?.customAnswer ?? "",
       ...(nextSelectedOptionValues.length > 0
         ? { selectedOptionValues: nextSelectedOptionValues }

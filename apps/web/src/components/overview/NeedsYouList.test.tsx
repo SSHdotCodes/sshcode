@@ -3,23 +3,32 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { EnvironmentId, RuntimeRequestId, ThreadId, type NeedsYouItem } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Cause from "effect/Cause";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { AsyncResult } from "effect/reactivity";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 
 const state = vi.hoisted(() => ({
+  hidden: false,
   connected: [] as ReadonlyArray<string>,
   shellsLoaded: false,
   answered: false,
   shells: [] as ReadonlyArray<EnvironmentThreadShell>,
   configs: new Map<string, unknown>(),
   navigate: vi.fn(),
+  notify: vi.fn(),
+  reply: vi.fn(),
   items: undefined as ReadonlyArray<NeedsYouItem> | undefined,
   sent: [] as Array<string>,
   refreshes: 0,
 }));
 
+vi.mock("../../hooks/usePrivacyMode", async (original) => ({
+  ...(await original<typeof import("../../hooks/usePrivacyMode")>()),
+  usePrivacyMode: () => state.hidden,
+}));
+vi.mock("../ui/toast", () => ({ toastManager: { add: state.notify } }));
 vi.mock("@effect/atom-react", async (original) => ({
   ...(await original<typeof import("@effect/atom-react")>()),
   useAtomValue: () => AsyncResult.initial(),
@@ -50,6 +59,10 @@ vi.mock("../../state/query", async (original) => ({
     },
   }),
 }));
+vi.mock("../../state/session", async (original) => ({
+  ...(await original<typeof import("../../state/session")>()),
+  useEnvironmentScope: (id: string) => id !== "read-only",
+}));
 vi.mock("../../state/use-atom-command", () => ({
   useAtomCommand: () => async (command: { input: { action?: string } }) => {
     if (!command.input.action?.endsWith("-held")) return undefined;
@@ -60,7 +73,7 @@ vi.mock("../../state/use-atom-command", () => ({
 vi.mock("../../state/use-orchestration-command", () => ({
   useOrchestrationCommand: () => async (command: { input: { requestId?: string } }) => {
     state.sent.push(command.input.requestId ?? "");
-    return AsyncResult.success(undefined);
+    return state.reply() ?? AsyncResult.success(undefined);
   },
 }));
 vi.mock("../OutsideAgentPrompt", () => ({
@@ -140,6 +153,63 @@ const twoQuestions = () => ({
   sent: [],
 });
 
+it("explains an otherwise blank Overview when screen recording privacy hides requests", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  Object.assign(state, twoQuestions());
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const show = (hidden: boolean, workingCount = 0) => {
+    state.hidden = hidden;
+    return act(async () =>
+      root.render(
+        <NeedsYouList onRowsChange={() => {}} workingCount={workingCount} stuckRows={[]} />,
+      ),
+    );
+  };
+  try {
+    await show(true);
+    expect(host.textContent).toContain("Screen recording privacy");
+    expect(host.textContent).not.toContain("Chat one");
+    expect(host.querySelector("button")).toBeNull();
+    await show(true, 1);
+    expect(host.textContent).not.toContain("Screen recording privacy");
+    await show(false);
+    expect(host.textContent).toContain("Chat one");
+    expect(host.textContent).toContain("Yes");
+    expect(host.textContent).not.toContain("Screen recording privacy");
+  } finally {
+    state.hidden = false;
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("keeps the usage limit retry unavailable on a read-only computer", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const base = twoQuestions();
+  const computer = EnvironmentId.make("read-only");
+  const stopped = {
+    ...base.shells[0]!,
+    environmentId: computer,
+    runtime: { status: "failed", lastErrorClass: "usage_limit", activeRunId: null },
+    latestRun: { status: "failed", runId: "run", completedAt: new Date().toISOString() },
+  };
+  Object.assign(state, base, { connected: [computer], items: [], shells: [stopped] });
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<NeedsYouList onRowsChange={() => {}} stuckRows={[]} />));
+    const retry = [...host.querySelectorAll("button")].find((b) => b.textContent === "Try again")!;
+    expect(retry).toBeDefined();
+    expect(retry.disabled).toBe(true);
+    await act(async () => retry.click());
+    expect(state.sent).toEqual([]);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+
 it("answers only the clicked request when the click is a double click", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   Object.assign(state, twoQuestions());
@@ -163,6 +233,41 @@ it("answers only the clicked request when the click is a double click", async ()
   } finally {
     await act(async () => root.unmount());
     container.remove();
+  }
+});
+
+it("warns about a competing answer after the question disappears from Overview", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  Object.assign(state, twoQuestions());
+  let finish!: (value: unknown) => void;
+  state.reply.mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = resolve;
+    }),
+  );
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const show = () =>
+    act(async () => root.render(<NeedsYouList onRowsChange={() => {}} stuckRows={[]} />));
+  try {
+    await show();
+    await act(async () =>
+      [...container.querySelectorAll("button")].find((b) => b.textContent === "Yes")!.click(),
+    );
+    state.items = [];
+    await show();
+    expect(container.querySelectorAll("li")).toHaveLength(0);
+    await act(async () =>
+      finish(AsyncResult.failure(Cause.fail(new Error("This was already answered.")))),
+    );
+    expect(state.notify).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        title: "This was already answered.",
+        description: "Your answer wasn't sent.",
+      }),
+    );
+  } finally {
+    await act(async () => root.unmount());
   }
 });
 

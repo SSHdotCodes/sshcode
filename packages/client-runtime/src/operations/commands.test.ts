@@ -317,6 +317,7 @@ describe("V2 environment commands", () => {
         commandId: CommandId.make("rollback-thread-start"),
         threadId: v2ThreadId,
         turnCount: 0,
+        throughRunOrdinal: 3,
       }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
 
       expect(commands).toEqual([
@@ -326,6 +327,7 @@ describe("V2 environment commands", () => {
           threadId: v2ThreadId,
           scopeId,
           checkpointId,
+          throughRunOrdinal: 3,
         },
       ]);
     }).pipe(Effect.provide(layerTestCrypto)),
@@ -1333,6 +1335,13 @@ describe("V2 environment commands", () => {
           runId: RunId.make("run-3"),
           beforeRunId: RunId.make("run-4"),
         }).pipe(provide);
+        yield* reorderQueuedRun({
+          commandId: CommandId.make("front"),
+          threadId: v2ThreadId,
+          runId: RunId.make("run-4"),
+          beforeRunId: RunId.make("run-3"),
+          toFront: true,
+        }).pipe(provide);
         yield* promoteQueuedRun({
           commandId: CommandId.make("promote"),
           threadId: v2ThreadId,
@@ -1373,6 +1382,7 @@ describe("V2 environment commands", () => {
           { type: "thread.fork", sourcePoint: { type: "run", runId: "run-1" } },
           { type: "thread.merge_back", sourcePoint: { type: "run", runId: "run-2" } },
           { type: "queued-run.reorder", runId: "run-3", beforeRunId: "run-4" },
+          { type: "queued-run.reorder", runId: "run-4", beforeRunId: "run-3", toFront: true },
           {
             type: "queued-message.promote-to-steer",
             queuedRunId: "run-3",

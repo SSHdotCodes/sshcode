@@ -31,9 +31,15 @@ Run the tests and typecheck of each package you touched, from that package's dir
 cd apps/server && vp test run src/path/to/file.test.ts && vp run typecheck
 ```
 
-`scripts/suites.sh LOG` runs every package's typecheck and full suite (it takes a while; CI runs
-the same checks). Server changes ship with focused tests. Tests remove the temporary folders they
-create and never wait on sleeps; see [AGENTS.md](AGENTS.md#verifying).
+Server changes ship with focused tests. Tests remove the temporary folders they
+create and never wait on sleeps. See [AGENTS.md](AGENTS.md#verifying).
+
+For a full local pass over `packages/` and the four apps, run `scripts/suites.sh checks.log`
+and read `checks.log`. This requires Zsh at `/bin/zsh`, `jq`, `pnpm` and GNU `timeout`.
+[Install Chromium](docs/operations/development.md#checks) for the server browser tests.
+[CI](.github/workflows/ci.yml) runs the server tests on macOS and the other
+packages on Linux. For Linux desktop tests, install the C build tools,
+`pkg-config` and the libsecret development headers (`libsecret-1-dev` on Debian and Ubuntu).
 
 ## Code style
 

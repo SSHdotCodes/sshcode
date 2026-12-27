@@ -4,9 +4,13 @@ import { MorphIcon } from "~/components/MorphIcon";
 import { memo, type ReactElement, type ReactNode, type Ref } from "react";
 
 import type { ThreadPanelPresentation } from "../../rightPanelLayout";
+import { prepareOnHover } from "../../lib/prepareOnHover";
+import { prepareTerminal } from "../LazyThreadTerminalDrawer";
 import { PopoverCreateHandle, PopoverTrigger } from "../ui/popover";
 import { Toggle } from "../ui/toggle";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+
+const prepareTerminalOnHover = prepareOnHover(() => prepareTerminal());
 
 export interface PanelLayoutControlsProps {
   /** Leads the cluster: the thread's side chat, when its harness has one. */
@@ -101,6 +105,7 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
               className="shrink-0 [-webkit-app-region:no-drag]"
               pressed={terminalOpen}
               onPressedChange={onToggleTerminal}
+              {...prepareTerminalOnHover}
               aria-label="Toggle terminal drawer"
               variant="ghost"
               size="sm"

@@ -14,6 +14,7 @@ import {
   type ThreadFindStart,
   stepThreadFindIndex,
 } from "./threadFind";
+import type { readThreadFindSelection } from "./threadFindPosition";
 import { useSplitChatPane } from "./SplitChatPaneContext";
 import { subscribeThreadFindOpen } from "./threadFindActionBus";
 import { toastManager } from "../ui/toast";
@@ -57,6 +58,9 @@ export function useThreadFind({
         Partial<Pick<OrchestrationV2ThreadProjection, "updatedAt">>)
     | undefined;
 }) {
+  const findSelectionReaderRef = useRef<(() => ReturnType<typeof readThreadFindSelection>) | null>(
+    null,
+  );
   const findPositionReaderRef = useRef<ThreadFindPositionReader | null>(null);
   const lastContentRef = useRef(content);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -76,17 +80,19 @@ export function useThreadFind({
       });
       return;
     }
+    const selection = findSelectionReaderRef.current?.();
+    const query = selection?.query ?? (state.threadKey === threadKey ? state.query : "");
     const start =
-      state.threadKey === threadKey && state.query.trim()
-        ? findPositionReaderRef.current?.(state.query.trim())
-        : undefined;
+      selection?.start ??
+      (query.trim() ? findPositionReaderRef.current?.(query.trim()) : undefined);
     setState((previous) => {
       const current = previous.threadKey === threadKey ? previous : CLOSED_FIND;
       return {
         ...current,
         threadKey,
         focusRequestId: previous.focusRequestId + 1,
-        ...(current.query.trim()
+        query,
+        ...(query.trim()
           ? {
               start,
               offset: 0,
@@ -282,6 +288,7 @@ export function useThreadFind({
       // Keep folds open between keystrokes while the next result loads.
       findExpanded,
       findPositionReaderRef,
+      findSelectionReaderRef,
       findQuery,
       activeFindMatch: match,
       findNavigationId: navigationId,
@@ -362,7 +369,8 @@ function useServerResults(
     [skills],
   );
   const normalizedQuery = query.trim();
-  const debouncedQuery = useDebouncedValue(normalizedQuery, 100);
+  // A single letter would jump to its first match while the word is still being typed.
+  const debouncedQuery = useDebouncedValue(normalizedQuery, 100, normalizedQuery.length > 1);
   const environmentId = thread?.environmentId;
   const threadId = thread?.threadId;
   const atom = useMemo(

@@ -385,7 +385,7 @@ export function priceUsage(
   overrides?: RateTable,
 ): PricedUsage {
   const { model, reportedCostUsd } = record;
-  const override = overrides?.get(model.trim());
+  const override = record.provider === "hermes" ? undefined : overrides?.get(model.trim());
   const reported =
     override === undefined && reportedCostUsd !== null && Number.isFinite(reportedCostUsd)
       ? reportedCostUsd
@@ -396,6 +396,8 @@ export function priceUsage(
     categoryCostUsd: null,
     speedPremiumUsd: 0,
   });
+  // Hermes can use the same model via a local server, a subscription or a paid API.
+  if (record.provider === "hermes" && reported === null) return unsplit(0, "unpriced");
   const listed = override ?? lookupRate(table, record.rateModel ?? model);
   if (listed === null) {
     return reported === null ? unsplit(0, "unpriced") : unsplit(reported, "providerReported");
@@ -430,6 +432,7 @@ export function cacheSavingsUsd(
   record: PricedRecord,
   overrides?: RateTable,
 ): number {
+  if (record.provider === "hermes") return 0;
   const rate =
     overrides?.get(record.model.trim()) ?? lookupRate(table, record.rateModel ?? record.model);
   if (rate === null) return 0;

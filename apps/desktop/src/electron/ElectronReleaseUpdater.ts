@@ -62,6 +62,9 @@ export const makeWith = (updater: ReturnType<typeof createReleaseDmgUpdater>) =>
             isForceRunAfter,
             cause,
             reason: reason(cause),
+            ...(cause instanceof ReleaseUpdateError && cause.redownload
+              ? { redownload: true }
+              : {}),
           }),
       }),
     on: (eventName, listener) =>

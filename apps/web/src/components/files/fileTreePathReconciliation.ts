@@ -1,4 +1,4 @@
-import type { FileTreeBatchOperation } from "@pierre/trees";
+import type { FileTree, FileTreeBatchOperation } from "@pierre/trees";
 
 function pathDepth(path: string): number {
   return path.split("/").filter(Boolean).length;
@@ -29,4 +29,23 @@ export function buildFileTreePathUpdates(
   for (const path of addedPaths) updates.push({ type: "add", path });
 
   return updates;
+}
+
+export function updateFileTreePaths(
+  model: FileTree,
+  previous: readonly string[],
+  next: readonly string[],
+) {
+  const updates = buildFileTreePathUpdates(previous, next);
+  if (updates.length === 0) return;
+  // Pierre focuses the first match after a batch. Keep Enter on the row the user
+  // already reached while the rest of the search was still on its way.
+  const focused = model.isSearchOpen() ? model.getFocusedPath() : null;
+  model.batch(updates);
+  if (
+    focused &&
+    focused !== model.getFocusedPath() &&
+    model.getSearchMatchingPaths().includes(focused)
+  )
+    model.focusPath(focused);
 }

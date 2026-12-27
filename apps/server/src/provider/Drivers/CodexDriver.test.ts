@@ -373,6 +373,34 @@ it.layer(layerTest)("CodexDriver", (it) => {
     }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn), Effect.scoped),
   );
 
+  it.effect(
+    "opening a project keeps the missing Codex diagnosis instead of failing a skills scan",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const folder = yield* fs.makeTempDirectoryScoped();
+        const instance = yield* CodexDriver.create({
+          instanceId: ProviderInstanceId.make("missing-codex-skills"),
+          displayName: "Missing Codex",
+          enabled: true,
+          environment: [],
+          config: {
+            ...CodexDriver.defaultConfig(),
+            binaryPath: NodePath.join(folder, "codex"),
+            homePath: folder,
+          },
+        });
+        const checked = yield* instance.snapshot.refresh;
+        expect(checked.installed).toBe(false);
+        expect(checked.status).toBe("error");
+        expect(yield* instance.snapshotForCwd!(folder)).toMatchObject({
+          installed: false,
+          status: "error",
+          message: checked.message,
+        });
+      }).pipe(Effect.scoped),
+  );
+
   it.effect("stays manual-only when the configured executable does not exist", () =>
     Effect.gen(function* () {
       const instance = yield* CodexDriver.create({

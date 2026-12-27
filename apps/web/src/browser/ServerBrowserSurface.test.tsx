@@ -106,6 +106,7 @@ const open = () =>
           addEventListener: () => undefined,
           removeEventListener: () => undefined,
           getContext: () => null,
+          focus: () => undefined,
           blur: () => undefined,
           value: "",
         }),
@@ -224,6 +225,110 @@ it("drops a file picker offered before the tab was hidden, which the server no l
   expect(asks()).toBe(false);
 });
 
+it("finds in the controlled page, ignores old replies and drops the search when control ends", async () => {
+  reachable = true;
+  await open();
+  for (let step = 0; step < 2; step++) await act(async () => vi.advanceTimersByTimeAsync(10));
+  const say = (message: object) =>
+    act(async () => {
+      sockets[0]!.dispatchEvent(
+        Object.assign(new Event("message"), { data: JSON.stringify(message) }),
+      );
+    });
+  const control = {
+    type: "control",
+    canOperate: true,
+    controller: "you",
+    generation: 1,
+    dialog: null,
+  };
+  await say(control);
+  const surface = renderer!.root.findByProps({ "data-server-browser-surface": "tab" });
+  const shortcut = () =>
+    act(async () => {
+      surface.props.onKeyDownCapture({
+        key: "f",
+        metaKey: true,
+        nativeEvent: {},
+        preventDefault() {},
+        stopPropagation() {},
+      });
+    });
+  await shortcut();
+  const field = () => renderer!.root.findByType("input");
+  await act(async () => field().props.onChange({ target: { value: "Lift" } }));
+  const submit = (shiftKey: boolean) =>
+    act(async () => {
+      field().props.onKeyDown({
+        key: "Enter",
+        shiftKey,
+        nativeEvent: {},
+        preventDefault() {},
+        stopPropagation() {},
+      });
+    });
+  await submit(false);
+  await submit(true);
+  const requests = sent.map((event) => JSON.parse(event)).filter((event) => event.type === "find");
+  expect(requests).toMatchObject([
+    { text: "Lift", backwards: false },
+    { text: "Lift", backwards: true },
+  ]);
+  await say({ type: "find", sequence: requests[1].sequence, found: false });
+  await say({ type: "find", sequence: requests[0].sequence, found: true });
+  expect(JSON.stringify(renderer?.toJSON())).toContain("No match");
+  await say({ ...control, generation: 2, controller: "agent" });
+  expect(renderer!.root.findAllByType("input")).toHaveLength(0);
+});
+
+it("closes Find when a page dialog or file picker opens so it is not trapped on screen", async () => {
+  reachable = true;
+  await open();
+  for (let step = 0; step < 2; step++) await act(async () => vi.advanceTimersByTimeAsync(10));
+  const say = (message: object) =>
+    act(async () => {
+      sockets[0]!.dispatchEvent(
+        Object.assign(new Event("message"), { data: JSON.stringify(message) }),
+      );
+    });
+  const control = {
+    type: "control",
+    canOperate: true,
+    controller: "you",
+    generation: 1,
+    dialog: null,
+  };
+  await say(control);
+  const surface = renderer!.root.findByProps({ "data-server-browser-surface": "tab" });
+  const openFind = () =>
+    act(async () => {
+      surface.props.onKeyDownCapture({
+        key: "f",
+        metaKey: true,
+        nativeEvent: {},
+        preventDefault() {},
+        stopPropagation() {},
+      });
+    });
+  const searchBars = () => renderer!.root.findAllByProps({ role: "search" });
+
+  await openFind();
+  expect(searchBars()).toHaveLength(1);
+  await say({
+    ...control,
+    dialog: { type: "alert", message: "Saved", defaultValue: "" },
+  });
+  expect(searchBars()).toHaveLength(0);
+
+  await say(control);
+  expect(searchBars()).toHaveLength(0);
+
+  await openFind();
+  expect(searchBars()).toHaveLength(1);
+  await say({ type: "fileChooser", id: "chooser", multiple: false, accept: "" });
+  expect(searchBars()).toHaveLength(0);
+});
+
 it("tells the page that a key is held, and lets go of it when the panel loses the keyboard", async () => {
   reachable = true;
   await act(async () => {
@@ -298,5 +403,18 @@ it("tells the page that a key is held, and lets go of it when the panel loses th
     ["down", "KeyB", false],
     ["up", "KeyB", false],
     ["up", "MetaLeft", false],
+  ]);
+
+  // A Chinese input method makes `，` of a comma; Chrome on macOS names it in the keypress.
+  await act(async () => {
+    const down = { ...event(",", "Comma", 188), preventDefault: vi.fn() };
+    page.props.onKeyDown(down);
+    if (down.preventDefault.mock.calls.length === 0)
+      page.props.onKeyPress(event("\uff0c", "Comma", 0xff0c));
+    page.props.onKeyUp(event(",", "Comma", 188));
+  });
+  expect(sent.splice(0).map((message) => JSON.parse(message))).toEqual([
+    expect.objectContaining({ action: "down", key: ",", code: "Comma", text: "\uff0c" }),
+    expect.objectContaining({ action: "up", key: ",", code: "Comma" }),
   ]);
 });

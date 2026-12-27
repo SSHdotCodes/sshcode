@@ -1,5 +1,5 @@
 import { privateNameNow, usePrivacyLabel } from "../../hooks/usePrivacyMode";
-import { lazyChunk } from "~/lib/lazyWithPreload";
+import { lazyWithPreload } from "~/lib/lazyWithPreload";
 import { useComposerMenuState } from "../chat/useComposerMenuState";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
@@ -17,7 +17,7 @@ import { type EnvironmentId, type ProjectIconOverride } from "@t3tools/contracts
 import { useLocation, useNavigate, useRouter } from "@tanstack/react-router";
 import * as Cause from "effect/Cause";
 import { InfoIcon, Trash2Icon } from "lucide-react";
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { settleRemovedProjectDrafts } from "../../lib/settleRemovedProjectDrafts";
 import { readLocalApi } from "../../localApi";
@@ -48,10 +48,9 @@ import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
 import { projectGroupTitleNeedsUpdate } from "./ProjectSettingsPanel.logic";
 import { useSettingsProjectGroups } from "./useSettingsProjectGroups";
 
-const ProjectIconPickerDialog = lazyChunk(() =>
-  import("./ProjectIconPickerDialog").then((module) => ({
-    default: module.ProjectIconPickerDialog,
-  })),
+const ProjectIconPickerDialog = lazyWithPreload(
+  () => import("./ProjectIconPickerDialog").then((module) => module.ProjectIconPickerDialog),
+  { dismiss: (props) => props.onOpenChange(false) },
 );
 
 function memberKey(member: { environmentId: string; id: string }): string {
@@ -615,15 +614,13 @@ function ProjectDetail({
         projectName={privateLabel("Project", group.projectKey, group.displayName)}
       />
       {iconPickerOpen && canEditGroup ? (
-        <Suspense fallback={null}>
-          <ProjectIconPickerDialog
-            current={projectIcon}
-            projectName={representative.title}
-            open
-            onOpenChange={setIconPickerOpen}
-            onSelect={(icon) => void setProjectIcon({ faviconPath: null, projectIcon: icon })}
-          />
-        </Suspense>
+        <ProjectIconPickerDialog
+          current={projectIcon}
+          projectName={representative.title}
+          open
+          onOpenChange={setIconPickerOpen}
+          onSelect={(icon) => void setProjectIcon({ faviconPath: null, projectIcon: icon })}
+        />
       ) : null}
     </>
   );

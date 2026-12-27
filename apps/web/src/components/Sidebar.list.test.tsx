@@ -127,7 +127,7 @@ vi.mock("../state/entities", async (original) => {
 });
 const PROJECTS = vi.hoisted(() => [] as unknown[]);
 const CONFIGS = vi.hoisted(() => new Map<string, unknown>());
-const PRESENTATIONS = vi.hoisted(() => new Map<string, unknown>());
+const PRESENTATIONS = vi.hoisted(() => new Map<string, { connection: { phase: string } }>());
 vi.mock("../state/environments", async (original) => {
   const environments = ["mac", "tower"].map((environmentId) => ({
     environmentId,
@@ -154,6 +154,7 @@ vi.mock("../state/server", async (original) => {
     threadSettlement: true,
     threadSnooze: true,
     threadPinning: true,
+    threadNotificationMute: true,
     threadPullRequests: true,
     threadPinReorder: true,
     threadActiveReorder: true,
@@ -272,8 +273,16 @@ vi.mock("./sidebar/SidebarQuickLinks", () => ({ SidebarQuickLinks: () => null })
 vi.mock("./sidebar/SidebarBotsGroup", () => ({ SidebarBotsGroup: () => null }));
 vi.mock("./sidebar/SidebarDayStrip", () => ({ SidebarDayStrip: () => null }));
 vi.mock("./sidebar/SidebarStatusDock", () => ({
-  SidebarStatusDock: (props: { needsYouCount: number; needsYouElsewhere: number }) => (
-    <output data-bell>{`${props.needsYouCount} here, ${props.needsYouElsewhere} elsewhere`}</output>
+  SidebarStatusDock: (props: {
+    needsYouCount: number;
+    needsYouElsewhere: number;
+    onToggleNeedsYou: () => void;
+  }) => (
+    <button
+      type="button"
+      data-bell
+      onClick={props.onToggleNeedsYou}
+    >{`${props.needsYouCount} here, ${props.needsYouElsewhere} elsewhere`}</button>
   ),
 }));
 vi.mock("./sidebar/TerminalSessionList", () => ({
@@ -469,6 +478,34 @@ it("shows the first saved chats without clipping them, then animates new arrival
   }
 });
 
+it("reports only the selected computer's search outage, using its current display name", async () => {
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+  const remote = PRESENTATIONS.get(TOWER)!;
+  remote.connection.phase = "offline";
+  const key = "t3code:sidebar:machine-filter:v1";
+  try {
+    world.set({ threads: [chat("one"), chat("two", { environmentId: TOWER })] });
+    localStorage.setItem(key, JSON.stringify(MAC));
+    await mount();
+    await search("orchard");
+    expect(container.textContent).toContain("No matching chats");
+    expect(container.textContent).not.toContain("isn't connected");
+    await act(async () => {
+      localStorage.setItem(key, JSON.stringify(TOWER));
+      window.dispatchEvent(new StorageEvent("storage", { key }));
+    });
+    expect(container.textContent).toContain("Couldn't search messages. Tower isn't connected.");
+    await act(async () => {
+      await persistClientSettingsPatch({ screenRecordingPrivacy: true });
+    });
+    expect(container.textContent).toContain("Couldn't search messages. Computer ");
+    expect(container.textContent).not.toContain("Tower isn't connected.");
+  } finally {
+    remote.connection.phase = "connected";
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+  }
+});
+
 it("finds a local folder's chats by the project name shown in the sidebar", async () => {
   const local = chat("one");
   const remote = chat("other", { environmentId: TOWER });
@@ -620,6 +657,48 @@ it("keeps the arrow keys' choice while found chats scroll under a resting pointe
   expect(chosen()).toBe(0);
 });
 
+it.each([
+  ["computer", "t3code:sidebar:machine-filter:v1", "mac", "all"],
+  ["tab", "t3code:sidebar-chat-tab:v1", "work", ""],
+])(
+  "ranks a better hit first when another window changes the %s filter during search",
+  async (_, key, first, all) => {
+    localStorage.setItem(key, JSON.stringify(first));
+    world.set({
+      threads: [
+        inTab(chat("one", { title: "Garden plans for spring" }), "Work"),
+        chat("two", { environmentId: TOWER, title: "Garden plans" }),
+      ],
+    });
+    await mount();
+    await search("garden plans");
+    expect(rows()).toEqual(["mac:one"]);
+    await act(async () => {
+      container
+        .querySelector('[role="option"]')!
+        .dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
+    });
+    // Another window changes the filter under a resting pointer.
+    const scrolledResultIds: string[] = [];
+    const scrollIntoView = vi
+      .spyOn(HTMLElement.prototype, "scrollIntoView")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.id.startsWith("sidebar-thread-search-result-")) scrolledResultIds.push(this.id);
+      });
+    try {
+      await act(async () => {
+        localStorage.setItem(key, JSON.stringify(all));
+        window.dispatchEvent(new StorageEvent("storage", { key }));
+      });
+      expect(rows()).toEqual(["tower:two", "mac:one"]);
+      // Only keyboard navigation or a new search scrolls; a filter change from another window must not.
+      expect(scrolledResultIds).toEqual([]);
+    } finally {
+      scrollIntoView.mockRestore();
+    }
+  },
+);
+
 it("keeps the way back when the picked computer has no chat to show", async () => {
   world.set({ threads: [chat("one"), chat("two", { environmentId: TOWER })] });
   localStorage.setItem("t3code:sidebar:machine-filter:v1", JSON.stringify("mac"));
@@ -714,6 +793,68 @@ it("deletes every chat it asked about, also one that left the list meanwhile", a
   ).toEqual(["one", "two"]);
 });
 
+it("copies selected chat IDs with names from both computers and respects hidden names at copy time", async () => {
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+  const writeText = vi.fn(async (_text: string) => {});
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  try {
+    const first = chat("first", { title: "Index\nnotes" });
+    const second = chat("second", { environmentId: TOWER, title: "Index notes" });
+    const menu = vi.fn(async (_items: readonly unknown[]) => "copy-chat-ids");
+    world.set({ threads: [first, second, chat("unselected")], menu });
+    await mount();
+    await click(rowOf(`${MAC}:first`), MOD);
+    await click(rowOf(`${TOWER}:second`), MOD);
+    await rightClick(`${MAC}:first`);
+    expect(menu.mock.calls[0]![0]).toContainEqual(
+      expect.objectContaining({ label: "Copy chat names and IDs (2)" }),
+    );
+    const lines = writeText.mock.calls[0]![0].split("\n");
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(/^Index notes .+ first$/);
+    expect(lines[1]).toMatch(/^Index notes .+ second$/);
+    expect(lines[0]!.replace("first", "second")).not.toBe(lines[1]);
+    expect(useThreadSelectionStore.getState().selectedThreadKeys.size).toBe(2);
+
+    let pick = (_action: string) => {};
+    menu.mockImplementationOnce(() => new Promise<string>((done) => (pick = done)));
+    await rightClick(`${MAC}:first`);
+    await act(async () => {
+      await persistClientSettingsPatch({ screenRecordingPrivacy: true });
+    });
+    await act(async () => pick("copy-chat-ids"));
+    expect(writeText).toHaveBeenCalledTimes(2);
+    expect(writeText.mock.calls[1]![0]).not.toContain("Index notes");
+    expect(writeText.mock.calls[1]![0]).toMatch(/Computer .* first\nChat .*Computer .* second$/);
+    expect(world.state.remove).not.toHaveBeenCalled();
+  } finally {
+    Reflect.deleteProperty(navigator, "clipboard");
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+  }
+});
+
+it.each([
+  ["settled", settled],
+  ["snoozed", { snoozedUntil: "2999-01-02T00:00:00.000Z" }],
+] as const)(
+  "brings the first %s chat into view only when the shelf is opened",
+  async (shelf, fields) => {
+    const threads = [chat("current"), chat("old", fields)];
+    world.set({ threads });
+    await mount();
+    const toggle = container.querySelector(`[data-testid="sidebar-${shelf}-shelf-toggle"]`)!;
+    const scroll = vi.mocked(HTMLElement.prototype.scrollIntoView);
+    scroll.mockClear();
+    await click(toggle);
+    expect(rows()).toContain("mac:old");
+    expect(scroll.mock.contexts).toEqual([rowOf("mac:old")]);
+    scroll.mockClear();
+    await update({ threads: [chat("new"), ...threads] });
+    await click(toggle);
+    expect(scroll).not.toHaveBeenCalled();
+  },
+);
+
 it("drags only the selected chats whose rows it draws", async () => {
   localStorage.setItem("t3code:sidebar:settled-expanded", "true");
   world.set({ threads: [chat("one"), chat("two"), chat("old", settled)] });
@@ -790,6 +931,19 @@ it("tells the bell of the chats a picked tab leaves out", async () => {
   expect(bell()).toBe("0 here, 2 elsewhere");
   await click([...container.querySelectorAll<HTMLElement>('[role="tab"]')][0]!);
   expect(bell()).toBe("2 here, 0 elsewhere");
+});
+
+it("opens every chat counted by the bell even with an unrelated search still in the sidebar", async () => {
+  world.set({ threads: [chat("calm"), asking("delivery", 40), asking("carton", 30)] });
+  await mount();
+  await search("Chat calm");
+  expect(rows()).toEqual(["mac:calm"]);
+  const bell = () => container.querySelector<HTMLButtonElement>("[data-bell]")!;
+  expect(bell().textContent).toBe("2 here, 0 elsewhere");
+  await click(bell());
+  expect(rows().toSorted()).toEqual(["mac:carton", "mac:delivery"]);
+  await click(bell());
+  expect(rows().toSorted()).toEqual(["mac:calm", "mac:carton", "mac:delivery"]);
 });
 
 it("leaves the list where it is when the pointer crosses its results", async () => {
@@ -1178,6 +1332,25 @@ it("keeps the rows still under the pointer in a tab picked while it was there", 
   expect(rows()).toEqual(["mac:c", "mac:a", "mac:b"]);
 });
 
+it("lets go of the order when the pointer is elsewhere and nothing said that it left", async () => {
+  const answered = (id: string, minute: number) =>
+    chat(id, { latestUserMessageAt: `2026-01-02T00:${minute}:00.000Z` });
+  const outside = document.body.appendChild(document.createElement("button"));
+  world.set({ threads: [answered("a", 40), answered("b", 30), answered("c", 20)] });
+  await mount();
+  await hover("pointerover");
+  // The row under the pointer goes away, so no pointerout comes.
+  await update({ threads: [answered("b", 30), answered("c", 50)] });
+  expect(rows()).toEqual(["mac:b", "mac:c"]);
+  await act(async () => {
+    outside.dispatchEvent(
+      Object.assign(new MouseEvent("pointerover", { bubbles: true }), { pointerType: "mouse" }),
+    );
+  });
+  expect(rows()).toEqual(["mac:c", "mac:b"]);
+  outside.remove();
+});
+
 it("opens the chat whose number was on screen, also when another chat got news meanwhile", async () => {
   const answered = (id: string, minute: number) =>
     chat(id, { latestUserMessageAt: `2026-01-02T00:${minute}:00.000Z` });
@@ -1375,6 +1548,20 @@ it("renames on a double click only the chat both clicks were on", async () => {
   await click(rowOf("mac:two"), { detail: 2 });
   await doubleClick(rowOf("mac:two"));
   expect(field()?.value).toBe("Chat two");
+});
+
+it("opens each chat of a row of quick clicks, but not the one a settled chat uncovers", async () => {
+  world.set({ threads: [chat("one"), chat("two"), chat("three")] });
+  await mount();
+  // A Mac counts quick clicks on across rows, so the second one arrives as a double click.
+  await click(rowOf("mac:one"), { detail: 1 });
+  await click(rowOf("mac:two"), { detail: 2 });
+  expect(world.state.params.threadId).toBe("two");
+  await click(rowOf("mac:three"), { detail: 3 });
+  expect(world.state.params.threadId).toBe("three");
+  await click(rowOf("mac:one").querySelector('[aria-label="Settle chat"]')!, { detail: 1 });
+  await click(rowOf("mac:two"), { detail: 2 });
+  expect(world.state.params.threadId).toBe("three");
 });
 
 it("stays on a chat refused before the row moves, and ignores a later shelf change", async () => {
@@ -1852,4 +2039,100 @@ it("keeps a woken snoozed chat visible past Show more instead of hiding it", asy
 
   await act(async () => vi.advanceTimersByTimeAsync(6_000));
   expect(rows()).toContain("mac:sleeper");
+});
+
+it.each([true, false])(
+  "sets notificationsMuted=%s on just the selected chats that need it",
+  async (mute) => {
+    const menu = vi.fn(async (_items: readonly unknown[]) =>
+      mute ? "mute-notifications" : "unmute-notifications",
+    );
+    const muted = { notificationsMuted: true } as const;
+    const target = mute ? {} : muted;
+    world.set({
+      threads: [
+        chat("same", target),
+        chat("same", { environmentId: TOWER, ...target }),
+        chat("other", mute ? muted : {}),
+        chat("outside", target),
+      ],
+      menu,
+    });
+    await mount();
+    for (const id of [MAC + ":same", TOWER + ":same", MAC + ":other"]) await click(rowOf(id), MOD);
+    await rightClick(MAC + ":same");
+    expect(menu.mock.calls[0]![0]).toContainEqual(
+      expect.objectContaining({
+        label: (mute ? "Mute" : "Unmute") + " notifications (2)",
+      }),
+    );
+    expect(world.state.command.mock.calls.map(([args]) => args)).toEqual(
+      [MAC, TOWER].map((environmentId) => ({
+        environmentId,
+        input: { threadId: "same", notificationsMuted: mute },
+      })),
+    );
+  },
+);
+
+it("leaves a failed mute selected and still mutes the next chat", async () => {
+  world.set({
+    threads: [chat("first"), chat("second")],
+    menu: vi.fn(async () => "mute-notifications"),
+  });
+  await mount();
+  await click(rowOf(MAC + ":first"), MOD);
+  await click(rowOf(MAC + ":second"), MOD);
+  world.state.command.mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("Busy"))));
+  await rightClick(MAC + ":first");
+  expect(world.state.command).toHaveBeenCalledTimes(2);
+  expect([...useThreadSelectionStore.getState().selectedThreadKeys]).toEqual([MAC + ":first"]);
+});
+
+it("marks only the unread replies seen when the selection menu opened", async () => {
+  const first = unread("first", 10);
+  const second = { ...unread("second", 20), environmentId: TOWER };
+  const seen = chat("seen");
+  let pick = (_id: string) => {};
+  const menu = vi.fn(
+    (_items: readonly unknown[]) =>
+      new Promise<string>((resolve) => {
+        pick = resolve;
+      }),
+  );
+  world.set({ threads: [first, second, seen], menu });
+  await mount();
+  for (const key of [MAC + ":first", TOWER + ":second", MAC + ":seen"])
+    await click(rowOf(key), MOD);
+  await rightClick(MAC + ":first");
+  expect(menu.mock.calls[0]![0]).toContainEqual(
+    expect.objectContaining({ label: "Mark read (2)" }),
+  );
+  expect(menu.mock.calls[0]![0]).toContainEqual(
+    expect.objectContaining({ label: "Mark unread (1)" }),
+  );
+  await update({ threads: [unread("first", 30), second, unread("seen", 40)] });
+  await act(async () => pick("mark-read"));
+  expect(world.state.command.mock.calls.map(([args]) => args)).toEqual([
+    { environmentId: MAC, input: { threadId: "first", visitedAt: first.latestRun!.completedAt } },
+    {
+      environmentId: TOWER,
+      input: { threadId: "second", visitedAt: second.latestRun!.completedAt },
+    },
+  ]);
+});
+
+it("marks one reply read from the row without opening its chat", async () => {
+  const first = unread("first", 10);
+  world.set({ threads: [first], menu: vi.fn(async () => "mark-read") });
+  await mount();
+  await rightClick(MAC + ":first");
+  expect(world.state.menu.mock.calls[0]![0]).toContainEqual(
+    expect.objectContaining({ label: "Mark read" }),
+  );
+  expect(world.state.command).toHaveBeenCalledWith({
+    environmentId: MAC,
+    input: { threadId: "first", visitedAt: first.latestRun!.completedAt },
+  });
+  expect(world.state.pathname).toBe("/");
 });

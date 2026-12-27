@@ -6,12 +6,14 @@ import {
   ExternalLink,
   MousePointerClick,
   PictureInPicture2,
+  X,
 } from "lucide-react";
 import {
   type FormEvent,
   type KeyboardEvent,
   type ReactNode,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -24,10 +26,12 @@ import { cn } from "~/lib/utils";
 interface Props {
   url: string;
   loading: boolean;
+  streamPending?: boolean;
   canGoBack: boolean;
   canGoForward: boolean;
   refreshDisabled: boolean;
   inputDisabled?: boolean | undefined;
+  blankTabId?: string | null;
   /** Bumping this value re-focuses and selects the URL input. */
   focusUrlNonce?: number | undefined;
   onBack: () => void;
@@ -70,11 +74,13 @@ const NOOP = () => {};
 export function PreviewChromeRow({
   url,
   loading,
+  streamPending = false,
   canGoBack,
   canGoForward,
   refreshDisabled,
   inputDisabled,
   focusUrlNonce,
+  blankTabId,
   onBack,
   onForward,
   onRefresh,
@@ -94,19 +100,39 @@ export function PreviewChromeRow({
   leadingActions,
 }: Props) {
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const [draft, setDraft] = useState(url);
+  const [draft, setDraft] = useState<string | null>(null);
   const [inputFocused, setInputFocused] = useState(false);
+  if (inputDisabled && draft !== null) setDraft(null);
+
+  useLayoutEffect(() => {
+    const input = inputRef.current;
+    if (!input || !blankTabId || inputDisabled) return;
+    // The launcher hands focus to its parent when removed. The add menu
+    // hands it back to its trigger. A slow open must leave a chat draft alone.
+    const doc = input.ownerDocument;
+    const active = doc.activeElement;
+    // A local tab can arrive before the menu has finished closing.
+    const triggerId = active?.closest('[role="menu"]')?.getAttribute("aria-labelledby");
+    const origin = triggerId ? doc.getElementById(triggerId) : active;
+    if (
+      origin?.matches("[data-right-panel-surface-content],[data-right-panel-new-tab]") &&
+      origin.closest("[data-preview-panel-mode]")?.contains(input)
+    )
+      input.focus({ preventScroll: true });
+  }, [blankTabId, inputDisabled]);
 
   useEffect(() => {
     if (focusUrlNonce == null) return;
     const node = inputRef.current;
     if (!node) return;
     node.focus();
+    node.select();
   }, [focusUrlNonce]);
 
   const submit = (event?: FormEvent | KeyboardEvent) => {
     event?.preventDefault();
-    const next = draft.trim();
+    if (inputDisabled) return;
+    const next = (draft ?? url).trim();
     if (next.length === 0) return;
     if (onSubmit(next)) inputRef.current?.blur();
   };
@@ -166,9 +192,9 @@ export function PreviewChromeRow({
                 />
               }
             >
-              <RefreshIcon refreshing={loading} />
+              {loading ? <X /> : <RefreshIcon />}
             </TooltipTrigger>
-            <TooltipPopup>{loading ? "Loading…" : "Refresh"}</TooltipPopup>
+            <TooltipPopup>{loading ? "Stop" : "Refresh"}</TooltipPopup>
           </Tooltip>
         </div>
 
@@ -180,14 +206,15 @@ export function PreviewChromeRow({
               render={
                 <InputGroupInput
                   ref={inputRef}
-                  value={inputFocused ? draft : url}
+                  value={draft ?? url}
                   onChange={(event) => setDraft(event.target.value)}
                   onFocus={() => {
-                    setDraft(url);
+                    if (!inputDisabled) setDraft(url);
                     setInputFocused(true);
                     queueMicrotask(() => inputRef.current?.select());
                   }}
                   onBlur={() => {
+                    setDraft(null);
                     setInputFocused(false);
                   }}
                   onKeyDown={(event) => {
@@ -196,14 +223,13 @@ export function PreviewChromeRow({
                     if (event.key === "Enter") submit(event);
                     if (event.key === "Escape") {
                       event.preventDefault();
-                      setDraft(url);
                       inputRef.current?.blur();
                     }
                   }}
                   aria-label="Address"
                   placeholder="Search or enter URL"
                   spellCheck={false}
-                  disabled={inputDisabled}
+                  readOnly={inputDisabled}
                   data-preview-url-input
                   size="sm"
                 />
@@ -314,7 +340,7 @@ export function PreviewChromeRow({
       </form>
       <div
         aria-hidden
-        data-loading={loading}
+        data-loading={loading || streamPending}
         className="preview-loading-progress pointer-events-none absolute bottom-0 left-0 z-10 h-0.5 w-full origin-left rounded-r-full bg-primary"
         style={{ boxShadow: "0 0 6px 1px var(--color-ring)" }}
       />

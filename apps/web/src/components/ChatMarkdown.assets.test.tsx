@@ -1,6 +1,6 @@
 import { AuthFilesystemReadScope, EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
-import { act, type ComponentProps, type ReactNode } from "react";
+import { act, type ComponentProps, type ReactElement, type ReactNode } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { expect, it, vi } from "vite-plus/test";
 
@@ -42,16 +42,21 @@ vi.mock("./media/MediaActions", async (original) => ({
   MediaActions: ({ children }: { children?: ReactNode }) => <>{children}</>,
 }));
 const requestedAssets = vi.hoisted(() => [] as unknown[]);
-const asset = vi.hoisted(() => ({ state: { _tag: "Loading" } as unknown }));
+const asset = vi.hoisted(() => ({
+  state: { _tag: "Loading" } as unknown,
+  refresh: vi.fn(async () => null),
+}));
 vi.mock("../assets/assetUrls", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../assets/assetUrls")>()),
   useAssetUrlState: (_environmentId: unknown, resource: unknown) => {
     requestedAssets.push(resource);
     return asset.state;
   },
-  useAssetUrlRefresh: () => async () => null,
+  useAssetUrlRefresh: () => asset.refresh,
 }));
-const encryptedFetch = vi.hoisted(() => vi.fn<(url: string) => Promise<Response>>());
+const encryptedFetch = vi.hoisted(() =>
+  vi.fn<(url: string, init?: RequestInit) => Promise<Response>>(),
+);
 vi.mock("~/lib/environmentFetch", () => ({
   isEncryptedEnvironmentUrl: (url: string) => url.startsWith("https://encrypted.test/"),
   environmentFetch: encryptedFetch,
@@ -86,24 +91,84 @@ vi.mock("~/lib/openPullRequestLink", () => ({
 }));
 
 import ChatMarkdown, { ChatMarkdownAssetImage } from "./ChatMarkdown";
+import { FileMarkdownPreview } from "./files/FileMarkdownPreview";
 
-it.each(["link", "image"])(
-  "drags a message %s as its file and checks access again after hover",
-  async (kind) => {
+it("drags the linked document as a Mac file and checks the connection again at drop", async () => {
+  const { readEnvironmentScope } = await import("../state/session");
+  const allowed = vi.mocked(readEnvironmentScope).mockReturnValue(true);
+  const copy = vi.spyOn(await import("../lib/copyFile"), "canCopyFile").mockReturnValue(true);
+  const sign = vi.spyOn(await import("../lib/saveLinkedFile"), "signFile").mockResolvedValue({
+    url: "https://host.test/document",
+    revision: "one",
+  });
+  const prepareDrag = vi.fn(async () => "document");
+  const dragDesktopMedia = vi.fn();
+  vi.stubGlobal("window", { desktopBridge: { copyFile: { prepareDrag }, dragDesktopMedia } });
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const threadRef = { environmentId: EnvironmentId.make("files"), threadId: ThreadId.make("chat") };
+  const bytes = new Uint8Array([0, 9, 255]);
+  encryptedFetch.mockImplementation(async () => new Response(bytes));
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(
+        <ChatMarkdown cwd="/repo" threadRef={threadRef} text="[Notes](/repo/notes.txt)" />,
+      );
+    });
+    const target = renderer!.root.findByType("a").props;
+    await target.onMouseDown?.({ button: 0 });
+    expect(sign).toHaveBeenCalledWith({ ...threadRef, absolutePath: "/repo/notes.txt" });
+    expect(prepareDrag).toHaveBeenCalledWith("notes.txt", bytes);
+    const preventDefault = vi.fn();
+    target.onDragStart({ preventDefault });
+    expect(dragDesktopMedia).toHaveBeenCalledWith("document");
+    allowed.mockReturnValue(false);
+    target.onDragStart({ preventDefault });
+    expect(dragDesktopMedia).toHaveBeenCalledOnce();
+    expect(preventDefault).toHaveBeenCalledTimes(2);
+  } finally {
+    allowed.mockReset();
+    copy.mockRestore();
+    sign.mockRestore();
+    await act(async () => renderer?.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each([
+  { kind: "link", released: false },
+  { kind: "image", released: false },
+  { kind: "image", released: true },
+])(
+  "drags a message $kind as its file and checks access again (released early: $released)",
+  async ({ kind, released }) => {
     const { readEnvironmentScope } = await import("../state/session");
     const allowed = vi.mocked(readEnvironmentScope).mockReturnValue(true);
-    const prepareDesktopMedia = vi.fn(async () => "prepared");
-    const dragDesktopMedia = vi.fn();
-    vi.stubGlobal("window", {
-      desktopBridge: {
-        getClientPlatform: () => "darwin",
-        prepareDesktopMedia,
-        dragDesktopMedia,
-        previewDesktopMedia: vi.fn(),
-      },
+    let finish!: (value: string) => void;
+    const prepared = new Promise<string>((resolve) => {
+      finish = resolve;
     });
+    const prepareDesktopMedia = vi.fn(() => prepared);
+    const dragDesktopMedia = vi.fn();
+    vi.stubGlobal(
+      "window",
+      Object.assign(new EventTarget(), {
+        desktopBridge: {
+          getClientPlatform: () => "darwin",
+          prepareDesktopMedia,
+          dragDesktopMedia,
+          previewDesktopMedia: vi.fn(),
+        },
+      }),
+    );
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-    mint.mockResolvedValue(AsyncResult.success({ relativeUrl: "/api/assets/photo", expiresAt: 1 }));
+    mint.mockResolvedValue(
+      AsyncResult.success({
+        relativeUrl: "/api/assets/photo",
+        expiresAt: 1,
+        fileRevision: "same",
+      }),
+    );
     const bytes = new Uint8Array([137, 80, 78, 71]);
     encryptedFetch.mockResolvedValue(new Response(bytes));
     const threadRef = {
@@ -135,7 +200,11 @@ it.each(["link", "image"])(
         });
       await show("https://host.test/first");
       const target = () => renderer!.root.findByType(kind === "link" ? "a" : "img").props;
+      encryptedFetch.mockClear();
       await act(async () => target().onMouseEnter?.({}));
+      await act(async () => target().onMouseDown?.({ button: 2 }));
+      expect(encryptedFetch).not.toHaveBeenCalled();
+      await act(async () => target().onMouseDown?.({ button: 0 }));
       expect(prepareDesktopMedia).toHaveBeenCalledWith({
         name: "photo.png",
         mimeType: "image/png",
@@ -145,11 +214,23 @@ it.each(["link", "image"])(
       const preventDefault = vi.fn();
       await act(async () => target().onDragStart({ preventDefault }));
       expect(preventDefault).toHaveBeenCalledOnce();
+      expect(dragDesktopMedia).not.toHaveBeenCalled();
+      await act(async () => {
+        target().onMouseLeave?.({});
+        if (released) window.dispatchEvent(new Event("mouseup"));
+        finish("prepared");
+      });
+      if (released) {
+        expect(dragDesktopMedia).not.toHaveBeenCalled();
+        await act(async () => target().onMouseDown?.({ button: 0 }));
+        await act(async () => target().onDragStart({ preventDefault }));
+      }
+      expect(encryptedFetch).toHaveBeenCalledOnce();
       expect(dragDesktopMedia).toHaveBeenCalledWith("prepared");
       allowed.mockReturnValue(false);
       await act(async () => target().onDragStart({ preventDefault }));
       expect(dragDesktopMedia).toHaveBeenCalledOnce();
-      expect(preventDefault).toHaveBeenCalledTimes(2);
+      expect(preventDefault).toHaveBeenCalledTimes(released ? 3 : 2);
     } finally {
       allowed.mockReset();
       asset.state = { _tag: "Loading" };
@@ -158,6 +239,309 @@ it.each(["link", "image"])(
     }
   },
 );
+
+it("stops fetching a picture's original when the press was only a click", async () => {
+  const { readEnvironmentScope } = await import("../state/session");
+  const allowed = vi.mocked(readEnvironmentScope).mockReturnValue(true);
+  const prepareDesktopMedia = vi.fn(async () => "prepared");
+  vi.stubGlobal(
+    "window",
+    Object.assign(new EventTarget(), {
+      desktopBridge: {
+        getClientPlatform: () => "darwin",
+        prepareDesktopMedia,
+        dragDesktopMedia: vi.fn(),
+        previewDesktopMedia: vi.fn(),
+      },
+    }),
+  );
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  mint.mockResolvedValue(
+    AsyncResult.success({ relativeUrl: "/api/assets/photo", expiresAt: 1, fileRevision: "one" }),
+  );
+  const threadRef = { environmentId: EnvironmentId.make("media"), threadId: ThreadId.make("chat") };
+  const signals: Array<AbortSignal | null | undefined> = [];
+  encryptedFetch.mockImplementation((_url: string, init?: RequestInit) => {
+    signals.push(init?.signal);
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new Error("stopped")));
+    });
+  });
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(
+        <ChatMarkdown cwd="/repo" threadRef={threadRef} text="[Picture](/repo/photo.png)" />,
+      );
+    });
+    for (const presses of [1, 2]) {
+      await act(async () => renderer!.root.findByType("a").props.onMouseDown({ button: 0 }));
+      expect(signals).toHaveLength(presses);
+      expect(signals.at(-1)?.aborted).toBe(false);
+      await act(async () => window.dispatchEvent(new Event("mouseup")));
+      expect(signals.at(-1)?.aborted).toBe(true);
+    }
+    expect(prepareDesktopMedia).not.toHaveBeenCalled();
+  } finally {
+    allowed.mockReset();
+    encryptedFetch.mockReset();
+    await act(async () => renderer?.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("frees preparation slots on click-abort, aborts on blur, and preserves the cached revision across a click", async () => {
+  const { readEnvironmentScope } = await import("../state/session");
+  const allowed = vi.mocked(readEnvironmentScope).mockReturnValue(true);
+  const prepareDesktopMedia = vi.fn(async ({ bytes }: { bytes: Uint8Array }) => String(bytes[0]));
+  const dragDesktopMedia = vi.fn();
+  vi.stubGlobal(
+    "window",
+    Object.assign(new EventTarget(), {
+      desktopBridge: {
+        getClientPlatform: () => "darwin",
+        prepareDesktopMedia,
+        dragDesktopMedia,
+        previewDesktopMedia: vi.fn(),
+      },
+    }),
+  );
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const threadRef = { environmentId: EnvironmentId.make("media"), threadId: ThreadId.make("chat") };
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(
+        <ChatMarkdown cwd="/repo" threadRef={threadRef} text="[Picture](/repo/photo.png)" />,
+      );
+    });
+    const target = () => renderer!.root.findByType("a").props;
+
+    // 1. Two clicks while URL minting is still pending must not exhaust MAX_ACTIVE_PREPARATIONS (2).
+    const pendingMints: Array<() => void> = [];
+    mint.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          pendingMints.push(() =>
+            resolve(
+              AsyncResult.success({
+                relativeUrl: "/api/assets/photo",
+                expiresAt: 1,
+                fileRevision: "v1",
+              }),
+            ),
+          );
+        }),
+    );
+    for (let i = 0; i < 2; i += 1) {
+      await act(async () => target().onMouseDown({ button: 0 }));
+      await act(async () => window.dispatchEvent(new Event("mouseup")));
+    }
+
+    // 3rd press + drag while the first two mints are still unresolved must still succeed.
+    mint.mockResolvedValue(
+      AsyncResult.success({ relativeUrl: "/api/assets/photo", expiresAt: 1, fileRevision: "v1" }),
+    );
+    encryptedFetch.mockResolvedValue(new Response(new Uint8Array([7])));
+    await act(async () => {
+      target().onMouseDown({ button: 0 });
+      target().onDragStart({ preventDefault: vi.fn() });
+    });
+    expect(dragDesktopMedia).toHaveBeenCalledWith("7");
+    expect(prepareDesktopMedia).toHaveBeenCalledTimes(1);
+
+    // 2. Clicking the already-prepared link must not discard its cached revision token.
+    let resolveClickMint!: () => void;
+    mint.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveClickMint = () =>
+            resolve(
+              AsyncResult.success({
+                relativeUrl: "/api/assets/photo",
+                expiresAt: 1,
+                fileRevision: "v1",
+              }),
+            );
+        }),
+    );
+    await act(async () => target().onMouseDown({ button: 0 }));
+    await act(async () => window.dispatchEvent(new Event("mouseup")));
+    resolveClickMint();
+    await act(async () => {
+      target().onMouseDown({ button: 0 });
+      target().onDragStart({ preventDefault: vi.fn() });
+    });
+    expect(dragDesktopMedia).toHaveBeenCalledTimes(2);
+    expect(prepareDesktopMedia).toHaveBeenCalledTimes(1);
+
+    // 3. Pressing and blurring the window (no mouseup) must abort the fetch.
+    let blurSignal: AbortSignal | null | undefined;
+    mint.mockResolvedValue(
+      AsyncResult.success({ relativeUrl: "/api/assets/photo", expiresAt: 1, fileRevision: "v2" }),
+    );
+    encryptedFetch.mockImplementation((_url: string, init?: RequestInit) => {
+      blurSignal = init?.signal;
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("stopped")));
+      });
+    });
+    await act(async () => target().onMouseDown({ button: 0 }));
+    expect(blurSignal?.aborted).toBe(false);
+    await act(async () => window.dispatchEvent(new Event("blur")));
+    expect(blurSignal?.aborted).toBe(true);
+
+    // A drag without another mouse press must not receive the now-known-stale v1 file.
+    encryptedFetch.mockResolvedValue(new Response(new Uint8Array([8])));
+    await act(async () => target().onDragStart({ preventDefault: vi.fn() }));
+    expect(dragDesktopMedia.mock.calls).toEqual([["7"], ["7"], ["8"]]);
+
+    for (const finish of pendingMints) finish();
+  } finally {
+    allowed.mockReset();
+    encryptedFetch.mockReset();
+    await act(async () => renderer?.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each(["first", undefined])(
+  "rechecks a picture link on the next drag (previous revision: %s)",
+  async (revision) => {
+    const { readEnvironmentScope } = await import("../state/session");
+    const allowed = vi.mocked(readEnvironmentScope).mockReturnValue(true);
+    const prepareDesktopMedia = vi.fn(async ({ bytes }: { bytes: Uint8Array }) => String(bytes[0]));
+    const dragDesktopMedia = vi.fn();
+    vi.stubGlobal(
+      "window",
+      Object.assign(new EventTarget(), {
+        desktopBridge: {
+          getClientPlatform: () => "darwin",
+          prepareDesktopMedia,
+          dragDesktopMedia,
+          previewDesktopMedia: vi.fn(),
+        },
+      }),
+    );
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const threadRef = {
+      environmentId: EnvironmentId.make("media"),
+      threadId: ThreadId.make("chat"),
+    };
+    let renderer: ReactTestRenderer | undefined;
+    try {
+      await act(async () => {
+        renderer = create(
+          <ChatMarkdown cwd="/repo" threadRef={threadRef} text="[Picture](/repo/photo.png)" />,
+        );
+      });
+      const drag = async (bytes: number, fileRevision?: string) => {
+        mint.mockResolvedValue(
+          AsyncResult.success({
+            relativeUrl: "/api/assets/photo",
+            expiresAt: 1,
+            fileRevision,
+          }),
+        );
+        encryptedFetch.mockImplementation(async () => new Response(new Uint8Array([bytes])));
+        await act(async () => {
+          const target = renderer!.root.findByType("a").props;
+          target.onMouseDown({ button: 0 });
+          target.onDragStart({ preventDefault: vi.fn() });
+        });
+      };
+      await drag(1, revision);
+      await drag(2, revision ? "second" : undefined);
+      expect(dragDesktopMedia.mock.calls).toEqual([["1"], ["2"]]);
+      if (revision) {
+        await drag(2, "second");
+        expect(dragDesktopMedia.mock.calls).toEqual([["1"], ["2"], ["2"]]);
+        expect(prepareDesktopMedia).toHaveBeenCalledTimes(2);
+      }
+    } finally {
+      allowed.mockReset();
+      await act(async () => renderer?.unmount());
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+it("checks the pictures of an open document again when files change, and a chat's never", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const threadRef = {
+    environmentId: EnvironmentId.make("media-environment"),
+    threadId: ThreadId.make("media-thread"),
+  };
+  const report = (filesChanged: string | null) => (
+    <FileMarkdownPreview
+      cwd="/repo"
+      relativePath="report.md"
+      text="![Plot](plot.png)"
+      threadRef={threadRef}
+      filesChanged={filesChanged}
+    />
+  );
+  asset.state = { _tag: "Success", url: "https://host.test/plot-1.png", expiresAt: 1 };
+  asset.refresh.mockClear();
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(<ChatMarkdown cwd="/repo" threadRef={threadRef} text="![](plot.png)" />);
+    });
+    expect(asset.refresh).not.toHaveBeenCalled();
+    await act(async () => renderer!.unmount());
+
+    await act(async () => {
+      renderer = create(report(null));
+    });
+    expect(asset.refresh).not.toHaveBeenCalled();
+    await act(async () => renderer!.update(report("command-1")));
+    expect(asset.refresh).toHaveBeenCalledOnce();
+    await act(async () => renderer!.update(report("command-1")));
+    expect(asset.refresh).toHaveBeenCalledOnce();
+    await act(async () => renderer!.update(report("command-2")));
+    expect(asset.refresh).toHaveBeenCalledTimes(2);
+  } finally {
+    await act(async () => renderer?.unmount());
+    asset.state = { _tag: "Loading" };
+    vi.unstubAllGlobals();
+  }
+});
+
+it("loads a picture again only once it changed or its address ends", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const minutes = (count: number) => count * 60_000;
+  const picture = (id: number, fileRevision: string | undefined, expiresAt: number) => {
+    asset.state = { _tag: "Success", url: `https://host.test/${id}.png`, fileRevision, expiresAt };
+    return (
+      <ChatMarkdownAssetImage
+        environmentId={EnvironmentId.make("media-environment")}
+        resource={{ _tag: "attachment", attachmentId: "checked" }}
+        alt="Plot"
+      />
+    );
+  };
+  let renderer: ReactTestRenderer | undefined;
+  const shown = async (element: ReactElement) => {
+    await act(async () => {
+      if (renderer) renderer.update(element);
+      else renderer = create(element);
+    });
+    return renderer!.root.findByType("img").props.src;
+  };
+  try {
+    expect(await shown(picture(1, "first", minutes(60)))).toBe("https://host.test/1.png");
+    expect(await shown(picture(2, "first", minutes(90)))).toBe("https://host.test/1.png");
+    expect(await shown(picture(3, "second", minutes(91)))).toBe("https://host.test/3.png");
+    expect(await shown(picture(4, "second", minutes(151)))).toBe("https://host.test/4.png");
+    expect(await shown(picture(5, undefined, minutes(152)))).toBe("https://host.test/5.png");
+    expect(await shown(picture(6, undefined, minutes(153)))).toBe("https://host.test/6.png");
+  } finally {
+    await act(async () => renderer?.unmount());
+    asset.state = { _tag: "Loading" };
+    vi.unstubAllGlobals();
+  }
+});
 
 it("opens host media through server authorization before the client grant loads", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -353,6 +737,67 @@ it("loads site icons and pictures that failed without a network once it is back"
     ]);
   } finally {
     await act(async () => renderers.forEach((renderer) => renderer.unmount()));
+    vi.unstubAllGlobals();
+  }
+});
+
+it("reads a leading slash in a file of the project as the project's folder, and in a chat as the disk", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const threadRef = { environmentId: EnvironmentId.make("files"), threadId: ThreadId.make("chat") };
+  const text = "![Logo](/assets/logo.svg) [Install](/docs/setup.md)";
+  const shown = async (imageBaseDir?: string) => {
+    requestedAssets.length = 0;
+    let renderer: ReactTestRenderer | undefined;
+    await act(async () => {
+      renderer = create(
+        <ChatMarkdown cwd="/repo" imageBaseDir={imageBaseDir} threadRef={threadRef} text={text} />,
+      );
+    });
+    const link = renderer!.root.findAllByType("a").at(-1)?.props.href;
+    await act(async () => renderer?.unmount());
+    return [(requestedAssets[0] as { path: string }).path, link];
+  };
+  try {
+    expect(await shown("/repo/docs")).toEqual(["/repo/assets/logo.svg", "/repo/docs/setup.md"]);
+    expect(await shown()).toEqual(["/assets/logo.svg", "/docs/setup.md"]);
+    expect(await shown("/tmp/report")).toEqual(["/assets/logo.svg", "/docs/setup.md"]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("shows the picture a README has for the app's theme, from the README's folder", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const threadRef = { environmentId: EnvironmentId.make("files"), threadId: ThreadId.make("chat") };
+  const picture = (sources: string) =>
+    `<picture>\n  ${sources}\n  <img src="logo-light.svg" alt="Logo" width="200">\n</picture>`;
+  const text = [
+    picture(
+      '<source media="(prefers-color-scheme: light)" srcset="logo-light.svg"><source media="(prefers-color-scheme: dark)" srcset="logo-dark.svg 1x, logo-dark@2x.svg 2x">',
+    ),
+    picture('<source media="(prefers-color-scheme:dark)" srcset="https://e.com/dark.svg">'),
+    picture('<source type="image/webp" srcset="logo.webp">'),
+  ].join("\n\n");
+  requestedAssets.length = 0;
+  asset.state = { _tag: "Success", url: "https://host.test/signed.svg" };
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(
+        <ChatMarkdown cwd="/repo" imageBaseDir="/repo/docs" threadRef={threadRef} text={text} />,
+      );
+    });
+    expect(
+      requestedAssets.flatMap((resource) => (resource as { path?: string }).path ?? []),
+    ).toEqual(["/repo/docs/logo-dark.svg", "/repo/docs/logo-light.svg"]);
+    expect(renderer!.root.findAllByType("img").map((image) => image.props.src)).toContain(
+      "https://e.com/dark.svg",
+    );
+    // The browser would look for these at the app's own address.
+    expect(renderer!.root.findAllByType("source")).toEqual([]);
+  } finally {
+    await act(async () => renderer?.unmount());
+    asset.state = { _tag: "Loading" };
     vi.unstubAllGlobals();
   }
 });

@@ -88,6 +88,7 @@ import {
   ASSISTANT_TURN_FRAMING_NOTICE_PREFIX,
   RunId,
   ThreadId,
+  TURN_STOPPED_CODE,
 } from "@t3tools/contracts";
 import {
   classifyToolActivity,
@@ -622,6 +623,13 @@ function itemStatus(item: OrchestrationV2TurnItem): ThreadFeedActivity["status"]
   return item.status === "completed" ? "success" : "neutral";
 }
 
+/** An error with a row of its own: a failure, or why a restarted agent's turn stopped. */
+function isTurnEndingError(item: OrchestrationV2TurnItem): boolean {
+  return (
+    item.type === "error" && (item.status === "failed" || item.failure.code === TURN_STOPPED_CODE)
+  );
+}
+
 function itemLifecycleStatus(item: OrchestrationV2TurnItem): WorkLogToolLifecycleStatus {
   switch (item.status) {
     case "pending":
@@ -997,7 +1005,7 @@ export function toFeedActivity(
     summary,
     detail,
     canExpand:
-      !(item.type === "error" && item.status === "failed") &&
+      !isTurnEndingError(item) &&
       (readPaths
         ? readPaths.length > 0 || turnItemNeedsDetailFetch(item)
         : turnItemHasDetail(item) || workEntry.questionAnswer !== undefined),
@@ -1008,7 +1016,7 @@ export function toFeedActivity(
     icon: workEntry.toolSurface ?? itemIcon(item),
     logo: toolPresentation?.logo ?? null,
     toolLike: itemIsToolLike(item),
-    prominent: itemIsProminent(item) || (item.type === "error" && item.status === "failed"),
+    prominent: itemIsProminent(item) || isTurnEndingError(item),
     status:
       item.type === "error" && item.failure.class === "usage_limit"
         ? itemStatus(item)
@@ -1998,7 +2006,7 @@ function appendActivityGroupRows(
   let groupAnchorId: string | null = null;
   for (const activity of entry.activities) {
     const item = activity.projectedItem.item;
-    if (activity.prominent || (item.type === "error" && item.status === "failed")) {
+    if (activity.prominent || isTurnEndingError(item)) {
       groupAnchorId = null;
       continue;
     }
@@ -2036,7 +2044,7 @@ function appendActivityGroupRows(
   };
   for (const activity of activities) {
     const item = activity.projectedItem.item;
-    const severeProviderError = item.type === "error" && item.status === "failed";
+    const severeProviderError = isTurnEndingError(item);
     // Thoughts stay inside the stretch of work they belong to, as on the Mac, so
     // a long turn folds into one row per stretch instead of a list of single calls.
     if (!activity.prominent && !severeProviderError && item.type !== "notification") {
@@ -2363,6 +2371,8 @@ export function buildThreadFeed(
     readonly anchoredMessages?: ReadonlyArray<LocalThreadMessage>;
     readonly attempts?: ReadonlyArray<OrchestrationV2RunAttempt>;
     readonly nodes?: ReadonlyArray<OrchestrationV2ExecutionNode>;
+    /** What the queue control shows. Only those messages stay out of the feed. */
+    readonly queuedMessageIds?: ReadonlyArray<MessageId>;
     /** Show thoughts while they stream, for models that send their full thinking. */
     readonly liveThoughts?: boolean;
   },
@@ -2430,11 +2440,7 @@ export function buildThreadFeed(
       continue;
     if (item.type === "checkpoint" || (item.type === "todo_list" && item.steps.length === 0))
       continue;
-    if (
-      item.type === "user_message" &&
-      item.inputIntent === "queued_turn" &&
-      item.status === "pending"
-    )
+    if (item.type === "user_message" && options?.queuedMessageIds?.includes(item.messageId))
       continue;
     // A finished thought is a collapsed row, like on web. While it streams the live
     // slot still says "Working", unless thoughts show live.

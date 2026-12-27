@@ -10,6 +10,7 @@ import {
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { act } from "react";
+import { Alert } from "react-native";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import type { PendingSend } from "./pending-send-model";
@@ -109,6 +110,7 @@ beforeEach(() => {
   h.loads = 0;
   h.open.mockReset();
   h.answer.mockReset();
+  vi.mocked(Alert.alert).mockClear();
   appAtomRegistry.set(pendingSends.sendsAtom, []);
   appAtomRegistry.set(acknowledgedUserInputKeysAtom, new Set<string>());
   appAtomRegistry.set(acknowledgedSideChatsAtom, {});
@@ -331,6 +333,36 @@ it.each(["OrchestrationV2DispatchCommandError", "OrchestrationDispatchCommandErr
     expect(appAtomRegistry.get(pendingSends.sendsAtom)).toEqual([]);
   },
 );
+
+it("tells the user once when a queued reply loses to another answer", async () => {
+  h.connected = true;
+  h.saved.set(base.id, {
+    ...base,
+    kind: "user-input",
+    requestId: RuntimeRequestId.make("card"),
+    answers: { a: "yes" },
+  });
+  h.answer.mockResolvedValue(
+    AsyncResult.failure(
+      Cause.fail({
+        _tag: "OrchestrationV2DispatchCommandError",
+        message: "This was already answered.",
+      }),
+    ),
+  );
+  h.remove.mockRejectedValueOnce(new Error("Storage busy"));
+  await render();
+  await act(async () => {
+    h.wake();
+    await vi.advanceTimersByTimeAsync(60_000);
+  });
+  expect(Alert.alert).toHaveBeenCalledExactlyOnceWith(
+    "This request was already answered or closed.",
+    "Check the chat to see which answer went through.",
+  );
+  expect(h.answer).toHaveBeenCalledOnce();
+  expect(h.saved.size).toBe(0);
+});
 
 it("clears a saved failed answer to a closed card without resending it", async () => {
   h.connected = true;

@@ -211,6 +211,14 @@ const mascotDefinitions = Object.entries<HarnessMascotDefinition>(HARNESS_MASCOT
   ([id, definition]) => ({ id: id as HarnessMascotId, ...definition }),
 );
 
+export const harnessMascotById = (id: HarnessMascotId) =>
+  mascotDefinitions.find((candidate) => candidate.id === id)!;
+
+/** Every pet, in the order they moved in. */
+export const HARNESS_MASCOT_IDS: ReadonlyArray<HarnessMascotId> = mascotDefinitions.map(
+  ({ id }) => id,
+);
+
 /**
  * Whether a local ACP command is still its registry agent: SSHCode's copy of the Mac's agent on
  * another computer says so. A command typed by hand (even one that kept an old agent id) is not.

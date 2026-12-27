@@ -1,11 +1,26 @@
 import { useCallback, useSyncExternalStore } from "react";
 
-const kept = new Map<string, { value: unknown }>();
+const kept = new Map<string, { value: unknown; unsaved: boolean }>();
+let keys: readonly string[] | undefined;
 const listeners = new Set<() => void>();
 const subscribe = (listener: () => void) => {
   listeners.add(listener);
   return () => void listeners.delete(listener);
 };
+
+// An edit can outlive its page. The desktop waits for saves on quit instead.
+if (typeof window !== "undefined" && window.desktopBridge === undefined) {
+  const ask = (event: BeforeUnloadEvent) => {
+    for (const entry of kept.values()) {
+      if (entry.unsaved) {
+        event.preventDefault();
+        return;
+      }
+    }
+  };
+  window.addEventListener?.("beforeunload", ask);
+  import.meta.hot?.dispose(() => window.removeEventListener("beforeunload", ask));
+}
 
 export function forgetKeptState(matches: (key: string) => boolean) {
   let changed = false;
@@ -15,7 +30,15 @@ export function forgetKeptState(matches: (key: string) => boolean) {
       changed = true;
     }
   }
-  if (changed) for (const listener of listeners) listener();
+  if (changed) {
+    keys = undefined;
+    for (const listener of listeners) listener();
+  }
+}
+
+/** Follow which drafts exist without redrawing a list for each keystroke. */
+export function useKeptKeys() {
+  return useSyncExternalStore(subscribe, () => (keys ??= [...kept.keys()]));
 }
 
 /**
@@ -24,17 +47,23 @@ export function forgetKeptState(matches: (key: string) => boolean) {
  * there was answered meanwhile. The setter returns a check for a late answer: it belongs here
  * only while that particular pick has not been replaced or forgotten.
  */
-export function useKeptState<T>(key: string, initial: T) {
+export function useKeptState<T>(
+  key: string,
+  initial: T,
+  hasUnsavedChanges?: (value: T) => boolean,
+) {
   const stored = useSyncExternalStore(subscribe, () => kept.get(key));
   const pick = useCallback(
     (next: T) => {
-      const entry = { value: next };
+      const entry = { value: next, unsaved: hasUnsavedChanges?.(next) ?? false };
+      const before = kept.size;
       if (Object.is(next, initial)) kept.delete(key);
       else kept.set(key, entry);
+      if (before !== kept.size) keys = undefined;
       for (const listener of listeners) listener();
       return () => kept.get(key) === entry;
     },
-    [initial, key],
+    [hasUnsavedChanges, initial, key],
   );
   return [stored === undefined ? initial : (stored.value as T), pick] as const;
 }

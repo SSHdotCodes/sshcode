@@ -14,6 +14,8 @@ import * as DateTime from "effect/DateTime";
 export interface MessageRewindPlan {
   /** Run ordinal to roll back to: the state before the message's own run. */
   readonly turnCount: number;
+  /** The newest run it takes out. One that came later was not seen, and must not go with it. */
+  readonly throughRunOrdinal: number;
   /**
    * False when only the conversation can rewind: the workspace has no git checkpoints, or
    * the chat works in the project's own folder, where the server never restores files.
@@ -72,6 +74,16 @@ function isFileActivityItem(item: { readonly type: string; readonly runId: RunId
  */
 function isGoneRun(run: Pick<OrchestrationV2Run, "status" | "startedAt">): boolean {
   return run.status === "rolled_back" || (run.status === "cancelled" && run.startedAt === null);
+}
+
+/** The newest run a rewind concerns. A queued message stays when the conversation goes back. */
+export function newestRunOrdinal(
+  runs: ReadonlyArray<Pick<OrchestrationV2Run, "status" | "ordinal">>,
+): number {
+  return runs.reduce(
+    (last, run) => (run.status === "queued" ? last : Math.max(last, run.ordinal)),
+    0,
+  );
 }
 
 /** A later baseline can replace the checkpoint of a run that was undone. */
@@ -141,6 +153,7 @@ export function deriveMessageRewindPlan(
   const startsNewSession = activeRollbackStartsNewSession(projection);
   return {
     turnCount,
+    throughRunOrdinal: newestRunOrdinal(projection.runs),
     canRestoreFiles:
       target.status === "ready" && projection.thread.worktreePath !== null && targetIsAdjacent,
     stoppedLatestRun,
@@ -158,6 +171,7 @@ export function sameMessageRewindPlan(
     (left !== null &&
       right !== null &&
       left.turnCount === right.turnCount &&
+      left.throughRunOrdinal === right.throughRunOrdinal &&
       left.canRestoreFiles === right.canRestoreFiles &&
       left.stoppedLatestRun === right.stoppedLatestRun &&
       left.startsNewSession === right.startsNewSession &&

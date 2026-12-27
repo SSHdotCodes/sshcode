@@ -1,5 +1,5 @@
 import type { ReactElement } from "react";
-import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { visitElements } from "../../test/reactElementTree";
 import { reactHookHarness as hooks } from "../../test/reactHookHarness";
@@ -38,6 +38,11 @@ describe("ACP Registry icon cache", () => {
     fetchIcon.mockReset();
     vi.stubGlobal("caches", { open: vi.fn(async () => ({ match, put })) });
     vi.stubGlobal("fetch", fetchIcon);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it("single-flights the first fetch and serves later reads from persistent cache", async () => {
@@ -147,10 +152,8 @@ describe("ACP Registry icon cache", () => {
   it("renders only the validated blob object URL and keeps the fallback until load", async () => {
     const url = "https://cdn.agentclientprotocol.com/registry/v1/latest/kilo.svg";
     const objectUrl = "blob:t3/kilo-icon";
-    Object.assign(URL, {
-      createObjectURL: vi.fn(() => objectUrl),
-      revokeObjectURL: vi.fn(),
-    });
+    vi.spyOn(URL, "createObjectURL").mockReturnValue(objectUrl);
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
     fetchIcon.mockResolvedValue(
       new Response("<svg/>", {
         status: 200,

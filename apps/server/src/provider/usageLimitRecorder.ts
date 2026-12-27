@@ -4,6 +4,7 @@ import {
   IsoDateTime,
   ProviderDriverKind,
   type ProviderInstanceId,
+  type ServerProviderAuth,
   type ServerProviderUsageLimits,
   ServerProviderUsageWindow,
 } from "@t3tools/contracts";
@@ -26,12 +27,56 @@ export const USAGE_LIMIT_RECORDING_HEARTBEAT_MS = 30 * 60_000;
 // A reset that moves less than this is the same period (rolling resets jitter by seconds).
 const SAME_RESET_MS = 10 * 60_000;
 const MAX_AGE_MS = 28 * 24 * 3_600_000;
+// Match usageLimitHistory: a >5-point mid-period fall that does not bounce right back
+// means either an early reset or a changed plan size, so comparing percentages would mislead.
+const RESTART_DROP = 5;
+const STALE_BOUNCE_MS = 15 * 60_000;
+
+const WEEK = 7 * 24 * 3_600_000;
+
+function sameBudget(
+  left: ServerProviderUsageLimits["windows"][number]["includedBudget"],
+  right: ServerProviderUsageLimits["windows"][number]["includedBudget"],
+): boolean {
+  if (left === undefined && right === undefined) return true;
+  if (left === undefined || right === undefined) return false;
+  return left.amount === right.amount && left.currency === right.currency;
+}
+
+// Separate series whenever the credential, workspace, auth kind, or plan tier changes.
+function seriesId(
+  instanceId: ProviderInstanceId,
+  limits: ServerProviderUsageLimits,
+  auth?: ServerProviderAuth,
+) {
+  const authenticated = auth?.status === "authenticated" ? auth : undefined;
+  const qualifiers = authenticated
+    ? [authenticated.workspaceId, authenticated.type, authenticated.label]
+    : [];
+  const identity = limits.credentialFingerprint
+    ? qualifiers.some((value) => value !== undefined)
+      ? JSON.stringify([limits.credentialFingerprint, ...qualifiers])
+      : limits.credentialFingerprint
+    : authenticated?.email
+      ? JSON.stringify([authenticated.email.toLowerCase(), ...qualifiers])
+      : "";
+  return anonymous(instanceId, identity);
+}
+
+function anonymous(instanceId: ProviderInstanceId, identity: string) {
+  return NodeCrypto.createHash("sha256")
+    .update(`${instanceId}\0${identity}`)
+    .digest("hex")
+    .slice(0, 24);
+}
 
 interface LastReading {
   readonly at: number;
   readonly usedPercent: number;
   readonly resetsAt: number | null;
   readonly limited: boolean | undefined;
+  readonly restartedAt: string | undefined;
+  readonly includedBudget: ServerProviderUsageLimits["windows"][number]["includedBudget"];
 }
 
 const lastReadingOf = (row: RecordedUsageLimitReading): LastReading => ({
@@ -39,15 +84,64 @@ const lastReadingOf = (row: RecordedUsageLimitReading): LastReading => ({
   usedPercent: row.usedPercent,
   resetsAt: row.resetsAt === undefined ? null : Date.parse(row.resetsAt),
   limited: row.limited,
+  restartedAt: row.restartedAt,
+  includedBudget: row.includedBudget,
 });
 
 function worthRecording(last: LastReading | undefined, next: LastReading): boolean {
   if (last === undefined) return true;
   if (next.at <= last.at) return false;
   if (next.at - last.at >= USAGE_LIMIT_RECORDING_HEARTBEAT_MS) return true;
-  if (next.usedPercent !== last.usedPercent || next.limited !== last.limited) return true;
+  if (
+    next.usedPercent !== last.usedPercent ||
+    next.limited !== last.limited ||
+    next.restartedAt !== last.restartedAt ||
+    !sameBudget(next.includedBudget, last.includedBudget)
+  )
+    return true;
   if (next.resetsAt === null || last.resetsAt === null) return next.resetsAt !== last.resetsAt;
   return Math.abs(next.resetsAt - last.resetsAt) > SAME_RESET_MS;
+}
+
+/**
+ * True when readings in the same reset period show an early restart or a mid-period drop
+ * (such as a banked reset or plan size change) that did not immediately bounce back.
+ */
+function periodDisturbed(
+  series: readonly RecordedUsageLimitReading[],
+  resetAt: number,
+  upTo: number,
+  incoming?: {
+    readonly at: number;
+    readonly usedPercent: number;
+    readonly restartedAt?: string | undefined;
+  },
+): boolean {
+  let peak = Number.NEGATIVE_INFINITY;
+  let pendingDrop: { readonly at: number; readonly before: number } | undefined;
+  const visit = (at: number, usedPercent: number, restartedAt: string | undefined): boolean => {
+    if (pendingDrop !== undefined) {
+      if (
+        at - pendingDrop.at <= STALE_BOUNCE_MS &&
+        usedPercent >= pendingDrop.before - RESTART_DROP
+      )
+        pendingDrop = undefined;
+      else if (at - pendingDrop.at > STALE_BOUNCE_MS) return true;
+    }
+    const dropped = peak - usedPercent > RESTART_DROP;
+    if (dropped && pendingDrop === undefined) pendingDrop = { at, before: peak };
+    else if (restartedAt !== undefined && pendingDrop === undefined) return true;
+    if (usedPercent > peak) peak = usedPercent;
+    return false;
+  };
+  for (const row of series) {
+    const at = Date.parse(row.checkedAt);
+    if (at > upTo) break;
+    if (!row.resetsAt || Math.abs(Date.parse(row.resetsAt) - resetAt) > SAME_RESET_MS) continue;
+    if (visit(at, row.usedPercent, row.restartedAt)) return true;
+  }
+  if (incoming && visit(incoming.at, incoming.usedPercent, incoming.restartedAt)) return true;
+  return pendingDrop !== undefined;
 }
 
 /** Only quota measurements and opaque instance identities belong on disk, never auth or labels. */
@@ -60,7 +154,9 @@ const RecordedReading = Schema.Struct({
   resetsAt: Schema.optional(IsoDateTime),
   checkedAt: IsoDateTime,
   windowDurationMins: ServerProviderUsageWindow.fields.windowDurationMins,
+  includedBudget: ServerProviderUsageWindow.fields.includedBudget,
   limited: ServerProviderUsageWindow.fields.limited,
+  restartedAt: ServerProviderUsageWindow.fields.restartedAt,
   recentPercentPerHour: ServerProviderUsageWindow.fields.recentPercentPerHour,
 });
 export type RecordedUsageLimitReading = typeof RecordedReading.Type;
@@ -112,14 +208,29 @@ export const makeUsageLimitRecorder = Effect.fn("makeUsageLimitRecorder")(functi
   const raw = size > maxBytes ? tail.slice(tail.indexOf("\n") + 1) : tail;
   let rows = readUsageLimitRecordings(raw)
     .filter((row) => Date.parse(row.checkedAt) >= now - MAX_AGE_MS)
-    .map((row) => ({ text: `${encodeLine(row)}\n`, at: Date.parse(row.checkedAt) }));
+    .map((row) => ({ row, text: `${encodeLine(row)}\n`, at: Date.parse(row.checkedAt) }));
   let bytes = rows.reduce((sum, row) => sum + Buffer.byteLength(row.text), 0);
   let oldestAt = rows.reduce((oldest, row) => Math.min(oldest, row.at), Number.POSITIVE_INFINITY);
   if (exists && (size > maxBytes || rows.map((row) => row.text).join("") !== raw || raw === "")) {
     yield* rewrite(rows.map((row) => row.text).join(""));
   }
   const lastReadings = new Map<string, LastReading>();
-  for (const row of readUsageLimitRecordings(raw)) {
+  const weekly = new Map<string, RecordedUsageLimitReading[]>();
+  const indexWeek = (row: RecordedUsageLimitReading) => {
+    if (row.kind !== "weekly") return;
+    const key = `${row.instanceId}:${row.windowId}`;
+    const series = weekly.get(key);
+    if (!series) {
+      weekly.set(key, [row]);
+      return;
+    }
+    const at = Date.parse(row.checkedAt);
+    let index = series.length;
+    while (index > 0 && Date.parse(series[index - 1]!.checkedAt) > at) index--;
+    series.splice(index, 0, row);
+  };
+  for (const { row } of rows) {
+    indexWeek(row);
     const key = `${row.instanceId}:${row.windowId}`;
     const reading = lastReadingOf(row);
     if (reading.at >= (lastReadings.get(key)?.at ?? 0)) lastReadings.set(key, reading);
@@ -128,16 +239,14 @@ export const makeUsageLimitRecorder = Effect.fn("makeUsageLimitRecorder")(functi
     instanceId: ProviderInstanceId,
     driver: ProviderDriverKind,
     limits: ServerProviderUsageLimits,
+    auth?: ServerProviderAuth,
   ) {
     if (limits.unavailable) return;
     const now = yield* Clock.currentTimeMillis;
     const checkedAt = Date.parse(limits.checkedAt);
     if (!Number.isFinite(checkedAt) || checkedAt < now - MAX_AGE_MS) return;
     // A credential change starts a separate anonymous series, including across server restarts.
-    const anonymousId = NodeCrypto.createHash("sha256")
-      .update(`${instanceId}\0${limits.credentialFingerprint ?? ""}`)
-      .digest("hex")
-      .slice(0, 24);
+    const anonymousId = seriesId(instanceId, limits, auth);
     const additions = limits.windows.flatMap((window) => {
       const row: RecordedUsageLimitReading = {
         instanceId: anonymousId,
@@ -150,6 +259,8 @@ export const makeUsageLimitRecorder = Effect.fn("makeUsageLimitRecorder")(functi
         ...(window.windowDurationMins === undefined
           ? {}
           : { windowDurationMins: window.windowDurationMins }),
+        ...(window.includedBudget === undefined ? {} : { includedBudget: window.includedBudget }),
+        ...(window.restartedAt === undefined ? {} : { restartedAt: window.restartedAt }),
         ...(window.limited === undefined ? {} : { limited: window.limited }),
         ...(window.recentPercentPerHour === undefined
           ? {}
@@ -158,7 +269,7 @@ export const makeUsageLimitRecorder = Effect.fn("makeUsageLimitRecorder")(functi
       const key = `${anonymousId}:${window.id}`;
       const reading = lastReadingOf(row);
       if (!worthRecording(lastReadings.get(key), reading)) return [];
-      return [{ key, reading, text: `${encodeLine(row)}\n`, at: checkedAt }];
+      return [{ row, key, reading, text: `${encodeLine(row)}\n`, at: checkedAt }];
     });
     if (additions.length === 0) return;
     const incoming = additions.map((row) => row.text).join("");
@@ -175,23 +286,96 @@ export const makeUsageLimitRecorder = Effect.fn("makeUsageLimitRecorder")(functi
       kept = kept.slice(start);
       yield* rewrite(kept.map((row) => row.text).join(""));
       rows = kept;
+      weekly.clear();
+      for (const { row } of rows) indexWeek(row);
       bytes = keptBytes;
       oldestAt = rows.reduce((oldest, row) => Math.min(oldest, row.at), Number.POSITIVE_INFINITY);
     } else {
       yield* fs.writeFileString(input.filePath, incoming, { flag: "a", mode: 0o600 });
       rows.push(...additions);
+      for (const { row } of additions) indexWeek(row);
       bytes += incomingBytes;
       oldestAt = Math.min(oldestAt, checkedAt);
     }
     for (const row of additions) lastReadings.set(row.key, row.reading);
   });
+  /** Readings saved before the plan and workspace were part of the name still count. */
+  const weekSeries = (id: string, olderId: string | undefined, windowId: string) => {
+    const series = weekly.get(`${id}:${windowId}`);
+    const older =
+      olderId === undefined || olderId === id ? undefined : weekly.get(`${olderId}:${windowId}`);
+    if (!series || !older) return series ?? older;
+    return [...older, ...series].sort(
+      (left, right) => Date.parse(left.checkedAt) - Date.parse(right.checkedAt),
+    );
+  };
+  function compareWeek(
+    instanceId: ProviderInstanceId,
+    driver: ProviderDriverKind,
+    limits: ServerProviderUsageLimits,
+    auth?: ServerProviderAuth,
+  ): ServerProviderUsageLimits {
+    if (
+      limits.unavailable ||
+      limits.refreshing ||
+      auth?.status === "unauthenticated" ||
+      (!limits.credentialFingerprint && !(auth?.email && auth.status === "authenticated"))
+    )
+      return limits;
+    const checked = Date.parse(limits.checkedAt);
+    const target = checked - WEEK;
+    const anonymousId = seriesId(instanceId, limits, auth);
+    const olderId = limits.credentialFingerprint
+      ? anonymous(instanceId, limits.credentialFingerprint)
+      : undefined;
+    let changed = false;
+    const windows = limits.windows.map((window) => {
+      if (
+        window.kind !== "weekly" ||
+        !window.resetsAt ||
+        window.restartedAt ||
+        (window.windowDurationMins !== undefined && window.windowDurationMins !== 10080)
+      )
+        return window;
+      const reset = Date.parse(window.resetsAt);
+      if (!(reset > checked && reset <= checked + WEEK)) return window;
+      const series = weekSeries(anonymousId, olderId, window.id);
+      if (!series) return window;
+      // Never borrow a later reading, or interpolate across an outage, an early reset, or a resize.
+      const prior = series.findLast((row) => Date.parse(row.checkedAt) <= target);
+      if (!prior?.resetsAt) return window;
+      const priorAt = Date.parse(prior.checkedAt);
+      const priorReset = Date.parse(prior.resetsAt);
+      if (
+        prior.driver !== driver ||
+        prior.restartedAt ||
+        (prior.windowDurationMins !== undefined && prior.windowDurationMins !== 10080) ||
+        !sameBudget(prior.includedBudget, window.includedBudget) ||
+        target - priorAt > USAGE_LIMIT_RECORDING_HEARTBEAT_MS ||
+        priorReset <= target ||
+        Math.abs(reset - WEEK - priorReset) > SAME_RESET_MS ||
+        periodDisturbed(series, priorReset, priorAt) ||
+        periodDisturbed(series, reset, checked, {
+          at: checked,
+          usedPercent: window.usedPercent,
+          restartedAt: window.restartedAt,
+        })
+      )
+        return window;
+      changed = true;
+      return { ...window, lastWeekUsedPercent: prior.usedPercent };
+    });
+    return changed ? { ...limits, windows } : limits;
+  }
   return {
+    compareWeek,
     append: (
       instanceId: ProviderInstanceId,
       driver: ProviderDriverKind,
       limits: ServerProviderUsageLimits,
+      auth?: ServerProviderAuth,
     ) =>
-      append(instanceId, driver, limits).pipe(
+      append(instanceId, driver, limits, auth).pipe(
         lock.withPermits(1),
         Effect.tapError(() => Effect.logWarning("usage limit recording failed")),
         Effect.ignore,

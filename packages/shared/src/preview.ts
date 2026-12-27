@@ -6,6 +6,8 @@
 
 import * as Schema from "effect/Schema";
 
+import { isPrivateNetworkHost, isTailnetHost } from "./hostClassification.ts";
+
 const TAB_ID_PREFIX = "tab_";
 let nextPreviewTabSequence = 0;
 
@@ -115,7 +117,12 @@ export function resolveAddressBarInput(rawInput: string): string {
     const authority = trimmed.split(/[/?#]/, 1)[0] ?? "";
     const host = authority.replace(/^[^@]*@/, "").replace(/:\d+$/, "");
     const hasPort = host.length < authority.replace(/^[^@]*@/, "").length;
-    if (hasPort || ADDRESS_HOST_PATTERN.test(host) || /^[^.]+(?:\.[^.]+)+\.?$/.test(host)) {
+    const isNumber = /^\d+(?:\.\d+){1,2}$/.test(host);
+    if (
+      hasPort ||
+      ADDRESS_HOST_PATTERN.test(host) ||
+      (!isNumber && /^[^.]+(?:\.[^.]+)+\.?$/.test(host))
+    ) {
       try {
         return normalizePreviewUrl(trimmed);
       } catch {
@@ -126,10 +133,19 @@ export function resolveAddressBarInput(rawInput: string): string {
   return `${SEARCH_URL}${encodeURIComponent(trimmed)}`;
 }
 
+/** Whether an address without a scheme names a server on this computer or in the own network. */
+function answersPlainHttp(address: string, host: string): boolean {
+  if (LOOPBACK_PREFIX_PATTERN.test(address)) return true;
+  // Ports like 443 and 8443 are for https. Tailscale's names come with a certificate.
+  if (/^[^/?#]*:\d*443(?:[/?#]|$)/.test(address)) return false;
+  return isPrivateNetworkHost(host) && !isTailnetHost(host);
+}
+
 /**
  * Normalise a free-form URL string into a fully-qualified `http(s)://` URL.
  *
- * - Bare loopback hosts (`localhost`, `localhost:5173`) become `http://...`.
+ * - Bare loopback hosts (`localhost`, `localhost:5173`) and hosts in the own
+ *   network (`192.168.1.20:3000`, `devbox:8080`) become `http://...`.
  * - Bare public hosts (`example.com`) become `https://...`.
  * - Already-qualified URLs are validated and returned as `URL.href`.
  *
@@ -141,13 +157,14 @@ export function normalizePreviewUrl(rawUrl: string): string {
   if (trimmed.length === 0) {
     throw new PreviewUrlNormalizationError({ inputLength: rawUrl.length, reason: "empty" });
   }
-  const useHttp = LOOPBACK_PREFIX_PATTERN.test(trimmed);
-  const candidate = trimmed.includes("://")
-    ? trimmed
-    : `${useHttp ? "http" : "https"}://${trimmed}`;
+  const hasScheme = trimmed.includes("://");
+  const candidate = hasScheme ? trimmed : `https://${trimmed}`;
   let parsed: URL;
   try {
     parsed = new URL(candidate);
+    if (!hasScheme && answersPlainHttp(trimmed, parsed.hostname)) {
+      parsed = new URL(`http://${trimmed}`);
+    }
   } catch (cause) {
     throw new PreviewUrlNormalizationError({
       inputLength: rawUrl.length,

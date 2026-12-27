@@ -4,6 +4,8 @@ import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import "./wholeFolderDeletes.ts";
+
 // Turns on Node's on-disk V8 code cache for every module loaded after this one,
 // so later launches skip recompiling the large main and server bundles.
 // Packaged builds only: boot.ts loads it for the main process, and the local

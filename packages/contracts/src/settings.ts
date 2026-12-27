@@ -1326,7 +1326,26 @@ export const StorageCleanupReport = Schema.Struct({
 });
 export type StorageCleanupReport = typeof StorageCleanupReport.Type;
 
+/** Exact names relative to a checkout, portable across computers. */
+export function parseKeptWorktreePaths(value: string) {
+  if (value.trim() === "") return [];
+  const paths = value.split(",").map((item) => item.trim());
+  if (
+    paths.some(
+      (entry) =>
+        // oxlint-disable-next-line no-control-regex -- Control characters make lstat throw instead of ENOENT.
+        /[\u0000-\u001f\u007f\\:*?"<>|]/.test(entry) ||
+        entry
+          .split("/")
+          .some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git"),
+    )
+  )
+    return null;
+  return paths;
+}
+
 export const StorageCleanupSettings = Schema.Struct({
+  keptPaths: Schema.optionalKey(Schema.String),
   worktreeKeepWhen: WorktreeKeepWhen.pipe(
     Schema.withDecodingDefault(Effect.succeed("uncommitted-changes")),
   ),
@@ -1975,6 +1994,7 @@ export const ServerSettingsPatch = Schema.Struct({
   ),
   storageCleanup: Schema.optionalKey(
     Schema.Struct({
+      keptPaths: Schema.optionalKey(Schema.String),
       worktreeKeepWhen: Schema.optionalKey(WorktreeKeepWhen),
       worktreeAfterDays: Schema.optionalKey(StorageRetentionDays),
       worktreeSettledAfterDays: Schema.optionalKey(SettledWorktreeRetentionDays),

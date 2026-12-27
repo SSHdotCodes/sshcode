@@ -22,7 +22,7 @@ const RELATIVE_FILE_NAME_PATTERN =
 // A link names its file on purpose, so any name in a folder counts: `app/(auth)/[id]/page.tsx`,
 // `src/routes/+page.svelte`, `docs/übung/a.md`, `src/components/`. Without a folder it needs an
 // extension, and `me@example.com` stays an address.
-const LINKED_SEGMENT = String.raw`[^\s\p{Cc}/\\:*?"<>|{}]+(?: +[^\s\p{Cc}/\\:*?"<>|{}]+)*`;
+const LINKED_SEGMENT = String.raw`[^\s\p{Cc}/\\:*"<>|{}]+(?: +[^\s\p{Cc}/\\:*"<>|{}]+)*`;
 const LINKED_FILE_PATH_PATTERN = new RegExp(
   `^(?:${LINKED_SEGMENT}/)+(?:${LINKED_SEGMENT}(?::\\d+){0,2})?$`,
   "u",
@@ -49,6 +49,11 @@ const EXTERNAL_SCHEME_PATTERN = /^([A-Za-z][A-Za-z0-9+.-]*):(.*)$/;
 const POSITION_SUFFIX_PATTERN = /:\d+(?::\d+)?$/;
 
 const POSITION_ONLY_PATTERN = /^\d+(?::\d+)?$/;
+
+/** Leaves `a.ts:12` of `a.ts:12-20`: a range names the same file as its first line. */
+function withoutRangeEnd(path: string): string {
+  return path.replace(/(:\d+(?::\d+)?)[-–]\d+(?::\d+)?$/, "$1");
+}
 
 const INLINE_CODE_WHITESPACE_PATTERN = /\s/;
 
@@ -235,7 +240,8 @@ export function inlineCodeFilePathCandidate(codeText: string): string | null {
     return null;
   }
 
-  const candidate = isWindowsAbsolutePath(trimmed) ? trimmed : trimmed.replaceAll("\\", "/");
+  const authored = isWindowsAbsolutePath(trimmed) ? trimmed : trimmed.replaceAll("\\", "/");
+  const candidate = withoutRangeEnd(authored);
   const hasPosition = POSITION_SUFFIX_PATTERN.test(candidate);
   if (!hasPosition && !PATH_SEPARATOR_PATTERN.test(candidate)) return null;
 
@@ -256,7 +262,25 @@ export function inlineCodeFilePathCandidate(codeText: string): string | null {
     if (!hasPosition && !FILE_EXTENSION_PATTERN.test(basename)) return null;
     if (!parsePlainFileLink(candidate) && !INLINE_ROUTE_PATH_PATTERN.test(candidate)) return null;
   }
-  return candidate;
+  return authored;
+}
+
+// Marks no address holds as typed: full-width and Arabic punctuation, brackets, quotes, dashes,
+// arrows and the lines a terminal draws. `–` and `’` stand in some page names, so those end one
+// only at its end.
+const AFTER_BARE_URL =
+  /[\u060c\u061b\u061f\u06d4\u3000-\u3003\u3008-\u301b\uff01\uff08\uff09\uff0c\uff1a\uff1b\uff1f\uff5b\uff5d“”„«»‹›—→⇒\u2500-\u257f]|[‘’](?!\p{L}{2})|[–…]+$/u;
+// Digits in a host such as `[::1]` or in a password before `@` are no port.
+const AFTER_PORT = /^https?:\/\/(?:\[[^\]/?#]*\]|[^[/?#])*?:\d+(?=[^\d/?#])(?![^/?#]*@)/iu;
+
+/**
+ * How much of a run of text without spaces, which starts with a web address, is that address:
+ * writers put quotes, dashes and Chinese or Japanese text right behind one.
+ */
+export function bareUrlLength(run: string): number {
+  const port = AFTER_PORT.exec(run)?.[0].length ?? run.length;
+  const mark = AFTER_BARE_URL.exec(run)?.index ?? run.length;
+  return Math.min(port, mark);
 }
 
 const URL_CHAR = String.raw`[^\s\x60{}<>|\\^"'$*]`;
@@ -404,10 +428,38 @@ function hasExternalScheme(path: string): boolean {
   return !POSITION_ONLY_PATTERN.test(rest);
 }
 
+// In odd/hash#file.txt, odd/build#2.ts:7, odd/a#b#c.txt, and c#/program.cs
+// the extension comes after the delimiter. Keep those path characters literal,
+// leaving any later #L anchor, :line suffix, or query to the URL parser.
+function protectFileNameDelimiter(href: string) {
+  const value = normalizeMarkdownLinkDestination(href);
+  const index = value.search(/[?#]/);
+  if (index <= 0) return value;
+  const prefix = value.slice(0, index);
+  if (hasExternalScheme(prefix) || isWindowsAbsolutePath(prefix)) return value;
+  // Root-relative app routes (/app#/files/index.html, /docs/api#next.js, /search?index.html)
+  // are never local files unless rooted under a standard OS filesystem prefix.
+  if (prefix.startsWith("/") && !POSIX_FILE_ROOT_PREFIXES.some((root) => prefix.startsWith(root)))
+    return value;
+  const name = safeDecodeURIComponent(prefix.slice(prefix.lastIndexOf("/") + 1));
+  if (!name || FILE_EXTENSION_PATTERN.test(name) || EXTENSIONLESS_FILE_NAMES.has(name))
+    return value;
+  const rest = value.slice(index);
+  const match = /^([^\\=&]*?\.[a-zA-Z0-9_-]+)(?=$|[?#]|:\d+(?::\d+)?(?:$|[?#]))/.exec(rest);
+  if (!match) return value;
+  const candidate = match[1]!;
+  // Never absorb an embedded URL (guide#https://example.com) or a version anchor (release#v1.2).
+  if (candidate.includes("://")) return value;
+  const finalSegment = candidate.slice(candidate.lastIndexOf("/") + 1);
+  if (VERSION_SUFFIX_PATTERN.test(finalSegment)) return value;
+  const protectedPath = candidate.replaceAll("#", "%23").replaceAll("?", "%3F");
+  return prefix + protectedPath + rest.slice(candidate.length);
+}
+
 /** The file a link's destination names, with its line. Null for web addresses, routes and prose. */
 export function parseMarkdownFileLink(href: string): FilePathPosition | null {
   return parseFileLink(
-    href,
+    protectFileNameDelimiter(href),
     (path, authoredPath) =>
       looksLikeFilePath(path, authoredPath) ||
       (!path.startsWith("/") &&
@@ -430,15 +482,22 @@ function parseFileLink(
   }
 
   const source =
-    (normalized.toLowerCase().startsWith("file:") ? parseFileUrlHref(normalized) : null) ??
+    (/^(?:file|sandbox):/i.test(normalized) ? parseFileUrlHref(normalized) : null) ??
     splitMarkdownLinkSearchAndHash(normalized);
   // A percent-encoded drive colon (`/c%3A/`) only becomes strippable once decoded.
   const path = stripSlashPrefixedWindowsDrive(safeDecodeURIComponent(source.path.trim()));
   const hash = safeDecodeURIComponent(source.hash.trim());
-  if (path.length === 0 || hasExternalScheme(path)) return null;
+  const start = withoutRangeEnd(path);
+  if (path.length === 0 || hasExternalScheme(start)) return null;
 
   const position = splitFilePathPosition(path, hash);
-  return looksLikeFile(position.path, path) ? position : null;
+  return looksLikeFile(position.path, start) ? position : null;
+}
+
+/** The end of the range a link names, which the path that opens leaves out. */
+export function fileLinkRange(href: string): { readonly endLine?: number } {
+  const endLine = parseMarkdownFileLink(href)?.endLine;
+  return endLine === undefined ? {} : { endLine };
 }
 
 const FENCED_CODE_SEGMENT_PATTERN = /(```[\s\S]*?(?:```|$))/;
@@ -682,6 +741,26 @@ export function resolveMarkdownFileLinkTarget(
   if (!isRelativeFilePath(pathWithPosition)) return pathWithPosition;
   if (!baseDir) return null;
   return resolvePathLinkTarget(pathWithPosition, baseDir);
+}
+
+/** `package.json:3` names a line of a file, though a URL parser reads `package.json` as a scheme. */
+export function isFileNameWithLineHref(href: string): boolean {
+  const name = /^([^/\\?#:]+):\d+(?=[-–:?#]|$)/.exec(href)?.[1];
+  if (name === undefined) return false;
+  if (/^\.\w/.test(name)) return true;
+  return !looksLikeHostname(name, true) && parseMarkdownFileLink(href) !== null;
+}
+
+/**
+ * A repository's own file means the repository by a leading slash, as on GitHub: `/docs/setup.md`.
+ * Folders that every computer has, such as `/tmp`, stay that computer's.
+ */
+export function repositoryRootHref(href: string, root: string): string {
+  if (!/^\/[^/]/.test(href) || POSIX_FILE_ROOT_PREFIXES.some((prefix) => href.startsWith(prefix)))
+    return href;
+  const folder = root.replaceAll("\\", "/").replace(/\/+$/, "");
+  if (href.startsWith(`${folder}/`)) return href;
+  return folder.replace(/[^/:]+/g, encodeURIComponent) + href;
 }
 
 export function isWindowsDrivePathHref(href: string): boolean {

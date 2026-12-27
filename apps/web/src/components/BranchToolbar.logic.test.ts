@@ -640,6 +640,46 @@ describe("resolveBranchSelectionTarget", () => {
   });
 
   it.each([
+    { activeProjectCheckoutRoot: "/repo" },
+    // Its status is not there yet.
+    { activeProjectCheckoutRoot: undefined },
+  ])("keeps a project in a subfolder in its folder (root $activeProjectCheckoutRoot)", (known) => {
+    const project = { activeProjectCwd: "/repo/apps/site", ...known };
+    expect(
+      resolveBranchSelectionTarget({
+        ...project,
+        activeWorktreePath: null,
+        refName: { isDefault: true, worktreePath: "/repo" },
+      }),
+    ).toEqual({ checkoutCwd: "/repo", nextWorktreePath: null, reuseExistingWorktree: false });
+    expect(
+      resolveBranchSelectionTarget({
+        ...project,
+        activeWorktreePath: "/worktrees/feature-a",
+        refName: { isDefault: true, worktreePath: "/repo" },
+      }),
+    ).toEqual({ checkoutCwd: "/repo", nextWorktreePath: null, reuseExistingWorktree: true });
+    expect(
+      resolveBranchSelectionTarget({
+        ...project,
+        activeWorktreePath: null,
+        refName: { isDefault: false, worktreePath: "/worktrees/feature-a" },
+      }).nextWorktreePath,
+    ).toBe("/worktrees/feature-a");
+  });
+
+  it("opens the outer checkout for a project that is a checkout inside it", () => {
+    expect(
+      resolveBranchSelectionTarget({
+        activeProjectCwd: "/repo/.worktrees/a",
+        activeProjectCheckoutRoot: "/repo/.worktrees/a",
+        activeWorktreePath: null,
+        refName: { isDefault: true, worktreePath: "/repo" },
+      }),
+    ).toEqual({ checkoutCwd: "/repo", nextWorktreePath: "/repo", reuseExistingWorktree: true });
+  });
+
+  it.each([
     { activeWorktreePath: null, listed: "/repo" },
     {
       activeWorktreePath: "/repo/.t3/worktrees/feature-a",

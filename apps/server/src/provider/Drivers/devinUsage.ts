@@ -4,24 +4,13 @@
  * assistant node's `chat_message` carries `metadata.generation_model` and
  * `metadata.metrics`. `input_tokens` excludes cache reads.
  */
-// @effect-diagnostics-next-line nodeBuiltinImport:off - a plain stat is the cache fingerprint, as in the Antigravity reader.
-import * as NodeFSP from "node:fs/promises";
-
-import type { AcpRegistrySettings } from "@t3tools/provider-acp-registry/settings";
+import { registryDatabaseUsage } from "./registryDatabaseUsage.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
-import {
-  tokenCount,
-  totalTokens,
-  type ProviderUsageReader,
-  type ProviderUsageScan,
-  type UsageRecord,
-} from "@t3tools/provider-core/server/usage";
+import { tokenCount, totalTokens, type UsageRecord } from "@t3tools/provider-core/server/usage";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
-import * as Result from "effect/Result";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /** Rows per statement: each row's JSON is parsed, so pages stay small and yield between them. */
@@ -109,9 +98,19 @@ export const readDevinUsage = Effect.fn("readDevinUsage")(function* (
   const read = Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* sql.unsafe("PRAGMA busy_timeout = 100");
-    const tables = yield* sql.unsafe<{ readonly name: unknown }>(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'message_nodes'",
-    );
+    const tables = yield* sql
+      .unsafe<{ readonly name: unknown; readonly sql: unknown }>(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name = 'message_nodes'",
+      )
+      .pipe(
+        Effect.map((rows) =>
+          rows.filter(
+            (row) =>
+              typeof row.sql !== "string" ||
+              !/^\s*create\s+(?:temp(?:orary)?\s+)?virtual\s+table\b/i.test(row.sql),
+          ),
+        ),
+      );
     if (tables.length === 0)
       return { records: [] as UsageRecord[], cursor: null as DevinCursor | null };
     // Stop at the last row visible when we started, even while a writer keeps going.
@@ -185,220 +184,32 @@ export const readDevinUsage = Effect.fn("readDevinUsage")(function* (
   );
 });
 
-const MAX_DEVIN_CACHE_ENTRIES = 16;
-
-interface CachedRead {
-  readonly fingerprint: string;
-  readonly identity: string;
-  readonly minTimestampMs: number;
-  readonly records: readonly UsageRecord[];
-  readonly cursor: DevinCursor | null;
-}
-
-const minTimestampOf = (records: readonly UsageRecord[]) => {
-  let min = Infinity;
-  for (const record of records) {
-    if (record.timestampMs < min) min = record.timestampMs;
-  }
-  return min;
-};
-
-const recordsSince = (
-  records: readonly UsageRecord[],
-  minTimestampMs: number,
-  windowStartMs: number,
-): readonly UsageRecord[] =>
-  windowStartMs <= 0 || minTimestampMs >= windowStartMs
-    ? records
-    : records.filter((record) => record.timestampMs >= windowStartMs);
-
-const statIdentity = (file: string) =>
-  Effect.tryPromise(async () => {
-    const stat = await NodeFSP.lstat(file, { bigint: true });
-    if (!stat.isFile()) return null;
-    const identity = `${stat.dev}:${stat.ino}`;
-    return { identity, stamp: `${identity}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` };
-  }).pipe(Effect.orElseSucceed(() => null));
-
-const fingerprintOf = (database: string) =>
-  Effect.all(
-    [statIdentity(database), statIdentity(`${database}-wal`), statIdentity(`${database}-journal`)],
-    { concurrency: 3 },
-  ).pipe(
-    Effect.map(([main, wal, journal]) =>
-      main === null
-        ? null
-        : {
-            identity: main.identity,
-            stamp: `${main.stamp}/${wal?.stamp ?? "-"}/${journal?.stamp ?? "-"}`,
-          },
-    ),
-  );
-
 /** `XDG_DATA_HOME/devin`, else `~/.local/share/devin`, as the CLI resolves it. */
 const devinDatabase = Effect.fn("devinDatabase")(function* (environment: NodeJS.ProcessEnv) {
   const path = yield* Path.Path;
   const home = yield* HostProcess.HomeDirectory;
   const dataHome = environment.XDG_DATA_HOME?.trim();
-  const root = dataHome
-    ? path.join(expandHomePath(dataHome, home), "devin")
-    : path.join(home, ".local", "share", "devin");
-  return { dir: path.join(root, "cli"), database: path.join(root, "cli", "sessions.db") };
+  const base = dataHome ? expandHomePath(dataHome, home) : path.join(home, ".local", "share");
+  if (!path.isAbsolute(base) || base.includes("\0")) return null;
+  const normalizedBase = path.normalize(base);
+  const root = path.join(normalizedBase, "devin");
+  const dir = path.join(root, "cli");
+  return {
+    dir,
+    database: path.join(dir, "sessions.db"),
+    checkDirs: [root, dir],
+  };
 });
 
-export const makeDevinUsageReader = (): ProviderUsageReader<AcpRegistrySettings, Path.Path> => {
-  const cache = new Map<string, CachedRead>();
-  const inFlight = new Map<string, Deferred.Deferred<Result.Result<CachedRead, unknown>>>();
-  const remember = (database: string, entry: CachedRead) => {
-    cache.delete(database);
-    cache.set(database, entry);
-    while (cache.size > MAX_DEVIN_CACHE_ENTRIES) {
-      const oldest = cache.keys().next().value;
-      if (oldest === undefined) break;
-      cache.delete(oldest);
-    }
-  };
-  const refreshDatabase = (database: string, fingerprint: { identity: string; stamp: string }) =>
-    Effect.uninterruptibleMask((restore) =>
-      Effect.gen(function* () {
-        const key = database + "\0" + fingerprint.identity;
-        const existing = inFlight.get(key);
-        if (existing !== undefined) return yield* restore(Deferred.await(existing));
-        const deferred = Deferred.makeUnsafe<Result.Result<CachedRead, unknown>>();
-        inFlight.set(key, deferred);
-        yield* Effect.gen(function* () {
-          const previous = cache.get(database);
-          const resumeFrom =
-            previous?.cursor != null && previous.identity === fingerprint.identity
-              ? { cursor: previous.cursor, records: previous.records }
-              : undefined;
-          const read = yield* readDevinUsage(database, 0, resumeFrom).pipe(Effect.result);
-          if (Result.isSuccess(read)) {
-            const after = yield* fingerprintOf(database);
-            const entry = {
-              ...read.success,
-              identity: fingerprint.identity,
-              fingerprint: fingerprint.stamp,
-              minTimestampMs: minTimestampOf(read.success.records),
-            };
-            // A commit between the SELECT and stat must not mark earlier rows current.
-            if (after?.stamp === fingerprint.stamp) remember(database, entry);
-            return Result.succeed(entry);
-          }
-          return Result.fail(read.failure);
-        }).pipe(
-          Effect.onExit((exit) =>
-            Effect.suspend(() => {
-              inFlight.delete(key);
-              return Deferred.done(deferred, exit);
-            }),
-          ),
-          Effect.forkDetach,
-        );
-        return yield* restore(Deferred.await(deferred));
-      }),
-    );
-  return {
-    kind: "scan",
+export const makeDevinUsageReader = (options?: {
+  readonly currentUid?: () => bigint | undefined;
+}) =>
+  registryDatabaseUsage<DevinCursor>({
     provider: "devin",
-    scan: Effect.fn("devinUsageReader.scan")(function* ({
-      instances,
-      filterInstanceIds,
-      windowStartMs,
-      awaitRefresh,
-      settings,
-    }) {
-      const scans: ProviderUsageScan[] = [];
-      const seen = new Set<string>();
-      for (const instance of instances) {
-        if (instance.config?.agentId !== "devin") continue;
-        const { dir, database } = yield* devinDatabase(instance.environment);
-        // The account column shows this; without it the page falls back to the instance id.
-        const displayName =
-          settings.providerInstances?.[instance.instanceId]?.displayName?.trim() || "Devin";
-        if (seen.has(database)) continue;
-        seen.add(database);
-        if (filterInstanceIds && !filterInstanceIds.has(instance.instanceId)) continue;
-        const fingerprint = yield* fingerprintOf(database);
-        if (fingerprint === null) {
-          cache.delete(database);
-          scans.push({ dir, instanceId: instance.instanceId, displayName, files: null });
-          continue;
-        }
-        const previous = cache.get(database);
-        const cached = previous?.identity === fingerprint.identity ? previous : undefined;
-        if (cached !== undefined && cached.fingerprint === fingerprint.stamp) {
-          scans.push({
-            dir,
-            instanceId: instance.instanceId,
-            displayName,
-            files: [
-              {
-                path: database,
-                records: recordsSince(cached.records, cached.minTimestampMs, windowStartMs),
-              },
-            ],
-          });
-          continue;
-        }
-        if (!awaitRefresh) {
-          yield* refreshDatabase(database, fingerprint).pipe(Effect.asVoid, Effect.forkDetach);
-          scans.push({
-            dir,
-            instanceId: instance.instanceId,
-            displayName,
-            refreshing: true as const,
-            files:
-              cached === undefined
-                ? []
-                : [
-                    {
-                      path: database,
-                      records: recordsSince(cached.records, cached.minTimestampMs, windowStartMs),
-                    },
-                  ],
-          });
-          continue;
-        }
-        const read = yield* refreshDatabase(database, fingerprint);
-        if (Result.isFailure(read)) {
-          scans.push({
-            dir,
-            instanceId: instance.instanceId,
-            displayName,
-            status: "partial",
-            message: "Devin's usage history could not be read.",
-            files:
-              cached === undefined
-                ? []
-                : [
-                    {
-                      path: database,
-                      records: recordsSince(cached.records, cached.minTimestampMs, windowStartMs),
-                    },
-                  ],
-          });
-          continue;
-        }
-        scans.push({
-          dir,
-          instanceId: instance.instanceId,
-          displayName,
-          files: [
-            {
-              path: database,
-              records: recordsSince(
-                read.success.records,
-                read.success.minTimestampMs,
-                windowStartMs,
-              ),
-            },
-          ],
-        });
-      }
-      return scans;
-    }),
-  };
-};
+    name: "Devin",
+    ...(options?.currentUid === undefined ? {} : { currentUid: options.currentUid }),
+    database: devinDatabase,
+    read: (database, previous) => readDevinUsage(database, 0, previous),
+  });
 
 export const devinUsageReader = makeDevinUsageReader();

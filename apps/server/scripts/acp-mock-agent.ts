@@ -146,6 +146,8 @@ const failLoadSessionAfterConfigReplay =
 const emitLoadReplay = process.env.T3_ACP_EMIT_LOAD_REPLAY === "1";
 const hangLoadSessionAfterReplay = process.env.T3_ACP_HANG_LOAD_SESSION_AFTER_REPLAY === "1";
 const loadReplyDelayMs = Number(process.env.T3_ACP_LOAD_REPLY_DELAY_MS ?? "0");
+// While the load reply is delayed, one more replay update this often, like a long history.
+const loadReplayIntervalMs = Number(process.env.T3_ACP_LOAD_REPLAY_INTERVAL_MS ?? "0");
 const loadNeverReplies = process.env.T3_ACP_LOAD_NEVER_REPLIES === "1";
 const rejectPromptUntilLoaded = process.env.T3_ACP_REJECT_PROMPT_UNTIL_LOADED === "1";
 const delayLoadSessionAfterReplay = process.env.T3_ACP_DELAY_LOAD_SESSION_AFTER_REPLAY === "1";
@@ -997,7 +999,20 @@ const program = Effect.gen(function* () {
         return yield* Effect.never;
       }
       if (Number.isFinite(loadReplyDelayMs) && loadReplyDelayMs > 0) {
-        yield* Effect.sleep(`${loadReplyDelayMs} millis`);
+        const step = loadReplayIntervalMs > 0 ? loadReplayIntervalMs : loadReplyDelayMs;
+        for (let waited = 0; waited < loadReplyDelayMs; waited += step) {
+          yield* Effect.sleep(`${step} millis`);
+          if (step === loadReplyDelayMs) continue;
+          yield* agent.client.sessionUpdate({
+            _meta: { isReplay: true },
+            sessionId: requestedSessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId: `mock-replay-${waited}`,
+              content: { type: "text", text: "replayed history" },
+            },
+          });
+        }
       }
       sessionsLoading.delete(requestedSessionId);
       return {

@@ -37,8 +37,9 @@ const refusal = (exit: Exit.Exit<unknown, unknown>) =>
 
 /** A chat whose agent is busy with job one, until the gate "mid" opens. */
 const busyChat = Effect.gen(function* () {
+  const folder = yield* makeFaultFolder;
   const server = yield* bootServer({
-    folder: yield* makeFaultFolder,
+    folder,
     jobs: {
       one: [{ say: "hello" }, { gate: "mid" }, { say: "bye" }],
       two: [{ say: "two" }],
@@ -50,7 +51,7 @@ const busyChat = Effect.gen(function* () {
   yield* server.send(userMessage(chat, ask("one")));
   yield* server.settle(2);
   const { runs } = yield* server.projections.getThreadRecords(chat, ["runs"]);
-  return { server, run: runs[0]! };
+  return { server, folder, run: runs[0]! };
 });
 
 it.effect("after Stop only the unread of two identical answers from one subagent comes along", () =>
@@ -328,12 +329,20 @@ it.effect("a message the agent refused after its turn began reaches it with the 
   }).pipe(Effect.scoped),
 );
 
-it.effect.each(["later", "at once", "another edit", "unlinked"] as const)(
+it.effect.each([
+  "later",
+  "at once",
+  "another edit",
+  "unlinked",
+  "restart",
+  "cut before read",
+  "cut after read",
+] as const)(
   "what a linked chat did goes along once more if its steer was missed (%s)",
   (scenario) =>
     Effect.gen(function* () {
-      const reading = scenario === "at once" ? "at once" : "later";
-      const { server, run } = yield* busyChat;
+      const reading = scenario === "at once" || scenario === "cut after read" ? "at once" : "later";
+      const { server, run, folder } = yield* busyChat;
       const peer = ThreadId.make("thread:peer");
       const sink = Context.get(server.context, EventSink.EventSinkV2);
       yield* server.send(createThread(peer));
@@ -373,6 +382,28 @@ it.effect.each(["later", "at once", "another edit", "unlinked"] as const)(
       });
       yield* server.settle(2);
       assert.isUndefined((yield* server.projections.getThread(chat))?.linkedEditNote);
+      if (scenario === "cut before read" || scenario === "cut after read") {
+        const next = yield* bootServer({
+          folder,
+          jobs: { one: [{ say: "Done." }] },
+          from: yield* server.kill,
+        });
+        yield* next.settle();
+        yield* next.send(userMessage(chat, "Thanks"));
+        yield* next.settle();
+        const prompts = next.world.state.prompts.map((prompt) => prompt.text);
+        const delivery = prompts.find((text) => text.includes("The checks passed."));
+        assert.isDefined(delivery, JSON.stringify(prompts));
+        for (const note of ["notes.txt", "t3_thread_send this id"]) {
+          assert.include(delivery, note);
+          assert.lengthOf(
+            prompts.filter((text) => text.includes(note)),
+            1,
+          );
+        }
+        assert.isUndefined((yield* next.projections.getThread(chat)).linkedSteerNotes);
+        return;
+      }
       if (scenario === "another edit") yield* edit("next-edit", "changes.txt");
       if (scenario === "unlinked")
         yield* sink.commandThreadLink({
@@ -389,12 +420,23 @@ it.effect.each(["later", "at once", "another edit", "unlinked"] as const)(
         holdQueue: true,
       });
       yield* server.settle();
-      server.world.reading = "at once";
-      for (const text of ["Go on", "Thanks"]) {
-        yield* server.send(userMessage(chat, text));
-        yield* server.settle();
+      if (scenario === "restart") {
+        assert.equal(
+          (yield* server.projections.getThread(chat)).linkedSteerNotes?.[0]?.steerId,
+          "peer-says",
+        );
       }
-      const later = server.world.state.prompts.slice(-2).map((prompt) => prompt.text);
+      const next =
+        scenario === "restart"
+          ? yield* bootServer({ folder, jobs: {}, from: yield* server.kill })
+          : server;
+      next.world.reading = "at once";
+      for (const text of ["Go on", "Thanks"]) {
+        yield* next.send(userMessage(chat, text));
+        yield* next.settle();
+        assert.isUndefined((yield* next.projections.getThread(chat)).linkedSteerNotes);
+      }
+      const later = next.world.state.prompts.slice(-2).map((prompt) => prompt.text);
       for (const [text, expected] of [
         ["notes.txt", reading === "later"],
         ["changes.txt", scenario === "another edit"],
@@ -403,9 +445,9 @@ it.effect.each(["later", "at once", "another edit", "unlinked"] as const)(
         assert.deepEqual(
           later.map((prompt) => prompt.includes(text)),
           [expected, false],
-          JSON.stringify(server.world.state.prompts, null, 1),
+          JSON.stringify(next.world.state.prompts, null, 1),
         );
-      assert.deepEqual(yield* findStuckWork(server, { restarted: false }), []);
+      assert.deepEqual(yield* findStuckWork(next, { restarted: false }), []);
     }).pipe(Effect.scoped),
 );
 
@@ -737,6 +779,100 @@ const takeBackTo = Effect.fnUntraced(function* (server: FaultServer, turns: numb
   });
   if (seconds > 0) yield* server.settle(seconds);
 });
+
+it.effect("an undo never takes a later message with it that the person did not see", () =>
+  Effect.gen(function* () {
+    const server = yield* bootServer({
+      folder: yield* makeFaultFolder,
+      jobs: {
+        one: [{ say: "one" }],
+        two: [{ say: "two" }],
+        three: [{ gate: "mid" }, { say: "three" }],
+        four: [{ say: "four" }],
+      },
+    });
+    yield* createProject(server);
+    yield* server.send(createThread(chat));
+    yield* server.send(userMessage(chat, ask("one")));
+    yield* server.settle();
+    // Sent from another device just before the undo; the window that undoes shows one message.
+    yield* server.send(userMessage(chat, ask("two")));
+    yield* server.settle();
+    const { checkpoints } = yield* server.projections.getThreadRecords(chat, ["checkpoints"]);
+    const start = checkpoints.find((checkpoint) => checkpoint.ordinalWithinScope === 0)!;
+    const undo = (name: string, throughRunOrdinal: number) =>
+      server.send({
+        type: "checkpoint.rollback",
+        commandId: CommandId.make(name),
+        threadId: chat,
+        scopeId: start.scopeId,
+        checkpointId: start.id,
+        restoreFiles: false,
+        throughRunOrdinal,
+      });
+    const read = server.projections
+      .getThreadRecords(chat, ["runs"])
+      .pipe(Effect.map(({ runs }) => runs.map((run) => run.status)));
+
+    assert.equal(refusal(yield* undo("stale", 1)), "A later turn came in before the rollback.");
+    yield* server.settle();
+    assert.deepEqual(yield* read, ["completed", "completed"]);
+
+    // Also while it still runs.
+    yield* server.send(userMessage(chat, ask("three")));
+    yield* server.settle(2);
+    assert.equal(refusal(yield* undo("running", 2)), "A later turn came in before the rollback.");
+    yield* server.openGate("mid");
+    yield* server.settle();
+    assert.deepEqual(yield* read, ["completed", "completed", "completed"]);
+
+    yield* undo("seen", 3);
+    yield* server.settle();
+    assert.deepEqual(yield* read, ["rolled_back", "rolled_back", "rolled_back"]);
+  }).pipe(Effect.scoped),
+);
+
+it.effect.each(["Resume", "the next message"] as const)(
+  "a message behind a usage limit waits for %s once the limited turn is taken back",
+  (release) =>
+    Effect.gen(function* () {
+      const server = yield* bootServer({
+        folder: yield* makeFaultFolder,
+        jobs: {
+          one: [{ say: "one" }],
+          two: [{ gate: "mid" }, { limit: 25 }],
+          three: [{ say: "three" }],
+          four: [{ say: "four" }],
+        },
+      });
+      yield* createProject(server);
+      yield* server.send(createThread(chat));
+      yield* server.send(userMessage(chat, ask("one")));
+      yield* server.settle();
+      yield* server.send(userMessage(chat, ask("two")));
+      yield* server.settle(2);
+      yield* server.send(userMessage(chat, ask("three"), "queue"));
+      yield* server.openGate("mid");
+      yield* server.settle(10);
+      const read = server.projections
+        .getThreadRecords(chat, ["runs"])
+        .pipe(Effect.map(({ runs }) => runs.map((run) => run.status)));
+      assert.deepEqual(yield* read, ["completed", "failed", "queued"]);
+      yield* takeBackTo(server, 1, 1_800);
+      assert.deepEqual(yield* read, ["completed", "rolled_back", "queued"]);
+      if (release === "Resume")
+        yield* server.send({
+          type: "queue.resume",
+          commandId: CommandId.make("resume"),
+          threadId: chat,
+        });
+      else yield* server.send(userMessage(chat, ask("four")));
+      yield* server.settle(60);
+      assert.isTrue((yield* read).slice(2).every((status) => status === "completed"));
+      assert.lengthOf(promptsWith(server.world.state, ask("three")), 1);
+      assert.deepEqual(yield* findStuckWork(server, { restarted: false }), []);
+    }).pipe(Effect.scoped),
+);
 
 it.effect("a message no answer comes for goes out as the next one once its turn is over", () =>
   Effect.gen(function* () {

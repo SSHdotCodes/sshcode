@@ -384,6 +384,7 @@ export function makeUsageLimitHistory(dayOf: (instant: number) => string = local
         const recentPercentPerHour = recentPace(history);
         const comparison = recentPaceComparison(history);
         const {
+          lastWeekUsedPercent: _lastWeek,
           recentPercentPerHour: _previousPace,
           recentUsageFlat: _previousFlat,
           recentPaceComparison: _previousComparison,

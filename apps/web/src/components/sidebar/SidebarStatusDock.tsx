@@ -45,8 +45,6 @@ import { readUsagePagePreferences, saveUsagePagePreferences } from "../usage/usa
 
 /** The most rings the dock draws; a narrow sidebar draws fewer. */
 const RING_LIMIT = 8;
-/** One ring's button, the same square as the footer's icons below it. */
-const RING_SLOT = 32;
 const RING_SIZE = 20;
 const RING_STROKE = 2.25;
 const RING_RADIUS = (RING_SIZE - RING_STROKE) / 2;
@@ -121,14 +119,14 @@ function LimitRing({ ring, now, onOpen }: PlanProps) {
             type="button"
             aria-label={`${name}: ${describeWindow(tightest, now)}. Open limits.`}
             onClick={onOpen}
-            className="group/ring relative flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-(--control-radius) outline-hidden ring-ring transition-[background-color,scale] duration-100 ease-out hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100"
+            className="group/ring relative flex size-8 cursor-pointer items-center justify-center rounded-(--control-radius) outline-hidden ring-ring transition-[background-color,scale] duration-100 ease-out hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100"
           >
             <svg
               aria-hidden
               width={RING_SIZE}
               height={RING_SIZE}
               viewBox={`0 0 ${RING_SIZE} ${RING_SIZE}`}
-              className={cn("-rotate-90", older && "opacity-45")}
+              className={cn("size-5 -rotate-90", older && "opacity-45")}
             >
               <circle
                 cx={RING_SIZE / 2}
@@ -298,8 +296,9 @@ function LimitRings({
     (element: HTMLDivElement) =>
       observeResize(element, ([entry]) => {
         if (!entry) return;
-        const width = entry.contentRect.width;
-        setRoom(Math.max(1, Math.min(RING_LIMIT, Math.floor(width / RING_SLOT))));
+        // The row is one square button tall. Both dimensions change with text size.
+        const { width, height } = entry.contentRect;
+        if (height > 0) setRoom(Math.max(1, Math.min(RING_LIMIT, Math.floor(width / height))));
       }),
     [],
   );
@@ -314,7 +313,14 @@ function LimitRings({
     [now, recentUse, rings, room, threads],
   );
   return (
-    <div ref={observeRoom} className="flex min-w-0 flex-1 items-center overflow-hidden">
+    <div
+      ref={observeRoom}
+      className={cn(
+        "flex h-8 flex-1 items-center overflow-hidden",
+        // Leave room for a plan and the count before wrapping the utility menu.
+        rings.length > 1 ? "min-w-16" : rings.length === 1 ? "min-w-8" : "min-w-0",
+      )}
+    >
       {visible.shown.map((ring) => (
         <LimitRing
           key={ring.key}
@@ -332,7 +338,7 @@ function LimitRings({
                 type="button"
                 aria-label={`${visible.more} more ${visible.more === 1 ? "plan" : "plans"}. Open limits.`}
                 onClick={() => onOpen(null)}
-                className="flex h-8 min-w-8 shrink-0 cursor-pointer items-center justify-center rounded-(--control-radius) px-1.5 text-xs font-medium text-sidebar-muted-foreground tabular-nums outline-hidden ring-ring transition-colors duration-100 hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset motion-reduce:transition-none"
+                className="flex h-8 min-w-8 shrink-0 cursor-pointer items-center justify-center rounded-(--control-radius) text-xs font-medium text-sidebar-muted-foreground tabular-nums outline-hidden ring-ring transition-colors duration-100 hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset motion-reduce:transition-none"
               >
                 +{visible.more}
               </button>
@@ -405,7 +411,7 @@ export const SidebarStatusDock = memo(function SidebarStatusDock(props: {
     <div
       data-sidebar="status-dock"
       className={cn(
-        "flex h-11 shrink-0 items-center gap-0.5 ps-2 pe-2",
+        "flex min-h-11 shrink-0 flex-wrap items-center justify-end gap-0.5 px-2 py-1 [--spacing:min(0.25rem,5px)]",
         !showBars && "border-t border-sidebar-border/60",
       )}
     >

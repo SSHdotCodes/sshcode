@@ -5,7 +5,7 @@ import {
   type WorkflowDefinition,
   type WorkflowOperation,
 } from "@t3tools/contracts";
-import { act } from "react";
+import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
@@ -218,6 +218,56 @@ it("honors motion changes on the next zoom or fit without reopening the canvas",
   reduce = false;
   act(() => fit.click());
   expect(mocks.fitView).toHaveBeenLastCalledWith(expect.objectContaining({ duration: 240 }));
+});
+
+const reloadWouldAsk = () => !window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
+
+it("asks before reloading a local drawing until the conflict is resolved", async () => {
+  expect(reloadWouldAsk()).toBe(false);
+  moveBox(500);
+  mocks.workflows = [{ ...original, name: "Theirs", updatedAt: "2026-12-24T13:00:00.000Z" }];
+  render();
+  expect(reloadWouldAsk()).toBe(true);
+  await act(async () => root.render(null));
+  expect(reloadWouldAsk()).toBe(true);
+  await act(async () =>
+    root.render(
+      <StrictMode>
+        <WorkflowEditorPage environmentId={environmentId} workflowId={original.id} />
+      </StrictMode>,
+    ),
+  );
+  const load = [...container.querySelectorAll("button")].find(
+    (button) => button.textContent === "Load theirs",
+  )!;
+  await act(async () => load.click());
+  expect(reloadWouldAsk()).toBe(false);
+  expect(mocks.mutate).not.toHaveBeenCalled();
+});
+
+it("protects a pending edit and lets the app await the save when it quits", async () => {
+  let answer!: (result: unknown) => void;
+  mocks.mutate.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  moveBox(550);
+  expect(reloadWouldAsk()).toBe(true);
+  const saves: Promise<unknown>[] = [];
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent("t3code:flush-pending-storage", {
+        detail: { waitUntil: (save: Promise<unknown>) => saves.push(save) },
+      }),
+    );
+  });
+  expect(savedCopies().map(boxX)).toEqual([550]);
+  expect(saves).toHaveLength(1);
+  expect(reloadWouldAsk()).toBe(true);
+  await act(async () => {
+    answer({ ok: true, value: undefined });
+    await Promise.all(saves);
+  });
+  expect(reloadWouldAsk()).toBe(false);
+  await settle();
+  expect(savedCopies().map(boxX)).toEqual([550]);
 });
 
 it("saves a drawing edited while the server restarts once it is back", async () => {

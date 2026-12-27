@@ -35,8 +35,7 @@ import {
   type JSONContent,
 } from "@tiptap/core";
 import { ReactNodeViewRenderer, NodeViewWrapper, type NodeViewProps } from "@tiptap/react";
-import StarterKit from "@tiptap/starter-kit";
-import { Mark, type Node as ProseMirrorNode } from "@tiptap/pm/model";
+import { Fragment, Mark, Slice, type Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { newlineInCode, splitBlockKeepMarks } from "@tiptap/pm/commands";
 import { isHistoryTransaction, undoDepth } from "@tiptap/pm/history";
 import {
@@ -103,6 +102,7 @@ import {
   caretTakesMarksBefore,
   convertBulletItemToTask,
   ComposerCodeExtension,
+  ComposerStarterKit,
   ComposerUnderscoreExtension,
   ComposerTaskItemExtension,
   ComposerTaskListExtension,
@@ -112,6 +112,7 @@ import {
   markdownToFlat,
   pmToFlat,
   serializeEditorDoc,
+  taskCheckAttributes,
   serializeSelection,
   splitOrLiftListItem,
   stepCaretAcrossStyledEdge,
@@ -133,6 +134,8 @@ import {
 } from "~/composer-undo-grouping";
 import { carryDraftEdit, carryDraftPosition } from "~/composerDraftCarry";
 import {
+  attachmentContextIds,
+  type ComposerAttachmentIds,
   collectInlineContextIds,
   type ComposerInlineReference,
   formatInlineContextReference,
@@ -168,7 +171,7 @@ import {
 import { didComposerSelectionChangeVisibly } from "./composerSelection";
 import {
   captureComposerAttachmentInsertion,
-  ShelfImageStep,
+  AttachmentStep,
   type ComposerAttachmentInsertion,
 } from "./composerAttachmentInsertion";
 import type { ComposerDraftContextRecords } from "./composerContextPresentation";
@@ -179,6 +182,8 @@ export interface ComposerPromptEditorHandle {
   focusAtEnd: () => void;
   readSelectionRange: () => { start: number; end: number };
   captureAttachmentInsertion: () => ComposerAttachmentInsertion | undefined;
+  /** The returned Undo only works while this is still the latest edit. */
+  removeAttachments: (batch: ComposerAttachmentIds) => (() => boolean) | null;
   /**
    * Pastes copied text where `insertion` was captured, together with chips for the files copied with
    * it, as one step to undo. `onUndone` hears that undo, for files that have no chip in the text.
@@ -241,6 +246,7 @@ export interface ComposerPromptEditorProps {
   disabled: boolean;
   placeholder: string;
   ariaLabel?: string | undefined;
+  ariaDescribedBy?: string | undefined;
   /** Identifies an editor with suggestions, even while its list is closed. */
   suggestionListId?: string | undefined;
   /** References the highlighted option only while its list is rendered. */
@@ -261,7 +267,7 @@ export interface ComposerPromptEditorProps {
   onCommandKeyDown?: (key: string, event: KeyboardEvent, isTaskItem?: boolean) => boolean;
   /** Before the text undoes anything. True when there was something newer to undo than the text. */
   onUndo?: () => boolean;
-  onShelfHistory?: (ids: readonly string[], remove: boolean) => void;
+  onAttachmentHistory?: (step: AttachmentStep) => void;
   onPageScrollKeyDown?: (key: "PageUp" | "PageDown") => void;
   onPageScrollKeyUp?: (key: string) => void;
   onPageScrollRelease?: () => void;
@@ -748,13 +754,10 @@ const bulletToTaskInputRule = new InputRule({
     const $from = state.doc.resolve(range.from);
     const item = $from.node(-1);
     if ($from.parent.type.name !== "paragraph" || item?.type.name !== "listItem") return null;
-    // Any bullet converts; the task grammar only knows `-`, so a `*` or `+`
-    // item comes back out as `- [ ]`.
     if (!["-", "*", "+"].includes((item.attrs as { marker?: string }).marker ?? "")) return null;
-    const checked = (match[1] ?? " ").toLowerCase() === "x";
     chain()
       .command(({ tr }) => {
-        convertBulletItemToTask(tr, range.from, range.to, checked);
+        convertBulletItemToTask(tr, range.from, range.to, match[1]!);
         return true;
       })
       .run();
@@ -767,7 +770,7 @@ function taskInputRule(type: NodeType): InputRule {
   const rule = wrappingInputRule({
     find: /^- \[([ xX])\] $/,
     type,
-    getAttributes: (match) => ({ checked: match[1]?.toLowerCase() === "x" }),
+    getAttributes: (match) => taskCheckAttributes(match[1]!),
   });
   return new InputRule({
     find: rule.find,
@@ -1082,6 +1085,44 @@ const ComposerUndoGroupingExtension = Extension.create<
   },
 });
 
+function composerListExtensions() {
+  return [
+    ...ComposerListExtensions.map((extension) =>
+      extension.name === "listItem"
+        ? extension
+        : extension.extend({
+            addInputRules() {
+              return this.name === "bulletList"
+                ? [
+                    listMarkerInputRule(/^(?<marker>[*+])(?<space>\s)$/, "bulletList"),
+                    listMarkerInputRule(
+                      /^(?<marker>-)(?<space>[ \t]+)(?<carried>[^\s[])$/,
+                      "bulletList",
+                    ),
+                  ]
+                : [listMarkerInputRule(/^(?<marker>\d+[.)])(?<space>\s)$/, "orderedList")];
+            },
+          }),
+    ),
+    ComposerTaskListExtension,
+    ComposerTaskItemExtension.extend({
+      addInputRules() {
+        return [taskInputRule(this.type), bulletToTaskInputRule];
+      },
+    }),
+  ];
+}
+
+function keepTransaction(tr: Transaction) {
+  return tr;
+}
+
+// The compiler can read a callback's property chain while rendering. Tiptap throws
+// on view.dom until useKeptEditor mounts it, so read the element only when called.
+function mountedEditorDom(editor: TiptapEditor) {
+  return editor.view.dom;
+}
+
 function ComposerPromptEditorTiptapInner(
   props: ComposerPromptEditorProps & {
     /** Whether the editor this one replaces was being typed in when it went away. */
@@ -1102,6 +1143,7 @@ function ComposerPromptEditorTiptapInner(
     disabled,
     placeholder,
     ariaLabel = "Message",
+    ariaDescribedBy,
     suggestionListId,
     activeSuggestionId,
     isPathQueryActive,
@@ -1392,6 +1434,7 @@ function ComposerPromptEditorTiptapInner(
       role: "textbox",
       "aria-multiline": "true",
       "aria-label": ariaLabel,
+      ...(ariaDescribedBy ? { "aria-describedby": ariaDescribedBy } : {}),
       ...(disabled ? { "aria-readonly": "true" } : {}),
       ...(!disabled && suggestionListId
         ? {
@@ -1410,6 +1453,7 @@ function ComposerPromptEditorTiptapInner(
     [
       activeSuggestionId,
       ariaLabel,
+      ariaDescribedBy,
       className,
       disabled,
       literalText,
@@ -1427,7 +1471,7 @@ function ComposerPromptEditorTiptapInner(
     view: EditorView,
     clipboardData: Pick<DataTransfer, "getData">,
     references: ReadonlyArray<ComposerInlineReference> = [],
-    finish: (tr: Transaction) => Transaction = (tr) => tr,
+    finish: (tr: Transaction) => Transaction = keepTransaction,
   ): boolean => {
     const inCode = isInCodeBlock(view) || inlineCodeMarksAtSelection(view) !== null;
     const pastedText =
@@ -1522,7 +1566,24 @@ function ComposerPromptEditorTiptapInner(
               markAsClipboardEdit(tr, "paste");
               return true;
             })
-            .insertContent(content)
+            .command(({ tr, commands }) => {
+              const nodes = Array.isArray(content)
+                ? content.map((json) => tr.doc.type.schema.nodeFromJSON(json))
+                : [];
+              const lineIsEmpty =
+                tr.selection.$from.parent.content.size === 0 &&
+                tr.selection.$to.parent.content.size === 0;
+              if (lineIsEmpty || nodes.length < 2 || !nodes.every((node) => node.isBlock)) {
+                return commands.insertContent(content);
+              }
+              // Plain first and last lines join the text around the caret, as in any text field.
+              // A list, fence or heading keeps a line of its own.
+              const open = (node: ProseMirrorNode) => (node.type.name === "paragraph" ? 1 : 0);
+              tr.replaceSelection(
+                new Slice(Fragment.from(nodes), open(nodes[0]!), open(nodes.at(-1)!)),
+              );
+              return true;
+            })
             .command(({ tr }) => {
               // A paste ending in a rule leaves the rule selected, and
               // the next keystroke would replace it. The caret goes to
@@ -1561,7 +1622,7 @@ function ComposerPromptEditorTiptapInner(
     // pasted text inside inline code on every transaction tagged with `uiEvent: "paste"`.
     enablePasteRules: false,
     extensions: [
-      StarterKit.configure({
+      ComposerStarterKit.configure({
         blockquote: false,
         bulletList: false,
         codeBlock: false,
@@ -1646,29 +1707,7 @@ function ComposerPromptEditorTiptapInner(
                       })
                     : extension,
             ),
-            ...ComposerListExtensions.map((extension) =>
-              extension.name === "listItem"
-                ? extension
-                : extension.extend({
-                    addInputRules() {
-                      return this.name === "bulletList"
-                        ? [
-                            listMarkerInputRule(/^(?<marker>[*+])(?<space>\s)$/, "bulletList"),
-                            listMarkerInputRule(
-                              /^(?<marker>-)(?<space>[ \t]+)(?<carried>[^\s[])$/,
-                              "bulletList",
-                            ),
-                          ]
-                        : [listMarkerInputRule(/^(?<marker>\d+[.)])(?<space>\s)$/, "orderedList")];
-                    },
-                  }),
-            ),
-            ComposerTaskListExtension,
-            ComposerTaskItemExtension.extend({
-              addInputRules() {
-                return [taskInputRule(this.type), bulletToTaskInputRule];
-              },
-            }),
+            ...composerListExtensions(),
           ]
         : []),
     ],
@@ -1728,6 +1767,23 @@ function ComposerPromptEditorTiptapInner(
           }
           return false;
         },
+      },
+      // A click opens a chip: the picture, the file, the page. Left selected, the chip would
+      // give way to the next letter typed after a look at it, so the caret goes behind it.
+      handleClickOn: (view, _pos, node, nodePos, event, direct) => {
+        if (
+          !direct ||
+          event.button !== 0 ||
+          !view.editable ||
+          !node.isInline ||
+          !NodeSelection.isSelectable(node)
+        ) {
+          return false;
+        }
+        const { doc, tr } = view.state;
+        view.dispatch(tr.setSelection(TextSelection.create(doc, nodePos + node.nodeSize)));
+        view.focus();
+        return true;
       },
       handleKeyDown: (view, event) => {
         // A confirmation key can arrive just after compositionend with only 229 left.
@@ -1987,9 +2043,11 @@ function ComposerPromptEditorTiptapInner(
       },
     },
     onTransaction: ({ transaction }) => {
-      if (!isHistoryTransaction(transaction)) return;
       for (const step of transaction.steps) {
-        if (step instanceof ShelfImageStep) props.onShelfHistory?.(step.ids, step.remove);
+        // A paste has already added its pictures. A removal starts here, as do undo and redo.
+        if (step instanceof AttachmentStep && (step.remove || isHistoryTransaction(transaction))) {
+          props.onAttachmentHistory?.(step);
+        }
       }
     },
     onUpdate: ({ editor: updated }) => {
@@ -2054,7 +2112,7 @@ function ComposerPromptEditorTiptapInner(
     settleTimerRef.current = window.setTimeout(settle, 50);
   }, [editor, handleEditorChange]);
   useEffect(() => {
-    const dom = editor.view.dom;
+    const dom = mountedEditorDom(editor);
     const onComposed = (event: CompositionEvent) => {
       composedTextRef.current = event.data;
     };
@@ -2075,7 +2133,7 @@ function ComposerPromptEditorTiptapInner(
   // A real key repeat produces input right away. The picker can outlive keyup.
   useEffect(() => {
     if (!isMacPlatform(navigator.platform)) return;
-    const dom = editor.view.dom;
+    const dom = mountedEditorDom(editor);
     const finish = () => {
       if (!pendingAccentRef.current) return;
       pendingAccentRef.current = false;
@@ -2253,7 +2311,7 @@ function ComposerPromptEditorTiptapInner(
       end: normalizedExpandedCursor,
     };
     setIsEmpty(value.length === 0);
-    const rootElement = editor.view.dom;
+    const rootElement = mountedEditorDom(editor);
     const isFocused = Boolean(rootElement && document.activeElement === rootElement);
     if (!initialSelection && previousSnapshot.value === value && !isFocused) return;
 
@@ -2415,6 +2473,35 @@ function ComposerPromptEditorTiptapInner(
       },
       captureAttachmentInsertion: () =>
         editor ? captureComposerAttachmentInsertion(editor) : undefined,
+      removeAttachments: (batch) => {
+        if (!editor.isEditable || editor.view.composing || waitingDraftRef.current) return null;
+        const { tr } = editor.state;
+        const contextIds = attachmentContextIds(batch);
+        const chips = findChildren(
+          tr.doc,
+          (node) =>
+            node.type.name === "composer-context-reference" && contextIds.has(node.attrs.contextId),
+        );
+        // Work backwards so repeated references keep their positions. Take one
+        // adjoining space with each chip, as a thumbnail's remove button does.
+        for (const { pos, node } of chips.toReversed()) {
+          const after = tr.doc.resolve(pos + node.nodeSize);
+          const end = after.pos + (after.nodeAfter?.text?.startsWith(" ") ? 1 : 0);
+          const takeBefore =
+            (end === after.pos || end === after.end()) &&
+            tr.doc.resolve(pos).nodeBefore?.text?.endsWith(" ");
+          tr.delete(takeBefore ? pos - 1 : pos, end);
+        }
+        tr.step(new AttachmentStep(batch, true));
+        editor.view.dispatch(markAsClipboardEdit(tr, "cut"));
+        const doc = editor.state.doc;
+        const depth = undoDepth(editor.state);
+        return () =>
+          !editor.isDestroyed &&
+          editor.state.doc === doc &&
+          undoDepth(editor.state) === depth &&
+          editor.commands.undo();
+      },
       pasteWithFiles: ({ clipboardData, references, insertion, onUndone }) => {
         const { view } = editor;
         const place = insertion?.take() ?? null;
@@ -2583,7 +2670,7 @@ function ComposerPromptEditorTiptapInner(
   // React draws a code block beside the editor's own element, so what happens to the clipboard
   // inside one passes only the element around both. So does what happens in a comment's field.
   const isInEditor = (event: React.ClipboardEvent) =>
-    event.target instanceof Element && editor.view.dom.contains(event.target);
+    event.target instanceof Element && mountedEditorDom(editor).contains(event.target);
 
   return (
     <RichComposerSkillsContext value={skills}>

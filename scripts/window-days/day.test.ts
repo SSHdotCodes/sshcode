@@ -3,6 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { it } from "vite-plus/test";
 import { makeDay, open as openChat, playDay } from "./day.ts";
+import { installFaults } from "./faults.ts";
 import { build, inSandbox } from "./sandbox.ts";
 
 // Like the benchmark, this uses an existing production build. Do not start a dev server
@@ -16,6 +17,17 @@ windowTest(
     await playDay(makeDay(71, 1));
   },
   30000,
+);
+
+windowTest(
+  "keeps the other window's next draft when Send races its save (window seed 9790100)",
+  async () => {
+    await playDay({
+      paired: true,
+      steps: [{ action: "together", chat: 2, window: 1, detour: "switch" }],
+    });
+  },
+  60000,
 );
 
 windowTest(
@@ -113,6 +125,87 @@ windowTest(
         { action: "snooze", chat: 1, detour: "background", window: 1 },
         { action: "split", chat: 2, detour: "reload", window: 2 },
       ],
+    });
+  },
+  60000,
+);
+
+windowTest(
+  "keeps the picture with the edited message after a reorder and a reload",
+  async () => {
+    await playDay({
+      paired: true,
+      steps: [{ action: "queue picture", chat: 3, detour: "reload", window: 2 }],
+    });
+  },
+  60000,
+);
+
+windowTest(
+  "a late RPC write during a simulated disconnect behaves like Chrome with preview routing (window seed 714003)",
+  async () => {
+    await inSandbox(async ({ context, signIn }) => {
+      await context.routeWebSocket("**/test-socket", () => {});
+      await context.addInitScript(installFaults);
+      const page = await context.newPage();
+      await page.route("**/test-page", (route) =>
+        route.fulfill({ contentType: "text/html", body: "<title>Offline test</title>" }),
+      );
+      await page.goto(new URL("/test-page", signIn).href);
+      await page.evaluate(async () => {
+        const socket = new WebSocket("ws://" + location.host + "/test-socket");
+        await new Promise<void>((resolve, reject) => {
+          socket.addEventListener("open", () => resolve());
+          socket.addEventListener("error", () => reject(new Error("Did not connect")));
+        });
+        window.day.disconnect();
+        // Native WebSocket logs the closing write but does not throw into its caller.
+        socket.send("late request");
+      });
+    });
+  },
+  30000,
+);
+
+windowTest(
+  "sshcode open shows the newest chat in the folder and returns to the draft by chat and computer ID",
+  async () => {
+    await playDay({
+      paired: true,
+      steps: [{ action: "sshcode open", chat: 2, detour: "reload", window: 1 }],
+    });
+  },
+  60000,
+);
+
+windowTest(
+  "a reply in the other window stays unread until focus returns (window seed 714032)",
+  async () => {
+    await playDay({
+      paired: true,
+      steps: [{ action: "unread", chat: 3, detour: "stay", window: 1 }],
+    });
+  },
+  60000,
+);
+
+windowTest(
+  "answers a numbered choice in the other window (window seed 1300000)",
+  async () => {
+    await playDay({
+      paired: true,
+      steps: [{ action: "ask", chat: 3, detour: "background", window: 1 }],
+    });
+  },
+  60000,
+);
+
+windowTest(
+  "retries a scheduled message after losing the reply and reloading (window seed 1320023)",
+  async () => {
+    await playDay({
+      paired: true,
+      steps: [{ action: "schedule", chat: 1, detour: "reload", window: 2 }],
     });
   },
   60000,

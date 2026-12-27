@@ -11,7 +11,7 @@ import {
   type OrchestrationMessageContext,
   type ThreadContextRecord,
 } from "@t3tools/contracts";
-import { ArrowUpIcon } from "lucide-react";
+import { ArrowUpIcon, SquareIcon } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { collapseExpandedComposerCursor, detectComposerTrigger } from "../composer-logic";
@@ -43,6 +43,8 @@ export function OverviewComposer(props: {
   onSend: (text: string, context?: OrchestrationMessageContext) => void;
   autoFocus: boolean;
   busy?: boolean;
+  /** Ends the answer at work; takes Send's place while there is one. */
+  onStop?: (() => void) | null;
 }) {
   // Kept like a chat's draft, so leaving Overview does not lose a half-typed question.
   const target = overviewDraftTarget(props.environmentId);
@@ -253,16 +255,33 @@ export function OverviewComposer(props: {
             onPaste={() => {}}
           />
         </div>
-        <Button
-          type="submit"
-          size="icon-sm"
-          // Same resting look as the chat composer's send button: grey until there's a question.
-          variant="composer-send"
-          disabled={props.busy || draft.text.trim().length === 0 || draft.text.length > 4_000}
-          aria-label="Send"
-        >
-          <ArrowUpIcon />
-        </Button>
+        {props.onStop ? (
+          <Button
+            key="stop"
+            type="button"
+            size="icon-sm"
+            variant="composer-stop"
+            aria-label="Stop"
+            onClick={(event) => {
+              // The second click of a double click on Send lands here.
+              if (event.detail <= 1) props.onStop?.();
+            }}
+          >
+            <SquareIcon className="size-3 fill-current" />
+          </Button>
+        ) : (
+          <Button
+            key="send"
+            type="submit"
+            size="icon-sm"
+            // Same resting look as the chat composer's send button: grey until there's a question.
+            variant="composer-send"
+            disabled={props.busy || draft.text.trim().length === 0 || draft.text.length > 4_000}
+            aria-label="Send"
+          >
+            <ArrowUpIcon />
+          </Button>
+        )}
       </form>
       {draft.text.length > 4_000 ? (
         <p className="pt-1 text-xs text-muted-foreground">

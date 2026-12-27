@@ -27,6 +27,7 @@ import {
   isPathSuggestionCurrent,
   parseStandaloneComposerSlashCommand,
   replaceTextRange,
+  sentPromptText,
 } from "./composer-logic";
 import { carryDisplacedCustomAnswerIntoPrompt } from "./pendingUserInput";
 import { formatTerminalContextReference } from "./lib/terminalContext";
@@ -954,4 +955,15 @@ describe("a chat described in brackets", () => {
   it("leaves a plain @ query a file and chat picker", () => {
     expect(detectComposerTrigger("@src", 4)?.kind).toBe("path");
   });
+});
+
+it.each([
+  ["  hello  \n\n", "hello"],
+  [" /compact", "/compact"],
+  ["\n \n    if ready:\n        go()\n", "    if ready:\n        go()"],
+  ["\tNorth\nUnits\t13\t", "\tNorth\nUnits\t13\t"],
+  ["\tNorth\t", "\tNorth\t"],
+  [" \n\t ", ""],
+])("sends %j as %j", (written, sent) => {
+  expect(sentPromptText(written)).toBe(sent);
 });

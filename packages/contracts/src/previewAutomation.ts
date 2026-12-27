@@ -104,7 +104,19 @@ export const PreviewAutomationProfile = Schema.Struct({
 });
 export type PreviewAutomationProfile = typeof PreviewAutomationProfile.Type;
 
+// Keep the device catalog on the resize input. Five tool outputs need only the ID
+// of the selected preset, which still has to pass the full viewport check.
+const [fill, freeform, preset] = PreviewViewportSetting.members;
+const ReportedViewport = Schema.Union([
+  fill,
+  freeform,
+  preset
+    .mapFields((fields) => ({ ...fields, presetId: Schema.String }))
+    .pipe(Schema.refine(Schema.is(preset))),
+]);
+
 export const PreviewAutomationStatus = Schema.Struct({
+  notice: Schema.optional(Schema.String),
   available: Schema.Boolean,
   unavailableReason: Schema.optionalKey(Schema.String),
   visible: Schema.Boolean,
@@ -129,7 +141,7 @@ export const PreviewAutomationStatus = Schema.Struct({
     ),
   ),
   /** Optional for compatibility with desktop hosts predating viewport sizing. */
-  viewportSetting: Schema.optional(PreviewViewportSetting),
+  viewportSetting: Schema.optional(ReportedViewport),
   /** Measured guest-page viewport in CSS pixels when a webview is ready. */
   viewport: Schema.optional(PreviewRenderedViewportSize),
   /** Server hosts: a file picker the page opened, answered with preview_act action upload. */
@@ -361,7 +373,7 @@ export type PreviewAutomationResizeInput = typeof PreviewAutomationResizeInput.T
 
 export const PreviewAutomationResizeResult = Schema.Struct({
   tabId: PreviewTabId,
-  setting: PreviewViewportSetting,
+  setting: ReportedViewport,
   viewport: PreviewRenderedViewportSize,
 });
 export type PreviewAutomationResizeResult = typeof PreviewAutomationResizeResult.Type;
@@ -777,6 +789,7 @@ export const PreviewAutomationActionEvent = Schema.Struct({
 export type PreviewAutomationActionEvent = typeof PreviewAutomationActionEvent.Type;
 
 export const PreviewAutomationSnapshot = Schema.Struct({
+  notice: Schema.optional(Schema.String),
   tabId: Schema.optional(PreviewTabId),
   truncated: Schema.optional(Schema.Boolean),
   url: Schema.String,

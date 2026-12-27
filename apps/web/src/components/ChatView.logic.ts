@@ -21,6 +21,7 @@ import {
   type ProviderInteractionMode,
   ProviderDriverKind,
   type ProviderInstanceId,
+  type ScheduledTask,
   type ServerProvider,
   type ScopedProjectRef,
   type ScopedThreadRef,
@@ -31,10 +32,7 @@ import {
   type WorktreeSetupSnapshot,
 } from "@t3tools/contracts";
 import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
-import {
-  isSingleRowReplacement,
-  visibleTurnItemsRevision,
-} from "@t3tools/client-runtime/state/orchestration-v2-projection";
+import { visibleTurnItemChangeIndex } from "@t3tools/client-runtime/state/orchestration-v2-projection";
 import * as DateTime from "effect/DateTime";
 import type { ActivePlanState } from "../session-logic";
 import { parseScopedThreadKey, scopedThreadKey } from "@t3tools/client-runtime/environment";
@@ -450,9 +448,12 @@ function estimateValueChars(value: unknown, depth: number): number {
 }
 
 function estimateTimelineChars(entries: readonly unknown[]): number {
+  // Either limit alone forces eviction down to the two protected chats.
+  if (entries.length > MAX_REMEMBERED_TIMELINE_ENTRIES) return 0;
   let total = 0;
   for (let index = 0; index < entries.length; index += 1) {
     total += estimateValueChars(entries[index], 0);
+    if (total > MAX_REMEMBERED_TIMELINE_CHARS) break;
   }
   return total;
 }
@@ -824,10 +825,14 @@ export function resolveComposerProviderSelection(input: {
         ),
       )
       .find((entry) => entry !== undefined) ??
-    resolveSelectableProviderInstanceEntry(
-      compatibleEntries.filter((entry) => entry.driverKind === requestedDriverKind),
-      undefined,
-    ) ??
+    // With nothing picked yet, a ready agent comes before the first one in the list: at
+    // startup that one may still wait for its check, and a quick first message would fail.
+    (input.lockedProvider || requestedEntry
+      ? resolveSelectableProviderInstanceEntry(
+          compatibleEntries.filter((entry) => entry.driverKind === requestedDriverKind),
+          undefined,
+        )
+      : undefined) ??
     resolveSelectableProviderInstanceEntry(compatibleEntries, undefined);
   const unavailableProviderInstanceId = selectedProviderEntry
     ? undefined
@@ -1065,12 +1070,63 @@ export function collectUserMessageBlobPreviewUrls(message: ChatMessage): string[
   return previewUrls;
 }
 
+/** One entry per picture, in their order; undefined for one without a preview made here. */
+export function previewUrlsToHandOff(message: ChatMessage): Array<string | undefined> {
+  return (message.attachments ?? []).flatMap((attachment) => {
+    if (attachment.type !== "image" || !isImageAttachment(attachment)) return [];
+    // One restored with the draft shows its stored data.
+    return [attachment.previewUrl?.startsWith("blob:") ? attachment.previewUrl : undefined];
+  });
+}
+
+/** Which local picture stands in for each picture of a sent message until the server's one loads. */
+export function handedOffPreviewUrlById(
+  attachments: ReadonlyArray<{ readonly id: string; readonly type: string }>,
+  previewUrls: ReadonlyArray<string | undefined>,
+): Map<string, string> {
+  const urls = new Map<string, string>();
+  let index = 0;
+  for (const { id, type } of attachments) {
+    if (type !== "image") continue;
+    const url = previewUrls[index++];
+    if (url !== undefined) urls.set(id, url);
+  }
+  return urls;
+}
+
 export interface PullRequestDialogState {
   initialReference: string | null;
   key: number;
 }
 
 export { readFileAsDataUrl } from "../lib/imageCompression";
+
+/** A repeated create returns the saved task, which may already have run or been edited. */
+export function scheduledMessageConfirmation(
+  task: Pick<ScheduledTask, "schedule" | "enabled" | "nextRunAt">,
+  requestedTime: string,
+  computer: string,
+) {
+  if (task.schedule.type !== "once" || !task.enabled || !task.nextRunAt) {
+    return {
+      type: "warning" as const,
+      title: "Schedule already exists",
+      description: `Check the task on ${computer} before scheduling again.`,
+    };
+  }
+  const savedTime = new Date(task.nextRunAt);
+  const description = `${computer} · ${savedTime.toLocaleString([], {
+    dateStyle: "medium",
+    timeStyle: "short",
+  })}`;
+  return savedTime.getTime() === Date.parse(requestedTime)
+    ? { type: "success" as const, title: "Message scheduled", description }
+    : {
+        type: "warning" as const,
+        title: "Message already scheduled for a different time",
+        description: `${description}. Open the task to change the time.`,
+      };
+}
 
 export function resolveSendEnvMode(input: {
   requestedEnvMode: DraftThreadEnvMode;
@@ -1552,12 +1608,11 @@ export function projectVisibleUserItems(
   previous: VisibleUserItemsProjection | null,
 ): VisibleUserItemsProjection {
   if (previous !== null) {
-    const revision = visibleTurnItemsRevision(visibleTurnItems);
+    const index = visibleTurnItemChangeIndex(previous.visibleTurnItems, visibleTurnItems);
     if (
-      revision.index !== null &&
-      isSingleRowReplacement(visibleTurnItemsRevision(previous.visibleTurnItems), revision) &&
-      previous.visibleTurnItems[revision.index]?.item.type !== "user_message" &&
-      visibleTurnItems[revision.index]?.item.type !== "user_message"
+      index !== null &&
+      previous.visibleTurnItems[index]?.item.type !== "user_message" &&
+      visibleTurnItems[index]?.item.type !== "user_message"
     ) {
       return { ...previous, visibleTurnItems };
     }
@@ -1593,6 +1648,44 @@ export function hasCompactableConversation(input: {
 
 // Task ids for app-owned monitors in the background-work line, apart from provider tasks.
 export const APP_MONITOR_TASK_PREFIX = "app-monitor:";
+
+/** Outside the loaded page a child is known by its node ID. The shell still
+ * has its turn item ID, sibling counts and any held message. */
+export function mergeBackgroundTasks(
+  pending: readonly OrchestrationV2PendingBackgroundTask[],
+  shell: readonly OrchestrationV2PendingBackgroundTask[] = [],
+) {
+  const children = new Map<ThreadId, OrchestrationV2PendingBackgroundTask>();
+  for (const task of shell) {
+    if (task.kind === "subagent" && task.childThreadId) children.set(task.childThreadId, task);
+  }
+  const tasks = new Map<string, OrchestrationV2PendingBackgroundTask>();
+  for (const task of pending) {
+    const child =
+      task.kind === "subagent" && task.childThreadId ? children.get(task.childThreadId) : undefined;
+    const current = child ?? task;
+    tasks.set(current.taskId, current);
+  }
+  for (const task of shell) tasks.set(task.taskId, task);
+  return tasks;
+}
+
+/** The title already names the most recently active monitor. Its Stop goes first,
+ * with its full name still available for confirmation. */
+export function backgroundWorkDetails<T extends { taskId: string; label: string }>(
+  items: ReadonlyArray<T>,
+  titleTaskId: string | null,
+  canStopMonitors: boolean,
+) {
+  const details: Array<{ item: T; label: string | null }> = [];
+  for (const item of items) {
+    if (item.taskId !== titleTaskId) details.push({ item, label: item.label });
+    else if (canStopMonitors && item.taskId.startsWith(APP_MONITOR_TASK_PREFIX)) {
+      details.unshift({ item, label: null });
+    }
+  }
+  return details;
+}
 
 export interface BackgroundWorkBannerStopItem {
   readonly held?: unknown;
@@ -1789,10 +1882,8 @@ export function hasServerAcknowledgedLocalDispatch(input: {
   );
 }
 
-// Returning to the window should land the caret in the composer, so the reader can type right
-// away. The exceptions are places where focus is deliberate: another text field, a terminal in
-// the drawer or the right panel, or an open dialog or popup. A focused button outside those is
-// not one of them, so it yields to the composer.
+// Tab from the browser chrome also fires window focus. Stealing keyboard focus from the first
+// or last control then traps Tab in the composer. A button left focused by a click can yield.
 export function shouldRefocusComposerOnWindowFocus(
   activeElement:
     | (Pick<Element, "tagName" | "closest" | "getAttribute"> & { isContentEditable?: boolean })
@@ -1814,7 +1905,7 @@ export function shouldRefocusComposerOnWindowFocus(
   }
   return (
     activeElement.closest(
-      '[role="dialog"], [role="alertdialog"], [data-slot$="-popup"], [data-terminal-owner]',
+      ':focus-visible, [role="dialog"], [role="alertdialog"], [data-slot$="-popup"], [data-terminal-owner]',
     ) === null
   );
 }

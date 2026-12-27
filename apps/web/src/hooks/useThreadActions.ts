@@ -39,6 +39,8 @@ import { forgetUnsentTextsOfChat } from "../lib/forgetUnsentTexts";
 import { markChatDeletedHere } from "../lib/vanishedChat";
 import { environmentSession, readEnvironmentScope, readOperateRefusal } from "../state/session";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { displayLabelsAtom } from "../state/environmentLabels";
+import { environmentPresentations } from "../state/presentation";
 import { environmentServerConfigsAtom } from "../state/server";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import { orchestrationEnvironment } from "../state/orchestration";
@@ -86,13 +88,21 @@ const archivingThreadKeys = new Set<string>();
 // including the worktree choice and cleanup, until it succeeds or fails.
 const deletingThreads = new Map<string, Promise<AtomCommandResult<unknown, unknown>>>();
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
-import { usePrivacyLabel } from "./usePrivacyMode";
+import { privateNameNow, usePrivacyLabel } from "./usePrivacyMode";
 import { useClientSettings } from "./useSettings";
 import * as ThreadUndo from "./threadUndo";
 import { showThreadUndoNotice } from "./showThreadUndoNotice";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
+
+function offlineComputer({ environmentId }: ScopedThreadRef) {
+  const computer = appAtomRegistry.get(environmentPresentations.presentationAtom(environmentId));
+  if (!computer || computer.connection.phase === "connected") return null;
+  const name =
+    appAtomRegistry.get(displayLabelsAtom).get(environmentId) ?? computer.entry.target.label;
+  return privateNameNow("Computer", environmentId, name);
+}
 
 export class ThreadArchiveBlockedError extends Schema.TaggedError<ThreadArchiveBlockedError>()(
   "ThreadArchiveBlockedError",
@@ -499,6 +509,7 @@ export function useThreadActions() {
       showThreadUndoNotice({
         action: "Archived",
         claim: action,
+        offlineComputer: () => offlineComputer(threadRef),
         // Undo also brings the reader back when archiving moved them to a draft.
         undo: async () => {
           const unarchived = await unarchiveThread(threadRef, { navigate: shouldNavigateToDraft });
@@ -638,7 +649,11 @@ export function useThreadActions() {
       };
       const orphanedWorktreePath = await findOrphanedWorktreePath(survivingThreads);
       const displayWorktreePath = orphanedWorktreePath
-        ? formatWorktreePathForDisplay(orphanedWorktreePath)
+        ? privateLabel(
+            "Folder",
+            orphanedWorktreePath,
+            formatWorktreePathForDisplay(orphanedWorktreePath),
+          )
         : null;
       const localApi = readLocalApi();
       let canDeleteWorktree = false;
@@ -690,17 +705,42 @@ export function useThreadActions() {
               )
             : null,
         ]);
-        const looseCommits = commits?._tag === "Success" ? commits.value.looseCommits : undefined;
+        const losses = commits?._tag === "Success" ? commits.value : undefined;
+        const label = (entry: string) => privateLabel("Folder", entry, entry);
         const uncommitted =
           status?._tag === "Success" ? status.value.workingTree.files.length : null;
         const choiceResult = await settlePromise(
           async () =>
             (await requestChoiceDialog(
-              worktreeDeletionQuestion(orphanedWorktreePath, uncommitted, looseCommits),
-              [
-                { id: "keep", label: "Delete chat only", variant: "outline" },
-                { id: "delete", label: "Delete chat and worktree", variant: "destructive" },
-              ],
+              worktreeDeletionQuestion(
+                displayWorktreePath ?? orphanedWorktreePath,
+                uncommitted,
+                losses?.looseCommits,
+                {
+                  ...(losses?.ignoredEntries
+                    ? { ignoredEntries: losses.ignoredEntries.map(label) }
+                    : {}),
+                  ...(losses?.keptPath
+                    ? {
+                        keptPath:
+                          losses.keptPath === "invalid rule"
+                            ? losses.keptPath
+                            : label(losses.keptPath),
+                      }
+                    : {}),
+                  moreIgnored: losses?.moreIgnored ?? false,
+                },
+              ),
+              losses?.keptPath
+                ? [{ id: "keep", label: "Delete chat", variant: "destructive" as const }]
+                : [
+                    { id: "keep", label: "Delete chat only", variant: "outline" as const },
+                    {
+                      id: "delete",
+                      label: "Delete chat and worktree",
+                      variant: "destructive" as const,
+                    },
+                  ],
             )) ?? null,
         );
         if (choiceResult._tag === "Failure") {
@@ -710,7 +750,7 @@ export function useThreadActions() {
         if (choiceResult.value === null) {
           return AsyncResult.failure(Cause.interrupt());
         }
-        shouldDeleteWorktree = choiceResult.value === "delete";
+        shouldDeleteWorktree = !losses?.keptPath && choiceResult.value === "delete";
         // An agent can write while the question is open. Leave Git's final
         // check in place unless the person agreed to discard uncommitted work.
         discardWorktreeChanges = uncommitted !== null && uncommitted > 0;
@@ -895,6 +935,7 @@ export function useThreadActions() {
       getCurrentRouteThreadRef,
       loadSessionState,
       loadWorktreeThreadIds,
+      privateLabel,
       refreshVcsStatus,
       removeWorktree,
       router,
@@ -1009,6 +1050,7 @@ export function useThreadActions() {
         showThreadUndoNotice({
           action: "Unpinned",
           claim: action,
+          offlineComputer: () => offlineComputer(target),
           undo: async () => {
             // Pinning wakes a sleeping chat, and this only takes the unpin back.
             const snoozedUntil = readThreadShell(target)?.snoozedUntil ?? null;
@@ -1080,6 +1122,7 @@ export function useThreadActions() {
       showThreadUndoNotice({
         action: "Settled",
         claim: action,
+        offlineComputer: () => offlineComputer(target),
         undo: async () => {
           const unsettled = await unsettleThread(target, before);
           if (unsettled._tag !== "Success") return unsettled;
@@ -1260,6 +1303,7 @@ export function useThreadActions() {
       showThreadUndoNotice({
         action: "Snoozed",
         claim: action,
+        offlineComputer: () => offlineComputer(target),
         undo: () => {
           if (previous === null || Date.parse(previous) <= Date.now())
             return unsnoozeThread(target);

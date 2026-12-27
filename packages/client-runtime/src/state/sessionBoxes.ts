@@ -383,14 +383,18 @@ export function presentSessionBox(
         : sessionBoxStepText(activity, working ? step : null)
       : limited
         ? "Hit a usage limit"
-        : age;
+        : failed
+          ? REASON_TEXT.failed
+          : age;
   const statusShort = asking
     ? REASON_TEXT[reason ?? "question"]
     : activity !== null
       ? SESSION_BOX_ACTIVITY_INFO[activity].verb
       : limited
         ? "Limit"
-        : age;
+        : failed
+          ? REASON_TEXT.failed
+          : age;
   const since = working
     ? step?.startedAt
       ? DateTime.formatIso(step.startedAt)

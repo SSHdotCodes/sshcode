@@ -10,6 +10,7 @@ import {
 } from "@t3tools/contracts";
 import {
   createKeybindingShortcutMatcher,
+  fixedShortcutKey,
   isMacPlatform,
   matchesKeybindingShortcutModifiers,
   normalizeEventKey,
@@ -23,6 +24,19 @@ import { projectScriptIdFromCommand } from "./projectScripts";
 
 export type { ShortcutEventLike, ShortcutModifierStateLike } from "@t3tools/shared/keybindings";
 export { shortcutKeyFromEvent } from "@t3tools/shared/keybindings";
+
+/** A client-only help chord yields to every configured command. */
+export function isKeyboardShortcutsHelpEvent(event: ShortcutEventLike, platform: string): boolean {
+  return (
+    event.shiftKey &&
+    !event.altKey &&
+    (isMacPlatform(platform) ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) &&
+    (event.key === "?" ||
+      event.key === "/" ||
+      // The key it is on in the US layout, unless that types a minus: German zooms out with it.
+      (event.code === "Slash" && event.key !== "_" && event.key !== "-"))
+  );
+}
 
 export interface ShortcutMatchContext {
   terminalFocus: boolean;
@@ -383,17 +397,25 @@ export function threadTraversalDirectionFromCommand(
   return null;
 }
 
+/** Whether a key goes to another chat: the next, the one before, or one by its number. */
+export function isThreadNavigationShortcut(
+  event: ShortcutEventLike,
+  keybindings: ResolvedKeybindingsConfig,
+  options?: ShortcutResolveOptions,
+): boolean {
+  const command = resolveShortcutCommand(event, keybindings, options);
+  return (
+    threadTraversalDirectionFromCommand(command) !== null ||
+    threadJumpIndexFromCommand(command ?? "") !== null
+  );
+}
+
 export function shouldShowThreadJumpHintsForModifiers(
   modifiers: ShortcutModifierStateLike,
   keybindings: ResolvedKeybindingsConfig,
   options?: ShortcutMatchOptions,
 ): boolean {
-  // The embedded terminal owns keystrokes while it has focus: the Ghostty
-  // surface encodes the keydown and can write the pressed key into the shell
-  // before our window-level shortcut handling ever runs, regardless of any
-  // configured `when` clause on the jump command. Advertising jump hints
-  // here would promise a shortcut that instead types into the terminal, so
-  // never show them while the terminal is focused.
+  // Holding Ctrl or Cmd is routine in a shell (Ctrl+C, Cmd+V), so the hints do not flash over it.
   if (resolveContext(options).terminalFocus) {
     return false;
   }
@@ -514,7 +536,7 @@ export function isTerminalClearShortcut(
     return false;
   }
 
-  const key = event.key.toLowerCase();
+  const key = fixedShortcutKey(event);
 
   if (key === "l" && event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
     return true;

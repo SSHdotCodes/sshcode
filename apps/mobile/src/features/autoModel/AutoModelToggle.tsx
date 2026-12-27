@@ -1,4 +1,5 @@
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
+import { autoModelAvailable } from "@t3tools/client-runtime/auto-model";
 import { autoModelSwitchSeedPatch } from "@t3tools/client-runtime/state/shared-settings";
 import { AuthSettingsWriteScope, type EnvironmentId, type ServerConfig } from "@t3tools/contracts";
 import * as Haptics from "expo-haptics";
@@ -20,7 +21,8 @@ import {
 import { useAtomCommand } from "../../state/use-atom-command";
 import { alertSettingsNotSaved } from "../settings/settingsNotSavedAlert";
 
-const serverSwitch = (config: ServerConfig | null) => config?.settings.autoModelEnabled;
+const serverSwitch = (config: ServerConfig | null) =>
+  autoModelAvailable(config) ? config?.settings.autoModelEnabled : false;
 
 /**
  * The owner's Auto switch on this server once it holds one; before that, and on older servers,
@@ -87,7 +89,11 @@ export function AutoModelSwitchSeed() {
 export function AutoModelToggle({ environmentId }: { environmentId: EnvironmentId | null }) {
   const [enabled, setEnabled] = useAutoModelEnabled(environmentId);
   const owner = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
-  if (!owner) return null;
+  const available = useAtomValue(
+    serverEnvironment.configValueAtom(environmentId),
+    autoModelAvailable,
+  );
+  if (!owner || !available) return null;
   return (
     <Pressable
       accessibilityRole="switch"

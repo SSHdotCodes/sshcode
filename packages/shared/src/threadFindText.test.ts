@@ -37,6 +37,17 @@ it("excludes structured context chips without joining text across them", () => {
   ).toEqual(["before", "after"]);
 });
 
+it("finds filenames and image names on their own, without the context IDs or hidden details", () => {
+  expect(
+    searchableMessageSegments({
+      role: "user",
+      streaming: false,
+      text: "See [night-roster.csv](t3-context://v1/file/opaque-file)![gate.jpg](t3-context://v1/image/opaque-picture)now",
+      context: { version: 1, records: [] },
+    }),
+  ).toEqual(["See ", "night-roster.csv", "gate.jpg", "now"]);
+});
+
 it("does not upgrade literal legacy tags in messages with structured context", () => {
   const text =
     "<terminal_context>\n- Terminal 1 line 12:\n  12 | visible output\n</terminal_context>";
@@ -108,6 +119,9 @@ it("searches displayed prose and file-chip labels without hidden paths", () => {
   ).toEqual(["important description actual.ts. inline-example.ts · L42"]);
   expect(assistantSegments("[label](src/main.ts#L3C2)", "/workspace/repo")).toEqual([
     "label main.ts · L3:C2",
+  ]);
+  expect(assistantSegments("`/tmp/a.ts:42-50` and [it](/tmp/b.ts#L3-L9)")).toEqual([
+    "a.ts · L42–50 and it b.ts · L3–9",
   ]);
   expect(assistantSegments("[label](src/main.ts#L3C2)")).toEqual(["label"]);
   expect(

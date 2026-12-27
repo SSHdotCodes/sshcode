@@ -11,6 +11,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { classifyClaudeNativeTool } from "@t3tools/shared/claudeNativeTools";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { PATCH_RENDER_PREFIX_ARGS } from "../vcs/GitVcsDriverCore.ts";
@@ -211,20 +212,68 @@ const make = Effect.gen(function* () {
         return id !== undefined && SHA.test(id) ? id : undefined;
       }),
     );
+  const otherBranches = (branch: string | undefined) => {
+    const escaped =
+      branch && branch !== "(detached)" ? branch.replace(/[\\*?[]/g, "\\$&") : undefined;
+    return [
+      "--not",
+      ...(escaped ? [`--exclude=${escaped}`] : []),
+      "--branches",
+      ...(escaped ? [`--exclude=*/${escaped}`] : []),
+      "--remotes",
+    ];
+  };
   // A delegated worktree's first checkout records its exact base, even when
   // workspace preparation originally used HEAD or another moving ref.
-  const worktreeBase = (cwd: string) =>
-    output(cwd, ["reflog", "show", "--no-show-signature", "--format=%H", "HEAD"]).pipe(
-      Effect.map((text) => {
-        const id = text?.trim().split("\n").at(-1);
-        return id !== undefined && SHA.test(id) ? id : undefined;
-      }),
-    );
+  const worktreeBase = Effect.fnUntraced(function* (cwd: string) {
+    const log = yield* output(cwd, [
+      "reflog",
+      "show",
+      "--no-show-signature",
+      "--format=%H",
+      "HEAD",
+    ]);
+    const id = log?.trim().split("\n").at(-1);
+    if (id !== "") return id && SHA.test(id) ? id : undefined;
+    // With no reflog, stop at the first-parent commit shared with another branch.
+    // HEAD itself can already include work from before the team formed.
+    const branch = (yield* output(cwd, ["branch", "--show-current"]))?.trim();
+    if (!branch) return undefined;
+    const commits = (yield* output(cwd, [
+      "rev-list",
+      "--first-parent",
+      "--parents",
+      "HEAD",
+      ...otherBranches(branch),
+      "--",
+    ]))
+      ?.trim()
+      .split("\n")
+      .filter(Boolean);
+    const [oldest, base] = commits?.at(-1)?.split(" ") ?? [];
+    if (!oldest || !SHA.test(oldest)) return undefined;
+    if (base) return SHA.test(base) ? base : undefined;
+    // Only a real root owns the entire initial tree. A shallow boundary can look like one.
+    if ((yield* output(cwd, ["rev-parse", "--is-shallow-repository"]))?.trim() !== "false")
+      return undefined;
+    const empty = (yield* output(cwd, [
+      "hash-object",
+      "-t",
+      "tree",
+      (yield* HostProcess.Platform) === "win32" ? "NUL" : "/dev/null",
+    ]))?.trim();
+    return empty && SHA.test(empty) ? empty : undefined;
+  });
   const dirty = (cwd: string) =>
     output(cwd, STATUS_ARGS).pipe(
       Effect.map((status) => (status === undefined ? undefined : new Set(dirtyPaths(status)))),
     );
-  const ownCommittedPaths = Effect.fnUntraced(function* (cwd: string, base: string, head: string) {
+  const ownCommittedPaths = Effect.fnUntraced(function* (
+    cwd: string,
+    base: string,
+    head: string,
+    branch: string | undefined,
+  ) {
     const range = `${base}..${head}`;
     const reflog = yield* output(cwd, [
       "reflog",
@@ -258,6 +307,18 @@ const make = Effect.gen(function* () {
       "--no-renames",
       "-z",
     ];
+    // With reflogs off a fast-forward looks like a series of local commits. Only
+    // credit commits unique to this checkout, not ones already on another branch.
+    if (reflog === undefined) return undefined;
+    if (!reflog.trim()) {
+      return yield* output(cwd, [
+        ...logArgs,
+        "--first-parent",
+        range,
+        ...otherBranches(branch),
+        "--",
+      ]);
+    }
     if (moves.length === 0) return yield* output(cwd, [...logArgs, "--first-parent", range, "--"]);
     // A fast-forward, checkout, reset or rebase start has no merge commit, so the inherited
     // commits are first-parent too; the reflog is what tells them apart.
@@ -341,7 +402,8 @@ const make = Effect.gen(function* () {
       if (names === undefined) return undefined;
       // Only attribute paths touched by commits on this worktree's first-parent
       // branch. A merge can import many sibling edits without editing them here.
-      const own = names === "" ? "" : yield* ownCommittedPaths(cwd, base, head);
+      const branch = /(?:^|\0)# branch\.head ([^\0]+)\0/u.exec(status)?.[1];
+      const own = names === "" ? "" : yield* ownCommittedPaths(cwd, base, head, branch);
       if (own === undefined) return undefined;
       const ownPaths = new Set(own.split("\0"));
       committed = new Set(

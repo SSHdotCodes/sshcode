@@ -11,6 +11,8 @@ export const PREVIEW_ERROR_CODE_MESSAGES: Readonly<Record<string, string>> = Obj
   ERR_CONNECTION_REFUSED: "Connection refused",
   ERR_CONNECTION_RESET: "Connection was reset",
   ERR_CONNECTION_CLOSED: "Connection was closed",
+  ERR_EMPTY_RESPONSE: "The site closed the connection without replying",
+  ERR_INVALID_AUTH_CREDENTIALS: "The site requires valid sign-in details",
   ERR_CONNECTION_TIMED_OUT: "Connection timed out",
   ERR_INTERNET_DISCONNECTED: "No internet connection",
   ERR_TIMED_OUT: "Connection timed out",

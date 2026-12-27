@@ -640,13 +640,14 @@ export const ChatHeader = memo(function ChatHeader({
         <span
           className="dc-header-actions"
           style={{
+            // The window buttons grow with the interface font size.
             marginRight: rightPanelOpen
-              ? 40
-              : memberListShown
-                ? 8
+              ? "2.5rem"
+              : memberListShown || inSplitPane
+                ? "0.5rem"
                 : sideChatControlShown
-                  ? 128
-                  : 96,
+                  ? "8rem"
+                  : "6rem",
           }}
         >
           <ComputerUseStatus

@@ -72,14 +72,13 @@ import {
   useState,
 } from "react";
 
-import { useKeptText } from "~/hooks/useKeptText";
+import { useKeptMessage } from "~/hooks/useKeptMessage";
 import { useKeptWhileClosing } from "~/hooks/useKeptWhileClosing";
 import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { cn } from "~/lib/utils";
 import { displayLabelsAtom } from "../../state/environmentLabels";
 import { teamBoardEnvironment, teamBoardOpenAtom } from "../../state/teamBoard";
 import { useServerConfig } from "../../state/entities";
-import { useSendOnce } from "../../state/sendOnce";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
@@ -971,14 +970,18 @@ function TeamBoardComposer(props: {
   readonly onClearReply: () => void;
   readonly drivers: Drivers;
 }) {
-  const [draft, setDraft] = useKeptText(`team-board:${scopedThreadKey(props.threadRef)}`);
+  const {
+    text: draft,
+    setText: setDraft,
+    sendOnce,
+    clearSent,
+  } = useKeptMessage(`team-board:${scopedThreadKey(props.threadRef)}`);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<ReactNode>(null);
   const post = useAtomCommand(teamBoardEnvironment.post, {
     label: "message the team",
     reportFailure: false,
   });
-  const { sendOnce, edited } = useSendOnce();
   const parsed = parseTeamBoardDraft(draft);
   const lengthError = teamBoardDraftError(draft);
   const canSend = props.canPost && !pending && parsed.text.length > 0 && lengthError === null;
@@ -1002,7 +1005,7 @@ function TeamBoardComposer(props: {
     );
     setPending(false);
     if (result._tag === "Success") {
-      setDraft("");
+      clearSent();
       props.onClearReply();
     } else if (isUnanswered(result)) {
       setError(<UnconfirmedPost environmentId={props.threadRef.environmentId} />);
@@ -1052,7 +1055,6 @@ function TeamBoardComposer(props: {
             props.canPost ? "Message the team" : "This connection can't post to the team"
           }
           onChange={(event) => {
-            edited();
             setDraft(event.target.value);
             setError(null);
           }}

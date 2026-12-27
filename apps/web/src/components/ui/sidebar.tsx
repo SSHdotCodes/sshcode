@@ -110,6 +110,8 @@ function SidebarProvider({
   const isMobile = useIsMobile();
   const [openMobile, setOpenMobile] = React.useState(false);
   const [mobileSheetMounted, setMobileSheetMounted] = React.useState(false);
+  // A sheet left open would come back over the page when the window narrows again.
+  if (!isMobile && openMobile) setOpenMobile(false);
   const setMobileSheetElement = React.useCallback((element: HTMLDivElement | null) => {
     setMobileSheetMounted(element !== null);
   }, []);

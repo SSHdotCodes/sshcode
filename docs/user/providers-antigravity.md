@@ -1,16 +1,15 @@
 # Antigravity
 
 SSHCode runs Google's official Antigravity ACP agent on your selected environment.
-It has its own sign-in, separate from the Antigravity IDE or CLI. Google controls
-which models and account access are available through this agent.
+Google controls which models and account access are available through this agent.
 
 ## Set up Antigravity
 
-On web or desktop, open **Settings > Providers**, choose the environment that runs
-your project, and enable Antigravity. Install its runtime there, then choose
+On web or desktop, open **Settings → Providers**, choose the computer that runs
+your project, and enable Antigravity. Choose **Install Antigravity**, then
 **Sign in** and complete the browser sign-in. Wait for SSHCode to confirm
 account access and load models before starting a thread. Once the runtime is installed,
-you can also sign in from **Settings > Provider accounts** in the mobile app.
+you can also sign in from **Settings → Provider accounts** in the mobile app.
 
 Installation continues if you leave settings or reconnect. Setup requires
 permission to operate the environment; update an older server if it does not offer
@@ -47,11 +46,11 @@ Choose **Sign-in method** in the Antigravity provider settings:
 | Google account             | Personal Google sign-in in the browser                                                       |
 | Gemini Enterprise          | Browser sign-in, GCP project, and GCP location                                               |
 | Gemini API key             | API key; choose Connect without a browser                                                    |
-| Agent Platform / Vertex AI | API key, or GCP project and location with Application Default Credentials on the environment |
+| Agent Platform (Vertex AI) | API key, or GCP project and location with Application Default Credentials on the environment |
 
-The Antigravity API key field is stored in plain text in settings on the
-environment. The agent uses the method and credentials selected for this instance;
-ambient `GEMINI_API_KEY` and Google credential variables do not override them.
+SSHCode stores the **API key** separately on the computer running Antigravity.
+The agent uses the sign-in method and credentials for this instance. The server's
+`GEMINI_API_KEY` and Google credential variables do not override them.
 Changing the method stops the instance's sessions. Sign out before replacing an
 account.
 
@@ -90,9 +89,9 @@ approvals follow [Permission modes](./permission-modes.md).
 Questions with fixed choices still need one of the offered answers, even in
 **Full access**.
 
-SSHCode keeps conversation history and file diffs, but Antigravity cannot rewind
-its conversation. Reverting a thread or editing and resubmitting an earlier turn
-is unavailable. Continue with a follow-up message or start a new thread.
+To change an earlier prompt, use [Edit from here](./composer.md#edit-an-earlier-prompt)
+when available. Antigravity starts a fresh session with the earlier conversation
+as text. Review the confirmation before restoring any files.
 
 Use `/compact` to summarize a long conversation when your Antigravity runtime
 offers that command. If it is unavailable, update Antigravity in provider settings
@@ -137,7 +136,7 @@ The live board and individual worker messages are available in Google's
 ## Accounts and removal
 
 Add an Antigravity provider instance for each Google account in
-**Settings > Providers** on web or desktop. When the runtime is the `agy` CLI,
+**Settings → Providers** on web or desktop. When the runtime is the `agy` CLI,
 the default instance uses the CLI sign-in on that computer. Sign in separately
 for each additional account. If you switched from the older ACP runtime, you may
 need to sign in again before usage limits appear.
@@ -158,15 +157,15 @@ is refused while the runtime is in use.
 
 ## Check access and troubleshoot
 
-Open **Usage > Limits** to see the remaining Gemini and shared Claude/GPT allowances
-for Google sign-ins. Each group has separate five-hour and weekly limits and reset
-times. Limits refresh with provider status and include usage outside SSHCode.
+For the `agy` CLI (1.5.18 or later), open **Usage → Limits** to check the
+allowances Google reports. The bundled ACP runtime and older CLI versions
+don't report these limits. See [subscription limits](./usage.md#track-subscription-limits).
 
 A server restart keeps your Google sign-in. The provider shows the saved account
 until a session, a refresh, or a sign-out reports something new.
 
 To check access and reload models, use **Refresh provider status** in web or desktop
-provider settings, or **Refresh models** in mobile thread settings. If asked to
+provider settings, or pull down in chat settings on mobile. If asked to
 sign in again, use provider settings on web or desktop, or **Provider accounts** on mobile.
 
 If Google reports `SUBSCRIPTION_REQUIRED`, an account restriction, or a usage limit,

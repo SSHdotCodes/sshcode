@@ -10,6 +10,7 @@ import { useEffect, useMemo } from "react";
 import { create } from "zustand";
 
 import { forgetMissingWorkflowProposals } from "./workflowProposals";
+import { isWorkflowIncomplete } from "./workflowGraph";
 import { useEnvironments } from "../../state/environments";
 import { useWorkflowsState } from "./useWorkflows";
 import { useWorkflowsBeta } from "./workflowsBeta";
@@ -71,6 +72,7 @@ export interface WorkflowLeadSummary {
   readonly runId: WorkflowRunId;
   readonly name: string;
   readonly status: WorkflowRunStatus;
+  readonly incomplete: boolean;
   /** The run's agents (the lead and replaced attempts left out), in run order. */
   readonly agents: ReadonlyArray<WorkflowLineAgentStatus>;
 }
@@ -90,6 +92,7 @@ export function workflowLeadSummary(run: WorkflowRun): WorkflowLeadSummary {
     runId: run.id,
     name: run.snapshot.name,
     status: run.status,
+    incomplete: isWorkflowIncomplete(run),
     agents: run.agents
       .filter((agent) => agent.threadId !== run.leadThreadId && !replaced.has(agent.threadId))
       .map((agent) =>

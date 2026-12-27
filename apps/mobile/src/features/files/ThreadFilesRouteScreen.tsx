@@ -49,6 +49,7 @@ import { FileMarkdownPreview } from "./FileMarkdownPreview";
 import { ThreadInspectorContentStack } from "../threads/thread-inspector-content-stack";
 import { FileTreeBrowser } from "./FileTreeBrowser";
 import { useFileTreeEntries } from "./useFileTreeEntries";
+import { useLinkedFile } from "./useLinkedFile";
 import { preloadWorkspaceFileContents } from "./preload-workspace-file";
 import { SourceFileSurface } from "./SourceFileSurface";
 import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
@@ -64,6 +65,7 @@ import { useWorkspaceHtmlScripts } from "./workspaceHtmlScripts";
 import {
   basename,
   fileHeaderSubtitle,
+  fileRoutePathSegments,
   isAudioPreviewFile,
   isMarkdownPreviewFile,
   isSvgImagePreviewFile,
@@ -238,6 +240,7 @@ function FileContent(props: {
   readonly initialLine: number | null;
   readonly truncated: boolean;
   readonly onRefresh?: () => Promise<void> | void;
+  readonly onOpenFile: (path: string, line?: number) => void;
 }) {
   // Reopening a mutable host file must not reuse a poster from an earlier visit.
   const thumbnailInstanceId = useId();
@@ -374,6 +377,7 @@ function FileContent(props: {
           relativePath={props.relativePath}
           threadId={props.threadId}
           onRefresh={props.onRefresh}
+          onOpenFile={props.onOpenFile}
         />
       ) : (
         <SourceFileSurface
@@ -649,11 +653,11 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
   const { appearance, setCodeWordBreak } = useAppearancePreferences();
   const iconColor = useUniwindTheme()["--color-icon"];
   const params = props.route.params;
-  const relativePath = normalizeRoutePath(params.path);
   const targetLine = normalizeRouteLine(firstRouteParam(params.line));
   const { cwd, environmentId, projectName, selectedThread, threadId } = useThreadFilesWorkspace(
     props.route.params,
   );
+  const relativePath = useLinkedFile(environmentId, cwd, normalizeRoutePath(params.path));
   const [modeOverride, setModeOverride] = useState<{
     readonly path: string;
     readonly mode: FileViewMode;
@@ -814,6 +818,21 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
         path: segments,
       });
     },
+    [cwd, environmentId, navigation, projectName, threadId],
+  );
+  // Back leads to the file that has the link.
+  const handleOpenLinkedFile = useCallback(
+    (path: string, line?: number) =>
+      navigation.dispatch(
+        StackActions.push(threadId === null ? "NewTaskFile" : "ThreadFile", {
+          environmentId: String(environmentId),
+          ...(threadId === null
+            ? { ...(cwd === null ? {} : { cwd }), projectName }
+            : { threadId: String(threadId) }),
+          path: fileRoutePathSegments(path),
+          ...(line === undefined ? {} : { line: String(line) }),
+        }),
+      ),
     [cwd, environmentId, navigation, projectName, threadId],
   );
   const renderInspector = useCallback(
@@ -1062,6 +1081,7 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
           threadId={threadId}
           truncated={fileData?.truncated ?? false}
           onRefresh={() => fileQuery.refresh()}
+          onOpenFile={handleOpenLinkedFile}
         />
       </MaterialScreenContent>
       <FilePreviewModal

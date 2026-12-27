@@ -7,6 +7,7 @@ import { resolveFileDiffPath } from "~/lib/diffRendering";
 export interface DiffFileTreeEntry {
   readonly path: string;
   readonly status: GitStatus;
+  readonly previousPath?: string;
 }
 
 function toGitStatus(file: FileDiffMetadata): GitStatus {
@@ -31,14 +32,20 @@ function toGitStatus(file: FileDiffMetadata): GitStatus {
 export function diffFileTreeEntries(
   files: ReadonlyArray<FileDiffMetadata>,
 ): ReadonlyArray<DiffFileTreeEntry> {
-  const statusByPath = new Map<string, GitStatus>();
+  const entries = new Map<string, DiffFileTreeEntry>();
   for (const file of files) {
     const path = resolveFileDiffPath(file);
     const status = toGitStatus(file);
-    const previous = statusByPath.get(path);
-    statusByPath.set(path, previous === undefined || previous === status ? status : "modified");
+    const previous = entries.get(path);
+    entries.set(path, {
+      path,
+      status: !previous || previous.status === status ? status : "modified",
+      ...(status === "renamed" && file.prevName && file.prevName !== path
+        ? { previousPath: file.prevName }
+        : {}),
+    });
   }
-  return [...statusByPath].map(([path, status]) => ({ path, status }));
+  return [...entries.values()];
 }
 
 /**

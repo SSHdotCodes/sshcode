@@ -26,13 +26,14 @@ import {
 import { settleStreamingMarkdown } from "@t3tools/shared/streamingMarkdown";
 import { isMarkdownPlainValue } from "@t3tools/shared/markdownPlainValues";
 import { isNonFormulaShellDollarSpan } from "@t3tools/shared/shellDollarSpan";
-import { isAbsolutePath } from "@t3tools/shared/path";
+import { isAbsolutePath, workspaceRelativeFilePath } from "@t3tools/shared/path";
 import { usePullRequestLinkActions } from "~/hooks/usePullRequestLinking";
 import { AuthFilesystemReadScope, AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import {
   CHAT_MARKDOWN_REMARK_PLUGINS,
   CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS,
   CHAT_MARKDOWN_REHYPE_PLUGINS,
+  remarkKeepListNumbers,
 } from "@t3tools/shared/markdownPipeline";
 import { useAtomValue } from "@effect/atom-react";
 import {
@@ -91,9 +92,9 @@ import { mediaFileReference, mediaUrlReference } from "@t3tools/client-runtime/m
 import { MISSING_FILE_ACCESS_MESSAGE } from "@t3tools/client-runtime/state/assets";
 import {
   claimWorkspaceBasenameLookup,
-  needsWorkspaceBasenameLookup,
-  pickWorkspaceBasenameMatch,
+  findWorkspaceLinkedFile,
   WORKSPACE_BASENAME_LOOKUP_LIMIT,
+  workspaceLinkLookupQuery,
 } from "@t3tools/client-runtime/workspace-basename-lookup";
 import {
   isAuthoredAudio,
@@ -111,6 +112,7 @@ import React, {
   type ClipboardEvent as ReactClipboardEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
+  cloneElement,
   isValidElement,
   use,
   useCallback,
@@ -187,6 +189,7 @@ import {
 import { openInEditorMenuLabel } from "../editorLabels";
 import { resolveDiffThemeName, type DiffThemeName } from "../lib/diffRendering";
 import { canCopyFile, copyLinkedFile } from "../lib/copyFile";
+import { fileDragProps } from "../lib/fileDrag";
 import { LRUCache } from "../lib/lruCache";
 import { observeResize } from "../lib/observeResize";
 import { getSyntaxHighlighterPromise } from "../lib/syntaxHighlighting";
@@ -215,10 +218,11 @@ import {
   shouldOpenMarkdownFileLinkInEditor,
   type MarkdownFileLinkMeta,
 } from "../markdown-links";
-import { isMarkdownFileLinkLabel } from "@t3tools/shared/markdownLinks";
+import { isMarkdownFileLinkLabel, repositoryRootHref } from "@t3tools/shared/markdownLinks";
 import { isElectron } from "../env";
 import { readLocalApi } from "../localApi";
-import { useAssetUrlRefresh, useAssetUrlState } from "../assets/assetUrls";
+import { useAssetUrlRefresh, useAssetUrlState, type AssetUrlState } from "../assets/assetUrls";
+import { useWorkspaceMutationRefresh } from "../hooks/useWorkspaceMutationRefresh";
 import { cn } from "../lib/utils";
 import { WebsiteLetterTile } from "./WebsiteLetterTile";
 import { useRemoteOpenResolution, type RemoteOpenMode } from "../remoteOpen";
@@ -257,7 +261,12 @@ import { resolveLinkTarget } from "../browser/browserLinkTarget";
 import { PullRequestLinkPreview } from "./pullRequest/PullRequestLinkPreview";
 
 import { createMarkdownRenderer } from "./chat/markdownRenderer";
-import { numberFragments, splitMarkdownBlocks } from "./chat/markdownStreamBlocks";
+import {
+  mayHaveLongTable,
+  numberFragments,
+  splitTableSections,
+  splitMarkdownBlocks,
+} from "./chat/markdownStreamBlocks";
 
 interface ChatMarkdownProps {
   text: string;
@@ -274,6 +283,8 @@ interface ChatMarkdownProps {
   className?: string;
   /** Treat single newlines as hard breaks — chat-style user input. */
   lineBreaks?: boolean;
+  /** Show list items with the numbers typed on them instead of counting on from the first. */
+  writtenListNumbers?: boolean;
   /** Render inline values as prose in assistant messages. */
   plainValues?: boolean;
   /** Parse sanitized raw HTML instead of displaying its source text. */
@@ -495,13 +506,18 @@ function findTaskListMarkerOffset(markdown: string, listItemStart: number): numb
  * negative marker's minus sign, the period, and the trailing space.
  */
 function orderedListGutterStyle(
-  itemCount: number,
+  itemValues: ReadonlyArray<unknown>,
   start: unknown,
 ): { "--list-gutter": string } | undefined {
   const parsedStart = Number.parseInt(String(start ?? 1), 10);
-  const firstNumber = Number.isNaN(parsedStart) ? 1 : parsedStart;
-  const lastNumber = firstNumber + Math.max(itemCount - 1, 0);
-  const markerWidth = Math.max(String(firstNumber).length, String(lastNumber).length);
+  let number = Number.isNaN(parsedStart) ? 1 : parsedStart;
+  let markerWidth = String(number).length;
+  for (const value of itemValues) {
+    const written = Number.parseInt(String(value ?? ""), 10);
+    if (!Number.isNaN(written)) number = written;
+    markerWidth = Math.max(markerWidth, String(number).length);
+    number += 1;
+  }
   if (markerWidth <= 1) return undefined;
   return { "--list-gutter": `${markerWidth + 2}ch` };
 }
@@ -587,7 +603,12 @@ function isClosedCodeFence(node: ReactMarkdownExtraProps["node"], text: string):
   const opening = /^(?:`{3,}|~{3,})/.exec(source)?.[0];
   // One class for the blockquote prefix: nested quantifiers here backtrack
   // exponentially on code lines that start with many `> ` markers.
-  const closing = /(?:^|\n)[ \t>]*(`{3,}|~{3,})[ \t\r]*$/.exec(source)?.[1];
+  // Only the last line is read: this runs on every update of a streaming answer.
+  const lastLine = source.slice(source.lastIndexOf("\n") + 1);
+  const closing =
+    lastLine.length < source.length
+      ? /^[ \t>]*(`{3,}|~{3,})[ \t\r]*$/.exec(lastLine)?.[1]
+      : undefined;
   return (
     opening !== undefined &&
     closing !== undefined &&
@@ -698,7 +719,14 @@ function releaseTableWidths(table: HTMLTableElement) {
   }
 }
 
+// Ending a stream changes the renderer context, but shouldn't update thousands of cells.
+const TableCellContext = React.createContext<
+  Pick<ReturnType<typeof useChatMarkdownState>["componentState"], "skills" | "environmentId">
+>(null!);
+
 function MarkdownTable({ children, ...props }: React.ComponentProps<"table">) {
+  const { skills, environmentId } = use(ChatMarkdownRendererContext);
+  const cellContext = useMemo(() => ({ skills, environmentId }), [skills, environmentId]);
   const tableRef = useRef<HTMLTableElement | null>(null);
   const [expanded, setExpanded] = useState(readInitialWordWrapSetting);
   const [copied, setCopied] = useState(false);
@@ -789,7 +817,7 @@ function MarkdownTable({ children, ...props }: React.ComponentProps<"table">) {
     >
       <ScrollArea radius="none" chainVerticalScroll scrollFade className="w-full max-w-full">
         <table ref={tableRef} {...props}>
-          {children}
+          <TableCellContext value={cellContext}>{children}</TableCellContext>
         </table>
       </ScrollArea>
       {/* Like a code block's, the actions wait for hover or focus; the row keeps its height. */}
@@ -1349,6 +1377,7 @@ function UncachedShikiCodeBlock({
 
   useEffect(() => {
     if (!isStreaming) {
+      incrementalHighlight?.dispose();
       const highlightedHtml = typeof highlighted === "string" ? highlighted : toHtml(highlighted);
       highlightedCodeCache.set(
         cacheKey,
@@ -1356,7 +1385,7 @@ function UncachedShikiCodeBlock({
         estimateHighlightedSize(highlightedHtml, cacheKey),
       );
     }
-  }, [cacheKey, highlighted, isStreaming]);
+  }, [cacheKey, highlighted, incrementalHighlight, isStreaming]);
 
   return typeof highlighted === "string" ? (
     <div className="chat-markdown-shiki" dangerouslySetInnerHTML={{ __html: highlighted }} />
@@ -1376,13 +1405,14 @@ interface MarkdownFileLinkProps {
   /** What the files panel opens: workspace-relative inside the workspace, the
       absolute host path outside it, null when the panel cannot show the file. */
   panelPath: string | null;
-  line?: number | undefined;
+  /** The line or heading the link names. */
+  place: number | string | undefined;
   label: string;
   copyMarkdown: string;
   theme: "light" | "dark";
   threadRef?: ScopedThreadRef | undefined;
   onOpen?: ((targetPath: string) => Promise<AtomCommandResult<unknown, unknown>>) | undefined;
-  onOpenInPanel: (panelPath: string, line: number | undefined) => void;
+  onOpenInPanel: (panelPath: string, place: number | string | undefined) => void;
   openInEditorMenuLabel: string;
   onOpenInBrowser?: (() => Promise<AtomCommandResult<unknown, unknown>>) | undefined;
   onOpenMedia?: (() => void) | undefined;
@@ -1777,6 +1807,37 @@ function ChatMarkdownVideo(props: {
   );
 }
 
+/**
+ * What last changed the files beside an open document, whose pictures are then checked again. In a
+ * chat it stays null: an answer keeps the pictures it was given with.
+ */
+export const FilesChangedContext = React.createContext<string | null>(null);
+
+/** A signed address lasts an hour. The next one takes over while this one is still good. */
+const KEEP_ADDRESS_MS = 50 * 60_000;
+
+/**
+ * The server signs a new address at each check. A version of a file keeps the one it was first
+ * shown with, so that only a changed file is loaded again.
+ */
+function useAddressOfVersion(asset: AssetUrlState): string | null {
+  const [kept, setKept] = useState<{ version: string; url: string; expiresAt: number } | null>(
+    null,
+  );
+  if (asset._tag !== "Success") return null;
+  const { url, expiresAt, fileRevision } = asset;
+  if (fileRevision === undefined) return url;
+  // The same file has another address after a connection moved.
+  const version = `${new URL(url).origin} ${fileRevision}`;
+  if (
+    kept?.version === version &&
+    (kept.url === url || expiresAt - kept.expiresAt < KEEP_ADDRESS_MS)
+  )
+    return kept.url;
+  setKept({ version, url, expiresAt });
+  return url;
+}
+
 /** Environment-hosted media loads through an exact-file signed asset URL. */
 export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props: {
   readonly environmentId: EnvironmentId;
@@ -1818,6 +1879,12 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
   const assetUrl = useAssetUrlState(props.environmentId, props.resource);
   const refreshAssetUrl = useAssetUrlRefresh(props.environmentId, props.resource);
   const resource = props.resource;
+  useWorkspaceMutationRefresh({
+    firstLoad: assetUrl._tag === "Loading",
+    mutationId: React.useContext(FilesChangedContext),
+    refresh: () => void refreshAssetUrl().catch(() => undefined),
+    resourceKey: JSON.stringify([props.environmentId, resource]),
+  });
   const path =
     resource._tag === "media-file"
       ? resource.path
@@ -1831,9 +1898,10 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
       : undefined;
   const relativePath = reference?.kind === "file" ? reference.relativePath : undefined;
   const fallbackSrc = assetUrl._tag === "Failure" ? props.fallbackSrc : undefined;
+  const address = useAddressOfVersion(assetUrl);
   const src =
-    assetUrl._tag === "Success"
-      ? assetUrl.url + (props.srcFragment ?? "")
+    address !== null
+      ? address + (props.srcFragment ?? "")
       : fallbackSrc === undefined
         ? null
         : fallbackSrc + (props.srcFragment ?? "");
@@ -2025,23 +2093,34 @@ function normalizeSanitizedFragmentId(id: string): string {
   return normalizedId;
 }
 
+/** The heading, or other named place, of a rendered document that `#id` leads to. */
+export function findMarkdownHeading(root: ParentNode, id: string): HTMLElement | undefined {
+  const targets = [...root.querySelectorAll<HTMLElement>("[id]")];
+  const fragments = numberFragments(
+    targets.map((target) => ({
+      id: normalizeSanitizedFragmentId(target.id),
+      name: target.dataset.headingName,
+    })),
+  );
+  const fragment = normalizeSanitizedFragmentId(id);
+  return (
+    targets[fragments.indexOf(fragment)] ??
+    [...root.querySelectorAll<HTMLAnchorElement>("a[name]")].find(
+      (anchor) => normalizeSanitizedFragmentId(anchor.name) === fragment,
+    )
+  );
+}
+
 function findMarkdownFragmentTarget(anchor: HTMLAnchorElement, href: string): HTMLElement | null {
   const decodedId = decodeMarkdownFragmentId(href);
   const normalizedId = normalizeSanitizedFragmentId(decodedId);
   const matchesFragment = (element: HTMLElement) =>
     element.id === decodedId || normalizeSanitizedFragmentId(element.id) === normalizedId;
   const markdownRoot = anchor.closest<HTMLElement>(".chat-markdown");
-  if (markdownRoot) {
-    const targets = [...markdownRoot.querySelectorAll<HTMLElement>("[id]")];
-    const fragments = numberFragments(
-      targets.map((target) => ({
-        id: normalizeSanitizedFragmentId(target.id),
-        name: target.dataset.headingName,
-      })),
-    );
-    const localTarget = targets[fragments.indexOf(normalizedId)];
-    if (localTarget) return localTarget;
-  }
+  const localTarget = markdownRoot && findMarkdownHeading(markdownRoot, normalizedId);
+  if (localTarget) return localTarget;
+  // As in a browser, `#` and `#top` lead to the start of the document.
+  if (/^(?:top)?$/i.test(decodedId)) return markdownRoot;
 
   // A hidden kept chat has the same ids; only a target on screen counts.
   const byId = document.getElementById(decodedId);
@@ -2155,25 +2234,34 @@ const RTL_LETTER = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/;
 const DIRECTED_BLOCK = /^(?:p|h[1-6]|ul|ol|blockquote|table)$/;
 
 /**
- * Blocks that start with Arabic, Hebrew or another right-to-left script read from the right, with
- * their bullets, quote bar and columns. The first letter outside code decides. List items and
- * cells follow their list or table.
+ * Blocks in Arabic, Hebrew or another right-to-left script read from the right, with their
+ * bullets, quote bar and columns. The first letter outside code decides, but a block that only
+ * starts with a Latin name goes by most of its words. List items and cells follow their list or
+ * table.
  */
 export function rehypeTextDirection() {
-  const firstLetterDirection = (node: InlineHastNode): "rtl" | "ltr" | undefined => {
-    if (node.tagName === "pre" || node.tagName === "code") return undefined;
-    const letter = node.type === "text" ? /\p{L}/u.exec(node.value ?? "")?.[0] : undefined;
-    if (letter) return RTL_LETTER.test(letter) ? "rtl" : "ltr";
-    for (const child of node.children ?? []) {
-      const direction = firstLetterDirection(child);
-      if (direction) return direction;
+  type Words = { left: number; right: number; first?: "rtl" | "ltr" };
+  const countWords = (node: InlineHastNode, words: Words): Words => {
+    if (node.tagName === "pre" || node.tagName === "code") return words;
+    // Up to the next space, so an address is one word.
+    for (const [, letter] of node.type === "text"
+      ? (node.value ?? "").matchAll(/(\p{L})\S*/gu)
+      : []) {
+      const direction = RTL_LETTER.test(letter!) ? "rtl" : "ltr";
+      words.first ??= direction;
+      words[direction === "rtl" ? "right" : "left"] += 1;
     }
-    return undefined;
+    node.children?.forEach((child) => countWords(child, words));
+    return words;
+  };
+  const textDirection = (node: InlineHastNode) => {
+    const { first, left, right } = countWords(node, { left: 0, right: 0 });
+    return right > left ? "rtl" : first;
   };
   const visit = (node: InlineHastNode, inherited: unknown) => {
     let direction = node.properties?.dir ?? inherited;
     if (node.properties?.dir === undefined && DIRECTED_BLOCK.test(node.tagName ?? "")) {
-      const own = firstLetterDirection(node) ?? inherited;
+      const own = textDirection(node) ?? inherited;
       if (own !== inherited) node.properties = { ...node.properties, dir: (direction = own) };
     }
     node.children?.forEach((child) => visit(child, direction));
@@ -2254,7 +2342,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
   iconPath,
   displayPath,
   panelPath,
-  line,
+  place,
   label,
   copyMarkdown,
   theme,
@@ -2280,7 +2368,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
 
   const handleOpenInFilePreview = useCallback(() => {
     if (threadRef && panelPath) {
-      onOpenInPanel(panelPath, line);
+      onOpenInPanel(panelPath, place);
       return;
     }
     if (onOpenMedia) {
@@ -2288,7 +2376,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
       return;
     }
     handleOpenInEditor();
-  }, [handleOpenInEditor, line, onOpenInPanel, onOpenMedia, panelPath, threadRef]);
+  }, [handleOpenInEditor, onOpenInPanel, onOpenMedia, panelPath, place, threadRef]);
 
   const handleOpenInBrowser = useCallback(() => {
     if (!onOpenInBrowser) {
@@ -2448,6 +2536,9 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
   });
 
   let anchor = <a href={href} />;
+  if (threadRef && isAbsolutePath(iconPath)) {
+    anchor = <a href={href} {...fileDragProps({ ...threadRef, absolutePath: iconPath })} />;
+  }
   if (onOpenMedia && threadRef && desktopMediaEnabled()) {
     const media = resolveMediaSource(href, {
       threadId: threadRef.threadId,
@@ -2461,7 +2552,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
           src: null,
           asset: { environmentId: threadRef.environmentId, resource: media.resource },
         },
-        anchor,
+        <a href={href} />,
       );
     }
   }
@@ -2542,7 +2633,7 @@ function areMarkdownFileLinkPropsEqual(
     previous.environmentId === next.environmentId &&
     previous.displayPath === next.displayPath &&
     previous.panelPath === next.panelPath &&
-    previous.line === next.line &&
+    previous.place === next.place &&
     previous.label === next.label &&
     previous.copyMarkdown === next.copyMarkdown &&
     previous.theme === next.theme &&
@@ -2568,6 +2659,17 @@ function markdownUrlTransform(href: string) {
 // Re-emit highlighted content as markdown so copying out of the rendered
 // view keeps links, emphasis, lists, and code fences intact.
 
+/** `imageBaseDir` is only given for a file, whose links can start at the repository's root. */
+function resolveHrefInFile(
+  href: string,
+  cwd: string | undefined,
+  imageBaseDir: string | undefined,
+): string {
+  return cwd && workspaceRelativeFilePath(imageBaseDir ?? "", cwd) !== null
+    ? repositoryRootHref(href, cwd)
+    : href;
+}
+
 function fileLinkSourcesKey(
   text: string,
   cwd: string | undefined,
@@ -2575,7 +2677,7 @@ function fileLinkSourcesKey(
 ): string {
   const hrefs = extractMarkdownLinkHrefs(renderCodexInlineDirectivesAsMarkdown(text))
     .filter((href) => !parseComposerContextHref(href))
-    .map(normalizeMarkdownLinkHrefKey)
+    .map((href) => resolveHrefInFile(normalizeMarkdownLinkHrefKey(href), cwd, imageBaseDir))
     .filter((href) => resolveMarkdownFileLinkMeta(href, cwd, imageBaseDir ?? cwd));
   const spans = extractInlineCodeSpans(text).filter((span) =>
     resolveInlineCodeFileLinkMeta(span, cwd, imageBaseDir ?? cwd),
@@ -2643,6 +2745,9 @@ function useChatMarkdownState({
     refresh: true,
   });
   const searchProjectEntries = useAtomQueryRunner(projectEnvironment.searchEntries, {
+    reportFailure: false,
+  });
+  const readFileMetadata = useAtomQueryRunner(projectEnvironment.fileMetadata, {
     reportFailure: false,
   });
   const openPreview = useAtomCommand(previewEnvironment.open, {
@@ -2861,63 +2966,76 @@ function useChatMarkdownState({
     },
     [canOperatePreview, createAssetUrl, cwd, encrypted, openPreview, preparedConnection, threadRef],
   );
-  const findWorkspaceBasenameMatch = useCallback(
+  const findLinkedFile = useCallback(
     async (workspaceRelativePath: string) => {
       if (
         !cwd ||
         environmentId === null ||
-        !readEnvironmentScope(environmentId, AuthFilesystemReadScope) ||
-        !needsWorkspaceBasenameLookup(workspaceRelativePath)
+        !readEnvironmentScope(environmentId, AuthFilesystemReadScope)
       ) {
         return null;
       }
-      const result = await searchProjectEntries({
-        environmentId,
-        input: {
-          cwd,
-          query: workspaceRelativePath,
-          limit: WORKSPACE_BASENAME_LOOKUP_LIMIT,
-          kind: "file",
+      return findWorkspaceLinkedFile(workspaceRelativePath, cwd, {
+        isMissing: async (path) => {
+          const metadata = await readFileMetadata({
+            environmentId,
+            input: { path, ...(threadRef ? { threadId: threadRef.threadId } : {}) },
+          });
+          return metadata._tag === "Success" && metadata.value === null;
+        },
+        search: async (query) => {
+          const result = await searchProjectEntries({
+            environmentId,
+            input: { cwd, query, limit: WORKSPACE_BASENAME_LOOKUP_LIMIT, kind: "file" },
+          });
+          return result._tag === "Success" ? result.value.entries : [];
         },
       });
-      return result._tag === "Success"
-        ? pickWorkspaceBasenameMatch(workspaceRelativePath, result.value.entries)
-        : null;
     },
-    [cwd, environmentId, searchProjectEntries],
+    [cwd, environmentId, readFileMetadata, searchProjectEntries, threadRef],
   );
-  // A bare filename resolves to the workspace root, which is rarely where the
-  // file is, so ask the index before opening. Absolute host paths open as-is.
+  // Absolute host paths open as-is.
   const openFileInPanel = useCallback(
-    (panelPath: string, line: number | undefined) => {
+    (panelPath: string, place: number | string | undefined) => {
       if (!threadRef) return;
       // Claimed on every open so a synchronous one supersedes a lookup already
       // in flight.
       const isLatestLookup = claimWorkspaceBasenameLookup();
       const openAt = (path: string) =>
-        useRightPanelStore.getState().openFile(threadRef, path, line);
-      if (!cwd || !needsWorkspaceBasenameLookup(panelPath)) {
+        useRightPanelStore.getState().openFile(threadRef, path, place);
+      if (!cwd || workspaceLinkLookupQuery(panelPath, cwd) === null) {
         openAt(panelPath);
         return;
       }
       void (async () => {
-        const match = await findWorkspaceBasenameMatch(panelPath);
+        const match = await findLinkedFile(panelPath);
         if (!isLatestLookup()) return;
         openAt(match ?? panelPath);
       })();
     },
-    [cwd, findWorkspaceBasenameMatch, threadRef],
+    [cwd, findLinkedFile, threadRef],
+  );
+  const linkedHostPath = useCallback(
+    async (fileLinkMeta: MarkdownFileLinkMeta) => {
+      const match = fileLinkMeta.workspaceRelativePath
+        ? await findLinkedFile(fileLinkMeta.workspaceRelativePath)
+        : null;
+      return match && cwd ? resolvePathLinkTarget(match, cwd) : fileLinkMeta.filePath;
+    },
+    [cwd, findLinkedFile],
   );
   const revealMarkdownFileInFileManager = useCallback(
-    async (fileLinkMeta: MarkdownFileLinkMeta) => {
-      const workspaceRelativePath = fileLinkMeta.workspaceRelativePath;
-      const match = workspaceRelativePath
-        ? await findWorkspaceBasenameMatch(workspaceRelativePath)
-        : null;
-      const filePath = match && cwd ? resolvePathLinkTarget(match, cwd) : fileLinkMeta.filePath;
-      return revealFileInFileManager(filePath);
-    },
-    [cwd, findWorkspaceBasenameMatch, revealFileInFileManager],
+    async (fileLinkMeta: MarkdownFileLinkMeta) =>
+      revealFileInFileManager(await linkedHostPath(fileLinkMeta)),
+    [linkedHostPath, revealFileInFileManager],
+  );
+  const openMarkdownFileInEditor = useCallback(
+    async (fileLinkMeta: MarkdownFileLinkMeta) =>
+      openInPreferredEditor(
+        (await linkedHostPath(fileLinkMeta)) +
+          fileLinkMeta.targetPath.slice(fileLinkMeta.filePath.length),
+      ),
+    [linkedHostPath, openInPreferredEditor],
   );
   const fileLinkChip = useCallback(
     (
@@ -2945,12 +3063,13 @@ function useChatMarkdownState({
           iconPath={fileLinkMeta.filePath}
           displayPath={fileLinkMeta.displayPath}
           panelPath={panelPath}
-          line={fileLinkMeta.line}
+          place={fileLinkMeta.line ?? fileLinkMeta.heading}
           label={fileLinkLabel(
             {
               path: fileLinkMeta.filePath,
               ...(fileLinkMeta.line !== undefined ? { line: fileLinkMeta.line } : {}),
               ...(fileLinkMeta.column !== undefined ? { column: fileLinkMeta.column } : {}),
+              ...(fileLinkMeta.endLine !== undefined ? { endLine: fileLinkMeta.endLine } : {}),
             },
             fileLinkParentSuffixByPath,
             calledBy,
@@ -2958,7 +3077,7 @@ function useChatMarkdownState({
           copyMarkdown={copyMarkdown}
           theme={resolvedTheme}
           threadRef={threadRef}
-          {...(canUseShellActions ? { onOpen: openInPreferredEditor } : {})}
+          {...(canUseShellActions ? { onOpen: () => openMarkdownFileInEditor(fileLinkMeta) } : {})}
           onOpenInPanel={openFileInPanel}
           onOpenMedia={
             threadRef && canPreviewMedia
@@ -2992,7 +3111,7 @@ function useChatMarkdownState({
       environmentId,
       fileLinkParentSuffixByPath,
       openFileInPanel,
-      openInPreferredEditor,
+      openMarkdownFileInEditor,
       openMarkdownFileInPreview,
       openMarkdownMedia,
       preferredEditorMenuLabel,
@@ -3219,10 +3338,11 @@ const CHAT_MARKDOWN_COMPONENTS = {
     );
   },
   ol: function MarkdownOrderedList({ node, start, style, ...props }) {
-    const itemCount =
-      node?.children?.filter((child) => child.type === "element" && child.tagName === "li")
-        .length ?? 0;
-    const gutterStyle = orderedListGutterStyle(itemCount, start);
+    const itemValues =
+      node?.children?.flatMap((child) =>
+        child.type === "element" && child.tagName === "li" ? [child.properties.value] : [],
+      ) ?? [];
+    const gutterStyle = orderedListGutterStyle(itemValues, start);
     return (
       <ol {...props} start={start} style={gutterStyle ? { ...style, ...gutterStyle } : style} />
     );
@@ -3321,7 +3441,9 @@ const CHAT_MARKDOWN_COMPONENTS = {
         <span>{label}</span>
       );
     }
-    const normalizedHref = href ? normalizeMarkdownLinkHrefKey(href) : "";
+    const normalizedHref = href
+      ? resolveHrefInFile(normalizeMarkdownLinkHrefKey(href), cwd, imageBaseDir)
+      : "";
     const fileLinkMeta = normalizedHref
       ? (markdownFileLinkMetaByHref.get(normalizedHref) ??
         resolveMarkdownFileLinkMeta(normalizedHref, cwd, imageBaseDir ?? cwd))
@@ -3614,6 +3736,30 @@ const CHAT_MARKDOWN_COMPONENTS = {
       </code>
     );
   },
+  /** The browser would go by the system's theme, and look for a README's own files at our address. */
+  picture: function MarkdownPicture({ node, children, ...props }) {
+    const { resolvedTheme } = use(ChatMarkdownRendererContext);
+    const themed = node?.children.find(
+      (child) =>
+        child.type === "element" &&
+        child.tagName === "source" &&
+        /prefers-color-scheme:\s*(dark|light)/i.exec(String(child.properties.media))?.[1] ===
+          resolvedTheme,
+    );
+    const src =
+      themed?.type === "element"
+        ? /^\s*(\S+?),?(?:\s|$)/.exec(String(themed.properties.srcSet ?? ""))?.[1]
+        : undefined;
+    return (
+      <picture {...props}>
+        {Children.map(children, (child) => {
+          if (!isValidElement<{ src?: string }>(child)) return child;
+          if (child.type === "source") return null;
+          return src === undefined ? child : cloneElement(child, { src });
+        })}
+      </picture>
+    );
+  },
   img: function MarkdownImage({ node, title, src, alt, ...props }) {
     const {
       assetScope,
@@ -3648,7 +3794,11 @@ const CHAT_MARKDOWN_COMPONENTS = {
     const copyMarkdown = markdownImageCopy(altText, srcString, authoredTitle);
     const { className, style: _style, width, height, ...imageProps } = props;
     const authoredSizeStyle = authoredImageSizeStyle(width, height);
-    const imageSource = classifyMarkdownImageSource(classifiedSrc, imageBaseDir ?? cwd);
+    const imageSource = classifyMarkdownImageSource(
+      resolveHrefInFile(classifiedSrc, cwd, imageBaseDir),
+      imageBaseDir ?? cwd,
+      cwd,
+    );
     const kind = isAuthoredAudio(classifiedSrc)
       ? "audio"
       : (mediaKindFromPath(classifiedSrc) ?? "image");
@@ -3765,11 +3915,11 @@ const CHAT_MARKDOWN_COMPONENTS = {
     return <MarkdownTable {...props} />;
   },
   th: function MarkdownTableHeaderCell({ node: _node, children, ...props }) {
-    const { skills, environmentId } = use(ChatMarkdownRendererContext);
+    const { skills, environmentId } = use(TableCellContext);
     return <th {...props}>{renderSkillInlineMarkdownChildren(children, skills, environmentId)}</th>;
   },
   td: function MarkdownTableCell({ node: _node, children, ...props }) {
-    const { skills, environmentId } = use(ChatMarkdownRendererContext);
+    const { skills, environmentId } = use(TableCellContext);
     return <td {...props}>{renderSkillInlineMarkdownChildren(children, skills, environmentId)}</td>;
   },
   details: function MarkdownDetailsRenderer({ node, children, open: detailsOpen }) {
@@ -3828,7 +3978,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
             className={codeBlock.className}
             code={codeBlock.code}
             themeName={diffThemeName}
-            isStreaming={isStreaming}
+            isStreaming={isStreaming && !isClosedCodeFence(node, text)}
           />
         </Suspense>
       </RenderErrorBoundary>
@@ -4038,6 +4188,22 @@ function markdownRenderer(remarkPlugins: PluggableList, rehypePlugins: Pluggable
   return renderer;
 }
 
+const TableRows = memo(function TableRows({
+  text,
+  render,
+  cache,
+}: {
+  cache: boolean;
+  text: string;
+  render: ReturnType<typeof createMarkdownRenderer>;
+}) {
+  const rows = useMemo(() => render.tableSection(text, false), [render, text]);
+  useEffect(() => {
+    if (cache && rows) render.remember(text, rows, true);
+  }, [cache, render, text, rows]);
+  return <ChatMarkdownTextContext value={text}>{rows}</ChatMarkdownTextContext>;
+});
+
 const MarkdownSource = memo(function MarkdownSource({
   text,
   remarkPlugins,
@@ -4070,10 +4236,39 @@ const MarkdownSource = memo(function MarkdownSource({
   return <ChatMarkdownTextContext value={text}>{element}</ChatMarkdownTextContext>;
 });
 
+const MarkdownBlock = memo(function MarkdownBlock({
+  splitTables,
+  ...props
+}: ComponentProps<typeof MarkdownSource> & { splitTables: boolean }) {
+  // A letter anywhere in the table can determine the direction of all its columns.
+  // Use the same table from the first streamed rows so adding a section preserves
+  // selection, column wrapping and horizontal scroll.
+  const parts = splitTables && !RTL_LETTER.test(props.text) ? splitTableSections(props.text) : null;
+  const first = parts?.[0]?.text;
+  if (!first || !parts) return <MarkdownSource {...props} />;
+  const render = markdownRenderer(props.remarkPlugins, props.rehypePlugins);
+  const section = render.tableSection(first, true, props.cache || parts.length > 1);
+  if (!section) return <MarkdownSource {...props} />;
+  return (
+    <MarkdownTable>
+      <ChatMarkdownTextContext value={first}>{section}</ChatMarkdownTextContext>
+      {parts.slice(1).map((part) => (
+        <TableRows
+          key={part.start}
+          text={part.text}
+          render={render}
+          cache={props.cache || part !== parts.at(-1)}
+        />
+      ))}
+    </MarkdownTable>
+  );
+});
+
 function ChatMarkdown({
   text,
   className,
   lineBreaks = false,
+  writtenListNumbers = false,
   parseRawHtml = true,
   extraRemarkPlugins = EMPTY_REMARK_PLUGINS,
   ...props
@@ -4113,7 +4308,9 @@ function ChatMarkdown({
     useChatMarkdownState({ text: renderedText, parseRawHtml, ...props });
   // Keep the settled blocks mounted when the final text can still be split safely.
   const streamingBlocks =
-    (isStreaming || hasStreamed) && extraRemarkPlugins.length === 0 && !props.onTaskListChange
+    (isStreaming || hasStreamed || mayHaveLongTable(renderedText)) &&
+    extraRemarkPlugins.length === 0 &&
+    !props.onTaskListChange
       ? splitMarkdownBlocks(renderedText)
       : null;
   const incrementalParsing =
@@ -4122,7 +4319,7 @@ function ChatMarkdown({
     extraRemarkPlugins.length === 0 &&
     /(?:^|\n) {0,3}(?:`{3}|~{3})/.test(renderedText);
   const sharedRemarkPlugins = useMemo(() => {
-    const key = `${mathPlugin !== null}:${lineBreaks}`;
+    const key = `${mathPlugin !== null}:${lineBreaks}:${writtenListNumbers}`;
     const emojiPlugin = emojiSupport?.remarkEmojiShortcodes;
     let byOptions = sharedMarkdownPlugins.get(emojiPlugin);
     if (!byOptions) sharedMarkdownPlugins.set(emojiPlugin, (byOptions = new Map()));
@@ -4138,13 +4335,14 @@ function ChatMarkdown({
               remarkShellDollarSpans,
             ]
           : []),
+        ...(writtenListNumbers ? [remarkKeepListNumbers] : []),
         ...(lineBreaks ? CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS : CHAT_MARKDOWN_REMARK_PLUGINS),
         ...(emojiPlugin ? [emojiPlugin] : []),
       ];
       byOptions.set(key, plugins);
     }
     return plugins;
-  }, [emojiSupport, lineBreaks, mathPlugin]);
+  }, [emojiSupport, lineBreaks, mathPlugin, writtenListNumbers]);
   const uncachedPlugins = incrementalParsing;
   const remarkPlugins = useMemo(
     () =>
@@ -4174,7 +4372,7 @@ function ChatMarkdown({
     >
       <ChatMarkdownRendererContext value={componentState}>
         {blocks.map((source, index) => (
-          <MarkdownSource
+          <MarkdownBlock
             // oxlint-disable-next-line react/no-array-index-key -- streamed blocks only change at the end
             key={index}
             text={source}
@@ -4185,6 +4383,7 @@ function ChatMarkdown({
                 : CHAT_MARKDOWN_LITERAL_HTML_REHYPE_PLUGINS
             }
             shared={!uncachedPlugins}
+            splitTables={streamingBlocks !== null}
             cache={!isStreaming || index < blocks.length - 1}
           />
         ))}

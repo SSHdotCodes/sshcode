@@ -9,6 +9,7 @@ import {
   RunId,
   ThreadId,
   type ThreadLink,
+  TurnItemId,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as DateTime from "effect/DateTime";
@@ -271,5 +272,168 @@ it.effect("what a linked chat was told is noted again when its message is sent o
     yield* sink.acknowledgeThreadLink(delivery);
     yield* sink.returnThreadLink(delivery);
     assert.isUndefined((yield* sink.readLinkThread(thread.id))?.threadLinks?.[0]?.awarenessReceipt);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "a steer only records receipts it newly acknowledged, and prunes steers already read",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const thread = chat("steer-receipts", now);
+      const otherLinkId = CommandId.make("00000000-0000-4000-8000-000000000002");
+      const runId = RunId.make("run:busy");
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("created"),
+            type: "thread.created",
+            threadId: thread.id,
+            occurredAt: now,
+            payload: thread,
+          },
+        ],
+      });
+      const linkA: ThreadLink = {
+        id: linkId,
+        anchorThreadId: thread.id,
+        memberIds: [thread.id, ThreadId.make("peer-a")],
+        workspace: { ownerThreadId: null, directory: null },
+        waking: "unlimited",
+      };
+      const linkB: ThreadLink = {
+        id: otherLinkId,
+        anchorThreadId: thread.id,
+        memberIds: [thread.id, ThreadId.make("peer-b")],
+        workspace: { ownerThreadId: null, directory: null },
+        waking: "unlimited",
+      };
+      yield* sink.changeRemoteLink({
+        key: "links",
+        threadId: thread.id,
+        change: (stored) => Effect.succeed({ thread: { ...stored, threadLinks: [linkA, linkB] } }),
+      });
+
+      // First steer acknowledges link A, and is read by the agent.
+      const steer1 = MessageId.make("steer-1");
+      yield* sink.acknowledgeThreadLink({
+        threadId: thread.id,
+        messageId: MessageId.make("steer:steer-1"),
+        receipts: [{ linkId, key: "peer-a-v1" }],
+        steer: { runId, steerId: steer1 },
+      });
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("steer-1-read"),
+            type: "turn-item.updated",
+            threadId: thread.id,
+            runId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make("item:steer-1"),
+              threadId: thread.id,
+              runId,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "completed",
+              title: null,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "user_message",
+              messageId: steer1,
+              text: "first steer",
+              inputIntent: "steer",
+              attachments: [],
+              createdBy: "agent",
+              creationSource: "mcp",
+            },
+          },
+        ],
+      });
+
+      // A racing second steer passes both link A (already acknowledged!) and link B (new).
+      const steer2 = MessageId.make("steer-2");
+      yield* sink.acknowledgeThreadLink({
+        threadId: thread.id,
+        messageId: MessageId.make("steer:steer-2"),
+        receipts: [
+          { linkId, key: "peer-a-v1" },
+          { linkId: otherLinkId, key: "peer-b-v1" },
+        ],
+        steer: { runId, steerId: steer2 },
+      });
+
+      const saved = (yield* sink.readLinkThread(thread.id))?.linkedSteerNotes;
+      // steer-1 was already completed so it is pruned; steer-2 only owns link B.
+      assert.deepEqual(saved, [
+        { runId, steerId: steer2, receipts: [{ linkId: otherLinkId, key: "peer-b-v1" }] },
+      ]);
+
+      // Returning unread steer-2 must not clear link A's already-read receipt.
+      yield* sink.returnThreadLink({
+        threadId: thread.id,
+        messageId: steer2,
+        settleSteer: steer2,
+        receipts: saved![0]!.receipts,
+      });
+      const after = yield* sink.readLinkThread(thread.id);
+      assert.equal(after?.threadLinks?.[0]?.awarenessReceipt, "peer-a-v1");
+      assert.isUndefined(after?.threadLinks?.[1]?.awarenessReceipt);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("reading one of 33 pending steers only consumes its own linked edit", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const now = yield* DateTime.now;
+    const thread = chat("busy", now);
+    const runId = RunId.make("run:busy");
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make("created"),
+          type: "thread.created",
+          threadId: thread.id,
+          occurredAt: now,
+          payload: thread,
+        },
+      ],
+    });
+    const steer = (i: number) => MessageId.make(`steer-${i}`);
+    for (let i = 0; i < 33; i++) {
+      const editId = `edit-${i}`;
+      yield* sink.changeRemoteLink({
+        key: editId,
+        threadId: thread.id,
+        change: (stored) =>
+          Effect.succeed({
+            thread: { ...stored, linkedEditNote: { editId, peer: "Peer", paths: [`${i}.txt`] } },
+          }),
+      });
+      yield* sink.acknowledgeThreadLink({
+        threadId: thread.id,
+        messageId: steer(i),
+        steer: { runId, steerId: steer(i) },
+        linkedEditNoteId: editId,
+      });
+    }
+    // The provider read the second steer, but missed the first.
+    for (const note of (yield* sink.readLinkThread(thread.id))!.linkedSteerNotes!) {
+      if (note.steerId !== steer(0) && note.steerId !== steer(1)) continue;
+      yield* sink.returnThreadLink({
+        threadId: thread.id,
+        messageId: note.steerId,
+        settleSteer: note.steerId,
+        ...(note.steerId === steer(0) ? { linkedEditNote: note.linkedEditNote! } : {}),
+      });
+    }
+    assert.deepEqual((yield* sink.readLinkThread(thread.id))?.linkedEditNote?.paths, ["0.txt"]);
   }).pipe(Effect.provide(layerTest)),
 );

@@ -157,6 +157,7 @@ export function createProjectEnvironmentAtoms<R, E>(
       label: "environment-data:projects:search-entries",
       tag: WS_METHODS.projectsSearchEntries,
       staleTimeMs: 15_000,
+      revalidateOnRemount: true,
       execute: (input) =>
         fileMetadata.seedAfterRead(
           request(WS_METHODS.projectsSearchEntries, input),

@@ -262,6 +262,7 @@ const serveSocket = (
               case "viewport":
               case "control":
               case "clipboard":
+              case "find":
               case "download":
               case "fileChooser":
               case "fileChooserClosed":

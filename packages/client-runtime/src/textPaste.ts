@@ -1,3 +1,5 @@
+import { fixedShortcutKey } from "@t3tools/shared/keybindings";
+
 export const PASTED_TEXT_ATTACHMENT_THRESHOLD_BYTES = 32 * 1024;
 
 const textEncoder = new TextEncoder();
@@ -5,11 +7,12 @@ const textEncoder = new TextEncoder();
 export type PastedTextDisposition = "attachment" | "inline";
 
 export function isPasteAsTextShortcut(
-  event: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey">,
+  event: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey"> &
+    Partial<Pick<KeyboardEvent, "code">>,
   macPlatform: boolean,
 ): boolean {
   return (
-    event.key.toLowerCase() === "v" &&
+    fixedShortcutKey(event) === "v" &&
     event.shiftKey &&
     !event.altKey &&
     (macPlatform ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)

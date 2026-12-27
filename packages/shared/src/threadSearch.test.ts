@@ -117,6 +117,26 @@ it("brings a match that sits deep in a snippet into view for a one-line row", ()
   );
 });
 
+it("shows a snippet without Markdown's marks", () => {
+  const snippet = "## Result The **index** lives in `src/index.ts` and matches `**/*.md` files.";
+  expect(focusThreadSearchSnippet(snippet, "result")).toBe(
+    "Result The index lives in src/index.ts and matches **/*.md files.",
+  );
+  // The place of the match counts without the marks.
+  expect(focusThreadSearchSnippet("`a` `b` **c** `d` `e` found", "found")).toBe("a b c d e found");
+  // Someone who looks for the marks sees them.
+  expect(focusThreadSearchSnippet(snippet, "`src")).toContain("`src/index.ts`");
+});
+
+it("keeps literal marks inside code in a search result", () => {
+  expect(focusThreadSearchSnippet("**Use** `src/**` and `lib/**`", "use")).toBe(
+    "Use src/** and lib/**",
+  );
+  expect(focusThreadSearchSnippet("Run `echo # note` then **stop**", "note")).toBe(
+    "Run echo # note then stop",
+  );
+});
+
 it("keeps original UTF-16 offsets across repeated and alternating queries", () => {
   expect(findThreadSearchOccurrences("😀 Aς AΣ", "aσ")).toEqual([3, 6]);
   expect(findThreadSearchOccurrences("AΣ", "aσ")).toEqual([0]);

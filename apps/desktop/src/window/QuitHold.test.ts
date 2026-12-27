@@ -84,6 +84,13 @@ describe("makeQuitShortcutHandler", () => {
     expect(harness.notifications).toEqual([HOLD_DOWN, UP]);
   });
 
+  it("asks for the hold on a layout without Latin letters too", async () => {
+    const harness = makeHarness();
+    await harness.send(makeInput({ key: "\u0439", code: "KeyQ" }));
+    expect(harness.preventDefault).toHaveBeenCalledTimes(1);
+    expect(harness.notifications).toEqual([HOLD_DOWN]);
+  });
+
   it("conceals a completed hold, then quits after release", async () => {
     const harness = makeHarness();
     await harness.send(makeInput({}));

@@ -5,18 +5,20 @@ desktop, web, or mobile app. Set up the machine where the agents will work first
 
 ## Requirements
 
-You need an installed, authenticated provider before starting a thread. You can
-launch SSHCode and configure providers afterwards.
+You can open SSHCode and add a project before setting up an agent. Install
+and sign in to at least one [provider](#providers) to send your first message.
 
 ## Desktop app
 
-Download the disk image from the repository's Releases page when one is published,
-or build it from source as the [README](../../README.md#build-from-source) describes.
+On an Apple silicon Mac running macOS 13 or later, download the disk image from
+[Releases](https://github.com/SSHdotCodes/sshcode/releases/latest) or
+[build it from source](../../README.md#build-from-source).
 Drag SSHCode onto Applications. The app is ad hoc signed and not notarized: the first
 time, open it, then choose **Open Anyway** in System Settings → Privacy & Security.
 
-Each update comes as a new disk image. Drag the new SSHCode onto Applications and
-choose Replace; chats and settings are kept in `~/.sshcode`.
+When the app offers an update, download it there and restart when it suits you. You
+can also drag the SSHCode of a newer disk image onto Applications and choose Replace.
+Chats and settings are kept in `~/.sshcode` either way.
 
 After an update, macOS may ask once for your Mac login password so SSHCode can
 use its "sshcode-shared Safe Storage" keychain item. Choose **Always Allow**. macOS
@@ -28,73 +30,86 @@ waiting on background work count as finished. To restart sooner, click the
 update button again; **Cancel** on the notice or in **Settings → General →
 About** stops waiting.
 
-### The `sshcode` command
+## Command line
 
-The desktop app includes the `sshcode` command-line tool. To run it from any
-terminal, open **Settings → General → About** and choose **Install** next to
-**sshcode command**. **Remove** takes it off again.
+In the installed Mac app, open **Settings → General → About** and choose
+**Install** beside **sshcode command**. Open a fresh terminal. **Remove** takes the
+command off your path. An existing command with the same name can take
+precedence.
 
-### Open a project from a terminal
+With the desktop app running, try these on the same computer.
 
-With the desktop app already running on the same machine:
-
-```bash
-sshcode app
-```
-
-This opens a new thread for the current directory, adding the project if needed.
-Pass a path, such as `sshcode app ../my-project`, to open another directory.
+| Command                     | What it opens                                                                       |
+| --------------------------- | ----------------------------------------------------------------------------------- |
+| `sshcode app`               | A fresh chat for the current folder, adding the project if needed                   |
+| `sshcode app ../my-project` | A fresh chat in another folder                                                      |
+| `sshcode open .`            | The newest existing chat in this folder                                             |
+| `sshcode open CHAT_ID`      | An existing chat by ID. Add `--computer COMPUTER_ID` if two computers have that ID. |
 
 ## Server only
 
-To run agents on a machine without the desktop app (a Linux box you reach from your
-phone, for example), build the server from source with Node.js 24 and
-[Vite+](https://viteplus.dev/guide/):
+Follow [Build from source](../../README.md#build-from-source) through `vp i` on the
+computer where the agents will work. From the checkout, build the web app and
+server, then run the server in the foreground.
 
 ```bash
-vp i && vp run build:desktop
-node apps/server/dist/bin.mjs
+vp run --filter ./apps/server build
+node apps/server/dist/bin.mjs serve
 ```
 
-Update it with `git pull` and a rebuild. Where SSHCode's messages and guides say
-`sshcode <command>`, run `node apps/server/dist/bin.mjs <command>` from the checkout.
-SSHCode is not published on npm, so never use `npx sshcode`.
+Leave that terminal open. The default address works only on the same computer.
+For a phone or a browser on another computer, choose a connection method in
+[remote access](./remote-access.md) before starting the server.
+
+1. Open the full **Pairing URL** in a browser. Keep the link private. For a fresh
+   link, run `node apps/server/dist/bin.mjs pair` in a second terminal in the checkout.
+2. In [setup](./welcome-wizard.md), continue with **This computer**, set up an
+   agent and finish project import. You can skip both steps.
+3. Press **Ctrl+K** (**Cmd+K** on Mac), choose **Add project → Local folder** and
+   select a folder on the server. Or start a chat without a project. If you
+   skipped agent setup, choose **Set up an agent** before sending your message.
+
+Use `node apps/server/dist/bin.mjs` in place of `sshcode` in the guides. Running
+it without `serve` also opens the current directory as a project, which can skip
+setup. SSHCode is not published on npm, so never use `npx sshcode`.
+
+Press **Ctrl+C** to stop the server. Run the same `serve` command again to return
+to your chats. To get new code, follow [Update a source checkout](./updating.md#update-a-source-checkout).
 
 ## Mobile app
 
-The phone app is built from source; see the [mobile README](../../apps/mobile/README.md)
-for a free Apple ID or a paid developer account. The phone connects to a server on
-another machine: follow [remote access](./remote-access.md) to pair it.
+Use a browser on your phone or [build the iOS or Android app](../../apps/mobile/README.md).
+The phone connects to a running computer through [remote access](./remote-access.md).
+You can pair directly without a T3 Connect account.
 
 ## Providers
 
-Open **Settings → Providers** in the web or desktop app, select the environment,
-and enable the provider you want. Installation, login, and configuration belong
-to that environment's machine, even when you connect from a phone or another
-computer.
+Open **Settings → Providers**. Pick the computer that will run the agent,
+even if you're using another device. Enable the provider and sign in there.
+Use **Refresh provider status** after installing a command.
 
-| Provider                          | Install and authenticate                                                                                                                                  |
-| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Codex                             | [Connect with ChatGPT](./providers-codex.md#connect-with-chatgpt), or install [Codex CLI](https://developers.openai.com/codex/cli) and run `codex login`. |
-| Claude                            | Install [Claude Code](https://claude.com/product/claude-code), then run `claude auth login`.                                                              |
-| Cursor                            | Install [Cursor CLI](https://cursor.com/cli), then run `agent login`.                                                                                     |
-| [Grok Build](./providers-grok.md) | Install [Grok Build CLI](https://x.ai/cli), then run `grok login`.                                                                                        |
-| OpenCode                          | Install [OpenCode](https://opencode.ai), then run `opencode auth login`.                                                                                  |
-| Antigravity                       | Install and sign in with Google from SSHCode's provider settings.                                                                                         |
-| Pi                                | Install [Pi](./providers-pi.md#set-up-pi) with Node.js 22.19 or newer, then run `pi` and `/login`.                                                        |
-| Muse Code                         | Install [Muse Code](https://dev.meta.ai/docs/muse-code) on the server, run `muse login`, then enable it in Settings → Providers.                          |
+| Provider                                  | How to get started                                                                       |
+| ----------------------------------------- | ---------------------------------------------------------------------------------------- |
+| [Codex](./providers-codex.md)             | Choose **Continue with ChatGPT** on desktop or run `codex login` on the computer.        |
+| [Claude](./providers-claude.md)           | Install Claude Code and run `claude auth login`.                                         |
+| [Cursor](./cursor.md)                     | Choose **Sign in** or set `CURSOR_API_KEY`. A Cursor CLI login doesn't sign you in here. |
+| [Grok](./providers-grok.md)               | Install Grok Build and run `grok login`.                                                 |
+| [OpenCode](./providers-opencode.md)       | Install OpenCode and run `opencode auth login`.                                          |
+| [Antigravity](./providers-antigravity.md) | Install and sign in with Google in provider settings.                                    |
+| [Pi](./providers-pi.md#set-up-pi)         | Install Pi, run `pi` and enter `/login`.                                                 |
+| Step Code                                 | Install `step` in `~/.stepcode/bin` or on your path and sign in.                         |
+| [Muse Code](./providers-muse.md)          | Install Muse Code and run `muse login`.                                                  |
+| [ACP Registry](./providers-acp.md)        | Choose **Add provider** and pick a registry agent.                                       |
 
-Provider CLIs must be on the server's `PATH`. If SSHCode cannot find one, set its
-**Binary path** in provider settings, especially when using a version manager.
-Cursor's executable is `cursor-agent`, although its login command is
-`agent login`. Codex connected through ChatGPT and Antigravity can use their
-managed runtimes without a `PATH` entry.
+If SSHCode cannot find a CLI, check the server's `PATH` or set **Binary path**
+in that provider's settings. Managed Codex and Antigravity installs don't
+need a path.
 
 SSHCode warns when a provider version has known compatibility problems with your
-release. Check **Settings → Providers** on that environment for the recommended
+release. Check **Settings → Providers** on that computer for the recommended
 version or range. When its package manager supports installing a specific version,
 you can install the recommendation there. Otherwise use the provider's installer
-on the environment's machine. An unlisted version is unverified.
+on the computer. An unlisted version is unverified.
 
 When a provider CLI is behind its latest release, its provider card shows the
 available version. **Update now** runs the installer that owns the CLI
@@ -113,15 +128,9 @@ instance can have its own environment variables, such as API keys or a custom
 base URL. Mark secret values as sensitive; after saving, SSHCode does not display
 their original values.
 
-For provider-specific setup and accounts, see [Codex](./providers-codex.md),
-[Claude](./providers-claude.md), [OpenCode](./providers-opencode.md),
-[Antigravity](./providers-antigravity.md), [Pi](./providers-pi.md), and
-[Muse Code](./providers-muse.md).
-
 ## Next steps
 
-- [Working with threads](./thread-sidebar.md): start tasks and organize parallel work.
-- [Permission modes](./permission-modes.md): choose when agents ask before acting.
-- [Remote access](./remote-access.md): connect from another device.
-- [Running in the background](./background-service.md): keep a Linux or macOS host available.
-- [Updating](./updating.md): update the app and connected servers.
+- [Start and organize chats](./thread-sidebar.md)
+- [Connect from another device](./remote-access.md)
+- [Keep a server running](./background-service.md)
+- [Update the app and connected servers](./updating.md)

@@ -9,6 +9,7 @@ import { usePullRequestReviewStore } from "../components/pullRequest/pullRequest
 import { forgetMissingWorkflowProposals } from "../components/workflows/workflowProposals";
 import { forgetDiffFolders } from "./diffFolders";
 import { DraftId, useComposerDraftStore } from "../composerDraftStore";
+import { forgetKeptState } from "../hooks/useKeptState";
 import { keptTextTarget } from "../hooks/useKeptText";
 import { usePendingUserInputDraftStore } from "../pendingUserInputDraftStore";
 import { questionAttachmentDraftPrefix } from "../questionAttachments";
@@ -69,6 +70,7 @@ export function forgetUnsentTextsOfChat({ environmentId, threadId }: ScopedThrea
 /** The same for a removed computer: all its chats, and its boxes outside of them. */
 export function forgetUnsentTextsOfComputer(environmentId: EnvironmentId): void {
   forgetMissingWorkflowProposals(environmentId, []);
+  forgetKeptState((key) => key.startsWith(`idea:${environmentId}:`));
   forgetDiffFolders((key) => key.startsWith(`pull-request:${environmentId}:`));
   const id = JSON.stringify(environmentId);
   forgetTexts({

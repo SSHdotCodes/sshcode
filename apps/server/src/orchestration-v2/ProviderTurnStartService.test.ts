@@ -12,6 +12,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { it as effectIt } from "@effect/vitest";
 import {
   CheckpointScopeId,
+  CommandId,
   ContextTransferId,
   GitCommandError,
   EnvironmentId,
@@ -73,6 +74,7 @@ import {
   CodexAppServerUnresponsiveError,
   CodexProviderCapabilitiesV2,
 } from "./Adapters/CodexAdapterV2.ts";
+import { providerRetryCommand } from "./ProviderRetryWorker.ts";
 import { delegatedCompletionWakeDetail } from "./NotificationMailbox.ts";
 import { SUBAGENTS_OFF_USER_LINE } from "@t3tools/shared/chatControls";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -580,6 +582,11 @@ function makeLocalCommandHarness(input: {
                         lastError: null,
                       },
                       ...(input.startTurn === undefined ? {} : { startTurn: input.startTurn }),
+                      resumeThread: ({
+                        providerThread: current,
+                      }: {
+                        providerThread: typeof providerThread;
+                      }) => Effect.succeed(current),
                       ...(input.background === undefined
                         ? {}
                         : {
@@ -599,11 +606,6 @@ function makeLocalCommandHarness(input: {
                                       },
                                     },
                               ),
-                            resumeThread: ({
-                              providerThread: current,
-                            }: {
-                              providerThread: typeof providerThread;
-                            }) => Effect.succeed(current),
                             compactionThreshold: () =>
                               Effect.succeed(input.background?.liveThreshold),
                           }),
@@ -701,6 +703,7 @@ function makeLocalCommandHarness(input: {
   const getInheritedBackgroundTurnItems = vi.fn<
     ProjectionStore.ProjectionStoreV2Shape["getInheritedBackgroundTurnItems"]
   >(() => Effect.succeed([]));
+  const returnThreadLink = vi.fn<EventSink.EventSinkV2Shape["returnThreadLink"]>(() => Effect.void);
   const layer = ProviderTurnStart.layer.pipe(
     Layer.provide(
       input.background
@@ -732,7 +735,11 @@ function makeLocalCommandHarness(input: {
         Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({
           prepareProviderHandoff: () => Effect.die("history read must fail first"),
         }),
-        Layer.mock(EventSink.EventSinkV2)({ writeIfRunCurrent }),
+        Layer.mock(EventSink.EventSinkV2)({
+          writeIfRunCurrent,
+          returnThreadLink,
+          readQuietPeerMessages: () => Effect.succeed([]),
+        }),
         IdAllocator.layer,
         Path.layer,
         input.fileSystem === undefined
@@ -826,6 +833,7 @@ function makeLocalCommandHarness(input: {
     release,
     ensureFreshThread,
     writeIfRunCurrent,
+    returnThreadLink,
     startRootRun,
     tryHandlePromptCommand,
     events,
@@ -2768,6 +2776,7 @@ effectIt.effect("includes a refused wake's child result with the next provider i
     yield* harness.start;
     const input = harness.startRootRun.mock.calls[0]?.[0];
     expect(input?.message.text).toContain("Recovered findings\n\nContinue the review");
+    expect(input?.message.requestLength).toBe("Continue the review".length);
     expect(input?.run.carriedTaskIds).toEqual([id]);
     expect(harness.projection().messages.at(-1)?.text).toBe("Continue the review");
   }),
@@ -2881,73 +2890,89 @@ effectIt.effect.each(["/compact", "/review the last commit"])(
     }),
 );
 
-effectIt.effect("continuing a wake the provider dropped sends its child result once", () =>
-  Effect.gen(function* () {
-    const harness = makeLocalCommandHarness({ text: "Continue", failReadsAfterRunning: true });
-    const projection = harness.projection();
-    const run = projection.runs.at(-1)!;
-    const taskId = NodeId.make("dropped-result");
-    const lead: OrchestrationV2ThreadProjection["runs"][number] = {
-      ...run,
-      id: RunId.make("lead"),
-      ordinal: 0,
-      status: "completed",
-      activeAttemptId: RunAttemptId.make("lead-attempt"),
-      userMessageId: MessageId.make("lead-message"),
-    };
-    const task: OrchestrationV2ThreadProjection["subagents"][number] = {
-      id: taskId,
-      threadId: run.threadId,
-      runId: lead.id,
-      parentNodeId: run.rootNodeId!,
-      origin: "app_owned",
-      createdBy: "agent",
-      driver: ProviderDriverKind.make("codex"),
-      providerInstanceId: run.providerInstanceId,
-      providerThreadId: null,
-      childThreadId: null,
-      nativeTaskRef: null,
-      prompt: "Read the source",
-      title: null,
-      model: null,
-      status: "completed",
-      result: "Findings of the child",
-      startedAt: null,
-      completedAt: run.requestedAt,
-      updatedAt: run.requestedAt,
-      completionDelivery: { state: "pending", observedByRunId: null, withNextTurn: true },
-    };
-    const wake: OrchestrationV2ThreadProjection["runs"][number] = {
-      ...run,
-      id: RunId.make("dropped-wake"),
-      ordinal: 1,
-      status: "failed",
-      activeAttemptId: RunAttemptId.make("dropped-wake-attempt"),
-      userMessageId: MessageId.make("dropped-wake-message"),
-    };
-    harness.setProjection({
-      ...projection,
-      runs: [lead, wake, { ...run, promptRecoveryOfRunId: wake.id }],
-      messages: [
-        {
-          ...projection.messages[0]!,
-          id: wake.userMessageId,
-          runId: wake.id,
-          createdBy: "agent",
-          creationSource: "server",
-          delegatedCompletion: { parentRunId: lead.id, generation: 1, taskIds: [taskId] },
-          text: delegatedCompletionWakeDetail([taskId], [task]),
-        },
-        ...projection.messages,
-      ],
-      subagents: [task],
-    });
-    yield* harness.start;
-    const input = harness.startRootRun.mock.calls[0]?.[0];
-    expect(input?.message.text.match(/Findings of the child/g)).toHaveLength(1);
-    // The turn still owns the result, so its end marks it as read.
-    expect(input?.run.carriedTaskIds).toEqual([taskId]);
-  }),
+effectIt.effect.each(["dropped", "retried"] as const)(
+  "continuing a %s wake sends its child result once",
+  (kind) =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({ text: "Continue", failReadsAfterRunning: true });
+      const projection = harness.projection();
+      const run = projection.runs.at(-1)!;
+      const taskId = NodeId.make("dropped-result");
+      const lead: OrchestrationV2ThreadProjection["runs"][number] = {
+        ...run,
+        id: RunId.make("lead"),
+        ordinal: 0,
+        status: "completed",
+        activeAttemptId: RunAttemptId.make("lead-attempt"),
+        userMessageId: MessageId.make("lead-message"),
+      };
+      const task: OrchestrationV2ThreadProjection["subagents"][number] = {
+        id: taskId,
+        threadId: run.threadId,
+        runId: lead.id,
+        parentNodeId: run.rootNodeId!,
+        origin: "app_owned",
+        createdBy: "agent",
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: run.providerInstanceId,
+        providerThreadId: null,
+        childThreadId: null,
+        nativeTaskRef: null,
+        prompt: "Read the source",
+        title: null,
+        model: null,
+        status: "completed",
+        result: "Findings of the child",
+        startedAt: null,
+        completedAt: run.requestedAt,
+        updatedAt: run.requestedAt,
+        completionDelivery: { state: "pending", observedByRunId: null, withNextTurn: true },
+      };
+      const wake: OrchestrationV2ThreadProjection["runs"][number] = {
+        ...run,
+        id: RunId.make("dropped-wake"),
+        ordinal: 1,
+        status: "failed",
+        activeAttemptId: RunAttemptId.make("dropped-wake-attempt"),
+        userMessageId: MessageId.make("dropped-wake-message"),
+      };
+      const wakeMessage = {
+        ...projection.messages[0]!,
+        id: wake.userMessageId,
+        runId: wake.id,
+        createdBy: "agent" as const,
+        creationSource: "server" as const,
+        delegatedCompletion: { parentRunId: lead.id, generation: 1, taskIds: [taskId] },
+        text: delegatedCompletionWakeDetail([taskId], [task]),
+      };
+      const retry = providerRetryCommand(wake, [], { runId: wake.id, message: wakeMessage });
+      const continuation =
+        kind === "dropped"
+          ? { ...run, promptRecoveryOfRunId: wake.id }
+          : {
+              ...run,
+              providerRetryContinuationOfRunId: wake.id,
+              carriesRequestOfRunId: retry.carriesRequestOfRunId,
+            };
+      harness.setProjection({
+        ...projection,
+        runs: [lead, wake, continuation],
+        messages: [
+          wakeMessage,
+          ...projection.messages.map((message) =>
+            kind === "retried" && message.id === run.userMessageId
+              ? { ...message, text: retry.text }
+              : message,
+          ),
+        ],
+        subagents: [task],
+      });
+      yield* harness.start;
+      const input = harness.startRootRun.mock.calls[0]?.[0];
+      expect(input?.message.text.match(/Findings of the child/g)).toHaveLength(1);
+      // The turn still owns the result, so its end marks it as read.
+      expect(input?.run.carriedTaskIds).toEqual([taskId]);
+    }),
 );
 
 effectIt.effect("a result the turn just before already told is not told again", () =>
@@ -3194,4 +3219,343 @@ effectIt.effect("keeps the native restart input and leaves the board notice pend
     expect(command.message.text).toBe("/review the last commit");
     expect(acknowledgements).toEqual([true]);
   }),
+);
+
+effectIt.effect(
+  "a stale start for a finished run does not return an active run's linked steer notes",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({ text: "Old turn" });
+      const projection = harness.projection();
+      const finishedRun = projection.runs[0]!;
+      const activeRunId = RunId.make("run:active-now");
+      const steerId = MessageId.make("steer:in-flight");
+      harness.setProjection({
+        ...projection,
+        thread: {
+          ...projection.thread,
+          linkedSteerNotes: [
+            {
+              runId: activeRunId,
+              steerId,
+              receipts: [{ linkId: CommandId.make("link:1"), key: "peer-v1" }],
+            },
+          ],
+        },
+        runs: [{ ...finishedRun, status: "completed", completedAt: finishedRun.requestedAt }],
+      });
+      yield* harness.start;
+      expect(harness.returnThreadLink).not.toHaveBeenCalled();
+    }),
+);
+
+effectIt.effect(
+  "a steering_restart on the same run returns unread linked steer notes from the superseded attempt",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Switch model and steer",
+        failReadsAfterRunning: true,
+      });
+      const projection = harness.projection();
+      const run = projection.runs[0]!;
+      const steerId = MessageId.make("steer:superseded");
+      const receipt = { linkId: CommandId.make("link:1"), key: "peer-v1" };
+      harness.setProjection({
+        ...projection,
+        thread: {
+          ...projection.thread,
+          linkedSteerNotes: [{ runId: run.id, steerId, receipts: [receipt] }],
+        },
+        attempts: projection.attempts.map((a) => ({ ...a, reason: "steering_restart" as const })),
+      });
+      yield* harness.start;
+      expect(harness.returnThreadLink).toHaveBeenCalledWith({
+        threadId: projection.thread.id,
+        messageId: steerId,
+        settleSteer: steerId,
+        receipts: [receipt],
+      });
+    }),
+);
+
+effectIt.effect(
+  "cut linked-peer or server-wake steers and carried subagent results do not widen requestLength for skill dispatch",
+  () =>
+    Effect.gen(function* () {
+      const makeCutSetup = (options: {
+        readonly currentText: string;
+        readonly currentLinkedPeer?: {
+          readonly linkId: CommandId;
+          readonly title: string;
+          readonly providerInstanceId: ProviderInstanceId;
+          readonly remote: true;
+        };
+        readonly cutSteer: {
+          readonly text: string;
+          readonly createdBy: "user" | "agent";
+          readonly creationSource: "web" | "mcp" | "server";
+          readonly linkedPeer?: {
+            readonly linkId: CommandId;
+            readonly title: string;
+            readonly providerInstanceId: ProviderInstanceId;
+            readonly remote: true;
+          };
+        };
+        readonly carriedSubagentResult?: string;
+      }) => {
+        const harness = makeLocalCommandHarness({
+          text: options.currentText,
+          failReadsAfterRunning: true,
+        });
+        const projection = harness.projection();
+        const currentRun = projection.runs[0]!;
+        const currentProviderThread = projection.providerThreads[0]!;
+        const prevRunId = RunId.make("run:interrupted-cut");
+        const prevAttemptId = RunAttemptId.make("attempt:interrupted-cut");
+        const prevMessageId = MessageId.make("msg:interrupted-cut");
+        const steerMessageId = MessageId.make("msg:cut-steer");
+        const prevRun: OrchestrationV2ThreadProjection["runs"][number] = {
+          ...currentRun,
+          id: prevRunId,
+          ordinal: currentRun.ordinal - 1,
+          userMessageId: prevMessageId,
+          rootNodeId: NodeId.make("root:interrupted-cut"),
+          activeAttemptId: prevAttemptId,
+          status: "interrupted",
+          startedAt: currentRun.requestedAt,
+          completedAt: currentRun.requestedAt,
+        };
+        const prevPromptItem: OrchestrationV2ThreadProjection["turnItems"][number] = {
+          id: TurnItemId.make("item:prev-prompt"),
+          threadId: projection.thread.id,
+          runId: prevRunId,
+          providerThreadId: currentProviderThread.id,
+          nodeId: prevRun.rootNodeId!,
+          providerTurnId: ProviderTurnId.make("pturn:interrupted-cut"),
+          nativeItemRef: null,
+          parentItemId: null,
+          title: null,
+          ordinal: 0,
+          type: "user_message",
+          messageId: prevMessageId,
+          createdBy: "user",
+          creationSource: "web",
+          inputIntent: "turn_start",
+          status: "completed",
+          text: "Initial task",
+          attachments: [],
+          startedAt: currentRun.requestedAt,
+          completedAt: currentRun.requestedAt,
+          updatedAt: currentRun.requestedAt,
+        };
+        const prevTurnItem: OrchestrationV2ThreadProjection["turnItems"][number] = {
+          id: TurnItemId.make("item:cut-steer"),
+          threadId: projection.thread.id,
+          runId: prevRunId,
+          providerThreadId: currentProviderThread.id,
+          nodeId: prevRun.rootNodeId!,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          title: null,
+          ordinal: 1,
+          type: "user_message",
+          messageId: steerMessageId,
+          createdBy: options.cutSteer.createdBy,
+          creationSource: options.cutSteer.creationSource,
+          ...(options.cutSteer.linkedPeer === undefined
+            ? {}
+            : { linkedPeer: options.cutSteer.linkedPeer }),
+          inputIntent: "steer",
+          status: "cancelled",
+          text: options.cutSteer.text,
+          attachments: [],
+          startedAt: currentRun.requestedAt,
+          completedAt: currentRun.requestedAt,
+          updatedAt: currentRun.requestedAt,
+        };
+        const prevAttempt: OrchestrationV2ThreadProjection["attempts"][number] = {
+          ...projection.attempts[0]!,
+          id: prevAttemptId,
+          runId: prevRunId,
+          providerThreadId: currentProviderThread.id,
+          nativeThreadId: "native-cut-thread",
+          status: "interrupted",
+          startedAt: currentRun.requestedAt,
+          completedAt: currentRun.requestedAt,
+        };
+        harness.setProjection({
+          ...projection,
+          thread: {
+            ...projection.thread,
+            activeProviderThreadId: currentProviderThread.id,
+            ...(options.currentLinkedPeer === undefined
+              ? {}
+              : {
+                  threadLinks: [
+                    {
+                      id: options.currentLinkedPeer.linkId,
+                      anchorThreadId: projection.thread.id,
+                      memberIds: [projection.thread.id],
+                      workspace: { ownerThreadId: null, directory: null },
+                      waking: "unlimited" as const,
+                    },
+                  ],
+                }),
+          },
+          providerThreads: [
+            {
+              ...currentProviderThread,
+              firstRunOrdinal: prevRun.ordinal,
+              lastRunOrdinal: currentRun.ordinal,
+              nativeThreadRef: {
+                driver: currentProviderThread.driver,
+                nativeId: "native-cut-thread",
+                strength: "strong",
+              },
+            },
+          ],
+          attempts: [prevAttempt, ...projection.attempts],
+          providerTurns: [
+            ...projection.providerTurns,
+            {
+              id: ProviderTurnId.make("pturn:interrupted-cut"),
+              runAttemptId: prevAttemptId,
+              providerThreadId: currentProviderThread.id,
+              nodeId: prevRun.rootNodeId!,
+              nativeTurnRef: null,
+              ordinal: 1,
+              status: "interrupted",
+              startedAt: currentRun.requestedAt,
+              completedAt: currentRun.requestedAt,
+            },
+          ],
+          runs: [prevRun, currentRun],
+          messages: projection.messages.map((msg) =>
+            options.currentLinkedPeer === undefined
+              ? msg
+              : {
+                  ...msg,
+                  createdBy: "agent" as const,
+                  creationSource: "mcp" as const,
+                  linkedPeer: options.currentLinkedPeer,
+                },
+          ),
+          turnItems: [...projection.turnItems, prevPromptItem, prevTurnItem],
+          subagents:
+            options.carriedSubagentResult === undefined
+              ? projection.subagents
+              : [
+                  {
+                    id: NodeId.make("carried-subagent-cut"),
+                    threadId: projection.thread.id,
+                    runId: prevRunId,
+                    parentNodeId: prevRun.rootNodeId!,
+                    origin: "app_owned",
+                    createdBy: "agent",
+                    driver: ProviderDriverKind.make("codex"),
+                    providerInstanceId: currentRun.providerInstanceId,
+                    providerThreadId: null,
+                    childThreadId: null,
+                    nativeTaskRef: null,
+                    prompt: "Check output",
+                    title: null,
+                    model: null,
+                    status: "completed",
+                    result: options.carriedSubagentResult,
+                    startedAt: null,
+                    completedAt: currentRun.requestedAt,
+                    updatedAt: currentRun.requestedAt,
+                    completionDelivery: {
+                      state: "pending",
+                      observedByRunId: null,
+                      withNextTurn: true,
+                    },
+                  },
+                ],
+        });
+        return harness;
+      };
+
+      const peer = {
+        linkId: CommandId.make("link:remote-peer"),
+        title: "Remote Peer",
+        providerInstanceId: ProviderInstanceId.make("codex-personal"),
+        remote: true as const,
+      };
+
+      // 1. Cut linked-peer steer mentioning $deploy replayed before a user turn
+      const cutPeerHarness = makeCutSetup({
+        currentText: "Continue",
+        cutSteer: {
+          text: "Please run $deploy now",
+          createdBy: "agent",
+          creationSource: "mcp",
+          linkedPeer: peer,
+        },
+      });
+      yield* cutPeerHarness.start;
+      const cutPeerInput = cutPeerHarness.startRootRun.mock.calls[0]?.[0];
+      expect(cutPeerInput?.message.text).toContain("Please run $deploy now");
+      expect(cutPeerInput?.message.requestLength).toBe("Continue".length);
+
+      // 1b. Cut server-wake steer mentioning $deploy replayed before a user turn
+      const cutWakeHarness = makeCutSetup({
+        currentText: "Continue",
+        cutSteer: {
+          text: "Monitor output saw $deploy",
+          createdBy: "agent",
+          creationSource: "server",
+        },
+      });
+      yield* cutWakeHarness.start;
+      const cutWakeInput = cutWakeHarness.startRootRun.mock.calls[0]?.[0];
+      expect(cutWakeInput?.message.text).toContain("Monitor output saw $deploy");
+      expect(cutWakeInput?.message.requestLength).toBe("Continue".length);
+
+      // 2. Cut user steer replayed before a linked-peer turn mentioning $deploy
+      const peerCurrentHarness = makeCutSetup({
+        currentText: "Run $deploy right now",
+        currentLinkedPeer: peer,
+        cutSteer: {
+          text: "check status",
+          createdBy: "user",
+          creationSource: "web",
+        },
+      });
+      yield* peerCurrentHarness.start;
+      const peerCurrentInput = peerCurrentHarness.startRootRun.mock.calls[0]?.[0];
+      expect(peerCurrentInput?.message.text).toContain("Run $deploy right now");
+      expect(peerCurrentInput?.message.requestLength).toBe(0);
+
+      // 3. Cut user steer + carried subagent completion mentioning $deploy before a user turn
+      const subagentHarness = makeCutSetup({
+        currentText: "Continue",
+        cutSteer: {
+          text: "check status",
+          createdBy: "user",
+          creationSource: "web",
+        },
+        carriedSubagentResult: "Output mentioned $deploy",
+      });
+      yield* subagentHarness.start;
+      const subagentInput = subagentHarness.startRootRun.mock.calls[0]?.[0];
+      expect(subagentInput?.message.text).toContain("Output mentioned $deploy");
+      expect(subagentInput?.message.requestLength).toBe("Continue".length);
+
+      // 4. Cut user steer with a skill replayed before a plain user turn still covers the cut steer
+      const userCutHarness = makeCutSetup({
+        currentText: "and run tests",
+        cutSteer: {
+          text: "$review the diff",
+          createdBy: "user",
+          creationSource: "web",
+        },
+      });
+      yield* userCutHarness.start;
+      const userCutInput = userCutHarness.startRootRun.mock.calls[0]?.[0];
+      expect(userCutInput?.message.text).toContain("$review the diff");
+      expect(userCutInput?.message.requestLength).toBe(userCutInput?.message.text.length);
+    }),
 );

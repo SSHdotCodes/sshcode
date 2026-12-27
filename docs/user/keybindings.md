@@ -1,7 +1,8 @@
 # Keybindings
 
 Customize shortcuts in **Settings → Keybindings** on web and desktop. That page
-also lists the command IDs and defaults available in your version.
+shows where each shortcut works. For example, a shortcut marked **Outside the terminal**
+won't run while you're typing a shell command.
 
 For a quick reference, press `mod+Shift+/` or choose **Keyboard shortcuts** in
 the command palette. Search by action, key, or context, then select a shortcut
@@ -14,7 +15,7 @@ In **Settings → Chats → Send shortcut**, choose whether Enter sends, require
 `mod+Enter` for multiline prompts, or always requires `mod+Enter`. `Shift+Enter`
 inserts a new line. This applies to the web and desktop composer at desktop widths.
 
-**Follow-up behavior** chooses Queue or Steer while the agent runs. Use
+**Follow-up messages** chooses Queue or Steer while the agent runs. Use
 `mod+Enter` to do the opposite for one message, even when the send shortcut
 requires a modifier. `mod+Alt+Enter` sends, keeps that thread running in the
 background, and opens a fresh new-thread composer. In a new thread, `mod+Enter`
@@ -48,7 +49,7 @@ in Settings.
 
 With a PR open in the right panel or on the Pull Requests page, use `mod+shift+c`
 to copy its URL and `mod+shift+k` to copy its number with a `#` prefix.
-Both shortcuts can be changed in Settings. Search for “Copy Link or Thread ID”
+Both shortcuts can be changed in Settings. Search for “Copy Link or Chat ID”
 or “Copy Number”. They copy the selected PR and leave terminal input alone.
 
 ## Find in a diff
@@ -63,22 +64,22 @@ find only searches the files loaded so far.
 ## iPad
 
 With a hardware keyboard, use `Cmd+1` through `Cmd+9` to open the first nine
-displayed threads. The shortcuts follow the current list filters and order.
-`Cmd+K` opens the command palette to search commands, projects, and threads.
+chats in the filtered list.
+`Cmd+K` opens the command palette to search commands, projects and chats.
 Use the arrow keys and Return to choose a result, or `Cmd+1` through `Cmd+9` to
 choose directly. Escape or `Cmd+K` closes the palette. Start a search with `>`
 to show only actions.
 
-In a new thread, `Cmd+Shift+H` moves the draft to the next machine.
+In a draft, `Cmd+Shift+H` selects the next computer.
 
-In the composer, Return sends and `Shift+Return` inserts a new line. `Cmd+Return`
-also sends. To make Return insert a new line instead, change the Return key
-behavior in Settings → Keyboard.
+In the iPad composer, Return sends and `Shift+Return` inserts a line break.
+To make Return insert a line break instead, choose **Settings → Keyboard →
+Insert new line**. `Cmd+Return` sends in either case.
 
 ## Edit the configuration file
 
-Keybindings live on the environment's machine, in
-`~/.sshcode/userdata/keybindings.json` by default. You can edit this file directly.
+Find the computer's data folder under **Settings → Storage**. Keybindings live
+in `userdata/keybindings.json` inside that folder. You can edit this file directly.
 It is a JSON array of rules:
 
 ```json
@@ -109,7 +110,7 @@ Join modifiers and a key with `+`, such as `mod+shift+d` or `ctrl+l`.
 ## When conditions
 
 Available context keys are `terminalFocus`, `terminalOpen`, `previewFocus`,
-`previewOpen`, `modelPickerOpen`, `usagePageOpen`, `composerFocus`, `composerDraft`,
+`previewOpen`, `rightPanelOpen`, `modelPickerOpen`, `usagePageOpen`, `composerFocus`, `draftThreadRoute`,
 `turnRunning`, `editableFocus`, `isWeb`, and `isDesktop`.
 `editableFocus` is true while a text field, the composer, or another editor has
 the keyboard. `isWeb` is true in a browser tab. `isDesktop` is true in the
@@ -132,8 +133,11 @@ Combine keys with `!` for not, `&&` for and, `||` for or, and parentheses:
 `chat.find` searches conversation messages and proposed plans in the active thread. Entering a
 query searches the entire thread, including older messages. Thread search requires server support;
 update an older server to enable it. Select **Try again** if a search fails. It defaults to
-`mod+f` outside terminals and previews. Press **Enter** or **Shift+Enter** to move between matches,
+`mod+f` outside terminals and previews. Select a word or phrase in a message before
+opening Find to start at that match. Press **Enter** or **Shift+Enter** to move between matches,
 and **Escape** to close find.
+
+In the desktop app’s browser panel the same keys find text in the page (`preview.find`).
 
 ## Precedence
 
@@ -148,18 +152,23 @@ shortcut; assign one in **Settings → Keybindings**.
 
 `thread.undo` (`mod+z` by default) reverses the actions shown in the notice at the
 bottom of the sidebar, such as unpin, settle, snooze, archive, or discarding a
-draft. Consecutive
-actions of the same kind undo together. The notice remains available for five
-seconds after the latest action. The default shortcut skips text fields and
+draft. Consecutive actions of the same kind undo together. The notice stays for
+five seconds after the latest action. If a computer is offline when you press
+Undo, the other computers still respond. You have five more seconds to reconnect
+and press Undo again for the remaining chats. The default shortcut skips text fields and
 terminals so native undo keeps working there.
 
 `navigation.back` (`mod+[` by default) and `navigation.forward` (`mod+]`) move
 through the pages you have visited, like a browser's back and forward buttons.
 
-`chat.new` may ask you to choose a project when there is more than one.
-`chat.newLocal` skips that chooser. Both use your
-[new-thread defaults](./thread-sidebar.md#start-a-thread). `chat.newWithoutProject`
-(`mod+alt+n`) starts a thread [without a project](./thread-sidebar.md#start-without-a-project).
+`chat.new` (`mod+n` or `mod+shift+o`) normally starts [without a project](./thread-sidebar.md#start-without-a-project).
+If that option is unavailable it can open the project picker. `chat.newLocal`
+(`mod+shift+n`) starts [in the current project](./thread-sidebar.md#start-a-chat).
+`chat.newWithoutProject` (`mod+alt+n`) only works when a scratch folder is available.
+
+Use `mod+alt+up` and `mod+alt+down` to jump between your prompts. Use
+`alt+shift+up` and `alt+shift+down` to go to the previous or next chat
+that needs you or has unread messages.
 
 ## Reserved shortcuts
 

@@ -70,6 +70,11 @@ export type ProviderAdapterV2RuntimePolicy = typeof ProviderAdapterV2RuntimePoli
 export const ProviderAdapterV2TurnMessage = Schema.Struct({
   messageId: MessageId,
   text: Schema.String,
+  /**
+   * How much of the end of `text` asks for something now, all of it when absent. History, notes
+   * and subagents' reports stand before it, and a message that only reports something has 0.
+   */
+  requestLength: Schema.optionalKey(Schema.Int),
   attachments: Schema.Array(ChatAttachment),
   createdBy: OrchestrationV2ConversationMessage.fields.createdBy,
   creationSource: OrchestrationV2ConversationMessage.fields.creationSource,

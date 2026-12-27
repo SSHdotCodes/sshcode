@@ -98,7 +98,12 @@ vi.mock("~/state/queries", () => ({
 
 import { useWorkspaceMutationRefresh } from "~/hooks/useWorkspaceMutationRefresh";
 import { useT3ProjectFileState } from "~/hooks/useT3ProjectFileScripts";
-import { useProjectEntriesQuery, useProjectFileQuery } from "./projectFilesQueryState";
+import { useProjectPathSearch } from "~/state/queries";
+import {
+  useProjectEntriesQuery,
+  useProjectFilePickerQuery,
+  useProjectFileQuery,
+} from "./projectFilesQueryState";
 
 const environmentId = EnvironmentId.make("environment-1");
 const decodeReadError = Schema.decodeSync(ProjectReadFileError);
@@ -167,6 +172,26 @@ describe("project query refresh", () => {
       registry.dispose();
       atomHooks.registry = null;
     }
+  });
+
+  it("hands the file picker the files found so far while a longer query loads", () => {
+    const found = [{ path: "src/app.ts", kind: "file" as const }];
+    vi.mocked(useProjectPathSearch).mockReturnValueOnce({
+      entries: found,
+      error: null,
+      isPending: true,
+      searchedTarget: { environmentId, cwd: "/repo", query: "app", kind: "file" },
+      searchedQuery: "app",
+      isSuccess: false,
+      truncated: false,
+      refresh: () => {},
+    });
+    expect(useProjectFilePickerQuery(environmentId, "/repo", "appv", 20)).toEqual({
+      entries: found,
+      error: null,
+      isPending: true,
+      matchedQuery: "app",
+    });
   });
 
   it("keeps t3.json and the file tree loading until the file grant arrives", () => {

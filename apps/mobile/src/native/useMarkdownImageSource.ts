@@ -19,9 +19,11 @@ export function useMarkdownImageSource(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId | null;
   readonly workspaceRoot: string | null;
+  /** The chat's folder, when `workspaceRoot` is the folder of a file that may lie outside it. */
+  readonly threadRoot?: string;
   readonly captured?: boolean;
 }): MarkdownImageSourceResolver {
-  const { environmentId, threadId, workspaceRoot, captured } = props;
+  const { environmentId, threadId, workspaceRoot, threadRoot, captured } = props;
   const connection = usePreparedConnection(environmentId);
   const environment = useEnvironmentPresentation(environmentId);
   const connectionPhase = environment.presentation?.connection.phase;
@@ -39,6 +41,7 @@ export function useMarkdownImageSource(props: {
       const media = resolveMobileMarkdownMediaSource(image.href, {
         threadId: threadId ?? undefined,
         workspaceRoot,
+        threadRoot,
         imageEmbed: true,
       });
       if (media?.access === "direct") return { uri: normalizeNativeMarkdownUrl(media.uri) };
@@ -69,6 +72,7 @@ export function useMarkdownImageSource(props: {
       httpBaseUrl,
       threadId,
       workspaceRoot,
+      threadRoot,
     ],
   );
 }

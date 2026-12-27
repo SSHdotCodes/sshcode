@@ -16,7 +16,7 @@ import {
   useSortable,
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
-import { CSS } from "@dnd-kit/utilities";
+import { CSS as DndCSS } from "@dnd-kit/utilities";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
@@ -32,7 +32,7 @@ import {
   MessageSquarePlusIcon,
   Trash2Icon,
 } from "lucide-react";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
 
 import { useComposerDraftStore } from "../composerDraftStore";
 import { WorkspacePageContainer } from "../components/WorkspacePageContainer";
@@ -44,7 +44,7 @@ import { Skeleton } from "../components/ui/skeleton";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../components/ui/tooltip";
 import { isElectron } from "../env";
 import { useNewThreadHandler } from "../hooks/useHandleNewThread";
-import { forgetKeptState, useKeptState } from "../hooks/useKeptState";
+import { useKeptKeys, useKeptState } from "../hooks/useKeptState";
 import { useKeptText } from "../hooks/useKeptText";
 import { useScratchProject } from "../hooks/useScratchProject";
 import { useStableCallback } from "../hooks/useStableCallback";
@@ -66,65 +66,122 @@ async function confirmDelete(message: string) {
   return (await readLocalApi()?.dialogs.confirm(message, { variant: "destructive" })) ?? false;
 }
 
-type IdeaDraft = { base: string; text: string; pending: string | undefined };
+type IdeaDraft = { item: Note; base: string; text: string; pending: string | undefined };
+
+function hasIdeaEdit(draft: IdeaDraft | null) {
+  const text = draft?.text.trim();
+  return !!text && text !== draft?.item.text && text !== draft?.base;
+}
+
+// Moving an idea to the other list replaces its checkbox. If Done is
+// collapsed, its disclosure is the way to get back to that idea.
+function keepIdeaFocus(slot: HTMLSpanElement | null) {
+  if (!slot) return;
+  return () => {
+    if (!slot.contains(document.activeElement)) return;
+    const list = slot.closest("[data-ideas]");
+    const id = slot.dataset.idea;
+    queueMicrotask(() => {
+      if (!list?.isConnected || !id || slot.isConnected || document.activeElement !== document.body)
+        return;
+      const toggle = list.querySelector<HTMLElement>(
+        `[data-idea="${CSS.escape(id)}"] [role="checkbox"]`,
+      );
+      (
+        toggle ??
+        list.querySelector<HTMLElement>('[aria-controls="notes-done"][aria-expanded="false"]')
+      )?.focus();
+    });
+  };
+}
 
 function NoteRow({
   environmentId,
-  item,
-  canEdit,
+  entry,
+  canEdit: editable,
   mutate,
   remove,
   startChat,
 }: {
   readonly environmentId: EnvironmentId;
-  readonly item: Note;
+  /** Only the id remains when this computer dropped an idea while it was being edited. */
+  readonly entry: Note | NoteId;
   readonly canEdit: boolean;
   readonly mutate: (operation: NoteOperation) => Promise<boolean>;
   readonly remove: (item: Note) => void;
   readonly startChat: (text: string) => void;
 }) {
+  const deleted = typeof entry === "string";
+  const id = deleted ? entry : entry.id;
   const [draft, setDraft] = useKeptState<IdeaDraft | null>(
-    `idea:${environmentId}:${item.id}`,
+    `idea:${environmentId}:${id}`,
     null,
+    hasIdeaEdit,
   );
+  const item = deleted ? draft?.item : entry;
+  const canEdit = editable && !deleted;
   const text = draft?.text;
+  const textId = useId();
   const trimmed = text?.trim();
   // The first save may arrive while the same person is already typing the next change.
-  const base = item.text === draft?.pending ? item.text : (draft?.base ?? item.text);
-  const conflict = trimmed && trimmed !== item.text && trimmed !== base && base !== item.text;
+  const savedText = item?.text ?? "";
+  const base = savedText === draft?.pending ? savedText : (draft?.base ?? savedText);
+  const changed = !!trimmed && trimmed !== savedText && trimmed !== base;
+  const conflict = deleted || (changed && base !== savedText);
+  useEffect(() => {
+    if (deleted && !changed) setDraft(null);
+  }, [changed, deleted, setDraft]);
   const cancelBlur = useRef(false);
-  const saving = useRef<typeof draft>(null);
+  const saving = useRef<{ draft: IdeaDraft; result: Promise<boolean> } | null>(null);
   const save = async () => {
-    if (!draft || saving.current === draft) return;
-    if (!trimmed || trimmed === item.text || trimmed === base) {
+    if (!draft) return;
+    if (saving.current?.draft === draft) {
+      await saving.current.result;
+      return;
+    }
+    if (!changed) {
       setDraft(null);
       return;
     }
     if (!canEdit || conflict) return;
     const stillCurrent = setDraft(draft);
-    saving.current = draft;
-    const saved = await mutate({
+    const result = mutate({
       type: "updateText",
-      id: item.id,
+      id,
       text: trimmed,
       expectedText: base,
       ...(draft.pending && draft.pending !== base ? { pendingText: draft.pending } : {}),
     });
-    if (saving.current === draft) saving.current = null;
+    saving.current = { draft, result };
+    const saved = await result;
+    if (saving.current?.draft === draft) saving.current = null;
     if (saved && stillCurrent()) setDraft(null);
   };
   // A shortcut can take the field away without a blur. Keep unsaved edits across that trip.
-  const saveOnLeaving = useEffectEvent(() => void save());
-  useEffect(() => () => saveOnLeaving(), []);
+  const saveOnLeaving = useEffectEvent(save);
+  const editing = draft !== null;
+  useEffect(() => {
+    if (!editing) return;
+    let leaving: Promise<void> | undefined;
+    const flush = (event: Event) => {
+      if (event instanceof CustomEvent) event.detail?.waitUntil?.(leaving ?? saveOnLeaving());
+    };
+    window.addEventListener("t3code:flush-pending-storage", flush);
+    return () => {
+      leaving = saveOnLeaving();
+      void leaving.finally(() => window.removeEventListener("t3code:flush-pending-storage", flush));
+    };
+  }, [editing]);
   const { setNodeRef, transform, transition, isDragging, attributes, listeners } = useSortable({
-    id: item.id,
-    disabled: !canEdit || item.done,
+    id,
+    disabled: !canEdit || item?.done === true,
   });
+  if (!item) return null;
   return (
     <li
       ref={setNodeRef}
       style={{
-        transform: CSS.Transform.toString(transform),
+        transform: DndCSS.Transform.toString(transform),
         transition: transition,
       }}
       className={cn(
@@ -151,7 +208,7 @@ function NoteRow({
           <span aria-hidden className="size-8 shrink-0 sm:size-7" />
         )}
       </span>
-      <span className="flex h-9 shrink-0 items-center">
+      <span ref={keepIdeaFocus} data-idea={item.id} className="flex h-9 shrink-0 items-center">
         <Checkbox
           checked={item.done}
           disabled={!canEdit}
@@ -161,6 +218,7 @@ function NoteRow({
       </span>
       {/* Wraps instead of scrolling sideways, so a long idea reads in full. */}
       <textarea
+        id={textId}
         aria-label="Idea text"
         rows={1}
         maxLength={10_000}
@@ -172,9 +230,10 @@ function NoteRow({
         value={text ?? item.text}
         onChange={(event) =>
           setDraft({
+            item,
             base,
             text: event.target.value,
-            pending: saving.current?.text.trim() ?? draft?.pending,
+            pending: saving.current?.draft.text.trim() ?? draft?.pending,
           })
         }
         onBlur={() => {
@@ -207,6 +266,7 @@ function NoteRow({
                 size="icon-sm"
                 disabled={!canEdit}
                 aria-label="Start a chat"
+                aria-describedby={textId}
                 onClick={() => startChat(text?.trim() || item.text)}
               />
             }
@@ -227,7 +287,9 @@ function NoteRow({
       </div>
       {conflict ? (
         <p role="alert" className="w-full text-sm text-destructive">
-          This idea changed elsewhere. Copy your edit, then press Esc to see the saved idea.
+          {deleted
+            ? "This idea was deleted. Copy your edit, then press Esc to dismiss it."
+            : "This idea changed elsewhere. Copy your edit, then press Esc to see the saved idea."}
         </p>
       ) : null}
     </li>
@@ -257,12 +319,16 @@ function EnvironmentNotes({
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
   const items = query.data?.items ?? [];
-  useEffect(() => {
-    if (!query.data || !query.isSuccess) return;
-    const prefix = `idea:${environmentId}:`;
-    const ids = new Set<string>(query.data.items.map((item) => item.id));
-    forgetKeptState((key) => key.startsWith(prefix) && !ids.has(key.slice(prefix.length)));
-  }, [environmentId, query.data, query.isSuccess]);
+  // Keep the same keyed row and its focus if another window deletes an idea mid-edit.
+  const prefix = `idea:${environmentId}:`;
+  const ids = new Set<string>(items.map((item) => item.id));
+  const drafts = useKeptKeys();
+  const deleted =
+    query.data && query.isSuccess
+      ? drafts
+          .filter((key) => key.startsWith(prefix) && !ids.has(key.slice(prefix.length)))
+          .map((key) => NoteId.make(key.slice(prefix.length)))
+      : [];
   // The notes subscription stays open, so it never stops "waiting": it has
   // loaded once its first state has arrived.
   const loading = query.data === null && query.error === null;
@@ -364,7 +430,7 @@ function EnvironmentNotes({
           </p>
         ) : null}
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div data-ideas className="min-h-0 flex-1 overflow-y-auto">
         <WorkspacePageContainer className="gap-4 pt-3">
           <DndContext
             sensors={sensors}
@@ -388,11 +454,11 @@ function EnvironmentNotes({
               strategy={verticalListSortingStrategy}
             >
               <ul className="divide-y divide-border/60" aria-label="Ideas">
-                {active.map((item) => (
+                {[...active, ...deleted].map((item) => (
                   <NoteRow
-                    key={item.id}
+                    key={typeof item === "string" ? item : item.id}
                     environmentId={environmentId}
-                    item={item}
+                    entry={item}
                     canEdit={canEdit}
                     mutate={mutate}
                     remove={remove}
@@ -402,7 +468,7 @@ function EnvironmentNotes({
               </ul>
             </SortableContext>
           </DndContext>
-          {items.length === 0 && connected && !query.error ? (
+          {items.length === 0 && deleted.length === 0 && connected && !query.error ? (
             loading ? (
               <div
                 role="status"
@@ -470,7 +536,7 @@ function EnvironmentNotes({
                     <NoteRow
                       key={item.id}
                       environmentId={environmentId}
-                      item={item}
+                      entry={item}
                       canEdit={canEdit}
                       mutate={mutate}
                       remove={remove}

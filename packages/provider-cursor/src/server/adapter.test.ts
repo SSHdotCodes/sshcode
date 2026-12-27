@@ -1275,6 +1275,223 @@ describe("CursorAdapterV2", () => {
     );
   });
 
+  it.effect.each(["text-delta", "thinking-delta", "finished"] as const)(
+    "keeps one answer when Cursor resumes a step after %s without turn-ended",
+    (cut) =>
+      Effect.gen(function* () {
+        const answer = "The work is done.";
+        const events = yield* eventsOfTurn([
+          { type: "step-started", stepId: 1 },
+          ...(cut === "finished"
+            ? [
+                { type: "text-delta" as const, text: answer },
+                { type: "step-completed" as const, stepId: 1, stepDurationMs: 1 },
+              ]
+            : [{ type: cut, text: "The wor" }]),
+          { type: "step-started", stepId: 2 },
+          { type: "text-delta", text: "The work " },
+          { type: "text-delta", text: "is done." },
+          { type: "step-completed", stepId: 2, stepDurationMs: 1 },
+          { type: "turn-ended" },
+        ]);
+        const messages = new Map<string, string>();
+        const rows = new Map<string, string>();
+        for (const event of events) {
+          if (event.type === "message.updated") messages.set(event.message.id, event.message.text);
+          if (event.type !== "turn_item.updated") continue;
+          const item = event.turnItem;
+          if (item.type === "assistant_message" || item.type === "reasoning")
+            rows.set(item.id, item.text);
+        }
+        assert.deepEqual([...messages.values()].filter(Boolean), [answer]);
+        assert.deepEqual([...rows.values()].filter(Boolean), [answer]);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+        ),
+      ),
+  );
+
+  it.effect("keeps matching answers on either side of a Cursor steer", () =>
+    Effect.gen(function* () {
+      const events = yield* eventsOfTurn([
+        { type: "step-started", stepId: 1 },
+        { type: "text-delta", text: "Done." },
+        {
+          type: "user-message-appended",
+          userMessage: { type: "user_message", session_id: "session", text: "Again" },
+        },
+        { type: "step-started", stepId: 2 },
+        { type: "text-delta", text: "Done." },
+        { type: "step-completed", stepId: 2, stepDurationMs: 1 },
+        { type: "turn-ended" },
+      ]);
+      const replies = events.flatMap((e) =>
+        e.type === "message.updated" && !e.message.streaming ? [e.message.text] : [],
+      );
+      assert.deepEqual(replies, ["Done.", "Done."]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+      ),
+    ),
+  );
+
+  it.effect("ends unfinished Cursor tool inputs without handing off a draft plan", () =>
+    Effect.gen(function* () {
+      const partial = { type: "partial-tool-call", modelCallId: "draft" } as const;
+      const events = yield* eventsOfTurn([
+        { ...partial, callId: "read", toolCall: { type: "read", args: { path: "a" } } },
+        {
+          ...partial,
+          callId: "todo",
+          toolCall: {
+            type: "updateTodos",
+            args: { todos: [{ content: "Read", status: "pending" }] },
+          },
+        },
+        { ...partial, callId: "draft", toolCall: { type: "createPlan", args: { plan: "1. Re" } } },
+        {
+          type: "tool-call-completed",
+          modelCallId: "retry",
+          callId: "answer",
+          toolCall: {
+            type: "createPlan",
+            args: { plan: "1. Read it." },
+            result: { status: "success", value: {} },
+          },
+        },
+        { type: "turn-ended" },
+      ]);
+      const items = new Map<string, string>();
+      const active: string[] = [];
+      for (const event of events) {
+        if (
+          event.type === "plan.updated" &&
+          event.plan.kind === "proposed_plan" &&
+          event.plan.status === "active"
+        )
+          active.push(event.plan.markdown);
+        if (event.type !== "turn_item.updated") continue;
+        const item = event.turnItem;
+        if (item.nativeItemRef?.nativeId) items.set(item.nativeItemRef.nativeId, item.status);
+        if (item.type === "proposed_plan" && item.status === "cancelled") {
+          assert.equal(item.markdown, "");
+          assert.isFalse(item.streaming);
+        }
+      }
+      assert.deepEqual(Object.fromEntries(items), {
+        read: "interrupted",
+        todo: "interrupted",
+        draft: "cancelled",
+        answer: "completed",
+      });
+      assert.deepEqual(active, ["1. Read it."]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+      ),
+    ),
+  );
+
+  it.effect("does not offer a plan Cursor failed to create", () =>
+    Effect.gen(function* () {
+      const events = yield* eventsOfTurn([
+        {
+          type: "tool-call-completed",
+          modelCallId: "attempt",
+          callId: "draft",
+          toolCall: { type: "createPlan", args: { plan: "1. Re" }, result: { status: "error" } },
+        },
+      ]);
+      const plan = events.findLast((event) => event.type === "plan.updated");
+      assert.equal(plan?.plan.status, "draft");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+      ),
+    ),
+  );
+
+  it.effect.each(["turn-ended", "stream-close"] as const)(
+    "drops a repeated Cursor answer even when step 2 ends via %s without step-completed",
+    (ending) =>
+      Effect.gen(function* () {
+        const answer = "The work is done.";
+        const events = yield* eventsOfTurn([
+          { type: "step-started", stepId: 1 },
+          { type: "text-delta", text: answer },
+          { type: "step-completed", stepId: 1, stepDurationMs: 1 },
+          { type: "step-started", stepId: 2 },
+          { type: "text-delta", text: answer },
+          ...(ending === "turn-ended" ? [{ type: "turn-ended" as const }] : []),
+        ]);
+        const messages = new Map<string, string>();
+        for (const event of events) {
+          if (event.type === "message.updated") messages.set(event.message.id, event.message.text);
+        }
+        assert.deepEqual([...messages.values()].filter(Boolean), [answer]);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+        ),
+      ),
+  );
+
+  it.effect("cancels an earlier partial plan as soon as the replacement plan completes", () =>
+    Effect.gen(function* () {
+      const events = yield* eventsOfTurn([
+        {
+          type: "partial-tool-call",
+          modelCallId: "draft",
+          callId: "draft",
+          toolCall: { type: "createPlan", args: { plan: "1. Re" } },
+        },
+        {
+          type: "tool-call-completed",
+          modelCallId: "retry",
+          callId: "answer",
+          toolCall: {
+            type: "createPlan",
+            args: { plan: "1. Read it." },
+            result: { status: "success", value: {} },
+          },
+        },
+        { type: "text-delta", text: "Plan ready." },
+        { type: "turn-ended" },
+      ]);
+      const answerCompletedIndex = events.findIndex(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.nativeItemRef?.nativeId === "answer" &&
+          event.turnItem.status === "completed",
+      );
+      const textStartedIndex = events.findIndex(
+        (event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "assistant_message",
+      );
+      const draftCancelledIndex = events.findIndex(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.nativeItemRef?.nativeId === "draft" &&
+          event.turnItem.status === "cancelled",
+      );
+      assert.isAbove(answerCompletedIndex, -1);
+      assert.isAbove(draftCancelledIndex, -1);
+      assert.isBelow(draftCancelledIndex, textStartedIndex);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+      ),
+    ),
+  );
+
   // Subagent steps are Cursor's own messages as JSON, which leaves out every empty field.
   it.effect(
     "shows a subagent's folder, lint and MCP steps when Cursor leaves out empty lists",
@@ -2574,6 +2791,163 @@ describe("CursorAdapterV2", () => {
         const terminal = Option.getOrThrow(terminalEvent);
         assert.isFalse(cancelled);
         assert.equal(terminal.status, "completed");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+        ),
+      ),
+  );
+
+  it.effect(
+    "keeps stepOpen when Cursor rejects a steer so a resumed step still drops the draft",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "cursor-steer-reject-",
+        });
+        const instanceId = ProviderInstanceId.make("cursor");
+        const threadId = ThreadId.make("cursor-steer-reject-thread");
+        const modelSelection = { instanceId, model: "composer-2.5" };
+        const runtimePolicy = {
+          cwd: workspace,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          modelSelection,
+        };
+        const partialSent = yield* Deferred.make<void>();
+        const steerTried = yield* Deferred.make<void>();
+        const adapter = yield* makeCursorAdapterV2({
+          instanceId,
+          settings: yield* decodeCursorSettings({}),
+          environment: {},
+        }).pipe(
+          Effect.provideService(CursorAgentSdk.CursorAgentSdkRunner, {
+            assertComplete: Effect.void,
+            open: () =>
+              Effect.succeed({
+                agentId: "cursor-steer-reject-agent",
+                listMessages: Effect.succeed([]),
+                close: Effect.void,
+                send: (input) => {
+                  const emitDelta = (update: InteractionUpdate) =>
+                    (input.onDelta?.(update) ?? Effect.void).pipe(Effect.orDie);
+                  return Effect.succeed({
+                    agentId: "cursor-steer-reject-agent",
+                    runId: "cursor-steer-reject-run",
+                    wait: Effect.gen(function* () {
+                      yield* emitDelta({ type: "step-started", stepId: 1 });
+                      yield* emitDelta({ type: "text-delta", text: "The wor" });
+                      yield* Deferred.succeed(partialSent, undefined);
+                      yield* Deferred.await(steerTried);
+                      // Stream broke before step-completed; Cursor resumes the step afresh.
+                      yield* emitDelta({ type: "step-started", stepId: 2 });
+                      yield* emitDelta({ type: "text-delta", text: "The work is done." });
+                      yield* emitDelta({ type: "step-completed", stepId: 2, stepDurationMs: 1 });
+                      yield* emitDelta({ type: "turn-ended" });
+                      return {
+                        id: "cursor-steer-reject-run",
+                        requestId: "req-reject",
+                        status: "finished" as const,
+                        model: { id: "composer-2.5" },
+                        durationMs: 1,
+                      };
+                    }),
+                    steer: () => Effect.succeed("revert_to_followup" as const),
+                    cancel: Effect.void,
+                  });
+                },
+              }),
+          }),
+          Effect.provide(TestProviderHost.layer({ cwd: workspace })),
+        );
+        const now = yield* DateTime.now;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("cursor-steer-reject-session"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const providerTurnId = idAllocator.derive.providerTurn({
+          driver: CursorAgentSdk.CURSOR_PROVIDER,
+          nativeTurnId: "cursor-steer-reject-run",
+        });
+        const recorded = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn({
+          threadId,
+          providerThread,
+          modelSelection,
+          runtimePolicy,
+          appThread: {
+            id: threadId,
+            projectId: ProjectId.make("cursor-steer-reject-project"),
+            createdBy: "user",
+            creationSource: "web",
+            title: "Cursor steer reject",
+            providerInstanceId: instanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: providerThread.id,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+          runId: RunId.make("cursor-steer-reject-1"),
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: RunAttemptId.make("cursor-steer-reject-a1"),
+          rootNodeId: NodeId.make("cursor-steer-reject-r1"),
+          message: {
+            messageId: MessageId.make("cursor-steer-reject-m1"),
+            createdBy: "user",
+            creationSource: "web",
+            text: "hi",
+            attachments: [],
+          },
+        });
+        yield* Deferred.await(partialSent);
+        yield* runtime
+          .steerTurn({
+            threadId,
+            runId: RunId.make("cursor-steer-reject-1"),
+            providerThread,
+            providerTurnId,
+            message: {
+              messageId: MessageId.make("cursor-steer-reject-m2"),
+              createdBy: "user",
+              creationSource: "web",
+              text: "Wait",
+              attachments: [],
+            },
+          })
+          .pipe(Effect.ignore);
+        yield* Deferred.succeed(steerTried, undefined);
+        const events = yield* Fiber.join(recorded);
+        const messages = new Map<string, string>();
+        for (const event of events) {
+          if (event.type === "message.updated") messages.set(event.message.id, event.message.text);
+        }
+        assert.deepEqual([...messages.values()].filter(Boolean), ["The work is done."]);
       }).pipe(
         Effect.scoped,
         Effect.provide(

@@ -104,6 +104,7 @@ import {
 } from "../components/KeybindingsUpdateToast.logic";
 
 import { getDesktopSnapShotBridge } from "../lib/desktopSnapShot";
+import { installDesktopEditHistory } from "../lib/desktopEditHistory";
 import { installDesktopPasteAsText } from "../lib/desktopPasteAsText";
 import { shouldResumeSnapShotSetupOnStartup } from "../lib/snapShotSetupResume";
 
@@ -177,6 +178,7 @@ function RootRouteNotFoundView() {
 
 function RootRouteView() {
   useEffect(() => installDesktopPasteAsText(window.desktopBridge, window), []);
+  useEffect(() => installDesktopEditHistory(window.desktopBridge), []);
   useEffect(() => markServerReached(), []);
   useEffect(() => {
     void migrateFollowUpBehaviorToSteer().catch((error: unknown) => {
@@ -186,16 +188,14 @@ function RootRouteView() {
   const pathname = useLocation({ select: (location) => location.pathname });
   const { authGateState } = Route.useRouteContext();
   const primaryEnvironmentAuthenticated = authGateState.status === "authenticated";
-  const returningFromWelcomeRef = useRef(pathname === "/welcome");
+  const [hasVisitedWelcome, setHasVisitedWelcome] = useState(pathname === "/welcome");
   const hostedPromptLinkLanding = useHostedPromptLinkLanding(
     authGateState.status === "hosted-static",
   );
 
-  useEffect(() => {
-    if (pathname === "/welcome") {
-      returningFromWelcomeRef.current = true;
-    }
-  }, [pathname]);
+  // EventRouter remounts after setup. Remember that visit so its startup navigation
+  // cannot replace the destination the user just chose.
+  if (pathname === "/welcome" && !hasVisitedWelcome) setHasVisitedWelcome(true);
 
   useEffect(() => {
     const frame = window.requestAnimationFrame(() => {
@@ -317,7 +317,7 @@ function RootRouteView() {
           <PullRequestGuideRunCoordinator />
           <HostedStaticEnvironmentBootstrap />
           {primaryEnvironmentAuthenticated ? (
-            <EventRouter skipInitialBootstrapNavigation={returningFromWelcomeRef.current} />
+            <EventRouter skipInitialBootstrapNavigation={hasVisitedWelcome} />
           ) : null}
           {primaryEnvironmentAuthenticated ? <ProviderUpdateLaunchNotification /> : null}
           {primaryEnvironmentAuthenticated ? <LimitPaceWarning /> : null}

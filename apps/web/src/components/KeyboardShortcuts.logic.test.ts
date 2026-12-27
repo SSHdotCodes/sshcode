@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 import { compileResolvedKeybindingsConfig } from "@t3tools/shared/keybindings";
-import { formatShortcutLabel, resolveShortcutCommand } from "../keybindings";
 import {
-  buildKeyboardShortcutGroups,
+  formatShortcutLabel,
   isKeyboardShortcutsHelpEvent,
-} from "./KeyboardShortcuts.logic";
+  resolveShortcutCommand,
+} from "../keybindings";
+import { buildKeyboardShortcutGroups } from "./KeyboardShortcuts.logic";
 
 describe("live keyboard shortcut reference", () => {
   const rows = (query = "", isDesktop = false) =>

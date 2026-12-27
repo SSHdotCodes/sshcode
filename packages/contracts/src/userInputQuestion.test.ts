@@ -109,7 +109,35 @@ describe("conditional user input questions", () => {
 });
 
 const decodeAnswerPayload = Schema.decodeUnknownSync(UserInputAttachmentAnswerPayload);
+const encodeAnswerPayload = Schema.encodeSync(UserInputAttachmentAnswerPayload);
 const decodeAskUserInput = Schema.decodeUnknownSync(OrchestratorMcpAskUserInput);
+
+it("keeps the draft IDs of question uploads alongside their new server IDs", () => {
+  const attachments = [
+    {
+      type: "file",
+      id: "saved-a",
+      draftAttachmentId: "local-a",
+      name: "review.txt",
+      mimeType: "text/plain",
+      sizeBytes: 9,
+    },
+    {
+      type: "image",
+      id: "saved-b",
+      draftAttachmentId: "local-b",
+      name: "image.png",
+      mimeType: "image/png",
+      sizeBytes: 12,
+    },
+  ];
+  const answer = decodeAnswerPayload({
+    requestId: "question",
+    answers: { scope: "Check both" },
+    attachmentsByQuestionId: { scope: attachments },
+  });
+  expect(encodeAnswerPayload(answer).attachmentsByQuestionId.scope).toEqual(attachments);
+});
 
 describe("question pictures", () => {
   const image = (name: string) => ({

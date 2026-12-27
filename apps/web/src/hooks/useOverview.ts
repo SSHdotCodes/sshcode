@@ -19,6 +19,7 @@ import {
   type OrchestrationV2ShellSnapshot,
   type OrchestrationMessageContext,
 } from "@t3tools/contracts";
+import { stoppableRunId } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -58,6 +59,7 @@ export function useOverview(
     environmentId === null || thread === null ? null : { environmentId, threadId: thread.id },
   )?.projection;
   const startTurn = useOrchestrationCommand(threadEnvironment.startTurn, { reportFailure: false });
+  const interruptTurn = useOrchestrationCommand(threadEnvironment.interruptTurn);
   const { openScratchProject } = useScratchProject();
   // Shown until the server echoes the message back.
   const [pending, setPending] = useState<{
@@ -218,6 +220,16 @@ export function useOverview(
     [selection, submit],
   );
 
+  const stoppableRun = thread === null ? null : stoppableRunId(thread);
+  const stop =
+    environmentId === null || thread === null || stoppableRun === null
+      ? null
+      : () =>
+          interruptTurn({
+            environmentId,
+            input: { threadId: thread.id, runId: stoppableRun },
+          });
+
   // A run that fails inside the conversation says why instead of going quiet.
   const failure =
     !working && conversation.questionFailed
@@ -232,5 +244,7 @@ export function useOverview(
     error: mayFallback ? null : error,
     failure: mayFallback ? null : failure,
     send,
+    /** Ends the answer at work, so one that never comes does not keep the next question waiting. */
+    stop,
   };
 }

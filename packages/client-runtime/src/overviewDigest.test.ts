@@ -406,6 +406,30 @@ describe("overviewDigest", () => {
     expect(lines[1]).toContain("t3-thread://v1/done-0");
     expect(lines[1]).not.toContain("test output ".repeat(15));
   });
+
+  it("lists running chats beside many that wait or stopped, and says what it leaves out", () => {
+    const many = (count: number, id: string, fields: Partial<OrchestrationV2ThreadShell>) =>
+      Array.from({ length: count }, (_, index) => chat(`${id}-${index}`, fields));
+    const waiting = many(15, "asks", {});
+    const digest = overviewDigest(
+      [
+        ...many(12, "failed", { status: "failed", latestRunCompletedAt: ago(5) }),
+        ...many(9, "done", { status: "completed", latestRunCompletedAt: ago(5) }),
+        ...many(6, "busy", { status: "running", activeRunId: runId }),
+      ],
+      since,
+      now,
+    );
+    const attention = waiting.map((shell) => ({ shell, at: now, detail: "Which one?" }));
+    const [head, ...rows] = compactOverviewDigest(digest, attention, now).split("\n");
+    expect(rows.map((row) => row.split(" · ")[1])).toEqual([
+      ...Array.from({ length: 8 }, () => "Needs you"),
+      ...Array.from({ length: 4 }, () => "Stuck"),
+      ...Array.from({ length: 4 }, () => "Finished"),
+      ...Array.from({ length: 4 }, () => "Working"),
+    ]);
+    expect(head).toMatch(/Not listed: 7 needs you, 8 stuck, 5 finished, 2 working\.$/u);
+  });
 });
 
 describe("overviewSummaryPlainText", () => {

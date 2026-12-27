@@ -59,6 +59,7 @@ import { useRightPanelStore } from "~/rightPanelStore";
 import { previewBridge } from "./previewBridge";
 import { previewFailureMessage } from "./previewFailureMessage";
 import { subscribePreviewAction } from "./previewActionBus";
+import { PreviewFindBar } from "./PreviewFindBar";
 import { closePreviewSession } from "./closePreviewSession";
 import { openPreviewSession } from "./openPreviewSession";
 import { showPreviewPopup } from "./showPreviewPopup";
@@ -162,6 +163,7 @@ export function PreviewView({
   onSendAnnotation,
 }: Props) {
   const [focusUrlNonce, setFocusUrlNonce] = useState<number | undefined>(undefined);
+  const [finding, setFinding] = useState<{ tab: string; nonce: number } | null>(null);
   const [pickActive, setPickActive] = useState(false);
   const canSendAnnotation =
     useEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope) &&
@@ -244,6 +246,12 @@ export function PreviewView({
   const refreshDisabled = navStatus._tag === "Idle";
   const isUnreachable = navStatus._tag === "LoadFailed";
   const showEmptyState = shouldShowPreviewEmptyState(snapshot);
+  /** This panel shows the page in the desktop's own `<webview>`, not a stream of it. */
+  const desktopPageShown =
+    Boolean(previewBridge && snapshot) && !isServerTab && !showEmptyState && !isUnreachable;
+  if (finding && (finding.tab !== runtimeTabId || !desktopPageShown || !visible)) {
+    setFinding(null);
+  }
   const serverStreamPending =
     isServerTab && !showEmptyState && !isUnreachable && serverFrameTabId !== runtimeTabId;
   const controller = desktopOverlay?.controller ?? "none";
@@ -349,6 +357,11 @@ export function PreviewView({
     if (isServerTab) serverSurfaceRef.current?.reload();
     else if (previewBridge && runtimeTabId) void previewBridge.refresh(runtimeTabId);
   }, [isServerTab, runtimeTabId]);
+
+  const handleStopLoading = () => {
+    if (isServerTab) serverSurfaceRef.current?.stopLoading();
+    else if (previewBridge && runtimeTabId) void previewBridge.stopLoading(runtimeTabId);
+  };
 
   /** Appearance and zoom of a server tab, through the server for every client. */
   const adjustServerTab = useCallback(
@@ -985,6 +998,10 @@ export function PreviewView({
         case "focus-url":
           setFocusUrlNonce((value) => (value ?? 0) + 1);
           return;
+        case "find":
+          if (runtimeTabId && desktopPageShown)
+            setFinding((current) => ({ tab: runtimeTabId, nonce: (current?.nonce ?? 0) + 1 }));
+          return;
         case "zoom-in":
           handleZoomIn();
           return;
@@ -998,7 +1015,15 @@ export function PreviewView({
           return;
       }
     });
-  }, [handleRefresh, handleResetZoom, handleZoomIn, handleZoomOut, visible]);
+  }, [
+    desktopPageShown,
+    handleRefresh,
+    handleResetZoom,
+    handleZoomIn,
+    handleZoomOut,
+    runtimeTabId,
+    visible,
+  ]);
 
   return (
     <div
@@ -1006,8 +1031,10 @@ export function PreviewView({
       data-thread-key={scopedThreadKey(threadRef)}
     >
       <PreviewChromeRow
+        blankTabId={visible && snapshot?.navStatus._tag === "Idle" ? runtimeTabId : null}
         url={url}
-        loading={loading || serverStreamPending}
+        loading={loading}
+        streamPending={serverStreamPending}
         canGoBack={canGoBack && !serverInputDisabled}
         canGoForward={canGoForward && !serverInputDisabled}
         refreshDisabled={refreshDisabled || serverInputDisabled}
@@ -1015,7 +1042,7 @@ export function PreviewView({
         focusUrlNonce={focusUrlNonce}
         onBack={handleBack}
         onForward={handleForward}
-        onRefresh={handleRefresh}
+        onRefresh={loading ? handleStopLoading : handleRefresh}
         onSubmit={handleSubmitUrl}
         onOpenInBrowser={tabId ? handleOpenInBrowser : undefined}
         // Capture, annotation, and the more menu drive the desktop webview, so
@@ -1087,6 +1114,14 @@ export function PreviewView({
         }
       />
 
+      {finding && finding.tab === runtimeTabId && desktopPageShown ? (
+        <PreviewFindBar
+          key={finding.tab}
+          runtimeTabId={finding.tab}
+          focusNonce={finding.nonce}
+          onClose={() => setFinding(null)}
+        />
+      ) : null}
       <div ref={serverBodyRef} className="relative min-h-0 flex-1 overflow-hidden">
         {runtimeTabId && snapshot && isServerTab ? (
           <>
@@ -1122,6 +1157,8 @@ export function PreviewView({
                 threadId={threadRef.threadId}
                 tabId={snapshot.tabId}
                 visible={visible}
+                navStatus={navStatus}
+                agentRecording={snapshot.agentRecording === true}
                 onFirstFrame={() => setServerFrameTabId(runtimeTabId)}
                 onControl={(control) =>
                   setServerControlledTabId(control?.controller === "you" ? runtimeTabId : null)
@@ -1191,6 +1228,7 @@ export function PreviewView({
               code={navStatus.code}
               description={navStatus.description}
               onReload={handleRefresh}
+              reloadDisabled={serverInputDisabled}
               {...(moveTarget === "server"
                 ? { move: { label: moveLabel, onMove: () => void handleMoveTab() } }
                 : {})}

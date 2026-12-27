@@ -108,6 +108,72 @@ describe("PathsAtHand", () => {
     expect(names.filter((name) => paths.has(at(`local/${name}`)))).toEqual([]);
   });
 
+  it("drops a local path on the first look after a link in the chain changes", async () => {
+    const root = NodeFS.realpathSync(makeTempDir("at-hand-"));
+    const at = (name: string) => NodePath.join(root, name);
+    NodeFS.mkdirSync(at("local"));
+    NodeFS.mkdirSync(at("drive"));
+    NodeFS.symlinkSync("local", at("current"));
+    NodeFS.symlinkSync("current", at("project"));
+    const path = at("project/file");
+    const paths = makePaths((place) => !place.startsWith(at("drive")));
+    paths.lookedUp(path);
+    await paths.followed(() => paths.lookedUp(path));
+    expect(paths.has(path)).toBe(true);
+
+    NodeFS.symlinkSync("drive", at("new"));
+    NodeFS.renameSync(at("new"), at("current"));
+    expect(paths.has(path)).toBe(false);
+
+    NodeFS.symlinkSync("local", at("new"));
+    NodeFS.renameSync(at("new"), at("current"));
+    paths.lookedUp(path);
+    await paths.followed(() => paths.lookedUp(path));
+    expect(paths.has(path)).toBe(true);
+    NodeFS.unlinkSync(at("project"));
+    expect(paths.has(path)).toBe(false);
+  });
+
+  it("never follows a replaced ancestor directory into a drive when checking a link", async () => {
+    const root = NodeFS.realpathSync(makeTempDir("at-hand-"));
+    const at = (name: string) => NodePath.join(root, name);
+    NodeFS.mkdirSync(at("local"));
+    NodeFS.mkdirSync(at("sub"));
+    NodeFS.mkdirSync(at("drive"));
+    NodeFS.symlinkSync("../local", at("sub/link"));
+    NodeFS.symlinkSync("../local", at("drive/link"));
+    const path = at("sub/link/file");
+    const paths = makePaths((place) => !`${place}/`.startsWith(`${at("drive")}/`));
+    paths.lookedUp(path);
+    await paths.followed(() => paths.lookedUp(path));
+    expect(paths.has(path)).toBe(true);
+
+    // Replace the ancestor folder `sub` with a link to `drive`.
+    NodeFS.renameSync(at("sub"), at("sub-old"));
+    NodeFS.symlinkSync("drive", at("sub"));
+    expect(paths.has(path)).toBe(false);
+  });
+
+  it.each([true, false])(
+    "drops an unchanged link when its target becomes a link to a drive (existed: %s)",
+    async (exists) => {
+      const root = NodeFS.realpathSync(makeTempDir("at-hand-"));
+      const at = (name: string) => NodePath.join(root, name);
+      if (exists) NodeFS.mkdirSync(at("local"));
+      NodeFS.mkdirSync(at("drive"));
+      NodeFS.symlinkSync("local", at("link"));
+      const path = at("link/file");
+      const paths = makePaths((place) => !place.startsWith(at("drive")));
+      paths.lookedUp(path);
+      await paths.followed(() => paths.lookedUp(path));
+      expect(paths.has(path)).toBe(true);
+
+      if (exists) NodeFS.renameSync(at("local"), at("old"));
+      NodeFS.symlinkSync("drive", at("local"));
+      expect(paths.has(path)).toBe(false);
+    },
+  );
+
   it("no longer counts a path as soon as a drive is mounted over any of the way", async () => {
     const root = NodeFS.realpathSync(makeTempDir("at-hand-"));
     const at = (name: string) => NodePath.join(root, name);

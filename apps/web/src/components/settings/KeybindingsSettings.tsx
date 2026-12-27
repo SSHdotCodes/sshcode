@@ -5,6 +5,7 @@ import {
   CircleXIcon,
   EllipsisIcon,
   FileJsonIcon,
+  InfoIcon,
   MinusIcon,
   PlusIcon,
   SearchIcon,
@@ -76,6 +77,7 @@ import {
   unknownWhenVariables,
   whenAstToExpression,
   whenNodeRemoveLabel,
+  whenLabel,
 } from "./KeybindingsSettings.logic";
 import { SettingsGroup } from "./SettingsGroup";
 import {
@@ -123,7 +125,7 @@ function KeybindingsSearchInput({
           if (query.length > 0) onChange("");
           else event.currentTarget.blur();
         }}
-        placeholder="Search keybindings"
+        placeholder="Search commands, keys or conditions"
         aria-label="Search keybindings"
         size="sm"
       />
@@ -878,6 +880,8 @@ function WhenClauseControl({
   onChange: (value: KeybindingWhenNode | undefined) => void;
   onValidityChange: (valid: boolean) => void;
 }) {
+  const descriptionId = useId();
+  const description = whenLabel(expression);
   return (
     <Popover
       onOpenChange={(open) => {
@@ -887,17 +891,18 @@ function WhenClauseControl({
       }}
     >
       <PopoverTrigger
-        render={
-          <Button
-            variant={expression ? "ghost" : "ghost-muted"}
-            size="sm-multiline"
-            className="min-w-0 shrink"
-          />
-        }
+        render={<Button variant="ghost-muted" size="sm-multiline" className="min-w-0 shrink" />}
         aria-label={`Edit when clause for ${label}`}
+        aria-describedby={descriptionId}
       >
-        <span className="min-w-0 text-left font-mono text-2xs wrap-anywhere">
-          {expression || "Always"}
+        <span
+          id={descriptionId}
+          className={cn(
+            "min-w-0 text-left text-xs wrap-anywhere",
+            description === expression && "font-mono",
+          )}
+        >
+          {description}
         </span>
         <ChevronDownIcon className="size-3.5 shrink-0 opacity-60" />
       </PopoverTrigger>
@@ -990,8 +995,7 @@ function KeybindingRowWhen({
   variables: ReadonlyArray<WhenVariableOption>;
 }) {
   return (
-    <span className="col-span-full flex min-w-0 items-center @2xl/bindings:col-span-1">
-      <span className="text-xs leading-none text-muted-foreground">When</span>
+    <span className="-ms-2 col-span-full flex min-w-0 items-center @xl/bindings:col-span-1">
       <WhenClauseControl
         label={commandLabel(row.command)}
         expression={editor.whenDraftExpression}
@@ -1027,7 +1031,7 @@ function KeybindingSettingsRow(props: KeybindingRowProps) {
     <SettingsSearchTarget
       id={anchorId}
       data-slot="settings-row"
-      className="group/row grid min-h-11 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 px-3 py-1.5 hover:bg-accent/40 focus-within:bg-accent/40 sm:px-4 @2xl/bindings:grid-cols-[36%_minmax(0,1fr)_auto]"
+      className="group/row grid min-h-10 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 px-3 py-1 hover:bg-accent/40 focus-within:bg-accent/40 sm:px-4 @xl/bindings:grid-cols-[36%_minmax(0,1fr)_auto]"
     >
       <h3 className="min-w-0 text-sm font-medium wrap-anywhere">
         <KeybindingRowTitle row={row} />
@@ -1038,7 +1042,7 @@ function KeybindingSettingsRow(props: KeybindingRowProps) {
           "flex min-w-0 flex-wrap items-center justify-end gap-1.5",
           editor.isRecording || editor.isDirty || !row.key
             ? "@max-2xl/bindings:col-span-full"
-            : "col-start-2 row-start-1 @2xl/bindings:col-start-3",
+            : "col-start-2 row-start-1 @xl/bindings:col-start-3",
         )}
       >
         <KeybindingConflictWarning labels={editor.conflictLabels} />
@@ -1247,7 +1251,6 @@ function NewKeybindingSettingsRow(props: NewKeybindingProps) {
       title="New keybinding"
       description={
         <span className="flex min-w-0 items-center">
-          <span className="text-xs leading-none text-muted-foreground">When</span>
           <NewKeybindingWhen draft={draft} variables={variables} />
         </span>
       }
@@ -1305,7 +1308,7 @@ function BrowserKeybindingNotice() {
         delay={200}
         render={
           <Button size="icon-micro" variant="ghost-muted" aria-label={message}>
-            <TriangleAlertIcon className="size-3.5 text-warning" />
+            <InfoIcon className="size-3.5" />
           </Button>
         }
       />
@@ -1524,6 +1527,11 @@ export function KeybindingsSettingsPanel() {
     <SettingsPageContainer>
       <SettingsSection
         {...searchableSetting("keybindings")}
+        titleAction={
+          <span className="ml-1 text-xs tabular-nums text-muted-foreground">
+            {query.trim() ? `${rows.length} of ${allRows.length}` : allRows.length}
+          </span>
+        }
         headerAction={!isElectron ? <BrowserKeybindingNotice /> : null}
       >
         <div className="flex flex-wrap items-center gap-2 px-3 py-3 sm:px-4">

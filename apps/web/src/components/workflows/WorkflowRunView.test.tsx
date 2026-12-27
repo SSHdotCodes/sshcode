@@ -86,6 +86,37 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("distinguishes a finished lead from a workflow whose required boxes never ran", () => {
+  const show = (status: WorkflowRun["status"], missing: boolean) => {
+    mocks.runs = [
+      {
+        ...run,
+        status,
+        diagnostics: missing
+          ? [
+              {
+                nodeId: snapshot.rootNodeId,
+                kind: "missing",
+                threadId: null,
+                message: "Warehouse check missing.",
+              },
+            ]
+          : [],
+      },
+    ];
+    act(() => root.render(<WorkflowRunPage environmentId={environmentId} runId={run.id} />));
+    return document.querySelector("header")?.textContent;
+  };
+  expect(show("completed", true)).toContain("Incomplete");
+  const firstBox = () => document.querySelector(`[data-id="${snapshot.rootNodeId}"]`)?.textContent;
+  expect(firstBox()).toContain("Not started");
+  expect(show("running", true)).toContain("Running");
+  expect(firstBox()).toContain("Planned");
+  expect(show("cancelled", true)).toContain("Cancelled");
+  expect(firstBox()).toContain("Not started");
+  expect(show("completed", false)).toContain("Done");
+});
+
 it("opens the agents of a box with Enter, as a click does", () => {
   const box = document.querySelector<HTMLElement>(`[data-id="${snapshot.rootNodeId}"]`)!;
   expect(box.getAttribute("aria-label")).toBeTruthy();

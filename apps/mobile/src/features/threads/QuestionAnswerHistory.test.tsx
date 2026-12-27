@@ -61,4 +61,28 @@ describe("QuestionAnswerHistory", () => {
       for (const answer of Object.values(answers)) expect(markup).toContain(answer);
     },
   );
+
+  it("delegates question and answer text rendering when renderText is provided", () => {
+    const rendered: Array<string> = [];
+    const markup = renderToStaticMarkup(
+      <QuestionAnswerHistory
+        environmentId={EnvironmentId.make("environment-local")}
+        answer={{
+          requestId: ApprovalRequestId.make("question-links"),
+          answers: { scope: "See [Other chat](t3-thread://v1/other)" },
+          questionTextById: { scope: "Check [Guide](https://example.com/guide)?" },
+          attachmentsByQuestionId: {},
+        }}
+        renderText={(text) => {
+          rendered.push(text);
+          return <span data-markdown="true">{text}</span>;
+        }}
+      />,
+    );
+    expect(rendered).toEqual([
+      "Check [Guide](https://example.com/guide)?",
+      "See [Other chat](t3-thread://v1/other)",
+    ]);
+    expect(markup.match(/data-markdown="true"/g)).toHaveLength(2);
+  });
 });

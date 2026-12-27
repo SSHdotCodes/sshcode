@@ -1,3 +1,5 @@
+import { useRouter } from "@tanstack/react-router";
+import { checkoutFailure } from "./checkoutFailure";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { privateNameNow, usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { ThreadDetailsControl } from "./chat/ThreadDetailsControl";
@@ -165,6 +167,7 @@ export function BranchToolbarBranchSelector({
   // ---------------------------------------------------------------------------
   // Thread / project state (pushed down from parent to colocate with mutation)
   // ---------------------------------------------------------------------------
+  const router = useRouter();
   const threadRef = useMemo(
     () => scopeThreadRef(environmentId, threadId),
     [environmentId, threadId],
@@ -302,6 +305,12 @@ export function BranchToolbarBranchSelector({
           input: { cwd: branchCwd },
         }),
   );
+  const projectStatusQuery = useEnvironmentQuery(
+    activeProjectCwd === null || !isBranchMenuOpen
+      ? null
+      : vcsEnvironment.status({ environmentId, input: { cwd: activeProjectCwd } }),
+  );
+  const activeProjectCheckoutRoot = projectStatusQuery.data?.workingTree.rootPath;
   const trimmedBranchQuery = branchQuery.trim();
   const deferredTrimmedBranchQuery = deferredBranchQuery.trim();
   // The server filters refs by substring, so it has to be given the sanitized
@@ -512,6 +521,7 @@ export function BranchToolbarBranchSelector({
 
     const selectionTarget = resolveBranchSelectionTarget({
       activeProjectCwd,
+      activeProjectCheckoutRoot,
       activeWorktreePath,
       refName,
     });
@@ -570,7 +580,12 @@ export function BranchToolbarBranchSelector({
           stackedThreadToast({
             type: "error",
             title: "Could not switch branch.",
-            description: gitFailureDescription(squashAtomCommandFailure(checkoutResult)),
+            ...checkoutFailure(
+              squashAtomCommandFailure(checkoutResult),
+              environmentId,
+              threadId,
+              router,
+            ),
           }),
         );
       }
@@ -774,6 +789,7 @@ export function BranchToolbarBranchSelector({
             (!activeProjectCwd ||
               !resolveBranchSelectionTarget({
                 activeProjectCwd,
+                activeProjectCheckoutRoot,
                 activeWorktreePath,
                 refName,
               }).reuseExistingWorktree))

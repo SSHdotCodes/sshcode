@@ -446,6 +446,20 @@ export function projectComposerContextForProvider(input: {
   return `${body}\n\n<${CONTEXT_ENVELOPE_TAG} version="1">\n${entries.join("\n")}\n</${CONTEXT_ENVELOPE_TAG}>`;
 }
 
+/** The markers and payloads the projection writes, and the quotes that come with cited answers. */
+const ATTACHED_DATA =
+  /\[[A-Z][^\]\n;]{0,1000}; ref=[\w-]{1,128}\]|\n\n<t3_context version="1">\n[\s\S]*?\n<\/t3_context>|\n\n<assistant_citations>\n[\s\S]*?\n<\/assistant_citations>/gu;
+
+/** The parts of a projected prompt that hold attached data instead of the writer's own words. */
+export function attachedDataRanges(
+  prompt: string,
+): ReadonlyArray<{ readonly start: number; readonly end: number }> {
+  return Array.from(prompt.matchAll(ATTACHED_DATA), (match) => ({
+    start: match.index,
+    end: match.index + match[0].length,
+  }));
+}
+
 /** Preserve context bindings when uploads become thread-owned attachments. */
 export function remapComposerContextAttachments(
   context: import("@t3tools/contracts").OrchestrationMessageContext | undefined,

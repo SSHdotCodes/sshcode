@@ -165,7 +165,9 @@ it.effect.each([
               ? "Its chat did not accept the message."
               : "Its chat was deleted.";
         const { runs } = yield* service.listRuns({ id: task.id });
-        assert.equal(runs.find((run) => run.id.endsWith("first"))?.error, reason);
+        const run = runs.find((run) => run.id.endsWith("first"));
+        assert.equal(run?.error, reason);
+        if (scenario === "missing projection") assert.isNull(run?.threadId);
         const { deliveries } = yield* service.listWebhookDeliveries({ id: task.id });
         assert.equal(
           deliveries.find((delivery) => delivery.id === first.deliveryId)?.error,
@@ -420,11 +422,13 @@ it.effect("records dispatch separately from agent completion, paginates, and rel
   Effect.gen(function* () {
     const now = yield* DateTime.now;
     const threadId = ThreadId.make("thread:history");
+    let deletedAt: DateTime.Utc | null = null;
     const runs: Array<{
       id: RunId;
       threadId: ThreadId;
       userMessageId: MessageId;
-      status: "queued" | "failed" | "completed";
+      status: "queued" | "failed" | "completed" | "cancelled";
+      retainQueuedMessage?: true;
       completedAt: DateTime.Utc | null;
       providerRetryContinuationOfRunId?: RunId;
     }> = [];
@@ -444,7 +448,7 @@ it.effect("records dispatch separately from agent completion, paginates, and rel
             resumed: false,
           } as never;
         }),
-      { getThreadRecords: () => Effect.succeed({ runs } as never) },
+      { getThreadRecords: () => Effect.succeed({ thread: { deletedAt }, runs } as never) },
     );
     yield* Effect.gen(function* () {
       const service = yield* Tasks.ScheduledTaskService;
@@ -463,6 +467,11 @@ it.effect("records dispatch separately from agent completion, paginates, and rel
       const second = yield* service.listRuns({ id: task.id, before: first.nextCursor!, limit: 1 });
       assert.notEqual(first.runs[0]!.messageId, second.runs[0]!.messageId);
       assert.isNull(second.nextCursor);
+      runs[0]!.status = "cancelled";
+      const older = () => service.listRuns({ id: task.id, before: first.nextCursor!, limit: 1 });
+      assert.isUndefined((yield* older()).runs[0]!.retainQueuedMessage);
+      runs[0]!.retainQueuedMessage = true;
+      assert.isTrue((yield* older()).runs[0]!.retainQueuedMessage);
       runs[1]!.status = "failed";
       runs[1]!.completedAt = now;
       const updated = (yield* service.listRuns({ id: task.id })).runs[0]!;
@@ -508,6 +517,12 @@ it.effect("records dispatch separately from agent completion, paginates, and rel
         assert.equal(finished.runStatus, "completed");
         assert.equal(finished.finishedAt, DateTime.formatIso(later));
       }
+      // Deleting the chat leaves the outcome and stored identity intact.
+      deletedAt = later;
+      const afterDelete = (yield* service.listRuns({ id: input.id! })).runs[0]!;
+      assert.isNull(afterDelete.threadId);
+      assert.equal(afterDelete.runStatus, "completed");
+      assert.equal((yield* (yield* State.ScheduledTaskState).read).runs[0]!.threadId, threadId);
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
 );

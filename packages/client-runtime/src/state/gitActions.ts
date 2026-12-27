@@ -194,7 +194,7 @@ export function resolveQuickAction(
         label: "Push",
         disabled: false,
         kind: "run_action",
-        action: isDefaultBranch ? "commit_push" : "push",
+        action: "push",
       };
     }
     return {
@@ -228,7 +228,7 @@ export function resolveQuickAction(
         label: "Push",
         disabled: false,
         kind: "run_action",
-        action: isDefaultBranch ? "commit_push" : "push",
+        action: "push",
       };
     }
     return {
@@ -358,20 +358,20 @@ export function resolveDefaultBranchActionDialogCopy(input: {
   terminology?: ChangeRequestTerminology;
 }): DefaultBranchActionDialogCopy {
   const branchLabel = input.branchName;
-  const suffix = ` on "${branchLabel}". Continue on this branch, or create a feature branch and do the same there.`;
+  const suffix = ` "${branchLabel}". Go on there, or use a new branch.`;
   const { shortLabel, singular } = input.terminology ?? changeRequestTerminology(null);
 
   if (input.action === "push" || input.action === "commit_push") {
     if (input.includesCommit) {
       return {
         title: "Commit & push to default branch?",
-        description: `This action will commit and push changes${suffix}`,
+        description: `This commits your changes and pushes them to${suffix}`,
         continueLabel: `Commit & push to ${branchLabel}`,
       };
     }
     return {
       title: "Push to default branch?",
-      description: `This action will push local commits${suffix}`,
+      description: `This pushes your commits to${suffix}`,
       continueLabel: `Push to ${branchLabel}`,
     };
   }
@@ -379,13 +379,13 @@ export function resolveDefaultBranchActionDialogCopy(input: {
   if (input.includesCommit) {
     return {
       title: `Commit, push & create ${shortLabel} from default branch?`,
-      description: `This action will commit, push, and create a ${singular}${suffix}`,
+      description: `This commits and pushes your changes and creates a ${singular} from${suffix}`,
       continueLabel: `Commit, push & create ${shortLabel}`,
     };
   }
   return {
     title: `Push & create ${shortLabel} from default branch?`,
-    description: `This action will push local commits and create a ${singular}${suffix}`,
+    description: `This pushes your commits and creates a ${singular} from${suffix}`,
     continueLabel: `Push & create ${shortLabel}`,
   };
 }

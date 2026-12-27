@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   resolveHomeRelativeHref,
+  resolveMarkdownInlineCodePresentation,
   resolveMarkdownLinkIcon,
   resolveMarkdownLinkPresentation,
 } from "./markdownLinks";
@@ -126,6 +127,16 @@ describe("resolveMarkdownLinkPresentation", () => {
       line: 18,
       column: 2,
       label: "main.ts:18:2",
+    });
+    expect(resolveMarkdownLinkPresentation("src/main.ts#L18-L25")).toMatchObject({
+      path: "src/main.ts",
+      line: 18,
+      label: "main.ts:18–25",
+    });
+    expect(resolveMarkdownInlineCodePresentation("src/main.ts:18-25")).toMatchObject({
+      path: "src/main.ts",
+      line: 18,
+      label: "main.ts:18–25",
     });
   });
 

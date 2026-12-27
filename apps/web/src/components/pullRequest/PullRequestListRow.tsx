@@ -18,12 +18,8 @@ import {
 
 /**
  * The one row shape both pull request lists share: the full page and a thread's linked panel.
- * A status column, then two lines — number and title with the diff counts on the right;
- * author and whatever else the caller shows under them with the time on the right. The column
- * stacks the lifecycle glyph over the checks glyph, so what a pull request is and how it is
- * doing read top to bottom at the left edge, and the right edge is only numbers and time. The
- * page puts repository and labels there, the panel puts the branches there. The caller owns
- * the wrapper (a link on the panel, a button on the page) and hands in the slots.
+ * A narrow page list beside an open review gives the subject its own line between
+ * the status and the author. The linked panel has its own width and keeps two lines.
  */
 export const PULL_REQUEST_ROW_CLASS =
   "group/pr-row flex w-full items-center gap-2 rounded-lg py-1 pr-1 text-left";
@@ -96,9 +92,18 @@ export function PullRequestRowLines({
 }) {
   return (
     <span className="min-w-0 flex-1">
-      <span className="flex min-w-0 items-center gap-1.5">
+      <span className="flex min-w-0 items-center gap-x-1.5 @max-[36rem]/pr-list:flex-wrap">
         {number}
-        <span className="min-w-0 truncate text-sm">{title}</span>
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <span className="min-w-0 truncate text-sm @max-[36rem]/pr-list:order-last @max-[36rem]/pr-list:line-clamp-4 @max-[36rem]/pr-list:basis-full @max-[36rem]/pr-list:leading-snug @max-[36rem]/pr-list:whitespace-normal @max-[36rem]/pr-list:wrap-anywhere" />
+            }
+          >
+            {title}
+          </TooltipTrigger>
+          <TooltipPopup side="top">{title}</TooltipPopup>
+        </Tooltip>
         {signals ? (
           <span className="flex shrink-0 items-center gap-1 text-2xs">{signals}</span>
         ) : null}

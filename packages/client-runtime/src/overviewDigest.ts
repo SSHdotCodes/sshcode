@@ -7,6 +7,7 @@ import {
   isHelperThreadId,
   isLiveSubagentShell,
   type OrchestrationV2ThreadShell,
+  type OverviewSummary,
   type ThreadId,
 } from "@t3tools/contracts";
 import { delegatedTaskHandle } from "@t3tools/shared/delegatedTaskHandle";
@@ -37,6 +38,12 @@ export const OVERVIEW_FINISHED_LIMIT = 6;
 
 export { formatLocalClockTime as formatOverviewTime } from "@t3tools/shared/liveProgress";
 
+/** A briefing asked for earlier still shows when Overview opens again, as long as its clock time is clear. */
+export const isRecentOverviewSummary = (summary: OverviewSummary, now: number): boolean =>
+  !summary.failed &&
+  summary.generatedAt !== null &&
+  now - summary.generatedAt < OVERVIEW_INITIAL_LOOKBACK_MS;
+
 /** The summary as one plain line for small places: link titles stay, markup and breaks go. */
 export function overviewSummaryPlainText(markdown: string): string {
   return linksAsWords(markdown)
@@ -59,6 +66,11 @@ export interface OverviewStuckRow extends OverviewDigestRow {
   readonly detail: string;
 }
 
+const DIGEST_ROWS = 20;
+/** Rows each state gets before the more urgent ones fill the rest. */
+const DIGEST_ROWS_PER_STATE = 4;
+
+/** What Overview's model reads: the most urgent chats first, and how many it does not list. */
 export function compactOverviewDigest(
   digest: {
     readonly finished: ReadonlyArray<OverviewDigestRow>;
@@ -74,17 +86,18 @@ export function compactOverviewDigest(
 ): string {
   const clip = (value: string, limit: number) => value.replace(/\s+/gu, " ").trim().slice(0, limit);
   const seen = new Set<ThreadId>();
-  const lines: string[] = [];
   const encoder = new TextEncoder();
-  let bytes = 0;
-  for (const [state, rows] of [
-    ["Needs you", attention],
-    ["Stuck", digest.stuck],
-    ["Finished", digest.finished],
-    ["Working", digest.working],
-  ] as const) {
-    for (const { shell, at, detail } of rows) {
-      if (seen.has(shell.id)) continue;
+  const states = (
+    [
+      ["Needs you", attention],
+      ["Stuck", digest.stuck],
+      ["Finished", digest.finished],
+      ["Working", digest.working],
+    ] as const
+  ).map(([state, rows]) => ({
+    state,
+    lines: rows.flatMap(({ shell, at, detail }) => {
+      if (seen.has(shell.id)) return [];
       seen.add(shell.id);
       const title = clip(displayThreadTitle(shell.title), 80);
       const eta =
@@ -93,18 +106,30 @@ export function compactOverviewDigest(
         shell.liveProgress.etaAt > now
           ? ` · ETA ${formatLocalClockTime(shell.liveProgress.etaAt)}`
           : "";
-      const line = `- ${formatThreadLink(shell.id, title)} · ${state} · ${formatLocalClockTime(at)}${eta}${detail ? ` · ${clip(detail, 160)}` : ""}`;
-      const size = encoder.encode(line).length + 1;
-      if (bytes + size > 7_000) continue;
-      lines.push(line);
-      bytes += size;
-      if (lines.length === 20) break;
-    }
-    if (lines.length === 20) break;
-  }
-  return [`Now ${formatLocalClockTime(now)}. Finished rows cover the past 3 hours.`, ...lines].join(
-    "\n",
-  );
+      return [
+        `- ${formatThreadLink(shell.id, title)} · ${state} · ${formatLocalClockTime(at)}${eta}${detail ? ` · ${clip(detail, 160)}` : ""}`,
+      ];
+    }),
+  }));
+  const listed = new Set<string>();
+  let bytes = 0;
+  const list = (line: string) => {
+    const size = encoder.encode(line).length + 1;
+    if (listed.has(line) || listed.size === DIGEST_ROWS || bytes + size > 7_000) return;
+    listed.add(line);
+    bytes += size;
+  };
+  // Many waiting or stopped chats must not make the running ones look as if there were none.
+  for (const { lines } of states) lines.slice(0, DIGEST_ROWS_PER_STATE).forEach(list);
+  for (const { lines } of states) lines.forEach(list);
+  const left = states.flatMap(({ state, lines }) => {
+    const count = lines.filter((line) => !listed.has(line)).length;
+    return count === 0 ? [] : [`${count} ${state.toLowerCase()}`];
+  });
+  return [
+    `Now ${formatLocalClockTime(now)}. Finished rows cover the past 3 hours.${left.length === 0 ? "" : ` Not listed: ${left.join(", ")}.`}`,
+    ...states.flatMap(({ lines }) => lines.filter((line) => listed.has(line))),
+  ].join("\n");
 }
 
 const at = (instant: DateTime.Utc | null | undefined) =>

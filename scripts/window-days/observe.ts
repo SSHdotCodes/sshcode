@@ -37,7 +37,7 @@ export function watch(page: Page, errors: string[], action: () => string | undef
     )
       return;
     if (
-      ["offline", "restart", "lost"].includes(action() ?? "") &&
+      ["offline", "restart", "lost", "schedule"].includes(action() ?? "") &&
       /^(WebSocket (?:connection to .* failed|is already in CLOSING or CLOSED state)|Failed to load resource: net::ERR_(?:EMPTY_RESPONSE|INTERNET_DISCONNECTED|CONNECTION_(?:CLOSED|RESET|REFUSED)))/.test(
         text,
       )
@@ -89,7 +89,7 @@ export function screen() {
   const queue = visible('[role=region][aria-label*="queued message"]');
   // The timeline virtualizes the old seed history above the day's first turn.
   const messages = visible("[data-message-role]")
-    .filter((row) => !/^(user|assistant):chat-/.test(row.dataset.messageId ?? ""))
+    .filter((row) => !/^(user|assistant):(chat-|big-chat:)/.test(row.dataset.messageId ?? ""))
     // Rows are placed by position. Their order in the page follows only once the list is still.
     .sort((left, right) => left.getBoundingClientRect().top - right.getBoundingClientRect().top)
     .map((row) => ({
@@ -198,6 +198,45 @@ export async function compare(
     expected,
   );
   if (errors.length) throw new Error("page error: " + errors.join("\n"));
+}
+
+/** Both windows can agree on a stale list. Read titles and membership from the
+ * server too. The fixture's one settled chat and its subagents have their own shelves. */
+export function readSidebar(home: string) {
+  const db = new NodeSqlite.DatabaseSync(NodePath.join(home, "base/userdata/statev2.sqlite"), {
+    readOnly: true,
+  });
+  try {
+    const rows = db
+      .prepare(`SELECT thread_id, title FROM orchestration_v2_projection_threads
+      WHERE archived_at IS NULL AND deleted_at IS NULL
+      AND json_extract(payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
+      AND json_extract(payload_json, '$.settledOverride') IS NOT 'settled'`)
+      .all();
+    return new Map(
+      rows.map(({ thread_id, title }) => [
+        String(thread_id).split(":").at(-1)!,
+        title === "New thread" ? "New chat" : String(title),
+      ]),
+    );
+  } finally {
+    db.close();
+  }
+}
+
+export function savedSchedules(home: string, threadId: string) {
+  const db = new NodeSqlite.DatabaseSync(NodePath.join(home, "base/userdata/statev2.sqlite"), {
+    readOnly: true,
+  });
+  try {
+    return db
+      .prepare(
+        "SELECT task_id, prompt, next_run_at FROM scheduled_tasks WHERE thread_id = ? AND enabled = 1",
+      )
+      .all(threadId);
+  } finally {
+    db.close();
+  }
 }
 
 /** Independently check where every prompt actually arrived in this disposable server. */

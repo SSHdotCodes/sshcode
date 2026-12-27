@@ -307,9 +307,11 @@ function patternStart(query: string): RegExpExecArray | null {
 
 function regexQuery(query: string, caseSensitive: boolean): string {
   const pattern = patternStart(query);
+  // With `R` the end of a line, `$`, is also where a file has Windows line endings.
+  const flags = `${caseSensitive ? "" : "i"}${query.includes("$") ? "R" : ""}`;
   // fff drops the backslash of a word that starts with `\*`; a flag in front keeps it.
-  if (!pattern || (caseSensitive && !pattern[0].startsWith("\\*"))) return query;
-  const inline = caseSensitive ? "(?-i)" : "(?i)";
+  if (!pattern || (!flags && !pattern[0].startsWith("\\*"))) return query;
+  const inline = `(?${flags || "-i"})`;
   const flag = isGrepFilterWord(`${inline}${pattern[0]}`) ? FORCED_TEXT + inline : inline;
   const regex = query.slice(pattern.index);
   return `${query.slice(0, pattern.index)}${flag}${caseSensitive ? regex : foldBeyondAscii(regex)}`;
@@ -706,10 +708,33 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     }
   });
 
-  const scanAgain = Effect.fn("WorkspaceSearchIndex.refresh")(function* () {
-    lastIgnored = undefined;
-    newFiles = 0;
-    const scanned = missedChanges;
+  const waitForScan = waitForIndexReady(
+    cwd,
+    finder,
+    ({ reason, cause }) =>
+      new WorkspaceSearchIndexRefreshFailed({
+        cwd,
+        reason,
+        cause,
+      }),
+  );
+
+  const scanIdle = Effect.try({
+    try: () => finder.getScanProgress(),
+    catch: (cause) =>
+      new WorkspaceSearchIndexRefreshFailed({
+        cwd,
+        reason: "FileFinder.getScanProgress threw unexpectedly.",
+        cause,
+      }),
+  }).pipe(
+    Effect.flatMap((result) =>
+      result.ok
+        ? Effect.succeed(!result.value.isScanning && result.value.isWarmupComplete)
+        : Effect.fail(new WorkspaceSearchIndexRefreshFailed({ cwd, reason: result.error })),
+    ),
+  );
+  const startScan = Effect.gen(function* () {
     const result = yield* Effect.try({
       try: () => finder.scanFiles(),
       catch: (cause) =>
@@ -725,18 +750,23 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         reason: result.error,
       });
     }
+  });
+
+  const scanAgain = Effect.fn("WorkspaceSearchIndex.refresh")(function* () {
+    if (!(yield* scanIdle)) yield* waitForScan;
+    lastIgnored = undefined;
+    newFiles = 0;
+    const scanned = missedChanges;
+    yield* startScan;
+    // fff can accept a scan as the previous worker exits without ever starting
+    // it. Allow one native readiness interval for a late start before asking again.
+    if (yield* scanIdle) {
+      yield* Effect.sleep("50 millis");
+      if (yield* scanIdle) yield* startScan;
+    }
+    yield* waitForScan;
     lastScanAt = yield* Clock.currentTimeMillis;
     missedChangesScanned = scanned;
-    yield* waitForIndexReady(
-      cwd,
-      finder,
-      ({ reason, cause }) =>
-        new WorkspaceSearchIndexRefreshFailed({
-          cwd,
-          reason,
-          cause,
-        }),
-    );
   });
 
   const refresh: WorkspaceSearchIndex["Service"]["refresh"] = () =>
@@ -868,8 +898,11 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
 
   const search: WorkspaceSearchIndex["Service"]["search"] = Effect.fn(
     "WorkspaceSearchIndex.search",
-  )(function* (query, limit, kind, imageOnly) {
+  )(function* (typed, limit, kind, imageOnly) {
     yield* takeInMissedChanges;
+    // fff takes a word with "[" for a pattern and has no way to say otherwise. Letters only have
+    // to appear in order, so "id]" still finds the folder "[id]".
+    const query = typed.replaceAll("[", "");
     const found = yield* searchNames(query, limit, kind, imageOnly);
     if (found.entries.length > 0 || !query.includes("?")) return found;
     // fff takes a word with "?" for a pattern of the whole path. A "?" also ends a question

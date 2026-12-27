@@ -206,6 +206,7 @@ export function historicalMessage(
       kind = "user_message";
       break;
     case "assistant_message":
+      if (item.status === "cancelled" && !item.text && !item.attachments?.length) return null;
       text = item.text;
       break;
     case "command_execution":
@@ -226,6 +227,7 @@ export function historicalMessage(
       text = `File change: ${item.fileName}`;
       break;
     case "proposed_plan":
+      if (item.status === "cancelled" && !item.markdown) return null;
       text = item.markdown;
       break;
     default:
@@ -316,6 +318,12 @@ function historicalSource(
   ].join("; ");
 }
 
+function historicalLabel(message: OrchestrationV2HistoricalMessage) {
+  return message.kind === LINKED_CHAT_MESSAGE_KIND
+    ? message.kind
+    : `${message.role}; ${message.kind}`;
+}
+
 // The source line is shared by consecutive items. An item or run names its status only when it
 // is not the usual one, and an item its id only when the text was cut and the rest can be read
 // from it.
@@ -329,9 +337,7 @@ function renderHistoricalMessage(
       : `[Historical source: ${historicalSource(message, previous)}]\n`;
   const status = message.status === "completed" ? "" : `; ${message.status}`;
   const item = message.shortened ? `; item=${message.itemId}` : "";
-  const label =
-    message.kind === LINKED_CHAT_MESSAGE_KIND ? message.kind : `${message.role}; ${message.kind}`;
-  return `${header}[Historical ${label}${status}${item}]\n${message.text}`;
+  return `${header}[Historical ${historicalLabel(message)}${status}${item}]\n${message.text}`;
 }
 
 export function historyResponseItems(
@@ -541,17 +547,19 @@ export function selectHistory(input: {
     if (index < 0 || index >= messages.length) return false;
     const current = chosen.get(index);
     if (current !== undefined && current.detail <= detail) return false;
-    const length = messages[index]!.text.length;
-    // No form of an item is smaller than its label and a little text, and the whole of a
-    // huge one never fits: skip the arithmetic for the thousands of items a long chat has.
-    if (current === undefined && Math.min(length, 64) + 48 > remaining) return false;
-    if (detail === 0 && length > remaining + (current?.cost ?? 0)) return false;
+    const message = messages[index]!;
+    const successorCost = current === undefined && lastChosen > index ? extra : 0;
+    // Even with empty text and run ID, the standalone JSON envelope and source line
+    // cost at least 128 bytes before the thread ID and label. Avoid formatting the
+    // rest of a long chat once even that lower bound no longer fits.
+    if (
+      current === undefined &&
+      128 + message.threadId.length + historicalLabel(message).length + successorCost > remaining
+    )
+      return false;
+    if (detail === 0 && message.text.length > remaining + (current?.cost ?? 0)) return false;
     const next = formOf(index, detail);
-    // `extra` pays for the source line a chosen successor can regain; with no chosen
-    // successor there is nothing to regain, and charging it anyway kept a lone item
-    // out at budgets its delivered form fits exactly.
-    const delta =
-      next.cost - (current?.cost ?? 0) + (current === undefined && lastChosen > index ? extra : 0);
+    const delta = next.cost - (current?.cost ?? 0) + successorCost;
     if (delta > remaining) return false;
     if (current === undefined) {
       order.push(index);

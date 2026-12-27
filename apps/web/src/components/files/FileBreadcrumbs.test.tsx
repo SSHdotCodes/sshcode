@@ -97,6 +97,32 @@ describe("FileBreadcrumbs", () => {
     queryState.truncated = false;
   });
 
+  it("can browse the last crumb when a chat link opened a folder", () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    queryState.entries = [{ path: "docs/reports.md/draft.txt", kind: "file" }];
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    act(() => {
+      root.render(
+        <FileBreadcrumbs
+          cwd="/repo"
+          environmentId={EnvironmentId.make("local")}
+          onOpenFile={vi.fn()}
+          projectName="repo"
+          relativePath="docs/reports.md"
+          isDirectory
+          workspaceMutationId={null}
+        />,
+      );
+    });
+    act(() =>
+      host.querySelector<HTMLButtonElement>('button[aria-label="Browse reports.md"]')?.click(),
+    );
+    expect(host.querySelector('[role="menu"]')?.textContent).toContain("draft.txt");
+    act(() => root.unmount());
+  });
+
   it("caps large directories in the dropdown while keeping the open file reachable", () => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     queryState.entries = Array.from({ length: 500 }, (_, index) => ({

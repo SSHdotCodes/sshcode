@@ -392,6 +392,8 @@ export const GitCommandFailureReason = Schema.Literals([
 ]);
 export type GitCommandFailureReason = typeof GitCommandFailureReason.Type;
 
+const GitCheckoutConflict = Schema.Struct({ path: Schema.String, branch: Schema.String });
+
 export class GitCommandError extends Schema.TaggedError<GitCommandError>()("GitCommandError", {
   operation: Schema.String,
   command: Schema.String,
@@ -402,6 +404,7 @@ export class GitCommandError extends Schema.TaggedError<GitCommandError>()("GitC
   stderrLength: Schema.optional(Schema.Number),
   outputLength: Schema.optional(Schema.Number),
   reason: Schema.optional(GitCommandFailureReason),
+  checkoutConflict: Schema.optional(GitCheckoutConflict),
   detail: Schema.String,
   cause: Schema.optional(Schema.Defect()),
 }) {
@@ -428,6 +431,7 @@ export class TextGenerationError extends Schema.TaggedError<TextGenerationError>
 export class GitManagerError extends Schema.TaggedError<GitManagerError>()("GitManagerError", {
   operation: Schema.String,
   cwd: Schema.String,
+  checkoutConflict: Schema.optional(GitCheckoutConflict),
   detail: Schema.String,
   cause: Schema.optional(Schema.Defect()),
 }) {

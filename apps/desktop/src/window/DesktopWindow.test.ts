@@ -18,7 +18,13 @@ import * as Electron from "electron";
 import * as NodeEvents from "node:events";
 import { vi } from "vite-plus/test";
 
+const nativeHistory = vi.hoisted(() => ({
+  focusedContents: null as Electron.WebContents | null,
+  send: vi.fn(),
+}));
 vi.mock("electron", () => ({
+  Menu: { sendActionToFirstResponder: nativeHistory.send },
+  webContents: { getFocusedWebContents: () => nativeHistory.focusedContents },
   session: {
     fromPartition: vi.fn(() => ({
       getUserAgent: vi.fn(() => "Mozilla/5.0 Electron/41.5.0 t3code/1.2.3"),
@@ -832,6 +838,55 @@ describe("DesktopWindow", () => {
       }),
   );
 
+  it.effect("asks to hold Cmd+Q also while a page in the browser panel has the keyboard", () =>
+    Effect.gen(function* () {
+      const host = makeFakeBrowserWindow();
+      let focused = true;
+      const guest = Object.assign(new NodeEvents.EventEmitter(), {
+        isDestroyed: () => false,
+        isFocused: () => focused,
+      });
+      const layer = layerTest({
+        window: host.window,
+        createCount: yield* Ref.make(0),
+        mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+      });
+
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+        const attach = host.webContentsListeners.get("did-attach-webview")!;
+        attach({}, guest);
+        attach({}, guest);
+        assert.equal(guest.listenerCount("before-input-event"), 1);
+
+        const preventDefault = vi.fn();
+        const input = {
+          type: "keyDown",
+          isAutoRepeat: false,
+          key: "q",
+          meta: true,
+          control: false,
+          alt: false,
+          shift: false,
+        };
+        guest.emit("before-input-event", { preventDefault }, input);
+        assert.equal(preventDefault.mock.calls.length, 1);
+
+        // A sign-in popup of that page is a window with keys of its own.
+        const popup = Object.assign(new NodeEvents.EventEmitter(), { isFocused: () => true });
+        guest.emit("did-create-window", { webContents: popup });
+        popup.emit("before-input-event", { preventDefault }, input);
+        assert.equal(preventDefault.mock.calls.length, 2);
+
+        // An agent types into the pages it drives, which must not reach the app.
+        focused = false;
+        guest.emit("before-input-event", { preventDefault }, input);
+        assert.equal(preventDefault.mock.calls.length, 2);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
   it.effect("blocks only repeated Cmd+W input before it reaches the native window menu", () =>
     Effect.gen(function* () {
       const fakeWindow = makeFakeBrowserWindow();
@@ -1022,6 +1077,38 @@ describe("DesktopWindow", () => {
         assert.equal(popup.reload.mock.calls.length, 0);
         assert.equal(popup.reloadIgnoringCache.mock.calls.length, 0);
         assert.equal(popup.toggleDevTools.mock.calls.length, 0);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("sends Undo to the app's own page and leaves it native anywhere else", () =>
+    Effect.gen(function* () {
+      const fakeWindow = makeFakeBrowserWindow();
+      const createCount = yield* Ref.make(0);
+      const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+      const layer = layerTest({ window: fakeWindow.window, createCount, mainWindow });
+
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+
+        nativeHistory.focusedContents = fakeWindow.window.webContents;
+        yield* desktopWindow.runHistoryCommand("undo");
+        assert.deepInclude(fakeWindow.send.mock.calls, [MENU_ACTION_CHANNEL, "undo"]);
+        assert.equal(nativeHistory.send.mock.calls.length, 0);
+
+        // A web page in the browser panel, a system dialog, then a preview inside the app's page.
+        fakeWindow.send.mockClear();
+        for (const contents of [{} as Electron.WebContents, null]) {
+          nativeHistory.focusedContents = contents;
+          yield* desktopWindow.runHistoryCommand("redo");
+        }
+        nativeHistory.focusedContents = Object.assign(fakeWindow.window.webContents, {
+          focusedFrame: { parent: {} } as Electron.WebFrameMain,
+        });
+        yield* desktopWindow.runHistoryCommand("redo");
+        assert.deepEqual(nativeHistory.send.mock.calls, [["redo:"], ["redo:"], ["redo:"]]);
+        assert.equal(fakeWindow.send.mock.calls.length, 0);
       }).pipe(Effect.provide(layer));
     }),
   );

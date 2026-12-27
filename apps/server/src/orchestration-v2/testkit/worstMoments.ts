@@ -27,6 +27,7 @@ import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEve
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as OpenCodeRuntime from "@t3tools/provider-opencode/server/OpenCodeRuntime";
 import * as OpenCodeServerLedger from "@t3tools/provider-opencode/server/OpenCodeServerLedger";
+import * as FileSystem from "effect/FileSystem";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -681,9 +682,13 @@ export const playOutage = Effect.fn("playOutage")(function* (
       [
         run.status,
         run.automaticProviderRetry?.status,
-        ...chat.turnItems.flatMap((item) =>
-          item.type === "assistant_message" && item.runId === run.id ? [item.text.trim()] : [],
-        ),
+        ...chat.turnItems.flatMap((item) => {
+          if (item.runId !== run.id) return [];
+          if (item.type === "assistant_message") return [item.text.trim()];
+          if (item.type === "error" && run.providerRetryContinuationOfRunId !== undefined)
+            return [item.failure.message];
+          return [];
+        }),
       ]
         .filter(Boolean)
         .join(" "),
@@ -708,15 +713,25 @@ export const playOutage = Effect.fn("playOutage")(function* (
   const waiting = yield* lookAtAll;
   NodeFS.rmSync(gone);
   network.up = true;
-  // Not in one go: a program that starts again gets its time.
+  const idle = (chat: OrchestrationV2ThreadProjection) =>
+    chat.runs.every((run) => !OPEN.has(run.status));
   const scheduled = (chat: OrchestrationV2ThreadProjection) =>
     chat.runs.some((run) => run.automaticProviderRetry?.status === "scheduled");
-  for (let waited = 0; waited < 60; waited += 1) {
-    if (![...(yield* lookAtAll).values()].some(scheduled)) break;
+  // A retry can start while another chat still waits. Jumping the shared clock then
+  // can expire the running program's stream between its prompt and the first reply.
+  for (let jumps = 0; jumps < 60;) {
+    const seen = [...(yield* lookAtAll).values()];
+    if (!seen.some(scheduled)) break;
+    const busy = seen.find((chat) => !idle(chat));
+    if (busy) {
+      yield* hands.until(busy.thread.id, idle);
+      continue;
+    }
+    jumps += 1;
     yield* skip("5 seconds");
   }
   const over = (candidate: OrchestrationV2ThreadProjection) =>
-    !scheduled(candidate) && candidate.runs.every((run) => !OPEN.has(run.status));
+    !scheduled(candidate) && idle(candidate);
   for (const chat of chats.values()) yield* hands.until(chat, over);
   const told = yield* hands.told(lead);
   // Nothing begins again later.
@@ -738,3 +753,136 @@ export const playOutage = Effect.fn("playOutage")(function* (
     lead: told,
   } satisfies OutageOutcome;
 });
+
+/** Play a manual /compact through the actual adapter. The program holds its
+ * reply until the following messages have arrived, even on a very slow server. */
+export const playCompactDay = Effect.fn("playCompactDay")(
+  function* (program: string, sends: ReadonlyArray<"auto" | "queue" | "steer">) {
+    const folder = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+      prefix: "compact-day-",
+    });
+    const home = NodePath.join(folder, slug(program), "compact");
+    return yield* Effect.gen(function* () {
+      yield* startWorstMoments;
+      const { orchestrator, create, until, say, id } = yield* makeHands(folder, program, "compact");
+      const threadId = threadIdOf(program, "compact", "chat");
+      yield* create(threadId);
+      yield* say(threadId, "Get ready.");
+      const ready = yield* until(threadId, (chat) =>
+        chat.runs.some((run) => !OPEN.has(run.status)),
+      );
+      if (runOf(ready, 1)?.status !== "completed") return ["the first message failed"];
+      yield* say(threadId, "/compact");
+      const compacting = yield* until(
+        threadId,
+        (chat) =>
+          runOf(chat, 2)?.status === "running" || chat.runs.some((run) => run.status === "failed"),
+      );
+      if (runOf(compacting, 2)?.status !== "running") return ["did not start compacting"];
+      const sent = sends.map((_, i) => `dayword${i}`);
+      for (const [i, mode] of sends.entries()) {
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(id("send")),
+          threadId,
+          messageId: MessageId.make(id("message")),
+          text: sent[i]!,
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+          ...(mode === "queue"
+            ? { dispatchMode: { type: "queue_after_active" as const } }
+            : { dispatchMode: { type: "start_immediately" as const }, deliveryIntent: mode }),
+        });
+      }
+      const queued = yield* orchestrator.getThreadProjection(threadId);
+      const issues: string[] = [];
+      if (queued.runs.filter((r) => r.status === "queued").length !== sent.length)
+        issues.push("messages did not wait for /compact");
+      NodeFS.writeFileSync(NodePath.join(home, "finish-summary"), "");
+      const after = yield* until(
+        threadId,
+        (chat) =>
+          chat.runs.some((r) => r.status === "failed") ||
+          chat.runs.every((r) => !OPEN.has(r.status)),
+      );
+      if (
+        after.runs.some((r) => r.status !== "completed") ||
+        after.turnItems.filter((i) => i.type === "compaction" && i.status === "completed")
+          .length !== 1
+      )
+        issues.push("the summary or a later turn failed");
+      const heard =
+        NodeFS.readFileSync(NodePath.join(home, "heard.log"), "utf8").match(/dayword\d+/gu) ?? [];
+      if (sent.join() !== heard.join()) issues.push(`sent ${sent.join()}, heard ${heard.join()}`);
+      return issues;
+    }).pipe(Effect.scoped, Effect.provide(layerWorstMoments(folder, [program], ["compact"])));
+  },
+  Effect.scoped,
+  Effect.provide(NodeServices.layer),
+);
+
+/** A command from a stopped turn answers during the next one. Two new calls
+ * have the same native id, but their commands, handles and outputs differ. */
+export const playCallDay = Effect.fn("playCallDay")(
+  function* (order: string, late: string, replay: boolean, stop: boolean) {
+    const folder = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+      prefix: "call-day-",
+    });
+    return yield* Effect.gen(function* () {
+      yield* startWorstMoments;
+      const { orchestrator, create, until, say, id } = yield* makeHands(folder, "Codex", "calls");
+      const threadId = threadIdOf("Codex", "calls", "chat");
+      yield* create(threadId);
+      if (stop) {
+        yield* say(threadId, "MOMENT:calls-stop");
+        const first = yield* until(threadId, (chat) =>
+          chat.turnItems.some((item) => item.type === "command_execution"),
+        );
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          threadId,
+          commandId: CommandId.make(id("stop")),
+          runId: runOf(first, 1)!.id,
+        });
+        yield* until(threadId, (chat) => !OPEN.has(runOf(chat, 1)!.status));
+      }
+      yield* say(threadId, `MOMENT:calls-next ${order} ${late} ${replay ? "replay" : ""}`);
+      const position = stop ? 2 : 1;
+      const after = yield* until(threadId, (chat) => {
+        const current = runOf(chat, position);
+        return current !== undefined && !OPEN.has(current.status);
+      });
+      const issues = [...openIn(after)];
+      const run = runOf(after, position);
+      if (run?.status !== "completed" || after.runs.length !== position)
+        issues.push("the next turn failed or repeated");
+      const commands = after.turnItems.filter((item) => item.type === "command_execution");
+      if (commands.length !== position + 1) issues.push(`saw ${commands.length} commands`);
+      for (const n of [1, 2]) {
+        const matches = commands.filter((c) => c.input === `echo ${n}`);
+        const c = matches[0];
+        if (
+          matches.length !== 1 ||
+          c?.status !== "completed" ||
+          c.runId !== run?.id ||
+          c.output !== `result ${n}`
+        )
+          issues.push(`command ${n} has the wrong row or result`);
+      }
+      if (
+        stop &&
+        !commands.some(
+          (c) =>
+            c.runId === runOf(after, 1)?.id && c.input === "echo 0" && c.status === "interrupted",
+        )
+      )
+        issues.push("lost or reopened the stopped command");
+      if (issues.length)
+        issues.push(commands.map((c) => `${c.input} ${c.status} ${c.output}`).join(", "));
+      return issues;
+    }).pipe(Effect.scoped, Effect.provide(layerWorstMoments(folder, ["Codex"], ["calls"])));
+  },
+  Effect.scoped,
+  Effect.provide(NodeServices.layer),
+);

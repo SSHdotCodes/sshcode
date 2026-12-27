@@ -10,7 +10,7 @@ export function normalizeSearchQuery(
     trimLeadingPattern?: RegExp;
   },
 ): string {
-  const trimmed = input.trim();
+  const trimmed = input.trim().normalize("NFC");
   if (!trimmed) {
     return "";
   }

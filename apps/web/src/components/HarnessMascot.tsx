@@ -7,6 +7,7 @@ import {
   type LazyExoticComponent,
 } from "react";
 import {
+  harnessMascotById,
   harnessMascotForDriver,
   loadHarnessMascotAnimations,
   type HarnessMascotId,
@@ -51,12 +52,15 @@ export const HarnessMascotDriver = createContext<string | null>(null);
 export const HarnessMascotAgentId = createContext<string | null>(null);
 
 export function HarnessMascot({
+  id,
   driver,
   agentId,
   state = "idle",
   size = 24,
   still = false,
 }: {
+  /** This pet, whatever harness it stands beside. */
+  readonly id?: HarnessMascotId | undefined;
   readonly driver?: string | null | undefined;
   readonly agentId?: string | null | undefined;
   readonly state?: HarnessMascotState;
@@ -65,10 +69,12 @@ export function HarnessMascot({
 }) {
   const inherited = useContext(HarnessMascotDriver);
   const inheritedAgentId = useContext(HarnessMascotAgentId);
-  const mascot = harnessMascotForDriver(
-    driver === undefined ? inherited : driver,
-    agentId === undefined && driver === undefined ? inheritedAgentId : agentId,
-  );
+  const mascot = id
+    ? harnessMascotById(id)
+    : harnessMascotForDriver(
+        driver === undefined ? inherited : driver,
+        agentId === undefined && driver === undefined ? inheritedAgentId : agentId,
+      );
   const Sprite = useMemo(() => (mascot ? mascotComponent(mascot.id).component : null), [mascot]);
   if (!mascot || !Sprite) return null;
   const placeholder = (

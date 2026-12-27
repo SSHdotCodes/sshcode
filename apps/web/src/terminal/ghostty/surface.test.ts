@@ -28,6 +28,7 @@ import {
   terminalFontSize,
   terminalWheelArrowData,
   terminalWheelDeltaRows,
+  terminalWheelNotches,
   GhosttyTerminalSurface,
   type GhosttyTerminalSurfaceOptions,
 } from "./surface";
@@ -115,6 +116,7 @@ describe("GhosttyTerminalSurface visibility", () => {
       getContext() {
         return context;
       }
+      select() {}
       focus() {
         this.dispatchEvent(new Event("focus"));
       }
@@ -396,6 +398,39 @@ describe("GhosttyTerminalSurface visibility", () => {
     expect(harness.onData).toHaveBeenCalledExactlyOnceWith("\x1bb");
   });
 
+  it("sends a program that follows the mouse one report for each notch of the wheel", async () => {
+    vi.stubGlobal("navigator", { platform: "Linux x86_64" });
+    const harness = createHarness();
+    const surface = await harness.create();
+    Object.assign(window, { innerWidth: 1_000, outerWidth: 1_000 });
+    harness.flushFrame();
+    const wheel = (deltaY: number, wheelDeltaY: number) =>
+      harness.canvas.dispatchEvent(
+        Object.assign(new Event("wheel", { cancelable: true }), {
+          clientX: 5,
+          clientY: 5,
+          deltaY,
+          deltaMode: 0,
+          wheelDeltaY,
+        }),
+      );
+    const sent = () =>
+      harness.onData.mock.calls
+        .map(([data]) => data)
+        .join("")
+        .split("\x1b[<").length - 1;
+    surface.write("\x1b[?1000h\x1b[?1006h");
+    harness.flushFrame();
+    wheel(100, -120);
+    expect(sent()).toBe(1);
+    wheel(-200, 240);
+    expect(sent()).toBe(3);
+    // A trackpad still moves with the finger.
+    harness.onData.mockClear();
+    for (let step = 0; step < 4; step += 1) wheel(17, -51);
+    expect(sent()).toBeGreaterThan(2);
+  });
+
   it("keeps Alt chords for the program elsewhere", async () => {
     vi.stubGlobal("navigator", { platform: "Linux x86_64" });
     const harness = createHarness();
@@ -544,6 +579,57 @@ describe("GhosttyTerminalSurface visibility", () => {
       "\x1b[97;1:2u",
       "\x1b[97;1:3u",
     ]);
+  });
+
+  it("copies, pastes and selects all on a layout without Latin letters", async () => {
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal("navigator", {
+      platform: "Linux x86_64",
+      clipboard: { readText: async () => "pasted", writeText },
+    });
+    const harness = createHarness();
+    const surface = await harness.create({ beforeKey: () => true });
+    surface.write("hello");
+    key(surface, "\u0424", "KeyA", { ctrlKey: true, shiftKey: true });
+    expect(surface.getSelection()).toBe("hello");
+
+    key(surface, "\u0441", "KeyC", { ctrlKey: true });
+    await vi.waitFor(() => expect(surface.hasSelection()).toBe(false));
+    expect(writeText).toHaveBeenCalledWith("hello");
+    // With nothing marked it stops the program, as with a Latin C.
+    expect(harness.onData).not.toHaveBeenCalled();
+    key(surface, "\u0441", "KeyC", { ctrlKey: true });
+    expect(harness.onData).toHaveBeenLastCalledWith("\x03");
+
+    key(surface, "\u041c", "KeyV", { ctrlKey: true, shiftKey: true });
+    await vi.waitFor(() => expect(harness.onData).toHaveBeenLastCalledWith("pasted"));
+  });
+
+  it("types the full-width sign that an input method makes of a punctuation key", async () => {
+    const harness = createHarness();
+    const surface = await harness.create({ beforeKey: () => true });
+    // Chrome on macOS and Linux: an ordinary keydown for the key, then the character in a keypress.
+    const press = (typed: string, code: string, made = typed) => {
+      if (!key(surface, typed, code).defaultPrevented) key(surface, made, code, {}, "keypress");
+    };
+    press(",", "Comma", "\uff0c");
+    press(".", "Period", "\u3002");
+    press(".", "Period");
+    press(" ", "Space");
+    press("a", "KeyA");
+    expect(harness.onData.mock.calls.map(([data]) => data)).toEqual([
+      "\uff0c",
+      "\u3002",
+      ".",
+      " ",
+      "a",
+    ]);
+
+    // A program that asked for key codes still gets the key itself.
+    harness.onData.mockClear();
+    surface.write("\x1b[>11u");
+    press(",", "Comma", "\uff0c");
+    expect(harness.onData.mock.calls).toEqual([["\x1b[44u"]]);
   });
 
   it("honors host interception, IME candidates, and AltGr before local shortcuts", async () => {
@@ -1047,6 +1133,27 @@ describe("GhosttyTerminalSurface visibility", () => {
     expect(onReply).not.toHaveBeenCalled();
     surface.write("\x1b[5n");
     expect(onReply).toHaveBeenCalledExactlyOnceWith("\x1b[0n");
+    expect(harness.onData).not.toHaveBeenCalled();
+  });
+
+  it("tells a program that asked when the terminal gets and loses the focus, once each", async () => {
+    const harness = createHarness();
+    const onReply = vi.fn<(data: string) => void>();
+    const surface = await harness.create({ onReply });
+    const blur = () => surface.input.dispatchEvent(new Event("blur"));
+
+    surface.focus();
+    blur();
+    expect(onReply).not.toHaveBeenCalled();
+    surface.write("\x1b[?1004h");
+    surface.focus();
+    surface.focus();
+    blur();
+    blur();
+    expect(onReply.mock.calls).toEqual([["\x1b[I"], ["\x1b[O"]]);
+    surface.write("\x1b[?1004l");
+    surface.focus();
+    expect(onReply).toHaveBeenCalledTimes(2);
     expect(harness.onData).not.toHaveBeenCalled();
   });
 
@@ -2126,6 +2233,31 @@ describe("terminalWheelDeltaRows", () => {
     const result = terminalWheelDeltaRows({ deltaY: -1, deltaMode: 2 }, 16, 24, 0);
     expect(result.rows).toBe(-24);
     expect(result.remainder).toBe(0);
+  });
+});
+
+describe("terminalWheelNotches", () => {
+  it.each([
+    { name: "one notch down", wheelDeltaY: -120, zoom: 1, notches: 1 },
+    { name: "three notches up", wheelDeltaY: 360, zoom: 1, notches: -3 },
+    // Chromium divides by the page zoom and rounds down.
+    { name: "one notch in a window at 120%", wheelDeltaY: -99, zoom: 1.2, notches: 1 },
+    { name: "one notch beside window borders", wheelDeltaY: -120, zoom: 1.02, notches: 1 },
+    { name: "a trackpad", wheelDeltaY: -51, zoom: 1, notches: 0 },
+    { name: "a diagonal trackpad gesture", wheelDeltaY: -120, deltaX: 3, zoom: 1, notches: 0 },
+    { name: "a trackpad in a narrowed DevTools window", wheelDeltaY: -51, zoom: 40, notches: 0 },
+    { name: "a trackpad coming to rest", wheelDeltaY: -3, zoom: 1, notches: 0 },
+    { name: "a browser that does not say", wheelDeltaY: undefined, zoom: 1, notches: 0 },
+  ])("counts $name", ({ wheelDeltaY, deltaX, zoom, notches }) => {
+    expect(
+      terminalWheelNotches(
+        {
+          ...(wheelDeltaY === undefined ? {} : { wheelDeltaY }),
+          ...(deltaX === undefined ? {} : { deltaX }),
+        },
+        zoom,
+      ),
+    ).toBe(notches);
   });
 });
 

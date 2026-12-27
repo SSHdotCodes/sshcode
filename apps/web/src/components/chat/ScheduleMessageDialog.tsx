@@ -1,7 +1,7 @@
-import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { useNowMinuteMs } from "../../hooks/useNowMinute";
+import { usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { randomUUID } from "../../lib/utils";
-import { CommandId } from "@t3tools/contracts";
+import { CommandId, type ThreadContextRecord } from "@t3tools/contracts";
 import {
   scheduledMessageInstant,
   scheduledMessageLocalDateTime,
@@ -21,14 +21,18 @@ import {
   DialogTitle,
 } from "../ui/dialog";
 import { useComposerDialogFinalFocus } from "./composerEventScope";
+import { promptWithVisibleLabels } from "./composerPromptHistory";
 
 export function ScheduleMessageDialog(props: {
   prompt: string;
+  computer: string;
+  threadContexts?: readonly ThreadContextRecord[];
   disabledReason: string | null;
   onClose: () => void;
   onSchedule: (runAt: string, commandId: CommandId) => Promise<void>;
 }) {
   const nowMs = useNowMinuteMs();
+  const privacy = usePrivacyMode();
   const finalFocus = useComposerDialogFinalFocus();
   const [when, setWhen] = useState(() => scheduledMessageLocalDateTime(Date.now() + 3_600_000));
   const [saving, setSaving] = useState(false);
@@ -97,13 +101,13 @@ export function ScheduleMessageDialog(props: {
               />
               <p className="text-xs text-muted-foreground">
                 Time zone: {Intl.DateTimeFormat().resolvedOptions().timeZone.replaceAll("_", " ")}.
-                You can close the app. If the computer is offline, the message waits until it is
+                You can close the app. If {props.computer} is offline, the message waits until it is
                 back.
               </p>
             </div>
             {props.prompt.trim() ? (
               <div className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-muted/30 p-3 text-sm">
-                {replaceComposerContextReferences(props.prompt, (reference) => reference.label)}
+                {promptWithVisibleLabels(props.prompt, props.threadContexts, privacy)}
               </div>
             ) : !props.disabledReason ? (
               <div className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-muted/30 p-3 text-sm text-muted-foreground">

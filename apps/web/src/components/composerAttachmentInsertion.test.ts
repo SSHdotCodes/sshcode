@@ -66,6 +66,32 @@ it.each([
   }
 });
 
+it.each([
+  ["text", 8, "Before "],
+  ["the whole message", 1, ""],
+])(
+  "puts the caret behind a picture pasted over %s, so typing goes on there",
+  (_, start, before) => {
+    const editor = createEditor({
+      type: "doc",
+      content: [{ type: "paragraph", content: [{ type: "text", text: "Before selected" }] }],
+    });
+    try {
+      using _alive = vi.spyOn(editor, "isDestroyed", "get").mockReturnValue(false);
+      editor.view.dispatch(
+        editor.state.tr.setSelection(TextSelection.create(editor.state.doc, start, 16)),
+      );
+      expect(captureComposerAttachmentInsertion(editor).insert([image])).toBe(true);
+      editor.view.dispatch(editor.state.tr.insertText("maya"));
+      expect(serializeEditorDoc(editor.state.doc).value).toBe(
+        `${before}${formatInlineContextReference(image)} maya`,
+      );
+    } finally {
+      editor.destroy();
+    }
+  },
+);
+
 it("gives up the paste point when the prompt is replaced wholesale", () => {
   const editor = createEditor({
     type: "doc",

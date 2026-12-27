@@ -8,10 +8,15 @@ import type {
 
 import { appendUnsentAnswers } from "@t3tools/client-runtime/state/thread-requests";
 
-import { type ComposerThreadTarget, useComposerDraftStore } from "./composerDraftStore";
+import {
+  type ComposerFileAttachment,
+  type ComposerImageAttachment,
+  type ComposerThreadTarget,
+  useComposerDraftStore,
+} from "./composerDraftStore";
 import { holdsText, type PendingUserInputDraftAnswer } from "./pendingUserInput";
 import { usePendingUserInputDraftStore } from "./pendingUserInputDraftStore";
-import { questionAttachmentDraftId } from "./questionAttachments";
+import { clearQuestionAttachmentDraft, questionAttachmentDraftId } from "./questionAttachments";
 
 export const questionDraftKey = (
   environmentId: EnvironmentId,
@@ -19,13 +24,17 @@ export const questionDraftKey = (
   requestId: string | undefined,
 ): string => JSON.stringify([environmentId, threadId, requestId]);
 
-/** Whether the answer the card closed with already holds this text. */
+const requestIdOfKey = (key: string): string => (JSON.parse(key) as [string, string, string])[2];
+
+/** Compare whole answers. A provider can append the uploaded file paths to a text answer. */
 const wasSent = (answer: unknown, text: string | undefined): boolean => {
   const typed = text?.trim();
   return (
     !!typed &&
     (Array.isArray(answer) ? answer : [answer]).some(
-      (part) => typeof part === "string" && part.includes(typed),
+      (part) =>
+        typeof part === "string" &&
+        (part.trim() === typed || part.startsWith(`${typed}\n\nAttached `)),
     )
   );
 };
@@ -53,29 +62,40 @@ export function putBackUnsentAnswers(input: {
   const currentPrompt = composerDrafts.getComposerDraft(target)?.prompt ?? "";
   const typedIds: string[] = [];
   const unsent: string[] = [];
+  let promptHasLocalAnswer = false;
   for (const { id, initialAnswer } of input.questions) {
     const draft = drafts[id];
+    const sentCustom = wasSent(answers?.[id], draft?.customAnswer);
     // The draft follows the visible answer, so its text is usually there already.
     for (const text of [draft?.customAnswer, ...(draft?.displacedAnswers ?? [])]) {
-      if (!text?.trim() || text === initialAnswer || wasSent(answers?.[id], text)) continue;
+      if (!text?.trim() || text === initialAnswer) continue;
+      // An option can displace some text that the user later puts back and extends.
+      if (sentCustom && draft?.customAnswer?.includes(text.trim())) continue;
+      if (wasSent(answers?.[id], text)) continue;
       typedIds.push(id);
-      if (!holdsText(currentPrompt, text)) unsent.push(text);
+      if (holdsText(currentPrompt, text)) promptHasLocalAnswer = true;
+      else unsent.push(text);
     }
   }
   if (unsent.length === 0) return typedIds;
   const open = input.openQuestion;
-  const openDrafts =
-    open && usePendingUserInputDraftStore.getState().answersByRequestKey[open.requestKey];
-  if (open && openDrafts) {
-    const draft = openDrafts[open.questionId];
-    const displacedAnswers = [...(draft?.displacedAnswers ?? []), ...unsent];
-    usePendingUserInputDraftStore.getState().setAnswersByRequestKey((existing) => ({
-      ...existing,
-      [open.requestKey]: { ...openDrafts, [open.questionId]: { ...draft, displacedAnswers } },
-    }));
+  if (open) {
+    usePendingUserInputDraftStore.getState().setAnswersByRequestKey((existing) => {
+      const openDrafts = existing[open.requestKey] ?? {};
+      const draft = openDrafts[open.questionId];
+      const displacedAnswers = [...(draft?.displacedAnswers ?? []), ...unsent];
+      return {
+        ...existing,
+        [open.requestKey]: { ...openDrafts, [open.questionId]: { ...draft, displacedAnswers } },
+      };
+    });
     return [];
   }
-  composerDrafts.setPrompt(target, appendUnsentAnswers(currentPrompt, unsent));
+  // Draft sync can deliver the other window's answer before its submission arrives.
+  // Appending to that text would put the sent answer into the next message.
+  const sentPrompt =
+    !promptHasLocalAnswer && typedIds.some((id) => wasSent(answers?.[id], currentPrompt));
+  composerDrafts.setPrompt(target, appendUnsentAnswers(sentPrompt ? "" : currentPrompt, unsent));
   return typedIds;
 }
 
@@ -91,6 +111,8 @@ export function carryClosedQuestionDrafts(input: {
   readonly threadId: ThreadId;
   readonly target: ScopedThreadRef;
   readonly projection: Pick<OrchestrationV2ThreadProjection, "runtimeRequests" | "turnItems">;
+  /** Whether the server sent `projection` just now: every question that is open is in it. */
+  readonly live: boolean;
   /** Requests this window is answering or dismissing right now; it clears those itself. */
   readonly inFlight: ReadonlySet<string>;
   readonly openQuestion: OpenQuestion | null;
@@ -104,8 +126,22 @@ export function carryClosedQuestionDrafts(input: {
     break;
   }
   if (!hasAnswerDrafts) return;
-  for (const request of projection.runtimeRequests) {
-    if (request.kind !== "user_input" || request.status === "pending") continue;
+  const ended: Array<{
+    readonly id: string;
+    readonly answers?: Readonly<Record<string, unknown>> | undefined;
+  }> = projection.runtimeRequests.filter(
+    (request) => request.kind === "user_input" && request.status !== "pending",
+  );
+  if (input.live) {
+    // A long chat loads its latest part only: its open questions, but not one that closed before.
+    const here = questionDraftKey(environmentId, threadId, "").slice(0, -'""]'.length);
+    for (const key in answerDrafts.answersByRequestKey) {
+      if (!key.startsWith(here) || key === input.openQuestion?.requestKey) continue;
+      const id = requestIdOfKey(key);
+      if (!projection.runtimeRequests.some((request) => request.id === id)) ended.push({ id });
+    }
+  }
+  for (const request of ended) {
     const requestKey = questionDraftKey(environmentId, threadId, request.id);
     const drafts = answerDrafts.answersByRequestKey[requestKey];
     if (drafts === undefined || input.inFlight.has(requestKey)) continue;
@@ -132,11 +168,29 @@ export function carryClosedQuestionDrafts(input: {
         composerDrafts.addThreadContexts(target, questionDraft.threadContexts, {
           appendReference: false,
         });
-      if (question?.questionAnswer?.attachmentsByQuestionId?.[id]?.length) continue;
-      // Emptied without releasing the files: their uploads now belong to the chat's draft.
-      composerDrafts.addImages(target, questionDraft.images);
-      composerDrafts.addFiles(target, questionDraft.files);
-      composerDrafts.clearComposerContent(questionDraftId);
+      // Older answers have only the claimed ID. Match those by name and size once each.
+      const sent = [...(question?.questionAnswer?.attachmentsByQuestionId[id] ?? [])];
+      const unsent = (file: ComposerFileAttachment | ComposerImageAttachment) => {
+        const index = sent.findIndex((item) =>
+          item.draftAttachmentId !== undefined
+            ? item.draftAttachmentId === file.id
+            : item.type === file.type &&
+              (item.name === undefined || item.name === file.name) &&
+              (item.sizeBytes === undefined || item.sizeBytes === file.sizeBytes),
+        );
+        if (index < 0) return true;
+        sent.splice(index, 1);
+        return false;
+      };
+      composerDrafts.addImages(target, questionDraft.images.filter(unsent));
+      // The next keystroke removes files without a chip. Add it in the same edit.
+      composerDrafts.addFiles(target, questionDraft.files.filter(unsent), {
+        appendReference: true,
+      });
+      // addFiles returns only appends, but replacing a reattach marker moves the upload too.
+      const draft = composerDrafts.getComposerDraft(target);
+      const moved = new Set(draft && [...draft.images, ...draft.files].map((file) => file.id));
+      clearQuestionAttachmentDraft(questionDraftId, moved);
     }
     answerDrafts.clearRequest(requestKey);
   }

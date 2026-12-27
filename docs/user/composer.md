@@ -80,6 +80,8 @@ server started with `nohup`, keeps running after the idle agent closes and after
 restart. Settle, archive, or delete the thread to end it. Pressing Stop during a later turn or
 signing out of the agent's account ends it too.
 
+## Paste long text
+
 Pasting 32 KiB or more of text adds that fragment as a text-file attachment so
 the agent can inspect it without filling the model context. A smaller paste also
 becomes an attachment when inserting it would exceed the message limit. On a
@@ -88,14 +90,16 @@ to keep a large paste editable in the composer instead.
 
 ## Formatting
 
-The composer writes Markdown and shows it styled as you type. Markers such as
+With **Rich text composer** enabled under **Settings → Chats → Advanced**,
+the composer writes Markdown and shows it styled as you type. Markers such as
 `**` stay in the text and show beside the styled words when your cursor is on
 them. Lines starting with `- `, `1. `, `- [ ] `, `> `, `# ` or `---` become lists,
 task lists, quotes, headings and rules; ` ``` ` followed by Enter opens a code
 block. What you typed is what the agent receives, markers and numbering
 included, and `#1234` without a space still looks up a pull request.
 
-Enter sends. In a list or quote, **Shift+Enter** continues it, and Shift+Enter
+By default, Enter sends. Change this under **Settings → Chats → Send shortcut**.
+In a list or quote, **Shift+Enter** continues it, and Shift+Enter
 on an empty line leaves it; **Tab** nests a list item. In a code block, Enter
 starts a new line at the current indentation, **Tab** and **Shift+Tab** indent
 the selected lines, and a closing ` ``` ` followed by Enter, or two blank lines
@@ -131,6 +135,11 @@ without re-encoding it.
 You can ask an agent to send workspace files to another chat or a subagent in
 the same environment, up to 50 MiB total per handoff.
 
+On web and desktop, when your draft has two or more files or pictures, choose
+**+ → Remove all attachments**. Your words, comments, and other context stay in
+the message. Select **Undo** to put everything back in place, or use Cmd+Z
+on Mac or Ctrl+Z on Windows and Linux while editing that draft.
+
 Uploads begin when you add an attachment. On web and desktop, you can send while
 uploads finish; the message appears as sending until its attachments are ready.
 If the connection drops during an upload, the mobile app continues it after
@@ -153,10 +162,11 @@ See [images and videos](#images-and-videos-in-messages) for previewing and savin
 
 ## Send while the agent is working
 
-On web and desktop, choose **Settings → Chats → Follow-up behavior** to queue
-new messages for a later turn or steer the running turn immediately. The setting
-applies to this client; already queued messages keep their place. Queued messages
-are saved on the server and can be edited, reordered, or removed above the composer.
+Open **Settings → Chats → Follow-up messages**. **Steer** (the default) sends
+your follow-up to the running agent when it can take one. **Queue** waits for
+the turn to finish. The choice syncs across supported devices. Messages already
+in the queue keep their place. You can edit, reorder or remove them above the composer.
+The server saves the queue.
 `Cmd+Enter` on macOS or `Ctrl+Enter` on Windows and Linux uses the opposite action:
 it steers when your default is Queue and queues when your default is Steer.
 
@@ -179,8 +189,7 @@ Press `Option+Up` on macOS or `Alt+Up` on Windows and Linux with the cursor at t
 start of the composer to edit the most recently queued message. Change
 `thread.editQueuedMessage` to use another shortcut.
 
-Mobile has the same choice under **Settings → Chats → Follow-ups**. While a turn is
-running the send button shows which action it will take. Long-press it to use the
+On mobile, the send button shows which action it will take while the agent works. Long-press it to use the
 other action for a single message, or hold `Cmd` while sending from a hardware
 keyboard. The button only offers Steer when the running agent supports it.
 
@@ -197,8 +206,8 @@ or existing chat in the same environment, or discard it.
 
 ## Custom models
 
-On web and desktop, use Settings → Providers → **Models** to add an unlisted model with a custom
-name and options. Only options supported by the provider integration affect turns. Antigravity
+On web and desktop, use **Settings → Providers**, select a provider and choose
+**Add custom model** under **Models**. Give it a name and options. Only options supported by the provider integration affect turns. Antigravity
 uses its account catalog and does not support custom models.
 
 To rename a built-in model on every client, edit the server's `settings.json` in its `userdata`
@@ -222,8 +231,7 @@ The model picker lists models by who made them: OpenAI, Anthropic, Qwen, Z.ai,
 DeepSeek and so on. A model that several harnesses or gateways can run, such as
 GLM-5.3 Flash through Pi, Hermes or Kimi Code, is one entry. **Runs in**, beside
 the list, shows where the selected model runs; pick another to switch, and the
-reasoning levels follow it. A model starts on the harness you last used for it on
-this device, else on the harness that runs that family best. Search and Favorites list every harness separately. On the phone,
+reasoning levels follow it. SSHCode remembers the harness you last used for that model on this device. Search and Favorites list every harness separately. On the phone,
 **Runs in** is in the Options card.
 
 If a run fails because the provider says the model is deprecated, retired or does
@@ -263,12 +271,17 @@ comment, remove it, or choose **Show in chat** to jump to the source. Sent quote
 as cards in your message; tap one to read it in full. Choose **Side chat** instead of
 **Cite** to ask a side question about the selection without changing your draft.
 
+On web and desktop, when a chat ends with a finished agent reply, press
+`Cmd/Ctrl+K` and choose **Copy last reply** to copy its Markdown without
+scrolling to the message.
+
 ## Recall a sent prompt
 
-Press `ArrowUp` in an empty composer to bring back the last prompt you sent in this thread. Press
+On web and desktop, choose **+ → Earlier prompts…** to search this chat and add a prompt
+to your draft. Press `ArrowUp` in an empty composer to bring back the last prompt you sent in this thread. Press
 `ArrowUp` again to go further back, and `ArrowDown` to come forward. Moving forward past the newest
 prompt clears the composer. Recall walks the prompts loaded in the thread. Attachments, terminal
-context, and other extras from the original message are not restored, only the text you typed. A
+context, and other extras from the original message are not restored, but chat mentions can carry over. A
 composer that holds an attachment or a picked element does not count as empty.
 
 When the composer has text, the arrow keys move the caret as usual. Recall takes over only while
@@ -309,7 +322,8 @@ messages as text; their confirmation says so and is never skipped.
 On web and desktop, press `Cmd+S` on macOS or `Ctrl+S` on Windows and Linux to save
 the current prompt and its attachments for later. Wait for uploads to finish first.
 With an empty composer, the same shortcut restores a single stash or opens the
-stash menu when there are several.
+stash menu when there are several. Search by words in a prompt or an attachment
+name, then use the arrow keys and **Enter** to restore a match.
 
 Stashes containing uploaded files must be restored in their original environment.
 Those files are retained for 24 hours. After an upload expires, restore the prompt
@@ -328,7 +342,7 @@ stops and transcription starts automatically. Canceling, putting the app in the
 background while recording, or an audio interruption discards the recording
 and preserves your existing draft. The screen stays awake while you record.
 
-Voice input records from the first connected microphone in **Settings → Microphone**.
+On iPhone, voice input uses the first connected microphone in **Settings → Microphone**.
 The list mixes kinds (built-in, other wired, other Bluetooth, CarPlay) with wired and
 Bluetooth devices you have dictated with, listed by name. Drag to rank them together:
 for example, put **Other Bluetooth** above your AirPods so a new headset is preferred
@@ -340,13 +354,14 @@ transcription or cancellation; only the message text is sent when you submit.
 
 ## Queued messages
 
-On web and desktop, [Follow-up behavior](#send-while-the-agent-is-working) determines whether
+On web and desktop, the [Follow-up messages](#send-while-the-agent-is-working) setting determines whether
 a message queues or steers the running agent. Hold `Cmd` on macOS or `Ctrl` on Windows and
 Linux while sending to switch actions for one message.
 
 Queued messages appear above the composer. Rows show a thumbnail of any attached image alongside
-the text. Drag a row by its handle to reorder it, use the handle's arrow keys, promote the message
-to a steer, or remove it.
+the text. Drag a row by its handle or use the handle's arrow keys to reorder it.
+On desktop and web, click the handle or right-click the row to **Move to front**
+or **Move to back**. You can also promote the message to a steer or remove it.
 
 **Stop reply** lets the next queued message start when the reply ends. **Stop**
 and **Stop everything** hold queued messages, as can a server restart. Choose
@@ -368,11 +383,10 @@ Type `/` for commands or `$` to add a skill from the selected environment and
 provider. On mobile, both are also available before starting a thread on
 **New task**.
 
-The slash menu also includes skills unless you turn off **Settings → Chats →
-Show skills in slash menu**. Only skills enabled for the provider are listed.
+The slash menu also includes skills unless you turn off **Show skills in slash menu**
+under **Settings → Chats → Advanced**. Only skills enabled for the provider are listed.
 
-After you add or change commands, skills, plugins, or MCP servers, use **Restart
-agent session** in the command palette on web and desktop. The conversation
+After you add or change commands, skills, plugins, or MCP servers, use **Restart agent** in the command palette on web and desktop. The conversation
 continues, and your next message starts the agent again with the new setup.
 
 Provider commands must start the message to run. SSHCode commands such as
@@ -425,12 +439,6 @@ composer; a multi-selection drops together. The chip shows the thread's current 
 opens it when selected. Your prompt only carries a reference: the agent reads the thread's
 history on demand, so attaching a long thread costs nothing until the agent looks. Attaching a
 thread does not change it, and the agent cannot send messages to it unless you ask.
-
-An agent in a chat linked to another chat or another person's computer reaches only its own subagents and the linked chat.
-To let it message one more chat, attach that chat to your message with `@` and ask for it. This works for
-that turn only, sends text only, and the other chat's answer does not come back to the linked chat.
-Messages from the linked chat wait until that turn ends.
-The attached chat must not be linked itself.
 
 Dropping a thread from another environment attaches a saved transcript file. The source
 environment must be connected and up to date. The transcript includes the visible history and
@@ -519,8 +527,7 @@ In the Mac app you can also right-click a file link, a file in the Files or Chan
 attachment, or a picture and choose **Copy file**. Then paste the file itself into Finder, a
 message, or a mail. A file on another computer is fetched first.
 
-Only your own sign-in can save or copy files. Devices paired with standard access do
-not see the options.
+Devices paired with standard access don't show the save and copy options.
 
 ## HTML and PDF files in the file viewer
 

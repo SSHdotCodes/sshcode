@@ -202,7 +202,19 @@ export function reduceDesktopUpdateStateOnDownloadComplete(
 export function reduceDesktopUpdateStateOnInstallFailure(
   state: DesktopUpdateState,
   message: string,
+  redownload = false,
 ): DesktopUpdateState {
+  if (redownload) {
+    return {
+      ...state,
+      status: state.availableVersion ? "available" : "error",
+      downloadedVersion: null,
+      downloadPercent: null,
+      message,
+      errorContext: "install",
+      canRetry: state.availableVersion !== null,
+    };
+  }
   return {
     ...state,
     status: "downloaded",

@@ -4,8 +4,7 @@ import type {
   KeybindingWhenNode,
   ResolvedKeybindingsConfig,
 } from "@t3tools/contracts";
-import { isMacPlatform } from "@t3tools/shared/keybindings";
-import { formatShortcutLabel, shortcutConflictKey, type ShortcutEventLike } from "../keybindings";
+import { formatShortcutLabel, shortcutConflictKey } from "../keybindings";
 import { normalizeSearchText } from "../lib/utils";
 import {
   commandLabel,
@@ -19,19 +18,6 @@ export interface KeyboardShortcutRow {
   readonly label: string;
   readonly shortcut: KeybindingShortcut;
   readonly when: string;
-}
-
-/** A client-only help chord yields to every configured command. */
-export function isKeyboardShortcutsHelpEvent(event: ShortcutEventLike, platform: string): boolean {
-  return (
-    event.shiftKey &&
-    !event.altKey &&
-    (isMacPlatform(platform) ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) &&
-    (event.key === "?" ||
-      event.key === "/" ||
-      // The key it is on in the US layout, unless that types a minus: German zooms out with it.
-      (event.code === "Slash" && event.key !== "_" && event.key !== "-"))
-  );
 }
 
 // Only the client surface is fixed. Contexts such as terminalFocus remain

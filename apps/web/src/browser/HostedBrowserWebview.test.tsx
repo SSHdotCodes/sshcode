@@ -77,6 +77,8 @@ beforeEach(() => {
   });
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("window", globalThis);
+  vi.stubGlobal("addEventListener", vi.fn());
+  vi.stubGlobal("removeEventListener", vi.fn());
   // Only a covered tab listens for fullscreen, and this test never goes fullscreen.
   vi.stubGlobal("document", {
     fullscreenElement: null,
@@ -202,5 +204,39 @@ describe("HostedBrowserWebview settings hydration", () => {
     expect(mocks.registerWebview).toHaveBeenCalledExactlyOnceWith(runtimeTabId, 41);
     expect(mocks.closeTab).not.toHaveBeenCalled();
     expect(mocks.setClientSettings).not.toHaveBeenCalled();
+  });
+
+  it("draws a hidden page larger than the window whole, at its own size", async () => {
+    vi.stubGlobal("innerWidth", 1000);
+    vi.stubGlobal("innerHeight", 700);
+    mocks.getClientSettings.mockResolvedValue(DEFAULT_CLIENT_SETTINGS);
+    await act(() => ensureClientSettingsHydrated());
+    await act(async () => {
+      renderer = create(
+        <HostedBrowserWebview
+          threadRef={{
+            environmentId: EnvironmentId.make("host-oversized"),
+            threadId: ThreadId.make("thread-oversized"),
+          }}
+          tabId="server-tab"
+          runtimeTabId="oversized-tab"
+          initialUrl="https://example.com"
+          viewport={{ _tag: "freeform", width: 2000, height: 1000 }}
+          pictureInPicture={false}
+          profileId="work"
+          zoomFactor={1}
+        />,
+        {
+          createNodeMock: (element) =>
+            element.type === "webview"
+              ? Object.assign(new EventTarget(), { getWebContentsId: () => 41 })
+              : { scrollLeft: 0, scrollTop: 0, scrollTo: () => undefined },
+        },
+      );
+    });
+    const page = renderer!.root.findByType("webview");
+    expect(page.props.style).toMatchObject({ width: 2000, height: 1000 });
+    expect(page.parent!.props.style).toMatchObject({ width: 1000, height: 500 });
+    expect(page.props["data-preview-css-width"]).toBe(2000);
   });
 });

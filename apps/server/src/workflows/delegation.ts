@@ -12,6 +12,8 @@ import { compactWorkflowPlan, workflowChildren, workflowLabelKey } from "@t3tool
 
 /** What one box hands to the next, over all agents before it. */
 const PRECEDING_RESULTS_CHARS = 16_000;
+/** Delimiters that mark a title prefix as addressing a sibling box rather than starting prose. */
+const CROSS_MODEL_LABEL_END = /^\s*(?:[:：\-–—/|([#（【「]|$)/;
 
 /**
  * The results a box starts from, each under its agent's title. Together they stay short: a long
@@ -82,12 +84,28 @@ export function planWorkflowDelegation(
       : n.model?.model === model && (instance === undefined || n.model.instanceId === instance),
   );
   const title = workflowLabelKey(input.title ?? "");
-  if (candidates.length > 1) {
-    const matches = candidates.filter(
-      (n) => n.label && title.startsWith(workflowLabelKey(n.label)),
-    );
-    const longest = Math.max(...matches.map((n) => workflowLabelKey(n.label).length));
-    candidates = matches.filter((n) => workflowLabelKey(n.label).length === longest);
+  if (!nodeId && children.length > 1) {
+    // A title can name a sibling with a different model. Never give that task
+    // the brief of the only box matching the lead's inherited model.
+    const matches = children.filter((n) => {
+      const label = workflowLabelKey(n.label);
+      if (!label || !title.startsWith(label)) return false;
+      // A partial word can disambiguate same-model siblings. Across models,
+      // require a standalone or delimited label so prose like "Review and test"
+      // or combining marks won't conflict with a sibling box named "Review".
+      return (
+        (candidates.length > 1 && candidates.includes(n)) ||
+        CROSS_MODEL_LABEL_END.test(title.slice(label.length))
+      );
+    });
+    if (matches.length > 0 || candidates.length > 1) {
+      const longest = Math.max(...matches.map((n) => workflowLabelKey(n.label).length));
+      candidates = candidates.filter(
+        (n) => workflowLabelKey(n.label).length === longest && matches.includes(n),
+      );
+      if (matches.length && !candidates.length)
+        return denied("Use the model drawn for the box named in the title.");
+    }
     // Old snapshots can contain labels that differ only in case. Respect an exact spelling.
     if (candidates.length > 1) {
       candidates = candidates.filter((n) => input.title?.trim().startsWith(n.label));

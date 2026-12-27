@@ -9,7 +9,7 @@ import {
 
 describe("parseFileUrlHref", () => {
   it.each([
-    ["file:///Users/julius/project/src/main.ts#L42", "/Users/julius/project/src/main.ts", "#L42"],
+    ["file:///Users/example/project/src/main.ts#L42", "/Users/example/project/src/main.ts", "#L42"],
     [
       "file:///D:/Programme/t3code/OpenInPicker.tsx#L69",
       "D:/Programme/t3code/OpenInPicker.tsx",
@@ -17,18 +17,27 @@ describe("parseFileUrlHref", () => {
     ],
     ["file://server/share/workspace-image.svg", "\\\\server\\share\\workspace-image.svg", ""],
     ["file://localhost/home/me/notes.md", "/home/me/notes.md", ""],
+    // Codex writes its own form for a file on the computer it runs on.
+    ["sandbox:/tmp/report/guide.md#L3", "/tmp/report/guide.md", "#L3"],
+    ["sandbox:///tmp/my%20report.md", "/tmp/my%20report.md", ""],
   ])("parses %s", (href, path, hash) => {
     expect(parseFileUrlHref(href)).toEqual({ path, hash });
   });
 
   it("keeps percent-encoding so the caller decodes once", () => {
-    expect(parseFileUrlHref("file:///Users/julius/project/file%2520name.md")?.path).toBe(
-      "/Users/julius/project/file%2520name.md",
+    expect(parseFileUrlHref("file:///Users/example/project/file%2520name.md")?.path).toBe(
+      "/Users/example/project/file%2520name.md",
     );
     expect(parseFileUrlHref("file:///c%3A/Users/x/shot.png")?.path).toBe("/c%3A/Users/x/shot.png");
   });
 
-  it.each(["https://example.com/a.ts", "file://%", "/Users/julius/a.ts"])("rejects %s", (href) => {
+  it.each([
+    "https://example.com/a.ts",
+    "file://%",
+    "/Users/example/a.ts",
+    "sandbox:guide.md",
+    "sandbox://example.com/guide.md",
+  ])("rejects %s", (href) => {
     expect(parseFileUrlHref(href)).toBeNull();
   });
 });
@@ -42,6 +51,13 @@ describe("splitFilePathPosition", () => {
     ["src/main.ts:3", "#L18C2", { path: "src/main.ts", line: 3 }],
     ["src/main.ts:0", "", { path: "src/main.ts" }],
     ["src/main.ts", "#section", { path: "src/main.ts" }],
+    ["src/main.ts:12-20", "", { path: "src/main.ts", line: 12, endLine: 20 }],
+    ["src/main.ts:12–20", "", { path: "src/main.ts", line: 12, endLine: 20 }],
+    ["src/main.ts:12:3-14:5", "", { path: "src/main.ts", line: 12, column: 3, endLine: 14 }],
+    // Compilers write a range within one line this way.
+    ["src/main.ts:12:3-15", "", { path: "src/main.ts", line: 12, column: 3 }],
+    ["src/main.ts", "#L12-L20", { path: "src/main.ts", line: 12, endLine: 20 }],
+    ["src/main.ts", "#L12C3-L20C5", { path: "src/main.ts", line: 12, column: 3, endLine: 20 }],
   ])("splits %s%s", (path, hash, expected) => {
     expect(splitFilePathPosition(path, hash)).toEqual(expected);
   });
@@ -52,26 +68,29 @@ describe("resolvePathLinkTarget", () => {
     expect(
       resolvePathLinkTarget(
         "src/components/ThreadTerminalDrawer.tsx:42:7",
-        "/Users/julius/project",
+        "/Users/example/project",
       ),
-    ).toBe("/Users/julius/project/src/components/ThreadTerminalDrawer.tsx:42:7");
+    ).toBe("/Users/example/project/src/components/ThreadTerminalDrawer.tsx:42:7");
   });
 
   it("keeps absolute paths unchanged", () => {
     expect(
-      resolvePathLinkTarget("/Users/julius/project/src/main.ts:12", "/Users/julius/project"),
-    ).toBe("/Users/julius/project/src/main.ts:12");
+      resolvePathLinkTarget("/Users/example/project/src/main.ts:12", "/Users/example/project"),
+    ).toBe("/Users/example/project/src/main.ts:12");
   });
 
   it("keeps Windows absolute paths with forward slashes unchanged", () => {
     expect(
-      resolvePathLinkTarget("C:/Users/julius/project/src/main.ts:12", "C:\\Users\\julius\\project"),
-    ).toBe("C:/Users/julius/project/src/main.ts:12");
+      resolvePathLinkTarget(
+        "C:/Users/example/project/src/main.ts:12",
+        "C:\\Users\\example\\project",
+      ),
+    ).toBe("C:/Users/example/project/src/main.ts:12");
   });
 
   it.each([
-    ["C:\\Users\\julius\\project", "C:\\Users\\julius\\notes.md:3"],
-    ["C:/Users/julius/project", "C:/Users/julius\\notes.md:3"],
+    ["C:\\Users\\example\\project", "C:\\Users\\example\\notes.md:3"],
+    ["C:/Users/example/project", "C:/Users/example\\notes.md:3"],
   ])("resolves home paths against the Windows cwd %s", (cwd, expected) => {
     expect(resolvePathLinkTarget("~/notes.md:3", cwd)).toBe(expected);
   });

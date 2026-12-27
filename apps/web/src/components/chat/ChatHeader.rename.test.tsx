@@ -112,6 +112,24 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("leaves the Discord member toggle clear of all three window buttons at large text sizes", () => {
+  mode.current = "discord";
+  render("A chat with a long title that fills the remaining space");
+  const actions = host.querySelector<HTMLElement>(".dc-header-actions")!;
+  const rootStyle = document.documentElement.style;
+  const original = rootStyle.fontSize;
+  try {
+    for (const size of [16, 20, 24, 32]) {
+      rootStyle.fontSize = `${size}px`;
+      const reserved = parseFloat(getComputedStyle(actions).marginRight);
+      // Three 1.75rem buttons, separated by two 0.25rem gaps.
+      expect(reserved).toBeGreaterThanOrEqual((3 * 1.75 + 2 * 0.25) * size);
+    }
+  } finally {
+    rootStyle.fontSize = original;
+  }
+});
+
 it("keeps the moved archive's title without an empty chat actions menu", () => {
   render("Preserved conversation", true);
   expect(host.querySelector('[aria-label="Chat actions for Preserved conversation"]')).toBeNull();

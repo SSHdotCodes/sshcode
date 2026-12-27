@@ -73,6 +73,26 @@ export function providerFailureLabel(
   return resetTime ? `${limit} Try again after ${resetTime}.` : limit;
 }
 
+/**
+ * The sentence below a failed turn's heading: SSHCode's short form where there is one. Null when
+ * the heading already says what is wrong with the account and what helps.
+ */
+export function providerFailureText(
+  item: Extract<OrchestrationV2TurnItem, { readonly type: "error" }>,
+): string | null {
+  const { failure } = item;
+  if (failure.summary === undefined) return providerErrorPresentation(item).detail;
+  if (
+    item.title?.trim() &&
+    (failure.class === "billing_error" ||
+      failure.class === "subscription_error" ||
+      failure.class === "permission_error")
+  )
+    return null;
+  return providerErrorPresentation({ ...item, failure: { ...failure, message: failure.summary } })
+    .detail;
+}
+
 /** The agent's own error text, unless what the row already says holds all of it. */
 export function providerErrorDetails(failure: OrchestrationV2ProviderFailure): string | undefined {
   return failure.summary === undefined || failure.summary.startsWith(failure.message)

@@ -8,6 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 const git = vi.hoisted(() => ({
   answers: {} as Record<string, ReadonlyArray<string>>,
+  keptRefs: [] as ReadonlyArray<string>,
   listeners: new Set<() => void>(),
   version: 0,
   created: [] as string[],
@@ -39,7 +40,7 @@ vi.mock("../state/queries", () => ({
       () => git.version,
     );
     const names = git.answers[query];
-    const refs = (names ?? []).map((name) => ({
+    const refs = (names ?? git.keptRefs).map((name) => ({
       name,
       current: name === "main",
       worktreePath: null,
@@ -80,7 +81,13 @@ vi.mock("../state/entities", async (original) => ({
 }));
 vi.mock("../state/query", () => ({
   useEnvironmentQuery: (query: unknown) => ({
-    data: query === "status" ? { refName: git.noBranch ? null : "main" } : null,
+    data:
+      query === "status"
+        ? {
+            refName: git.noBranch ? null : "main",
+            workingTree: { rootPath: "/repo", files: [], insertions: 0, deletions: 0 },
+          }
+        : null,
     error: null,
     refresh: () => {},
   }),
@@ -142,6 +149,7 @@ const rows = () => [...document.querySelectorAll('[role="option"]')].map((row) =
 beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   git.answers = { "": ["main", "old-login"] };
+  git.keptRefs = [];
   git.created = [];
   git.namesHidden = false;
   git.isDraft = false;
@@ -185,6 +193,25 @@ it("switches to the first match when Enter came before the branches did", async 
   await answer("login", "login-page", "old-login");
   expect(git.created).toEqual([]);
   expect(git.switched).toEqual(["login-page"]);
+});
+
+it("does not pick a kept branch from the previous query when Enter is pressed after clearing to empty", async () => {
+  await type("login");
+  await answer("login", "login-page", "old-login");
+  // Move highlight onto a visible result before clearing back to "".
+  await act(async () => {
+    field().dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }),
+    );
+  });
+  // Simulate clearing back to "" while the unfiltered list is loading and kept refs remain visible.
+  delete git.answers[""];
+  git.keptRefs = ["login-page", "old-login"];
+  await type("");
+  await enter();
+  expect(git.switched).toEqual([]);
+  await answer("", "main", "old-login");
+  expect(git.switched).toEqual([]);
 });
 
 it("still makes the branch typed when there is none like it", async () => {

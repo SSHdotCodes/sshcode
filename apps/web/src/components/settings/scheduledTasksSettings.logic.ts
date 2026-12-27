@@ -2,17 +2,17 @@ import {
   scheduledMessageInstant,
   scheduledMessageLocalDateTime,
 } from "@t3tools/client-runtime/scheduled-message";
-import {
+import type {
   EnvironmentId,
-  type ProjectId,
-  ScheduledTaskId,
-  type ScheduledTask,
-  type ScheduledTaskSchedule,
-  type ScheduledTaskUpsertSchedule,
-  type ModelSelection,
-  type RuntimeMode,
-  type ProviderInteractionMode,
-  type ServerSettings,
+  ProjectId,
+  ScheduledTask,
+  ScheduledTaskRunRecord,
+  ScheduledTaskSchedule,
+  ScheduledTaskUpsertSchedule,
+  ModelSelection,
+  RuntimeMode,
+  ProviderInteractionMode,
+  ServerSettings,
 } from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import {
@@ -120,11 +120,16 @@ export function relativeLabel(value: string | null, nowMs = Date.now()): string 
   return `in ${Math.round(hours / 24)}d`;
 }
 
-export function nextRunLabel(value: string | null, nowMs: number): string {
+export function nextRunLabel(
+  value: string | null,
+  nowMs: number,
+  style: "full" | "compact" = "full",
+): string {
   if (!value) return "Not scheduled";
   const due = Date.parse(value);
   if (due <= nowMs) return nowMs - due < 60_000 ? "Due now" : `Due ${relativeLabel(value, nowMs)}`;
-  return `Next run ${relativeLabel(value, nowMs)}`;
+  const when = relativeLabel(value, nowMs);
+  return style === "compact" ? when : `Next run ${when}`;
 }
 
 /**
@@ -133,6 +138,57 @@ export function nextRunLabel(value: string | null, nowMs: number): string {
  */
 export function pastLabel(value: string, nowMs: number): string {
   return relativeLabel(value, Math.max(nowMs, Date.parse(value)));
+}
+
+/** A skipped occurrence or one still in the queue has no message to reveal. */
+export function scheduledRunJump(
+  environmentId: EnvironmentId,
+  run: Pick<
+    ScheduledTaskRunRecord,
+    | "projectId"
+    | "threadId"
+    | "messageId"
+    | "dispatchedAt"
+    | "dispatchStatus"
+    | "runStatus"
+    | "retainQueuedMessage"
+  >,
+) {
+  if (
+    run.threadId === null ||
+    run.dispatchStatus !== "dispatched" ||
+    run.runStatus === null ||
+    run.runStatus === "queued" ||
+    run.runStatus === "preparing" ||
+    (run.runStatus === "cancelled" && !run.retainQueuedMessage) ||
+    run.runStatus === "rolled_back"
+  )
+    return null;
+  return {
+    environmentId,
+    projectId: run.projectId,
+    threadId: run.threadId,
+    messageId: run.messageId,
+    messageCreatedAt: run.dispatchedAt,
+    source: "user" as const,
+    snippet: "",
+  };
+}
+
+export function runHistoryLabel(
+  run: Pick<ScheduledTaskRunRecord, "trigger" | "scheduledAt" | "dispatchedAt">,
+  timestampFormat: TimestampFormat,
+  nowMs: number,
+): string {
+  const when = pastLabel(run.dispatchedAt ?? run.scheduledAt, nowMs);
+  if (
+    run.trigger === "scheduled" &&
+    run.dispatchedAt !== null &&
+    Date.parse(run.dispatchedAt) - Date.parse(run.scheduledAt) >= 60_000
+  ) {
+    return `${when} · scheduled for ${onceLabel(run.scheduledAt, timestampFormat, nowMs)}`;
+  }
+  return `${when} · ${run.trigger}`;
 }
 
 /** Project IDs belong to an environment, including when a grouped project spans machines. */
@@ -148,17 +204,6 @@ export function matchesScheduledTaskScope(
     );
   }
   return true;
-}
-
-export function validateScheduledTasksSearch(raw: Record<string, unknown>) {
-  return {
-    ...(typeof raw.environmentId === "string" && raw.environmentId.trim()
-      ? { environmentId: EnvironmentId.make(raw.environmentId) }
-      : {}),
-    ...(typeof raw.taskId === "string" && raw.taskId.trim()
-      ? { taskId: ScheduledTaskId.make(raw.taskId) }
-      : {}),
-  };
 }
 
 export type ScheduleMode = "fixed" | "interval" | "webhook" | "once";
@@ -373,6 +418,29 @@ export function taskToDraft(task: ScheduledTask, defaultOnceAt?: string): DraftS
   };
 }
 
+/** Only form fields cross over. A webhook needs its own URL and a fresh signing secret. */
+export function duplicateTaskDraft(task: ScheduledTask, now = Date.now()): DraftState {
+  const draft = taskToDraft(task);
+  return {
+    ...draft,
+    editingId: null,
+    title: `Copy of ${task.title}`,
+    enabled: false,
+    ...(draft.savedRunAt && Date.parse(draft.savedRunAt) <= now
+      ? { onceAt: "", savedRunAt: null }
+      : {}),
+  };
+}
+
+/** Saved schedules omit disabled hour limits and full weeks. */
+export function comparableTaskDraft(draft: DraftState) {
+  return {
+    ...draft,
+    limitHours: draft.limitHours === true,
+    intervalDays: draft.intervalDays?.size === 7 ? undefined : draft.intervalDays,
+  };
+}
+
 /** The name and prompt can change independently. Keep the run settings together so two edits
  * cannot combine into a schedule or destination neither window chose. Enabled has its own switch. */
 export function mergeTaskDraft(
@@ -380,17 +448,15 @@ export function mergeTaskDraft(
   local: DraftState,
   incoming: DraftState,
 ): DraftState | null {
-  // A saved task leaves out hour limits that are off, and all seven days.
-  const settings = ({
-    title: _title,
-    prompt: _prompt,
-    enabled: _enabled,
-    ...rest
-  }: DraftState) => ({
-    ...rest,
-    limitHours: rest.limitHours === true,
-    intervalDays: rest.intervalDays?.size === 7 ? undefined : rest.intervalDays,
-  });
+  const settings = (draft: DraftState) => {
+    const {
+      title: _title,
+      prompt: _prompt,
+      enabled: _enabled,
+      ...rest
+    } = comparableTaskDraft(draft);
+    return rest;
+  };
   const { field, conflicts } = scheduledTaskMerge(base, local, incoming);
   const title = field("Name", (draft) => draft.title);
   const prompt = field("Prompt", (draft) => draft.prompt);

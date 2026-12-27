@@ -1,3 +1,32 @@
+import type { LegendListState } from "@legendapp/list/react";
+
+const LONG_TIMELINE_JUMP_SCREENS = 12;
+
+export function isLongTimelineJumpOffset(
+  state: Pick<LegendListState, "scroll" | "scrollLength"> | undefined,
+  offset: number,
+): boolean {
+  if (!state?.scrollLength || !Number.isFinite(offset)) return false;
+  return Math.abs(offset - state.scroll) > LONG_TIMELINE_JUMP_SCREENS * state.scrollLength;
+}
+
+/**
+ * Animating through hundreds of screens makes LegendList mount and remeasure
+ * intermediate rows until React hits its nested update limit. Jump directly
+ * when the destination is far outside the current viewport.
+ */
+export function isLongTimelineJump(state: LegendListState | undefined, index?: number): boolean {
+  if (!state?.scrollLength) return false;
+  const end = Math.max(0, state.contentLength - state.scrollLength);
+  const measured = index === undefined ? end : state.positionAtIndex(index);
+  // A row just appended to the end may not have a measured position yet.
+  const target =
+    measured === undefined && index !== undefined && index >= (state.data?.length ?? 0) - 1
+      ? end
+      : measured;
+  return isLongTimelineJumpOffset(state, target);
+}
+
 // A gesture inside the timeline may belong to a nested tool result or code
 // block. Only treat it as timeline navigation if it can chain to the outer list.
 export function isTimelineScrollTarget(

@@ -1025,7 +1025,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
             ? `Codex ${version} is too old for SSHCode. Update it in Settings › Providers, or the way you installed it, then refresh.`
             : `Codex is installed but did not start as expected: ${error.message}.`
           : codexSettings.binaryPath === "codex"
-            ? `Codex is not installed on this computer; the ChatGPT app alone is not enough. Choose Continue with ChatGPT in Settings › Providers › Codex, or run \`${agentInstallCommand("codex", (yield* HostProcess.Platform) === "win32")}\` in a terminal here, then refresh. If it is installed somewhere unusual, set Settings › Providers › Codex › Binary path.`
+            ? `Codex is not installed on this computer; the ChatGPT app alone is not enough. Choose Continue with ChatGPT in Settings › Providers › Add provider, or run \`${agentInstallCommand("codex", (yield* HostProcess.Platform) === "win32")}\` in a terminal here, then refresh. If it is installed somewhere unusual, set Settings › Providers › Codex › Binary path.`
             : `Could not start Codex at \`${codexSettings.binaryPath}\`. Check Settings › Providers › Codex › Binary path.`,
       },
     });

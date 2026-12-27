@@ -137,6 +137,42 @@ describe("GhosttyTerminalCore snapshots", () => {
     expect(core.snapshot()).toMatchObject({ cols: 41, rows: 6 });
   });
 
+  it("tells a program its colors before the answers it asks for next, but not on replay", async () => {
+    const replies: string[] = [];
+    const core = await createCore((data) => replies.push(data), 40, 6);
+    const ask = "\x1b]10;?\x07\x1b]11;?\x1b\\\x1b[?996n\x1b[c";
+    const white = "rgb:ffff/ffff/ffff";
+    const answer = `\x1b]10;${white}\x07\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?997;1n\x1b[?62;22c`;
+    for (let cut = 0; cut <= ask.length; cut++) {
+      core.write(ask.slice(0, cut));
+      core.write(ask.slice(cut));
+      expect(replies.splice(0).join("")).toBe(answer);
+    }
+    core.resetAndWrite(ask);
+    expect(replies).toEqual([]);
+    core.write("\x1b]11;#fafbfc\x07\x1b]11;?\x07");
+    expect(replies).toEqual(["\x1b]11;rgb:fafa/fbfb/fcfc\x07"]);
+  });
+
+  it("tells a program that asked for it when the window turns light or dark", async () => {
+    const replies: string[] = [];
+    const core = await createCore((data) => replies.push(data), 40, 6);
+    const [black, white] = [
+      { r: 0, g: 0, b: 0 },
+      { r: 255, g: 255, b: 255 },
+    ];
+    const light = { foreground: black, background: white, cursor: black };
+    const dark = { foreground: white, background: black, cursor: white };
+    core.setTheme(light);
+    core.setTheme(dark);
+    expect(replies).toEqual([]);
+    core.write("\x1b[?2031h");
+    core.setTheme(light);
+    core.setTheme({ ...light, background: { r: 240, g: 240, b: 240 } });
+    core.setTheme(dark);
+    expect(replies).toEqual(["\x1b[?997;2n", "\x1b[?997;1n"]);
+  });
+
   it("delivers the whole frame before a resize without reinterpreting shell-like cursor moves", async () => {
     const core = await createCore(undefined, 40, 10);
     core.write("header\r\n\x1b[?2004h$ foo1 \r\x1b[A\x1b[C\x1b[Kbar");
@@ -507,6 +543,37 @@ describe("GhosttyTerminalCore snapshots", () => {
         }
       }
     }
+  });
+
+  it("reads a clicked wrapped line in scrollback without changing the selection", async () => {
+    const core = await createCore(undefined, 12, 4);
+    core.write("one\r\ntwo\r\n\x1b[31mbuild failed in 界\x1b[0m\r\nlast\r\nnext");
+    core.scroll(-1);
+    core.setSelection({ x: 0, y: 0 }, { x: 2, y: 0 });
+    expect(core.selectionText()).toBe("two");
+    const line = core.lineAt(3, 2);
+    expect(line?.text).toBe("build failed in 界");
+    expect(line?.range.start.y).toBe(2);
+    expect(line?.range.end.y).toBe(3);
+    expect(core.selectionText()).toBe("two");
+  });
+
+  it("exports the full rendered history without changing selection or scroll position", async () => {
+    const core = await createCore(undefined, 18, 4);
+    core.write("\x1b[31mFirst 界\x1b[0m\r\n" + "long".repeat(10) + "\r\nwork 0%\rwork 9%\r\nlast");
+    core.scroll(-1);
+    core.setSelection({ x: 0, y: 0 }, { x: 2, y: 0 });
+    const selected = core.selectionText();
+    const viewport = () => core.snapshot().rowData.map((row) => row.text);
+    const before = viewport();
+    expect(core.historyText()).toBe("First 界\n" + "long".repeat(10) + "\nwork 9%\nlast");
+    expect(selected.length).toBeGreaterThan(0);
+    expect(core.selectionText()).toBe(selected);
+    expect(viewport()).toEqual(before);
+    core.write("\x1b[?1049h\x1b[2J\x1b[Hother");
+    expect(core.historyText()).toBe("other");
+    core.write("\x1b[?1049l");
+    expect(core.historyText()).toContain("First 界");
   });
 
   it("does not clear an unfinished line of ordinary output when changing widths", async () => {
@@ -967,4 +1034,56 @@ describe("GhosttyTerminalCore snapshots", () => {
     reference.resetAndWrite("hello");
     expect(core.snapshot()).toEqual(reference.snapshot());
   });
+});
+
+it("reports the mouse in the column and row drawn under it", async () => {
+  // A letter of the default font is no whole number of pixels wide.
+  const cellWidth = 7.22;
+  const cellHeight = 18.4;
+  const cols = 200;
+  const rows = 50;
+  const core = await GhosttyTerminalCore.create(
+    cols,
+    rows,
+    cellWidth,
+    cellHeight,
+    {
+      foreground: { r: 255, g: 255, b: 255 },
+      background: { r: 0, g: 0, b: 0 },
+      cursor: { r: 255, g: 255, b: 255 },
+    },
+    () => {},
+  );
+  const press = (x: number, y: number) =>
+    core.encodeMouse({
+      action: "press",
+      button: 1,
+      mods: 0,
+      x,
+      y,
+      screenWidth: cols * cellWidth,
+      screenHeight: rows * cellHeight,
+      cellWidth,
+      cellHeight,
+      paddingLeft: 0,
+      paddingRight: 0,
+      paddingTop: 0,
+      paddingBottom: 0,
+      anyButtonPressed: true,
+    });
+  try {
+    core.write("\x1b[?1000h\x1b[?1006h");
+    for (const column of [1, 20, 100, 200]) {
+      for (const row of [1, 25, 50]) {
+        expect(press((column - 0.5) * cellWidth, (row - 0.5) * cellHeight)).toBe(
+          `\x1b[<0;${column};${row}M`,
+        );
+      }
+    }
+    // A program that asks for pixels gets the pixels.
+    core.write("\x1b[?1016h");
+    expect(press(700, 400)).toBe("\x1b[<0;700;400M");
+  } finally {
+    core.dispose();
+  }
 });

@@ -6,14 +6,12 @@ import {
   COMPOSER_DRAFT_STORAGE_KEY,
 } from "../composerDraftStore";
 import { usePendingUserInputDraftStore } from "../pendingUserInputDraftStore";
-import { PROMPT_STASH_STORAGE_KEY, reloadPromptStash } from "../promptStashStore";
 
 function onStorage(event: StorageEvent): void {
   if (event.key === null || event.storageArea !== window.localStorage) return;
   if (event.key.startsWith(`${COMPOSER_DRAFT_STORAGE_KEY}:`))
     // What is saved now, not what the notice carries: this window may have saved since.
     applyComposerDraftFromOtherWindow(event.key, window.localStorage.getItem(event.key));
-  else if (event.key === PROMPT_STASH_STORAGE_KEY) reloadPromptStash();
   else
     for (const store of [
       useRecoveredQueuedEdits,

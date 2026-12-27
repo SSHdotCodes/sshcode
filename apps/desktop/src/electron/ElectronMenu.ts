@@ -167,11 +167,13 @@ export const make = Effect.gen(function* () {
         hasInsertedDestructiveSeparator = true;
       }
 
+      const label =
+        item.sublabel !== undefined && platform !== "darwin"
+          ? `${item.label} · ${item.sublabel}`
+          : item.label;
       const itemOption: Electron.MenuItemConstructorOptions = {
-        label:
-          item.sublabel !== undefined && platform !== "darwin"
-            ? `${item.label} · ${item.sublabel}`
-            : item.label,
+        // A single & marks a shortcut letter and is not shown.
+        label: label.replaceAll("&", "&&"),
         ...(item.sublabel !== undefined && platform === "darwin"
           ? { sublabel: item.sublabel }
           : {}),

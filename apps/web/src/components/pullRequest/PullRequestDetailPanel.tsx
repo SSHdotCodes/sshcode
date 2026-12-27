@@ -1,5 +1,6 @@
+import { useRouter } from "@tanstack/react-router";
 import { usePrivateComputers } from "~/hooks/usePrivacyMode";
-import { lazyChunk } from "~/lib/lazyWithPreload";
+import { lazyWithPreload } from "~/lib/lazyWithPreload";
 import { parseChangeRequestUrl } from "@t3tools/shared/changeRequestUrl";
 import { useAtomValue } from "@effect/atom-react";
 import { usePullRequestStack } from "~/state/usePullRequestStack";
@@ -51,7 +52,6 @@ import {
   TriangleAlertIcon,
 } from "lucide-react";
 import {
-  Suspense,
   type MouseEvent as ReactMouseEvent,
   useCallback,
   useEffect,
@@ -211,6 +211,7 @@ import { PullRequestGuideTab } from "./PullRequestGuideTab";
 import { guideRunKey, useGuideRunStore } from "./guide/guideRunStore";
 import { useReviewGuideWriter } from "./guide/useReviewGuideWriter";
 import { useInlineActionConfirm } from "./useInlineActionConfirm";
+import { playShowIfOn } from "../fun/shows";
 
 type DetailTab = "summary" | "guide" | "timeline" | "code";
 
@@ -231,8 +232,10 @@ const TABS: ReadonlyArray<{ value: DetailTab; label: string }> = [
 
 // The diff viewer pulls in its worker pool, so load it only when the reader approaches Code.
 // Start the download on tab hover or focus, before the click, without loading it for every PR.
-const loadCodeTab = () => import("./PullRequestCodeTab");
-const PullRequestCodeTab = lazyChunk(loadCodeTab);
+const PullRequestCodeTab = lazyWithPreload(
+  () => import("./PullRequestCodeTab").then((module) => module.default),
+  () => <DiffPanelLoadingState label="Loading pull request diff…" />,
+);
 
 /**
  * What the last hand-off wrote into each draft, kept outside React because the panel that wrote it
@@ -526,7 +529,7 @@ export function PullRequestDetailPanel({
   const openFileInCode = (path: string) => {
     selectCodeCommit(null);
     setCodeRevealRequest((previous) => ({ path, nonce: (previous?.nonce ?? 0) + 1 }));
-    void loadCodeTab();
+    PullRequestCodeTab.preload();
     setTab("code");
   };
   // A guide notice asks for its pull request's Guide tab once the page has opened it.
@@ -977,6 +980,7 @@ export function PullRequestDetailPanel({
     dropPullRequestEdit(titleEditKey);
   };
   const [titleSaving, setTitleSaving] = useState(false);
+  const router = useRouter();
   const newThread = useNewThreadHandler();
   const environments = usePrivateComputers(useEnvironments().environments);
   const unavailableGitHubUrl = useMemo(() => {
@@ -1099,7 +1103,10 @@ export function PullRequestDetailPanel({
     }
     // A merge queue only took it in line, so the list asks the host instead of calling it merged.
     if (action === "merge" && detail?.mergeQueueEnabled === true) onActed?.();
-    else onActed?.(action, "done");
+    else {
+      if (action === "merge") playShowIfOn("merge-confetti");
+      onActed?.(action, "done");
+    }
     return true;
   };
 
@@ -1399,7 +1406,10 @@ export function PullRequestDetailPanel({
     });
     if (prepared._tag === "Failure") {
       setHandoff(null);
-      toastManager.update(toastId, pullRequestCheckoutFailedToast(prepared));
+      toastManager.update(
+        toastId,
+        pullRequestCheckoutFailedToast(prepared, environmentId, opened.threadId, router),
+      );
       return;
     }
     // The same thread again, now that there is somewhere to point it at. A local checkout has
@@ -2872,7 +2882,7 @@ export function PullRequestDetailPanel({
             value={tab}
             onValueChange={setTab}
             onTabIntent={(item) => {
-              if (item === "code") void loadCodeTab();
+              if (item === "code") PullRequestCodeTab.preload();
             }}
           >
             {tab === "summary" ? (
@@ -3145,25 +3155,23 @@ export function PullRequestDetailPanel({
             ) : null}
             {mountedTabs.has("code") ? (
               <div className={cn("absolute inset-0", tab !== "code" && "invisible")}>
-                <Suspense fallback={<DiffPanelLoadingState label="Loading pull request diff…" />}>
-                  <PullRequestCodeTab
-                    scrollerRef={scrollerRefs.code}
-                    {...(canAsk ? { onAddToAgentSelection: addSelectionToAgent } : {})}
-                    environmentId={environmentId}
-                    reference={reference}
-                    detail={detail}
-                    selectedCommitOid={selectedCodeCommitOid}
-                    onSelectedCommitChange={selectCodeCommit}
-                    onPlaceRestored={onPlaceRestored}
-                    pendingFinding={handoff}
-                    fixFindingLabel={handoffLabels.fixFinding}
-                    {...(canFixFindings ? { onFixFinding: startFixFinding } : {})}
-                    onRefresh={refreshDetail}
-                    onOutdated={refreshFromHost}
-                    refreshToken={codeRefreshToken}
-                    revealRequest={codeRevealRequest}
-                  />
-                </Suspense>
+                <PullRequestCodeTab
+                  scrollerRef={scrollerRefs.code}
+                  {...(canAsk ? { onAddToAgentSelection: addSelectionToAgent } : {})}
+                  environmentId={environmentId}
+                  reference={reference}
+                  detail={detail}
+                  selectedCommitOid={selectedCodeCommitOid}
+                  onSelectedCommitChange={selectCodeCommit}
+                  onPlaceRestored={onPlaceRestored}
+                  pendingFinding={handoff}
+                  fixFindingLabel={handoffLabels.fixFinding}
+                  {...(canFixFindings ? { onFixFinding: startFixFinding } : {})}
+                  onRefresh={refreshDetail}
+                  onOutdated={refreshFromHost}
+                  refreshToken={codeRefreshToken}
+                  revealRequest={codeRevealRequest}
+                />
               </div>
             ) : null}
           </PullRequestMarkdownContext>

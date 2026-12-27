@@ -123,6 +123,47 @@ describe("thread undo notice", () => {
     expect(claim.isCurrent()).toBe(false);
   });
 
+  it("keeps only offline chats for another Undo without repeating the connected computer's work", async () => {
+    const { add, undo, options } = setup();
+    const farUndo = vi.fn(async () => AsyncResult.success(undefined));
+    let offline = true;
+    for (const key of ["other/one", "other/two"]) {
+      showThreadUndoNotice({
+        ...options,
+        claim: ThreadUndo.begin("pin", key),
+        offlineComputer: () => (offline ? "Studio" : null),
+        undo: farUndo,
+      });
+    }
+    showThreadUndoNotice(options);
+    vi.advanceTimersByTime(4_900);
+    await notice().undo();
+    expect(undo).toHaveBeenCalledOnce();
+    expect(farUndo).not.toHaveBeenCalled();
+    expect(add).toHaveBeenCalledOnce();
+    expect(add).toHaveBeenCalledWith(
+      expect.objectContaining({ description: expect.stringContaining("Studio") }),
+    );
+    vi.advanceTimersByTime(1_000);
+    expect(notice().count).toBe(2);
+    ThreadUndo.invalidate("pin", "other/two");
+    offline = false;
+    await notice().undo();
+    expect(farUndo).toHaveBeenCalledOnce();
+    expect(undo).toHaveBeenCalledOnce();
+    expect(undoLatestThreadAction()).toBe(false);
+  });
+
+  it("expires the offline retry five seconds after pressing Undo", async () => {
+    const { options, undo, claim } = setup();
+    showThreadUndoNotice({ ...options, offlineComputer: () => "Studio" });
+    await notice().undo();
+    vi.advanceTimersByTime(5_000);
+    expect(claim.isCurrent()).toBe(false);
+    expect(undoLatestThreadAction()).toBe(false);
+    expect(undo).not.toHaveBeenCalled();
+  });
+
   it("reports a rejected restore promise", async () => {
     const { add, options } = setup();
     showThreadUndoNotice({

@@ -76,6 +76,16 @@ export function groupUndoByChangeKind(
   if (isHistoryTransaction(tr)) return "other";
   const kind = changeKindOf(tr);
   if (kind === null) return previous;
+  // A pair put around selected words writes twice, and typing before it is not part of that.
+  if (
+    kind === "insert" &&
+    tr.steps.length > 1 &&
+    !selection.empty &&
+    tr.getMeta("composition") == null
+  ) {
+    closeHistory(tr);
+    return "other";
+  }
   const composition: number | undefined = tr.getMeta("composition");
   if (previous && typeof previous === "object") {
     // Some input methods leave every interim revision selected. Only the first

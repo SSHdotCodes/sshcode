@@ -63,8 +63,10 @@ function threadHours(thread: DayThread, now: number, start: number): number {
   } else if (active) {
     hours |= 1 << currentHour;
   }
-  // A subagent's start and its lead's messages are the lead's doing, not a run of its own.
-  if (thread.lineage.relationshipToParent !== "subagent") {
+  // A subagent's start and its lead's messages are the lead's doing, not a run of its own. A chat
+  // nobody wrote in, like the one a new computer comes with, is not a chat of the day either.
+  const used = run !== null || thread.latestUserMessageAt !== null;
+  if (thread.lineage.relationshipToParent !== "subagent" && used) {
     for (const moment of [thread.createdAt, thread.latestUserMessageAt]) {
       const hour = hourOf(Date.parse(moment ?? ""));
       if (hour !== null) hours |= 1 << hour;

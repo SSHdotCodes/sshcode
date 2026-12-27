@@ -109,14 +109,17 @@ function openMenu(source: MediaActionSource) {
   };
   const handler = find(MediaActions({ source, children: createElement("img") }));
   if (!handler) throw new Error("Media menu handler missing");
-  handler({
-    defaultPrevented: false,
-    preventDefault() {},
-    stopPropagation() {},
-    currentTarget: { getBoundingClientRect: () => ({ left: 0, bottom: 0 }) },
-    clientX: 1,
-    clientY: 1,
-  });
+  const open = () =>
+    handler({
+      defaultPrevented: false,
+      preventDefault() {},
+      stopPropagation() {},
+      currentTarget: { getBoundingClientRect: () => ({ left: 0, bottom: 0 }) },
+      clientX: 1,
+      clientY: 1,
+    });
+  open();
+  return open;
 }
 
 beforeEach(() => {
@@ -328,6 +331,22 @@ function originalSource(): MediaActionSource {
     },
   };
 }
+
+it("opens the menu again while a picture is still being saved, and after it failed to open", async () => {
+  const failed = new Promise<void>((resolve) => (state.menuFinished = resolve));
+  state.showMenu
+    .mockImplementationOnce(() => {
+      throw new Error("no menu");
+    })
+    .mockResolvedValue("save");
+  state.download.mockReturnValue(new Promise(() => {}));
+  const open = openMenu({ kind: "image", name: "a.png", src: "https://host.test/a.png" });
+  await failed;
+  for (const saves of [1, 2]) {
+    open();
+    await vi.waitFor(() => expect(state.download).toHaveBeenCalledTimes(saves));
+  }
+});
 
 it("saves the original sidecar instead of the sent copy", async () => {
   state.mint.mockImplementation(

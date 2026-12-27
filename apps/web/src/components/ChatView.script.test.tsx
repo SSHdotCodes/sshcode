@@ -6,12 +6,18 @@ import {
   RouterContextProvider,
 } from "@tanstack/react-router";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { DEFAULT_SERVER_SETTINGS, type ProjectScript } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  RunId,
+  type ProjectScript,
+} from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
+import { selectThreadDiffPanelSelection, useDiffPanelStore } from "../diffPanelStore";
 import { reconcilePreviewServerSessions } from "../previewStateStore";
 import { useRightPanelStore } from "../rightPanelStore";
 import { AppAtomRegistryProvider } from "../rpc/atomRegistry";
@@ -34,7 +40,10 @@ const project = {
 const state = vi.hoisted(() => ({
   sent: [] as Array<{ readonly terminalId?: string; readonly data?: string }>,
   sessions: [] as ReadonlyArray<unknown>,
-  panel: null as unknown as { readonly onRunProjectScript: (script: ProjectScript) => void },
+  panel: null as unknown as {
+    readonly onRunProjectScript: (script: ProjectScript) => void;
+    readonly onOpenChanges: () => void;
+  },
   tabs: null as unknown as Pick<
     ComponentProps<typeof RightPanelTabs>,
     "onCloseOtherSurfaces" | "onCloseSurfacesToRight" | "onCloseAllSurfaces"
@@ -118,6 +127,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   useRightPanelStore.setState({ byThreadKey: {} });
+  useDiffPanelStore.setState({ byThreadKey: {}, branchBaseRefByThreadKey: {} });
   useTerminalUiStateStore.setState({ terminalUiStateByThreadKey: {} });
   state.config = null;
   state.environments = null;
@@ -224,6 +234,24 @@ it("Close others asks nothing when no terminal goes", async () => {
   );
   expect(state.confirm).not.toHaveBeenCalled();
   expect(openTabs()).toEqual(["terminal:term-1"]);
+});
+
+it("Changes returns from a single turn to this checkout's comparison", async () => {
+  const other = scopeThreadRef(EnvironmentId.make("other"), thread.id);
+  const diffs = useDiffPanelStore.getState();
+  diffs.selectLatestTurn(other);
+  diffs.selectBranchBaseRef(threadRef, "base");
+  diffs.selectTurn(threadRef, RunId.make("earlier"), "orchard.txt");
+  useRightPanelStore.getState().open(threadRef, "diff");
+  await show();
+  await act(async () => state.panel.onOpenChanges());
+  expect(openTabs()).toEqual(["diff"]);
+  const { byThreadKey } = useDiffPanelStore.getState();
+  expect(selectThreadDiffPanelSelection(byThreadKey, threadRef)).toEqual({
+    kind: "branch",
+    baseRef: "base",
+  });
+  expect(selectThreadDiffPanelSelection(byThreadKey, other)).toEqual({ kind: "latest" });
 });
 
 it("keeps the saved browser tabs until the computer's settings say who has them", async () => {

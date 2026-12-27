@@ -74,8 +74,8 @@ async function untilPageAnswers(answers: () => Promise<boolean>): Promise<void> 
 let pendingSpeculativePreloads = 0;
 const speculativePreloadErrors = new WeakSet<object>();
 const requiredChunkLoadErrors = new WeakSet<object>();
-/** Failed loads that are tried again until they arrive, so an outage needs no reload for them. */
-const retriedChunkLoadErrors = new WeakSet<object>();
+/** Both handlers must agree about the outage, even if the server returns between them. */
+const pageChecks = new WeakMap<object, Promise<boolean>>();
 
 /**
  * Warms a lazy chunk on hover/focus without triggering a full-page reload if
@@ -118,8 +118,9 @@ export async function trackRequiredChunkLoad<T>(
       if (!isObject(error)) throw error;
       requiredChunkLoadErrors.add(error);
       if (!chunkLoadState.rendered) throw error;
-      retriedChunkLoadErrors.add(error);
-      if (await answers()) throw error;
+      const check = answers();
+      pageChecks.set(error, check);
+      if (await check) throw error;
       await untilPageAnswers(answers);
     }
   }
@@ -149,9 +150,10 @@ export function handleChunkLoadErrors(answers: () => Promise<boolean> = pageAnsw
     const tagged = isObject(error);
     if (tagged && speculativePreloadErrors.has(error) && !requiredChunkLoadErrors.has(error))
       return;
-    chunkLoadState.chunkLoadFailed = true;
     // A load that is tried again comes back here if its chunk is really gone.
-    if (tagged && retriedChunkLoadErrors.has(error) && !(await answers())) return;
+    const check = tagged ? pageChecks.get(error) : undefined;
+    if (check && !(await check)) return;
+    chunkLoadState.chunkLoadFailed = true;
     if (waiting) return;
     waiting = true;
     await untilPageAnswers(answers);

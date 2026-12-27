@@ -1,3 +1,6 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as FileSystem from "effect/FileSystem";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeDns from "node:dns";
 import { vi } from "vite-plus/test";
 import { InternetReach, ProviderReach } from "../provider/internetReach.ts";
@@ -68,6 +71,7 @@ import { waitsForInternet } from "./DelegatedTaskProgress.ts";
 import {
   makeReachesProvider,
   nextAutomaticProviderRetry,
+  providerHost,
   retryAfterProviderFailure,
 } from "./ProviderRetry.ts";
 import { providerRetryCommand, sweep, uncertainRequest } from "./ProviderRetryWorker.ts";
@@ -2091,6 +2095,7 @@ it.effect.each([
 it.effect.each([
   ["other", "stream disconnected before completion: stream closed before response.completed"],
   ["other", "stream disconnected before completion: idle timeout waiting for SSE"],
+  ["responseStreamDisconnected", "stream disconnected before completion: Transport error: timeout"],
   ["-32603", "Internal error: Model stream ended without a finish reason."],
   [
     "-32603",
@@ -2212,7 +2217,7 @@ it.effect("caps network backoff at ten minutes and keeps the original deadline",
   }),
 );
 
-it.effect.each(["stop", "expires"] as const)("offline retry %s", (action) =>
+it.effect.each(["stop", "resume"] as const)("offline retry %s", (action) =>
   Effect.gen(function* () {
     const { threadId, error } = yield* seedFailedRun(action + "-network", false, networkFailure);
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -2227,12 +2232,19 @@ it.effect.each(["stop", "expires"] as const)("offline retry %s", (action) =>
       });
     }
     yield* TestClock.adjust("2 hours");
-    yield* sweep(() => Effect.die("an expired or cancelled retry must not probe"));
+    yield* sweep(() =>
+      action === "stop" ? Effect.die("a cancelled retry must not probe") : Effect.succeed(false),
+    );
     const projection = yield* orchestrator.getThreadProjection(threadId);
     assert.lengthOf(projection.runs, 1);
     assert.equal(
       projection.runs[0]?.automaticProviderRetry?.status,
-      action === "stop" ? "cancelled" : "exhausted",
+      action === "stop" ? "cancelled" : "scheduled",
+    );
+    yield* sweep(() => Effect.succeed(true));
+    assert.lengthOf(
+      (yield* orchestrator.getThreadProjection(threadId)).runs,
+      action === "stop" ? 1 : 2,
     );
   }).pipe(Effect.provide(layerTest)),
 );
@@ -2313,6 +2325,34 @@ it.effect("a six-hour outage across restart costs no retries and two sweeps resu
     assert.equal(after.runs[1]?.providerThreadId, source.providerThreadId);
     assert.lengthOf(after.messages, 2);
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a stream cut by a provider-only outage waits even after the last ordinary retry", () =>
+  Effect.gen(function* () {
+    const failure = makeProviderFailure({
+      class: "provider_error",
+      message: "stream closed before response.completed",
+      retryable: false,
+    });
+    const now = yield* DateTime.now;
+    const retry = (online: boolean) =>
+      Effect.gen(function* () {
+        return yield* retryAfterProviderFailure(
+          failure,
+          { attempt: 5, status: "started", scheduledAt: null },
+          now,
+          (yield* makeReachesProvider)("claudeAgent_2"),
+          true,
+        );
+      }).pipe(
+        Effect.provideService(InternetReach, Effect.succeed(true)),
+        Effect.provideService(ProviderReach, () => Effect.succeed(online)),
+      );
+    assert.equal((yield* retry(true))?.status, "exhausted");
+    const waiting = yield* retry(false);
+    assert.equal(waiting?.status, "scheduled");
+    assert.isDefined(waiting?.networkDeadline);
+  }),
 );
 
 it.effect("a network that lets only the chat's own provider through does not hold it back", () =>
@@ -2825,9 +2865,9 @@ it.effect("a long outage ends in stages, with another drop on resume", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("a provider that stays unreachable with the internet up still has a deadline", () =>
+it.effect("waits for the provider beyond two hours even when the internet is up", () =>
   Effect.gen(function* () {
-    const { threadId } = yield* seedFailedRun("provider-offline", false, networkFailure);
+    const { threadId, source } = yield* seedFailedRun("provider-offline", false, networkFailure);
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const check = sweep(() => Effect.succeed(false)).pipe(
       Effect.provideService(InternetReach, Effect.succeed(true)),
@@ -2837,7 +2877,18 @@ it.effect("a provider that stays unreachable with the internet up still has a de
     yield* TestClock.adjust("2 hours");
     yield* check;
     const projection = yield* orchestrator.getThreadProjection(threadId);
-    assert.equal(projection.runs[0]?.automaticProviderRetry?.status, "exhausted");
+    assert.lengthOf(projection.runs, 1);
+    assert.deepEqual(projection.runs[0]?.automaticProviderRetry, source.automaticProviderRetry);
+    yield* TestClock.adjust("4 hours");
+    yield* check;
+    const online = sweep(() => Effect.succeed(true)).pipe(
+      Effect.provideService(InternetReach, Effect.succeed(true)),
+    );
+    yield* Effect.all([online, online], { concurrency: 2 });
+    const resumed = yield* orchestrator.getThreadProjection(threadId);
+    assert.lengthOf(resumed.runs, 2);
+    assert.equal(resumed.runs[1]?.providerRetryContinuationOfRunId, source.id);
+    assert.equal(resumed.runs[1]?.automaticProviderRetry?.attempt, 1);
   }).pipe(Effect.provide(layerTest)),
 );
 
@@ -3362,4 +3413,278 @@ it.effect("deleting a chat releases its declined restart even if recovery calls 
       writes.mockRestore();
     }
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "a scheduled prompt starts right away when a limited chat is settled before arming",
+  () => {
+    const autoResumeSettings = ServerSettings.layerTest({
+      autoResumeLimitedThreads: true,
+    }).pipe(Layer.orDie);
+    const autoResumeLayer = ThreadManagement.layer.pipe(
+      Layer.provideMerge(
+        Layer.mergeAll(
+          database,
+          ProjectionStore.layer.pipe(Layer.provide(database)),
+          EffectOutbox.layer.pipe(Layer.provide(database)),
+          ProviderReplayHarness.layerWithRegistry(
+            { name: "automatic-provider-retry-auto-resume" },
+            ProviderAdapterRegistry.layerFromAdapters([adapter]),
+            {
+              databaseLayer: database,
+              runEffectWorker: false,
+              runContinuationWorker: false,
+              serverSettingsLayer: autoResumeSettings,
+            },
+          ),
+        ),
+      ),
+      Layer.provideMerge(autoResumeSettings),
+      Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(database))),
+    );
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const resetAt = DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 1 }));
+      const { threadId } = yield* seedFailedRun(
+        "settled-limit-schedule",
+        false,
+        makeProviderFailure({ class: "usage_limit", message: "Out of usage.", resetAt }),
+      );
+      yield* orchestrator.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make("settle-limited-chat"),
+        threadId,
+      });
+      const settledShell = (yield* orchestrator.getThreadShell(threadId))!;
+      assert.isNull(
+        limitRecoveryCommand(settledShell, true, DateTime.toEpochMillis(yield* DateTime.now)),
+      );
+      const messageId = MessageId.make("scheduled:settled-limit");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("scheduled:settled-limit"),
+        threadId,
+        messageId,
+        text: "Check nightly build.",
+        attachments: [],
+        scheduledTaskId: ScheduledTaskId.make("nightly-build"),
+        deliveryIntent: "auto",
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const { runs } = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(runs.find((run) => run.userMessageId === messageId)?.status, "starting");
+    }).pipe(Effect.provide(autoResumeLayer));
+  },
+);
+
+it.effect("retry follows the selected Codex gateway across a configuration change", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const home = yield* fs.makeTempDirectoryScoped();
+    const { threadId } = yield* seedFailedRun("custom-provider", false, networkFailure);
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const probed: string[] = [];
+    const probe = (target: string) =>
+      Effect.sync(() => {
+        probed.push(target);
+        return target === "https://online.example:8443";
+      });
+    const config = (provider: string) =>
+      fs.writeFileString(
+        `${home}/config.toml`,
+        `model_provider = "${provider}"
+[model_providers.offline]
+base_url = "https://offline.example/v1"
+[model_providers.online]
+base_url = "https://online.example:8443/api/v1?example=1"
+`,
+      );
+    const environment = Effect.provideService(HostProcess.Environment, { CODEX_HOME: home });
+    const reaches = yield* makeReachesProvider.pipe(
+      Effect.provideService(InternetReach, Effect.succeed(true)),
+      Effect.provideService(ProviderReach, probe),
+      environment,
+    );
+    yield* config("offline");
+    assert.isFalse(yield* reaches(instanceId)!);
+    yield* TestClock.adjust("5 seconds");
+    yield* sweep(probe).pipe(environment);
+    assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 1);
+    yield* config("online");
+    yield* sweep(probe).pipe(environment);
+    assert.deepEqual(probed, ["offline.example", "offline.example", "https://online.example:8443"]);
+    assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 2);
+  }).pipe(Effect.scoped, Effect.provide(Layer.merge(layerTest, NodeServices.layer))),
+);
+
+it.effect(
+  "Codex retry reads the instance home and honors the active profile and launch override",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const probes: string[] = [];
+      const reaches = yield* makeReachesProvider.pipe(
+        Effect.provideService(InternetReach, Effect.succeed(true)),
+        Effect.provideService(ProviderReach, (target) =>
+          Effect.sync(() => probes.push(target) > 0),
+        ),
+        Effect.provideService(HostProcess.Environment, {}),
+        Effect.provide(
+          ServerSettings.layerTest({
+            providerInstances: {
+              [instanceId]: { driver, config: { homePath: home } },
+              [ProviderInstanceId.make("codex_alt")]: {
+                driver,
+                config: {
+                  homePath: home,
+                  launchArgs: `-c model_provider=other --config 'model_providers.other.base_url="https://override.example/v1"'`,
+                },
+              },
+            },
+          }).pipe(Layer.orDie),
+        ),
+      );
+      const file = `${home}/config.toml`;
+      yield* fs.writeFileString(
+        file,
+        `model_provider = "other"
+profile = "chosen"
+[profiles.chosen]
+model_provider = "test"
+[model_providers.test]
+base_url = "https://profile.example/v1"
+[model_providers.other]
+base_url = "https://unused.example/v1"`,
+      );
+      yield* reaches(instanceId)!;
+      yield* reaches("codex_alt")!;
+      yield* fs.writeFileString(file, "incomplete = [");
+      yield* reaches(instanceId)!;
+      assert.deepEqual(probes, ["profile.example", "override.example", providerHost(instanceId)]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("a gateway on a custom port retries through the computer proxy", () =>
+  Effect.gen(function* () {
+    const { threadId } = yield* seedFailedRun("gateway-proxy", false, networkFailure);
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const probed: string[] = [];
+    const probe = (target: string) =>
+      Effect.sync(() => {
+        probed.push(target);
+        return target === "http://proxy.example:3128";
+      });
+    const reaches = yield* makeReachesProvider.pipe(
+      Effect.provideService(InternetReach, Effect.succeed(true)),
+      Effect.provideService(ProviderReach, probe),
+    );
+    const online = yield* reaches(instanceId)!;
+    yield* TestClock.adjust("5 seconds");
+    yield* sweep(probe);
+    assert.deepEqual(probed, ["http://proxy.example:3128", "http://proxy.example:3128"]);
+    assert.isTrue(online);
+    assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 2);
+  }).pipe(
+    Effect.provide(layerTest),
+    Effect.provideService(HostProcess.Environment, {
+      OPENAI_BASE_URL: "https://gateway.example:8443/v1",
+      HTTPS_PROXY: "http://proxy.example:3128",
+    }),
+  ),
+);
+
+it.effect("a gateway excluded from the computer proxy is still probed directly", () =>
+  Effect.gen(function* () {
+    const reaches = yield* makeReachesProvider;
+    assert.isTrue(yield* reaches("claudeAgent")!);
+  }).pipe(
+    Effect.provideService(InternetReach, Effect.succeed(true)),
+    Effect.provideService(ProviderReach, (target) =>
+      Effect.succeed(target === "https://gateway.example:8443"),
+    ),
+    Effect.provideService(HostProcess.Environment, {
+      ANTHROPIC_BASE_URL: "https://gateway.example:8443/v1",
+      HTTPS_PROXY: "http://proxy.example:3128",
+      NO_PROXY: "internal.test, .example:8443",
+    }),
+  ),
+);
+
+it.effect(
+  "a custom gateway or instance proxy probes its own host instead of the default vendor host",
+  () =>
+    Effect.gen(function* () {
+      const probed: Array<string> = [];
+      const reaches = yield* makeReachesProvider.pipe(
+        Effect.provideService(InternetReach, Effect.succeed(true)),
+        Effect.provideService(ProviderReach, (host) =>
+          Effect.sync(() => {
+            probed.push(host);
+            return host !== "api.anthropic.com" && host !== "chatgpt.com";
+          }),
+        ),
+        Effect.provide(
+          ServerSettings.layerTest({
+            providerInstances: {
+              [ProviderInstanceId.make("claudeAgent_gateway")]: {
+                driver: ProviderDriverKind.make("claudeAgent"),
+                enabled: true,
+                environment: [{ name: "ANTHROPIC_BASE_URL", value: "https://gateway.example/api" }],
+              },
+              [ProviderInstanceId.make("claudeAgent_local")]: {
+                driver: ProviderDriverKind.make("claudeAgent"),
+                enabled: true,
+                environment: [{ name: "ANTHROPIC_BASE_URL", value: "http://127.0.0.1:4000" }],
+              },
+              [ProviderInstanceId.make("codex_proxy")]: {
+                driver: ProviderDriverKind.make("codex"),
+                enabled: true,
+                environment: [{ name: "HTTPS_PROXY", value: "http://proxy.example:3128" }],
+              },
+            },
+          }).pipe(Layer.orDie),
+        ),
+      );
+
+      assert.isTrue(yield* reaches("claudeAgent_gateway")!);
+      assert.isTrue(yield* reaches("claudeAgent_local")!);
+      assert.isTrue(yield* reaches("codex_proxy")!);
+      assert.deepEqual(probed, ["gateway.example", "http://proxy.example:3128"]);
+    }),
+);
+
+it.effect(
+  "a cut answer still runs its five ordinary retries when general internet is up and only the guessed vendor host is blocked",
+  () =>
+    Effect.gen(function* () {
+      const cutOff = makeProviderFailure({
+        class: "provider_error",
+        message: "stream closed before response.completed",
+        retryable: true,
+      });
+      const now = yield* DateTime.now;
+      const reaches = (yield* makeReachesProvider)("codex_work");
+      // First retry runs normally (no networkDeadline) even if chatgpt.com is blocked by a VPN.
+      const first = yield* retryAfterProviderFailure(cutOff, undefined, now, reaches, false);
+      assert.equal(first?.status, "scheduled");
+      assert.equal(first?.attempt, 1);
+      assert.isUndefined(first?.networkDeadline);
+
+      // Once all five ordinary retries are spent and the host is still unreachable, wait for it.
+      const afterLast = yield* retryAfterProviderFailure(
+        cutOff,
+        { attempt: 5, status: "started", scheduledAt: null },
+        now,
+        reaches,
+        true,
+      );
+      assert.equal(afterLast?.status, "scheduled");
+      assert.isDefined(afterLast?.networkDeadline);
+    }).pipe(
+      Effect.provideService(InternetReach, Effect.succeed(true)),
+      Effect.provideService(ProviderReach, () => Effect.succeed(false)),
+    ),
 );

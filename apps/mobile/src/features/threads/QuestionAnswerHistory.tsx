@@ -4,6 +4,7 @@ import type {
   UserInputAttachments,
 } from "@t3tools/contracts";
 import { Image } from "expo-image";
+import type { ReactNode } from "react";
 import { Linking, Pressable, View } from "react-native";
 import { getQuestionAnswerText } from "@t3tools/client-runtime/work-log/user-input";
 import { AppText as Text } from "../../components/AppText";
@@ -43,6 +44,7 @@ function AnswerFile(props: {
 export function QuestionAnswerHistory(props: {
   environmentId: EnvironmentId;
   answer: UserInputAttachmentAnswerPayload;
+  renderText?: (text: string) => ReactNode;
 }) {
   return (
     <View className="gap-2">
@@ -52,31 +54,39 @@ export function QuestionAnswerHistory(props: {
           ...Object.keys(props.answer.answers),
           ...Object.keys(props.answer.attachmentsByQuestionId),
         ]),
-      ].map((questionId) => (
-        <View key={questionId} className="gap-1">
-          {props.answer.questionTextById?.[questionId] ? (
-            <Text className="text-sm text-foreground-muted">
-              {props.answer.questionTextById[questionId]}
-            </Text>
-          ) : null}
-          {getQuestionAnswerText(props.answer.answers[questionId]) ? (
-            <Text className="ml-3 text-sm text-foreground-muted">
-              {getQuestionAnswerText(props.answer.answers[questionId])}
-            </Text>
-          ) : null}
-          <PickedImageThumbnails
-            environmentId={props.environmentId}
-            images={props.answer.pickedImagesByQuestionId?.[questionId] ?? []}
-          />
-          {(props.answer.attachmentsByQuestionId[questionId] ?? []).map((attachment) => (
-            <AnswerFile
-              key={attachment.id}
+      ].map((questionId) => {
+        const questionText = props.answer.questionTextById?.[questionId];
+        const answerText = getQuestionAnswerText(props.answer.answers[questionId]);
+        return (
+          <View key={questionId} className="gap-1">
+            {questionText ? (
+              props.renderText ? (
+                props.renderText(questionText)
+              ) : (
+                <Text className="text-sm text-foreground-muted">{questionText}</Text>
+              )
+            ) : null}
+            {answerText ? (
+              props.renderText ? (
+                <View className="ml-3">{props.renderText(answerText)}</View>
+              ) : (
+                <Text className="ml-3 text-sm text-foreground-muted">{answerText}</Text>
+              )
+            ) : null}
+            <PickedImageThumbnails
               environmentId={props.environmentId}
-              attachment={attachment}
+              images={props.answer.pickedImagesByQuestionId?.[questionId] ?? []}
             />
-          ))}
-        </View>
-      ))}
+            {(props.answer.attachmentsByQuestionId[questionId] ?? []).map((attachment) => (
+              <AnswerFile
+                key={attachment.id}
+                environmentId={props.environmentId}
+                attachment={attachment}
+              />
+            ))}
+          </View>
+        );
+      })}
     </View>
   );
 }

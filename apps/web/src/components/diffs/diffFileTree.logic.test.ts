@@ -27,8 +27,8 @@ describe("diffFileTreeEntries", () => {
     ).toEqual([
       { path: "a/src/a.ts", status: "added" },
       { path: "src/b.ts", status: "deleted" },
-      { path: "src/c.ts", status: "renamed" },
-      { path: "src/d.ts", status: "renamed" },
+      { path: "src/c.ts", previousPath: "src/old-c.ts", status: "renamed" },
+      { path: "src/d.ts", previousPath: "src/old-d.ts", status: "renamed" },
       { path: "README.md", status: "modified" },
     ]);
   });

@@ -61,13 +61,5 @@ export function ThreadFindProvider({
 export function ThreadFind({ onClose }: { onClose: () => void }) {
   const bar = use(ThreadFindBarContext);
   if (!bar) return null;
-  return (
-    <ThreadFindBar
-      {...bar}
-      onClose={() => {
-        bar.onClose();
-        onClose();
-      }}
-    />
-  );
+  return <ThreadFindBar {...bar} onFocusFallback={onClose} />;
 }

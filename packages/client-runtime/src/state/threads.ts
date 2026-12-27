@@ -54,6 +54,7 @@ import {
   isActiveHistoryRequestCursor,
   keepOlderHistory,
   mergeOlderHistoryIntoProjection,
+  prependDisjointHistoryPages,
   type ThreadHistoryMeta,
 } from "./threadHistoryMerge.ts";
 import * as ThreadSnapshotLoader from "./threadSnapshotHttp.ts";
@@ -493,6 +494,9 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     // state when only the projection changes. Bounded installs pass history so
     // projection + cursor persist together in one enqueue.
     const next = yield* SubscriptionRef.updateAndGet(state, (previous) => {
+      // Even an overlapping snapshot starts a new timeline. Its older rows and
+      // cursor may survive, but a request on the old connection cannot.
+      missedByPage = undefined;
       const history =
         options?.history !== undefined
           ? options.history
@@ -529,17 +533,12 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     }
   });
 
-  const patchHistoryMeta = (patch: (history: ThreadHistoryMeta) => ThreadHistoryMeta) =>
-    SubscriptionRef.update(state, (current) => ({
-      ...current,
-      history: patch(current.history),
-    }));
-
   // A server sends the delete event only for two days. Later it answers with the
   // whole chat, whose `deletedAt` says the same.
   const setDeleted = Effect.fn("EnvironmentThreadState.setDeleted")(function* (
     cause: "event" | "miss",
   ) {
+    missedByPage = undefined;
     // A delete event outranks an earlier miss; a miss never undoes a delete event.
     deletedByMiss =
       cause === "miss" &&
@@ -573,8 +572,8 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   >;
   // Updates left out because their rows are above the loaded part, kept while a page of those
   // rows is on its way: it can have been read before them.
+  // A new map identifies each load even when a reconnect keeps the same cursor.
   let missedByPage: Map<string, EventItem> | undefined;
-  let pagesLoading = 0;
   const mergePage = (
     current: OrchestrationV2ThreadProjection,
     history: ThreadHistoryMeta,
@@ -809,7 +808,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       yield* setThread(
         kept?.projection ?? projection,
         kept
-          ? { history: kept.history }
+          ? { history: { ...kept.history, loading: false } }
           : hasProgressiveHistory
             ? {
                 history: {
@@ -883,129 +882,194 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     }
 
     // Capture the cursor that initiated this request. Completions/failures must
-    // no-op if a socket or new bounded snapshot replaced progressive meta mid-flight.
-    const requestCursor = current.history.historyCursor;
-    missedByPage ??= new Map();
-    pagesLoading += 1;
-    yield* patchHistoryMeta((history) =>
-      isActiveHistoryRequestCursor(requestCursor, history)
-        ? { ...history, loading: true, error: null }
-        : history,
-    );
+    // no-op if a socket or new bounded snapshot replaced progressive meta mid-flight,
+    // even when a reconnect snapshot carries the same cursor.
+    let requestCursor = current.history.historyCursor;
+    const updates = new Map<string, EventItem>();
+    const started = yield* SubscriptionRef.modify(state, (latest) => {
+      if (
+        latest.status === "deleted" ||
+        Option.isNone(latest.data) ||
+        latest.history.loading ||
+        !isActiveHistoryRequestCursor(requestCursor, latest.history)
+      ) {
+        return [false, latest] as const;
+      }
+      missedByPage = updates;
+      return [
+        true,
+        { ...latest, history: { ...latest.history, loading: true, error: null } },
+      ] as const;
+    });
+    if (!started) {
+      return { _tag: "noop" } satisfies ThreadHistoryController.ThreadHistoryLoadEarlierResult;
+    }
+    const isActiveLoad = (history: ThreadHistoryMeta) =>
+      missedByPage === updates && isActiveHistoryRequestCursor(requestCursor, history);
 
-    const failLoad = (message: string, unavailableEntryId?: string) =>
-      SubscriptionRef.modify(
-        state,
-        (
-          latest,
-        ): readonly [
-          ThreadHistoryController.ThreadHistoryLoadEarlierResult,
-          EnvironmentThreadState,
-        ] =>
-          isActiveHistoryRequestCursor(requestCursor, latest.history)
-            ? [
-                { _tag: "error", message },
-                {
-                  ...latest,
-                  history:
-                    unavailableEntryId === undefined
-                      ? { ...latest.history, loading: false, error: message }
-                      : { ...latest.history, loading: false, error: null, unavailableEntryId },
-                },
-              ]
-            : [{ _tag: "noop" }, latest],
+    // A distant result can be hundreds of pages away. Keep each read bounded,
+    // but publish a few consecutive pages together so the list needn't rebuild
+    // every row between the reader and the result after each request.
+    const pages: OrchestrationV2ThreadHistoryPage[] = [];
+    const publish = (
+      preview?: OrchestrationV2ThreadHistoryPage,
+      failure?: { message: string; unavailableEntryId?: string },
+    ) =>
+      applyLock.withPermits(1)(
+        SubscriptionRef.modify(
+          state,
+          (
+            latest,
+          ): readonly [
+            ThreadHistoryController.ThreadHistoryLoadEarlierResult,
+            EnvironmentThreadState,
+          ] => {
+            if (!isActiveLoad(latest.history)) return [{ _tag: "noop" }, latest];
+            if (Option.isNone(latest.data) || latest.status === "deleted") {
+              missedByPage = undefined;
+              return [{ _tag: "noop" }, { ...latest, history: EMPTY_THREAD_HISTORY_META }];
+            }
+            let data = latest.data.value;
+            let history = latest.history;
+            const combined =
+              pages.length > 1 && !missedByPage?.size
+                ? prependDisjointHistoryPages(data, pages)
+                : null;
+            if (combined) {
+              data = combined;
+              history = applyHistoryPageMeta(history, pages[pages.length - 1]!);
+            } else {
+              for (const page of pages) {
+                data = mergePage(data, history, page);
+                history = applyHistoryPageMeta(history, page);
+              }
+            }
+            if (preview) {
+              data = mergePage(data, history, preview);
+              history = { ...history, expanded: true, loading: true };
+              // Only complete pages advanced the cursor. On failure or interruption
+              // retry the part whose conversation we have just shown.
+              requestCursor = history.historyCursor ?? requestCursor;
+            } else {
+              missedByPage = undefined;
+            }
+            if (failure) {
+              history =
+                failure.unavailableEntryId === undefined
+                  ? { ...history, loading: false, error: failure.message }
+                  : {
+                      ...history,
+                      loading: false,
+                      error: null,
+                      unavailableEntryId: failure.unavailableEntryId,
+                    };
+            }
+            return [
+              failure ? { _tag: "error", message: failure.message } : { _tag: "loaded" },
+              { ...latest, data: Option.some(data), history },
+            ];
+          },
+        ),
       );
 
     const runLoad = Effect.gen(function* () {
-      const preparedOption = yield* SubscriptionRef.get(supervisor.prepared);
-      if (Option.isNone(preparedOption) || Option.isNone(httpClient))
-        return yield* failLoad("Computer is not connected.");
+      if (Option.isNone(httpClient))
+        return yield* publish(undefined, { message: "Computer is not connected." });
 
-      const views =
-        throughEntryId === undefined ? [undefined] : ["conversation" as const, undefined];
-      for (const view of views) {
+      const startedAt = yield* Clock.currentTimeMillis;
+      let cursor = requestCursor;
+      let preview = throughEntryId !== undefined;
+      let previewShown = false;
+      while (true) {
+        if (!isActiveLoad((yield* SubscriptionRef.get(state)).history))
+          return { _tag: "noop" } as const;
+        const preparedOption = yield* SubscriptionRef.get(supervisor.prepared);
+        if (Option.isNone(preparedOption)) {
+          const result = yield* publish(undefined, { message: "Computer is not connected." });
+          if ((pages.length > 0 || previewShown) && result._tag === "error") yield* remember;
+          return result;
+        }
         const pageResult = yield* fetchEnvironmentThreadHistoryPage({
           prepared: preparedOption.value,
           threadId,
-          cursor: requestCursor,
+          cursor,
           throughEntryId,
-          view,
+          view: preview ? "conversation" : undefined,
           signer: dpopSigner,
           remoteAuthorization,
         }).pipe(Effect.provideService(HttpClient.HttpClient, httpClient.value), Effect.result);
         if (Result.isFailure(pageResult)) {
-          if (
+          const missing =
             throughEntryId !== undefined &&
             pageResult.failure._tag === "EnvironmentResourceNotFoundError" &&
-            pageResult.failure.reason === "history_target_not_found"
-          )
-            return yield* failLoad(HISTORY_TARGET_UNAVAILABLE, throughEntryId);
-          return yield* failLoad(formatHistoryError(pageResult.failure));
+            pageResult.failure.reason === "history_target_not_found";
+          const result = yield* publish(
+            undefined,
+            missing
+              ? { message: HISTORY_TARGET_UNAVAILABLE, unavailableEntryId: throughEntryId }
+              : { message: formatHistoryError(pageResult.failure) },
+          );
+          if ((pages.length > 0 || previewShown) && result._tag === "error") yield* remember;
+          return result;
         }
         const page = pageResult.success;
-        const complete = view === undefined;
-        // A conversation-only preview only helps once the page reaches the target;
-        // intermediate pages during a long jump go straight to the complete page.
-        if (
-          !complete &&
-          throughEntryId !== undefined &&
-          !page.items.some(
+        const reached =
+          throughEntryId === undefined ||
+          page.items.some(
             (row) =>
               row.sourceItemId === throughEntryId ||
               row.item.id === throughEntryId ||
               ("messageId" in row.item && row.item.messageId === throughEntryId),
-          )
-        ) {
+          );
+        // Older servers always send a preview first. New ones can include
+        // activity immediately on pages that cannot contain the requested row.
+        if (preview && !page.includesActivity) {
+          preview = false;
+          if (reached) {
+            const result = yield* publish(page);
+            if (result._tag !== "loaded") return result;
+            yield* remember;
+            pages.length = 0;
+            previewShown = true;
+          }
           continue;
         }
-        // Both stages merge against live state under the same lock. Only the
-        // complete page advances the cursor and releases the loading indicator.
-        const result = yield* applyLock.withPermits(1)(
-          SubscriptionRef.modify(
-            state,
-            (
-              latest,
-            ): readonly [
-              ThreadHistoryController.ThreadHistoryLoadEarlierResult,
-              EnvironmentThreadState,
-            ] => {
-              if (!isActiveHistoryRequestCursor(requestCursor, latest.history))
-                return [{ _tag: "noop" }, latest];
-              if (Option.isNone(latest.data) || latest.status === "deleted")
-                return [{ _tag: "noop" }, { ...latest, history: EMPTY_THREAD_HISTORY_META }];
-              return [
-                { _tag: "loaded" },
-                {
-                  ...latest,
-                  data: Option.some(mergePage(latest.data.value, latest.history, page)),
-                  history: complete
-                    ? applyHistoryPageMeta(latest.history, page)
-                    : { ...latest.history, expanded: true },
-                },
-              ];
-            },
-          ),
-        );
-        if (result._tag !== "loaded") return result;
-        if (complete) yield* remember;
+        pages.push(page);
+        if (
+          reached ||
+          previewShown ||
+          !page.hasMoreHistory ||
+          !page.nextCursor ||
+          page.nextCursor === cursor ||
+          pages.length >= 8 ||
+          (yield* Clock.currentTimeMillis) - startedAt >= 400
+        )
+          break;
+        cursor = page.nextCursor;
+        preview = true;
       }
-      return { _tag: "loaded" } satisfies ThreadHistoryController.ThreadHistoryLoadEarlierResult;
+      const result = yield* publish();
+      if (result._tag === "loaded") yield* remember;
+      return result;
     });
 
-    // On Effect interruption only: clear loading when this request cursor is
-    // still active. Never mutate stream status/error from the interrupt path.
+    // On Effect interruption only: clear loading when this load is still active.
+    // Never mutate stream status/error from the interrupt path.
     return yield* runLoad.pipe(
       Effect.onInterrupt(() =>
-        SubscriptionRef.update(state, (latest) => ({
-          ...latest,
-          history: clearActiveHistoryLoading(requestCursor, latest.history),
-        })),
+        SubscriptionRef.update(state, (latest) => {
+          if (missedByPage !== updates) return latest;
+          missedByPage = undefined;
+          return {
+            ...latest,
+            history: clearActiveHistoryLoading(requestCursor, latest.history),
+          };
+        }),
       ),
       Effect.ensuring(
         Effect.sync(() => {
           // A page asked for before the chat was reset can end while a newer one still loads.
-          pagesLoading -= 1;
-          if (pagesLoading === 0) missedByPage = undefined;
+          if (missedByPage === updates) missedByPage = undefined;
         }),
       ),
     );

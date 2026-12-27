@@ -1,6 +1,6 @@
 # Grok
 
-SSHCode uses Grok Build's login and configuration on the environment's machine.
+SSHCode uses Grok Build's login and configuration on the computer running your chat.
 See [provider setup](./install.md#providers) for installation and shared provider settings.
 An empty **GROK_HOME path** uses the instance's `GROK_HOME` environment variable,
 or `~/.grok` when unset. A configured path takes precedence.
@@ -10,7 +10,7 @@ or `~/.grok` when unset. A configured path takes precedence.
 Grok keeps one login per home directory. To use a second account's limits on
 chats you already have:
 
-1. Add a Grok instance in **Settings > Providers**, set **GROK_HOME path** (for
+1. Choose Grok in **Settings → Providers → Add provider**, set **GROK_HOME path** (for
    example `~/.grok-second`) and turn on **Share chats with the main Grok folder**.
    The accounts share chats, skills, plugins and the CLI install. Edit shared
    settings, sandbox rules and folder trust in the main Grok folder. SSHCode
@@ -23,4 +23,4 @@ chats you already have:
 Both instances then have their own account and usage limits. A chat can move
 between them from its model picker and resume the same Grok session. Shared chat
 history is counted once in Usage. When connecting remotely, sign in on the machine
-running the environment.
+running Grok.

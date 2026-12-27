@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import type { Editor } from "@tiptap/core";
+import type { Node } from "@tiptap/pm/model";
 import { act, createRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -75,4 +76,28 @@ it("opts the message box out of browser and password-manager autofill", async ()
   expect(editor.hasAttribute("data-bwignore")).toBe(true);
   expect(editor.getAttribute("data-lpignore")).toBe("true");
   expect(editor.getAttribute("data-form-type")).toBe("other");
+});
+
+it("keeps a chip that was clicked to open it when the person types on", async () => {
+  const source = "look at [photo.jpg](/work/photo.jpg) please";
+  const editor = (await show("chat", source, 0)).editor;
+  let chip: { readonly node: Node; readonly pos: number } | undefined;
+  editor.state.doc.descendants((node, pos) => {
+    if (node.type.name === "composer-mention") chip = { node, pos };
+  });
+  const { node, pos } = chip!;
+
+  const click = new MouseEvent("mouseup", { button: 0 });
+  await act(async () => {
+    const handled = editor.view.someProp("handleClickOn", (handle) =>
+      handle(editor.view, pos, node, pos, click, true),
+    );
+    // Without a handler the editor selects the whole chip, and the next letter replaces it.
+    if (!handled) editor.commands.setNodeSelection(pos);
+    editor.view.dispatch(editor.state.tr.insertText(" now"));
+  });
+
+  expect(editor.state.doc.nodeAt(pos)?.attrs.path).toBe("/work/photo.jpg");
+  expect(editor.state.doc.textContent).toBe("look at  now please");
+  expect(document.activeElement).toBe(editor.view.dom);
 });

@@ -110,8 +110,16 @@ function RedactedAccount(props: { readonly account: string | null }) {
   );
 }
 
+/** A host nobody has set up here asks for nothing, so it gets no warning color. */
+function isUnusedHost(item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem): boolean {
+  return (
+    isProviderDiscoveryItem(item) &&
+    (item.status !== "available" || (!item.executable && item.auth.status === "unauthenticated"))
+  );
+}
+
 function itemStatusDot(item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem): string {
-  if (isVcsNotReady(item)) return "bg-muted-foreground/35";
+  if (isVcsNotReady(item) || isUnusedHost(item)) return "bg-muted-foreground/35";
   if (item.status !== "available") return "bg-warning";
   if (isProviderDiscoveryItem(item) && item.auth.status !== "authenticated") return "bg-warning";
   return "bg-success";
@@ -260,7 +268,7 @@ function DiscoveryItemRow({
     ? item.status === "available" && item.auth.status === "authenticated"
     : item.status === "available" && item.implemented;
   const auth = isProviderDiscoveryItem(item) ? item.auth : null;
-  const authStatus = auth ? authPresentation(auth) : null;
+  const authStatus = auth && !isUnusedHost(item) ? authPresentation(auth) : null;
   const authAccount = auth ? optionLabel(auth.account) : null;
   const [isExpanded, setIsExpanded] = useState(false);
   const hasDetails = children !== undefined;
@@ -293,7 +301,7 @@ function DiscoveryItemRow({
                 <span className="text-xs text-muted-foreground tabular-nums">{version}</span>
               ) : null}
               {isVcsNotReady(item) ? (
-                <Badge variant="warning" size="sm">
+                <Badge variant="secondary" size="sm">
                   Coming soon
                 </Badge>
               ) : null}

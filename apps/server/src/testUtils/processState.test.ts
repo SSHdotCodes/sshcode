@@ -7,10 +7,10 @@ import { expect, it, vi } from "vite-plus/test";
 import { appMonitorThreadIds, publishAppMonitors } from "../monitors/appMonitorCounts.ts";
 import { rememberProcessState } from "./processState.ts";
 
-it("gives the next file the environment, chats and agent instructions this one started with", () => {
+it("gives the next file the environment, chats and agent instructions this one started with", async () => {
   const instructions = orchestrationInstructionsFor("thread");
   const { HOME } = process.env;
-  const restore = rememberProcessState();
+  const restore = await rememberProcessState();
 
   registerRouterActive(() => true);
   publishAppMonitors([
@@ -26,6 +26,7 @@ it("gives the next file the environment, chats and agent instructions this one s
   expect(orchestrationInstructionsFor("thread")).not.toBe(instructions);
 
   restore();
+  await rememberProcessState();
   expect(orchestrationInstructionsFor("thread")).toBe(instructions);
   expect(appMonitorThreadIds()).toEqual([]);
   expect(performance.now()).not.toBe(-1);

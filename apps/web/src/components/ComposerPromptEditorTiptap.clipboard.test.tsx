@@ -5,13 +5,15 @@ import { act, createRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
-import { serializeEditorDoc } from "~/composer-rich-text-doc";
+import { flatToPm, markdownToFlat, serializeEditorDoc } from "~/composer-rich-text-doc";
 import { ComposerPromptEditor, type ComposerPromptEditorHandle } from "./ComposerPromptEditor";
 
 const draft = "**before**\n```ts\nconst a = 1;\n```\nafter";
 let root: Root;
 let container: HTMLDivElement;
 const onPaste = vi.fn();
+// jsdom measures no text. A focused editor scrolls to its caret, on a slow computer after the test.
+Range.prototype.getClientRects = () => Object.assign([], { item: () => null });
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -193,6 +195,59 @@ it("uses plain text instead of rich HTML when clipboard files are declined, and 
   await dispatchMixedPaste(false);
   expect(serializeEditorDoc(editor.state.doc).value).toBe("Name\tScore\nAlice\t42");
   expect(editor.view.dom.querySelector("strong")).toBeNull();
+});
+
+it.each([
+  { place: "after words", draft: "Fix this: ", caret: 10, pasted: "one\ntwo" },
+  { place: "between words", draft: "call(, x)", caret: 5, pasted: "{\n  a: 1,\n}" },
+  { place: "in a middle line", draft: "first\nab\nlast", caret: 7, pasted: "one\n\ntwo" },
+  { place: "with a last empty line", draft: "Fix this: ", caret: 10, pasted: "one\ntwo\n" },
+  { place: "in a list item", draft: "- ab\n- c", caret: 3, pasted: "one\ntwo" },
+  { place: "in an empty list item", draft: "- a\n- ", caret: 6, pasted: "\none\ntwo" },
+])("joins several pasted lines to the line they are put in, $place", async (scenario) => {
+  const editor = await mount(scenario.draft);
+  await act(async () => {
+    const map = serializeEditorDoc(editor.state.doc);
+    const caret = flatToPm(map, markdownToFlat(map, scenario.caret));
+    editor.commands.setTextSelection(caret);
+  });
+  await clipboard(editor.view.dom.querySelector("p")!, "paste", [], scenario.pasted);
+  const before = scenario.draft.slice(0, scenario.caret) + scenario.pasted;
+  expect(serializeEditorDoc(editor.state.doc).value).toBe(
+    before + scenario.draft.slice(scenario.caret),
+  );
+  // The caret stands behind what was pasted.
+  await act(async () => void editor.commands.insertContent("X"));
+  expect(serializeEditorDoc(editor.state.doc).value).toBe(
+    `${before}X${scenario.draft.slice(scenario.caret)}`,
+  );
+});
+
+it("puts a pasted list, code block or heading on lines of its own", async () => {
+  for (const pasted of ["- a\n- b", "```ts\nlet a;\n```", "## Title\ntext"]) {
+    const editor = await mount("Look: ");
+    await act(async () => {
+      editor.commands.setContent({
+        type: "doc",
+        content: [{ type: "paragraph", content: [{ type: "text", text: "Look: " }] }],
+      });
+      editor.commands.setTextSelection(7);
+    });
+    await clipboard(editor.view.dom.querySelector("p")!, "paste", [], pasted);
+    expect(serializeEditorDoc(editor.state.doc).value).toBe(`Look: \n${pasted}`);
+  }
+});
+
+it("joins pasted lines onto the remaining text when replacing a selection from an empty line", async () => {
+  const editor = await mount("\nhello world");
+  await act(async () => {
+    const map = serializeEditorDoc(editor.state.doc);
+    const from = flatToPm(map, markdownToFlat(map, 0));
+    const to = flatToPm(map, markdownToFlat(map, 6));
+    editor.commands.setTextSelection({ from, to });
+  });
+  await clipboard(editor.view.dom.querySelector("p")!, "paste", [], "one\ntwo");
+  expect(serializeEditorDoc(editor.state.doc).value).toBe("one\ntwo world");
 });
 
 it("strips terminal ANSI color codes, BOM, and Unicode line separators on paste", async () => {

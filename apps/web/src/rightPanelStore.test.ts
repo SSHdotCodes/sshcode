@@ -75,6 +75,20 @@ describe("rightPanelStore", () => {
     expect(active()).toBe("browser:app");
   });
 
+  it("keeps the line or the heading that the last link to a file named", () => {
+    const store = useRightPanelStore.getState();
+    const surface = () =>
+      selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, refA);
+    store.openFile(refA, "guide.md", "setup");
+    expect(surface()).toMatchObject({ revealLine: null, revealHeading: "setup" });
+    const { revealRequestId: first } = surface() as { revealRequestId: number };
+    store.openFile(refA, "guide.md", "setup");
+    expect((surface() as { revealRequestId: number }).revealRequestId).toBeGreaterThan(first);
+    store.openFile(refA, "guide.md", 4);
+    expect(surface()).toMatchObject({ revealLine: 4 });
+    expect(surface()).not.toHaveProperty("revealHeading");
+  });
+
   it("records single and bulk tab closes, newest first", () => {
     const store = useRightPanelStore.getState();
     const pr = pullRequestSurface({

@@ -5,7 +5,6 @@ import react, { reactCompilerPreset } from "@vitejs/plugin-react";
 import babel from "@rolldown/plugin-babel";
 import { tanstackRouter } from "@tanstack/router-plugin/vite";
 import compression from "compression";
-import { defineProject, type TestProjectInlineConfiguration } from "vite-plus/test/config";
 import "vite-plus/test/config";
 import { defineConfig, type Connect, type Plugin } from "vite-plus";
 import pkg from "./package.json" with { type: "json" };
@@ -21,9 +20,11 @@ import { moduleCacheKeyPlugin, persistentTestCaches } from "../../scripts/lib/vi
 import { thirdPartyLicensesPlugin } from "../../scripts/lib/third-party-licenses";
 import { stripClerkZxcvbnDictionaryPlugin } from "./vite/stripClerkZxcvbn";
 import { autocorrectOrtAssetsPlugin } from "./vite/autocorrectOrtAssets";
-import { iconChunk } from "./vite/iconChunk";
+import { workerBuild } from "./vite/diffWorkerChunk";
+import { windowChunks } from "./vite/windowChunks";
 import { keepCompilerOutput, sandboxCacheDir } from "./vite/qaSandbox";
 import { tailwindPlugins } from "./vite/tailwind";
+import { unitTestProjects } from "./vite/unitTestProjects";
 
 const repoEnv = loadRepoEnv();
 Object.assign(process.env, repoEnv);
@@ -80,23 +81,6 @@ const buildSourcemap: boolean | "hidden" =
     : sourcemapEnv === "hidden"
       ? "hidden"
       : true;
-
-const unitTestProject = {
-  extends: true,
-  test: {
-    name: "unit",
-    include: ["src/**/*.test.{ts,tsx}"],
-    // The web runtime suite exercises auth bootstrap, saved environments,
-    // and websocket subscription lifecycles. Under the full monorepo test
-    // run, those async tests can exceed Vitest's default 5s budget.
-    hookTimeout: 15_000,
-    testTimeout: 15_000,
-    setupFiles: [
-      "../../packages/shared/src/testing/longTempDir.ts",
-      "./src/test/accessibilitySetup.ts",
-    ],
-  },
-} satisfies TestProjectInlineConfiguration;
 
 function resolveDevProxyTarget(
   backendPort: string | undefined,
@@ -179,10 +163,12 @@ function compilerPlugin() {
 }
 
 export default defineConfig(() => {
+  const workers = workerBuild();
   return {
     assetsInclude: ["**/*.wasm"],
     ...(process.env.T3CODE_QA_SANDBOX ? { cacheDir: sandboxCacheDir() } : {}),
     plugins: [
+      workers.manifest,
       moduleCacheKeyPlugin(),
       devCompressionPlugin(),
       stripClerkZxcvbnDictionaryPlugin(),
@@ -207,13 +193,10 @@ export default defineConfig(() => {
       compilerPlugin(),
       tailwindPlugins(bundledDev),
     ],
-    worker: {
-      format: "es",
-    },
+    worker: workers.worker,
     optimizeDeps: {
       exclude: ["@huggingface/transformers", "onnxruntime-web"],
       include: [
-        "@clerk/clerk-js",
         "@clerk/react/internal",
         "@pierre/diffs",
         "@pierre/diffs/edit",
@@ -321,13 +304,20 @@ export default defineConfig(() => {
             new URL("./autocorrect-host.html", import.meta.url),
           ),
         },
-        output: { codeSplitting: { groups: [iconChunk] } },
+        output: { codeSplitting: { groups: windowChunks() } },
       },
     },
     test: {
       ...persistentTestCaches,
       ...agentWorkerLimit(),
-      projects: [defineProject(unitTestProject)],
+      name: "unit",
+      hookTimeout: 15_000,
+      testTimeout: 15_000,
+      setupFiles: [
+        "../../packages/shared/src/testing/longTempDir.ts",
+        "./src/test/accessibilitySetup.ts",
+      ],
+      projects: unitTestProjects(import.meta.dirname),
     },
   };
 });

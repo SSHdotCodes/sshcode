@@ -834,7 +834,7 @@ describe("Pi skill references", () => {
         { name: "skill:beta", source: "skill", sourceInfo: { path: beta } },
       ]);
       const text =
-        "Please use the $alpha philosophy, then $beta and $alpha\n```ts\n  const x = 1;\n```";
+        "Please use the $alpha philosophy, then $beta, and $alpha\n```ts\n  const x = 1;\n```";
       const images = [{ type: "image", data: "fixture" }];
       const result = await hook({ text, images }, { ui: { notify: assert.fail } });
       assert.equal(result?.action, "transform");
@@ -843,6 +843,18 @@ describe("Pi skill references", () => {
       assert.equal(result?.text.split("BETA_INSTRUCTIONS").length, 2);
       assert.include(result?.text ?? "", `References are relative to ${directory}.`);
       assert.strictEqual(result?.images, images);
+
+      const mixed = await hook({ text: "$alpha, then $beta" }, { ui: { notify: assert.fail } });
+      assert.match(mixed?.text ?? "", /ALPHA_INSTRUCTIONS[\s\S]+BETA_INSTRUCTIONS/);
+      const yen = await hook({ text: "￥alpha。" }, { ui: { notify: assert.fail } });
+      assert.include(yen?.text ?? "", "ALPHA_INSTRUCTIONS");
+      const exact = await loadInputHook([
+        { name: "skill:alpha", source: "skill", sourceInfo: { path: alpha } },
+        { name: "skill:alpha!", source: "skill", sourceInfo: { path: beta } },
+      ]);
+      const special = await exact({ text: "Run $alpha!" }, { ui: { notify: assert.fail } });
+      assert.include(special?.text ?? "", "BETA_INSTRUCTIONS");
+      assert.notInclude(special?.text ?? "", "ALPHA_INSTRUCTIONS");
     } finally {
       await NodeFSP.rm(directory, { recursive: true });
     }
@@ -852,13 +864,12 @@ describe("Pi skill references", () => {
     const hook = await loadInputHook([
       { name: "skill:alpha", source: "skill", sourceInfo: { path: "/unused" } },
     ]);
-    // Punctuation-adjacent references are plain text in the composer, not selected chips.
     for (const text of [
       "Explain $HOME",
       "/skill:alpha use $alpha",
       "Hello",
       "$missing",
-      "Use $alpha, then continue",
+      "Open $alpha.md",
       "Use ($alpha)",
     ]) {
       assert.isUndefined(await hook({ text }, { ui: { notify: assert.fail } }));

@@ -1,3 +1,4 @@
+import { visibleTurnItemChangeIndex } from "@t3tools/client-runtime/state/orchestration-v2-projection";
 import { planItemTime } from "@t3tools/client-runtime/state/proposed-plan";
 import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
 import {
@@ -10,6 +11,7 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   PROVIDER_WAIT_CODE,
+  type MessageId,
   type RunId,
   type ToolActivitySurface,
   type ToolActivityIcon,
@@ -31,7 +33,10 @@ import { providerErrorPresentation } from "@t3tools/client-runtime/state/provide
 import { turnItemDetailRevision } from "@t3tools/client-runtime/work-log/item-detail";
 import { senderLabelField } from "@t3tools/client-runtime/user-message";
 import { monitorNotificationLabel } from "@t3tools/client-runtime/work-log/monitor-notification";
-import { resumedRestartNoticeIds } from "@t3tools/client-runtime/work-log/restart-notice";
+import {
+  isRestartNoticeItem,
+  resumedRestartNoticeIds,
+} from "@t3tools/client-runtime/work-log/restart-notice";
 import {
   teamBoardNote,
   teamBoardNoteAsNotification,
@@ -527,6 +532,8 @@ export interface TimelineEntriesInput {
   readonly attempts?: ReadonlyArray<OrchestrationV2RunAttempt>;
   readonly nodes?: ReadonlyArray<OrchestrationV2ExecutionNode>;
   readonly plans?: ReadonlyArray<OrchestrationV2PlanArtifact>;
+  /** What the queue above the message box shows. Only that stays out of the chat. */
+  readonly queuedMessageIds?: ReadonlyArray<MessageId>;
   /**
    * Show thoughts while they stream, not only once finished, for models that
    * send their full thinking and whose long replies are otherwise silent for
@@ -538,6 +545,11 @@ export interface TimelineEntriesInput {
 export interface TimelineEntriesProjection {
   readonly input: TimelineEntriesInput;
   readonly entries: TimelineEntry[];
+  readonly resumedRestartNotices: ReadonlySet<string> | null;
+}
+
+function restartNotices(rows: TimelineEntriesInput["visibleTurnItems"]) {
+  return rows.some(({ item }) => isRestartNoticeItem(item)) ? resumedRestartNoticeIds(rows) : null;
 }
 
 // Queued messages belong to the composer until the server starts their turns.
@@ -545,6 +557,8 @@ const appearsInTimeline = (message: ChatMessage) => message.inputIntent !== "que
 
 export function deriveTimelineEntriesFromVisibleTurnItems(
   input: TimelineEntriesInput,
+  previous?: readonly TimelineEntry[],
+  resumedRestartNotices = restartNotices(input.visibleTurnItems),
 ): TimelineEntry[] {
   const committedMessageIds = new Set<string>();
   const entries: TimelineEntry[] = [];
@@ -608,7 +622,6 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
     return undefined;
   };
 
-  const resumedRestartNotices = resumedRestartNoticeIds(input.visibleTurnItems);
   for (const row of input.visibleTurnItems) {
     // A team board note is never something the person said; older chats recorded it as one.
     const boardNote = teamBoardNote(row.item);
@@ -624,7 +637,7 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
       loadedAnswerMessageIds.has(`async-answer:${item.questionAnswer.requestId}`)
     )
       continue;
-    if (resumedRestartNotices.has(item.id)) continue;
+    if (resumedRestartNotices?.has(item.id)) continue;
     const noticeReplyId = cutNoticeReplyId(item);
     if (noticeReplyId !== undefined && cutNoticeByReplyId.has(noticeReplyId)) continue;
     // Task progress belongs in the composer, not between conversation entries.
@@ -632,8 +645,23 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
     // A thought joins the transcript as a collapsed row once it is complete; while it
     // streams, the live activity row shows it, unless thoughts show live.
     if (item.type === "reasoning" && item.streaming && !input.liveThoughts) continue;
-    const createdAt = projectedItemCreatedAt(row);
     const attempt = resolveAttempt(item);
+    // A late step, a new attempt or an optimistic prompt requires another pass.
+    // Once visibility and attempt ownership are known, a retained tool or card
+    // still presents the same immutable item. Cut notices read another row.
+    const existing = previous?.[entries.length];
+    if (
+      existing &&
+      existing.attempt === attempt &&
+      ((existing.kind === "work" &&
+        existing.entry.projectedItem === row &&
+        existing.entry.cutText === undefined) ||
+        (existing.kind === "event" && existing.projectedItem === row))
+    ) {
+      entries.push(existing);
+      continue;
+    }
+    const createdAt = projectedItemCreatedAt(row);
     const attemptMetadata = attempt === undefined ? {} : { attempt };
     if (item.type === "notification") {
       entries.push({
@@ -655,6 +683,12 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
       continue;
     }
     if (item.type === "user_message" || item.type === "assistant_message") {
+      // A steer that fell back to the queue replaces the optimistic steer, but belongs
+      // only in the composer until the server dispatches it.
+      if (item.type === "user_message" && input.queuedMessageIds?.includes(item.messageId)) {
+        committedMessageIds.add(item.messageId);
+        continue;
+      }
       if (item.type === "assistant_message" && item.cutText !== undefined && item.text === "") {
         committedMessageIds.add(item.messageId);
         pushCutNotice(item.id);
@@ -860,7 +894,7 @@ export function selectMessageImageResources(
 /** Handoffs need server URLs even while their message rows are unmounted. */
 export function selectHandoffImageResources(
   messages: ReadonlyArray<Pick<ChatMessage, "id" | "role" | "attachments">> | undefined,
-  handoffs: Readonly<Record<string, ReadonlyArray<string>>>,
+  handoffs: Readonly<Record<string, ReadonlyArray<string | undefined>>>,
 ): ReadonlyArray<AttachmentResource> {
   if (Object.keys(handoffs).length === 0) return EMPTY_IMAGE_RESOURCES;
   const attachmentIds = new Set<string>();
@@ -963,7 +997,7 @@ export function isStreamingTurnItemTextUpdate(
   return Equal.equals(previousMetadata, nextMetadata);
 }
 
-function isIndependentWorkItemUpdate(
+function isIndependentItemUpdate(
   previous: OrchestrationV2ProjectedTurnItem,
   next: OrchestrationV2ProjectedTurnItem,
 ): boolean {
@@ -974,21 +1008,27 @@ function isIndependentWorkItemUpdate(
     previous.sourceItemId !== next.sourceItemId ||
     previous.item.id !== next.item.id ||
     previous.item.type !== next.item.type ||
+    previous.item.ordinal !== next.item.ordinal ||
     projectedItemCreatedAt(previous) !== projectedItemCreatedAt(next)
   )
     return false;
   // These items cannot answer, deduplicate, or change another entry. Lifecycle
   // and output updates still rebuild grouping, but only reproject their own item.
   switch (next.item.type) {
+    case "assistant_message":
+      return (
+        previous.item.type === "assistant_message" &&
+        previous.item.messageId === next.item.messageId &&
+        !readsCutText(previous.item)
+      );
     case "reasoning":
     case "command_execution":
     case "dynamic_tool":
     case "file_change":
     case "file_search":
     case "web_search":
-      return true;
     case "subagent":
-      return previous.item.ordinal === next.item.ordinal;
+      return true;
     default:
       return false;
   }
@@ -1009,6 +1049,37 @@ function readsCutText(item: OrchestrationV2TurnItem) {
   );
 }
 
+/**
+ * Whether `rows` belong to the same attempts under `next` as under `previous`. Each tool updates
+ * its step as it starts and ends, but a row's attempt only depends on where steps sit in the tree.
+ */
+function stepsKeepAttempts(
+  previous: TimelineEntriesInput["nodes"],
+  next: TimelineEntriesInput["nodes"],
+  rows: ReadonlyArray<OrchestrationV2ProjectedTurnItem>,
+): boolean {
+  if (previous === next) return true;
+  if (previous === undefined || next === undefined || next.length < previous.length) return false;
+  for (const [index, before] of previous.entries()) {
+    const node = next[index]!;
+    if (
+      before !== node &&
+      (before.id !== node.id ||
+        before.rootNodeId !== node.rootNodeId ||
+        before.parentNodeId !== node.parentNodeId)
+    ) {
+      return false;
+    }
+  }
+  if (next.length === previous.length) return true;
+  // A row or step can come before the step it names, which then completes its way to an attempt.
+  const added = new Set(next.slice(previous.length).map((node) => node.id));
+  return !(
+    rows.some(({ item }) => item.nodeId !== null && added.has(item.nodeId)) ||
+    previous.some((node) => node.parentNodeId !== null && added.has(node.parentNodeId))
+  );
+}
+
 function reuseTimelineEntries(
   input: TimelineEntriesInput,
   previous: TimelineEntriesProjection,
@@ -1024,8 +1095,9 @@ function reuseTimelineEntries(
     !shallow(input.anchoredMessages, before.anchoredMessages) ||
     !shallow(input.attachmentUrlById, before.attachmentUrlById) ||
     !shallow(input.attempts, before.attempts) ||
-    !shallow(input.nodes, before.nodes) ||
+    !stepsKeepAttempts(before.nodes, input.nodes, before.visibleTurnItems) ||
     !shallow(input.plans, before.plans) ||
+    !shallow(input.queuedMessageIds, before.queuedMessageIds) ||
     input.liveThoughts !== before.liveThoughts
   ) {
     return null;
@@ -1040,7 +1112,7 @@ function reuseTimelineEntries(
   ) {
     return null;
   }
-  // Answer rows can replace a message already present in the retained prefix.
+  // An answer or a late restart notice may have its other half in the retained prefix.
   if (
     appended &&
     input.visibleTurnItems
@@ -1049,21 +1121,27 @@ function reuseTimelineEntries(
         ({ item }) =>
           (item.type === "user_input_request" && item.questionAnswer !== undefined) ||
           (item.type === "user_message" && item.messageId.startsWith("async-answer:")) ||
+          isRestartNoticeItem(item) ||
           readsCutText(item),
       )
   )
     return null;
-  // The row that resumes a cut turn takes the restart notice above it away.
-  if (appended) {
-    const resumed = resumedRestartNoticeIds(input.visibleTurnItems);
-    if (resumed.size > 0 && previous.entries.some((entry) => resumed.has(entry.id))) return null;
-  }
+  // A resume can hide a notice. An item delivered out of order can also
+  // displace the wake after a restart, bringing the notice back.
+  if (
+    appended &&
+    previous.resumedRestartNotices !== null &&
+    !shallow(previous.resumedRestartNotices, resumedRestartNoticeIds(input.visibleTurnItems))
+  )
+    return null;
   const replacements = new Map<
     OrchestrationV2ProjectedTurnItem,
     OrchestrationV2ProjectedTurnItem
   >();
-  let replacesWork = false;
-  for (const [index, previousItem] of before.visibleTurnItems.entries()) {
+  const single = visibleTurnItemChangeIndex(before.visibleTurnItems, input.visibleTurnItems);
+  const end = single === null || appended ? before.visibleTurnItems.length : single + 1;
+  for (let index = single ?? 0; index < end; index++) {
+    const previousItem = before.visibleTurnItems[index]!;
     const item = input.visibleTurnItems[index]!;
     if (item === previousItem) continue;
     if (readsCutText(item.item)) return null;
@@ -1078,58 +1156,59 @@ function reuseTimelineEntries(
     ) {
       continue;
     }
-    if (
-      !isStreamingTurnItemTextUpdate(previousItem, item) &&
-      !isIndependentWorkItemUpdate(previousItem, item)
-    )
-      return null;
-    replacesWork ||= item.item.type !== "assistant_message";
+    if (!isIndependentItemUpdate(previousItem, item)) return null;
     replacements.set(previousItem, item);
   }
   if (replacements.size === 0 && !appended) return previous.entries;
-  let replaced = 0;
-  let needsRebuild = false;
-  const entries = previous.entries.map((entry): TimelineEntry => {
+  // A projected item can be absent from the entries or displaced by hidden
+  // work. Walk from the live end until every replacement has been accounted for.
+  const entries = appended
+    ? previous.entries.concat(
+        deriveTimelineEntriesFromVisibleTurnItems({
+          ...input,
+          visibleTurnItems: input.visibleTurnItems.slice(before.visibleTurnItems.length),
+        }),
+      )
+    : previous.entries.slice();
+  for (let index = previous.entries.length - 1; index >= 0 && replacements.size; index--) {
+    const entry = entries[index]!;
     const source =
-      entry.kind === "message" || (replacesWork && entry.kind === "event")
+      entry.kind === "message" || entry.kind === "event"
         ? entry.projectedItem
-        : replacesWork && entry.kind === "work"
+        : entry.kind === "work"
           ? entry.entry.projectedItem
           : undefined;
-    const row = source === undefined ? undefined : replacements.get(source);
-    if (row === undefined) return entry;
-    replaced += 1;
-    if (entry.kind !== "message" || row.item.type !== "assistant_message") {
+    if (!source) continue;
+    const row = replacements.get(source);
+    if (!row) continue;
+    replacements.delete(source);
+    if (
+      entry.kind === "message" &&
+      row.item.type === "assistant_message" &&
+      isStreamingTurnItemTextUpdate(source, row)
+    ) {
+      entries[index] = {
+        ...entry,
+        projectedItem: row,
+        message: {
+          ...entry.message,
+          text: row.item.text,
+          updatedAt: DateTime.formatIso(row.item.updatedAt),
+        },
+      };
+    } else {
       const rebuilt = deriveTimelineEntriesFromVisibleTurnItems({
         ...input,
         visibleTurnItems: [row],
         optimisticMessages: [],
         anchoredMessages: [],
       });
-      if (rebuilt.length !== 1) needsRebuild = true;
-      return rebuilt[0] ?? entry;
+      if (rebuilt.length !== 1) return null;
+      entries[index] = rebuilt[0]!;
     }
-    return {
-      ...entry,
-      projectedItem: row,
-      message: {
-        ...entry.message,
-        text: row.item.text,
-        updatedAt: DateTime.formatIso(row.item.updatedAt),
-      },
-    };
-  });
-  // A hidden thought becoming visible, or a resource card becoming a work row,
-  // needs the canonical projection to insert/remove it in the right position.
-  if (needsRebuild || replaced !== replacements.size) return null;
-  if (appended) {
-    entries.push(
-      ...deriveTimelineEntriesFromVisibleTurnItems({
-        ...input,
-        visibleTurnItems: input.visibleTurnItems.slice(before.visibleTurnItems.length),
-      }),
-    );
   }
+  // A hidden thought becoming visible needs the full projection to place it.
+  if (replacements.size) return null;
   return entries;
 }
 
@@ -1138,11 +1217,19 @@ export function deriveTimelineEntriesFromVisibleTurnItemsWithState(
   input: TimelineEntriesInput,
   previous: TimelineEntriesProjection | null = null,
 ): TimelineEntriesProjection {
-  const reused = previous === null ? null : reuseTimelineEntries(input, previous);
-  if (reused !== null) return { input, entries: reused };
-  const entries = deriveTimelineEntriesFromVisibleTurnItems(input);
+  if (previous !== null) {
+    const entries = reuseTimelineEntries(input, previous);
+    if (entries !== null)
+      return { input, entries, resumedRestartNotices: previous.resumedRestartNotices };
+  }
+  const resumedRestartNotices = restartNotices(input.visibleTurnItems);
+  const entries = deriveTimelineEntriesFromVisibleTurnItems(
+    input,
+    previous?.entries,
+    resumedRestartNotices,
+  );
   if (previous === null || !shallow(input.attachmentUrlById, previous.input.attachmentUrlById)) {
-    return { input, entries };
+    return { input, entries, resumedRestartNotices };
   }
   // Tool output and lifecycle changes rebuild grouping, but unchanged message
   // objects and previews still let memoized history rows stay mounted.
@@ -1153,6 +1240,7 @@ export function deriveTimelineEntriesFromVisibleTurnItemsWithState(
   );
   return {
     input,
+    resumedRestartNotices,
     entries: entries.map((entry) => {
       if (entry.kind !== "message" || entry.projectedItem === undefined) return entry;
       const before = previousMessages.get(entry.id);

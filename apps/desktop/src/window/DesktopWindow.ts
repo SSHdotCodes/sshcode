@@ -10,6 +10,7 @@ import * as Ref from "effect/Ref";
 import * as Electron from "electron";
 
 import { type DesktopSnapShotEvent, DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts";
+import { fixedShortcutKey } from "@t3tools/shared/keybindings";
 
 import * as DesktopIpc from "../ipc/DesktopIpc.ts";
 import { isDesktopApplicationSchemeUrl, isTrustedDesktopOriginUrl } from "../ipc/trustedOrigin.ts";
@@ -120,6 +121,7 @@ export type DesktopWindowError =
 
 export type MainWindowZoomDirection = "in" | "out" | "reset";
 export type MainWindowContentsCommand = "reload" | "forceReload" | "toggleDevTools";
+export type HistoryCommand = "undo" | "redo";
 
 export class DesktopWindow extends Context.Service<
   DesktopWindow,
@@ -172,6 +174,12 @@ export class DesktopWindow extends Context.Service<
     // which is a preview guest whenever a browser page has focus. A focused
     // chat window is the app's own page, so there they act on that window.
     readonly runMainContentsCommand: (command: MainWindowContentsCommand) => Effect.Effect<void>;
+    /**
+     * Undo or Redo picked with the mouse. The native command only knows what Chromium itself
+     * typed, so it finds nothing to redo in an editor with a history of its own: the app's page
+     * does it there. Embedded pages, the browser panel and system dialogs keep the native command.
+     */
+    readonly runHistoryCommand: (command: HistoryCommand) => Effect.Effect<void>;
     readonly syncAppearance: Effect.Effect<void>;
   }
 >()("@t3tools/desktop/window/DesktopWindow") {}
@@ -470,6 +478,7 @@ export const make = Effect.gen(function* () {
     }
 
     const contextMenuContents = new WeakSet<Electron.WebContents>();
+    const quitGuardedPages = new WeakSet<Electron.WebContents>();
     const installContextMenu = (
       ownerWindow: Electron.BrowserWindow,
       contents: Electron.WebContents,
@@ -619,10 +628,20 @@ export const make = Effect.gen(function* () {
       quitShortcutHandler(event, input);
       if (input.type !== "keyDown" || !input.isAutoRepeat) return;
       const modifier = environment.platform === "darwin" ? input.meta : input.control;
-      if (modifier && !input.alt && !input.shift && input.key.toLowerCase() === "w") {
+      if (modifier && !input.alt && !input.shift && fixedShortcutKey(input) === "w") {
         event.preventDefault();
       }
     });
+    /** The page of a browser tab gets its keys itself, so quitting asks to hold them there too. */
+    const guardQuitShortcut = (page: Electron.WebContents) => {
+      if (quitGuardedPages.has(page)) return;
+      quitGuardedPages.add(page);
+      page.on("before-input-event", (event, input) => {
+        // Keys an agent sends to a page it drives are not the person's.
+        if (page.isFocused()) quitShortcutHandler(event, input);
+      });
+      page.on("did-create-window", (popup) => guardQuitShortcut(popup.webContents));
+    };
     window.webContents.on("input-event", (_event, input) => {
       if (input.type === "gestureScrollEnd") window.webContents.send(TRACKPAD_SCROLL_END_CHANNEL);
     });
@@ -797,7 +816,7 @@ export const make = Effect.gen(function* () {
       clearDevelopmentLoadRetry();
     });
 
-    return { window, load: loadApplication, installContextMenu };
+    return { window, load: loadApplication, installContextMenu, guardQuitShortcut };
   });
 
   const createWindow = Effect.fn("desktop.window.createWindow")(function* (): Effect.fn.Return<
@@ -829,7 +848,7 @@ export const make = Effect.gen(function* () {
     if (persistedBounds !== null && initialBounds === DesktopAppSettings.DEFAULT_MAIN_WINDOW_SIZE) {
       yield* logWindowWarning("saved main window bounds could not be restored; using defaults");
     }
-    const { window, load, installContextMenu } = yield* createApplicationWindow({
+    const { window, load, installContextMenu, guardQuitShortcut } = yield* createApplicationWindow({
       role: "main",
       options: { ...initialBounds, minWidth: 840, minHeight: 620 },
       webPreferences: { webviewTag: true },
@@ -975,6 +994,7 @@ export const make = Effect.gen(function* () {
     });
     window.webContents.on("did-attach-webview", (_event, contents) => {
       installContextMenu(window, contents);
+      guardQuitShortcut(contents);
       void runPromise(previewManager.prepareWebview(contents));
     });
 
@@ -1319,6 +1339,21 @@ export const make = Effect.gen(function* () {
       if (command === "reload") webContents.reload();
       else if (command === "forceReload") webContents.reloadIgnoringCache();
       else webContents.toggleDevTools();
+    }),
+    runHistoryCommand: Effect.fn("desktop.window.runHistoryCommand")(function* (command) {
+      yield* Effect.annotateCurrentSpan({ command });
+      const window = yield* focusedAppWindow;
+      const focused = Electron.webContents.getFocusedWebContents();
+      if (
+        Option.isSome(window) &&
+        applicationWindows.has(window.value) &&
+        focused === window.value.webContents &&
+        !focused.focusedFrame?.parent
+      ) {
+        focused.send(MENU_ACTION_CHANNEL, command);
+        return;
+      }
+      Electron.Menu.sendActionToFirstResponder(`${command}:`);
     }),
     syncAppearance: Effect.gen(function* () {
       const shouldUseDarkColors = yield* electronTheme.shouldUseDarkColors;

@@ -46,6 +46,10 @@ describe("rewriteMarkdownFileUriHref", () => {
     );
   });
 
+  it("reads the form Codex writes for a file on its own computer", () => {
+    expect(rewriteMarkdownFileUriHref("sandbox:/tmp/report/guide.md")).toBe("/tmp/report/guide.md");
+  });
+
   it("preserves encoded octets so file paths are decoded only once later", () => {
     expect(rewriteMarkdownFileUriHref("file:///Users/julius/project/file%2520name.md")).toBe(
       "/Users/julius/project/file%2520name.md",
@@ -88,6 +92,13 @@ describe("relative links inside a rendered host file", () => {
     });
     const inline = resolveInlineCodeFileLinkMeta("Makefile:12", "/repo", "/tmp/report");
     expect(inline).toMatchObject({ filePath: "/tmp/report/Makefile", line: 12 });
+    // A range opens at its first line.
+    for (const range of [
+      resolveInlineCodeFileLinkMeta("src/a.ts:12-20", "/repo"),
+      resolveMarkdownFileLinkMeta("src/a.ts:12-20", "/repo"),
+      resolveMarkdownFileLinkMeta("src/a.ts#L12-L20", "/repo"),
+    ])
+      expect(range).toMatchObject({ targetPath: "/repo/src/a.ts:12", line: 12, endLine: 20 });
     expect(resolveMarkdownFileLinkMeta("src/main.ts", "/repo", "/repo/docs")).toMatchObject({
       filePath: "/repo/docs/src/main.ts",
       workspaceRelativePath: "docs/src/main.ts",

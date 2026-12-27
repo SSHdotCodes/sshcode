@@ -99,7 +99,13 @@ it("shows a chat that is about to try again by itself as working, and as failed 
     mascot: "working",
     reason: null,
   });
-  expect(present()).toMatchObject({ tone: "failed", mascot: "failed" });
+  // Opened or not: a red box that only gave its age did not say why it is red.
+  expect(present()).toMatchObject({
+    tone: "failed",
+    mascot: "failed",
+    status: "Failed",
+    statusShort: "Failed",
+  });
 });
 
 describe("a working chat that reports its stages", () => {

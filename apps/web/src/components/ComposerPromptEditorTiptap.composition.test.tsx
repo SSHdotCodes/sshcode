@@ -80,6 +80,23 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+it("typing keeps the editor configured and still accepts a change to read-only", async () => {
+  const editor = box();
+  // Updating Tiptap's options redraws the view in addition to the edit itself.
+  const configure = vi.spyOn(editor, "setOptions");
+  await act(async () => {
+    editor.commands.insertContentAt(7, "text");
+  });
+  expect(shown()).toBe("local text");
+  expect(draft.value).toBe("local text");
+  expect(configure).not.toHaveBeenCalled();
+  await act(async () => show({ historyKey: "chat", disabled: true }));
+  expect(editor.isEditable).toBe(false);
+  await act(async () => show({ historyKey: "chat", disabled: false }));
+  expect(editor.isEditable).toBe(true);
+  expect(shown()).toBe("local text");
+});
+
 it("shows another window's change once the composition ends, however it ends", async () => {
   const editor = box();
   const composing = vi.spyOn(editor.view, "composing", "get").mockReturnValue(true);

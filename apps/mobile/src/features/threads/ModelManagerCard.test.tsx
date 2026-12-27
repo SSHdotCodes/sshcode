@@ -6,6 +6,8 @@ import {
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
 import {
   modelManagerTestProjection,
   modelManagerTestQuestion,
@@ -23,8 +25,10 @@ const harness = vi.hoisted(() => ({
   projection: null as OrchestrationV2ThreadProjection | null,
   helper: null as ScopedThreadRef | null,
   answer: vi.fn(),
+  alert: vi.fn(),
 }));
 vi.mock("react-native", () => ({
+  Alert: { alert: harness.alert },
   View: ({ children }: { children: ReactNode }) => <div>{children}</div>,
   ScrollView: ({ children }: { children: ReactNode }) => <div>{children}</div>,
   Pressable: ({
@@ -193,6 +197,33 @@ it("sends a typed removal to the picked harness", async () => {
     environmentId,
     input: { text: "remove hy4", instanceId: "codex" },
   });
+});
+
+it("warns when another device answered the model question first", async () => {
+  harness.helper = { environmentId, threadId: modelManagerTestThreadId };
+  harness.projection = modelManagerTestQuestion();
+  harness.answer.mockResolvedValueOnce(
+    AsyncResult.failure(
+      Cause.fail({
+        _tag: "OrchestrationV2DispatchCommandError",
+        message: "This was already answered.",
+      }),
+    ),
+  );
+  act(() =>
+    root.render(
+      <ModelManagerCard
+        environmentId={environmentId}
+        harnesses={harnesses}
+        browsingInstanceId={null}
+        searchedModel={null}
+      />,
+    ),
+  );
+  act(() => buttonNamed("Enable").click());
+  await act(async () => buttonNamed("Answer").click());
+  expect(harness.alert).toHaveBeenCalledOnce();
+  expect(host.textContent).not.toContain("Try again.");
 });
 
 it("restores the helper and answers its question inside the phone card", async () => {

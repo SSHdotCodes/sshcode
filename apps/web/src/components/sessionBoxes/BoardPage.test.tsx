@@ -119,3 +119,22 @@ it("names a chat by its stand-in everywhere while names are hidden", async () =>
   expect(box.getAttribute("aria-label")).toMatch(/^Chat \w+$/);
   expect(box.textContent).toContain(box.getAttribute("aria-label"));
 });
+
+it("keeps the activity without repeating private names from a stage or request", async () => {
+  state.threads = [
+    thread("progress", {
+      runtime: { status: "running" },
+      source: {
+        latestRequest: "Build a map of the island",
+        liveProgress: { stages: [{ title: "Map the island", status: "active" }] },
+      },
+    }),
+  ];
+  await render();
+  expect(container.textContent).toContain("Map the island");
+  expect(container.textContent).toContain("Build a map of the island");
+  state.privacy = true;
+  await render();
+  expect(container.innerHTML).not.toContain("island");
+  expect(container.textContent).toContain("Thinking");
+});

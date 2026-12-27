@@ -5,8 +5,8 @@ SSHCode can run installed ACP commands or coding agents from the official
 own models, tools, and sign-in, while SSHCode provides projects, threads, checkpoints, and task
 delegation.
 
-Google Antigravity is available through its official `antigravity-acp` Registry entry. Add it like
-any other Registry agent; it does not need an Antigravity-specific SSHCode provider.
+For Google accounts, see the [built-in Antigravity setup](./providers-antigravity.md).
+The `antigravity-acp` registry entry is a separate option.
 
 SSHCode prefers the current ACP v2 preview protocol and uses its richer messages, usage, plans,
 configuration, compaction, and agent-terminal updates when the agent supports them. It also
@@ -16,8 +16,9 @@ work through the same generic integration.
 ## Add an agent
 
 1. Open **Settings → Providers**.
-2. Select **Add provider** and search the ACP Registry.
-3. Search for the agent and select **Add** on its result.
+2. Select **Add provider** and find **Choose an agent** under **ACP Registry**.
+3. Search for the agent and select **Add** on its result. If the list won't load,
+   choose **Enter manually** and enter its registry ID.
 4. Confirm the name and instance ID, then complete the agent's sign-in step.
 
 Search only shows agents that can run on the connected server. Registry agents are third-party
@@ -26,8 +27,8 @@ code; review an agent's source and license before adding it.
 ## Add a local command
 
 In **Settings → Providers → Add provider**, select **Local ACP command**. Enter the executable
-name or path on the selected environment, add one literal argument per row, and choose a display
-name. For DeepSeek Harness, use `dsh` with arguments `--profile` and `acp`.
+name or path on the selected environment, add one literal argument per row, then choose **Next**
+to give the provider a label. For DeepSeek Harness, use `dsh` with arguments `--profile` and `acp`.
 
 Local commands require no registry entry or download. Environment overrides apply to the command;
 credentials and skills remain managed by the installed agent or its wrapper. Models and reasoning
@@ -39,9 +40,9 @@ without expanding shell expressions.
 Registry agents always run on the machine that hosts your SSHCode server. That stays true when you
 connect through `app.t3.codes`, T3 Connect, or a relay.
 
-Agents install under `tools/<agent-id>/<version>/` inside SSHCode home. SSHCode verifies SHA-256 when the Registry entry
+Agents install under `tools/<agent-id>/<version>/` inside SSHCode's data folder. SSHCode verifies SHA-256 when the Registry entry
 provides one; entries without a checksum retain the Registry's HTTPS distribution guarantee.
-Registry `npx` and `uvx` packages use SSHCode-owned npm prefixes and Python tool directories at the exact
+Registry `npx` and `uvx` packages use SSHCode-managed npm prefixes and Python tool directories at the exact
 version published by the Registry. Their commands are available in a new server terminal for
 sign-in and direct use. Removing an agent's last provider instance removes SSHCode-managed binary files
 but keeps package installs. To use an existing local binary, set **Executable override** explicitly.
@@ -74,11 +75,11 @@ server. For example, Codex supports `codex login --device-auth`, and Grok Build 
 ## Models and options
 
 The model picker lists the models the agent reports. If the agent reports none, or hides some, add
-your own model IDs under **Custom models** in the instance settings.
+your own model IDs with **Add custom model** under **Models**.
 
 Other settings the agent offers, such as reasoning effort or approval mode, appear in the
 composer's model options menu like they do for built-in providers. Agents with their own plan and
-build modes follow SSHCode's Plan and Build toggle. Models and options that change while an agent
+build modes offer them in **Work mode**. Models and options that change while an agent
 is running update the picker without waiting for another provider probe.
 
 ## Commands and skills
@@ -89,7 +90,7 @@ running. Commands the agent names with a `$` prefix appear in SSHCode's `$` skil
 ## Native sessions
 
 When an agent advertises ACP session listing and import support, expand its provider card,
-choose a project, and select **List sessions**. Importing one creates a deterministic SSHCode thread
+choose a project, and select **List sessions**. Choosing **Import** creates a chat
 backed by that native session. Importing the same agent session again returns the existing thread,
 including when another client performs the import.
 
@@ -124,9 +125,10 @@ remain agent-specific.
 
 ## Checkpoints
 
-Checkpoint rollback restores your files as usual. ACP agents cannot rewind their own conversation,
-so the next turn after a rollback starts a fresh agent session that no longer remembers the
-conversation from before the checkpoint.
+When you [edit an earlier prompt](./composer.md#edit-an-earlier-prompt), SSHCode
+starts a fresh session and sends the retained conversation as text. Check the
+confirmation to see whether you can restore files too. Repeat any important
+requirements that might fall outside the [handoff limit](./portable-handoffs.md).
 
 Registry instances are not used for SSHCode's app-owned text generation, such as thread titles, commit
 messages, branch names, or pull request descriptions. Configure a text-generation-capable provider
@@ -137,4 +139,4 @@ for those actions.
 - **Executable override** runs an existing local executable instead of the managed distribution,
   keeping the registry-declared arguments and environment.
 - **Authentication method** picks a specific method when the agent advertises more than one.
-- **Custom models** adds model IDs the agent does not report.
+- **Add custom model** adds a model ID the agent does not report.

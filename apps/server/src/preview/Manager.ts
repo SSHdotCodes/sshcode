@@ -1,5 +1,5 @@
 /**
- * In-memory PreviewManager implementation.
+ * Preview sessions, including the server browser tabs saved across restarts.
  *
  * Sessions are keyed by `(threadId, tabId)`; a single thread can host
  * multiple tabs (browser-style). `open` always creates a new tab — tab
@@ -36,11 +36,14 @@ import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 import { PreviewControlRequiredError } from "@t3tools/contracts";
+
+import * as ServerBrowserTabs from "./ServerBrowserTabs.ts";
 
 export class PreviewManager extends Context.Service<
   PreviewManager,
@@ -48,6 +51,8 @@ export class PreviewManager extends Context.Service<
     readonly open: (
       input: PreviewOpenInput & {
         readonly automationOwner?: string;
+        /** Popups may already be showing a form result. */
+        readonly manualReload?: boolean;
         /** Runs before the `opened` event publishes, so subscribers find state keyed by the tab. */
         readonly beforePublish?: (snapshot: PreviewSessionSnapshot) => void;
       },
@@ -56,7 +61,11 @@ export class PreviewManager extends Context.Service<
       input: PreviewNavigateInput,
     ) => Effect.Effect<PreviewSessionSnapshot, PreviewError>;
     readonly reportStatus: (
-      input: PreviewReportStatusInput & { readonly serverControlled?: boolean },
+      input: PreviewReportStatusInput & {
+        readonly serverControlled?: boolean;
+        /** A committed main-frame document, independent of the in-flight address. */
+        readonly shownPage?: ServerBrowserTabs.Page | null;
+      },
     ) => Effect.Effect<void, PreviewError>;
     readonly requestReveal: (
       input: PreviewCloseInput & { readonly tabId: string; readonly force: boolean },
@@ -66,24 +75,25 @@ export class PreviewManager extends Context.Service<
     ) => Effect.Effect<PreviewSessionSnapshot, PreviewError>;
     /**
      * Records a server tab's appearance or zoom and publishes it; the server's
-     * browser applies it to the page. Any client may send it, as it changes how
-     * the page renders, not what it does.
+     * browser applies it to the page. The recording notice is internal to the
+     * server and absent from the client's PreviewAdjustInput.
      */
     readonly adjust: (
-      input: PreviewAdjustInput,
+      input: PreviewAdjustInput & { readonly agentRecording?: boolean },
     ) => Effect.Effect<PreviewSessionSnapshot, PreviewError>;
     readonly refresh: (input: PreviewRefreshInput) => Effect.Effect<void, PreviewError>;
     readonly close: (input: PreviewCloseInput) => Effect.Effect<void, PreviewError>;
     readonly list: (input: PreviewListInput) => Effect.Effect<PreviewListResult>;
+    /** Already-open sessions, in creation order, when the server browser starts. */
+    readonly serverSessions: Effect.Effect<ReadonlyArray<PreviewSessionSnapshot>>;
     readonly events: Stream.Stream<PreviewEvent>;
     readonly subscribeEvents: Effect.Effect<PubSub.Subscription<PreviewEvent>, never, Scope.Scope>;
   }
 >()("t3/preview/Manager/PreviewManager") {}
 
-interface PreviewSessionState {
+interface PreviewSessionState extends ServerBrowserTabs.Session {
   readonly threadId: string;
   readonly tabId: string;
-  readonly snapshot: PreviewSessionSnapshot;
 }
 
 interface ManagerState {
@@ -93,8 +103,6 @@ interface ManagerState {
   readonly revision: number;
 }
 
-const initialState: ManagerState = { sessions: new Map(), revision: 0 };
-
 type PreviewEventDraft = PreviewEvent extends infer Event
   ? Event extends { readonly revision: number }
     ? Omit<Event, "revision" | "serverEpoch">
@@ -102,6 +110,13 @@ type PreviewEventDraft = PreviewEvent extends infer Event
   : never;
 
 const compositeKey = (threadId: string, tabId: string): string => `${threadId}\u0000${tabId}`;
+
+const pagesEqual = (
+  left: ServerBrowserTabs.Page | null,
+  right: ServerBrowserTabs.Page | null,
+): boolean =>
+  left === right ||
+  (left !== null && right !== null && left.url === right.url && left.manual === right.manual);
 
 const sessionsForThread = (
   state: ManagerState,
@@ -141,7 +156,19 @@ const currentIsoTimestamp = DateTime.now.pipe(Effect.map(DateTime.formatIso));
 export const make = Effect.gen(function* PreviewManagerMake() {
   const crypto = yield* Crypto.Crypto;
   const serverEpoch = yield* crypto.randomUUIDv4().pipe(Effect.orDie);
-  const stateRef = yield* SynchronizedRef.make<ManagerState>(initialState);
+  const store = Option.getOrUndefined(
+    yield* Effect.serviceOption(ServerBrowserTabs.ServerBrowserTabs),
+  );
+  const restored = new Map<string, PreviewSessionState>();
+  if (store) {
+    for (const session of yield* store.load) {
+      const { threadId, tabId } = session.snapshot;
+      restored.set(compositeKey(threadId, tabId), { ...session, threadId, tabId });
+    }
+  }
+  const stateRef = yield* SynchronizedRef.make<ManagerState>({ sessions: restored, revision: 0 });
+  const save = (sessions: ManagerState["sessions"]) =>
+    store?.save(sessions.values()) ?? Effect.void;
   // Unbounded PubSub is fine here — events are tiny and we don't want to
   // block publishers if a subscriber is slow. WS clients backpressure on
   // their own queues downstream.
@@ -161,9 +188,15 @@ export const make = Effect.gen(function* PreviewManagerMake() {
   const mutateExistingSession = <R, E>(
     threadId: string,
     tabId: string,
-    mutator: (
-      session: PreviewSessionState,
-    ) => Effect.Effect<{ next: PreviewSessionState; emit: PreviewEventDraft | null; result: R }, E>,
+    mutator: (session: PreviewSessionState) => Effect.Effect<
+      {
+        next: PreviewSessionState;
+        emit: PreviewEventDraft | null;
+        result: R;
+        persist?: boolean;
+      },
+      E
+    >,
   ): Effect.Effect<R, E | PreviewSessionLookupError> => {
     type ModifyResult =
       | { kind: "fail"; error: PreviewSessionLookupError }
@@ -179,17 +212,23 @@ export const make = Effect.gen(function* PreviewManagerMake() {
       }
       return mutator(session).pipe(
         Effect.flatMap(
-          Effect.fn("PreviewManager.commitMutation")(function* ({ next, emit, result }) {
+          Effect.fn("PreviewManager.commitMutation")(function* ({
+            next,
+            emit,
+            result,
+            persist = true,
+          }) {
             const revision = emit ? state.revision + 1 : state.revision;
+            const sessions = new Map(state.sessions);
+            sessions.set(compositeKey(threadId, tabId), next);
             if (emit) {
+              if (persist && next.snapshot.runtime === "server") yield* save(sessions);
               yield* PubSub.publish(eventsPubSub, {
                 ...emit,
                 revision,
                 serverEpoch,
               } as PreviewEvent);
             }
-            const sessions = new Map(state.sessions);
-            sessions.set(compositeKey(threadId, tabId), next);
             return [{ kind: "ok", result } as ModifyResult, { sessions, revision }] as readonly [
               ModifyResult,
               ManagerState,
@@ -198,6 +237,7 @@ export const make = Effect.gen(function* PreviewManagerMake() {
         ),
       );
     }).pipe(
+      Effect.uninterruptible,
       Effect.flatMap((modify) =>
         modify.kind === "fail" ? Effect.fail(modify.error) : Effect.succeed(modify.result),
       ),
@@ -235,7 +275,12 @@ export const make = Effect.gen(function* PreviewManagerMake() {
             threadId: input.threadId,
             tabId,
             snapshot,
+            page:
+              runtime === "server" && snapshot.navStatus._tag === "Loading"
+                ? ServerBrowserTabs.savedPage(snapshot.navStatus.url, input.manualReload === true)
+                : null,
           });
+          if (runtime === "server") yield* save(sessions);
           input.beforePublish?.(snapshot);
           yield* PubSub.publish(eventsPubSub, {
             type: "opened",
@@ -248,7 +293,7 @@ export const make = Effect.gen(function* PreviewManagerMake() {
           });
           return [snapshot, { sessions, revision }] as const;
         }),
-      );
+      ).pipe(Effect.uninterruptible);
       return snapshot;
     },
   );
@@ -335,9 +380,16 @@ export const make = Effect.gen(function* PreviewManagerMake() {
                 createdAt: snapshot.updatedAt,
                 snapshot,
               };
+        const page =
+          input.shownPage !== undefined
+            ? input.shownPage
+            : input.serverControlled && input.navStatus._tag === "Success"
+              ? ServerBrowserTabs.savedPage(input.navStatus.url, false)
+              : session.page;
         return {
-          next: { ...session, snapshot },
+          next: { ...session, snapshot, page },
           emit,
+          persist: !pagesEqual(session.page, page),
           result: undefined as void,
         };
       }),
@@ -380,12 +432,20 @@ export const make = Effect.gen(function* PreviewManagerMake() {
         input.threadId,
         input.tabId,
         Effect.fn("PreviewManager.adjustSession")(function* (session) {
-          const updatedAt = yield* currentIsoTimestamp;
+          if (
+            input.agentRecording !== undefined &&
+            input.agentRecording === session.snapshot.agentRecording
+          )
+            return { next: session, emit: null, result: session.snapshot };
+          const createdAt = yield* currentIsoTimestamp;
           const snapshot: PreviewSessionSnapshot = {
             ...session.snapshot,
             ...(input.colorScheme === undefined ? {} : { colorScheme: input.colorScheme }),
             ...(input.zoomFactor === undefined ? {} : { zoomFactor: input.zoomFactor }),
-            updatedAt,
+            // A recording notice must not make a background tab the newest one.
+            ...(input.agentRecording === undefined
+              ? { updatedAt: createdAt }
+              : { agentRecording: input.agentRecording }),
           };
           // One-off requests ride on the event for the server's browser to act on.
           const request =
@@ -404,9 +464,10 @@ export const make = Effect.gen(function* PreviewManagerMake() {
               type: "resized",
               threadId: session.threadId,
               tabId: session.tabId,
-              createdAt: snapshot.updatedAt,
+              createdAt,
               snapshot,
             },
+            persist: input.colorScheme !== undefined || input.zoomFactor !== undefined,
             result: snapshot,
           };
         }),
@@ -451,13 +512,18 @@ export const make = Effect.gen(function* PreviewManagerMake() {
         if (eventsToEmit.length === 0) {
           return Effect.succeed([undefined, state] as const);
         }
+        const persistClose = targets.some((target) => target.snapshot.runtime === "server");
         return Effect.as(
-          Effect.forEach(eventsToEmit, (event) => PubSub.publish(eventsPubSub, event), {
-            discard: true,
-          }),
+          (persistClose ? save(sessions) : Effect.void).pipe(
+            Effect.andThen(
+              Effect.forEach(eventsToEmit, (event) => PubSub.publish(eventsPubSub, event), {
+                discard: true,
+              }),
+            ),
+          ),
           [undefined, { sessions, revision }] as const,
         );
-      });
+      }).pipe(Effect.uninterruptible);
     },
   );
 
@@ -516,6 +582,13 @@ export const make = Effect.gen(function* PreviewManagerMake() {
     refresh,
     close,
     list,
+    serverSessions: SynchronizedRef.get(stateRef).pipe(
+      Effect.map(({ sessions }) =>
+        Array.from(sessions.values(), (session) => session.snapshot).filter(
+          (snapshot) => snapshot.runtime === "server",
+        ),
+      ),
+    ),
     events,
     subscribeEvents: PubSub.subscribe(eventsPubSub),
   });

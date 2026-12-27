@@ -124,6 +124,32 @@ export function resolveBrowserViewportLayout(
   };
 }
 
+/** Shrinks a hidden page into the window: Electron cuts a page's picture off at the window's edge. */
+export function resolveHiddenBrowserViewportFitScale(
+  hiddenSize: PreviewViewportSize,
+  windowSize: PreviewViewportSize,
+): number {
+  // A minimized window can say 0, and a page scaled to nothing stops drawing.
+  if (!(windowSize.width > 0 && windowSize.height > 0)) return 1;
+  return Math.min(1, windowSize.width / hiddenSize.width, windowSize.height / hiddenSize.height);
+}
+
+/**
+ * Chromium draws a page scaled by CSS at the size it has on the screen, so pictures taken of it are
+ * blurred. It also counts the depth of a 3D transform, which the screen drops: `fullDetail` looks
+ * like `scale()` and keeps every pixel. The parent needs `transform-style: preserve-3d`.
+ */
+export function resolveBrowserViewportTransform(
+  scale: number,
+  fullDetail: boolean,
+): string | undefined {
+  if (scale >= 1) return undefined;
+  if (!fullDetail) return `scale(${scale})`;
+  // Positive, so the page stays in front of its parent for the pointer.
+  const depth = Math.sqrt(1 - scale * scale);
+  return `matrix3d(${scale}, 0, ${depth}, 0, 0, ${scale}, ${depth}, 0, 0, 0, 1, 0, 0, 0, 0, 1)`;
+}
+
 export function resolveBrowserDeviceViewportLayout(
   container: { readonly width: number; readonly height: number },
   setting: Exclude<PreviewViewportSetting, { readonly _tag: "fill" }>,

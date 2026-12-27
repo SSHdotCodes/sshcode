@@ -20,9 +20,8 @@ import { threadFindEntryProps } from "./threadFindHighlights";
 import { ThreadRelationshipIcon } from "./ThreadRelationshipIcon";
 
 /**
- * One member of a team as a plain line: its logo, name, what it is doing or what came of it,
- * model and time. Names line up under the team's own, and every member is one line in every
- * state, so an opened team reads as a table and never moves while they work.
+ * The name and live progress share a column. A change of state never changes
+ * the row's height or moves another member while the team works.
  */
 export function SubagentTeamRow(props: {
   readonly title: string;
@@ -61,43 +60,41 @@ export function SubagentTeamRow(props: {
           needsYou={line.tone === "needs-you"}
         />
       </span>
-      {/* A narrow row keeps the name whole and one word of state; its card has the rest. */}
-      <span
-        className="w-2/5 min-w-0 shrink-0 truncate font-medium text-foreground/90 @max-sm/team:w-auto @max-sm/team:flex-1"
-        {...threadFindEntryProps(props.titleEntryId)}
-      >
-        {props.title}
-      </span>
-      <span
-        className="min-w-0 flex-1 truncate text-muted-foreground @max-sm/team:flex-none"
-        data-subagent-line
-      >
-        {line.lead === null ? null : (
+      {/* Each line has its own room: a long model name below never cuts the name above it. */}
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="flex items-center gap-3">
           <span
-            className={cn(
-              "font-medium",
-              line.tone === "needs-you" && "text-warning-foreground",
-              line.tone === "failed" && "text-destructive",
-            )}
+            className="min-w-0 flex-1 truncate font-medium text-foreground/90"
+            {...threadFindEntryProps(props.titleEntryId)}
           >
-            {line.lead}
-            {line.detail === null ? null : <span className="@max-sm/team:hidden"> · </span>}
+            {props.title}
           </span>
-        )}
-        <span className="@max-sm/team:hidden" {...threadFindEntryProps(props.detailEntryId)}>
-          {line.detail}
+          <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
+            {props.elapsed}
+          </span>
         </span>
-      </span>
-      <span className="hidden max-w-40 shrink-0 truncate text-2xs text-muted-foreground @lg/team:inline">
-        {props.facts}
-      </span>
-      <span className="w-14 shrink-0 text-end text-2xs text-muted-foreground tabular-nums @max-sm/team:w-auto">
-        {props.elapsed}
+        <span className="flex items-center gap-3 text-2xs leading-3.5 text-muted-foreground">
+          <span className="min-w-0 flex-1 truncate" data-subagent-line>
+            {line.lead === null ? null : (
+              <span
+                className={cn(
+                  "font-medium",
+                  line.tone === "needs-you" && "text-warning-foreground",
+                  line.tone === "failed" && "text-destructive",
+                )}
+              >
+                {line.lead}
+                {line.detail === null ? null : " · "}
+              </span>
+            )}
+            <span {...threadFindEntryProps(props.detailEntryId)}>{line.detail}</span>
+          </span>
+          <span className="max-w-3/10 shrink-0 truncate @max-2xs/team:hidden">{props.facts}</span>
+        </span>
       </span>
     </>
   );
-  const className =
-    "flex h-8.5 w-full min-w-0 items-center gap-3 rounded-lg px-3 text-left text-xs";
+  const className = "flex h-9 w-full min-w-0 items-center gap-3 rounded-lg px-3 text-left text-xs";
   const pressable =
     "cursor-pointer transition-colors duration-120 ease-out hover:bg-accent/45 active:bg-accent/60 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70";
   const row = (

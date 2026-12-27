@@ -1,4 +1,5 @@
 import { isChatOnSettledShelf } from "@t3tools/client-runtime/state/chat-order";
+import { currentOverviewThread } from "@t3tools/client-runtime/overview";
 import {
   type EnvironmentThreadShell,
   presentThreadShell,
@@ -6,10 +7,11 @@ import {
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import { COMPLETION_ALERT_SETTLE_MS } from "@t3tools/shared/agentAwareness";
 import { useAtomValue } from "@effect/atom-react";
-import { useNavigate, useParams } from "@tanstack/react-router";
+import { useLocation, useNavigate, useParams } from "@tanstack/react-router";
 import {
   EnvironmentId,
   isHelperThreadId,
+  OVERVIEW_THREAD_TITLE,
   type OrchestrationV2ThreadShell,
   type ScopedThreadRef,
   ThreadId,
@@ -29,6 +31,7 @@ import {
   useChatWindowsStore,
 } from "../chatWindow/chatWindows";
 import { usePrivacyMode } from "../hooks/usePrivacyMode";
+import { useOverviewEnabled } from "../hooks/useOverview";
 import { getClientSettings, useClientSettings } from "../hooks/useSettings";
 import {
   useThreadNativeNotification,
@@ -36,8 +39,9 @@ import {
   type ThreadNotificationHandle,
 } from "../hooks/useThreadNativeNotification";
 import { announce } from "../lib/announce";
+import { atWallTime } from "../lib/atWallTime";
 import { splitPaneIndex, useSplitChatStore } from "../splitChatStore";
-import { useEnvironmentIds } from "../state/environments";
+import { useEnvironmentIds, usePrimaryEnvironmentId } from "../state/environments";
 import { environmentShell } from "../state/shell";
 import { botThreadIdsAtom, environmentThreadShells, threadFamilies } from "../state/threads";
 import {
@@ -54,6 +58,9 @@ import { toastManager } from "./ui/toast";
 
 export function ThreadNotificationCoordinator() {
   const environmentIds = useEnvironmentIds();
+  const primary = usePrimaryEnvironmentId();
+  const [overviewEnabled] = useOverviewEnabled();
+  const onOverview = useLocation({ select: (location) => location.pathname === "/overview" });
   const mode = useClientSettings((settings) => settings.notificationMode);
   // While the Mac checks that a request still waits, it can be cancelled but has no badge yet.
   const pending = useRef(
@@ -148,6 +155,9 @@ export function ThreadNotificationCoordinator() {
     <EnvironmentNotifications
       key={environmentId}
       environmentId={environmentId}
+      overview={
+        overviewEnabled && environmentId === primary ? (onOverview ? "open" : "away") : "off"
+      }
       onNotification={onNotification}
       closeNotification={closeNotification}
     />
@@ -179,14 +189,17 @@ interface NotificationState {
   readonly attention: string | null;
   readonly completion: number | null;
   readonly confirmAt?: number;
+  readonly snoozed?: boolean;
 }
 
 function EnvironmentNotifications({
   environmentId,
+  overview,
   onNotification,
   closeNotification,
 }: {
   environmentId: EnvironmentId;
+  overview: "off" | "open" | "away";
   onNotification: RegisterThreadNotification;
   closeNotification: (tag: string) => void;
 }) {
@@ -251,6 +264,7 @@ function EnvironmentNotifications({
     const next = new Map<ThreadId, NotificationState>();
     const now = Math.max(confirmedThrough, Date.now());
     let nextConfirmation = Infinity;
+    let nextWake = Infinity;
     const activeRef =
       activeEnvironmentId && activeThreadId
         ? {
@@ -260,11 +274,15 @@ function EnvironmentNotifications({
         : null;
     const split = useSplitChatStore.getState().split;
     const activeSplit = splitPaneIndex(split, activeRef) !== -1 ? split : null;
+    const overviewThread = overview === "off" ? null : currentOverviewThread(threads);
+    const readingOverview = overview === "open" && appWindowHasFocus();
+    if (readingOverview && overviewThread) retract(overviewThread.id);
     for (const rawThread of threads) {
-      // Helpers answer in their own UI rather than through chat notifications.
+      // Only the conversation the Overview page opens has a reachable answer.
+      const isOverview = rawThread === overviewThread;
       if (
         rawThread.lineage.relationshipToParent === "subagent" ||
-        isHelperThreadId(rawThread.id) ||
+        (isHelperThreadId(rawThread.id) && !isOverview) ||
         botThreadIds.has(rawThread.id)
       ) {
         continue;
@@ -281,7 +299,8 @@ function EnvironmentNotifications({
       if (
         prior?.raw === rawThread &&
         prior.subagent === subagent &&
-        prior.confirmAt === undefined
+        prior.confirmAt === undefined &&
+        !prior.snoozed
       ) {
         next.set(rawThread.id, prior);
         continue;
@@ -332,14 +351,17 @@ function EnvironmentNotifications({
         Number.isFinite(completedAt)
           ? completedAt
           : (prior?.completion ?? null);
-      next.set(thread.id, { raw: rawThread, subagent, attention, completion });
+      const snoozed = effectiveSnoozed(thread, { now: new Date(now).toISOString() });
+      next.set(thread.id, { raw: rawThread, subagent, attention, completion, snoozed });
+      const asksNow = alertStatus === "input" || alertStatus === "approval";
+      if (snoozed && asksNow) nextWake = Math.min(nextWake, Date.parse(thread.snoozedUntil!));
       // Its own turns and its subagents' questions. What happens meanwhile still counts as
       // announced, so unmuting, unsnoozing or unarchiving replays nothing.
       if (
         thread.notificationsMuted ||
         thread.archivedAt !== null ||
         isChatOnSettledShelf(thread) ||
-        effectiveSnoozed(thread, { now: new Date(now).toISOString() })
+        snoozed
       ) {
         retract(thread.id);
         continue;
@@ -358,19 +380,19 @@ function EnvironmentNotifications({
       }
       // A question or approval that came up while this computer was away, such as asleep, still
       // waits. Whatever else happened meanwhile is history.
-      const waitsSinceAway =
-        resumed &&
-        previous.current.size > 0 &&
-        (alertStatus === "input" || alertStatus === "approval");
+      const waitsSinceAway = resumed && previous.current.size > 0 && asksNow;
+      // The same when its snooze ran out, which is when the user wanted to hear of it. Waking a
+      // chat by hand clears the time.
+      const wokeWaiting = last?.snoozed === true && thread.snoozedUntil != null && asksNow;
       const kind =
-        attention && (prior || waitsSinceAway) && attention !== last?.attention
+        attention && (wokeWaiting || ((prior || waitsSinceAway) && attention !== last?.attention))
           ? "input"
           : prior &&
               completion !== null &&
               (prior.completion === null || completion > prior.completion)
             ? "completion"
             : null;
-      if (!kind) continue;
+      if (!kind || (isOverview && (kind !== "completion" || readingOverview))) continue;
       if (kind === "completion" && prior) {
         if (Number.isFinite(visitedAt) && completion !== null && visitedAt >= completion) continue;
         // Keep the last announced completion until this run stays ready. Leaving ready
@@ -405,12 +427,15 @@ function EnvironmentNotifications({
       if (lookingAt(threadRef) || (asker !== thread && lookingAt(target))) continue;
       const targetTag = `${target.environmentId}:${target.threadId}`;
       const openChat = () => {
-        if (bringChatWindowForward(target)) return;
+        if (!isOverview && bringChatWindowForward(target)) return;
         if (!isFocusedMainWindow) window.focus();
+        if (isOverview) return void navigate({ to: "/overview" });
         void navigate({ to: "/$environmentId/$threadId", params: target });
       };
-      const title = threadNotificationTitle(kind, alertStatus, requestId);
-      const body = hideTitles ? "Chat" : thread.title;
+      const title = isOverview
+        ? "Answer ready"
+        : threadNotificationTitle(kind, alertStatus, requestId);
+      const body = isOverview ? OVERVIEW_THREAD_TITLE : hideTitles ? "Chat" : thread.title;
       const playSound = () => {
         if (notificationSoundPlays({ notificationMode: mode, notificationSoundEvents }, kind)) {
           void playNotificationSound(kind, () => notificationSoundPlays(getClientSettings(), kind));
@@ -440,7 +465,7 @@ function EnvironmentNotifications({
               ),
           },
           actionProps: {
-            children: "Open chat",
+            children: isOverview ? "Open Overview" : "Open chat",
             onClick: () => {
               toastManager.close(toastId);
               openChat();
@@ -516,14 +541,20 @@ function EnvironmentNotifications({
     }
     previous.current = next;
     // One timer per environment. Re-evaluate the live shell, settings and visible panes
-    // at delivery, even if nothing else changed after the run ended.
-    if (Number.isFinite(nextConfirmation)) {
-      const timer = setTimeout(
-        () => setConfirmedThrough(nextConfirmation),
-        Math.max(0, nextConfirmation - Date.now()),
-      );
-      return () => clearTimeout(timer);
-    }
+    // at delivery, even if nothing else changed after the run ended or the snooze ran out.
+    const timer = Number.isFinite(nextConfirmation)
+      ? setTimeout(
+          () => setConfirmedThrough(nextConfirmation),
+          Math.max(0, nextConfirmation - Date.now()),
+        )
+      : undefined;
+    const stopWaiting = Number.isFinite(nextWake)
+      ? atWallTime(nextWake, () => setConfirmedThrough(nextWake))
+      : undefined;
+    return () => {
+      clearTimeout(timer);
+      stopWaiting?.();
+    };
   }, [
     activeEnvironmentId,
     activeThreadId,
@@ -537,6 +568,7 @@ function EnvironmentNotifications({
     navigate,
     notifyNative,
     onNotification,
+    overview,
     retract,
     subagents,
     threads,

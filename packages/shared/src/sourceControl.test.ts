@@ -31,6 +31,7 @@ describe("source control presentation", () => {
   it.each([
     ["ssh://git@ssh.github.com:443/acme/web.git", "GitHub", "https://github.com"],
     ["git@github.com-work:acme/web.git", "GitHub", "https://github.com"],
+    ["github.com:acme/web.git", "GitHub", "https://github.com"],
     ["git@gitlab.com-work:acme/web.git", "GitLab", "https://gitlab.com"],
     ["git@bitbucket.org-work:acme/web.git", "Bitbucket", "https://bitbucket.org"],
     ["git@github.com-evil.test:acme/web.git", "GitHub Self-Hosted", "https://github.com-evil.test"],

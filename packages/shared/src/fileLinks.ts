@@ -5,20 +5,25 @@ import {
   stripSlashPrefixedWindowsDrive,
 } from "./path.ts";
 
-const POSITION_SUFFIX_CAPTURE_PATTERN = /:(\d+)(?::(\d+))?$/;
+// `:12`, `:12:3`, and the ranges `:12-20` and `:12:3-20:5`.
+const POSITION_SUFFIX_CAPTURE_PATTERN = /:(\d+)(?:[-–](\d+)|:(\d+)(?:[-–](?:(\d+):)?\d+)?)?$/;
 
-const POSITION_HASH_PATTERN = /^#L(\d+)(?:C(\d+))?$/i;
+const POSITION_HASH_PATTERN = /^#L(\d+)(?:C(\d+))?(?:-L?(\d+)(?:C\d+)?)?$/i;
 
 /**
  * Turns a `file:` URL into a host path, still percent-encoded so callers that
  * decode every destination in one place do not decode file URLs twice. A
- * non-localhost authority becomes a UNC share.
+ * non-localhost authority becomes a UNC share. `sandbox:/tmp/a.md` is how Codex
+ * links to a file on the computer it runs on.
  */
 export function parseFileUrlHref(
   href: string,
 ): { readonly path: string; readonly hash: string } | null {
   try {
     const parsed = new URL(href);
+    if (parsed.protocol === "sandbox:" && !parsed.hostname && parsed.pathname.startsWith("/")) {
+      return { path: stripSlashPrefixedWindowsDrive(parsed.pathname), hash: parsed.hash };
+    }
     if (parsed.protocol.toLowerCase() !== "file:") return null;
 
     const uncHostname = parsed.hostname.toLowerCase() === "localhost" ? "" : parsed.hostname;
@@ -36,22 +41,30 @@ export interface FilePathPosition {
   readonly path: string;
   readonly line?: number;
   readonly column?: number;
+  /** Where a range such as `:12-20` ends. A file opens at `line`, so only labels show this. */
+  readonly endLine?: number;
 }
 
 export function splitFilePathPosition(path: string, hash = ""): FilePathPosition {
   const suffixMatch = path.match(POSITION_SUFFIX_CAPTURE_PATTERN);
-  const match = suffixMatch ?? hash.match(POSITION_HASH_PATTERN);
-  if (!match?.[1]) return { path };
+  const hashMatch = suffixMatch ? null : hash.match(POSITION_HASH_PATTERN);
+  const [lineText, columnText, endText] = suffixMatch
+    ? [suffixMatch[1], suffixMatch[3], suffixMatch[2] ?? suffixMatch[4]]
+    : [hashMatch?.[1], hashMatch?.[2], hashMatch?.[3]];
+  if (lineText === undefined) return { path };
 
-  const line = Number.parseInt(match[1], 10);
-  const column = match[2] === undefined ? undefined : Number.parseInt(match[2], 10);
+  const line = Number.parseInt(lineText, 10);
+  const column = Number.parseInt(columnText ?? "0", 10);
+  const endLine = Number.parseInt(endText ?? "0", 10);
   return {
     path: suffixMatch ? path.slice(0, -suffixMatch[0].length) : path,
     ...(line > 0 ? { line } : {}),
-    ...(column !== undefined && column > 0 ? { column } : {}),
+    ...(column > 0 ? { column } : {}),
+    ...(line > 0 && endLine > line ? { endLine } : {}),
   };
 }
 
+/** The path as editors open it, at one place: the end of a range is left out. */
 export function formatFilePathPosition(position: FilePathPosition): string {
   if (!position.line) return position.path;
   return `${position.path}:${position.line}${position.column ? `:${position.column}` : ""}`;
@@ -235,7 +248,9 @@ export function fileLinkLabel(
   return [
     storedAttachmentName(file.path, calledBy) ?? fileBasename(file.path),
     suffix,
-    file.line ? `L${file.line}${file.column ? `:C${file.column}` : ""}` : undefined,
+    file.line
+      ? `L${file.line}${file.column ? `:C${file.column}` : ""}${file.endLine ? `–${file.endLine}` : ""}`
+      : undefined,
   ]
     .filter(Boolean)
     .join(" · ");

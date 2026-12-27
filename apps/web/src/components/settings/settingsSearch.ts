@@ -35,6 +35,7 @@ export type SettingsPath =
   | "/settings/chats"
   | "/settings/diagnostics"
   | "/settings/appearance"
+  | "/settings/fun"
   | "/settings/keybindings"
   | "/settings/snap-shot"
   | "/settings/model-rankings"
@@ -100,6 +101,7 @@ export interface SettingsSearchItem {
    * surfaces, so "model" must still lead with Default model, not Model Picker.
    */
   readonly secondary?: boolean;
+  readonly requiresAutoModelRouting?: boolean;
   readonly requiresThreadAutoSettlement?: boolean;
 }
 
@@ -113,6 +115,7 @@ export interface SettingsSearchAvailability {
   readonly hasMcpServerSettings?: boolean;
   readonly canManageLocalBackend: boolean;
   readonly isWslSettingsRowVisible: boolean;
+  readonly hasAutoModelRouting?: boolean;
   readonly hasThreadAutoSettlement: boolean;
   readonly managedTunnelActive?: boolean;
   readonly hasSeveralComputers?: boolean;
@@ -127,6 +130,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/general": "General",
   "/settings/chats": "Chats",
   "/settings/appearance": "Appearance",
+  "/settings/fun": "Fun",
   "/settings/keybindings": "Keybindings",
   "/settings/archived": "Archived chats",
   "/settings/providers": "Providers",
@@ -159,6 +163,7 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
       "/settings/general",
       "/settings/chats",
       "/settings/appearance",
+      "/settings/fun",
       "/settings/keybindings",
       "/settings/archived",
     ],
@@ -192,6 +197,7 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
 const SETTINGS_SECTION_SEARCH_TERMS: Partial<Record<SettingsPath, ReadonlyArray<string>>> = {
   "/settings/general": ["restore device defaults", "updates", "about", "version"],
   "/settings/appearance": ["theme", "dark mode", "light mode", "colors", "fonts"],
+  "/settings/fun": ["pets", "mascots", "extras", "play"],
   "/settings/keybindings": ["shortcuts", "hotkeys"],
   "/settings/archived": ["archive", "restore"],
   "/settings/providers": [
@@ -369,6 +375,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["secret", "token", "expiry", "expiration", "credential", "keychain"],
   },
   {
+    id: "storage-kept-files",
+    targetId: "storage-worktrees",
+    title: "Keep worktrees containing",
+    to: "/settings/storage",
+    scope: "environment-defaults",
+    searchTerms: ["protect ignored files .env database cleanup kept paths"],
+  },
+  {
     id: "storage-worktree-keep-when",
     targetId: "storage-worktrees",
     title: "Keep worktrees with local changes",
@@ -469,6 +483,7 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "auto-model",
+    requiresAutoModelRouting: true,
     title: "Suggest a better model",
     to: "/settings/general",
     scope: "environment-defaults",
@@ -478,6 +493,7 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "auto-model-decision",
+    requiresAutoModelRouting: true,
     title: "Ask a decision model",
     to: "/settings/general",
     scope: "environment-defaults",
@@ -604,7 +620,7 @@ export const SETTINGS_SEARCH_ITEMS = [
   {
     id: "discord-mode",
     title: "Discord mode (experimental preview)",
-    to: "/settings/appearance",
+    to: "/settings/fun",
     searchTerms: [
       "discord layout servers channels threads chats rail member list blurple interface experimental preview",
     ],
@@ -612,20 +628,38 @@ export const SETTINGS_SEARCH_ITEMS = [
   {
     id: "casual-voice",
     title: "Casual voice (experimental preview)",
-    to: "/settings/appearance",
+    to: "/settings/fun",
     searchTerms: ["casual voice rewrite steer replies experimental preview"],
   },
   {
     id: "desktop-mascot",
     title: "Desktop pet",
-    to: "/settings/appearance",
+    to: "/settings/fun",
     searchTerms: ["mascot clawd codex grok jolly companion animation"],
   },
   {
     id: "swarm-stampede",
     title: "Swarm stampede",
-    to: "/settings/appearance",
+    to: "/settings/fun",
     searchTerms: ["mascot pet subagents team shake window run motion animation"],
+  },
+  {
+    id: "pet-choice",
+    title: "Choose your pet",
+    to: "/settings/fun",
+    searchTerms: ["mascot companion clawd byte grok jolly otto gutter"],
+  },
+  {
+    id: "victory-dance",
+    title: "Victory dance",
+    to: "/settings/fun",
+    searchTerms: ["mascot pet subagents swarm finished celebrate confetti animation"],
+  },
+  {
+    id: "merge-confetti",
+    title: "Merge confetti",
+    to: "/settings/fun",
+    searchTerms: ["pull request merged celebrate party animation"],
   },
   {
     id: "panel-animations",
@@ -1684,7 +1718,6 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "This computer",
     to: "/settings/connections",
     searchTerms: [
-      "Link chats with other computers",
       "connections server backend local remote access administrative permissions scope pairing links qr code authorized clients sessions revoke endpoint",
       "pair phone iphone android mobile",
       "encryption encrypted devices sign out device",
@@ -1735,6 +1768,7 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/general": null,
   "/settings/chats": null,
   "/settings/appearance": null,
+  "/settings/fun": null,
   "/settings/snap-shot": null,
   // Keybindings fan out to the selection; Providers, Tools, and Computer use
   // show one representative environment. None needs a particular scope to render.
@@ -1787,7 +1821,14 @@ const MOVED_SETTINGS_TARGETS: Partial<Record<SettingsPath, ReadonlySet<string>>>
     "quit-confirmation",
     "skills",
   ]),
-  "/settings/appearance": new Set(["diff-color-scheme", "composer-context"]),
+  "/settings/appearance": new Set([
+    "diff-color-scheme",
+    "composer-context",
+    "discord-mode",
+    "casual-voice",
+    "desktop-mascot",
+    "swarm-stampede",
+  ]),
   "/settings/integrations": new Set(["api-keys"]),
 };
 
@@ -1919,6 +1960,7 @@ export function filterAvailableSettingsSearchItems(
       (!item.localBackendManagementOnly || availability.canManageLocalBackend) &&
       (!item.localEnvironmentOnly || !availability.localEnvironmentDisabled) &&
       (!item.wslAvailableOnly || availability.isWslSettingsRowVisible) &&
+      (!item.requiresAutoModelRouting || availability.hasAutoModelRouting === true) &&
       (!item.requiresThreadAutoSettlement || availability.hasThreadAutoSettlement) &&
       (!item.managedTunnelOnly || availability.managedTunnelActive === true) &&
       (!item.severalComputersOnly || availability.hasSeveralComputers === true),

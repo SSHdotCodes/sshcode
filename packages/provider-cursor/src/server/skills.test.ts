@@ -245,7 +245,7 @@ describe("Cursor skills", () => {
     expect(hasCursorSkillMention("please $review this")).toBe(true);
     expect(
       rewriteCursorSkillMentions("use $review, keep $HOME and 5$review", new Set(["review"])),
-    ).toBe("use $review, keep $HOME and 5$review");
+    ).toBe("use /review, keep $HOME and 5$review");
     expect(rewriteCursorSkillMentions("please $review this", new Set(["review"]))).toBe(
       "please /review this",
     );
@@ -261,6 +261,7 @@ describe("Cursor skills", () => {
       "budget $20k here",
       "cost $100M total",
       "limit $1e6 here",
+      "between $20k, $100M. and $1e6",
     ]) {
       expect(hasCursorSkillMention(text)).toBe(false);
       expect(rewriteCursorSkillMentions(text, names)).toBe(text);

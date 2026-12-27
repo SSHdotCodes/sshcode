@@ -716,22 +716,20 @@ export function resolvePromptInjectedEffort(
 export function applyClaudePromptEffortPrefix(
   text: string,
   effort: string | null | undefined,
+  // Keep drafts intact. The Claude adapter counts request offsets from a trimmed message.
+  options?: { preserveWhitespace: boolean },
 ): string {
-  const trimmed = text.trim();
-  if (!trimmed) {
-    return trimmed;
-  }
+  const body = options?.preserveWhitespace ? text : text.trim();
+  if (effort !== "ultrathink") return body;
+  const start = body.trimStart();
   // Prefixing a slash command turns it into plain prose, so Claude never
   // runs it. Command names come from arbitrary file names ("/deploy.prod",
   // "/plugin:skill"), so accept any first token without a second slash;
   // absolute paths like "/home/theo/app.ts" keep the prefix.
-  if (effort !== "ultrathink" || /^\/[^\s/]+(?:\s|$)/u.test(trimmed)) {
-    return trimmed;
+  if (!start || /^\/[^\s/]+(?:\s|$)/u.test(start) || start.startsWith("Ultrathink:")) {
+    return body;
   }
-  if (trimmed.startsWith("Ultrathink:")) {
-    return trimmed;
-  }
-  return `Ultrathink:\n${trimmed}`;
+  return `Ultrathink:\n${body}`;
 }
 
 interface ModelVersionLine {

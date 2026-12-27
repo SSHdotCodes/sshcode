@@ -11,6 +11,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSelfInvocation, type SelfInvocation } from "@t3tools/shared/nodeRuntime";
 import {
   defaultInstanceIdForDriver,
+  MessageId,
   ProviderDriverKind,
   type OrchestrationV2ProviderCapabilities,
   type RuntimeMode,
@@ -98,6 +99,11 @@ const GROK_DRIVER_KIND = GROK_PROVIDER;
 export const GROK_DEFAULT_INSTANCE_ID = defaultInstanceIdForDriver(GROK_DRIVER_KIND);
 const DEFAULT_GROK_SETTINGS = Schema.decodeSync(GrokSettings)({});
 const interjectionQueued = Schema.Struct({ status: Schema.Literal("queued") });
+const steerSettled = Schema.Struct({
+  sessionId: Schema.String,
+  interjectionId: MessageId,
+  state: Schema.String,
+});
 const isInterjectionQueued = Schema.is(
   Schema.Union([
     interjectionQueued,
@@ -164,6 +170,22 @@ const registerGrokAcpExtensions: NonNullable<AcpAdapterV2Flavor["registerExtensi
   const { runtime, requestUserInput, captureProposedPlan, lastProposedPlanMarkdown } = context;
   return registerXAiBackgroundTaskTracking(runtime, context.applyBackgroundTaskMutation).pipe(
     Effect.andThen(registerXAiSessionUpdates(context)),
+    // Grok 2 marks delivery between replies without sending response_completed.
+    Effect.andThen(
+      Effect.forEach(
+        ["_x.ai/session/steer_settled", "x.ai/session/steer_settled"],
+        (method) =>
+          runtime.handleExtNotification(
+            method,
+            steerSettled,
+            ({ sessionId, interjectionId, state }) =>
+              state === "delivered"
+                ? context.steerRead({ sessionId, messageId: interjectionId })
+                : Effect.void,
+          ),
+        { discard: true },
+      ),
+    ),
     Effect.andThen(registerXAiMcpServerStatus(runtime, context.reportMcpServer)),
     Effect.andThen(registerGrokAskUserQuestionExtensions({ runtime, requestUserInput })),
     Effect.andThen(

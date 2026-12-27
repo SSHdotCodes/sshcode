@@ -26,7 +26,7 @@ import { formatDayShort } from "@t3tools/shared/usageFormat";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import { Atom } from "effect/reactivity";
 
-import type { ThreadSearchResultsState } from "./threadSearch.ts";
+import { keepShownMatches, type ThreadSearchResultsState } from "./threadSearch.ts";
 
 export const BOTS_TITLE = "Bots";
 export const BOTS_NOTE =
@@ -334,7 +334,9 @@ export function createVisibleThreadSearchResultsAtomFamily(input: {
       const matches = withoutBotThreads(result.matches, (environmentId) =>
         get(input.hiddenThreadIdsAtom(environmentId)),
       );
-      return matches === result.matches ? result : { ...result, matches };
+      return matches === result.matches
+        ? result
+        : { ...result, matches: keepShownMatches(get.self<ThreadSearchResultsState>(), matches) };
     }).pipe(Atom.withLabel(`${input.labelPrefix}:visible:${key}`)),
   );
 }

@@ -19,6 +19,7 @@ import { resolvePathLinkTarget } from "@t3tools/shared/fileLinks";
 import { copyAttachment } from "./chat/attachmentMenu";
 import { isEncryptedEnvironmentUrl } from "../lib/environmentFetch";
 import { answeredRequestsAtom, forgetResolvedAnswers } from "./chat/answeredRequests";
+import { notifyClosedAnswer } from "./chat/closedAnswerNotice";
 import {
   canWaitForComposerConnection,
   waitForComposerDraftConnection,
@@ -27,15 +28,14 @@ import { createThreadProjectionCache } from "../lib/threadProjectionCache";
 import { resolveRelatedThreadRef } from "@t3tools/client-runtime/state/thread-relationships";
 import {
   deriveMessageRewindPlan,
+  newestRunOrdinal,
   REWIND_FILE_NOTICE,
   REWIND_STARTS_NEW_SESSION_NOTICE,
 } from "@t3tools/client-runtime/state/thread-checkpoints";
 import { describeThreadHelpers } from "@t3tools/client-runtime/stop-helpers";
 import { scheduledMessageUnavailableReason } from "@t3tools/client-runtime/scheduled-message";
-import {
-  pendingThreadSearchJumpAtom,
-  searchJumpTarget,
-} from "@t3tools/client-runtime/state/thread-search";
+import { useBranchMismatchBanner } from "./chat/useBranchMismatchBanner";
+import { useThreadSearchJump } from "./chat/useThreadSearchJump";
 import {
   matchesTimelineJump,
   type TimelineJumpRequest,
@@ -203,6 +203,7 @@ import {
   type ServerProvider,
   type ResolvedKeybindingsConfig,
   type ScopedThreadRef,
+  type ScheduledTaskUpsertInput,
   ThreadId,
   type ThreadLinkedPullRequest,
   type RunId,
@@ -229,7 +230,8 @@ import {
 import { readPastedComposerContext } from "./composerInlineTokenPaste";
 import { isPasteAsTextShortcut } from "@t3tools/client-runtime/text-paste";
 import { effectiveSnoozed, threadWokeAt } from "@t3tools/client-runtime/state/thread-settled";
-import { gitFailureDescription, vcsGitChangesAtom } from "@t3tools/client-runtime/state/vcs";
+import { checkoutFailure } from "./checkoutFailure";
+import { vcsGitChangesAtom } from "@t3tools/client-runtime/state/vcs";
 import { childThreadInputsTitle } from "@t3tools/client-runtime/state/threads";
 import { useAcknowledgeThreadWoke, useThreadActions } from "../hooks/useThreadActions";
 import {
@@ -252,6 +254,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-execution";
 import {
   deriveThreadQueueWorkflowState,
+  getUserQueuedThreadRuns,
   threadSupportsProviderHandoff,
 } from "@t3tools/client-runtime/state/thread-workflows";
 import { resolvePendingHandoff } from "@t3tools/client-runtime/handoff";
@@ -316,10 +319,8 @@ import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/reactivity";
 import {
   Fragment,
-  lazy,
   memo,
   type SetStateAction,
-  Suspense,
   useCallback,
   useEffect,
   useEffectEvent,
@@ -361,6 +362,7 @@ import {
   type ComposerSubmissionIntent,
   collapseExpandedComposerCursor,
   parseStandaloneComposerSlashCommand,
+  sentPromptText,
 } from "../composer-logic";
 import {
   derivePendingApprovals,
@@ -470,10 +472,8 @@ import { PullRequestDetailGhost } from "./pullRequest/PullRequestGhosts";
 import { PullRequestsUnavailableState } from "./pullRequest/PullRequestsUnavailableState";
 import { RightPanelTabs } from "./RightPanelTabs";
 import { LinkPullRequestDialogHost } from "./pullRequest/LinkPullRequestDialog";
-import { trackRequiredChunkLoad } from "../lib/chunkReloadGuard";
-import { lazyChunk } from "../lib/lazyWithPreload";
+import { lazyWithPreload } from "../lib/lazyWithPreload";
 import { DiffPanel, FilePreviewPanel } from "./chat/lazyPanels";
-import { loadThreadPullRequestsPanel } from "./chat/rightPanelSurfacePreload";
 import { readLoadedDeviceState, useDeviceState } from "~/state/device";
 import { DeviceSetup } from "./device/DeviceSetup";
 import { Dialog } from "./ui/dialog";
@@ -580,7 +580,7 @@ import {
 import {
   formatTerminalContextLabel,
   type TerminalContextDraft,
-  type TerminalContextSelection,
+  type TerminalChatInput,
 } from "../lib/terminalContext";
 import {
   ensureInlineContextReferences,
@@ -632,6 +632,7 @@ import {
   threadMediaPageCommand,
   useThreadFamily,
 } from "../state/threads";
+import { backgroundWorkCandidates } from "@t3tools/client-runtime/state/orchestration-v2-projection";
 import { workspacePreparationRetryRunIds } from "@t3tools/client-runtime/state/turn-item-presentation";
 import { resolveProviderSkillsForCwd } from "@t3tools/client-runtime/providerSkills";
 import { useSharedSkillsCatalog } from "../state/useSharedSkills";
@@ -663,6 +664,7 @@ import { createPageScrollController, type PageScrollKey } from "./chat/pageScrol
 import {
   createUpwardScrollDetector,
   createUpwardWheelIntent,
+  isLongTimelineJump,
   isTimelineScrollTarget,
   timelineFrameHasInput,
 } from "./chat/timelineScrollTarget";
@@ -799,13 +801,16 @@ import {
   branchMismatchKey,
   buildExpiredTerminalContextToastCopy,
   buildLocalDraftThread,
-  collectUserMessageBlobPreviewUrls,
+  handedOffPreviewUrlById,
+  previewUrlsToHandOff,
   APP_MONITOR_TASK_PREFIX,
   projectVisibleUserItems,
   hasCompactableConversation,
   deriveServerAcknowledgedUserMessageIds,
   backgroundLineStopsTurn,
   resolveBackgroundWorkBannerStops,
+  backgroundWorkDetails,
+  mergeBackgroundTasks,
   deriveComposerSendState,
   dismissBranchMismatchForSession,
   hasEnvironmentReconnectWarningGraceElapsed,
@@ -814,7 +819,6 @@ import {
   isOnlySending,
   SENDING_SHOW_DELAY_MS,
   isBranchMismatchDismissedForSession,
-  shouldShowBranchMismatchBanner,
   shouldOpenProactivePullRequest,
   shouldRetargetThreadPullRequestPanel,
   shouldOpenProactiveTurnDiff,
@@ -840,6 +844,7 @@ import {
   resolveProactiveTurnDiffAction,
   resolveThreadMetadataUpdateForNextTurn,
   resolveSendEnvMode,
+  scheduledMessageConfirmation,
   revokeBlobPreviewUrl,
   revokeUserMessagePreviewUrls,
   startNewThreadForProject,
@@ -877,7 +882,7 @@ import { fileAttachmentCapabilityBlockReason } from "./chat/composerAttachmentFi
 import { assetEnvironment } from "../state/assets";
 import { readEnvironmentScope, readPreparedConnection } from "../state/session";
 import { isUnanswered } from "@t3tools/client-runtime/state/send-once";
-import { sendOnce, sentMessageIds } from "../state/sendOnce";
+import { scheduleMessageOnce, sendOnce, sentMessageIds } from "../state/sendOnce";
 import { useAtomCommand } from "../state/use-atom-command";
 import { usePickChatRuntimeMode } from "../hooks/usePickChatRuntimeMode";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
@@ -895,6 +900,7 @@ import {
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 import { ServerUpdateAction } from "./ServerUpdateAction";
 import { useAutoBalanceUpdateBanner } from "./chat/useAutoBalanceUpdateBanner";
+import { useBannerRoom } from "./chat/useBannerRoom";
 import {
   ComposerServerUpdateIcon,
   ComposerServerUpdateStatus,
@@ -918,7 +924,6 @@ import {
   backUpRewind,
   leftRewind,
   rewindEnd,
-  rewindThroughOrdinal,
   takeRewind,
   type RewindBackup,
 } from "./chat/rewindBackup";
@@ -938,6 +943,20 @@ const EMPTY_COMPOSER_BANNER_ITEMS: ReadonlyArray<ComposerBannerStackItem> = [];
 const EMPTY_PENDING_REQUESTS_ATOM = Atom.make(null);
 const EMPTY_PENDING_REQUESTS: PendingThreadRequests = { approvals: [], userInputs: [] };
 const EMPTY_PENDING_USER_INPUT_ANSWERS: Record<string, PendingUserInputDraftAnswer> = {};
+
+const NO_MONITORS = Atom.make(AsyncResult.initial<never>());
+function useThreadMonitors(environmentId: EnvironmentId, threadId: ThreadId | null) {
+  const subscription =
+    threadId === null
+      ? NO_MONITORS
+      : orchestrationEnvironment.monitors({ environmentId, input: { threadId } });
+  // A new chat usually gets an empty first report. Nothing on screen changes until a task appears.
+  return useAtomValue(subscription, (result) => {
+    const monitors = AsyncResult.getOrElse(result, () => null);
+    return monitors?.length ? monitors : null;
+  });
+}
+
 function useDraftHeroLayoutTransition(
   isDraftHeroState: boolean,
   animationsActive: boolean,
@@ -1017,21 +1036,19 @@ function useDraftHeroLayoutTransition(
   } as const;
 }
 
-const PreviewPanel = lazyChunk(() =>
-  import("./preview/PreviewPanel").then((module) => ({ default: module.PreviewPanel })),
+const PreviewPanel = lazyWithPreload(() =>
+  import("./preview/PreviewPanel").then((module) => module.PreviewPanel),
 );
 const selectAutoShowFloatingPreview = (settings: { browserAutoShowFloatingPreview: boolean }) =>
   settings.browserAutoShowFloatingPreview;
-const DevicePanel = lazyChunk(() =>
-  import("./device/DevicePanel").then((module) => ({ default: module.DevicePanel })),
+const DevicePanel = lazyWithPreload(() =>
+  import("./device/DevicePanel").then((module) => module.DevicePanel),
 );
-const LazyThreadPullRequestsPanel = lazy(() => trackRequiredChunkLoad(loadThreadPullRequestsPanel));
-const LazyThreadPreviewMiniPlayer = lazy(() =>
-  trackRequiredChunkLoad(() =>
-    import("./preview/ThreadPreviewMiniPlayer").then((module) => ({
-      default: module.ThreadPreviewMiniPlayer,
-    })),
-  ),
+const ThreadPullRequestsPanel = lazyWithPreload(() =>
+  import("./pullRequest/ThreadPullRequestsPanel").then((module) => module.ThreadPullRequestsPanel),
+);
+const ThreadPreviewMiniPlayer = lazyWithPreload(() =>
+  import("./preview/ThreadPreviewMiniPlayer").then((module) => module.ThreadPreviewMiniPlayer),
 );
 const NO_TERMINAL_SESSIONS: ReadonlyArray<KnownTerminalSession> = [];
 const EMPTY_PENDING_FILE_SURFACE_IDS: ReadonlySet<string> = new Set();
@@ -1044,6 +1061,8 @@ const TYPE_TO_FOCUS_EDITABLE_SELECTOR = [
   '[role="textbox"]',
 ].join(",");
 const TYPE_TO_FOCUS_INTERACTIVE_SELECTOR = [
+  // A viewer can focus a streamed page even while another person or the agent controls it.
+  "[data-server-browser-surface]",
   "button",
   "a[href]",
   "summary",
@@ -1180,8 +1199,11 @@ function formatOutgoingPrompt(params: {
 }): string {
   const caps = getProviderModelCapabilities(params.models, params.model, params.provider);
   const promptEffort = resolvePromptInjectedEffort(caps, params.effort);
-  return applyClaudePromptEffortPrefix(params.text, promptEffort);
+  return applyClaudePromptEffortPrefix(sentPromptText(params.text), promptEffort, {
+    preserveWhitespace: true,
+  });
 }
+
 const SCRIPT_TERMINAL_COLS = 120;
 const SCRIPT_TERMINAL_ROWS = 30;
 
@@ -1231,7 +1253,7 @@ interface PersistentThreadTerminalDrawerProps {
   newShortcutLabel: string | undefined;
   closeShortcutLabel: string | undefined;
   keybindings: ResolvedKeybindingsConfig;
-  onAddTerminalContext: (selection: TerminalContextSelection) => void;
+  onAddTerminalContext: (selection: TerminalChatInput) => void;
 }
 
 const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerminalDrawer({
@@ -1562,7 +1584,7 @@ const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerminalDra
   );
 
   const handleAddTerminalContext = useCallback(
-    (selection: TerminalContextSelection) => {
+    (selection: TerminalChatInput) => {
       if (!visible) {
         return;
       }
@@ -1604,6 +1626,7 @@ const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerminalDra
         <ThreadTerminalDrawer
           threadRef={threadRef}
           threadId={threadId}
+          workspaceRoot={worktreePath ?? project.workspaceRoot}
           cwd={cwd}
           worktreePath={effectiveWorktreePath}
           runtimeEnv={runtimeEnv}
@@ -1643,7 +1666,7 @@ interface PersistentThreadTerminalPanelProps {
   launchContext: PersistentTerminalLaunchContext | null;
   focusRequestId: number;
   keybindings: ResolvedKeybindingsConfig;
-  onAddTerminalContext: (selection: TerminalContextSelection) => void;
+  onAddTerminalContext: (selection: TerminalChatInput) => void;
   onSplitTerminal: () => void;
   onSplitTerminalVertical: () => void;
   onNewTerminal: () => void;
@@ -1775,6 +1798,7 @@ const PersistentThreadTerminalPanel = memo(function PersistentThreadTerminalPane
       visible={visible}
       threadRef={threadRef}
       threadId={threadRef.threadId}
+      workspaceRoot={threadWorktreePath ?? project.workspaceRoot}
       cwd={cwd}
       worktreePath={worktreePath}
       runtimeEnv={runtimeEnv}
@@ -2524,7 +2548,7 @@ export default function ChatView(props: ChatViewProps) {
   const [terminalUiLaunchContext, setTerminalUiLaunchContext] =
     useState<TerminalLaunchContext | null>(null);
   const [attachmentPreviewHandoffByMessageId, setAttachmentPreviewHandoffByMessageId] = useState<
-    Record<string, string[]>
+    Record<string, Array<string | undefined>>
   >({});
   const [pendingServerThreadEnvMode, setPendingServerThreadEnvMode] =
     useState<DraftThreadEnvMode | null>(null);
@@ -2574,7 +2598,10 @@ export default function ChatView(props: ChatViewProps) {
     reportedTimelineOverflowRef.current = overflows;
     setTimelineOverflows(overflows);
   }, []);
-  const attachmentPreviewHandoffByMessageIdRef = useRef<Record<string, string[]>>({});
+  const readTimelineOverflows = useCallback(() => reportedTimelineOverflowRef.current, []);
+  const attachmentPreviewHandoffByMessageIdRef = useRef<Record<string, Array<string | undefined>>>(
+    {},
+  );
   const attachmentPreviewPromotionInFlightByMessageIdRef = useRef<Record<string, true>>({});
   const fanoutStateAtom = draftFanoutStateAtom(routeThreadKey);
   const fanoutState = useAtomValue(fanoutStateAtom);
@@ -4111,6 +4138,7 @@ export default function ChatView(props: ChatViewProps) {
       threadId: activeThreadId,
       target: routeThreadRef,
       projection: serverProjection,
+      live: threadStatus === "live",
       inFlight: userInputResponsesInFlight.current,
       openQuestion:
         activeQuestionId === undefined
@@ -4125,6 +4153,7 @@ export default function ChatView(props: ChatViewProps) {
     routeKind,
     routeThreadRef,
     serverProjection,
+    threadStatus,
   ]);
   const pendingQuestionDraftKeys = useMemo(
     () =>
@@ -4447,9 +4476,10 @@ export default function ChatView(props: ChatViewProps) {
         : null,
       SENDING_SHOW_DELAY_MS,
     ) !== null;
-  const triesAgainByItself =
-    serverProjection?.runs.some((run) => run.automaticProviderRetry?.status === "scheduled") ===
-    true;
+  const scheduledRetry = serverProjection?.runs.find(
+    (run) => run.automaticProviderRetry?.status === "scheduled",
+  )?.automaticProviderRetry;
+  const triesAgainByItself = scheduledRetry !== undefined;
   const { state: mascotState, moment: mascotMoment } = useTurnMascotMoments(
     routeThreadKey,
     isWorking,
@@ -4528,7 +4558,7 @@ export default function ChatView(props: ChatViewProps) {
         ...deriveBackgroundWorkDuringRun({
           runs: serverProjection.runs,
           providerThreads: serverProjection.providerThreads,
-          turnItems: serverProjection.turnItems,
+          turnItems: backgroundWorkCandidates(serverProjection.turnItems),
           activeProviderThreadId: serverProjection.thread.activeProviderThreadId,
           pullRequests: serverProjection.thread.pullRequests,
           subagents: serverProjection.subagents,
@@ -4549,7 +4579,7 @@ export default function ChatView(props: ChatViewProps) {
       ...derivePendingBackgroundWork({
         latestRun,
         providerThreads: serverProjection.providerThreads,
-        turnItems: serverProjection.turnItems,
+        turnItems: backgroundWorkCandidates(serverProjection.turnItems),
         activeProviderThreadId: serverProjection.thread.activeProviderThreadId,
         runs: serverProjection.runs,
         pullRequests: serverProjection.thread.pullRequests,
@@ -4576,7 +4606,7 @@ export default function ChatView(props: ChatViewProps) {
   }, [attachmentPreviewHandoffByMessageId]);
   const clearAttachmentPreviewHandoff = (
     messageId: MessageId,
-    previewUrls?: ReadonlyArray<string>,
+    previewUrls?: ReadonlyArray<string | undefined>,
   ) => {
     delete attachmentPreviewPromotionInFlightByMessageIdRef.current[messageId];
     const currentPreviewUrls =
@@ -4611,7 +4641,10 @@ export default function ChatView(props: ChatViewProps) {
   // Unconfirmed messages outlive this view, so their previews are released where they leave
   // the chat: on failure, or once the server's copy replaces them.
   useEffect(() => clearAttachmentPreviewHandoffsStable, [clearAttachmentPreviewHandoffsStable]);
-  const handoffAttachmentPreviews = (messageId: MessageId, previewUrls: string[]) => {
+  const handoffAttachmentPreviews = (
+    messageId: MessageId,
+    previewUrls: Array<string | undefined>,
+  ) => {
     if (previewUrls.length === 0) return;
 
     const previousPreviewUrls = attachmentPreviewHandoffByMessageIdRef.current[messageId] ?? [];
@@ -4794,13 +4827,8 @@ export default function ChatView(props: ChatViewProps) {
     for (const item of serverUserItems) {
       const handoffUrls = attachmentPreviewHandoffByMessageId[item.messageId];
       if (handoffUrls === undefined) continue;
-      let imageIndex = 0;
-      for (const attachment of item.attachments) {
-        if (attachment.type !== "image") continue;
-        const handoffUrl = handoffUrls[imageIndex];
-        imageIndex += 1;
-        if (handoffUrl !== undefined) urls.set(attachment.id, handoffUrl);
-      }
+      for (const [id, url] of handedOffPreviewUrlById(item.attachments, handoffUrls))
+        urls.set(id, url);
     }
     return urls;
   }, [attachmentPreviewHandoffByMessageId, serverAttachmentUrlById, serverUserItems]);
@@ -4819,12 +4847,40 @@ export default function ChatView(props: ChatViewProps) {
   const serverAttempts = serverProjection?.attempts;
   const serverNodes = serverProjection?.nodes;
   const serverPlans = serverProjection?.plans;
+  const projectedRuns = serverProjection?.runs;
+  const movedTo = serverProjection?.thread.movedTo ?? activeThreadShell?.source.movedTo;
+  // A provider-native subagent cannot take messages: a status bar replaces the
+  // composer and its strips. Its approvals and questions are asked on the
+  // top-level parent thread.
+  const showProviderSubagentBar = isProviderSubagent;
+  // A bar stands in for the composer and its strips: a provider subagent, or a bot chat
+  // while Bots are off.
+  const composerReplaced =
+    movedTo !== undefined || showProviderSubagentBar || parkedBot !== undefined;
+  const composerMounted =
+    !composerReplaced &&
+    (!props.comparisonColumn || pendingApprovals.length > 0 || activePendingUserInput !== null);
+  const showsQueuedRuns =
+    composerMounted &&
+    isServerThread &&
+    activeThreadId !== null &&
+    activeThread?.environmentId !== undefined;
+  const queuedMessageIds = useMemo(
+    () =>
+      !showsQueuedRuns || projectedRuns === undefined || serverMessages === undefined
+        ? undefined
+        : getUserQueuedThreadRuns({ runs: projectedRuns, messages: serverMessages }).map(
+            (run) => run.userMessageId,
+          ),
+    [projectedRuns, serverMessages, showsQueuedRuns],
+  );
   const serverTimelineEntries = useMemo(() => {
     const projection = projectThreadTimelineEntries(activeThreadKey, {
       visibleTurnItems: serverVisibleTurnItems,
       optimisticMessages: optimisticUserMessages,
       anchoredMessages: anchoredTimelineMessages,
       attachmentUrlById: timelineAttachmentUrlById,
+      ...(queuedMessageIds?.length ? { queuedMessageIds } : {}),
       ...(serverAttempts !== undefined && serverNodes !== undefined && serverPlans !== undefined
         ? {
             attempts: serverAttempts,
@@ -4838,6 +4894,7 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadKey,
     anchoredTimelineMessages,
     optimisticUserMessages,
+    queuedMessageIds,
     serverVisibleTurnItems,
     serverAttempts,
     serverNodes,
@@ -4887,6 +4944,13 @@ export default function ChatView(props: ChatViewProps) {
     rememberedForActive: peekRememberedThreadTimeline<typeof timelineEntries>(activeThreadKey),
   });
   const displayedTimelineKey = displayedTimeline.displayThreadKey ?? routeThreadKey;
+  const [bannerLaneElement, setBannerLaneElement] = useState<HTMLDivElement | null>(null);
+  const bannerRoom = useBannerRoom(
+    bannerLaneElement,
+    displayedTimelineKey,
+    readTimelineOverflows,
+    timelineOverflows,
+  );
   const paintOnlyDisplayedTimeline = isPaintOnlyThreadTimeline(
     displayedTimeline.displayThreadKey,
     activeThreadKey,
@@ -5237,25 +5301,14 @@ export default function ChatView(props: ChatViewProps) {
   const onMediaJumpHandledStable = useStableCallback((sequence: number) =>
     setMediaJump((current) => (current?.sequence === sequence ? null : current)),
   );
-  const pendingSearchJump = useAtomValue(pendingThreadSearchJumpAtom);
-  useEffect(() => {
-    if (
-      !pendingSearchJump ||
-      !routeThreadDetailRef ||
-      pendingSearchJump.environmentId !== routeThreadDetailRef.environmentId ||
-      pendingSearchJump.threadId !== routeThreadDetailRef.threadId
-    )
-      return;
-    const item = searchJumpTarget(pendingSearchJump);
-    if (item)
-      setMediaJump({
-        item,
-        sequence: ++mediaJumpSequence.current,
-        threadKey: activeThreadKey,
-        highlight: true,
-      });
-    appAtomRegistry.set(pendingThreadSearchJumpAtom, null);
-  }, [pendingSearchJump, routeThreadDetailRef, activeThreadKey]);
+  useThreadSearchJump(routeThreadDetailRef, (item) => {
+    setMediaJump({
+      item,
+      sequence: ++mediaJumpSequence.current,
+      threadKey: activeThreadKey,
+      highlight: true,
+    });
+  });
   useEffect(() => {
     if (
       !mediaJump ||
@@ -5332,24 +5385,12 @@ export default function ChatView(props: ChatViewProps) {
   // When context is enabled, keep a hidden, off-flow strip mounted so the composer
   // can measure whether its relocated controls fit. The visible chrome remains
   // content-driven: Git/environment context or controls that actually fit.
-  // A provider-native subagent cannot take messages: a status bar replaces the
-  // composer and its strips. Its approvals and questions are asked on the
-  // top-level parent thread.
-  const showProviderSubagentBar = isProviderSubagent;
-  // A bar stands in for the composer and its strips: a provider subagent, or a bot chat
-  // while Bots are off.
-  const movedTo = serverProjection?.thread.movedTo ?? activeThreadShell?.source.movedTo;
   const moveThread = serverProjection?.thread ?? activeThreadShell?.source;
   const movedFrom =
     moveThread === undefined || moveThread.id !== activeThreadId
       ? undefined
       : getThreadMovedFrom(moveThread, moveThread.movedFrom ?? activeThreadShell?.source.movedFrom);
   useCarryMovedDraft(movedFrom, activeThreadRef);
-  const composerReplaced =
-    movedTo !== undefined || showProviderSubagentBar || parkedBot !== undefined;
-  const composerMounted =
-    !composerReplaced &&
-    (!props.comparisonColumn || pendingApprovals.length > 0 || activePendingUserInput !== null);
   // Compared chats share a composer outside their timelines. Their hidden overlays
   // never measure a positive height to replace the last draft's full-window inset.
   const hideComposerOverlay = props.comparisonColumn && !composerMounted;
@@ -6289,8 +6330,9 @@ export default function ChatView(props: ChatViewProps) {
   };
   const restoreRecoveredQueuedEditStable = useStableCallback(restoreRecoveredQueuedEdit);
   const discardRecoveredQueuedEditStable = useStableCallback(discardRecoveredQueuedEdit);
-  const addTerminalContextToDraft = (selection: TerminalContextSelection) => {
-    composerRef.current?.addTerminalContext(selection);
+  const addTerminalContextToDraft = (selection: TerminalChatInput) => {
+    if (selection instanceof File) composerRef.current?.addDroppedFiles([selection]);
+    else composerRef.current?.addTerminalContext(selection);
   };
   const addTerminalContextToDraftStable = useStableCallback(addTerminalContextToDraft);
   const setTerminalOpen = (open: boolean) => {
@@ -6887,6 +6929,8 @@ export default function ChatView(props: ChatViewProps) {
   };
   const addDiffSurfaceStable = useStableCallback(addDiffSurface);
   const openChangesFromThreadPanel = () => {
+    if (!activeThreadRef || !isServerThread || !isGitRepo) return;
+    useDiffPanelStore.getState().selectGitScope(activeThreadRef, "branch");
     addDiffSurface();
   };
   const openChangesFromThreadPanelStable = useStableCallback(openChangesFromThreadPanel);
@@ -7892,19 +7936,22 @@ export default function ChatView(props: ChatViewProps) {
     pageScrollControllerRef.current?.releaseActiveKey();
   };
   const onComposerPageScrollReleaseStable = useStableCallback(onComposerPageScrollRelease);
-  // Live-follow stays active after send/thread-open until an actual list scroll
-  // gesture opts out.
-  const scrollToEnd = (animated: boolean = false) => {
-    cancelPositionRestoreRef.current?.();
+  const resumeTimelineFollow = () => {
     isAtEndRef.current = true;
     timelineScrollModeRef.current = "following-end";
     liveFollowUserScrollGenerationRef.current = anchorUserScrollGenerationRef.current;
     setTimelineLiveFollowEnabled(true);
-    pendingTimelineAnchorRef.current = null;
-    activeTimelineAnchorIndexRef.current = null;
+    setTimelineAnchor(releaseChatTimelineAnchor);
     showScrollDebouncer.current.cancel();
     setShowScrollToBottom(false);
-    setTimelineAnchor(releaseChatTimelineAnchor);
+  };
+  // Live-follow stays active after send/thread-open until an actual list scroll
+  // gesture opts out.
+  const scrollToEnd = (animated: boolean = false) => {
+    cancelPositionRestoreRef.current?.();
+    pendingTimelineAnchorRef.current = null;
+    activeTimelineAnchorIndexRef.current = null;
+    resumeTimelineFollow();
     // The anchored end space must be gone before the scroll measures, or the
     // list lands short of the real end (#6519).
     requestAnimationFrame(() => {
@@ -7912,7 +7959,8 @@ export default function ChatView(props: ChatViewProps) {
         currentRouteThreadKeyRef.current === routeThreadKey &&
         timelineScrollModeRef.current === "following-end"
       ) {
-        void legendListRef.current?.scrollToEnd?.({ animated });
+        const list = legendListRef.current;
+        void list?.scrollToEnd?.({ animated: animated && !isLongTimelineJump(list.getState()) });
       }
     });
   };
@@ -8161,7 +8209,9 @@ export default function ChatView(props: ChatViewProps) {
         void list
           .scrollToIndex({
             index: anchorIndex,
-            animated: !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+            animated:
+              !window.matchMedia("(prefers-reduced-motion: reduce)").matches &&
+              !isLongTimelineJump(list.getState(), anchorIndex),
             viewPosition: 0,
             viewOffset: CHAT_LIST_ANCHOR_OFFSET,
           })
@@ -8222,6 +8272,9 @@ export default function ChatView(props: ChatViewProps) {
   const onTimelineAnchorSizeChangedStable = useStableCallback(onTimelineAnchorSizeChanged);
 
   const onToolOutputCollapsedAtEnd = () => {
+    // Pressing a row above the end pauses follow. Closing it can bring the end
+    // back without a scroll event, even before the list reported the gap.
+    if (timelineScrollModeRef.current === "free-scrolling") resumeTimelineFollow();
     composerRef.current?.restoreAfterTimelineReachedEnd();
   };
   const onToolOutputCollapsedAtEndStable = useStableCallback(onToolOutputCollapsedAtEnd);
@@ -8236,22 +8289,13 @@ export default function ChatView(props: ChatViewProps) {
       return;
     }
     if (isAtEndRef.current === isAtEnd) return;
-    isAtEndRef.current = isAtEnd;
     if (isAtEnd) {
       if (timelineScrollIntentRef.current === "toward-end") {
         composerRef.current?.restoreAfterTimelineReachedEnd();
       }
-      timelineScrollModeRef.current = "following-end";
-      liveFollowUserScrollGenerationRef.current = anchorUserScrollGenerationRef.current;
-      setTimelineLiveFollowEnabled(true);
-      // Reachable only once manual navigation has already broken follow, so
-      // the anchored turn framing is over: the user scrolled back to the live
-      // edge and expects the stream to stick to it again, exactly like the
-      // scroll-to-bottom pill (#6519).
-      setTimelineAnchor(releaseChatTimelineAnchor);
-      showScrollDebouncer.current.cancel();
-      setShowScrollToBottom(false);
+      resumeTimelineFollow();
     } else {
+      isAtEndRef.current = false;
       timelineScrollModeRef.current = "free-scrolling";
       liveFollowUserScrollGenerationRef.current = null;
       showScrollDebouncer.current.maybeExecute();
@@ -8380,8 +8424,8 @@ export default function ChatView(props: ChatViewProps) {
       );
     }, 0);
     for (const removedMessage of removedMessages) {
-      const previewUrls = collectUserMessageBlobPreviewUrls(removedMessage);
-      if (previewUrls.length > 0) {
+      const previewUrls = previewUrlsToHandOff(removedMessage);
+      if (previewUrls.some((url) => url !== undefined)) {
         handoffAttachmentPreviewsStable(removedMessage.id, previewUrls);
         continue;
       }
@@ -8820,36 +8864,18 @@ export default function ChatView(props: ChatViewProps) {
   const handleUnsnoozeActiveThreadStable = useStableCallback(handleUnsnoozeActiveThread);
   const [isRestoringThreadBranch, setIsRestoringThreadBranch] = useState(false);
   const [branchRestoreConfirmOpen, setBranchRestoreConfirmOpen] = useState(false);
-  // Once revealed for a given mismatch, the banner stays mounted until the
-  // mismatch changes or resolves, so clearing the draft doesn't flicker it.
-  const [revealedBranchMismatchKey, setRevealedBranchMismatchKey] = useState<string | null>(null);
   // Dismissal lives in a module-level set (survives remounts); this tick just
   // forces a re-render so the banner leaves immediately.
   const [, setBranchMismatchDismissTick] = useState(0);
-  const composerHasDraftContent = useComposerDraftStore((store) =>
-    composerDraftHasUserContent(store.getComposerDraft(composerDraftTarget)),
-  );
   const activeBranchMismatchKey = branchMismatchKey(
     activeThread?.id ?? null,
     localCheckoutBranchMismatch,
   );
-  const showBranchMismatchBanner = shouldShowBranchMismatchBanner({
-    hasMismatch: localCheckoutBranchMismatch !== null,
-    isDismissed: isBranchMismatchDismissedForSession(activeBranchMismatchKey),
-    composerHasContent: composerHasDraftContent,
-    wasShownForCurrentMismatch:
-      revealedBranchMismatchKey !== null && revealedBranchMismatchKey === activeBranchMismatchKey,
-  });
-  useEffect(() => {
-    setRevealedBranchMismatchKey((revealed) => {
-      if (showBranchMismatchBanner) {
-        return activeBranchMismatchKey;
-      }
-      // Hysteresis is scoped to an uninterrupted mismatch: reset when the
-      // mismatch resolves or changes so a recurrence re-gates on intent.
-      return revealed !== null && revealed !== activeBranchMismatchKey ? null : revealed;
-    });
-  }, [activeBranchMismatchKey, showBranchMismatchBanner]);
+  const showBranchMismatchBanner = useBranchMismatchBanner(
+    composerDraftTarget,
+    activeBranchMismatchKey,
+    isBranchMismatchDismissedForSession(activeBranchMismatchKey),
+  );
   const handleSwitchCheckoutToThread = async () => {
     if (!canWriteSourceControl) return;
     if (
@@ -8875,7 +8901,12 @@ export default function ChatView(props: ChatViewProps) {
           stackedThreadToast({
             type: "error",
             title: "Could not switch checkout",
-            description: gitFailureDescription(squashAtomCommandFailure(checkoutResult)),
+            ...checkoutFailure(
+              squashAtomCommandFailure(checkoutResult),
+              environmentId,
+              activeThread.id,
+              router,
+            ),
           }),
         );
       }
@@ -8920,12 +8951,7 @@ export default function ChatView(props: ChatViewProps) {
   // accepts a completed run while its provider still has background work.
   // App-owned monitors (monitor_start) wake the agent like its own background
   // work, so they share this line rather than a strip under the title bar.
-  const threadMonitorsQuery = useEnvironmentQuery(
-    activeThreadId === null
-      ? null
-      : orchestrationEnvironment.monitors({ environmentId, input: { threadId: activeThreadId } }),
-  );
-  const threadMonitors = threadMonitorsQuery.data;
+  const threadMonitors = useThreadMonitors(environmentId, activeThreadId);
   const helperSubagents = serverProjection?.subagents;
   const helperPullRequests = (activeThreadShell ?? activeThread)?.pullRequests;
   const stopHelperSummary = useMemo(
@@ -8976,10 +9002,10 @@ export default function ChatView(props: ChatViewProps) {
   const [stoppingMonitorId, setStoppingMonitorId] = useState<string | null>(null);
   const activeBackgroundTasks = useMemo(() => {
     if (activeThreadId === null) return keep.backgroundTasks([]);
-    const tasks = new Map(pendingBackgroundTasks.map((task) => [task.taskId, task]));
-    for (const task of activeThreadShell?.pendingBackgroundTasks ?? []) {
-      tasks.set(task.taskId, task);
-    }
+    const tasks = mergeBackgroundTasks(
+      pendingBackgroundTasks,
+      activeThreadShell?.pendingBackgroundTasks,
+    );
     for (const monitor of threadMonitors ?? []) {
       const taskId = `${APP_MONITOR_TASK_PREFIX}${monitor.monitorId}`;
       tasks.set(taskId, {
@@ -9341,6 +9367,7 @@ export default function ChatView(props: ChatViewProps) {
         ? presentation.items[0]
         : undefined;
     const progress =
+      warning ||
       isWorking ||
       activePendingApproval ||
       activePendingUserInput ||
@@ -9356,6 +9383,14 @@ export default function ChatView(props: ChatViewProps) {
       : undefined;
     const titleRowMonitorId = bannerStops.titleRowMonitorId;
     const titleRowMonitorLabel = presentation.items[0]?.label ?? "monitor";
+    const details =
+      presentation.items.length === 1 && presentation.items[0]?.childThreadId === undefined
+        ? []
+        : backgroundWorkDetails(
+            presentation.items,
+            progress?.taskId ?? null,
+            canStopThreadMonitors,
+          );
     // A lone subagent's name is the link that opens it, so the title leaves it out
     // instead of reading "Waiting on subagent Review Review". Words after the
     // name ("Subagent Review running") follow the link.
@@ -9415,13 +9450,12 @@ export default function ChatView(props: ChatViewProps) {
         ) : (
           (progress?.line ?? title)
         ),
-      // A single named item is already in the title.
       description:
-        presentation.items.length === 1 && presentation.items[0]?.childThreadId === undefined
+        details.length === 0
           ? undefined
-          : presentation.items.map((item, index) => {
+          : details.map(({ item, label }, index) => {
               const childThreadId = item.childThreadId;
-              const separator = index < presentation.items.length - 1 ? "," : null;
+              const separator = index < details.length - 1 ? "," : null;
               const monitorId = item.taskId.startsWith(APP_MONITOR_TASK_PREFIX)
                 ? item.taskId.slice(APP_MONITOR_TASK_PREFIX.length)
                 : null;
@@ -9446,7 +9480,7 @@ export default function ChatView(props: ChatViewProps) {
                     </span>
                   ) : monitorId !== null && canStopThreadMonitors ? (
                     <span className="inline-flex items-center gap-0.5 whitespace-nowrap">
-                      {item.label}
+                      {label}
                       <Button
                         variant="ghost"
                         size="icon-tiny"
@@ -10236,8 +10270,8 @@ export default function ChatView(props: ChatViewProps) {
       const context = getShortcutContextStable(event.target);
       if (context.terminalFocus || context.previewFocus || context.modelPickerOpen) return;
       event.preventDefault();
+      // Escape in the bar restores its opener. Outside it, keep the user's new focus.
       closeThreadFindStable();
-      focusComposerStable();
     };
     window.addEventListener("keydown", handler, true);
     window.addEventListener("keydown", dismissFind);
@@ -10304,8 +10338,12 @@ export default function ChatView(props: ChatViewProps) {
     return window.desktopBridge?.onMenuAction((action) => {
       if (action === "rightPanel.toggle") toggleRightPanelStable();
       else if (action === "rightPanel.toggleMaximized") toggleRightPanelMaximizedStable();
+      else if (action === "rightPanel.close" && activeRightPanelSurface)
+        closeRightPanelSurfaceStable(activeRightPanelSurface);
     });
   }, [
+    activeRightPanelSurface,
+    closeRightPanelSurfaceStable,
     paneFocused,
     props.comparisonColumn,
     toggleRightPanelStable,
@@ -10358,6 +10396,8 @@ export default function ChatView(props: ChatViewProps) {
     routeThreadKey: string;
     canRestoreFiles: boolean;
     startsNewSession: boolean;
+    /** The newest run the chat showed when the question came up. */
+    throughRunOrdinal: number | undefined;
   } | null>(null);
 
   if (pendingRevert && pendingRevert.routeThreadKey !== routeThreadKey) {
@@ -10463,6 +10503,7 @@ export default function ChatView(props: ChatViewProps) {
     turnCount: number,
     messageId: MessageId,
     restoreFiles?: boolean,
+    throughRunOrdinal = serverProjection ? newestRunOrdinal(serverProjection.runs) : undefined,
   ) => {
     const localApi = readLocalApi();
     if (
@@ -10524,6 +10565,7 @@ export default function ChatView(props: ChatViewProps) {
         routeThreadKey,
         canRestoreFiles,
         startsNewSession: rewindPlan?.startsNewSession ?? false,
+        throughRunOrdinal,
       });
       return;
     }
@@ -10564,6 +10606,7 @@ export default function ChatView(props: ChatViewProps) {
             commandId,
             threadId: activeThread.id,
             turnCount: targetTurnCount,
+            ...(throughRunOrdinal === undefined ? {} : { throughRunOrdinal }),
             knownCheckpoints: serverProjection?.checkpoints ?? [],
             restoreFiles: restore,
           },
@@ -10586,7 +10629,7 @@ export default function ChatView(props: ChatViewProps) {
           context: message.context,
         },
         afterOrdinal: targetTurnCount,
-        throughOrdinal: rewindThroughOrdinal(serverProjection?.runs ?? []),
+        throughOrdinal: throughRunOrdinal ?? 0,
       });
       try {
         await waitForRevertedMessage(routeThreadRef, backup.pending, rewind, putBackLate);
@@ -10626,6 +10669,7 @@ export default function ChatView(props: ChatViewProps) {
       setThreadError(activeThread.id, "Interrupt the current turn before reverting checkpoints.");
       return;
     }
+    const throughRunOrdinal = serverProjection && newestRunOrdinal(serverProjection.runs);
     const localApi = readLocalApi();
     const confirmed =
       localApi == null
@@ -10645,6 +10689,7 @@ export default function ChatView(props: ChatViewProps) {
         threadId: activeThread.id,
         checkpointId: input.checkpointId,
         scopeId: input.scopeId,
+        ...(throughRunOrdinal === null ? {} : { throughRunOrdinal }),
       },
     });
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
@@ -10898,7 +10943,7 @@ export default function ChatView(props: ChatViewProps) {
       model: context.selectedModel,
       models: context.selectedProviderModels,
       effort: context.selectedPromptEffort,
-      text: context.prompt.trim(),
+      text: context.prompt,
     });
     if (!composerRef.current?.validateProviderInput(text))
       throw new Error("The message is too long for this provider.");
@@ -10930,7 +10975,7 @@ export default function ChatView(props: ChatViewProps) {
         const creation = createThread({
           environmentId,
           input: {
-            commandId: CommandId.make(`scheduled-message-thread:${commandId}`),
+            commandId: CommandId.make(`scheduled-message-thread:${activeThread.id}`),
             threadId: activeThread.id,
             projectId: activeProject.id,
             title,
@@ -10949,37 +10994,53 @@ export default function ChatView(props: ChatViewProps) {
         );
         if (applied._tag === "Failure") throw squashAtomCommandFailure(applied);
       }
-      const scheduleRequest = upsertScheduledMessage({
-        environmentId,
-        input: {
-          commandId,
-          title,
-          prompt: text,
-          enabled: true,
-          schedule: {
-            type: "once",
-            runAt,
-            ...(target.wasDraft ? { prepareWorkspace: true } : {}),
-          },
-          projectId: activeProject.id,
-          threadId: activeThread.id,
-          workspaceStrategy: target.workspaceStrategy,
-          modelSelection: context.selectedModelSelection,
-          // Decided when it is sent, from this message.
-          ...(target.autoModel && { autoModel: true }),
-          runtimeMode,
-          interactionMode: context.interactionMode,
-          creationSource: "web",
+      const input = {
+        title,
+        prompt: text,
+        enabled: true,
+        schedule: {
+          type: "once",
+          runAt,
+          ...(target.wasDraft ? { prepareWorkspace: true } : {}),
         },
-      });
-      const scheduled = await settle(scheduleRequest);
+        projectId: activeProject.id,
+        threadId: activeThread.id,
+        workspaceStrategy: target.workspaceStrategy,
+        modelSelection: context.selectedModelSelection,
+        // Decided when it is sent, from this message.
+        ...(target.autoModel && { autoModel: true }),
+        runtimeMode,
+        interactionMode: context.interactionMode,
+        creationSource: "web",
+      } satisfies ScheduledTaskUpsertInput;
+      const scheduled = await scheduleMessageOnce(
+        environmentId,
+        activeThread.id,
+        text,
+        runAt,
+        (id) =>
+          settle(upsertScheduledMessage({ environmentId, input: { ...input, commandId: id } })),
+      );
+      const computer = privateNameNow(
+        "Computer",
+        environmentId,
+        activeEnvironment?.label ?? "this computer",
+      );
+      if (isUnanswered(scheduled)) {
+        throw new Error(
+          `Could not confirm the schedule on ${computer}. Try again with the same message to check.`,
+        );
+      }
       if (scheduled._tag === "Failure") throw squashAtomCommandFailure(scheduled);
       scheduledMessageTargetRef.current = null;
+      const task = scheduled.value.task;
+      const sameMessage = task.threadId === activeThread.id && task.prompt === text.trim();
       if (
+        sameMessage &&
         fingerprint ===
-        approvalRedirectDraftFingerprint(
-          useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
-        )
+          approvalRedirectDraftFingerprint(
+            useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
+          )
       ) {
         clearComposerDraftContent(composerDraftTarget);
         if (currentRouteThreadKeyRef.current === routeThreadKey) {
@@ -10989,18 +11050,19 @@ export default function ChatView(props: ChatViewProps) {
       }
       toastManager.add(
         stackedThreadToast({
-          type: "success",
-          title: "Message scheduled",
-          description: new Date(runAt).toLocaleString([], {
-            dateStyle: "medium",
-            timeStyle: "short",
-          }),
+          ...(sameMessage
+            ? scheduledMessageConfirmation(task, runAt, computer)
+            : {
+                type: "warning" as const,
+                title: "The scheduled message changed",
+                description: `Your draft was kept. Check the task on ${computer} before scheduling again.`,
+              }),
           actionProps: {
             children: "View",
             onClick: () => {
               void navigate({
                 to: "/settings/scheduled-tasks",
-                search: { environmentId, taskId: scheduled.value.task.id },
+                search: { environmentId, taskId: task.id },
               });
             },
           },
@@ -11392,7 +11454,7 @@ export default function ChatView(props: ChatViewProps) {
       // Edit mode repurposes the composer: sending saves the queued message
       // in place instead of dispatching a new turn.
       if (queuedEditSaveInFlightRef.current) return;
-      const editText = promptForSend.trim();
+      const editText = sentPromptText(promptForSend);
       const newEditImages = [...composerImages];
       const newEditFiles = [...composerFiles];
       const newEditAttachments = [...newEditImages, ...newEditFiles];
@@ -11627,7 +11689,7 @@ export default function ChatView(props: ChatViewProps) {
         model: ctxSelectedModel,
         models: ctxSelectedProviderModels,
         effort: ctxSelectedPromptEffort,
-        text: followUp.text.trim(),
+        text: followUp.text,
       });
       if (composerRef.current?.validateProviderInput(outgoingFollowUpText) === false) {
         return;
@@ -11788,14 +11850,15 @@ export default function ChatView(props: ChatViewProps) {
     const composerReviewCommentsSnapshot: ReviewCommentContext[] = [...composerReviewComments];
     const composerThreadContextsSnapshot = [...composerThreadContexts];
     // Expired terminal excerpts are not sent; their chips leave the text with them.
-    const messageTextForSend = composerTerminalContexts
-      .filter((context) => !composerTerminalContextsSnapshot.includes(context))
-      .reduce(
-        (text, context) =>
-          removeInlineContextReference(text, terminalContextReference(context).contextId).prompt,
-        promptForSend,
-      )
-      .trim();
+    const messageTextForSend = sentPromptText(
+      composerTerminalContexts
+        .filter((context) => !composerTerminalContextsSnapshot.includes(context))
+        .reduce(
+          (text, context) =>
+            removeInlineContextReference(text, terminalContextReference(context).contextId).prompt,
+          promptForSend,
+        ),
+    );
     // Records bind attachments by the id each side knows: the local id for the optimistic
     // row, the upload id (or local id on the data-URL path) on the wire; the server
     // rebinds them to the persisted id.
@@ -12994,11 +13057,15 @@ export default function ChatView(props: ChatViewProps) {
         input: { threadId: activeThreadId, requestId, decision },
       });
       if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-        const error = squashAtomCommandFailure(result);
-        setThreadError(
-          activeThreadId,
-          error instanceof Error ? error.message : "Your answer was not sent. Try again.",
-        );
+        if (notifyClosedAnswer(result)) {
+          setThreadError(activeThreadId, null);
+        } else {
+          const error = squashAtomCommandFailure(result);
+          setThreadError(
+            activeThreadId,
+            error instanceof Error ? error.message : "Your answer was not sent. Try again.",
+          );
+        }
       } else if (result._tag === "Success") setThreadError(activeThreadId, null);
       return result;
     } finally {
@@ -13043,6 +13110,7 @@ export default function ChatView(props: ChatViewProps) {
       providerAnswers[question.id] = projectPendingUserInputAnswer(
         answers[question.id],
         draft?.threadContexts ?? [],
+        question.options,
       );
       const attachments = draft ? [...draft.images, ...draft.files] : [];
       if (attachments.length === 0) continue;
@@ -13056,7 +13124,10 @@ export default function ChatView(props: ChatViewProps) {
       }
       attachmentsByQuestionId.set(
         question.id,
-        uploaded as import("@t3tools/contracts").UserInputAttachments[string],
+        uploaded.map((attachment, index) => ({
+          ...attachment,
+          draftAttachmentId: attachments[index]!.id,
+        })) as import("@t3tools/contracts").UserInputAttachments[string],
       );
     }
     userInputResponsesInFlight.current.add(responseKey);
@@ -13077,20 +13148,28 @@ export default function ChatView(props: ChatViewProps) {
       },
     });
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      const error = squashAtomCommandFailure(result);
-      setThreadError(
-        activeThreadId,
-        error instanceof Error ? error.message : "Your answer was not sent. Try again.",
-      );
+      if (notifyClosedAnswer(result)) {
+        setThreadError(activeThreadId, null);
+      } else {
+        const error = squashAtomCommandFailure(result);
+        setThreadError(
+          activeThreadId,
+          error instanceof Error ? error.message : "Your answer was not sent. Try again.",
+        );
+      }
     }
     if (result._tag === "Success") {
       setThreadError(activeThreadId, null);
       const store = useComposerDraftStore.getState();
-      const current = store.getComposerDraft(composerDraftTarget)?.prompt ?? "";
+      const current = store.getComposerDraft(composerDraftTarget);
       if (promptHoldsSentAnswer(submittedPrompt, answers))
         store.setPrompt(
           composerDraftTarget,
-          promptAfterPendingUserInputSubmit(current, submittedPrompt),
+          promptAfterPendingUserInputSubmit(
+            current?.prompt ?? "",
+            submittedPrompt,
+            current?.threadContexts,
+          ),
         );
       appAtomRegistry.update(answerReceiptsAtom, (current) => new Set([...current, requestId]));
       const drafts = usePendingUserInputDraftStore.getState();
@@ -13287,8 +13366,7 @@ export default function ChatView(props: ChatViewProps) {
       return false;
     }
 
-    const trimmed = text.trim();
-    if (!trimmed) {
+    if (!text.trim()) {
       return false;
     }
 
@@ -13310,7 +13388,7 @@ export default function ChatView(props: ChatViewProps) {
       model: ctxSelectedModel,
       models: ctxSelectedProviderModels,
       effort: ctxSelectedPromptEffort,
-      text: trimmed,
+      text,
     });
 
     const { send, settle } = claimSend();
@@ -14163,25 +14241,23 @@ export default function ChatView(props: ChatViewProps) {
 
   const rightPanelContent = activeThreadRef ? (
     renderedRightPanelSurface?.kind === "preview" ? (
-      <Suspense fallback={null}>
-        <PreviewPanel
-          mode="embedded"
-          threadRef={activeThreadRef}
-          tabId={renderedRightPanelSurface.resourceId}
-          configuredUrls={configuredPreviewUrls}
-          visible={rightPanelOpen}
-          onSendAnnotation={(annotation, image) => {
-            // Mid-turn, an annotation follows the user's steer or queue choice like a typed message.
-            const dispatchMode = resolveComposerDispatchMode({
-              running: phase === "running" || sendQueuesBehindSetup,
-              alternateModifier: false,
-              activeTurnDefault: settings.followUpBehavior,
-              canSteer: canSteerActiveTurn,
-            });
-            void onSend(undefined, dispatchMode, "foreground", { annotation, image });
-          }}
-        />
-      </Suspense>
+      <PreviewPanel
+        mode="embedded"
+        threadRef={activeThreadRef}
+        tabId={renderedRightPanelSurface.resourceId}
+        configuredUrls={configuredPreviewUrls}
+        visible={rightPanelOpen}
+        onSendAnnotation={(annotation, image) => {
+          // Mid-turn, an annotation follows the user's steer or queue choice like a typed message.
+          const dispatchMode = resolveComposerDispatchMode({
+            running: phase === "running" || sendQueuesBehindSetup,
+            alternateModifier: false,
+            activeTurnDefault: settings.followUpBehavior,
+            canSteer: canSteerActiveTurn,
+          });
+          void onSend(undefined, dispatchMode, "foreground", { annotation, image });
+        }}
+      />
     ) : renderedRightPanelSurface?.kind === "terminal" ? (
       <PersistentThreadTerminalPanel
         visible={rightPanelOpen}
@@ -14263,23 +14339,19 @@ export default function ChatView(props: ChatViewProps) {
         }
       />
     ) : renderedRightPanelSurface?.kind === "pull-requests" && activeThreadRef ? (
-      <Suspense fallback={null}>
-        <LazyThreadPullRequestsPanel threadRef={activeThreadRef} />
-      </Suspense>
+      <ThreadPullRequestsPanel threadRef={activeThreadRef} />
     ) : renderedRightPanelSurface?.kind === "device" ? (
-      <Suspense fallback={null}>
-        <DevicePanel
-          mode="embedded"
-          threadRef={activeThreadRef}
-          key={renderedRightPanelSurface.id}
-          surface={renderedRightPanelSurface}
-          visible={rightPanelOpen}
-          onDismissSetup={() => {
-            closeRightPanelSurface(renderedRightPanelSurface);
-            useRightPanelStore.getState().show(activeThreadRef);
-          }}
-        />
-      </Suspense>
+      <DevicePanel
+        mode="embedded"
+        threadRef={activeThreadRef}
+        key={renderedRightPanelSurface.id}
+        surface={renderedRightPanelSurface}
+        visible={rightPanelOpen}
+        onDismissSetup={() => {
+          closeRightPanelSurface(renderedRightPanelSurface);
+          useRightPanelStore.getState().show(activeThreadRef);
+        }}
+      />
     ) : (renderedRightPanelSurface?.kind === "files" ||
         renderedRightPanelSurface?.kind === "file") &&
       ((activeProject && activeWorkspaceRoot) ||
@@ -14321,6 +14393,11 @@ export default function ChatView(props: ChatViewProps) {
           renderedRightPanelSurface.kind === "file"
             ? (renderedRightPanelSurface.revealLine ?? null)
             : null
+        }
+        revealHeading={
+          renderedRightPanelSurface.kind === "file"
+            ? renderedRightPanelSurface.revealHeading
+            : undefined
         }
         revealRequestId={
           renderedRightPanelSurface.kind === "file" ? renderedRightPanelSurface.revealRequestId : 0
@@ -14688,8 +14765,9 @@ export default function ChatView(props: ChatViewProps) {
                 </div>
               </div>
             ) : null}
-            {/* Banners overlay the timeline without changing its content height. */}
+            {/* Banners overlay the timeline. Only a chat too short to scroll makes room for them. */}
             <div
+              ref={setBannerLaneElement}
               className={cn(
                 "chat-banner-lane pointer-events-none absolute top-0 flex flex-col",
                 // A new chat's mascot stands where a banner opens; the words go on top.
@@ -14732,11 +14810,8 @@ export default function ChatView(props: ChatViewProps) {
                 // An open chat's embers paint the background beneath.
                 !showChatBackdrop && isDraftHeroState && "bg-background",
               )}
-              // The transcript scrolls behind the composer; with embers it fades out above
-              // it (index.css) rather than over a solid floor that would cut the glow.
-              data-chat-embers={
-                chatDitherMode === "embers" && !hideComposerOverlay ? "true" : undefined
-              }
+              // Both backdrops scroll behind the composer. Only embers need a fade.
+              data-chat-embers={hideComposerOverlay ? undefined : chatDitherMode === "embers"}
               data-empty-chat={displayedTimeline.entries.length === 0 ? "true" : undefined}
               style={{ containerType: "inline-size" }}
             >
@@ -14920,6 +14995,7 @@ export default function ChatView(props: ChatViewProps) {
                   botChat={chatBot !== undefined}
                   botWakeNotes={botWakeNotes}
                   topFadeEnabled={!hasTimelineTopBanner}
+                  topRoom={bannerRoom}
                   {...(paintOnlyDisplayedTimeline || threadHistoryControls === undefined
                     ? {}
                     : { historyControls: threadHistoryControls })}
@@ -14942,9 +15018,16 @@ export default function ChatView(props: ChatViewProps) {
                   <Button
                     ref={scrollToEndButtonRef}
                     onPointerDown={(event) => event.preventDefault()}
-                    onClick={() => {
+                    onClick={(event) => {
                       composerRef.current?.restoreAfterTimelineReachedEnd();
-                      scrollToEnd(true);
+                      // This button disappears. Keep the keyboard in this pane, at the
+                      // draft's existing selection. Pointer users keep their own focus.
+                      if (document.activeElement === event.currentTarget) {
+                        composerOverlayElement
+                          ?.querySelector<HTMLElement>('[data-testid="composer-editor"]')
+                          ?.focus({ preventScroll: true });
+                      }
+                      scrollToEnd(!window.matchMedia("(prefers-reduced-motion: reduce)").matches);
                     }}
                     // Solid: at the glass opacity the transcript's text read through the pill.
                     className="pointer-events-auto [--glass-opacity:100%]"
@@ -15116,6 +15199,7 @@ export default function ChatView(props: ChatViewProps) {
                               followUpRunning={phase === "running" || sendQueuesBehindSetup}
                               isCompacting={isCompacting}
                               canInterrupt={composerStopsTurn}
+                              waitingForConnection={scheduledRetry?.networkDeadline !== undefined}
                               canSteer={canSteerActiveTurn}
                               isConnecting={isConnecting}
                               isSendBusy={
@@ -15434,13 +15518,11 @@ export default function ChatView(props: ChatViewProps) {
             activePreviewMiniPlayer &&
             previewMiniPlayerVisible &&
             (activePreviewMiniPlayer.source.kind === "device" || canOperatePreview) ? (
-              <Suspense fallback={null}>
-                <LazyThreadPreviewMiniPlayer
-                  key={`${activeThreadKey}:${previewMiniPlayerSourceKey(activePreviewMiniPlayer.source)}`}
-                  threadRef={activeThreadRef}
-                  miniPlayer={activePreviewMiniPlayer}
-                />
-              </Suspense>
+              <ThreadPreviewMiniPlayer
+                key={`${activeThreadKey}:${previewMiniPlayerSourceKey(activePreviewMiniPlayer.source)}`}
+                threadRef={activeThreadRef}
+                miniPlayer={activePreviewMiniPlayer}
+              />
             ) : null}
 
             <AlertDialog open={branchRestoreConfirmOpen} onOpenChange={setBranchRestoreConfirmOpen}>
@@ -15689,7 +15771,12 @@ export default function ChatView(props: ChatViewProps) {
                 onClick={() => {
                   if (!pendingRevert || pendingRevert.routeThreadKey !== routeThreadKey) return;
                   setPendingRevert(null);
-                  void onRevertToTurnCount(pendingRevert.turnCount, pendingRevert.messageId, false);
+                  void onRevertToTurnCount(
+                    pendingRevert.turnCount,
+                    pendingRevert.messageId,
+                    false,
+                    pendingRevert.throughRunOrdinal,
+                  );
                 }}
               >
                 Edit from here
@@ -15705,6 +15792,7 @@ export default function ChatView(props: ChatViewProps) {
                       pendingRevert.turnCount,
                       pendingRevert.messageId,
                       true,
+                      pendingRevert.throughRunOrdinal,
                     );
                   }}
                 >
@@ -15718,6 +15806,7 @@ export default function ChatView(props: ChatViewProps) {
                       pendingRevert.turnCount,
                       pendingRevert.messageId,
                       false,
+                      pendingRevert.throughRunOrdinal,
                     );
                   }}
                 >

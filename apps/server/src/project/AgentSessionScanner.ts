@@ -62,6 +62,7 @@ import * as ServerConfig from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { CLAUDE_COMPACTION_TITLE } from "../orchestration-v2/Adapters/claudePreparedCompaction.ts";
 import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
+import { savedCodexReply, withoutClaudeMemoryMarks } from "../provider/replyMarks.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ServerSettings from "../serverSettings.ts";
 import { isCompressedTranscript } from "../usage/usageTranscriptReader.ts";
@@ -141,6 +142,7 @@ const TranscriptRecord = Schema.Struct({
   parentUuid: Schema.optional(Schema.NullOr(Schema.String)),
   aiTitle: Schema.optional(Schema.String),
   customTitle: Schema.optional(Schema.String),
+  continuedInSessionId: Schema.optional(Schema.String),
   isSidechain: Schema.optional(Schema.Boolean),
   isMeta: Schema.optional(Schema.Boolean),
   isCompactSummary: Schema.optional(Schema.Boolean),
@@ -150,6 +152,7 @@ const TranscriptRecord = Schema.Struct({
       type: Schema.optional(Schema.String),
       prompt: TranscriptMessage.fields.content,
       commandMode: Schema.optional(Schema.String),
+      isMeta: Schema.optional(Schema.Boolean),
     }),
   ),
   payload: Schema.optional(
@@ -368,7 +371,13 @@ function claudeRole(record: DecodedTranscriptRecord): "user" | "assistant" | und
 }
 
 function isHiddenClaudeRecord(record: DecodedTranscriptRecord): boolean {
-  return record.isSidechain === true || record.isMeta === true || record.isCompactSummary === true;
+  return (
+    record.isSidechain === true ||
+    record.isMeta === true ||
+    record.isCompactSummary === true ||
+    // A message another agent sent it in the middle of a turn is marked on the attachment.
+    record.attachment?.isMeta === true
+  );
 }
 
 // Where the run of sticky `block` matches at the start of `text` ends.
@@ -423,7 +432,9 @@ function claudeText(record: DecodedTranscriptRecord) {
   const text = extractText(
     record.type === "attachment" ? record.attachment?.prompt : record.message?.content,
   );
-  return role === "user" ? claudeUserText(text) : { text, titleText: text };
+  if (role === "user") return claudeUserText(text);
+  const reply = withoutClaudeMemoryMarks(text);
+  return { text: reply, titleText: reply };
 }
 
 /** Claude Code's note before a command that it runs itself, or what the command printed. */
@@ -509,7 +520,7 @@ function claudeRewinds(records: DecodedTranscriptRecord[]) {
 // text ahead of the real request. Skip these leading blocks when deriving a
 // title; imported messages keep them, since a user can quote a reminder too.
 const CLAUDE_TITLE_PREAMBLE =
-  /^(?:\s*(?:<system-reminder>[\s\S]*?<\/system-reminder>|<project id="chan_[^"\s]+" type="project">(?:[\s\S]*?<\/project>|$)))+/;
+  /^(?:\s*(?:<(system-reminder|ide_opened_file|ide_selection)>[\s\S]*?<\/\1>|<project id="chan_[^"\s]+" type="project">(?:[\s\S]*?<\/project>|$)))+/;
 
 /** Keep visible user and assistant text while ignoring tools, reasoning, and malformed records. */
 export function parseAgentSessionTranscript(
@@ -546,6 +557,7 @@ function parseAgentSessionRecords(
   // Claude filenames are session IDs. Codex rollout filenames include extra
   // timestamp text, so only transcript metadata can provide a resumable ID.
   let providerSessionId = input.source === "codex" ? "" : input.fallbackSessionId;
+  const namedByFile = CLAUDE_SESSION_ID_PATTERN.test(input.fallbackSessionId);
   let title: string | null = null;
   // The name given with /rename. Claude goes on writing titles of its own beside it.
   let givenTitle: string | undefined;
@@ -654,7 +666,7 @@ function parseAgentSessionRecords(
     recordIndex += 1;
     if (input.source === "claudeAgent") {
       if (isHiddenClaudeRecord(record)) continue;
-      if (record.sessionId?.trim()) providerSessionId = record.sessionId.trim();
+      if (!namedByFile && record.sessionId?.trim()) providerSessionId = record.sessionId.trim();
       if (record.aiTitle?.trim()) title = titleFromText(record.aiTitle, 200);
       if (record.customTitle?.trim()) givenTitle = titleFromText(record.customTitle, 200);
       const messageModel = record.message?.model?.trim();
@@ -720,7 +732,9 @@ function parseAgentSessionRecords(
       continue;
     }
 
-    const extractedText = extractText(record.payload.content);
+    const savedText = extractText(record.payload.content);
+    const extractedText =
+      record.payload.role === "assistant" ? savedCodexReply(savedText) : savedText;
     if (extractedText.length === 0) continue;
     if (record.payload.role === "user" && canonicalCodexResponseUserIndices.has(recordIndex)) {
       continue;
@@ -845,6 +859,10 @@ function normalizeForWorktreeMatch(value: string, caseFold: boolean): string {
   return caseFold ? normalized.toLowerCase() : normalized;
 }
 
+/** Claude opens a session by its file's name. A fork starts with lines that carry another one's id. */
+export const CLAUDE_SESSION_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 /** Whether a Codex session belongs to a subagent, a review or a compaction, not to the person. */
 function isCodexSubagentMeta(type: unknown, source: unknown): boolean {
   return (
@@ -930,20 +948,65 @@ function isGrownTranscript(
 /** Claude writes the name again as a session grows, and looks this far back for it itself. */
 const CLAUDE_NAME_TAIL_BYTES = 64 * 1024;
 
-/** The name a Claude session was given last, with /rename or by SSHCode for a copy of its own. */
-async function readClaudeSessionName(
-  handle: NodeFSP.FileHandle,
-  size: number,
-): Promise<string | undefined> {
+/** The last lines of a Claude session, newest first. */
+async function readClaudeTail(handle: NodeFSP.FileHandle, size: number): Promise<string[]> {
   const tail = Buffer.alloc(Math.min(size, CLAUDE_NAME_TAIL_BYTES));
   const { bytesRead } = await handle.read(tail, 0, tail.length, size - tail.length);
-  const lines = tail.toString("utf8", 0, bytesRead).split("\n");
-  for (const line of lines.toReversed()) {
+  return tail.toString("utf8", 0, bytesRead).split("\n").toReversed();
+}
+
+/** The name a Claude session was given last, with /rename or by SSHCode for a copy of its own. */
+function claudeSessionName(newestLines: ReadonlyArray<string>): string | undefined {
+  for (const line of newestLines) {
     if (!line.includes('"customTitle"')) continue;
     const name = Option.getOrUndefined(decodeTranscriptRecord(line))?.customTitle;
     if (name !== undefined) return name;
   }
   return undefined;
+}
+
+/**
+ * Whether the conversation moved into another session, which starts with a copy of it, as when a
+ * terminal's session goes to the background. Once more was said here too, both stand for themselves.
+ */
+async function claudeWentOnElsewhere(
+  filePath: string,
+  newestLines: ReadonlyArray<string>,
+): Promise<boolean> {
+  if (!newestLines.some((line) => line.includes('"continued-in"'))) return false;
+  for (const line of newestLines) {
+    const record = Option.getOrUndefined(decodeTranscriptRecord(line));
+    if (record === undefined) continue;
+    if (claudeRole(record) !== undefined && !isHiddenClaudeRecord(record)) return false;
+    if (record.type !== "continued-in") continue;
+    const id = record.continuedInSessionId ?? "";
+    if (!CLAUDE_SESSION_ID_PATTERN.test(id)) return false;
+    // The new file can contain this same pointer, or still be empty if the
+    // move was interrupted. The session index skips symbolic links too.
+    const name = `${id}.jsonl`;
+    if (NodePath.basename(filePath).toLowerCase() === name.toLowerCase()) return false;
+    const next = NodePath.join(NodePath.dirname(filePath), name);
+    return NodeFSP.lstat(next).then(
+      (info) => info.isFile() && info.size > 0,
+      () => false,
+    );
+  }
+  return false;
+}
+
+async function claudeFileWentOnElsewhere(file: {
+  readonly filePath: string;
+  readonly size: number;
+}) {
+  const handle = await NodeFSP.open(file.filePath, "r").catch(() => null);
+  try {
+    if (!handle) return false;
+    return await claudeWentOnElsewhere(file.filePath, await readClaudeTail(handle, file.size));
+  } catch {
+    return false;
+  } finally {
+    await handle?.close();
+  }
 }
 
 /** Finish the first turn before deriving its prompt. Large selected records leave the title unknown. */
@@ -974,6 +1037,7 @@ async function* readNativeHead(file: NativeSessionFile): AsyncGenerator<NativeSe
             .at(-1)
             ?.replace(/\.jsonl$/, "") ?? "")
         : "";
+    const namedByFile = CLAUDE_SESSION_ID_PATTERN.test(nativeId);
     let reader = createTranscriptJsonReader((bytes) => {
       recordBytes += bytes;
       if (recordBytes > 256 * 1024) throw new TranscriptJsonLimitError("Oversized head record");
@@ -1013,7 +1077,8 @@ async function* readNativeHead(file: NativeSessionFile): AsyncGenerator<NativeSe
           subagent ||= nativeId === "" && isCodexSubagentMeta(record.type, record.payload?.source);
           nativeId ||= record.payload?.id?.trim() || record.payload?.session_id?.trim() || "";
         }
-        if (file.provider === "claudeAgent" && record.sessionId) nativeId = record.sessionId;
+        if (file.provider === "claudeAgent" && record.sessionId && !namedByFile)
+          nativeId = record.sessionId;
         ended =
           file.provider === "claudeAgent"
             ? record.type === "assistant" && record.isSidechain !== true && record.isMeta !== true
@@ -1078,9 +1143,11 @@ async function* readNativeHead(file: NativeSessionFile): AsyncGenerator<NativeSe
     )
       return;
     if (!(await stillListed())) return;
-    const name =
-      file.provider === "claudeAgent" ? await readClaudeSessionName(handle, file.size) : undefined;
+    const newestLines =
+      file.provider === "claudeAgent" ? await readClaudeTail(handle, file.size) : [];
+    const name = claudeSessionName(newestLines);
     if (name === CLAUDE_COMPACTION_TITLE) return;
+    if (await claudeWentOnElsewhere(file.filePath, newestLines)) return;
     const canonicalPrompt =
       file.provider === "codex" && !ambiguous
         ? (records.map(codexTypedPrompt).find((text) => text?.trim()) ?? null)
@@ -2057,6 +2124,11 @@ export const make = Effect.gen(function* () {
           ) {
             return Option.some<AgentSessionRecentThread>({ _tag: "Skipped" });
           }
+          if (
+            candidate.source === "claudeAgent" &&
+            (yield* Effect.promise(() => claudeFileWentOnElsewhere(identity)))
+          )
+            return Option.none<AgentSessionRecentThread>();
           // Unusable transcripts still cost bytes, but charging a slot would block older
           // sessions on every retry because those files are never recorded as imported.
           bytesRemaining -= identity.size;

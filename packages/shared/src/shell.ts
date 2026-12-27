@@ -298,12 +298,22 @@ export type ShellEnvironmentReader = (
   shell: string,
   names: ReadonlyArray<string>,
   execFile?: ExecFileSyncLike,
+  timeoutMs?: number,
 ) => Partial<Record<string, string>>;
+
+/**
+ * How long to wait for the user's own shell. Its startup files can take many seconds right after
+ * the computer started, and without its PATH installed agents look missing until a restart.
+ */
+export const OWN_LOGIN_SHELL_TIMEOUT_MS = 20_000;
+/** For the other shells that are tried when the user's own gave no answer. */
+export const LOGIN_SHELL_TIMEOUT_MS = 5_000;
 
 export const readEnvironmentFromLoginShell: ShellEnvironmentReader = (
   shell,
   names,
   execFile = execFileThroughFile,
+  timeoutMs = LOGIN_SHELL_TIMEOUT_MS,
 ) => {
   if (names.length === 0) {
     return {};
@@ -311,7 +321,7 @@ export const readEnvironmentFromLoginShell: ShellEnvironmentReader = (
 
   const output = execFile(shell, ["-ilc", buildEnvironmentCaptureCommand(names)], {
     encoding: "utf8",
-    timeout: 5000,
+    timeout: timeoutMs,
     // Interactive shells ignore SIGTERM, so a startup file that hangs would outlast the timeout.
     killSignal: "SIGKILL",
   });

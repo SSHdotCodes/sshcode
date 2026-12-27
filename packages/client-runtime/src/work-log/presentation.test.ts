@@ -172,6 +172,24 @@ describe("workEntryIndicatesToolFailure", () => {
     );
   });
 
+  it("does not count the approval of a step as one more tool", () => {
+    const command = {
+      ...base,
+      tone: "tool",
+      itemType: "command_execution",
+      command: "pwd",
+    } as const;
+    const approval = {
+      ...base,
+      tone: "tool",
+      itemType: "approval_request",
+      requestKind: "command",
+    } as const;
+    expect(summarizeToolGroup([approval, command]).summary).toBe("Ran 1 command");
+    expect(toolGroupSummaryKind([approval, command])).toBe("command");
+    expect(summarizeToolGroup([approval]).summary).toBe("Used 1 tool");
+  });
+
   it("treats successful tool rows as success candidates", () => {
     expect(
       workEntryIndicatesToolSuccess({
@@ -272,6 +290,41 @@ describe("summarizeToolGroup", () => {
         }),
       ]).summary,
     ).toBe("Ran 1 command and created 1 chat");
+  });
+
+  it("does not count edits and commands that never happened", () => {
+    type Status = NonNullable<WorkLogPresentationEntry["toolLifecycleStatus"]>;
+    const edit = (file: string, status?: Status) =>
+      entry(`${file}-${status}`, {
+        itemType: "file_change",
+        changedFiles: [file],
+        ...(status === undefined ? {} : { toolLifecycleStatus: status }),
+      });
+    const command = (status: Status, fields: Parameters<typeof commandItem>[0] = {}) =>
+      entry(`command-${status}`, {
+        itemType: "command_execution",
+        toolLifecycleStatus: status,
+        structuredPayload: commandItem(fields),
+      });
+    const summary = (...entries: ReadonlyArray<WorkLogPresentationEntry>) =>
+      summarizeToolGroup(entries).summary;
+
+    expect(summary(edit("a", "failed"), edit("b", "declined"), edit("a", "failed"))).toBe(
+      "Tried to change 2 files",
+    );
+    expect(summary(edit("a", "failed"), edit("b", "failed"), edit("a", "completed"))).toBe(
+      "Changed 1 file",
+    );
+    expect(summary(edit("a", "inProgress"), edit("b", "stopped"), edit("c"))).toBe(
+      "Changed 3 files",
+    );
+    expect(summary(command("declined"))).toBe("Tried to run 1 command");
+    // Claude reports a refused call as failed and says why it never ran.
+    expect(summary(command("failed", { toolNonExecutionKind: "user-rejected" }))).toBe(
+      "Tried to run 1 command",
+    );
+    // A command that ended with an error did run.
+    expect(summary(command("failed", { exitCode: 1 }), command("declined"))).toBe("Ran 1 command");
   });
 
   it("deduplicates named sources ahead of ordinary actions", () => {

@@ -455,7 +455,11 @@ it.effect("serves the stored policy with the derived catalog", () =>
       tools: { future_tool: false },
       providers: {},
     });
-    expect(state.tools.map((tool) => tool.name)).toEqual(agentToolCatalog.map((tool) => tool.name));
+    expect(state.tools.map((tool) => tool.name).toSorted()).toEqual(
+      agentToolCatalog.map((tool) => tool.name).toSorted(),
+    );
+    // Settings gets words for people, agents keep theirs.
+    expect(state.tools.find((tool) => tool.name === "ask_user")?.title).toBe("Ask you a question");
     expect(state.tools.some((tool) => tool.name === "future_tool")).toBe(false);
   }).pipe(
     Effect.provide(

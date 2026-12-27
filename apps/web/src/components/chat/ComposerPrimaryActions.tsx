@@ -40,6 +40,7 @@ interface ComposerPrimaryActionsProps {
   isRunning: boolean;
   /** Stop can reach a run, including one still preparing or starting. */
   canInterrupt: boolean;
+  waitingForConnection?: boolean | undefined;
   /** The run Stop targets; a new run clears a Stop left over from the previous one. */
   runId?: string | null;
   canSteer?: boolean;
@@ -101,6 +102,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   pendingAction,
   isRunning,
   canInterrupt,
+  waitingForConnection = false,
   runId = null,
   followUpBehavior = "steer",
   canSteer = true,
@@ -144,8 +146,23 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   // Typing during a run turns the button into Send. A small Stop then stands before it, so the
   // run can still be stopped without clearing the box. A clicked Stop keeps its side of Send.
   const [stopBeforeSend, setStopBeforeSend] = useState(false);
+  const cancelRetry = waitingForConnection && !isRunning;
   const stopLabel =
-    stopPhase === "landed" ? "Stopped" : stopPhase === "pending" ? "Stopping" : "Stop generation";
+    stopPhase === "landed"
+      ? "Stopped"
+      : stopPhase === "pending"
+        ? "Stopping"
+        : cancelRetry
+          ? "Cancel retry"
+          : "Stop generation";
+  const stopTooltip =
+    stopPhase === "pending"
+      ? "Stopping…"
+      : stopPhase === "landed"
+        ? "Stopped"
+        : cancelRetry
+          ? "Cancel retry"
+          : "Interrupt";
   // Re-enables Stop if the interrupt never settles.
   useEffect(() => {
     if (stopPhase !== "pending") return;
@@ -248,9 +265,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     return (
       <Tooltip key="interrupt">
         <TooltipTrigger render={stopButton} />
-        <TooltipPopup>
-          {stopPhase === "pending" ? "Stopping…" : stopPhase === "landed" ? "Stopped" : "Interrupt"}
-        </TooltipPopup>
+        <TooltipPopup>{stopTooltip}</TooltipPopup>
       </Tooltip>
     );
   };
@@ -396,8 +411,6 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
         ? `Click to ${followUpBehavior}, Ctrl/⌘-click${alternateShortcutLabel ? ` or ${alternateShortcutLabel}` : ""} to ${alternateAction}`
         : "Queue after the current turn"
       : submitLabel);
-  const stopTooltip =
-    stopPhase === "pending" ? "Stopping…" : stopPhase === "landed" ? "Stopped" : "Interrupt";
   const primaryDisabled = isStopPrimary
     ? !canOperateThread || isStopDisabled
     : isSendBusy ||

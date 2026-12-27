@@ -13,6 +13,8 @@ type UndoOptions = {
   undo: () => Promise<AtomCommandResult<unknown, unknown>>;
   failureTitle: string;
   claim: ReturnType<typeof ThreadUndo.begin>;
+  /** Read just before sending. A restore already sent can have succeeded without a reply. */
+  offlineComputer?: () => string | null;
   /** Runs once the action can no longer be undone. */
   commit?: () => void;
 };
@@ -51,11 +53,26 @@ function refreshNotice() {
       action: latest.action,
       count: group.length,
       undo: async () => {
-        const current = group.filter(
-          (entry) => liveUndos.includes(entry) && entry.claim.isCurrent(),
-        );
-        liveUndos = liveUndos.filter((entry) => !group.includes(entry));
-        // Consume every claim before awaiting, so repeated clicks or shortcuts
+        const offline = new Set<string>();
+        const current = group.filter((entry) => {
+          if (!liveUndos.includes(entry) || !entry.claim.isCurrent()) return false;
+          const computer = entry.offlineComputer?.();
+          if (!computer) return true;
+          offline.add(computer);
+          return false;
+        });
+        if (offline.size) {
+          restartExpiry();
+          toastManager.add(
+            stackedThreadToast({
+              type: "warning",
+              title: "Undo needs a connection",
+              description: `Reconnect ${[...offline].join(", ")} and try Undo again.`,
+            }),
+          );
+        }
+        liveUndos = liveUndos.filter((entry) => !current.includes(entry));
+        // Consume each attempted claim before awaiting, so repeated clicks or shortcuts
         // cannot restore the same group twice.
         for (const entry of current) entry.claim.finish();
         refreshNotice();
@@ -105,6 +122,10 @@ export function showThreadUndoNotice(options: UndoOptions) {
   if (next === -1) liveUndos.push(options);
   else liveUndos.splice(next, 0, options);
   refreshNotice();
+  restartExpiry();
+}
+
+function restartExpiry() {
   clearTimeout(expiry);
   expiry = setTimeout(() => {
     const expired = liveUndos;

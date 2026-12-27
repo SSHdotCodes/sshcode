@@ -12,85 +12,60 @@ export { bayerThreshold, MOSAIC_CELL, MOSAIC_GAP, MOSAIC_STEPS, mosaicGapPixels,
 /** Tone levels per series in usage mosaic canvases (`USAGE_MOSAIC_LEVELS * MOSAIC_STEPS` shades). */
 export const USAGE_MOSAIC_LEVELS = 3;
 
-/** Rows of top-edge tiles along an area's curve: one 5px tile row reads as a crisp line. */
-export const AREA_BAND_ROWS = 1;
-const AREA_PEAK = 0.68;
-const AREA_FLOOR = 0.08;
-const AREA_CURVE = 1.35;
+/** How lit a bar's block is right under its bright top row, and at its foot. */
+const BLOCK_HEAD = 0.62;
+const BLOCK_FOOT = 0.34;
+/** The share of a period's width its bar takes, up to `BAR_MAX` tiles. */
+const BAR_SHARE = 0.72;
+const BAR_MAX = 12;
 
 /**
- * How lit an area's tile is, `depth` rows under the area's top edge in a column
- * whose area is `span` rows tall: solid along the edge, then thinning and fraying
- * toward the baseline without ever emptying, so a tall area keeps its shape to the bottom.
+ * How lit a tile is, `depth` rows under the top of a block `span` rows tall: a solid edge,
+ * then a body that thins a little toward its foot, so blocks stacked on each other stay apart.
  */
-export function areaLevel(depth: number, span: number): number {
-  if (depth < AREA_BAND_ROWS) return 1;
-  const fall = Math.min(1, (depth - AREA_BAND_ROWS) / Math.max(1, span - AREA_BAND_ROWS));
-  return AREA_FLOOR + (AREA_PEAK - AREA_FLOOR) * (1 - fall) ** AREA_CURVE;
+export function blockLevel(depth: number, span: number): number {
+  if (depth === 0) return 1;
+  return BLOCK_HEAD - (BLOCK_HEAD - BLOCK_FOOT) * ((depth - 1) / Math.max(1, span - 1));
 }
 
-export interface AreaCells {
-  /** Cell indices below the top band that this area shows: no area in front covers them. */
-  readonly fill: Int32Array;
-  /** The level each `fill` cell reaches, before the reveal. */
-  readonly fillLevel: Float32Array;
-  /** The top band's cells, drawn over everything so a covered area's edge still shows. */
-  readonly band: Int32Array;
+export interface BarLayout {
+  /** One tile with the lines to its right and below it, in device pixels. */
+  readonly pitch: number;
+  /** Tiles across one bar. */
+  readonly tiles: number;
+  /** The left edge of each period's bar, in device pixels. */
+  readonly lefts: readonly number[];
 }
 
 /**
- * Splits a grid among areas listed back to front. `inside[area][row * columns + column]`
- * is non-zero where the area covers the cell's centre. A cell's fill belongs to the
- * front-most area covering it; every area's top band stays visible.
+ * Evenly wide bars, each centred in its period's share of `width` device pixels. Tiles are whole
+ * pixels and belong to their bar, so no bar comes out a tile wider than the next.
  */
-export function areaCells(
-  inside: ReadonlyArray<Uint8Array>,
-  columns: number,
+export function barLayout(periods: number, width: number, cell: number): BarLayout {
+  const slot = width / Math.max(1, periods);
+  const pitch = Math.max(1, Math.min(Math.round(cell), Math.floor(slot)));
+  const tiles = Math.max(1, Math.min(BAR_MAX, Math.floor((slot * BAR_SHARE) / pitch)));
+  return {
+    pitch,
+    tiles,
+    lefts: Array.from({ length: periods }, (_, period) =>
+      Math.round((period + 0.5) * slot - (tiles * pitch) / 2),
+    ),
+  };
+}
+
+/** From which row up to which (exclusive), counted from the baseline, each block of a bar goes. */
+export function blockRows(
+  shares: readonly number[],
   rows: number,
-): AreaCells[] {
-  const owner = new Int16Array(columns * rows).fill(-1);
-  inside.forEach((mask, area) => {
-    for (let cell = 0; cell < mask.length; cell++) if (mask[cell]) owner[cell] = area;
-  });
-  return inside.map((mask, area) => {
-    const tops = new Int32Array(columns).fill(-1);
-    const bottoms = new Int32Array(columns).fill(-1);
-    for (let column = 0; column < columns; column++) {
-      for (let row = 0; row < rows; row++) {
-        if (!mask[row * columns + column]) continue;
-        if (tops[column]! < 0) tops[column] = row;
-        bottoms[column] = row;
-      }
-    }
-    const fill: number[] = [];
-    const fillLevel: number[] = [];
-    const band: number[] = [];
-    for (let column = 0; column < columns; column++) {
-      const top = tops[column]!;
-      if (top < 0) continue;
-      const bottom = bottoms[column]!;
-      // On a steep slope the edge runs down to the lower neighbour's top, so it stays one
-      // connected line instead of breaking into steps.
-      let bandEnd = top + AREA_BAND_ROWS - 1;
-      for (const neighbour of [column - 1, column + 1]) {
-        const neighbourTop = neighbour < 0 || neighbour >= columns ? -1 : tops[neighbour]!;
-        if (neighbourTop > 0) bandEnd = Math.max(bandEnd, neighbourTop - 1);
-      }
-      const span = bottom - top + 1;
-      for (let row = top; row <= bottom; row++) {
-        const cell = row * columns + column;
-        if (!mask[cell]) continue;
-        if (row <= bandEnd) band.push(cell);
-        else if (owner[cell] === area) {
-          fill.push(cell);
-          fillLevel.push(areaLevel(row - top, span));
-        }
-      }
-    }
-    return {
-      fill: Int32Array.from(fill),
-      fillLevel: Float32Array.from(fillLevel),
-      band: Int32Array.from(band),
-    };
+): readonly { readonly from: number; readonly to: number }[] {
+  let sum = 0;
+  let from = 0;
+  return shares.map((share) => {
+    sum += Math.max(0, share);
+    // Rounding the running sum keeps the bar as tall as its total.
+    const block = { from, to: Math.max(from, Math.min(rows, Math.round(sum * rows))) };
+    from = block.to;
+    return block;
   });
 }

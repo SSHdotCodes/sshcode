@@ -2,6 +2,8 @@ import {
   isWorkspaceAudioPreviewPath,
   isWorkspaceVideoPreviewPath,
 } from "@t3tools/shared/filePreview";
+import { splitFilePathPosition } from "@t3tools/shared/fileLinks";
+import { repositoryRootHref, resolveMarkdownFileLinkTarget } from "@t3tools/shared/markdownLinks";
 
 export interface FileBreadcrumb {
   readonly label: string;
@@ -97,6 +99,32 @@ export function resolveWorkspaceRelativeFilePath(
     return null;
   }
   return normalizeRelativePath(relativePath);
+}
+
+interface MarkdownFile {
+  readonly cwd: string;
+  /** A full path when the file lies outside `cwd`. */
+  readonly relativePath: string;
+}
+
+/** What a link or picture in a Markdown file names: a leading slash is its project, as on GitHub. */
+export function hrefInMarkdownFile(file: MarkdownFile, href: string): string {
+  return file.cwd && !isAbsolutePath(file.relativePath) ? repositoryRootHref(href, file.cwd) : href;
+}
+
+/** The file a link in a Markdown file opens: its path in the project, or its full path outside. */
+export function linkedFileInMarkdownFile(
+  file: MarkdownFile,
+  href: string,
+): { readonly path: string; readonly line?: number } | null {
+  const directory = resolveWorkspaceFilePath(file.cwd, file.relativePath).replace(/[^\\/]*$/, "");
+  const target = resolveMarkdownFileLinkTarget(hrefInMarkdownFile(file, href), file.cwd, directory);
+  if (target === null) return null;
+  const { path, line } = splitFilePathPosition(target);
+  return {
+    path: resolveWorkspaceRelativeFilePath(file.cwd, path) ?? path,
+    ...(line === undefined ? {} : { line }),
+  };
 }
 
 export function isVideoPreviewFile(path: string): boolean {

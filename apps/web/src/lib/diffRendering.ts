@@ -1,8 +1,14 @@
 import { parsePatchFiles, processFile } from "@pierre/diffs/utils/parsePatchFiles";
 import { parseDiffFromFile } from "@pierre/diffs";
 import type { FileDiffMetadata } from "@pierre/diffs/types";
+import { setCustomExtension } from "@pierre/diffs/utils/getFiletypeFromFileName";
+import { CODE_FILE_LANGUAGES } from "@t3tools/shared/codeFileNames";
 
 import { registerLightCodeTheme } from "./lightCodeTheme";
+
+for (const [name, language] of Object.entries(CODE_FILE_LANGUAGES)) {
+  setCustomExtension(name, language);
+}
 
 const DIFF_THEME_NAMES = {
   light: registerLightCodeTheme(),

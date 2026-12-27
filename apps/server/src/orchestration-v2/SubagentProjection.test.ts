@@ -655,6 +655,46 @@ describe("a wake reply never replaces the task's report", () => {
     }
   });
 
+  it("reports the last message in the chat, also when an earlier one closed later", () => {
+    const parts = ["All tests pass.", "The fix is committed. I\u2019m"].map((text, index) => {
+      const { message, turnItem } = reply(first, text);
+      const messageId = MessageId.make(`part:${index}`);
+      return {
+        message: {
+          ...message,
+          id: messageId,
+          updatedAt: DateTime.add(message.updatedAt, { milliseconds: index * 8 }),
+        },
+        turnItem: {
+          ...turnItem,
+          id: TurnItemId.make(`part:${index}`),
+          messageId,
+          ordinal: 10 - index,
+        },
+      };
+    });
+    const result = delegatedTaskResult(
+      {
+        messages: parts.map((record) => record.message),
+        turnItems: parts.map((record) => record.turnItem),
+      },
+      first,
+      { runs: [first], messages: [] },
+    );
+    assert.equal(result.text, "All tests pass.");
+    // A partial projection can have the finished row without its message record.
+    const rowOnly = subagentResultForRun(
+      {
+        messages: [parts[1]!.message],
+        turnItems: parts.map((record) => record.turnItem),
+      },
+      first,
+    );
+    assert.equal(rowOnly.text, "All tests pass.");
+    assert.equal(rowOnly.messageId, parts[0]!.message.id);
+    assert.equal(rowOnly.turnItemId, parts[0]!.turnItem.id);
+  });
+
   it("reports the last of two messages that ended in the same millisecond", () => {
     const stored = [first, first].map((target, index) => {
       const { message, turnItem } = reply(target, index === 0 ? "I start now." : "All tests pass.");
@@ -692,6 +732,190 @@ describe("a wake reply never replaces the task's report", () => {
       delegatedTaskResultRunIds(wake, { runs: [first, wake], messages: [wakeMessage(wake)] }),
       [wake.id, first.id],
     );
+  });
+
+  // Seeds 740005 and 740021. The lead asked a remote worker for an update
+  // while its own subagent was busy. The last turn just acknowledged the news.
+  it("keeps the newer of two equally long reports when a wake follows", () => {
+    const update = taskRun(2);
+    const last = taskRun(3);
+    for (const runs of [
+      [first, update, last],
+      [last, update, first],
+    ]) {
+      assert.equal(
+        resultOf(
+          runs,
+          last,
+          [
+            [first, "Tests failed."],
+            [update, "Tests passed."],
+            [last, "Noted."],
+          ],
+          [last],
+        ),
+        "Noted.\n\nEarlier reply in this task:\n\nTests passed.",
+      );
+    }
+  });
+
+  it("a recovered wake still carries the report after a limit, restart and retry", () => {
+    const cut = taskRun(2, "failed");
+    const continued = { ...taskRun(3, "interrupted"), delegatedLimitContinuationOfRunId: cut.id };
+    const restarted = { ...taskRun(4, "failed"), restartContinuationOfRunId: continued.id };
+    const retried = { ...taskRun(5), providerRetryContinuationOfRunId: restarted.id };
+    const runs = [retried, first, restarted, cut, continued];
+    const replies = [
+      [first, report],
+      [cut, "Abandoned"],
+      [retried, "Noted."],
+    ] as const;
+    assert.equal(
+      resultOf(runs, retried, replies, [cut]),
+      `Noted.\n\nEarlier reply in this task:\n\n${report}`,
+    );
+    assert.equal(resultOf(runs, retried, replies, []), "Noted.");
+  });
+
+  it("keeps a shorter correction when the last reply acknowledges a child", () => {
+    const correction = taskRun(2);
+    const last = taskRun(3);
+    const records = [
+      reply(first, "The tests failed in two places."),
+      reply(correction, "Now all pass."),
+      reply(last, "Noted."),
+    ];
+    const result = delegatedTaskResult(
+      {
+        messages: records.map((record) => record.message),
+        turnItems: records.map((record) => record.turnItem),
+      },
+      last,
+      {
+        runs: [last, correction, first],
+        messages: [
+          { id: first.userMessageId, runId: first.id, createdBy: "agent", role: "user" },
+          { id: correction.userMessageId, runId: correction.id, createdBy: "agent", role: "user" },
+          wakeMessage(last),
+        ],
+      },
+    );
+    assert.equal(result.text, "Noted.\n\nEarlier reply in this task:\n\nNow all pass.");
+  });
+
+  it("keeps a recovered follow-up's shorter correction after a restart or limit instead of the old report", () => {
+    const cut = taskRun(2, "cancelled");
+    const resumed = { ...taskRun(3), restartContinuationOfRunId: cut.id };
+    const last = taskRun(4);
+    const records = [reply(first, report), reply(resumed, "Now all pass."), reply(last, "Noted.")];
+    const result = delegatedTaskResult(
+      {
+        messages: records.map((record) => record.message),
+        turnItems: records.map((record) => record.turnItem),
+      },
+      last,
+      {
+        runs: [first, cut, resumed, last],
+        messages: [
+          { id: first.userMessageId, runId: first.id, createdBy: "agent", role: "user" },
+          { id: cut.userMessageId, runId: cut.id, createdBy: "agent", role: "user" },
+          {
+            id: resumed.userMessageId,
+            runId: resumed.id,
+            notification: {
+              source: { kind: "system" as const },
+              outcome: "updated" as const,
+              summary: "SSHCode restarted and resumed this turn",
+            },
+          },
+          wakeMessage(last),
+        ],
+      },
+    );
+    assert.equal(result.text, "Noted.\n\nEarlier reply in this task:\n\nNow all pass.");
+  });
+
+  it("keeps a human follow-up's shorter correction instead of an earlier report", () => {
+    const correction = taskRun(2);
+    const last = taskRun(3);
+    const records = [
+      reply(first, report),
+      reply(correction, "Now all pass."),
+      reply(last, "Noted."),
+    ];
+    const result = delegatedTaskResult(
+      {
+        messages: records.map((record) => record.message),
+        turnItems: records.map((record) => record.turnItem),
+      },
+      last,
+      {
+        runs: [first, correction, last],
+        messages: [
+          { id: first.userMessageId, runId: first.id, createdBy: "agent", role: "user" },
+          { id: correction.userMessageId, runId: correction.id, createdBy: "user", role: "user" },
+          wakeMessage(last),
+        ],
+      },
+    );
+    assert.equal(result.text, "Noted.\n\nEarlier reply in this task:\n\nNow all pass.");
+  });
+
+  it("keeps a lead follow-up answered with 'Done.' behind a slightly longer wake acknowledgement", () => {
+    const followUp = taskRun(2);
+    const last = taskRun(3);
+    const records = [
+      reply(first, report),
+      reply(followUp, "Done."),
+      reply(last, "Subagent finished; nothing to add."),
+    ];
+    const result = delegatedTaskResult(
+      {
+        messages: records.map((record) => record.message),
+        turnItems: records.map((record) => record.turnItem),
+      },
+      last,
+      {
+        runs: [first, followUp, last],
+        messages: [
+          { id: first.userMessageId, runId: first.id, createdBy: "agent", role: "user" },
+          { id: followUp.userMessageId, runId: followUp.id, createdBy: "agent", role: "user" },
+          wakeMessage(last),
+        ],
+      },
+    );
+    assert.equal(
+      result.text,
+      "Subagent finished; nothing to add.\n\nEarlier reply in this task:\n\nDone.",
+    );
+  });
+
+  it("does not treat a continuation whose parent run is missing as an automatic wake", () => {
+    const orphaned = { ...taskRun(3), restartContinuationOfRunId: RunId.make("missing-parent") };
+    const records = [reply(first, report), reply(orphaned, "Fixed.")];
+    const result = delegatedTaskResult(
+      {
+        messages: records.map((record) => record.message),
+        turnItems: records.map((record) => record.turnItem),
+      },
+      orphaned,
+      {
+        runs: [first, orphaned],
+        messages: [
+          { id: first.userMessageId, runId: first.id, createdBy: "agent", role: "user" },
+          {
+            id: orphaned.userMessageId,
+            runId: orphaned.id,
+            notification: {
+              source: { kind: "system" as const },
+              outcome: "updated" as const,
+              summary: "SSHCode restarted and resumed this turn",
+            },
+          },
+        ],
+      },
+    );
+    assert.equal(result.text, "Fixed.");
   });
 
   it("keeps the longest earlier reply, from any earlier finished run", () => {

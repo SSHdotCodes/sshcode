@@ -1,5 +1,6 @@
 import { useState } from "react";
 
+import { isElectron } from "../../env";
 import {
   hasDesktopNotifications,
   hasNotificationSound,
@@ -66,6 +67,14 @@ export function NotificationSettings() {
                   return;
                 } finally {
                   setRequesting(false);
+                }
+                // macOS asks for its permission at the first alert and drops that one. Better
+                // this one than a chat's.
+                if (isElectron) {
+                  void new Notification("Notifications are on", {
+                    body: "Chats that finish or need you show up like this.",
+                    silent: true,
+                  });
                 }
               }
               updateSettings({ notificationMode: value });

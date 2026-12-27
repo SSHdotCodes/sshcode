@@ -6,9 +6,11 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "node:crypto";
 import { DESKTOP_MEDIA_MAX_BYTES } from "@t3tools/contracts";
 import { mediaMimeTypeFromExtension } from "@t3tools/shared/filePreview";
+import { saveFileName } from "@t3tools/shared/saveFileName";
+import { markDownloaded } from "./copiedFiles.ts";
 
 export const MAX_DESKTOP_MEDIA_BYTES = DESKTOP_MEDIA_MAX_BYTES;
-/** Hovering a picture prepares it, so the oldest makes room instead of blocking the next one. */
+/** A picture can have several prepared revisions. Make room for new files by dropping the oldest. */
 const MAX_TEMP_MEDIA_BYTES = 512 * 1024 * 1024;
 export const MAX_TEMP_MEDIA_FILES = 256;
 const MEDIA_LIFETIME_MS = 10 * 60 * 1000;
@@ -24,15 +26,17 @@ export function validateDesktopMediaInput(
     !("bytes" in value)
   )
     return false;
+  const fileDrag =
+    value.mimeType === "application/octet-stream" && "dragOnly" in value && value.dragOnly === true;
   return (
     typeof value.name === "string" &&
     value.name.length > 0 &&
     value.name.length <= 255 &&
     typeof value.mimeType === "string" &&
     value.mimeType.length <= 100 &&
-    /^(image|video)\/[a-z0-9.+*-]+$/i.test(value.mimeType) &&
+    (fileDrag || /^(image|video)\/[a-z0-9.+*-]+$/i.test(value.mimeType)) &&
     value.bytes instanceof Uint8Array &&
-    value.bytes.byteLength > 0 &&
+    (fileDrag || value.bytes.byteLength > 0) &&
     value.bytes.byteLength <= MAX_DESKTOP_MEDIA_BYTES
   );
 }
@@ -68,6 +72,7 @@ function safeMediaName(name: string, mimeType: string): string {
 
 type FileEntry = {
   readonly path: string;
+  readonly dragOnly: boolean;
   readonly directory: string;
   readonly size: number;
   readonly expiresAt: number;
@@ -109,15 +114,21 @@ export class DesktopMediaStore {
       const directory = NodePath.join(this.root, token);
       // Recursive: macOS removes the root itself once it lay unused for some days.
       await NodeFSP.mkdir(directory, { mode: 0o700, recursive: true });
-      const filePath = NodePath.join(directory, safeMediaName(input.name, input.mimeType));
+      const dragOnly = input.mimeType === "application/octet-stream";
+      const filePath = NodePath.join(
+        directory,
+        dragOnly ? saveFileName(input.name) : safeMediaName(input.name, input.mimeType),
+      );
       try {
         await NodeFSP.writeFile(filePath, input.bytes, { mode: 0o600, flag: "wx" });
+        if (dragOnly) await markDownloaded(filePath);
       } catch (error) {
         await NodeFSP.rm(directory, { recursive: true, force: true });
         throw error;
       }
       this.entries.set(token, {
         path: filePath,
+        dragOnly,
         directory,
         size: input.bytes.byteLength,
         expiresAt: Date.now() + MEDIA_LIFETIME_MS,
@@ -126,8 +137,9 @@ export class DesktopMediaStore {
       return token;
     });
   }
-  get(token: unknown): string | null {
-    return typeof token === "string" ? (this.entries.get(token)?.path ?? null) : null;
+  get(token: unknown, purpose: "preview" | "drag" = "preview"): string | null {
+    const entry = typeof token === "string" ? this.entries.get(token) : undefined;
+    return entry && (!entry.dragOnly || purpose === "drag") ? entry.path : null;
   }
   pinPreview(token: string) {
     this.previewToken = token;

@@ -231,6 +231,8 @@ export function ThreadRouteView({
           handBackWordsOfVanishedChat(target.threadRef);
         } else if (!isChatWindow()) {
           toastManager.add({
+            // This can run again before the page has moved on; one note is enough.
+            id: `chat-missing:${serverThreadKey}`,
             type: "info",
             title: "That chat isn't here",
             description: "It was deleted, or the link is from another computer.",

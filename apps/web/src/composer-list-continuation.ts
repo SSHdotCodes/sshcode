@@ -20,7 +20,7 @@ export interface ComposerListEdit {
 
 type ListMarker =
   | { kind: "ordered"; indent: string; numberText: string; delimiter: "." | ")"; space: string }
-  | { kind: "task"; indent: string; space: string }
+  | { kind: "task"; indent: string; bullet: string; space: string }
   | { kind: "bullet"; indent: string; bullet: string; space: string };
 
 function parseListMarker(line: string): { marker: ListMarker; markerEnd: number } | null {
@@ -39,10 +39,10 @@ function parseListMarker(line: string): { marker: ListMarker; markerEnd: number 
       markerEnd: indent.length + ordered[0].length,
     };
   }
-  const task = rest.match(/^-\s\[[ xX]\]((?:[ \t]+)|\s*$)/);
+  const task = rest.match(/^([-*+])\s\[[ xX]\]((?:[ \t]+)|\s*$)/);
   if (task) {
     return {
-      marker: { kind: "task", indent, space: task[1] ?? "" },
+      marker: { kind: "task", indent, bullet: task[1]!, space: task[2] ?? "" },
       markerEnd: indent.length + task[0].length,
     };
   }
@@ -76,7 +76,7 @@ function nextMarkerText(marker: ListMarker): string {
     return `${marker.indent}${nextOrderedMarkerText(`${marker.numberText}${marker.delimiter}`)} `;
   }
   if (marker.kind === "task") {
-    return `${marker.indent}- [ ] `;
+    return `${marker.indent}${marker.bullet} [ ] `;
   }
   return `${marker.indent}${marker.bullet} `;
 }

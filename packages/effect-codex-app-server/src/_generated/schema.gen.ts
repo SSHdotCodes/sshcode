@@ -9510,6 +9510,8 @@ export type ServerNotification__ThreadItem =
       readonly agentThreadId: string;
       readonly id: string;
       readonly kind: ServerNotification__SubAgentActivityKind;
+      readonly model?: string | null;
+      readonly reasoningEffort?: ClientRequest__ReasoningEffort | null;
       readonly type: "subAgentActivity";
     }
   | {
@@ -9785,6 +9787,10 @@ export const ServerNotification__ThreadItem = Schema.Union(
       agentThreadId: Schema.String,
       id: Schema.String,
       kind: ServerNotification__SubAgentActivityKind,
+      model: Schema.optionalKey(Schema.Union([Schema.String, Schema.Null])),
+      reasoningEffort: Schema.optionalKey(
+        Schema.Union([ClientRequest__ReasoningEffort, Schema.Null]),
+      ),
       type: Schema.Literal("subAgentActivity").annotate({
         title: "SubAgentActivityThreadItemType",
       }),

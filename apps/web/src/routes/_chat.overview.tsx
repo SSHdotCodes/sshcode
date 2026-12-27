@@ -236,7 +236,7 @@ function OverviewConversation({
       >
         <div
           className={cn(
-            "mx-auto flex w-full max-w-2xl flex-col gap-6 px-6 pb-8 pt-2",
+            "mx-auto flex w-full max-w-3xl flex-col gap-6 px-6 pb-8 pt-2",
             !listShown && "invisible",
           )}
         >
@@ -358,7 +358,7 @@ function OverviewConversation({
       {!hidden ? (
         // The list above keeps a scrollbar's width free on both sides; so does this.
         <div className="px-(--app-scrollbar-width)">
-          <div className="mx-auto flex w-full max-w-2xl flex-col gap-2 px-6 pb-5 pt-3">
+          <div className="mx-auto flex w-full max-w-3xl flex-col gap-2 px-6 pb-5 pt-3">
             {/* Keep the draft mounted through a sign-in change. */}
             {unavailable === null ? null : (
               <p role="status" className="text-xs text-muted-foreground">
@@ -375,6 +375,7 @@ function OverviewConversation({
                 }}
                 autoFocus={false}
                 busy={working || !canAsk}
+                onStop={mayOperate && overview.stop ? () => void overview.stop?.() : null}
               />
             </div>
           </div>

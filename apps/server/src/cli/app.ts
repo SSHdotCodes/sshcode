@@ -5,6 +5,8 @@ import * as NodeOS from "node:os";
 import {
   DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION,
   DesktopAppActivationErrorCode,
+  EnvironmentId,
+  ThreadId,
   DesktopAppActivationResponse,
   type DesktopAppActivationPlatform,
   type DesktopAppActivationRequest,
@@ -18,7 +20,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import { Argument, Command } from "effect/cli";
+import { Argument, CliError, Command, Flag } from "effect/cli";
 
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
 import { baseDirFlag } from "./config.ts";
@@ -29,9 +31,11 @@ const isDesktopAppActivationResponse = Schema.is(DesktopAppActivationResponse);
 
 export class DesktopAppSshUnsupportedError extends Schema.TaggedError<DesktopAppSshUnsupportedError>()(
   "DesktopAppSshUnsupportedError",
-  {},
+  { openChat: Schema.optionalKey(Schema.Boolean) },
 ) {
   override get message(): string {
+    if (this.openChat)
+      return "Open a chat from a terminal on the computer that runs the desktop app. It cannot run over SSH.";
     return "`sshcode app` only controls a desktop app on the same machine. It cannot run over SSH.";
   }
 }
@@ -55,7 +59,7 @@ export class DesktopAppUnreachableError extends Schema.TaggedError<DesktopAppUnr
   },
 ) {
   override get message(): string {
-    return "Could not reach the SSHCode desktop app. Start or update the desktop app on this machine, then run `sshcode app` again. A running SSHCode server is not enough.";
+    return "Could not reach the SSHCode desktop app. Start or update it on this computer and try again.";
   }
 }
 
@@ -69,6 +73,10 @@ export class DesktopAppRequestFailedError extends Schema.TaggedError<DesktopAppR
   },
 ) {
   override get message(): string {
+    if (this.code === "ambiguous-chat")
+      return "More than one computer has this chat ID. Add --computer followed by the computer ID.";
+    if (this.code === "chat-not-found")
+      return "No matching chat is open in SSHCode. Check the chat ID or folder and the computer connection.";
     return `SSHCode could not open ${this.workspaceRoot} (${this.code}).`;
   }
 }
@@ -182,11 +190,13 @@ const appEnvironment = Config.all({
 const runAppCommand = Effect.fn("cli.app")(function* (flags: {
   readonly baseDir: Option.Option<string>;
   readonly workspaceRoot: Option.Option<string>;
+  readonly chat?: string;
+  readonly computer?: Option.Option<string>;
 }) {
   const environment = yield* appEnvironment;
   const hostPlatform = yield* HostProcess.Platform;
   if (Option.isSome(environment.sshConnection) || Option.isSome(environment.sshTty)) {
-    return yield* new DesktopAppSshUnsupportedError({});
+    return yield* new DesktopAppSshUnsupportedError({ openChat: flags.chat !== undefined });
   }
   if (!isDesktopPlatform(hostPlatform)) {
     return yield* new DesktopAppPlatformUnsupportedError({ platform: hostPlatform });
@@ -213,9 +223,17 @@ const runAppCommand = Effect.fn("cli.app")(function* (flags: {
   const request: DesktopAppActivationRequest = {
     version: DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION,
     requestId,
-    type: "open-workspace",
     workspaceRoot,
     platform: hostPlatform,
+    ...(flags.chat === undefined
+      ? { type: "open-workspace" as const }
+      : {
+          type: "open-chat" as const,
+          threadId: flags.chat === "." ? null : ThreadId.make(flags.chat),
+          ...(flags.computer && Option.isSome(flags.computer)
+            ? { environmentId: EnvironmentId.make(flags.computer.value) }
+            : {}),
+        }),
   };
   const address = resolveAddress("userdata");
   const fallbackAddress = allowDevFallback ? resolveAddress("dev") : undefined;
@@ -244,8 +262,26 @@ const runAppCommand = Effect.fn("cli.app")(function* (flags: {
     });
   }
 
-  yield* Console.log(`Opened ${workspaceRoot} in SSHCode.`);
+  yield* Console.log(
+    flags.chat === undefined
+      ? `Opened ${workspaceRoot} in SSHCode.`
+      : `Opened chat ${response.threadId} in SSHCode.`,
+  );
 });
+
+const sayOnly = (error: Error) =>
+  Effect.fail(new CliError.UserError({ cause: error, userMessage: error.message }));
+
+/** Runs the command and says a refusal as its sentence alone, without an error name and a trace. */
+const runForPerson = (flags: Parameters<typeof runAppCommand>[0]) =>
+  runAppCommand(flags).pipe(
+    Effect.catchTags({
+      DesktopAppSshUnsupportedError: sayOnly,
+      DesktopAppPlatformUnsupportedError: sayOnly,
+      DesktopAppUnreachableError: sayOnly,
+      DesktopAppRequestFailedError: sayOnly,
+    }),
+  );
 
 export const appCommand = Command.make("app", {
   baseDir: baseDirFlag,
@@ -255,5 +291,19 @@ export const appCommand = Command.make("app", {
   ),
 }).pipe(
   Command.withDescription("Open a project in the running SSHCode desktop app."),
-  Command.withHandler(runAppCommand),
+  Command.withHandler(runForPerson),
+);
+
+export const openCommand = Command.make("open", {
+  baseDir: baseDirFlag,
+  chat: Argument.String("chat").pipe(
+    Argument.withDescription("Chat ID, or . for the newest chat in this folder."),
+  ),
+  computer: Flag.String("computer").pipe(
+    Flag.withDescription("Computer ID for a chat ID shared by multiple computers."),
+    Flag.optional,
+  ),
+}).pipe(
+  Command.withDescription("Show an existing chat in the running SSHCode desktop app."),
+  Command.withHandler((flags) => runForPerson({ ...flags, workspaceRoot: Option.none() })),
 );

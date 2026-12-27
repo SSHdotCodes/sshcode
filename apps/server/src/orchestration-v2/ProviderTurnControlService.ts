@@ -26,9 +26,9 @@ import * as Schema from "effect/Schema";
 
 import { isSlashCommand } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { requestLength } from "./NotificationMailbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
-import { rememberSteerNotes } from "./steerNotes.ts";
 
 const yieldToRuntime = Effect.yieldNow.pipe(
   Effect.andThen(
@@ -413,6 +413,10 @@ export const layer: Layer.Layer<
           const editNote = !isSlashCommand(message.text)
             ? (linkedThread ?? (yield* projections.getThread(input.threadId)))?.linkedEditNote
             : undefined;
+          const projectedText = projectComposerContextForProvider({
+            text: message.text,
+            records: message.context?.records ?? [],
+          });
           yield* loaded.session.value
             .steerTurn({
               threadId: input.threadId,
@@ -426,13 +430,11 @@ export const layer: Layer.Layer<
                   (editNote === undefined ? "" : linkedEditPrompt(editNote)) +
                   linkedPeerPrompt(
                     message.linkedPeer,
-                    projectComposerContextForProvider({
-                      text: message.text,
-                      records: message.context?.records ?? [],
-                    }),
+                    projectedText,
                     message.senderThreadId,
                     message.senderLabel,
                   ),
+                requestLength: requestLength(message, projectedText),
                 attachments: message.attachments,
                 createdBy: message.createdBy,
                 creationSource: message.creationSource,
@@ -448,23 +450,12 @@ export const layer: Layer.Layer<
               Effect.tap(() => {
                 if ((awareness.length === 0 && editNote === undefined) || Option.isNone(eventSink))
                   return Effect.void;
-                const notes = {
-                  threadId: input.threadId,
-                  receipts: awareness.map(({ linkId, key }) => ({ linkId, key })),
-                  // Not the message's own id: unread, it may start a turn that tells them again.
-                  messageId: MessageId.make(`steer:${message.id}`),
-                };
-                rememberSteerNotes({
-                  runId: run.id,
-                  steerId: message.id,
-                  notes: {
-                    ...notes,
-                    ...(editNote === undefined ? {} : { linkedEditNote: editNote }),
-                  },
-                });
                 return eventSink.value
                   .acknowledgeThreadLink({
-                    ...notes,
+                    threadId: input.threadId,
+                    messageId: MessageId.make(`steer:${message.id}`),
+                    receipts: awareness.map(({ linkId, key }) => ({ linkId, key })),
+                    steer: { runId: run.id, steerId: message.id },
                     ...(editNote === undefined ? {} : { linkedEditNoteId: editNote.editId }),
                   })
                   .pipe(Effect.ignore);

@@ -412,6 +412,12 @@ it.effect(
           (effect) => effect.request.type === "delegated-tasks.stop",
         ),
       );
+      assert.deepEqual(
+        (yield* outbox.listByCommandId(CommandId.make("archive-with-old-history")))
+          .filter((effect) => effect.request.type === "preview.cleanup")
+          .map((effect) => effect.threadId),
+        [threadId],
+      );
       yield* orchestrator.dispatch({
         type: "thread.delete",
         commandId: CommandId.make("delete-with-old-history"),
@@ -2300,14 +2306,56 @@ it.effect("a subagent resumed after a restart keeps the time it first started", 
       id: RunId.make("asked-after-next"),
       userMessageId: MessageId.make("asked-after-next"),
       ordinal: next.ordinal + 1,
+      status: "completed" as const,
       requestedAt: DateTime.subtract(now, { hours: 2 }),
+      completedAt: now,
     };
     yield* applyRun(owner);
+    yield* projections.apply({
+      id: EventId.make("event:resumed-subagent:reply"),
+      type: "message.updated",
+      threadId: childId,
+      occurredAt: now,
+      payload: {
+        id: MessageId.make("msg:resumed-subagent:reply"),
+        threadId: childId,
+        runId: owner.id,
+        nodeId: null,
+        role: "assistant",
+        text: "The real follow-up.",
+        attachments: [],
+        streaming: false,
+        createdBy: "agent",
+        creationSource: "provider",
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    yield* projections.apply({
+      id: EventId.make("event:resumed-subagent:withdrawn"),
+      type: "message.updated",
+      threadId: childId,
+      occurredAt: now,
+      payload: {
+        id: MessageId.make("msg:resumed-subagent:withdrawn"),
+        threadId: childId,
+        runId: owner.id,
+        nodeId: null,
+        role: "assistant",
+        text: "",
+        attachments: [],
+        streaming: false,
+        createdBy: "agent",
+        creationSource: "provider",
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
     assert.deepEqual(
       (yield* projections.getSubagentActivityState(childId))
         .filter(({ run }) => run !== undefined)
-        .map(({ task: { id }, run }) => [id, run?.id]),
-      [[next.delegatedTaskId, owner.id]],
+        .map(({ task: { id }, run, result }) => [id, run?.id, result]),
+      [[next.delegatedTaskId, owner.id, "The real follow-up."]],
     );
   }).pipe(Effect.provide(layerTest)),
 );

@@ -10,10 +10,10 @@ import type { EnvironmentId, ProjectEntry, ThreadId } from "@t3tools/contracts";
 import { FileTree, useFileTree, useFileTreeSearch, useFileTreeSelector } from "@pierre/trees/react";
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
 import { ChevronsDownUp, ChevronsUpDown } from "lucide";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "~/components/ui/button";
-import { InputGroup, InputGroupInput } from "~/components/ui/input-group";
+import { FileSearchField } from "./FileSearchField";
 import { MorphIcon } from "~/components/MorphIcon";
 import { toastManager } from "~/components/ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
@@ -40,7 +40,7 @@ import {
   setAllDirectoriesExpanded,
   writeExpandedDirectories,
 } from "./fileTreeExpansion";
-import { buildFileTreePathUpdates } from "./fileTreePathReconciliation";
+import { updateFileTreePaths } from "./fileTreePathReconciliation";
 import { useDirectoryEntries } from "./useDirectoryEntries";
 import { useProjectPathSearch } from "~/state/queries";
 
@@ -84,42 +84,24 @@ function RefreshFilesButton(props: { isPending: boolean; onRefresh: () => void }
   );
 }
 
-function FileSearchField(props: {
-  ariaLabel: string;
-  name: string;
-  onClose: () => void;
-  onOpen: () => void;
-  onStep: (direction: 1 | -1) => void;
-  onValueChange: (value: string) => void;
-  value: string;
-}) {
-  return (
-    <InputGroup variant="ghost" className="h-7 min-w-0 flex-1">
-      <InputGroupInput
-        type="search"
-        name={props.name}
-        size="sm"
-        value={props.value}
-        aria-label={props.ariaLabel}
-        placeholder="Search files"
-        spellCheck={false}
-        onChange={(event) => props.onValueChange(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-          if (event.key === "Escape") {
-            props.onClose();
-            event.currentTarget.blur();
-          } else if (props.value && event.key === "Enter") {
-            event.preventDefault();
-            props.onOpen();
-          } else if (props.value && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
-            event.preventDefault();
-            props.onStep(event.key === "ArrowDown" ? 1 : -1);
-          }
-        }}
-      />
-    </InputGroup>
-  );
+/**
+ * What the tree is asked for. It compares names byte by byte, and with nothing alike it shows
+ * every file. A Mac can store "é" or "회" in parts, while the keyboard or another computer uses
+ * the whole letter. Try both spellings before falling back. One that fits no name at all
+ * ("main go") becomes `best`, the first file the server found for it.
+ */
+function searchAsStored(query: string, paths: ReadonlyArray<string>, best?: string): string {
+  const parts = query.normalize("NFD");
+  const whole = query.normalize("NFC");
+  if (parts === whole && best === undefined) return query;
+  const fits = (text: string) => {
+    const words = text.trim().replaceAll("\\", "/").toLowerCase();
+    return paths.some((path) => path.toLowerCase().includes(words));
+  };
+  if (fits(query)) return query;
+  if (parts !== query && fits(parts)) return parts;
+  if (whole !== query && fits(whole)) return whole;
+  return best ?? query;
 }
 
 /** Which file the list was last asked to show. */
@@ -170,20 +152,21 @@ export default function FileBrowserPanel({
   });
   // A recheck of the current query keeps the rows and selection until the new answer arrives.
   const searching = pathSearch.isPending && !pathSearch.isSuccess;
+  // While typing, Pierre searches the same local listing. Only new results change its paths.
+  const searchEntries = query.trim() && !searching ? pathSearch.entries : null;
   const entries = useMemo(() => {
+    if (!searchEntries?.length) return directoryEntries;
     const result = new Map(directoryEntries.map((entry) => [entry.path, entry]));
-    if (query.trim() && !searching) {
-      for (const entry of pathSearch.entries) {
-        if (!result.has(entry.path)) result.set(entry.path, entry);
-        const segments = entry.path.split("/");
-        for (let index = 1; index < segments.length; index++) {
-          const path = segments.slice(0, index).join("/");
-          if (!result.has(path)) result.set(path, { path, kind: "directory" });
-        }
+    for (const entry of searchEntries) {
+      if (!result.has(entry.path)) result.set(entry.path, entry);
+      const segments = entry.path.split("/");
+      for (let index = 1; index < segments.length; index++) {
+        const path = segments.slice(0, index).join("/");
+        if (!result.has(path)) result.set(path, { path, kind: "directory" });
       }
     }
     return [...result.values()];
-  }, [directoryEntries, pathSearch.entries, searching, query]);
+  }, [directoryEntries, searchEntries]);
   const entryKinds = useMemo(
     () => new Map(entries.map((entry) => [entry.path, entry.kind] as const)),
     [entries],
@@ -354,7 +337,6 @@ export default function FileBrowserPanel({
         : null;
     },
     search: false,
-    onSearchChange: (value) => setQuery(value ?? ""),
     unsafeCSS: PIERRE_TREE_UNSAFE_CSS,
   });
   useEffect(() => {
@@ -364,6 +346,22 @@ export default function FileBrowserPanel({
     model.setComposition(model.getComposition());
   }, [loadingDirectories, model]);
   const search = useFileTreeSearch(model);
+  const bestFind =
+    query.trim() && pathSearch.searchedQuery === query.slice(0, 256).trim()
+      ? pathSearch.entries[0]?.path
+      : undefined;
+  const storedQuery = useMemo(
+    () => searchAsStored(query, treePaths, bestFind),
+    [query, treePaths, bestFind],
+  );
+  useLayoutEffect(() => {
+    // Pierre closes its own search on a row click. Keep the field's filter and
+    // the clicked match, including while the open file's parent folders load.
+    if (!ready || !query.trim() || search.value || !previousTreePathsRef.current) return;
+    const focused = model.getFocusedPath();
+    model.setSearch(storedQuery);
+    if (focused && model.getSearchMatchingPaths().includes(focused)) model.focusPath(focused);
+  }, [model, query, ready, search.value, storedQuery]);
   const showEmptyFiles =
     ready &&
     !searching &&
@@ -383,15 +381,42 @@ export default function FileBrowserPanel({
     setExpandAll(expanded);
     setAllDirectoriesExpanded(model, directoryPaths, expanded);
   };
+  const pendingOpen = useRef<string | null>(null);
   const closeSearch = () => {
+    pendingOpen.current = null;
     setQuery("");
     search.close();
   };
-  const openMarkedMatch = () => {
-    const path = model.getFocusedPath();
+  const openMarkedMatch = useStableCallback((matches: readonly string[]) => {
+    const focused = model.getFocusedPath();
     // While the list still belongs to the words before the last keys, nothing it marks was meant.
-    if (path && entryKindsRef.current.get(path) === "file" && search.matchingPaths.includes(path))
-      onOpenFile(path);
+    const path =
+      focused && entryKindsRef.current.get(focused) === "file" && matches.includes(focused)
+        ? focused
+        : focused?.endsWith("/")
+          ? matches.find((candidate) => entryKindsRef.current.get(candidate) === "file")
+          : undefined;
+    if (!path) return false;
+    treeSelectionPathRef.current = path;
+    onOpenFile(path);
+    return true;
+  });
+  const stepMarkedMatch = (direction: 1 | -1) => {
+    pendingOpen.current = null;
+    if (!search.matchingPaths.some((path) => path.endsWith("/"))) {
+      if (direction === 1) search.focusNextMatch();
+      else search.focusPreviousMatch();
+      return;
+    }
+    // Pierre also matches folders. Enter can only open a file.
+    const fileMatches = search.matchingPaths.filter(
+      (path) => entryKindsRef.current.get(path) === "file",
+    );
+    if (fileMatches.length === 0) return;
+    const current = fileMatches.indexOf(model.getFocusedPath() ?? "");
+    const next =
+      fileMatches[current < 0 ? (direction > 0 ? 0 : fileMatches.length - 1) : current + direction];
+    if (next) model.focusPath(next);
   };
   const expandedPathsRef = useRef(new Set<string>());
   // Folders expanded when the panel last unmounted; each reopens once lazy loading lists it.
@@ -489,12 +514,13 @@ export default function FileBrowserPanel({
     };
   }, [load, selectedPath]);
   const handleSearchValueChange = (value: string) => {
+    pendingOpen.current = null;
     setQuery(value);
     if (value.trim().length === 0) {
       search.close();
       return;
     }
-    search.setValue(value);
+    search.setValue(searchAsStored(value, treePaths));
   };
   const refreshDirectories = () => {
     refresh();
@@ -526,12 +552,28 @@ export default function FileBrowserPanel({
     previousTreePathsRef.current = treePaths;
     if (previousTreePaths === null) {
       model.resetPaths(treePaths);
-      if (query.trim() && !model.isSearchOpen()) model.setSearch(query);
+      if (query.trim() && !model.isSearchOpen()) model.setSearch(storedQuery);
       return;
     }
-    const updates = buildFileTreePathUpdates(previousTreePaths, treePaths);
-    if (updates.length > 0) model.batch(updates);
-  }, [ready, entryKinds, model, query, treePaths]);
+    updateFileTreePaths(model, previousTreePaths, treePaths);
+  }, [ready, entryKinds, model, query, storedQuery, treePaths]);
+
+  const showsOnlyBestFind =
+    storedQuery !== query && storedQuery === bestFind && pathSearch.entries.length > 1;
+  useEffect(() => {
+    if (!ready || !query.trim()) return;
+    if (storedQuery !== query || model.isSearchOpen()) model.setSearch(storedQuery);
+  }, [model, query, ready, storedQuery]);
+
+  // Enter can precede the first match in a folder we haven't opened. Read the mark
+  // after the tree took the server's paths, before the search hook renders them.
+  useEffect(() => {
+    if (pendingOpen.current === null || searching || loadingRoot) return;
+    const requested = pendingOpen.current;
+    pendingOpen.current = null;
+    if (requested === query && ready && pathSearch.isSuccess)
+      openMarkedMatch(model.getSearchMatchingPaths());
+  }, [loadingRoot, model, openMarkedMatch, pathSearch.isSuccess, query, ready, searching]);
 
   useEffect(() => {
     if (expandAll && !query.trim()) setAllDirectoriesExpanded(model, directoryPaths, true);
@@ -577,18 +619,18 @@ export default function FileBrowserPanel({
     const selectedInTree = model
       .getSelectedPaths()
       .some((path) => path.replace(/\/$/, "") === selectedPath);
-    if (selectedInTree && treeSelectionPathRef.current === selectedPath) {
-      treeSelectionPathRef.current = null;
-      handledRevealRef.current = revealRequest;
-      return;
-    }
+    const openedFromTree = treeSelectionPathRef.current === selectedPath;
     treeSelectionPathRef.current = null;
     handledRevealRef.current = revealRequest;
     const keptReveal = keptRevealRef.current;
     keptRevealRef.current = null;
 
+    if (openedFromTree && selectedInTree) return;
     deselectAll();
-    if (keptReveal?.path === selectedPath && keptReveal.revealId === selectedPathRevealId) {
+    if (
+      openedFromTree ||
+      (keptReveal?.path === selectedPath && keptReveal.revealId === selectedPathRevealId)
+    ) {
       selectedItem.select();
       return;
     }
@@ -661,13 +703,17 @@ export default function FileBrowserPanel({
         <FileSearchField
           name="project-files-search"
           ariaLabel={`Search ${projectName} files`}
-          value={search.value}
+          value={query}
           onValueChange={handleSearchValueChange}
           onClose={closeSearch}
-          onOpen={openMarkedMatch}
-          onStep={(direction) =>
-            direction === 1 ? search.focusNextMatch() : search.focusPreviousMatch()
-          }
+          onBlur={() => {
+            pendingOpen.current = null;
+          }}
+          onOpen={() => {
+            pendingOpen.current =
+              !openMarkedMatch(search.matchingPaths) && (searching || loadingRoot) ? query : null;
+          }}
+          onStep={stepMarkedMatch}
         />
         {directoryPaths.length > 0 ? (
           <Tooltip>
@@ -706,7 +752,7 @@ export default function FileBrowserPanel({
           {error ?? pathSearch.error} Click to try again.
         </button>
       ) : null}
-      {query.trim() && pathSearch.truncated && !searching ? (
+      {query.trim() && (pathSearch.truncated || showsOnlyBestFind) && !searching ? (
         <div className="px-3 py-1 text-xs text-muted-foreground">
           More matches available. Refine your search.
         </div>
@@ -714,6 +760,13 @@ export default function FileBrowserPanel({
       <div className="relative flex min-h-0 flex-1 flex-col">
         <div
           inert={showEmptyFiles}
+          onKeyDownCapture={(event) => {
+            if (event.key === "Escape" && query) {
+              event.preventDefault();
+              event.stopPropagation();
+              closeSearch();
+            }
+          }}
           className={cn("flex min-h-0 flex-1 flex-col", showEmptyFiles && "invisible")}
         >
           <FileTree

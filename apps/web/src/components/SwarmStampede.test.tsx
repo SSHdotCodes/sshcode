@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { SWARM_GATHER_MS } from "@t3tools/client-runtime/mascot-swarm";
+import { SWARM_GATHER_MS, SWARM_OVER_MS } from "@t3tools/client-runtime/mascot-swarm";
 import {
   EnvironmentId,
   NodeId,
@@ -14,7 +14,8 @@ import { act, Activity } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { loadHerd } from "./StampedeHerd";
-import { SwarmStampede, SwarmStampedeHost } from "./SwarmStampede";
+import { ShowStage } from "./fun/shows";
+import { SwarmStampede } from "./SwarmStampede";
 
 vi.mock("../state/entities", () => ({ useServerConfigs: () => new Map() }));
 
@@ -54,6 +55,13 @@ const animate = vi.fn(() => ({ cancel() {}, currentTime: 0, playbackRate: 1 }));
 
 beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
   vi.stubGlobal("matchMedia", (query: string) => ({
     matches: query.includes("reduced-motion") && reducedMotion,
     addEventListener() {},
@@ -94,11 +102,17 @@ const show = (
             subagents={subagents}
           />
         </Activity>
-        <SwarmStampedeHost />
+        <ShowStage />
       </>,
     ),
   );
-const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+const pass = (ms: number) =>
+  act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+    // The gathering timer starts the lazy import. Let the stage mount the show
+    // before checking it, even when the expected result is an empty stage.
+    await vi.dynamicImportSettled();
+  });
 const runners = () => [
   ...new Set(
     [...document.querySelectorAll("[data-mascot-runner]")].map((node) =>
@@ -126,6 +140,16 @@ it("sends many of the harness's own mascot for subagents that name no model", as
   expect(document.querySelectorAll("[data-mascot-runner]").length).toBeGreaterThan(3);
   await pass(10_000);
   expect(runners()).toEqual([]);
+});
+
+it("dances with the pets of a swarm that made it, also one the chat was opened on", async () => {
+  localStorage.setItem("sshcode.victory-dance", "true");
+  await show(SWARM);
+  await show(SWARM.map((agent) => ({ ...agent, status: "completed" as const })));
+  await pass(SWARM_OVER_MS);
+  expect(document.querySelector("[data-show=victory-dance]")).toBeTruthy();
+  await pass(10_000);
+  expect(document.querySelector("[data-show=victory-dance]")).toBeNull();
 });
 
 it("leaves the window alone for a swarm the chat was opened on", async () => {

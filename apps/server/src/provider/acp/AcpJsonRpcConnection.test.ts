@@ -13,6 +13,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Result from "effect/Result";
 import * as Scheduler from "effect/Scheduler";
@@ -1959,6 +1960,60 @@ describe("AcpSessionRuntime", () => {
       Effect.provide(NodeServices.layer),
       TestClock.withLive,
     ),
+  );
+
+  it.effect.each([
+    { name: "waits for a long history as long as it keeps coming", replayEveryMs: "20" },
+    { name: "gives a reopened chat up once its history stops coming", replayEveryMs: "0" },
+  ])("$name", ({ replayEveryMs }) =>
+    Effect.gen(function* () {
+      const loadSent = yield* Deferred.make<void>();
+      const replayed = yield* Queue.unbounded<void>();
+      const runtime = yield* AcpSessionRuntime.make({
+        authMethodId: "test",
+        spawn: {
+          command: mockAgentCommand,
+          args: mockAgentArgs,
+          env: {
+            T3_ACP_LOAD_REPLY_DELAY_MS: "2000",
+            T3_ACP_LOAD_REPLAY_INTERVAL_MS: replayEveryMs,
+          },
+        },
+        cwd: process.cwd(),
+        resumeSessionId: "mock-session-1",
+        clientInfo: { name: "t3-test", version: "0.0.0" },
+        requestLogger: (event) =>
+          event.method === "session/load" && event.status === "started"
+            ? Deferred.succeed(loadSent, undefined).pipe(Effect.asVoid)
+            : Effect.void,
+        protocolLogging: {
+          logIncoming: true,
+          logger: (event) =>
+            event.stage === "decoded" && Array.isArray(event.payload)
+              ? Queue.offerAll(
+                  replayed,
+                  event.payload
+                    .filter((message) => JSON.stringify(message).includes("mock-replay-"))
+                    .map(() => undefined),
+                ).pipe(Effect.asVoid)
+              : Effect.void,
+        },
+      });
+      const startup = yield* runtime.start().pipe(Effect.forkChild);
+      yield* Deferred.await(loadSent);
+      if (replayEveryMs === "0") {
+        yield* TestClock.adjust("91 seconds");
+        const error = yield* Fiber.join(startup).pipe(Effect.flip);
+        expect(error._tag).toBe("AcpTransportError");
+        return;
+      }
+      // Three minutes pass in steps far shorter than the limit, each after more history.
+      for (let step = 0; step < 9; step++) {
+        yield* Queue.take(replayed);
+        yield* TestClock.adjust("20 seconds");
+      }
+      expect(Exit.isSuccess(yield* Fiber.await(startup))).toBe(true);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   // regression: #37106 prompt sent before session/load replied

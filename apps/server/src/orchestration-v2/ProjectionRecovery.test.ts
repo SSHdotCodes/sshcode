@@ -6,6 +6,7 @@ import {
   MessageId,
   NodeId,
   type OrchestrationV2AppThread,
+  type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
   ProjectId,
   ProviderDriverKind,
@@ -19,8 +20,10 @@ import {
   TurnItemId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -38,8 +41,14 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import { ServerActivation } from "../serverActivation.ts";
+import * as Orchestrator from "./Orchestrator.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import { restartContinuationRun } from "./RestartContinuation.ts";
+import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 
 const layerTest = Layer.mergeAll(ProjectionStore.layer, EffectOutbox.layer).pipe(
   Layer.provideMerge(SqlitePersistence.layerMemory),
@@ -543,6 +552,138 @@ it.effect("selects unfinished recovery work without reading settled thread histo
       ThreadId.make("thread:recovery:settled-599"),
     ]);
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each([
+  { name: "SQLite", layer: layerTest },
+  { name: "memory", layer: ProjectionStore.layerMemory },
+])("restarts the wait for an old question the user kept open recently ($name)", ({ layer }) =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const createdAt = DateTime.subtract(now, { hours: 2 });
+    const threadId = yield* createThread("kept-open");
+    const nodeId = NodeId.make("node:kept-open");
+    const requestId = RuntimeRequestId.make("request:kept-open");
+    yield* projections.apply({
+      id: EventId.make("event:asked"),
+      type: "runtime-request.updated",
+      threadId,
+      occurredAt: createdAt,
+      payload: {
+        id: requestId,
+        nodeId,
+        providerTurnId: null,
+        nativeRequestRef: null,
+        kind: "user_input",
+        status: "pending",
+        responseCapability: { type: "message" },
+        createdAt,
+        resolvedAt: null,
+      },
+    });
+    const since = DateTime.subtract(now, { minutes: 70 });
+    assert.deepEqual(yield* projections.getOpenQuestionThreadIds(since), []);
+    yield* projections.apply({
+      id: EventId.make("event:kept-open"),
+      type: "turn-item.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: TurnItemId.make("item:kept-open"),
+        threadId,
+        runId: null,
+        nodeId,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "waiting",
+        title: null,
+        startedAt: createdAt,
+        completedAt: null,
+        updatedAt: now,
+        type: "user_input_request",
+        requestId,
+        responseMode: "message",
+        questions: [],
+      },
+    });
+    assert.deepEqual(yield* projections.getOpenQuestionThreadIds(since), [threadId]);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([
+  { name: "SQLite", layer: layerTest },
+  { name: "memory", layer: ProjectionStore.layerMemory },
+])(
+  "excludeSubagents with includePendingSubagents loads only subagents waiting on a request ($name)",
+  ({ layer }) =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const leadId = yield* createThread("lead");
+      const idleSubId = yield* createThread("idle-sub", {
+        lineage: { parentThreadId: leadId, relationshipToParent: "subagent", rootThreadId: leadId },
+        lastVisitedAt: now,
+      });
+      const askingSubId = yield* createThread("asking-sub", {
+        lineage: { parentThreadId: leadId, relationshipToParent: "subagent", rootThreadId: leadId },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:sub-asking"),
+        type: "runtime-request.updated",
+        threadId: askingSubId,
+        occurredAt: now,
+        payload: {
+          id: RuntimeRequestId.make("request:sub-asking"),
+          nodeId: NodeId.make("node:sub-asking"),
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "command",
+          status: "pending",
+          responseCapability: { type: "message" },
+          createdAt: now,
+          resolvedAt: null,
+        },
+      });
+      const snapshot = yield* projections.getShellSnapshot({
+        location: "active",
+        excludeSubagents: true,
+        includePendingSubagents: true,
+        skipItemCounts: true,
+        skipSessionBoxReads: true,
+      });
+      assert.sameMembers(
+        snapshot.threads.map((thread) => thread.id),
+        [leadId, askingSubId],
+      );
+      assert.notInclude(
+        snapshot.threads.map((thread) => thread.id),
+        idleSubId,
+      );
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "getTurnStartContext includes an older cancelled run referenced by carriesRequestOfRunId",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = yield* createThread("carries-source");
+      const carriedId = yield* createRun(threadId, "cancelled", { ordinal: 1 });
+      yield* createRun(threadId, "cancelled", { ordinal: 2 });
+      const nextId = yield* createRun(threadId, "starting", {
+        ordinal: 3,
+        carriesRequestOfRunId: carriedId,
+      });
+      const context = yield* projections.getTurnStartContext(threadId, nextId);
+      assert.include(
+        context.runs.map((run) => run.id),
+        carriedId,
+      );
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("a start leaves messages held for the user and old question cards alone", () =>
@@ -1897,4 +2038,247 @@ it.effect("startup ends the provider turn of a native child root it cancels", ()
       "a root startup recovery cancelled left its provider turn running",
     );
   }).pipe(Effect.provide(layerRecoveryTest)),
+);
+
+const idleAdapter = {
+  instanceId: providerInstanceId,
+  driver,
+  getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+  planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+  openSession: () => Effect.die("This test never reaches a provider"),
+} as unknown as ProviderAdapter.ProviderAdapterV2["Service"];
+const idleRegistry = ProviderAdapterRegistry.layerFromAdapters([idleAdapter]);
+const lastThreadId = ThreadId.make("z-last");
+
+/** A server that starts: recovery ends the last chat only once the lead has been offered its wake. */
+const startingServer = (
+  sql: SqlClient.SqlClient,
+  signals: {
+    readonly activated: Deferred.Deferred<void>;
+    readonly woken: Deferred.Deferred<void>;
+  },
+) => {
+  const offered = Deferred.makeUnsafe<void>();
+  let workerListening = false;
+  const layerDatabase = Layer.succeed(SqlClient.SqlClient, sql);
+  const layerRuntime = ProviderReplayHarness.layerWithRegistry(
+    { name: "startup-wake" },
+    idleRegistry,
+    {
+      runEffectWorker: false,
+      runContinuationWorker: true,
+      databaseLayer: layerDatabase,
+      continuationRequestsLayer: Layer.effect(
+        ProviderContinuationRequests.ProviderContinuationRequests,
+        Effect.map(ProviderContinuationRequests.ProviderContinuationRequests, (live) => ({
+          offer: (request: ProviderContinuationRequests.ProviderContinuationRequest) =>
+            live.offer(request).pipe(Effect.andThen(Deferred.succeed(offered, undefined))),
+          stopText: (threadId: ThreadId) => live.stopText?.(threadId),
+          take: Effect.suspend(() => {
+            workerListening = true;
+            return live.take;
+          }),
+        })),
+      ).pipe(Layer.provide(ProviderContinuationRequests.layer)),
+    },
+  );
+  const layerGatedProjections = Layer.effect(
+    ProjectionStore.ProjectionStoreV2,
+    Effect.map(ProjectionStore.ProjectionStoreV2, (store) => ({
+      ...store,
+      getRuntimeRecoveryProjection: (threadId: ThreadId) =>
+        (threadId === lastThreadId
+          ? Deferred.await(offered).pipe(
+              Effect.andThen(
+                Effect.suspend(() =>
+                  workerListening ? Deferred.await(signals.woken) : Effect.void,
+                ),
+              ),
+            )
+          : Effect.void
+        ).pipe(Effect.andThen(store.getRuntimeRecoveryProjection(threadId))),
+    })),
+  ).pipe(Layer.provide(ProjectionStore.layer));
+  return ProviderRuntimeRecovery.layer.pipe(
+    Layer.provideMerge(
+      Layer.mergeAll(layerGatedProjections, EffectOutbox.layer).pipe(Layer.provide(layerDatabase)),
+    ),
+    Layer.provide(Layer.merge(IdAllocator.layer, ServerSettings.layerTest())),
+    Layer.provideMerge(layerRuntime),
+    Layer.provide(Layer.succeed(ServerActivation, Deferred.await(signals.activated))),
+  );
+};
+
+const startThread = Effect.fnUntraced(function* (threadId: ThreadId) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  yield* orchestrator.dispatch({
+    type: "thread.create",
+    commandId: CommandId.make(`create:${threadId}`),
+    threadId,
+    projectId: ProjectId.make("project"),
+    title: threadId,
+    modelSelection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    createdBy: "user",
+    creationSource: "web",
+  });
+  yield* orchestrator.dispatch({
+    type: "message.dispatch",
+    commandId: CommandId.make(`send:${threadId}`),
+    threadId,
+    messageId: MessageId.make(`message:${threadId}`),
+    text: "start",
+    attachments: [],
+    dispatchMode: { type: "start_immediately" },
+    createdBy: "user",
+    creationSource: "web",
+  });
+});
+
+/** What a stopped server leaves: a finished lead, and a finished subagent whose own helper still ran. */
+const seedStoppedServer = Effect.fnUntraced(function* (parentThreadId: ThreadId) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const now = yield* DateTime.now;
+  yield* startThread(parentThreadId);
+  const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+  yield* orchestrator.dispatch({
+    type: "delegated_task.request",
+    commandId: CommandId.make("delegate"),
+    parentThreadId,
+    parentRunId: parentRun.id,
+    parentNodeId: parentRun.rootNodeId!,
+    task: "review",
+    modelSelection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    completionWake: "always",
+    createdBy: "agent",
+    creationSource: "mcp",
+  });
+  const childThreadId = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!
+    .childThreadId!;
+  yield* startThread(lastThreadId);
+  const finished = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+    const finish = { status: "completed", startedAt: now, completedAt: now } as const;
+    const common = { threadId, runId: run.id, occurredAt: now };
+    return [
+      {
+        ...common,
+        id: EventId.make(`${threadId}:run`),
+        type: "run.updated",
+        payload: { ...run, ...finish },
+      },
+      {
+        ...common,
+        id: EventId.make(`${threadId}:turn`),
+        type: "provider-turn.updated",
+        payload: {
+          id: ProviderTurnId.make(`${threadId}:turn`),
+          providerThreadId: run.providerThreadId!,
+          nodeId: run.rootNodeId!,
+          runAttemptId: run.activeAttemptId,
+          nativeTurnRef: null,
+          ordinal: 1,
+          ...finish,
+        },
+      },
+    ] satisfies OrchestrationV2DomainEvent[];
+  });
+  const child = (yield* orchestrator.getThreadProjection(childThreadId)).runs[0]!;
+  const helper = NodeId.make("native-helper");
+  yield* (yield* EventSink.EventSinkV2).write({
+    events: [
+      ...(yield* finished(parentThreadId)),
+      ...(yield* finished(childThreadId)),
+      {
+        id: EventId.make("helper"),
+        type: "subagent.updated",
+        threadId: childThreadId,
+        runId: child.id,
+        nodeId: helper,
+        occurredAt: now,
+        payload: {
+          id: helper,
+          threadId: childThreadId,
+          runId: child.id,
+          parentNodeId: child.rootNodeId!,
+          origin: "provider_native",
+          createdBy: "agent",
+          driver,
+          providerInstanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: null,
+          prompt: "Look something up",
+          title: null,
+          model: null,
+          status: "running",
+          result: null,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+        },
+      },
+    ],
+  });
+});
+
+it.effect("a subagent's result that comes up while the server starts still wakes its lead", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const parentThreadId = ThreadId.make("a-parent");
+    yield* seedStoppedServer(parentThreadId).pipe(
+      Effect.provide(
+        ProviderReplayHarness.layerWithRegistry({ name: "startup-wake" }, idleRegistry, {
+          runEffectWorker: false,
+          databaseLayer: Layer.succeed(SqlClient.SqlClient, sql),
+        }),
+      ),
+    );
+
+    const activated = yield* Deferred.make<void>();
+    const woken = yield* Deferred.make<void>();
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      yield* (yield* EventSink.EventSinkV2)
+        .stream({ afterSequence: 0, eventType: "message.updated" })
+        .pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "message.updated" &&
+              event.threadId === parentThreadId &&
+              event.payload.delegatedCompletion !== undefined,
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.andThen(Deferred.succeed(woken, undefined)),
+          Effect.forkScoped,
+        );
+
+      // As serverRuntimeStartup does it: recover, settle delegated tasks, then start.
+      yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).recover;
+      yield* orchestrator.recoverDelegatedTasks;
+      yield* Deferred.succeed(activated, undefined);
+      yield* Deferred.await(woken);
+
+      const wake = (yield* orchestrator.getThreadProjection(parentThreadId)).runs.at(-1)!;
+      assert.strictEqual(wake.status, "starting");
+      const claimed: Array<unknown> = [];
+      while (true) {
+        const next = yield* outbox.claimNext({ workerId: "worker", leaseDurationMs: 30_000 });
+        if (Option.isNone(next)) break;
+        claimed.push(next.value.request);
+      }
+      assert.deepInclude(
+        claimed,
+        { type: "provider-turn.start", runId: wake.id },
+        "the lead says it is starting, but nothing is left that starts it",
+      );
+    }).pipe(Effect.provide(startingServer(sql, { activated, woken })));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

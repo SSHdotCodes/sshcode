@@ -1,8 +1,12 @@
 import type {
   OrchestrationV2ProjectedTurnItem,
+  OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
-import { isOrchestrationV2TurnItemVisible } from "@t3tools/shared/orchestrationV2Timeline";
+import {
+  createOrchestrationV2TurnItemVisibility,
+  isOrchestrationV2TurnItemVisible,
+} from "@t3tools/shared/orchestrationV2Timeline";
 
 export type ThreadHistoryMeta = {
   readonly historyCursor: string | null;
@@ -94,6 +98,15 @@ function interleavePage(
   return merged;
 }
 
+function hasHiddenTurnItemRules(projection: OrchestrationV2ThreadProjection): boolean {
+  return (
+    projection.runs.some(
+      (run) =>
+        run.status === "rolled_back" || (run.status === "cancelled" && !run.retainQueuedMessage),
+    ) || projection.attempts.some((attempt) => attempt.status === "superseded")
+  );
+}
+
 /**
  * Merge an older history page into the live projection. Dedupes by
  * sourceThreadId + sourceItemId, keeps chronological order (older first), and
@@ -118,6 +131,13 @@ export function mergeOlderHistoryIntoProjection(
     projection.visibleTurnItems.map((row) => [projectedItemKey(row), row]),
   );
   const turnItemById = new Map(projection.turnItems.map((item) => [String(item.id), item]));
+  const isVisible = hasHiddenTurnItemRules(projection)
+    ? createOrchestrationV2TurnItemVisibility({
+        runs: projection.runs,
+        attempts: projection.attempts,
+        items: [...projection.turnItems, ...olderItems.map((row) => row.item)],
+      })
+    : undefined;
   const pageKeys = new Set<string>();
   let overlaps = false;
   const page: OrchestrationV2ProjectedTurnItem[] = [];
@@ -146,6 +166,10 @@ export function mergeOlderHistoryIntoProjection(
         )
           continue;
         row = { ...row, item: currentItem };
+      } else if (isVisible !== undefined && !isVisible(row.item)) {
+        // An undo or attempt supersede that arrived while this page was in flight
+        // already hid its run in projection state; never resurrect those rows.
+        continue;
       }
     }
     pageKeys.add(key);
@@ -185,6 +209,80 @@ export function mergeOlderHistoryIntoProjection(
     ...withCheckpoints,
     turnItems: [...turnItemById.values()],
     visibleTurnItems: renumberVisible(visible),
+  };
+}
+
+/**
+ * Consecutive local pages can share one renumbering of the already loaded rows.
+ * The timeline prepends each page, while the underlying items append in arrival
+ * order. Leave overlaps, inherited rows and late updates to the single-page merge.
+ */
+export function prependDisjointHistoryPages(
+  projection: OrchestrationV2ThreadProjection,
+  pages: readonly OrchestrationV2ThreadHistoryPage[],
+): OrchestrationV2ThreadProjection | null {
+  const hiddenRunIds = hasHiddenTurnItemRules(projection)
+    ? new Set(
+        projection.runs
+          .filter(
+            (run) =>
+              run.status === "rolled_back" ||
+              (run.status === "cancelled" && !run.retainQueuedMessage),
+          )
+          .map((run) => run.id),
+      )
+    : undefined;
+  const hasSupersededAttempt =
+    hiddenRunIds !== undefined &&
+    projection.attempts.some((attempt) => attempt.status === "superseded");
+  const ids = new Set<string>();
+  const checkpoints = new Set(projection.checkpoints.map(({ id }) => id));
+  const chronological: OrchestrationV2ThreadHistoryPage[] = [];
+  let before = projection.visibleTurnItems[0]?.item.ordinal ?? Infinity;
+  for (const page of pages) {
+    if (page.items.length === 0) return null;
+    chronological.unshift(page);
+    for (const row of page.items) {
+      if (
+        row.visibility !== "local" ||
+        row.sourceThreadId !== projection.thread.id ||
+        row.sourceItemId !== row.item.id ||
+        row.item.ordinal >= before ||
+        ids.has(row.sourceItemId) ||
+        (row.item.runId !== null && hiddenRunIds?.has(row.item.runId)) ||
+        (hasSupersededAttempt && row.item.type === "run_interrupt_result")
+      )
+        return null;
+      ids.add(row.sourceItemId);
+    }
+    before = page.items[0]!.item.ordinal;
+    for (const checkpoint of page.checkpoints ?? []) {
+      if (checkpoints.has(checkpoint.id)) return null;
+      checkpoints.add(checkpoint.id);
+    }
+  }
+  if (
+    projection.turnItems.some((item) => ids.has(item.id)) ||
+    projection.visibleTurnItems.some(
+      (row) => row.sourceThreadId !== projection.thread.id || ids.has(row.sourceItemId),
+    )
+  )
+    return null;
+  const olderCheckpoints = chronological.flatMap((page) => page.checkpoints ?? []);
+  return {
+    ...projection,
+    turnItems: [
+      ...projection.turnItems,
+      ...pages.flatMap((page) => page.items.map((row) => row.item)),
+    ],
+    visibleTurnItems: renumberVisible([
+      ...chronological.flatMap((page) => page.items),
+      ...projection.visibleTurnItems,
+    ]),
+    checkpoints:
+      olderCheckpoints.length === 0
+        ? projection.checkpoints
+        : [...olderCheckpoints, ...projection.checkpoints],
   };
 }
 

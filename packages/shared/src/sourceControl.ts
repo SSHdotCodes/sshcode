@@ -137,7 +137,8 @@ export function getChangeRequestTerminologyForKind(
   };
 }
 
-const SCP_SSH_REMOTE_PATTERN = /^[a-zA-Z0-9._-]+@([^:/]+):/;
+// `git@github.com:a/b.git`, or `github.com:a/b.git` with `User git` in the SSH config.
+const SCP_SSH_REMOTE_PATTERN = /^(?:[a-zA-Z0-9._-]+@|(?=[^:/@]+\.))([^:/@]+):/;
 
 export function isSshRemoteUrl(remoteUrl: string): boolean {
   const trimmed = remoteUrl.trim();

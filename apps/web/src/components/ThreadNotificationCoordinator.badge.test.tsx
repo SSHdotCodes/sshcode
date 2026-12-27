@@ -35,13 +35,16 @@ vi.mock("@effect/atom-react", () => ({
 vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => state.navigate,
   useParams: () => ({}),
+  useLocation: () => false,
 }));
+vi.mock("../hooks/useOverview", () => ({ useOverviewEnabled: () => [true] }));
 vi.mock("./ui/toast", () => ({ toastManager: { add: state.toast } }));
 vi.mock("../state/shell", () => ({
   environmentShell: { stateValueAtom: (id: string) => [id, "shell"] },
 }));
 vi.mock("../state/environments", () => ({
   useEnvironmentIds: () => state.environmentIds,
+  usePrimaryEnvironmentId: () => state.environmentIds[0],
 }));
 vi.mock("../state/notificationRequests", () => ({ notificationThreadProjection: "load" }));
 vi.mock("../state/threads", () => ({
@@ -201,7 +204,10 @@ beforeEach(() => {
   state.loadProjection.mockReset();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("Notification", TestNotification);
-  vi.stubGlobal("window", Object.assign(new EventTarget(), { focus: vi.fn() }));
+  vi.stubGlobal(
+    "window",
+    Object.assign(new EventTarget(), { focus: vi.fn(), setTimeout, clearTimeout }),
+  );
   vi.stubGlobal(
     "document",
     Object.assign(new EventTarget(), {

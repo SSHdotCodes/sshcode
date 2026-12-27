@@ -110,6 +110,18 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+it("starts another provider at its name without losing the reader's place on refresh", async () => {
+  const editor = () =>
+    host.querySelector("output")!.closest<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
+  await show("connected");
+  editor().scrollTop = 195;
+  await show("connected");
+  expect(editor().scrollTop).toBe(195);
+  await act(async () => button("Select claudeAgent").click());
+  expect(host.querySelector("output")?.textContent).toBe("claudeAgent");
+  expect(editor().scrollTop).toBe(0);
+});
+
 it("keeps the picked provider and a half-filled dialog while the connection is lost for a moment", async () => {
   await show("connected");
   await act(async () => button("Select claudeAgent").click());

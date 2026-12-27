@@ -2250,3 +2250,28 @@ it.effect("an updater that ignores being stopped is ended, so the next update ca
     Effect.provide(Layer.mergeAll(NodeServices.layer, layerLatestVersionHttpClient("0.0.0"))),
   ),
 );
+
+it.effect("an updater that asks a question ends instead of waiting for an answer", () =>
+  Effect.gen(function* () {
+    const { registry } = yield* makeRegistry(baseNativeCliProvider);
+    const updater = yield* makeTestRunner({
+      ...registry,
+      getProviderMaintenanceCapabilitiesForInstance: (_instanceId, provider) =>
+        Effect.succeed(
+          makeProviderMaintenanceCapabilities({
+            provider,
+            packageName: null,
+            updateExecutable: "/bin/sh",
+            updateArgs: ["-c", "echo 'Do you want to go on? [y/n]'; read answer || exit 7"],
+            updateLockKey: "native-agent",
+          }),
+        ),
+    });
+    // The test clock stands still, so a command left waiting would never end.
+    const { providers } = yield* updater.updateProvider(NATIVE_CLI_DRIVER);
+    assert.strictEqual(providers[0]?.updateState?.status, "failed");
+    assert.notInclude(providers[0]?.updateState?.message ?? "", "took too long");
+  }).pipe(
+    Effect.provide(Layer.mergeAll(NodeServices.layer, layerLatestVersionHttpClient("0.0.0"))),
+  ),
+);

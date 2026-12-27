@@ -50,4 +50,28 @@ describe("Menu navigation lifecycle", () => {
 
     expect(document.querySelector('[role="menu"]')).toBeNull();
   });
+
+  it("only asks an open sidebar menu to close on navigation", async () => {
+    const changes: boolean[] = [];
+    const show = (open: boolean) =>
+      act(() => {
+        renderer.render(
+          <Menu key="snooze" open={open} onOpenChange={(next) => changes.push(next)}>
+            <MenuTrigger>Snooze</MenuTrigger>
+            <MenuPopup>
+              <MenuItem>Tomorrow</MenuItem>
+            </MenuPopup>
+          </Menu>,
+        );
+      });
+    await show(false);
+    await act(() => closeOpenMenus());
+    expect(changes).toEqual([]);
+    await show(true);
+    await act(() => closeOpenMenus());
+    expect(changes).toEqual([false]);
+    await show(false);
+    await act(() => closeOpenMenus());
+    expect(changes).toEqual([false]);
+  });
 });

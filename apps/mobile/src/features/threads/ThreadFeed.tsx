@@ -1525,6 +1525,7 @@ function AnsweredQuestionRow(props: {
   readonly timestampLabel: string;
   readonly rowSizing: ReturnType<typeof deriveThreadWorkLogSizing>;
   readonly iconSubtleColor: ColorValue;
+  readonly renderQuestionAnswerText: (text: string) => ReactNode;
   readonly onToggle: (anchorKey: string) => void;
   readonly onDisclosureLayout: () => void;
 }) {
@@ -1547,9 +1548,13 @@ function AnsweredQuestionRow(props: {
       onDisclosureLayout={props.onDisclosureLayout}
     >
       {props.answer ? (
-        <QuestionAnswerHistory environmentId={props.environmentId} answer={props.answer} />
+        <QuestionAnswerHistory
+          environmentId={props.environmentId}
+          answer={props.answer}
+          renderText={props.renderQuestionAnswerText}
+        />
       ) : (
-        <Text className="text-sm text-foreground-muted">{props.text}</Text>
+        props.renderQuestionAnswerText(props.text)
       )}
     </FoldedMessageRow>
   );
@@ -1678,6 +1683,7 @@ function renderFeedEntry(
     readonly renderMarkdownImageGroup: ScopedMarkdownImageGroupRenderer;
     readonly renderViewedImage: MarkdownImageRenderer;
     readonly renderReasoning: (text: string) => ReactNode;
+    readonly renderQuestionAnswerText: (text: string) => ReactNode;
     readonly iconSubtleColor: string | import("react-native").ColorValue;
     readonly screenColor: string;
     readonly userBubbleColor: string | import("react-native").ColorValue;
@@ -1949,6 +1955,7 @@ function renderFeedEntry(
           timestampLabel={timestampLabel}
           rowSizing={props.workRowSizing}
           iconSubtleColor={iconSubtleColor}
+          renderQuestionAnswerText={props.renderQuestionAnswerText}
           onToggle={props.onToggleAgentMessage}
           onDisclosureLayout={props.onDisclosureLayout}
         />
@@ -2471,6 +2478,7 @@ function renderFeedEntry(
         onToggleRow={props.onToggleWorkRow}
         renderImage={props.renderViewedImage}
         renderReasoning={props.renderReasoning}
+        renderQuestionAnswerText={props.renderQuestionAnswerText}
         onPressPreview={props.onPressPreview}
       />
     </>
@@ -3566,6 +3574,27 @@ function ThreadFeedContent(props: ThreadFeedProps) {
       props.skills,
     ],
   );
+  const questionAnswerTextStyle = useMemo(
+    () => ({
+      ...markdownStyles.assistant.nativeTextStyle,
+      color: theme["--color-foreground-muted"],
+      fontSize: 14,
+      lineHeight: 20,
+    }),
+    [markdownStyles.assistant.nativeTextStyle, theme],
+  );
+  const renderQuestionAnswerText = useCallback(
+    (text: string) => (
+      <SelectableMarkdownText
+        markdown={text}
+        textStyle={questionAnswerTextStyle}
+        preserveSoftBreaks
+        skills={props.skills}
+        {...markdownLinkHandlers}
+      />
+    ),
+    [questionAnswerTextStyle, props.skills, markdownLinkHandlers],
+  );
   const reviewCommentColors = useReviewCommentColors();
   const unsettledTurnId = threadFeedRunIsUnsettled(props.latestRun) ? props.latestRun.runId : null;
   const reportHeaderMaterialVisibility = useCallback(
@@ -4459,6 +4488,7 @@ function ThreadFeedContent(props: ThreadFeedProps) {
       renderMarkdownImageGroup,
       renderViewedImage,
       renderReasoning,
+      renderQuestionAnswerText,
       iconSubtleColor,
       screenColor,
       userBubbleColor,
@@ -4510,6 +4540,7 @@ function ThreadFeedContent(props: ThreadFeedProps) {
       renderMarkdownImageGroup,
       renderViewedImage,
       renderReasoning,
+      renderQuestionAnswerText,
       iconSubtleColor,
       screenColor,
       userBubbleColor,

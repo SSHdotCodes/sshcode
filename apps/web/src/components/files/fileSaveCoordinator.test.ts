@@ -247,6 +247,37 @@ describe("FileSaveCoordinator", () => {
     expect(onPendingChange).not.toHaveBeenCalledWith(false);
   });
 
+  it.each([true, false])(
+    "retries the last edit once when the editor closes during an older write (older one saved: %s)",
+    async (olderSaved) => {
+      vi.useFakeTimers();
+      const failed = AsyncResult.failure<void, Error>(Cause.fail(new Error("write failed")));
+      const older = deferred<Error>();
+      const persist = vi
+        .fn<(contents: string) => Promise<AtomCommandResult<void, Error>>>()
+        .mockReturnValueOnce(older.promise)
+        .mockResolvedValueOnce(failed)
+        .mockResolvedValue(AsyncResult.success(undefined));
+      const onPendingChange = vi.fn();
+      const coordinator = new FileSaveCoordinator({
+        debounceMs: 500,
+        persist,
+        onPendingChange,
+        onConfirmed: vi.fn(),
+      });
+
+      coordinator.change("first");
+      await vi.advanceTimersByTimeAsync(500);
+      coordinator.change("latest");
+      coordinator.dispose();
+      older.resolve(olderSaved ? AsyncResult.success(undefined) : failed);
+      await vi.runAllTimersAsync();
+
+      expect(persist.mock.calls).toEqual([["first"], ["latest"], ["latest"]]);
+      expect(onPendingChange).toHaveBeenLastCalledWith(false);
+    },
+  );
+
   it("leaves the file pending when the latest write fails", async () => {
     vi.useFakeTimers();
     const onPendingChange = vi.fn();

@@ -1,13 +1,17 @@
 // @effect-diagnostics globalConsole:off nodeBuiltinImport:off preferSchemaOverJson:off - Standalone test runner.
 /**
  * Build apps/web, then run `node scripts/window-days/runWindowDays.ts SEED [COUNT]`.
+ * Use `--race SEED COUNT` for jumps, filters, pictures and queue edits across windows.
+ * Use `--together SEED COUNT` to work in the same chat from two windows at once.
+ * Use `--open SEED COUNT` to start each day with sshcode open from a terminal.
  * A .json day from an earlier failure works in place of SEED. WINDOW_LOG=1 shows
  * each step. WINDOW_SHRINK=0 skips reducing failures. WINDOW_BUILD selects a dist.
+ * WINDOW_SERVER selects the checkout running the benchmark server.
  */
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { makeDay, playDay, type Day } from "./day.ts";
+import { makeDay, makeRaceDay, makeTogetherDay, playDay, type Day } from "./day.ts";
 
 async function failure(day: Day) {
   try {
@@ -35,7 +39,10 @@ async function shrink(day: Day, problem: string) {
   return day;
 }
 
-const [first = "1", count = "1"] = process.argv.slice(2);
+const terminal = process.argv[2] === "--open";
+const race = process.argv[2] === "--race";
+const together = process.argv[2] === "--together";
+const [first = "1", count = "1"] = process.argv.slice(terminal || together || race ? 3 : 2);
 const replay = first.endsWith(".json");
 if (
   !replay &&
@@ -46,7 +53,14 @@ if (
   throw new Error("Expected SEED [COUNT] or a day.json");
 for (let i = 0; i < (replay ? 1 : Number(count)); i++) {
   const seed = Number(first) + i;
-  const day: Day = replay ? JSON.parse(NodeFS.readFileSync(first, "utf8")) : makeDay(seed);
+  const day: Day = replay
+    ? JSON.parse(NodeFS.readFileSync(first, "utf8"))
+    : race
+      ? makeRaceDay(seed)
+      : together
+        ? makeTogetherDay(seed)
+        : makeDay(seed);
+  if (terminal && !replay) day.steps[0]!.action = "sshcode open";
   const name = replay ? first : "seed " + seed;
   const start = performance.now();
   const problem = await failure(day);

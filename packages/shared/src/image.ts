@@ -31,6 +31,7 @@ export function imageMimeType(attachment: {
   readonly mimeType: string;
 }): string | null {
   const mimeType = attachment.mimeType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  if (mimeType === "image/jpg") return "image/jpeg";
   if (SUPPORTED_IMAGE_MIME_TYPES.has(mimeType)) return mimeType;
   // A declared but unsupported image type stays a file: the send path cannot carry it.
   if (mimeType.startsWith("image/")) return null;

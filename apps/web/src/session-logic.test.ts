@@ -40,6 +40,7 @@ import {
   selectHandoffImageResources,
   selectMessageImageResources,
   createMessageAttachmentPreviewProjector,
+  type TimelineEntriesProjection,
   type TimelineEntry,
   workEntryIndicatesToolFailure,
   workEntryDisplayIndicatesToolFailure,
@@ -712,6 +713,46 @@ describe("V2 session presentation", () => {
     }
   });
 
+  it("keeps its rows when a tool only starts or ends, and places one whose step comes late", () => {
+    const { visibleTurnItems } = makeStreamingTimelineFixture();
+    const rootNodeId = NodeId.make("root");
+    const nodeId = NodeId.make("tool-step");
+    const tool = visibleTurnItems.find(({ item }) => item.type === "command_execution")!;
+    const rows = visibleTurnItems.map((row) =>
+      row === tool ? { ...row, item: { ...row.item, nodeId } } : row,
+    );
+    const attempts = [
+      { id: RunAttemptId.make("attempt"), runId: tool.item.runId, rootNodeId },
+    ] as ReadonlyArray<
+      Partial<OrchestrationV2RunAttempt>
+    > as ReadonlyArray<OrchestrationV2RunAttempt>;
+    const node = (id: NodeId, status: "running" | "completed") =>
+      ({ id, rootNodeId, parentNodeId: null, status }) as OrchestrationV2ExecutionNode;
+    const show = (
+      nodes: ReadonlyArray<OrchestrationV2ExecutionNode>,
+      previous?: TimelineEntriesProjection,
+    ) =>
+      deriveTimelineEntriesFromVisibleTurnItemsWithState(
+        { visibleTurnItems: rows, optimisticMessages: [], attempts, nodes, plans: [] },
+        previous,
+      );
+    const attemptOf = ({ entries }: TimelineEntriesProjection) =>
+      entries.find((entry) => entry.id === tool.item.id)?.attempt?.id;
+
+    const early = show([node(rootNodeId, "running")]);
+    expect(attemptOf(early)).toBeUndefined();
+    const placed = show([node(rootNodeId, "running"), node(nodeId, "running")], early);
+    expect(attemptOf(placed)).toBe("attempt");
+    const ended = show([node(rootNodeId, "running"), node(nodeId, "completed")], placed);
+    expect(ended.entries).toBe(placed.entries);
+    const next = NodeId.make("next-step");
+    const begun = show(
+      [node(rootNodeId, "running"), node(nodeId, "completed"), node(next, "running")],
+      ended,
+    );
+    expect(begun.entries).toBe(placed.entries);
+  });
+
   it("waits for a dispatched turn item before adding queued input to the timeline", () => {
     const projection = makeThreadProjectionFixture();
     const now = DateTime.makeUnsafe("2026-06-20T00:00:00.000Z");
@@ -778,6 +819,42 @@ describe("V2 session presentation", () => {
       scheduledTaskId: ScheduledTaskId.make("task-queued"),
       senderThreadId: ThreadId.make("thread-agent-sender"),
     } satisfies OrchestrationV2TurnItem;
+    // A refused steer already has a turn item when the server puts it in the queue.
+    const pending = {
+      position: 0,
+      visibility: "local",
+      sourceThreadId: projection.thread.id,
+      sourceItemId: dispatchedItem.id,
+      item: {
+        ...dispatchedItem,
+        inputIntent: "queued_turn",
+        status: "pending",
+        startedAt: null,
+        completedAt: null,
+      },
+    } satisfies OrchestrationV2ProjectedTurnItem;
+    const waiting = deriveTimelineEntriesFromVisibleTurnItemsWithState({
+      visibleTurnItems: [pending],
+      optimisticMessages: [{ ...optimisticMessage, inputIntent: "steer" }],
+      queuedMessageIds: [messageId],
+    });
+    expect(waiting.entries).toEqual([]);
+    // Gone from the queue without a new status of its own, as a held message its chat keeps:
+    // what no queue shows stays in the chat.
+    const kept = deriveTimelineEntriesFromVisibleTurnItemsWithState(
+      { visibleTurnItems: [pending], optimisticMessages: [] },
+      waiting,
+    );
+    expect(kept.entries.map((entry) => entry.id)).toEqual([messageId]);
+    const dispatched = deriveTimelineEntriesFromVisibleTurnItemsWithState(
+      {
+        visibleTurnItems: [{ ...pending, item: { ...dispatchedItem, inputIntent: "queued_turn" } }],
+        optimisticMessages: [],
+      },
+      waiting,
+    );
+    expect(dispatched.entries.map((entry) => entry.id)).toEqual([messageId]);
+
     const promotedEntries = deriveTimelineEntriesFromVisibleTurnItems({
       visibleTurnItems: [
         {
@@ -1798,6 +1875,41 @@ describe("incremental v2 timeline entries", () => {
     );
   });
 
+  it("appends a tool without rechecking history for restart notices", () => {
+    const fixture = makeStreamingTimelineFixture();
+    const first = fixture.visibleTurnItems[0]!;
+    const tool = fixture.visibleTurnItems.find((row) => row.item.type === "dynamic_tool")!;
+    let reads = 0;
+    const visibleTurnItems = [
+      {
+        ...first,
+        get item() {
+          reads++;
+          return first.item;
+        },
+      },
+      ...fixture.visibleTurnItems.slice(1),
+    ];
+    const before = deriveTimelineEntriesFromVisibleTurnItemsWithState({
+      visibleTurnItems,
+      optimisticMessages: [],
+    });
+    const id = TurnItemId.make("second-tool");
+    const input = {
+      ...before.input,
+      visibleTurnItems: visibleTurnItems.concat({
+        ...tool,
+        position: visibleTurnItems.length,
+        sourceItemId: id,
+        item: { ...tool.item, id },
+      }),
+    };
+    reads = 0;
+    const next = deriveTimelineEntriesFromVisibleTurnItemsWithState(input, before);
+    expect(reads).toBe(0);
+    expect(next.entries).toEqual(deriveTimelineEntriesFromVisibleTurnItems(input));
+  });
+
   it("drops the restart notice when the row that resumed the turn is added", () => {
     const fixture = makeStreamingTimelineFixture();
     const base = fixture.visibleTurnItems.find((row) => row.item.type === "dynamic_tool")!;
@@ -1836,6 +1948,39 @@ describe("incremental v2 timeline entries", () => {
     expect(deriveTimelineEntriesFromVisibleTurnItemsWithState(nextInput, previous).entries).toEqual(
       deriveTimelineEntriesFromVisibleTurnItems(nextInput),
     );
+
+    const continuation = nextInput.visibleTurnItems.at(-1)!;
+    const notice = input.visibleTurnItems.at(-1)!;
+    const resumed = {
+      ...input,
+      visibleTurnItems: [...fixture.visibleTurnItems, { ...continuation, position: 100 }],
+    };
+    const late = {
+      ...input,
+      visibleTurnItems: [...resumed.visibleTurnItems, { ...notice, position: 101 }],
+    };
+    const before = deriveTimelineEntriesFromVisibleTurnItemsWithState(resumed);
+    expect(deriveTimelineEntriesFromVisibleTurnItemsWithState(late, before).entries).toEqual(
+      deriveTimelineEntriesFromVisibleTurnItems(late),
+    );
+
+    // A late item can land between the restart and the wake in ordinal order.
+    const original = {
+      ...input,
+      visibleTurnItems: [
+        row(0, { ...notice.item, ordinal: 10 }),
+        row(1, { ...continuation.item, ordinal: 12, id: TurnItemId.make("wake") }),
+      ],
+    };
+    const awakened = deriveTimelineEntriesFromVisibleTurnItemsWithState(original);
+    expect(awakened.entries.map((e) => e.id)).not.toContain(notice.item.id);
+    const interrupted = {
+      ...input,
+      visibleTurnItems: [...original.visibleTurnItems, row(2, { ordinal: 11 })],
+    };
+    expect(
+      deriveTimelineEntriesFromVisibleTurnItemsWithState(interrupted, awakened).entries,
+    ).toEqual(deriveTimelineEntriesFromVisibleTurnItems(interrupted));
   });
 
   it("matches canonical projection across seeded work-item update sequences", () => {
@@ -2107,6 +2252,55 @@ describe("incremental v2 timeline entries", () => {
         expect(next.entries[index]).toBe(entry);
       }
     }
+  });
+
+  it("keeps settled tools when a reply completes or acquires its attempt", () => {
+    const { visibleTurnItems, runId } = makeStreamingTimelineFixture("Done");
+    const last = visibleTurnItems.at(-1)!;
+    if (last.item.type !== "assistant_message") throw new Error("Expected assistant");
+    const rootNodeId = NodeId.make("root");
+    const input = { visibleTurnItems, optimisticMessages: [] };
+    const before = deriveTimelineEntriesFromVisibleTurnItemsWithState(input);
+    const completed = {
+      ...input,
+      visibleTurnItems: [
+        ...visibleTurnItems.slice(0, -1),
+        {
+          ...last,
+          item: {
+            ...last.item,
+            nodeId: rootNodeId,
+            streaming: false,
+            status: "completed" as const,
+          },
+        },
+      ],
+    };
+    const done = deriveTimelineEntriesFromVisibleTurnItemsWithState(completed, before);
+    const withAttempt = {
+      ...completed,
+      attempts: [
+        {
+          id: RunAttemptId.make("late"),
+          runId,
+          rootNodeId,
+          attemptOrdinal: 1,
+          providerInstanceId: ProviderInstanceId.make("test"),
+          providerThreadId: ProviderThreadId.make("provider"),
+          providerTurnId: null,
+          reason: "initial",
+          status: "completed",
+          startedAt: null,
+          completedAt: null,
+        },
+      ] satisfies OrchestrationV2RunAttempt[],
+    };
+    const placed = deriveTimelineEntriesFromVisibleTurnItemsWithState(withAttempt, done);
+    for (const value of [done, placed]) {
+      expect(value.entries).toEqual(deriveTimelineEntriesFromVisibleTurnItems(value.input));
+      expect(value.entries[1]).toBe(before.entries[1]);
+    }
+    expect(placed.entries.at(-1)?.attempt?.id).toBe("late");
   });
 
   it("keeps history entries while a tool changes status", () => {

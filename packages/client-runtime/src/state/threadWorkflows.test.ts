@@ -268,6 +268,28 @@ describe("thread workflows", () => {
     },
   );
 
+  it("can still reorder held messages after Restart agent drops the provider session", () => {
+    const state = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", activeProviderThreadId: null },
+      runs: [
+        { id: "active", status: "interrupted", ordinal: 1 },
+        { id: "a", status: "queued", userMessageId: "a", ordinal: 2, queueHeld: true },
+        { id: "b", status: "queued", userMessageId: "b", ordinal: 3, queueHeld: true },
+      ],
+      messages: [
+        { id: "a", text: "First" },
+        { id: "b", text: "Second" },
+      ],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+
+    expect(state.canReorder).toBe(true);
+    expect(state.canSendNow).toBe(false);
+    expect(state.canPromoteToSteer).toBe(false);
+  });
+
   it("keeps held messages visible and clears the hold when they leave the queue", () => {
     for (const status of ["queued", "cancelled", "starting"] as const) {
       const state = deriveThreadQueueWorkflowState({

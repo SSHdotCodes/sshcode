@@ -21,8 +21,7 @@ function ImageDragTarget({
     render,
     props: mergeProps<"span">(props, {
       draggable: true,
-      onMouseEnter: () => void desktop.prepare(),
-      onMouseLeave: desktop.cancelPreparation,
+      onMouseDown: desktop.onMouseDown,
       onDragStart: desktop.onDragStart,
     }),
   });

@@ -3,6 +3,13 @@
  * so every client shows the same words. Runs on Hermes too: no lookbehind, no newer helpers.
  */
 
+import { endsInWindowsDrivePath } from "./path.ts";
+
+/** Hidden text of the author's, up to the end when it goes on past what was read. Code keeps it. */
+const COMMENT_OR_CODE = /(`+)[^]*?\1|<!--[^]*?(?:-->|$)/g;
+/** Code keeps its own marks, and an escaped mark is a character: `costs \$20`. */
+const MARKS = /(`+)(.+?)\1|\\([!-/:-@[-`{-~])|\*\*|__|~~|`/g;
+
 /** Only the opening of a message is read; a preview never needs more. */
 export const MESSAGE_PREVIEW_SCAN_CHARS = 400;
 /** A phone row shows about 50 characters; the rest is room for wider lists. */
@@ -26,7 +33,10 @@ export function messagePreviewExcerpt(text: string, maxChars: number): string | 
   const parts: string[] = [];
   let length = 0;
   let fenced = false;
-  for (const raw of text.slice(0, MESSAGE_PREVIEW_SCAN_CHARS).split("\n")) {
+  const opening = text
+    .slice(0, MESSAGE_PREVIEW_SCAN_CHARS)
+    .replace(COMMENT_OR_CODE, (found, code) => (code ? found : ""));
+  for (const raw of opening.split("\n")) {
     const trimmed = raw.trim();
     if (trimmed.startsWith("```")) {
       fenced = !fenced;
@@ -44,7 +54,10 @@ export function messagePreviewExcerpt(text: string, maxChars: number): string | 
           .join(" · ")
       : trimmed;
     const plain = linksAsWords(row.replace(/^(#{1,6}|>+|[-*+]|\d+[.)])\s+/, ""))
-      .replace(/\*\*|__|~~|`/g, "")
+      .replace(MARKS, (mark, _ticks, code, escaped, offset, line) => {
+        if (escaped && endsInWindowsDrivePath(line.slice(0, offset))) return mark;
+        return code ?? escaped ?? "";
+      })
       // *Slanted* and _slanted_ words, but not 2 * 3 or snake_case.
       .replace(/(^|[\s("'“‘—])\*([^\s*]|[^\s*][^*]*[^\s*])\*(?![\w*])/g, "$1$2")
       .replace(/(^|[\s("'“‘—])_([^\s_]|[^\s_][^_]*[^\s_])_(?!\w)/g, "$1$2")

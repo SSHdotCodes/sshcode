@@ -71,3 +71,51 @@ export function splitMarkdownBlocks(text: string): string[] | null {
   blocks.push(text.slice(blockStart));
   return blocks;
 }
+
+const TABLE_ROWS_PER_SECTION = 128;
+
+const TABLE_DELIMITER = /^ {0,3}\|?[ \t]*:?-+:?[ \t]*\|[ \t:|-]*$/m;
+
+/** Settled answers normally render as one document. Split only candidates for a large table. */
+export function mayHaveLongTable(text: string) {
+  if (
+    text.length < TABLE_ROWS_PER_SECTION * 2 ||
+    !text.includes("|") ||
+    !TABLE_DELIMITER.test(text)
+  )
+    return false;
+  let offset = -1;
+  for (let i = 0; i < TABLE_ROWS_PER_SECTION + 2; i++) {
+    offset = text.indexOf("\n", offset + 1);
+    if (offset < 0) return false;
+  }
+  return true;
+}
+
+/**
+ * Each section repeats the header for the GFM parser to keep alignment and inline markup.
+ * Only split independent rows. A leading pipe or a plain word cannot start a new block.
+ * The last row can still be missing its first separator as it streams in.
+ */
+export function splitTableSections(text: string) {
+  if (!text.includes("|") || text.includes("<") || !TABLE_DELIMITER.test(text)) return null;
+  const lines = text.trimEnd().split("\n");
+  if (
+    lines.length < 2 ||
+    !lines[0]!.includes("|") ||
+    FENCE_PATTERN.test(lines[0]!) ||
+    !TABLE_DELIMITER.test(lines[1]!)
+  )
+    return null;
+  for (let i = 2; i < lines.length; i++) {
+    const row = lines[i]!;
+    if (!/^ {0,3}[|\p{L}\p{N}]/u.test(row) || /^ {0,3}\d+[.)](?:\s|$)/.test(row)) return null;
+    if (i < lines.length - 1 && !row.includes("|")) return null;
+  }
+  if (lines.length <= TABLE_ROWS_PER_SECTION + 2) return [{ start: 2, text }];
+  const header = lines[0] + "\n" + lines[1] + "\n";
+  const parts = [];
+  for (let i = 2; i < lines.length; i += TABLE_ROWS_PER_SECTION)
+    parts.push({ start: i, text: header + lines.slice(i, i + TABLE_ROWS_PER_SECTION).join("\n") });
+  return parts;
+}

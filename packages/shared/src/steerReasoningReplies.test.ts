@@ -67,6 +67,24 @@ const ids = (items: OrchestrationV2TurnItem[], runs = ended) =>
   }));
 
 describe("steer reasoning windows", () => {
+  it("keeps the reply to a steer across withdrawn text and thoughts", () => {
+    expect(
+      ids([
+        steer(1),
+        {
+          ...base("withdrawn", 2),
+          type: "assistant_message",
+          messageId: MessageId.make("withdrawn"),
+          text: "",
+          status: "cancelled",
+          streaming: false,
+        },
+        { ...thought(3, ""), status: "cancelled" },
+        thought(4),
+        answer(5),
+      ]),
+    ).toEqual([{ steer: "steer-1", items: ["thought-4"], closed: true }]);
+  });
   it("selects reasoning by ordinal, stops at assistant text and ignores nested or other-run output", () => {
     expect(
       ids([

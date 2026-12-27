@@ -120,7 +120,7 @@ afterEach(async () => {
 
 const labels = [
   "All providers: Ask",
-  "Disable all chat tools",
+  "All providers: all chat tools",
   "Disable all SSHCode tools globally",
   "Start agents with notes",
   "Enable Computer use",
@@ -136,6 +136,10 @@ async function lockedAt(scope: { readonly kind: string; readonly [key: string]: 
       </Fragment>,
     ),
   );
+  await act(async () => {
+    for (const group of document.querySelectorAll<HTMLElement>("h3 button[aria-expanded=false]"))
+      group.click();
+  });
   return labels.map((label) => {
     const control = document.querySelector(`[aria-label="${label}"]`);
     if (!control) throw new Error(`Missing ${label}`);

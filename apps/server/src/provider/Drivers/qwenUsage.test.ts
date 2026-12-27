@@ -24,6 +24,30 @@ const request = {
 };
 
 describe("qwen usage", () => {
+  it.each([
+    { totalTokenCount: 1020, outputTokens: 20 },
+    { totalTokenCount: 1022, outputTokens: 22 },
+  ])(
+    "counts reasoning once when Qwen reports $totalTokenCount tokens",
+    ({ totalTokenCount, outputTokens }) => {
+      const [record] = qwenUsageFormat.parseProjected(
+        {
+          ...request,
+          usageMetadata: {
+            promptTokenCount: 1000,
+            cachedContentTokenCount: 200,
+            candidatesTokenCount: 20,
+            thoughtsTokenCount: 2,
+            totalTokenCount,
+          },
+        },
+        undefined,
+      );
+      expect(record?.totals).toMatchObject({ outputTokens, reasoningTokens: 2 });
+      expect(totalTokens(record!.totals)).toBe(totalTokenCount);
+    },
+  );
+
   it("streams requests once, splits cached input and includes thoughts in output", async () => {
     const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "qwen-usage-"));
     try {

@@ -356,6 +356,112 @@ it.layer(layerTest)("AgentSessionScanner", (it) => {
         }),
     );
 
+    it.effect("keeps a forked Claude session apart from the one it copies", () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const claudeHomePath = yield* makeTempDir("native-session-fork-claude-");
+        const codexHomePath = yield* makeTempDir("native-session-fork-codex-");
+        const workspace = yield* makeTempDir("native-session-fork-workspace-");
+        const parent = "0b7f3f0e-6f0e-4d6b-8a51-1f2f5c1c0001";
+        const fork = "0b7f3f0e-6f0e-4d6b-8a51-1f2f5c1c0002";
+        const line = (sessionId: string, type: string, content: string) =>
+          encodeTranscriptRecord({ type, sessionId, cwd: workspace, message: { content } });
+        // The lines a fork starts with are the other session's, with its id.
+        const copied = [
+          line(parent, "user", "Fix the invoices"),
+          line(parent, "assistant", "Done"),
+        ];
+        const write = (id: string, mtime: string, lines: string[]) =>
+          writeTranscript({
+            filePath: path.join(claudeHomePath, "projects", "workspace", `${id}.jsonl`),
+            mtimeMs: Date.parse(mtime),
+            contents: lines.join("\n"),
+          });
+        yield* write(parent, "2026-01-01T00:00:00Z", copied);
+        yield* write(fork, "2026-01-02T00:00:00Z", [
+          ...copied,
+          line(fork, "user", "Try it another way"),
+          line(fork, "assistant", "Done too"),
+        ]);
+        yield* Effect.gen(function* () {
+          const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+          const sessions = yield* discoverAll(scanner);
+          const opened = yield* Effect.forEach(sessions, ({ sessionKey }) =>
+            scanner.readNative(sessionKey),
+          );
+          expect(
+            opened.map(({ outcome }) => [
+              outcome.thread.providerSessionId,
+              outcome.thread.messages.length,
+            ]),
+          ).toEqual([
+            [fork, 4],
+            [parent, 2],
+          ]);
+        }).pipe(Effect.provide(layerScannerTest({ claudeHomePath, codexHomePath })));
+      }),
+    );
+
+    it.effect("lists a Claude session that went on in another one only there", () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const claudeHomePath = yield* makeTempDir("native-session-continued-claude-");
+        const codexHomePath = yield* makeTempDir("native-session-continued-codex-");
+        const cwd = yield* makeTempDir("native-session-continued-workspace-");
+        const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+        yield* TestClock.setTime(nowMs);
+        const id = (last: number) => `0b7f3f0e-6f0e-4d6b-8a51-1f2f5c1c000${last}`;
+        const write = (own: number, prompt: string, ...end: object[]) =>
+          writeTranscript({
+            filePath: path.join(claudeHomePath, "projects", "workspace", `${id(own)}.jsonl`),
+            mtimeMs: nowMs - (9 - own) * 60_000,
+            contents: [
+              { type: "user", cwd, message: { content: prompt } },
+              { type: "assistant", message: { content: "Done" } },
+              ...end,
+            ]
+              .map((record) => encodeTranscriptRecord({ sessionId: id(own), ...record }))
+              .join("\n"),
+          });
+        const goesOnIn = (next: number) => ({
+          type: "continued-in",
+          continuedInSessionId: id(next),
+        });
+        yield* write(1, "Moved on", goesOnIn(2), { type: "permission-mode" });
+        yield* write(2, "Moved on, with more");
+        yield* write(3, "Went two ways", goesOnIn(2), {
+          type: "user",
+          message: { content: "And here too" },
+        });
+        yield* write(4, "Its other session is gone", goesOnIn(9));
+        // The copied history can include the pointer to the very file that holds it.
+        yield* write(5, "Copy of the move", goesOnIn(5));
+        yield* write(6, "Stopped during the move", goesOnIn(7));
+        yield* writeTranscript({
+          filePath: path.join(claudeHomePath, "projects", "workspace", `${id(7)}.jsonl`),
+          mtimeMs: nowMs - 60_000,
+          contents: "",
+        });
+        const titles = [
+          "Stopped during the move",
+          "Copy of the move",
+          "Its other session is gone",
+          "Went two ways",
+          "Moved on, with more",
+        ];
+        yield* Effect.gen(function* () {
+          const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+          expect((yield* discoverAll(scanner)).map((session) => session.title)).toEqual(titles);
+          const recent = yield* Stream.runCollect(scanner.recentThreads(cwd));
+          expect(
+            recent.map((outcome) =>
+              outcome._tag === "Importable" ? outcome.thread.title : outcome._tag,
+            ),
+          ).toEqual(titles);
+        }).pipe(Effect.provide(layerScannerTest({ claudeHomePath, codexHomePath })));
+      }),
+    );
+
     it.effect(
       "lists a Claude session, not the subagent whose file older versions put beside it",
       () =>
@@ -2045,6 +2151,76 @@ it.layer(layerTest)("AgentSessionScanner", (it) => {
       }),
     );
 
+    it.effect("leaves out the marks that the agents keep only in their files", () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+        yield* TestClock.setTime(nowMs);
+        const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+        const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+        const workspace = yield* makeTempDir("t3code-workspace-");
+
+        yield* writeTranscript({
+          filePath: path.join(claudeHomePath, "projects", "-marks", "claude-marks.jsonl"),
+          contents: [
+            encodeTranscriptRecord({
+              type: "user",
+              cwd: workspace,
+              sessionId: "claude-marks",
+              message: { role: "user", content: "How do I test? <cc-memory>" },
+            }),
+            encodeTranscriptRecord({
+              type: "assistant",
+              sessionId: "claude-marks",
+              message: {
+                role: "assistant",
+                content: 'Sure. <cc-memory filenames="tests.md">Run bun test</cc-memory>.',
+              },
+            }),
+          ].join("\n"),
+          mtimeMs: nowMs - 1000,
+        });
+        const codexReply = (text: string) =>
+          encodeTranscriptRecord({
+            type: "response_item",
+            payload: {
+              type: "message",
+              role: "assistant",
+              content: [{ type: "output_text", text }],
+            },
+          });
+        const citation =
+          "<oai-mem-citation>\n<citation_entries>\nMEMORY.md:2-3|note=[tests]\n</citation_entries>\n</oai-mem-citation>";
+        yield* writeTranscript({
+          filePath: path.join(codexHomePath, "sessions", "2026", "08", "24", "rollout-marks.jsonl"),
+          contents: [
+            encodeTranscriptRecord({
+              type: "session_meta",
+              payload: { id: "codex-marks", cwd: workspace },
+            }),
+            encodeTranscriptRecord({
+              type: "event_msg",
+              payload: { type: "user_message", message: "How do I test?" },
+            }),
+            codexReply(`Run bun test.\n\n${citation}`),
+            codexReply("Sunny \u{e200}cite\u{e202}turn0search0\u{e201}."),
+          ].join("\n"),
+          mtimeMs: nowMs - 2000,
+        });
+
+        const threads = yield* runRecentThreads({
+          claudeHomePath,
+          codexHomePath,
+          workspaceRoot: workspace,
+        });
+
+        expect(threads.map((thread) => thread.messages.map((message) => message.text))).toEqual([
+          ["How do I test? <cc-memory>", "Sure. Run bun test."],
+          ["How do I test?", "Run bun test.", "Sunny."],
+        ]);
+      }),
+    );
+
     it.effect("imports history recorded with a case alias", () =>
       Effect.gen(function* () {
         const path = yield* Path.Path;
@@ -3679,6 +3855,17 @@ describe("parseAgentSessionTranscript", () => {
             commandMode: "task-notification",
           },
         }),
+        // What another agent sent it, which Claude marks on the attachment itself.
+        JSON.stringify({
+          type: "attachment",
+          sessionId: "claude-session",
+          attachment: {
+            type: "queued_command",
+            prompt: '<agent-message from="a1">Report</agent-message>',
+            commandMode: "prompt",
+            isMeta: true,
+          },
+        }),
         JSON.stringify({
           type: "assistant",
           sessionId: "claude-session",
@@ -3752,7 +3939,10 @@ describe("parseAgentSessionTranscript", () => {
     const tag = '<project id="chan_fixture" type="project">';
     const context = `${tag}\nSynthetic project context\n</project>`;
     const reminder = "<system-reminder>\nSynthetic worktree notice\n</system-reminder>";
-    const prompt = `${reminder}\n${context}\nReview the fixture.`;
+    // Claude in an editor puts the open file and the selection first.
+    const editor =
+      "<ide_opened_file>The user opened /fixture/a.ts.</ide_opened_file><ide_selection>const a = 1;</ide_selection>";
+    const prompt = `${reminder}\n${editor}${context}\nReview the fixture.`;
     const thread = AgentSessionScanner.parseAgentSessionTranscript({
       contents: [
         ...[tag, context, reminder, prompt].map((content) =>

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // ChatView with its big children left out. Each piece of streamed text reaches it, several times a
 // second; those children are memoized, so one unstable prop redraws a whole message box.
+import { RegistryContext } from "@effect/atom-react";
 import {
   createMemoryHistory,
   createRootRoute,
@@ -8,11 +9,14 @@ import {
   RouterContextProvider,
 } from "@tanstack/react-router";
 import { EMPTY_THREAD_HISTORY_META } from "@t3tools/client-runtime/state/threads";
-import { MessageId, RunId } from "@t3tools/contracts";
+import { MessageId, type MonitorInfo, RunId } from "@t3tools/contracts";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
+import { appAtomRegistry } from "../rpc/atomRegistry";
+import { orchestrationEnvironment } from "../state/orchestration";
 import { makeThreadFixture, makeThreadProjectionFixture } from "../test-fixtures";
 
 type Props = Record<string, unknown>;
@@ -133,6 +137,7 @@ const router = createRouter({
   routeTree: createRootRoute(),
   history: createMemoryHistory({ initialEntries: ["/"] }),
 });
+let monitors: Atom.Writable<AsyncResult.AsyncResult<ReadonlyArray<MonitorInfo>>>;
 let root: Root;
 let host: HTMLDivElement;
 let update = 0;
@@ -140,14 +145,16 @@ let update = 0;
 const draw = () =>
   act(async () =>
     root.render(
-      <RouterContextProvider router={router}>
-        <ChatView
-          routeKind="server"
-          environmentId={thread.environmentId}
-          threadId={thread.id}
-          {...{ update: (update += 1) }}
-        />
-      </RouterContextProvider>,
+      <RegistryContext value={appAtomRegistry}>
+        <RouterContextProvider router={router}>
+          <ChatView
+            routeKind="server"
+            environmentId={thread.environmentId}
+            threadId={thread.id}
+            {...{ update: (update += 1) }}
+          />
+        </RouterContextProvider>
+      </RegistryContext>,
     ),
   );
 /** Draws once and names the props that changed, by child. */
@@ -175,11 +182,21 @@ beforeEach(async () => {
       disconnect() {}
     },
   );
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
   vi.stubGlobal("matchMedia", () => ({
     matches: false,
     addEventListener() {},
     removeEventListener() {},
   }));
+  monitors = Atom.make<AsyncResult.AsyncResult<ReadonlyArray<MonitorInfo>>>(AsyncResult.initial());
+  vi.spyOn(orchestrationEnvironment, "monitors").mockReturnValue(monitors);
   live.shell = { ...thread, latestRun: { ...run, runId: run.id } };
   live.history = { ...EMPTY_THREAD_HISTORY_META };
   chatShows(question, answer("One"));
@@ -214,6 +231,32 @@ it("streamed text and tool output redraw the timeline, not the message box besid
   expect(
     await changedBy(() => chatShows(question, answer("One two"), command("running", "a\nb"))),
   ).toEqual(onlyTheTimeline);
+});
+
+it("the first empty monitor list leaves the chat alone, then the stop summary follows the work", async () => {
+  const renders = drawn.get("ChatComposer")!.length;
+  const report = (list: ReadonlyArray<MonitorInfo>) =>
+    act(async () => appAtomRegistry.set(monitors, AsyncResult.success(list)));
+  await report([]);
+  expect(drawn.get("ChatComposer")!.length).toBe(renders);
+  await report([
+    {
+      monitorId: "build",
+      threadId: thread.id,
+      description: "Watch build",
+      startedAt: 0,
+      timeoutMs: null,
+      persistent: false,
+    },
+  ]);
+  expect(drawn.get("ChatComposer")!.at(-1)!.stopHelperSummary).toContain("Watch build");
+  const whileRunning = drawn.get("ChatComposer")!.length;
+  await act(async () => {
+    appAtomRegistry.update(monitors, (current) => AsyncResult.waiting(current));
+  });
+  expect(drawn.get("ChatComposer")!.length).toBe(whileRunning);
+  await report([]);
+  expect(drawn.get("ChatComposer")!.at(-1)!.stopHelperSummary).toBeNull();
 });
 
 it("a long chat, which offers its pictures and files, keeps its header while text arrives", async () => {
@@ -276,6 +319,22 @@ it("a chat with subagents and a task list keeps its message box while text arriv
   expect(finished.ChatComposer).toEqual(expect.arrayContaining(["bannerItems"]));
 });
 
+it.each([true, false])(
+  "follows new replies when folding a row reveals the end without scrolling (gap reported: %s)",
+  async (reportedGap) => {
+    const newest = () => drawn.get("MessagesTimeline")!.at(-1)!;
+    // The pointer presses a row while the extra content puts the end below the viewport.
+    await act(async () => {
+      (newest().onManualNavigation as () => void)();
+      if (reportedGap) (newest().onIsAtEndChange as (atEnd: boolean) => void)(false);
+    });
+    expect(newest().liveFollowEnabled).toBe(false);
+    await act(async () => (newest().onToolOutputCollapsedAtEnd as () => void)());
+    await changedBy(() => chatShows(question, answer("One two")));
+    expect(newest().liveFollowEnabled).toBe(true);
+  },
+);
+
 it("the way back to the newest message sits level with a side tab it does not touch", async () => {
   const at = (left: number, right: number, top: number, bottom: number) =>
     ({ left, right, top, bottom, width: right - left, height: bottom - top }) as DOMRect;
@@ -316,3 +375,54 @@ it("the way back to the newest message sits level with a side tab it does not to
   });
   expect(pill().style.bottom).toBe(`${214 + 4}px`);
 });
+
+it.each([
+  [true, true, false],
+  [false, true, false],
+  [false, false, false],
+  [false, true, true],
+])(
+  "Jump to latest respects reduced motion (%s) and keyboard focus (%s) even far back (%s)",
+  async (reduce, keyboard, far) => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: reduce && query === "(prefers-reduced-motion: reduce)",
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+    const overlay = host.querySelector("[data-chat-composer-overlay]")!;
+    const editor = document.createElement("textarea");
+    editor.dataset.testid = "composer-editor";
+    editor.value = "A draft in progress";
+    overlay.append(editor);
+    editor.focus();
+    editor.setSelectionRange(2, 7);
+    const timeline = drawn.get("MessagesTimeline")!.at(-1)!;
+    const list = timeline.listRef as { current: unknown };
+    const scrollToEnd = vi.fn();
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        (timeline.onManualNavigation as () => void)();
+        (timeline.onIsAtEndChange as (atEnd: boolean) => void)(false);
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      const jump = host.querySelector<HTMLButtonElement>(".chat-scroll-to-bottom button")!;
+      list.current = {
+        scrollToEnd,
+        getState: () =>
+          far ? { scroll: 180_000, contentLength: 900_000, scrollLength: 900 } : undefined,
+        getScrollableNode: () => null,
+      };
+      const other = overlay.appendChild(document.createElement("button"));
+      (keyboard ? jump : other).focus();
+      await act(async () => jump.click());
+      await act(async () => vi.advanceTimersToNextFrame());
+      expect.soft(document.activeElement === (keyboard ? editor : other)).toBe(true);
+      expect([editor.selectionStart, editor.selectionEnd]).toEqual([2, 7]);
+      expect(scrollToEnd).toHaveBeenCalledWith({ animated: !reduce && !far });
+    } finally {
+      list.current = null;
+      vi.useRealTimers();
+    }
+  },
+);

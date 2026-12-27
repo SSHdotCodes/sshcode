@@ -1,8 +1,11 @@
 import { toHtml } from "hast-util-to-html";
 import { disposeHighlighter, getSharedHighlighter } from "@pierre/diffs";
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 
-import { createIncrementalHighlightedDocument } from "./incrementalHighlighting";
+import {
+  createIncrementalHighlightedDocument,
+  highlightCodeToHast,
+} from "./incrementalHighlighting";
 import { resolveDiffThemeName } from "./diffRendering";
 
 const THEMES = [resolveDiffThemeName("dark"), resolveDiffThemeName("light")];
@@ -18,6 +21,14 @@ const highlighterOptions = {
   langs: Object.keys(samples) as Array<keyof typeof samples>,
   themes: THEMES,
 };
+
+function linesOf(
+  document: ReturnType<ReturnType<typeof createIncrementalHighlightedDocument>>,
+): ReadonlyArray<unknown> {
+  const pre = document.children[0];
+  const code = pre?.type === "element" ? pre.children[0] : undefined;
+  return code?.type === "element" ? code.children.filter((node) => node.type === "element") : [];
+}
 
 describe.each(["shiki-wasm", "highlights"] as const)(
   "incremental code highlighting (%s)",
@@ -38,6 +49,33 @@ describe.each(["shiki-wasm", "highlights"] as const)(
             expect(toHtml(highlight(text)), `${theme}, prefix ${end}`).toBe(
               highlighter.codeToHtml(text, { lang: language, theme }),
             );
+          }
+          highlight.dispose();
+        }
+      },
+    );
+
+    it.each(Object.entries(samples))(
+      "keeps the finished lines of an open %s block, which Markdown always ends with a newline",
+      async (language, code) => {
+        const highlighter = await getSharedHighlighter({
+          ...highlighterOptions,
+          preferredHighlighter: engine,
+        });
+        for (const theme of THEMES) {
+          const highlight = createIncrementalHighlightedDocument(highlighter, language, theme);
+          let previous: ReadonlyArray<unknown> = [];
+          for (let end = 1; end <= code.length; end++) {
+            const text = code.slice(0, end).replace(/(?<!\n)$/, "\n");
+            const lines = linesOf(highlight(text));
+            const full = linesOf(highlightCodeToHast(highlighter, text, language, theme));
+            expect(lines).toHaveLength(full.length);
+            // The last two are the line being written, whose colors may still change, and the
+            // empty one after it.
+            expect(lines.slice(0, -2), `${theme}, prefix ${end}`).toEqual(full.slice(0, -2));
+            for (let index = 0; index < previous.length - 2; index++)
+              expect(lines[index], `${theme}, prefix ${end}, line ${index}`).toBe(previous[index]);
+            previous = lines;
           }
           highlight.dispose();
         }
@@ -137,6 +175,24 @@ describe.each(["shiki-wasm", "highlights"] as const)(
           highlighter.codeToHtml(text, { lang: "typescript", theme: "pierre-dark" }),
         );
       }
+    });
+
+    it("shows its last document again after dispose without another tokenizer", async () => {
+      const highlighter = await getSharedHighlighter({
+        ...highlighterOptions,
+        preferredHighlighter: engine,
+      });
+      const createTokenizer = vi.spyOn(highlighter, "createStreamTokenizer");
+      const highlight = createIncrementalHighlightedDocument(
+        highlighter,
+        "typescript",
+        "pierre-dark",
+      );
+      const document = highlight("const a = 1;\n");
+      highlight.dispose();
+      expect(highlight("const a = 1;\n")).toBe(document);
+      expect(createTokenizer).toHaveBeenCalledTimes(1);
+      createTokenizer.mockRestore();
     });
   },
 );

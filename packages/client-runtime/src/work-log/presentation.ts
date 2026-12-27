@@ -629,6 +629,30 @@ function toolGroupActionCount(
   return files.size + callsWithoutFile;
 }
 
+/** A command that ended with an error still ran; an edit that failed changed nothing. */
+function toolGroupStepHappened(action: ToolGroupAction, entry: WorkLogPresentationEntry): boolean {
+  if (entry.toolLifecycleStatus === "declined") return false;
+  if (entry.structuredPayload?.toolNonExecutionKind !== undefined) return false;
+  return action !== "edit" || entry.toolLifecycleStatus !== "failed";
+}
+
+function summarizeToolGroupAction(
+  action: ToolGroupAction,
+  entries: ReadonlyArray<WorkLogPresentationEntry>,
+): string {
+  if (action !== "edit" && action !== "command") {
+    return toolGroupActionLabel(action, toolGroupActionCount(action, entries));
+  }
+  const happened = entries.filter((entry) => toolGroupStepHappened(action, entry));
+  if (happened.length > 0) {
+    return toolGroupActionLabel(action, toolGroupActionCount(action, happened));
+  }
+  const count = toolGroupActionCount(action, entries);
+  return action === "edit"
+    ? `Tried to change ${count} ${count === 1 ? "file" : "files"}`
+    : `Tried to run ${count} ${count === 1 ? "command" : "commands"}`;
+}
+
 function toolGroupActionLabel(action: ToolGroupAction, count: number): string {
   switch (action) {
     case "link-pr":
@@ -728,6 +752,14 @@ function summaryActionPriority(action: ToolGroupAction | T3McpToolSummaryAction)
   }
 }
 
+/** The steps a group's line counts. An approval belongs to the step it was asked for. */
+function countedSteps(
+  entries: ReadonlyArray<WorkLogPresentationEntry>,
+): ReadonlyArray<WorkLogPresentationEntry> {
+  const steps = entries.filter((entry) => entry.itemType !== "approval_request");
+  return steps.length > 0 ? steps : entries;
+}
+
 /** Uses the overflow clause for a third native action when all three have their own labels. */
 export function summarizeToolGroup(entries: ReadonlyArray<WorkLogPresentationEntry>): {
   summary: string;
@@ -740,7 +772,7 @@ export function summarizeToolGroup(entries: ReadonlyArray<WorkLogPresentationEnt
       hasFailure: false,
     };
   }
-  entries = toolEntries;
+  entries = countedSteps(toolEntries);
   const groups = new Map<
     ToolGroupAction | T3McpToolSummaryAction,
     {
@@ -773,10 +805,7 @@ export function summarizeToolGroup(entries: ReadonlyArray<WorkLogPresentationEnt
     ...(group.t3Action
       ? summarizeT3ToolCalls(group.t3Action, group.entries.map(t3ToolSummaryCall))
       : {
-          label: toolGroupActionLabel(
-            group.action,
-            toolGroupActionCount(group.action, group.entries),
-          ),
+          label: summarizeToolGroupAction(group.action, group.entries),
           failedCount: group.entries.filter(workEntryDisplayIndicatesToolFailure).length,
         }),
   }));
@@ -828,7 +857,7 @@ export function toolGroupSummaryKind(
 ): ToolGroupSummaryKind {
   const toolEntries = entries.filter((entry) => entry.itemType !== "reasoning");
   if (entries.length > 0 && toolEntries.length === 0) return "reasoning";
-  entries = toolEntries;
+  entries = countedSteps(toolEntries);
   if (
     entries.length > 0 &&
     entries.every((entry) => resolveWorkEntryToolPresentation(entry)?.icon === "pull-request")

@@ -147,6 +147,9 @@ export const DEFAULT_PREVIEW_APPEARANCE: PreviewAppearancePreference = "system";
 /** A file a server tab downloaded, served by the tab's download route by this id. */
 const PreviewFileDownload = Schema.Struct({ id: Schema.String, fileName: Schema.String });
 
+/** A restored form result needs an explicit GET. Chromium network failures use negative codes. */
+export const PREVIEW_FORM_RELOAD_CODE = 0;
+
 export const PreviewNavStatus = Schema.Union([
   Schema.TaggedStruct("Idle", {}),
   Schema.TaggedStruct("Loading", {
@@ -223,6 +226,8 @@ export const PreviewSessionSnapshot = Schema.Struct({
   runtime: Schema.optional(PreviewRuntime),
   /** Authenticated provider session owning an isolated server tab. */
   automationOwner: Schema.optional(Schema.String),
+  /** A recording by the server can continue while a person drives this tab. */
+  agentRecording: Schema.optional(Schema.Boolean),
   /** An agent opened this tab and asked to show it, so viewers float it. */
   reveal: Schema.optional(Schema.Boolean),
   /** A fresh presentation request, including whether it overrides automatic-floating settings. */

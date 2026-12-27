@@ -4,7 +4,6 @@ import {
   queueHoldExplanation,
 } from "@t3tools/client-runtime/state/thread-workflows";
 import { typedMessageText } from "@t3tools/client-runtime/user-message";
-import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import type {
   ChatAttachment as ContractChatAttachment,
   EnvironmentId,
@@ -20,10 +19,21 @@ import {
   PencilIcon,
   SendIcon,
 } from "lucide-react";
-import { useId, useImperativeHandle, useMemo, useRef, useState, type Ref } from "react";
+import {
+  useId,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+  type Ref,
+} from "react";
 
 import { useAssetUrls } from "../../assets/assetUrls";
 import { useCommittedRef } from "../../hooks/useCommittedRef";
+import { usePrivacyMode } from "../../hooks/usePrivacyMode";
+import { useStableCallback } from "../../hooks/useStableCallback";
+import { readLocalApi } from "../../localApi";
 import { toastCommandFailure } from "../../state/commandFailureToast";
 import { threadEnvironment } from "../../state/threads";
 import { useThreadProjection } from "../../state/entities";
@@ -32,6 +42,7 @@ import { isImageAttachment, type ChatImageAttachment, type ChatMessage } from ".
 import { ignoreSecondClick } from "~/lib/secondClick";
 import { cn } from "~/lib/utils";
 import { ComposerBanner } from "./ComposerBanner";
+import { promptWithVisibleLabels } from "./composerPromptHistory";
 import { buildExpandedImagePreview, type ExpandedImagePreview } from "./ExpandedImagePreview";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -60,7 +71,7 @@ export function QueuedRunsControl({
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly optimisticMessages: ReadonlyArray<
-    Pick<ChatMessage, "id" | "inputIntent" | "text" | "attachments"> & {
+    Pick<ChatMessage, "id" | "inputIntent" | "text" | "attachments" | "context"> & {
       readonly acknowledged?: boolean;
     }
   >;
@@ -72,6 +83,7 @@ export function QueuedRunsControl({
   readonly onCancelEdit: () => void;
   readonly onImageExpand: (preview: ExpandedImagePreview) => void;
 }) {
+  const privacy = usePrivacyMode();
   const projection = useThreadProjection(
     scopeThreadRef(props.environmentId, props.threadId),
   )?.projection;
@@ -161,7 +173,7 @@ export function QueuedRunsControl({
   );
   const pendingById = new Map(optimisticQueued.map((message) => [message.id, message]));
   const items = [
-    ...queued.map(({ run, text, attachments }, serverIndex) => {
+    ...queued.map(({ run, text, attachments, context }, serverIndex) => {
       // A run can stream before its message. Keep the sent text and thumbnails in that row.
       const local = pendingById.get(run.userMessageId);
       pendingById.delete(run.userMessageId);
@@ -171,6 +183,7 @@ export function QueuedRunsControl({
         messageId: run.userMessageId,
         serverIndex,
         text: typedMessageText(local?.text ?? text, local?.attachments ?? attachments),
+        records: local?.context?.records ?? context?.records,
         attachments,
         thumbnails: local
           ? (local.attachments ?? []).filter(isImageAttachment)
@@ -193,6 +206,7 @@ export function QueuedRunsControl({
       messageId: null,
       serverIndex: null,
       text: typedMessageText(message.text, message.attachments),
+      records: message.context?.records,
       attachments: [] as ReadonlyArray<ContractChatAttachment>,
       thumbnails: (message.attachments ?? []).filter(isImageAttachment),
       steerWhenLive: false,
@@ -201,18 +215,49 @@ export function QueuedRunsControl({
     })),
   ];
 
-  const move = async (runId: RunId, beforeRunId: RunId | null) => {
+  const move = async (runId: RunId, beforeRunId: RunId | null, toFront = false) => {
     setBusyRunId(runId);
     try {
       const result = await reorder({
         environmentId: props.environmentId,
-        input: { threadId: props.threadId, runId, beforeRunId },
+        input: {
+          threadId: props.threadId,
+          runId,
+          beforeRunId,
+          ...(toFront ? { toFront: true } : {}),
+        },
       });
       reportRefusal(result, "Could not move the queued message", runId);
     } finally {
       setBusyRunId(null);
     }
   };
+
+  const firstMovable = queued[0]?.run.sendNext ? 1 : 0;
+  const showMoveMenu = useStableCallback(async (event: MouseEvent<HTMLElement>, runId: RunId) => {
+    const api = readLocalApi();
+    if (!api || busyRunId !== null) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const rect = event.currentTarget.getBoundingClientRect();
+    const action = await api.contextMenu.show(
+      [
+        { id: "front", label: "Move to front", disabled: queued[firstMovable]?.run.id === runId },
+        { id: "back", label: "Move to back", disabled: queued.at(-1)?.run.id === runId },
+      ],
+      event.clientX || event.clientY
+        ? { x: event.clientX, y: event.clientY }
+        : { x: rect.left, y: rect.bottom },
+    );
+    if (!action) return;
+    // A menu can outlive its row. Keep the chosen id, and refresh the anchor for older computers.
+    const current = queuedRef.current;
+    if (!current.some(({ run }) => run.id === runId && !run.sendNext)) return;
+    const first = current.find(({ run }) => !run.sendNext);
+    if (action === "front" && first && first.run.id !== runId)
+      await move(runId, first.run.id, true);
+    if (action === "back" && current.at(-1)?.run.id !== runId) await move(runId, null);
+  });
 
   const completeDrag = (runId: RunId, insertIndex: number | null) => {
     setDragState(null);
@@ -372,8 +417,11 @@ export function QueuedRunsControl({
           >
             {items.map((item) => {
               const previewText =
-                replaceComposerContextReferences(item.text, (reference) =>
-                  reference.kind === "image" && item.thumbnails.length > 0 ? "" : reference.label,
+                promptWithVisibleLabels(
+                  item.text,
+                  item.records,
+                  privacy,
+                  item.thumbnails.length > 0,
                 ).trim() || "Attachments";
               const rowRunId = item.runId;
               const rowServerIndex = item.serverIndex;
@@ -383,6 +431,10 @@ export function QueuedRunsControl({
                 isEditing && props.editingFromText != null && item.text !== props.editingFromText;
               const rowDraggable =
                 rowRunId !== null && rowServerIndex !== null && canReorder && busyRunId === null;
+              const openMenu =
+                rowDraggable && !item.sendNext && queued.length - firstMovable > 1
+                  ? (event: MouseEvent<HTMLElement>) => void showMoveMenu(event, rowRunId)
+                  : undefined;
               return (
                 <ComposerBanner.Row
                   render={<li />}
@@ -394,6 +446,7 @@ export function QueuedRunsControl({
                     dragState !== null && dragState.runId === item.runId && "opacity-50",
                   )}
                   draggable={rowDraggable}
+                  onContextMenu={openMenu}
                   onDragStart={(event) => {
                     if (item.runId === null || dragArmedRunIdRef.current !== item.runId) {
                       event.preventDefault();
@@ -445,6 +498,13 @@ export function QueuedRunsControl({
                         size="icon-xs"
                         variant="ghost-muted"
                         aria-label="Reorder queued message (drag, or press the arrow keys)"
+                        aria-haspopup={openMenu ? "menu" : undefined}
+                        title={
+                          openMenu
+                            ? "Click to move to front or back, or drag to reorder"
+                            : undefined
+                        }
+                        onClick={openMenu}
                         className="cursor-grab active:cursor-grabbing disabled:cursor-default"
                         disabled={busyRunId !== null}
                         onPointerDown={() => {

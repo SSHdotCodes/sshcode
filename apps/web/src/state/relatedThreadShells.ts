@@ -21,6 +21,8 @@ function sameListEntry(left: OrchestrationV2ThreadShell, right: OrchestrationV2T
     (left.id === right.id &&
       left.title === right.title &&
       left.status === right.status &&
+      // Cancelling or exhausting a retry leaves the run itself marked failed.
+      left.providerRetryAt === right.providerRetryAt &&
       left.activityRunStatus === right.activityRunStatus &&
       left.latestRunId === right.latestRunId &&
       sameInstant(left.latestRunCompletedAt, right.latestRunCompletedAt) &&

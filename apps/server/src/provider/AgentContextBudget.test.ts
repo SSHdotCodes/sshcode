@@ -230,6 +230,13 @@ const codexTurn = (toolDiscoveryCatalog?: string) =>
     toolDiscoveryCatalog,
   });
 
+/** SSHCode's guidance in a Codex turn, without the tool index and the line that stands in for Codex's own text. */
+const codexGuidance = (turn: Effect.Success<ReturnType<typeof codexTurn>>) =>
+  Object.entries(turn.additionalContext ?? {})
+    .filter(([key]) => key !== "t3_code_tool_catalog" && key !== "t3_code_access")
+    .map(([, entry]) => entry.value)
+    .join("");
+
 const BOT_THREAD = "thread:bot:budget";
 const CHAT_THREAD = "thread-chat";
 // A chat with every capability, at Settings defaults, as the bot sees other chats' tools.
@@ -675,10 +682,7 @@ it.effect("agent context matches the committed budget", () =>
     const bots = yield* listedBytes(true);
     const codex = yield* codexTurn(discovery);
     const repeatedCodex = yield* codexTurn(discovery);
-    const contextText = Object.values(codex.additionalContext ?? {})
-      .filter((entry) => entry !== codex.additionalContext?.t3_code_tool_catalog)
-      .map((entry) => entry.value)
-      .join("");
+    const contextText = codexGuidance(codex);
     expect(contextText).not.toContain("SSHCode collaborative browser");
     expect(contextText).not.toContain("## SSHCode devices");
     const acpState = t3AcpInstructionState({ interactionMode: "default", hasT3Mcp: true });
@@ -927,6 +931,7 @@ it.effect("agent context matches the committed budget", () =>
         ) - utf8Bytes(prompt),
       claudeSystemAppendBytes: utf8Bytes(claudeSystemAppend()),
       codexAdditionalContextBytes: utf8Bytes(contextText),
+      codexFullAccessLineBytes: utf8Bytes(codex.additionalContext?.t3_code_access?.value ?? ""),
       codexRepeatedTurnAddedBytes: Object.entries(repeatedCodex.additionalContext ?? {}).reduce(
         (total, [key, entry]) =>
           total +
@@ -1073,11 +1078,7 @@ it.effect("agent context matches the committed budget", () =>
           const lowClaude = utf8Bytes(claudeSystemAppend());
           const lowCodexTurn = yield* codexTurn(discovery);
           expect(lowCodexTurn.additionalContext?.t3_code_tool_catalog).toBeUndefined();
-          const lowCodex = utf8Bytes(
-            Object.values(lowCodexTurn.additionalContext ?? {})
-              .map((entry) => entry.value)
-              .join(""),
-          );
+          const lowCodex = utf8Bytes(codexGuidance(lowCodexTurn));
           const lowAcp =
             utf8Bytes(
               t3AcpPromptWithInstructions({
@@ -1106,12 +1107,7 @@ it.effect("agent context matches the committed budget", () =>
           registerAgentBehavior(() => ({ ...DEFAULT_AGENT_BEHAVIOR, tokens: "high" }));
           const highClaude = utf8Bytes(claudeSystemAppend());
           const highCodexTurn = yield* codexTurn(discovery);
-          const highCodex = utf8Bytes(
-            Object.values(highCodexTurn.additionalContext ?? {})
-              .filter((entry) => entry !== highCodexTurn.additionalContext?.t3_code_tool_catalog)
-              .map((entry) => entry.value)
-              .join(""),
-          );
+          const highCodex = utf8Bytes(codexGuidance(highCodexTurn));
           const highSubagent = utf8Bytes(orchestrationInstructionsFor(undefined, () => true, true));
 
           return {
@@ -1398,9 +1394,7 @@ it.effect(
                   deviceToolsAvailable: true,
                   toolDiscoveryCatalog: discoveryPlain,
                 });
-                instrBytes = Object.entries(turn.additionalContext ?? {})
-                  .filter(([key]) => key !== "t3_code_tool_catalog")
-                  .reduce((sum, [, entry]) => sum + utf8Bytes(entry.value), 0);
+                instrBytes = utf8Bytes(codexGuidance(turn));
                 discBytes = utf8Bytes(turn.additionalContext?.t3_code_tool_catalog?.value ?? "");
               } else if (harness === "antigravity" || harness === "kimi") {
                 const baseState = t3AcpInstructionState({

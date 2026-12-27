@@ -17,7 +17,7 @@ mkdir -p ~/.claude_personal
 CLAUDE_CONFIG_DIR=~/.claude_personal claude auth login
 ```
 
-Add another Claude instance in **Settings > Providers**:
+Open **Settings → Providers → Add provider** and add another Claude instance.
 
 | Instance        | Binary path | CLAUDE_CONFIG_DIR path |
 | --------------- | ----------- | ---------------------- |
@@ -29,13 +29,12 @@ custom setting changes `CLAUDE_CONFIG_DIR`, leaving `HOME` and the system keycha
 location intact. Use the same variable for the login command. Setting `HOME`
 instead can put credentials where this provider will not find them.
 
-Check the account reported in provider settings after signing in. Existing
-threads can switch only between Claude instances with the same config directory.
-Separate account directories stay isolated, including their local conversation
-state. Claude does not have Codex's shared-home and shadow-home arrangement.
+Check the account in provider settings after signing in. Separate config
+directories normally keep chats apart. To use both accounts in the same chat,
+enable sharing as described below.
 
 For presets that differ only in API keys or endpoints, use the instance's
-**Environment variables**. Variable assignments do not belong in **Launch arguments**.
+**Environment → Variables**. Variable assignments do not belong in **Launch arguments**.
 
 ## A second subscription for the same chats
 
@@ -43,7 +42,7 @@ Claude Code keeps one full login per config directory, and separate directories 
 accounts apart, chats included. To spend a second subscription's limits on chats you already
 have, give the second account a directory that links to the first one's chats:
 
-1. Add a Claude instance in **Settings > Providers**, set its config directory (for example
+1. Add a Claude instance in **Settings → Providers**, set its config directory (for example
    `~/.claude-second`) and turn on **Share chats with the main Claude folder**. The directory is
    made with links to the main folder's chats, settings, skills and plugins. Its login,
    `.claude.json` and account caches stay its own.
@@ -105,8 +104,7 @@ timestamp shows when the displayed wait started.
 
 ## When a login stops working
 
-A Claude login lasts about four weeks and can also end early. Once Claude can no longer renew
-it, the account shows as signed out in provider settings and on **Usage › Limits**, with the
+If Claude cannot renew a login, the account shows as signed out in provider settings and on **Usage → Limits**, with the
 command that signs that config directory in again, such as
 `CLAUDE_CONFIG_DIR=~/.claude-second claude auth login`. Until then, new chats, scheduled tasks
 and subagents that SSHCode places start on your other Claude accounts, and an agent that asks
@@ -129,7 +127,7 @@ tool, which refuses skills reserved for manual invocation.
 
 Create a Claude instance with its own config directory, such as
 `~/.claude_openrouter`, and keep **Binary path** set to `claude`. In that instance's
-**Environment variables**, use:
+**Environment → Variables**, use:
 
 | Variable               | Value                                     |
 | ---------------------- | ----------------------------------------- |
@@ -142,7 +140,7 @@ Claude Code session using that directory before starting the router setup. Cache
 login credentials can conflict with the router token.
 
 Select the model you want in SSHCode. For an OpenRouter model outside the built-in
-list, open that Claude instance in **Settings > Providers** and add its full model
+list, open that Claude instance in **Settings → Providers** and add its full model
 ID with **Add custom model**. Then select it in the chat model picker.
 `ANTHROPIC_DEFAULT_*_MODEL` variables map Claude Code aliases such as `sonnet`; they
 do not replace the explicit model ID selected in SSHCode. Custom models may have
@@ -156,20 +154,20 @@ requirements, use the
 
 A local router uses an ordinary Claude provider instance. Give it a separate
 config directory and put the router's endpoint and credential variables in that
-instance's **Environment variables**. The router must run where the environment
+instance's **Environment → Variables**. The router must run where the environment
 can reach it. Follow the [Claude Code Router instructions](https://github.com/musistudio/claude-code-router)
 for its installation and routing configuration.
 
 ## Keep idle chats warm
 
-With keep-warm enabled, large Claude chats with a one-hour prompt cache stay warm with up to two quiet
-pings, 50 minutes apart. This is off by default and uses a little usage while you
+Large Claude chats with a one-hour prompt cache stay warm with up to two quiet
+pings, 50 minutes apart. This is on by default and uses a little usage while you
 are away to reduce the cost of returning to an expired cache. Up to six idle
 chats stay warm, prioritizing the largest contexts, including a chat waiting on
 your answer to its question. A server restart or update
 does not end this: when a chat's next ping is due and its cache is still warm,
 its Claude session reopens for the ping, without starting a turn.
 
-Turn on **Keep idle Claude chats warm** in **Settings → General → Updates &
+Turn off **Keep idle Claude chats warm** in **Settings → General → Updates &
 background work**, or **Maintenance → Claude usage** on mobile. Completed pings
 appear under **Claude keep-warm** in Usage.

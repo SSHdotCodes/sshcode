@@ -1,7 +1,7 @@
 import { useUiMode } from "~/hooks/useTheme";
 import { AgentElapsed } from "./AgentElapsed";
 
-/** Lives in the composer dock so progress never moves the transcript. */
+/** Keep progress in the dock. ChatStatusAnnouncement already reports each change. */
 export function DiscordTypingIndicator({
   working,
   providerName,
@@ -14,7 +14,7 @@ export function DiscordTypingIndicator({
   const [uiMode] = useUiMode();
   if (uiMode !== "discord") return null;
   return (
-    <div data-dc-typing-indicator role="status" aria-live="polite">
+    <div data-dc-typing-indicator>
       {working ? (
         <>
           <span data-dc-typing-dots aria-hidden="true">

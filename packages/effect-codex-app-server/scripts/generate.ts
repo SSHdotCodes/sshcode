@@ -217,6 +217,31 @@ function acceptImageFileIds(schema: Schema.Json): Schema.Json {
   };
 }
 
+// Codex 0.180 names a child's model and effort when it starts. Without the fields the decode
+// strips them, and the child shows its parent's model until a lookup of its own answers.
+function acceptSubagentModel(schema: Schema.Json): Schema.Json {
+  if (!isJsonSchemaNode(schema) || !Array.isArray(schema.oneOf)) return schema;
+  return {
+    ...schema,
+    oneOf: schema.oneOf.map((variant: Schema.Json) =>
+      isJsonSchemaNode(variant) &&
+      variant.title === "SubAgentActivityThreadItem" &&
+      isJsonSchemaNode(variant.properties)
+        ? {
+            ...variant,
+            properties: {
+              ...variant.properties,
+              model: { type: ["string", "null"] },
+              reasoningEffort: {
+                anyOf: [{ $ref: "#/definitions/ReasoningEffort" }, { type: "null" }],
+              },
+            },
+          }
+        : variant,
+    ),
+  };
+}
+
 // Codex 0.178 and 0.180 can report `{ type: "gcp" }` in `account/read`.
 function acceptGcpAccount(schema: Schema.Json): Schema.Json {
   if (!isJsonSchemaNode(schema) || !Array.isArray(schema.oneOf)) return schema;
@@ -800,7 +825,7 @@ const generateFiles = Effect.fn("generateFiles")(function* () {
               (OpenStringEnumDefinitions.has(definitionName)
                 ? openStringEnum(definitionSchema)
                 : definitionName === "ThreadItem"
-                  ? acceptImageFileIds(definitionSchema)
+                  ? acceptSubagentModel(acceptImageFileIds(definitionSchema))
                   : definitionName === "Account"
                     ? acceptGcpAccount(definitionSchema)
                     : definitionSchema),

@@ -121,7 +121,7 @@ export function PullRequestSearchInput({
           setDraft(event.currentTarget.value);
           onChange(event.currentTarget.value);
         }}
-        placeholder="Search pull requests, or label:bug"
+        placeholder="Search or label:bug"
         aria-label="Search pull requests"
       />
     </InputGroup>
@@ -514,7 +514,7 @@ export function PullRequestFiltersMenu({
   return (
     <Menu onOpenChange={onOpenChange}>
       <MenuTrigger render={<Button variant="outline" />}>
-        <ListFilterIcon className="size-4" />
+        <ListFilterIcon className="size-4 @max-[21rem]/pr-list:hidden" />
         <span>Filters</span>
         {filterCount > 0 ? (
           <span className="rounded-full bg-muted px-1.5 text-xs text-muted-foreground tabular-nums">

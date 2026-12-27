@@ -21,6 +21,11 @@ export function showBrowserTabInChat(tab: PreviewSessionSnapshot) {
 }
 
 export function browserTabTitle(tab: PreviewSessionSnapshot) {
+  const title = browserPageTitle(tab);
+  return tab.agentRecording ? `Recording · ${title}` : title;
+}
+
+function browserPageTitle(tab: PreviewSessionSnapshot) {
   if (tab.navStatus._tag === "Idle") return "New tab";
   if (tab.navStatus.title.trim()) return tab.navStatus.title;
   try {

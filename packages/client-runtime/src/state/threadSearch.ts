@@ -308,6 +308,19 @@ export function mergeThreadSearchResults<T, R>(input: {
 }
 
 /**
+ * The matches a search already shows, where an answer brings the same ones again: the last one of
+ * a search often only says that it is complete, and the whole list was redrawn for it.
+ */
+export function keepShownMatches(
+  shown: Option.Option<ThreadSearchResultsState>,
+  matches: ThreadSearchResultsState["matches"],
+): ThreadSearchResultsState["matches"] {
+  return Option.isSome(shown) && JSON.stringify(shown.value.matches) === JSON.stringify(matches)
+    ? shown.value.matches
+    : matches;
+}
+
+/**
  * Combines one search query atom per environment. Invalid search keys, failed
  * requests, and disconnected environments contribute no content matches,
  * preserving local title search as the compatibility fallback.
@@ -366,7 +379,7 @@ export function createThreadSearchResultsAtomFamily<E>(options: {
         }
       }
 
-      const visible = [...matches.values()].sort(
+      const sorted = [...matches.values()].sort(
         (left, right) =>
           compareThreadSearchOrder(
             {
@@ -385,6 +398,7 @@ export function createThreadSearchResultsAtomFamily<E>(options: {
             },
           ) || threadSearchMatchKey(left).localeCompare(threadSearchMatchKey(right)),
       );
+      const visible = keepShownMatches(get.self<ThreadSearchResultsState>(), sorted);
       const base = {
         matches: visible,
         isLoading: pending === null && isLoading,
@@ -473,10 +487,10 @@ export interface TimelineJumpRequest {
   readonly sequence: number;
   readonly highlight?: boolean;
 }
+/** In a forked chat the earlier messages still belong to its source, so the target names no chat. */
 export function searchJumpTarget(match: EnvironmentThreadSearchMatch): TimelineJumpTarget | null {
   return match.messageId
     ? {
-        sourceThreadId: match.threadId,
         sourceItemId: TurnItemId.make(match.messageId),
         messageId: match.messageId,
       }

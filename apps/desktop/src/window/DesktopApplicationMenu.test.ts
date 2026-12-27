@@ -110,6 +110,8 @@ const layerDesktopWindow = (selectedAction: Deferred.Deferred<string>) =>
       Deferred.succeed(selectedAction, `zoom-${direction}`).pipe(Effect.asVoid),
     runMainContentsCommand: (command) =>
       Deferred.succeed(selectedAction, `main-${command}`).pipe(Effect.asVoid),
+    runHistoryCommand: (command) =>
+      Deferred.succeed(selectedAction, `history-${command}`).pipe(Effect.asVoid),
     syncAppearance: Effect.void,
   } satisfies DesktopWindow.DesktopWindow["Service"]);
 
@@ -292,6 +294,31 @@ describe("DesktopApplicationMenu", () => {
         } as unknown as KeyboardEvent,
       );
       assert.isFalse(yield* Deferred.isDone(selectedAction));
+    }),
+  );
+
+  it.effect("asks the page for Undo and Redo picked from the Mac menu", () =>
+    Effect.gen(function* () {
+      for (const [label, action] of [
+        ["Undo", "history-undo"],
+        ["Redo", "history-redo"],
+      ] as const) {
+        const selectedAction = yield* Deferred.make<string>();
+        const applicationMenuTemplate =
+          yield* Deferred.make<readonly Electron.MenuItemConstructorOptions[]>();
+        yield* configureMenu(selectedAction, applicationMenuTemplate, { platform: "darwin" });
+        const template = yield* Deferred.await(applicationMenuTemplate);
+        const editMenu = template.find((item) => item.label === "Edit");
+        if (!Array.isArray(editMenu?.submenu)) {
+          throw new Error("Expected Edit menu submenu to be an array.");
+        }
+        const item = editMenu.submenu.find((item) => item.label === label);
+        if (typeof item?.click !== "function") {
+          throw new Error(`Expected ${label} to have a click handler.`);
+        }
+        item.click({} as Electron.MenuItem, {} as Electron.BrowserWindow, {} as KeyboardEvent);
+        assert.equal(yield* Deferred.await(selectedAction), action);
+      }
     }),
   );
 

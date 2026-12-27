@@ -1,5 +1,8 @@
 import { shouldShowPlanFollowUpPrompt } from "@t3tools/client-runtime/state/proposed-plan";
-import { replaceVisibleTurnItem } from "@t3tools/client-runtime/state/orchestration-v2-projection";
+import {
+  applyOrchestrationV2ProjectionEvent,
+  replaceVisibleTurnItem,
+} from "@t3tools/client-runtime/state/orchestration-v2-projection";
 import {
   deriveTimelineWorking,
   isOnlySending,
@@ -31,6 +34,7 @@ import {
   RunId,
   TurnItemId,
   type OrchestrationV2ProjectedTurnItem,
+  type OrchestrationV2DomainEvent,
   type WorktreeSetupSnapshot,
 } from "@t3tools/contracts";
 import type { CodexArtifactTemplate } from "@t3tools/shared/codexArtifactTemplates";
@@ -86,9 +90,13 @@ import {
   APP_MONITOR_TASK_PREFIX,
   deriveCommittedServerUserMessageIds,
   projectVisibleUserItems,
+  handedOffPreviewUrlById,
+  previewUrlsToHandOff,
   hasCompactableConversation,
   deriveServerAcknowledgedUserMessageIds,
   backgroundLineStopsTurn,
+  backgroundWorkDetails,
+  mergeBackgroundTasks,
   resolveBackgroundWorkBannerStops,
   deriveComposerSendState,
   deriveLockedProvider,
@@ -102,6 +110,7 @@ import {
   resolveEffectiveInteractionMode,
   resolveThreadMetadataUpdateForNextTurn,
   resolveSendEnvMode,
+  scheduledMessageConfirmation,
   startNewThreadForProject,
   shouldShowBranchMismatchBanner,
   shouldWriteThreadErrorToCurrentServerThread,
@@ -480,6 +489,24 @@ describe("getStartedThreadModelChangeBlockReason", () => {
         "This provider does not allow switching models after a conversation has started.",
     });
   });
+});
+
+it("confirms the time the computer saved, not a new time picked after a lost reply", () => {
+  const nextRunAt = "2027-01-08T14:00:00.000Z";
+  const task = {
+    schedule: { type: "once" as const, runAt: nextRunAt },
+    enabled: true,
+    nextRunAt,
+  };
+  const saved = scheduledMessageConfirmation(task, nextRunAt, "Workshop");
+  expect(saved.type).toBe("success");
+  expect(saved.description).toContain("Workshop");
+  const changed = scheduledMessageConfirmation(task, "2027-01-08T16:00:00Z", "Workshop");
+  expect(changed.type).toBe("warning");
+  expect(changed.description).toContain(saved.description);
+  expect(
+    scheduledMessageConfirmation({ ...task, nextRunAt: null }, nextRunAt, "Workshop").type,
+  ).toBe("warning");
 });
 
 describe("resolveSendEnvMode", () => {
@@ -969,6 +996,46 @@ describe("deriveCommittedServerUserMessageIds", () => {
     );
   });
 
+  it("keeps the prompt list through a tool append and coalesced output, but sees a new prompt", () => {
+    const { visibleTurnItems, threadId } = makeStreamingTimelineFixture("Checking");
+    const fixture = makeThreadProjectionFixture();
+    const before = {
+      ...fixture,
+      thread: { ...fixture.thread, id: threadId },
+      visibleTurnItems,
+      turnItems: visibleTurnItems.map((row) => row.item),
+    };
+    const tool = visibleTurnItems[1]!.item;
+    const user = visibleTurnItems[0]!.item;
+    if (tool.type !== "command_execution" || user.type !== "user_message")
+      throw new Error("Expected tool and prompt");
+    const initial = projectVisibleUserItems(before, null);
+    const apply = (projection: typeof fixture, payload: typeof tool | typeof user) =>
+      applyOrchestrationV2ProjectionEvent(projection, {
+        type: "turn-item.updated",
+        id: "update",
+        threadId,
+        payload,
+        occurredAt: projection.updatedAt,
+      } as OrchestrationV2DomainEvent)!;
+    const added = { ...tool, id: TurnItemId.make("added"), ordinal: 10 };
+    const streaming = apply(apply(before, added), { ...added, output: "More" });
+    const after = projectVisibleUserItems(streaming, initial);
+    expect(after.items).toBe(initial.items);
+    // Rendering skipped both the append and an unrelated earlier edit.
+    const edited = apply(streaming, { ...user, text: "Changed" });
+    expect(projectVisibleUserItems(edited, initial).items[0]?.text).toBe("Changed");
+    const prompt = {
+      ...user,
+      id: TurnItemId.make("prompt"),
+      messageId: MessageId.make("prompt"),
+      ordinal: 11,
+    };
+    const sent = projectVisibleUserItems(apply(streaming, prompt), after);
+    expect(sent.items.at(-1)).toBe(prompt);
+    expect(sent.messageCount).toBe(3);
+  });
+
   it("keeps user items stable through assistant chunks and refreshes them after user changes", () => {
     const { visibleTurnItems } = makeStreamingTimelineFixture("Reviewing.");
     const initial = projectVisibleUserItems({ visibleTurnItems }, null);
@@ -1233,6 +1300,51 @@ it("moves Stop to the background line while an open turn only waits for its own 
   // Without a line that can stop anything, the composer keeps its Stop.
   expect(stops(true, [])).toBe(false);
   expect(stops(true, [held])).toBe(false);
+});
+
+it("counts a running child once when its turn card is outside the loaded history", () => {
+  const child = { kind: "subagent", taskId: "node:review", childThreadId: threadId } as const;
+  const shell = { ...child, taskId: "turn-item:review", finishedSiblingCount: 3 };
+  const sibling = { ...child, taskId: "node:tests", childThreadId: ThreadId.make("tests") };
+  const native = { kind: "subagent", taskId: "native" } as const;
+  const updated = { ...native, description: "Checking the build" };
+  const tasks = mergeBackgroundTasks([child, sibling, native], [shell, updated]);
+  expect([...tasks.values()]).toEqual([shell, sibling, updated]);
+  expect(tasks.get(shell.taskId)).toBe(shell);
+});
+
+it("names the monitor in the title only once and keeps its stop beside it", () => {
+  const first = { taskId: "app-monitor:first", label: "Tests" };
+  const latest = { taskId: "app-monitor:latest", label: "Build" };
+  const tasks = [first, latest];
+  expect(backgroundWorkDetails(tasks, latest.taskId, true)).toEqual([
+    { item: latest, label: null },
+    { item: first, label: "Tests" },
+  ]);
+  expect(backgroundWorkDetails(tasks, latest.taskId, false)).toEqual([
+    { item: first, label: "Tests" },
+  ]);
+  expect(backgroundWorkDetails(tasks, null, true).map(({ label }) => label)).toEqual([
+    "Tests",
+    "Build",
+  ]);
+});
+
+describe("pictures of a message just sent", () => {
+  it("keeps each picture its own when an earlier one was restored with the draft", () => {
+    const picture = (id: string, previewUrl: string) =>
+      ({ type: "image", id, name: id, mimeType: "image/png", sizeBytes: 1, previewUrl }) as const;
+    const message = {
+      role: "user",
+      attachments: [picture("restored", "data:image/png;base64,AA"), picture("new", "blob:new")],
+    } as unknown as ChatMessage;
+
+    const urls = previewUrlsToHandOff(message);
+    expect(urls).toHaveLength(2);
+    expect(handedOffPreviewUrlById(message.attachments!, urls)).toEqual(
+      new Map([["new", "blob:new"]]),
+    );
+  });
 });
 
 describe("resolveBackgroundWorkBannerStops", () => {
@@ -1889,6 +2001,28 @@ describe("resolveComposerProviderSelection", () => {
     expect(selection.selectedProviderEntry?.instanceId).not.toBe(other.instanceId);
   });
 
+  it("starts a first chat on a ready agent while the first one in the list is still unchecked", () => {
+    // Only Claude is installed. Right after a start, Codex waits for its check at the top.
+    const unchecked = entry("codex", "codex", {
+      installed: false,
+      status: "warning",
+      auth: { status: "unknown" },
+    });
+    const ready = entry("claudeAgent");
+    const select = (entries: ReadonlyArray<ReturnType<typeof entry>>, picked?: typeof ready) =>
+      resolveComposerProviderSelection({
+        entries,
+        candidateInstanceIds: [picked?.instanceId, NO_PROVIDER_MODEL_SELECTION.instanceId],
+        lockedProvider: null,
+        lockedInstanceId: null,
+      }).selectedProviderEntry?.instanceId;
+
+    expect(select([unchecked, ready])).toBe(ready.instanceId);
+    // Someone who picked Codex keeps it, and with nothing ready it still waits for its check.
+    expect(select([unchecked, ready], unchecked)).toBe(unchecked.instanceId);
+    expect(select([unchecked])).toBe(unchecked.instanceId);
+  });
+
   it("shows the model a chat switched to, not the provider session still idling", () => {
     // Real case: the chat ran Opus on Max 2, then Gemini 4 Neon on Google Ultra was picked.
     // The Claude session stays open (idle pin, keep-warm) until the next send hands off.
@@ -2432,6 +2566,15 @@ describe("shouldRefocusComposerOnWindowFocus", () => {
   it("refocuses away from a plain button, such as a pull request tab", () => {
     expect(shouldRefocusComposerOnWindowFocus(element("BUTTON"))).toBe(true);
   });
+
+  it.each(["A", "BUTTON", "DIV"])(
+    "keeps the keyboard on a %s reached by tabbing back into the window",
+    (tagName) => {
+      expect(
+        shouldRefocusComposerOnWindowFocus(element(tagName, { within: ":focus-visible" })),
+      ).toBe(false);
+    },
+  );
 
   it("leaves other text fields alone", () => {
     expect(shouldRefocusComposerOnWindowFocus(element("INPUT"))).toBe(false);
@@ -3081,6 +3224,28 @@ describe("waitForRevertedMessage", () => {
 
 describe("held timeline capacity", () => {
   afterEach(resetHeldThreadTimeline);
+
+  it("keeps the whole timeline without inspecting more entries once it exceeds either budget", () => {
+    for (const prefix of [Array<string>(25_000).fill("x"), ["x".repeat(4_000_001)]]) {
+      let reads = 0;
+      const entries = [
+        ...prefix,
+        {
+          get text() {
+            reads++;
+            return "last reply";
+          },
+        },
+      ];
+      rememberReadyThreadTimeline({ threadKey: "first", entries: ["first"] });
+      rememberReadyThreadTimeline({ threadKey: "previous", entries: ["previous"] });
+      rememberReadyThreadTimeline({ threadKey: "active", entries });
+      expect(peekRememberedThreadTimeline("first")).toBeNull();
+      expect(peekRememberedThreadTimeline("previous")).toEqual(["previous"]);
+      expect(peekRememberedThreadTimeline("active")).toBe(entries);
+      expect(reads).toBe(0);
+    }
+  });
 
   it("evicts older timelines by row count while preserving the two most recent", () => {
     for (let index = 0; index < 6; index++) {

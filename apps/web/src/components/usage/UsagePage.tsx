@@ -1480,7 +1480,7 @@ function CountedFigure({
 
 /** Mutes a figure that is still coming in. The delay keeps a quick answer from flashing. */
 function figureClass(loading: boolean) {
-  return cn("transition-opacity", loading && "opacity-40 delay-150");
+  return cn("transition-opacity", loading && "opacity-70 delay-150");
 }
 
 function periodCostUnknown(cell: { readonly records?: number; readonly unpricedRecords?: number }) {

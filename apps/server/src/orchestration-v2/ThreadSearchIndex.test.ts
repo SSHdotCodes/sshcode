@@ -1,6 +1,7 @@
 import { it, assert } from "@effect/vitest";
 import { MessageId, ProjectId, ThreadId } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -640,6 +641,27 @@ it.effect("puts the closest meaning first, and lets a weaker one count where it 
   }).pipe(Effect.scoped),
 );
 
+it.effect("a repeated weak match never becomes a standout as the library grows", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads(threads);
+    const question = "Did the scheduled build finish?";
+    const repeated = [0.72, Math.sqrt(1 - 0.72 ** 2)];
+    yield* index.upsert(
+      Array.from({ length: 240 }, (_, i) =>
+        doc(`build-${i}`, threads[i % threads.length]!.threadId, question),
+      ),
+    );
+    for (;;) {
+      const pending = yield* index.pending();
+      if (pending.length === 0) break;
+      yield* index.storeVectors(pending.map((row) => ({ ...row, vector: repeated })));
+    }
+    assert.isEmpty((yield* index.semantic([1, 0])).matches);
+    assert.lengthOf((yield* index.semantic(repeated)).matches, 3);
+  }).pipe(Effect.scoped),
+);
+
 it.effect("returns no meaning-only hits when a small library has only weak matches", () =>
   Effect.gen(function* () {
     const index = yield* openSearchIndex(":memory:");
@@ -718,6 +740,42 @@ it.effect("later pages reuse the search only while the chats and scope still mat
     assert.equal((yield* next()).matches[0]?.threadId, "three");
     yield* index.removeMessage("three");
     assert.isEmpty((yield* next()).matches);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("ranks the day remembered in a question in both title and message search", () =>
+  Effect.gen(function* () {
+    const noon = (day: string) =>
+      DateTime.makeZonedUnsafe(`${day}T12:00:00Z`, {
+        timeZone: DateTime.zoneMakeLocal(),
+        adjustForTimeZone: true,
+      });
+    yield* TestClock.setTime(DateTime.toEpochMillis(noon("2027-01-04")));
+    const index = yield* openSearchIndex(":memory:");
+    const chats = ["2027-01-04", "2026-12-25", "2025-12-25"].map((date) => ({
+      threadId: date,
+      projectId: "project",
+      title: "Shipment ledger",
+      archived: false,
+      activityAt: DateTime.formatIso(noon(date)),
+    }));
+    yield* index.syncThreads(chats);
+    yield* index.upsert(chats.map(({ threadId }) => doc(threadId, threadId, "juniper")));
+    for (const [day, expected] of [
+      ["today", "2027-01-04"],
+      ["Dec 25", "2026-12-25"],
+      ["December 25, 2025", "2025-12-25"],
+      ["2026-12-25", "2026-12-25"],
+    ] as const) {
+      const title = yield* index.names(`the chat from ${day} about shipment`);
+      assert.equal(title.matches[0]?.threadId, ThreadId.make(expected), day);
+      const message = yield* index.keyword(`conversation from ${day} on juniper`, 1);
+      assert.equal(message.matches[0]?.threadId, ThreadId.make(expected), day);
+    }
+    assert.isEmpty((yield* index.keyword("the chat from Feb 30 about juniper", 2)).matches);
+    assert.isEmpty((yield* index.keyword("2026-12-25-juniper.csv", 2)).matches);
+    yield* index.upsert([doc("file", "2027-01-04", "Read 2026-12-25-juniper.csv")]);
+    assert.equal((yield* index.keyword("2026-12-25-juniper.csv", 2)).matches[0]?.messageId, "file");
   }).pipe(Effect.scoped),
 );
 
@@ -1024,6 +1082,27 @@ const talk = (count: number, ...said: string[]) => [
   ...said,
 ];
 
+it.effect("withdrawn messages and titles do not turn a keyword hit into a passing mention", () =>
+  Effect.gen(function* () {
+    const index = yield* library({
+      newer: { title: "Printing", day: 3, said: [...talk(98, "Zebra printer"), ""] },
+      older: { title: "Labels", day: 1, said: ["Zebra printer"] },
+    });
+    const order = () => index.keyword("zebra").pipe(Effect.map(idsOf));
+    const restored = doc("newer:99", "newer", "Another subject");
+    const withdrawn = { ...restored, text: "", updatedAt: "2026-10-28T00:00:00.000Z" };
+    assert.deepEqual(yield* order(), ["newer", "older"]);
+    yield* index.upsert([restored]);
+    assert.deepEqual(yield* order(), ["older", "newer"]);
+    yield* index.upsert([withdrawn, withdrawn, restored]);
+    assert.deepEqual(yield* order(), ["newer", "older"]);
+    assert.equal(yield* index.count, 101);
+    yield* index.removeMessage(withdrawn.messageId);
+    yield* index.upsert([doc("other", "newer", "Fresh text")]);
+    assert.deepEqual(yield* order(), ["older", "newer"]);
+  }).pipe(Effect.scoped),
+);
+
 it.effect("finds the chat about the words above a large, newer one that mentions them", () =>
   Effect.gen(function* () {
     const index = yield* library({
@@ -1290,6 +1369,40 @@ it.effect("stops looking for a word found everywhere, with the newest chats in h
     assert.deepEqual<unknown>(
       cutOff.matches.map(({ threadId, messageId }) => [threadId, messageId]),
       [["two", "newer-1999"]],
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect("keeps project and chat filters for sparse, common and distributed matches", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads(threads);
+    yield* index.upsert([
+      doc("gate", "one", "gate"),
+      doc("oldest", "one", "the lantern"),
+      ...Array.from({ length: 300 }, (_, at) => doc(`newer-${at}`, "two", "the door gate")),
+    ]);
+    // A common word outside an empty scope can't make its answer incomplete.
+    const empty = yield* said(index, "the", {
+      projectId: ProjectId.make("elsewhere"),
+      threadIds: [ThreadId.make("two")],
+      budgetMs: 0,
+    });
+    assert.deepEqual(empty, { matches: [] });
+    // Both a rare word and one with many postings must respect the list of chats.
+    const onlyOne = { threadIds: [ThreadId.make("one")] };
+    for (const query of ["lantern", "door", "the"]) {
+      const scoped = yield* said(index, query, onlyOne);
+      assert.deepEqual<unknown>(
+        scoped.matches.map((match) => match.messageId),
+        query === "door" ? [] : ["oldest"],
+      );
+    }
+    // The second word occurs in many unrelated messages before this chat's older match.
+    const spread = yield* said(index, "lantern gate");
+    assert.deepEqual<unknown>(
+      spread.matches.map((match) => match.threadId),
+      ["one"],
     );
   }).pipe(Effect.scoped),
 );

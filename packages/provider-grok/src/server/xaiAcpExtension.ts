@@ -158,6 +158,7 @@ export function isXAiWakeReportNotification(
 
 interface PendingXAiPromptCompletion {
   readonly lastResponseTokens?: number;
+  readonly retryEvent?: number;
   readonly sessionId: string;
   readonly promptId: string;
   readonly deferred: Deferred.Deferred<
@@ -205,6 +206,14 @@ function unknownRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
+}
+
+function sessionEventNumber(sessionId: string, meta: unknown) {
+  const id = unknownRecord(meta)?.eventId;
+  if (typeof id !== "string" || !id.startsWith(`${sessionId}-`)) return undefined;
+  const suffix = id.slice(sessionId.length + 1);
+  const sequence = Number(suffix);
+  return /^\d+$/u.test(suffix) && Number.isSafeInteger(sequence) ? sequence : undefined;
 }
 
 function nonEmptyString(value: unknown): string | undefined {
@@ -920,6 +929,7 @@ export const registerXAiSessionUpdates = (
             const maxAttempts = positiveCount(update.max_retries);
             return context.reportProviderRetry({
               sessionId,
+              inStream: true,
               failure: makeProviderFailure({
                 message: textOrUndefined(update.reason),
                 class: "provider_error",
@@ -2388,6 +2398,24 @@ export const makeXAiPromptCompletionRuntime = Effect.fn("makeXAiPromptCompletion
         runtime.handleExtNotification(method, Schema.Unknown, (params) =>
           decodeXAiSessionUpdateNotification(params).pipe(
             Effect.flatMap((notification) => {
+              // Grok 1 can send the retry notice before it flushes the failed reply's text.
+              // Its event ids preserve the original order, even within one millisecond.
+              const { sessionId, update, _meta } = notification;
+              if (update.sessionUpdate === "retry_state" && update.type === "retrying") {
+                const retryEvent = sessionEventNumber(sessionId, _meta);
+                if (retryEvent === undefined) return Effect.void;
+                const id = update.prompt_id ?? update.promptId ?? unknownRecord(_meta)?.promptId;
+                return Ref.update(pendingXAiPromptCompletionsRef, (pending) => {
+                  const prompt = pending[0];
+                  if (
+                    pending.length !== 1 ||
+                    prompt?.sessionId !== sessionId ||
+                    (id !== undefined && id !== prompt.promptId)
+                  )
+                    return pending;
+                  return [{ ...prompt, retryEvent: Math.max(retryEvent, prompt.retryEvent ?? 0) }];
+                });
+              }
               if (notification.update.sessionUpdate === "response_completed") {
                 const usage = unknownRecord(notification.update.usage);
                 const counts = [
@@ -2440,7 +2468,24 @@ export const makeXAiPromptCompletionRuntime = Effect.fn("makeXAiPromptCompletion
               );
             })
           : runtime.handleExtNotification(method, payload, handler),
-      handleSessionUpdate: schedules.handleSessionUpdate,
+      handleSessionUpdate: (handler) =>
+        schedules.handleSessionUpdate((notification) => {
+          const { sessionId, update, _meta } = notification;
+          if (
+            update.sessionUpdate === "agent_message_chunk" &&
+            update.content.type === "text" &&
+            _meta?.eventId !== undefined
+          ) {
+            const prompt = Ref.getUnsafe(pendingXAiPromptCompletionsRef).find(
+              (entry) => entry.sessionId === sessionId && entry.promptId === _meta.promptId,
+            );
+            if (prompt?.retryEvent !== undefined) {
+              const event = sessionEventNumber(sessionId, _meta);
+              if (event !== undefined && event < prompt.retryEvent) return Effect.void;
+            }
+          }
+          return handler(notification);
+        }),
       prompt: (payload, promptOptions?) =>
         Effect.gen(function* () {
           const started = yield* runtime.start();

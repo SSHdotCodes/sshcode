@@ -76,6 +76,11 @@ export function isComposerWhitespace(char: string): boolean {
   return char === " " || char === "\n" || char === "\t" || char === "\r" || char === "\u00a0";
 }
 
+/** Letters and signs of Chinese, Japanese and Korean, which put no space before a reference. */
+export const UNSPACED_SCRIPT = String.raw`[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3000-\u303f\u30fc\uff01-\uff65]`;
+const REFERENCE_AFTER_UNSPACED = new RegExp(`(?<=${UNSPACED_SCRIPT})@[^@]*$`, "u");
+const ENDS_UNSPACED = new RegExp(`${UNSPACED_SCRIPT}$`, "u");
+
 /** As long as the server's chat search accepts. */
 const CHAT_MENTION_MAX_LENGTH = 200;
 
@@ -91,7 +96,8 @@ function detectChatMentionTrigger(text: string, cursor: number): ComposerTokenTr
   if (inside < 2) return null;
   const open = text.lastIndexOf("@[", inside - 2);
   if (open < lineStart) return null;
-  if (open > 0 && !isComposerWhitespace(text[open - 1] ?? "")) return null;
+  const before = text.slice(Math.max(0, open - 2), open);
+  if (before && !isComposerWhitespace(before.at(-1)!) && !ENDS_UNSPACED.test(before)) return null;
   if (text.slice(open + 2, inside).includes("]")) return null;
   // A closing bracket further along the line ends this one, unless another opens first.
   let close = -1;
@@ -124,7 +130,12 @@ export function detectComposerTokenTrigger(
   if (chat) return chat;
   let tokenStart = cursor;
   while (tokenStart > 0 && !isComposerWhitespace(text[tokenStart - 1] ?? "")) tokenStart -= 1;
-  const token = text.slice(tokenStart, cursor);
+  let token = text.slice(tokenStart, cursor);
+  const unspaced = token.startsWith("@") ? null : REFERENCE_AFTER_UNSPACED.exec(token);
+  if (unspaced) {
+    tokenStart += unspaced.index;
+    token = unspaced[0];
+  }
   if (token.startsWith("/")) {
     return {
       kind: "slash-command",

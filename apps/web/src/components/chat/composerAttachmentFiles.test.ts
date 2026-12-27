@@ -78,6 +78,12 @@ describe("composer attachment files", () => {
     expect(classifyComposerAttachmentFile({ name: "photo.heic", type: "" })).toBe("image");
   });
 
+  it("attaches a JPEG labelled image/jpg as a picture with the type models know", () => {
+    const file = new File(["x"], "photo", { type: "image/jpg" });
+    expect(classifyComposerAttachmentFile(file)).toBe("image");
+    expect(normalizeComposerImageFileMimeType(file).type).toBe("image/jpeg");
+  });
+
   it("attaches a picture no model takes as a plain file instead of refusing it", () => {
     expect(classifyComposerAttachmentFile({ name: "diagram.svg", type: "image/svg+xml" })).toBe(
       "file",

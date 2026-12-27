@@ -5,13 +5,19 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { Command, GlobalFlag } from "effect/cli";
 import * as CliError from "effect/cli/CliError";
+import { HttpServerError } from "effect/http";
 
 import * as ServerConfig from "../config.ts";
+import { isDiskFullError } from "../persistence/retrySqliteFull.ts";
 import { runServer } from "../server.ts";
 import { withDesktopLifetime } from "../serverOwnership.ts";
 import { type CliServerFlags, resolveServerConfig, sharedServerCommandFlags } from "./config.ts";
 
 const encodeCommand = Schema.encodeEffect(Schema.fromJsonString(Schema.String));
+
+const isBusyPort = Schema.is(
+  Schema.Struct({ code: Schema.Literal("EADDRINUSE"), port: Schema.Number }),
+);
 
 const runServerCommand = (
   flags: CliServerFlags,
@@ -27,7 +33,24 @@ const runServerCommand = (
     return yield* withDesktopLifetime(runServer, config).pipe(
       Effect.provideService(ServerConfig.ServerConfig, config),
     );
-  });
+  }).pipe(
+    Effect.mapError((cause) => {
+      if (isDiskFullError(cause)) {
+        return new CliError.UserError({
+          cause,
+          userMessage:
+            "SSHCode could not start because the disk is full. Free some space and try again.",
+        });
+      }
+      if (cause instanceof HttpServerError.ServeError && isBusyPort(cause.cause)) {
+        return new CliError.UserError({
+          cause,
+          userMessage: `Port ${cause.cause.port} is already in use. Choose a different port with --port and try again.`,
+        });
+      }
+      return cause;
+    }),
+  );
 
 /** Bare words can name existing directories, but must not create typo projects. */
 export const runDefaultServerCommand = (flags: CliServerFlags) =>
@@ -48,7 +71,7 @@ export const runDefaultServerCommand = (flags: CliServerFlags) =>
       ) {
         return yield* new CliError.UserError({
           cause: cwd,
-          userMessage: `Unknown command ${yield* encodeCommand(cwd)}. Use "sshcode --help" for commands or an explicit path such as "t3 ./my-project" for a new directory.`,
+          userMessage: `Unknown command ${yield* encodeCommand(cwd)}. Use "sshcode --help" for commands or an explicit path such as "sshcode ./my-project" for a new directory.`,
         });
       }
     }

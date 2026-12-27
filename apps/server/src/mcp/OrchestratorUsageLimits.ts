@@ -28,9 +28,11 @@ export const UsageLimitsInput = Schema.Struct({
   }),
 });
 
-// An agent choosing a provider has no use for the day-by-day rise the Usage page prices with.
+// An agent choosing a provider has no use for what only the Usage page shows, such as each
+// day's rise or last week at this hour.
 const {
   dailyRise: _dailyRise,
+  lastWeekUsedPercent: _lastWeek,
   recentUsageFlat: _flat,
   recentPaceComparison: _comparison,
   id: _id,
@@ -308,6 +310,7 @@ function reading(
   const windows = limits.windows.map((window) => {
     const {
       dailyRise: _rise,
+      lastWeekUsedPercent: _lastWeek,
       recentUsageFlat: _flat,
       recentPaceComparison: _comparison,
       id: _id,

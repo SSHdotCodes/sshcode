@@ -3,14 +3,9 @@ import type { RunId } from "@t3tools/contracts";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import type { TimelineEntry } from "../../session-logic";
 import type { MessagesTimelineRow } from "./MessagesTimeline.logic";
+import type { MessagesTimelineHistoryControls } from "./MessagesTimeline";
 import type { AssistantCitationRequest, AssistantCitationTarget } from "./AssistantCitationSource";
 import { toastManager } from "../ui/toast";
-
-export interface CitationHistoryPage {
-  readonly loading: boolean;
-  readonly cursor?: string | null;
-  readonly onLoadEarlier: () => void;
-}
 
 /** Fetch, unfold, and mount the source before its measured quote owns scrolling. */
 export function useAssistantCitationTarget({
@@ -20,7 +15,7 @@ export function useAssistantCitationTarget({
   listRef,
   viewport,
   historyLoading,
-  loadEarlier,
+  history,
   onExpandTurn,
   onManualNavigation,
 }: {
@@ -30,7 +25,7 @@ export function useAssistantCitationTarget({
   listRef: RefObject<LegendListRef | null>;
   viewport: HTMLElement | null;
   historyLoading: boolean;
-  loadEarlier: CitationHistoryPage | null;
+  history: MessagesTimelineHistoryControls | undefined;
   onExpandTurn: (runId: RunId) => void;
   onManualNavigation: () => void;
 }) {
@@ -91,10 +86,16 @@ export function useAssistantCitationTarget({
         entry.kind === "message" && entry.message.id === navigation.target.citation.messageId,
     );
     if (!source) {
-      if (loadEarlier) {
-        if (loadEarlier.loading) return;
-        const cursor = loadEarlier.cursor ?? entries[0]?.id ?? "first";
-        if (navigation.requestedPages.has(cursor) || navigation.requestedPages.size >= 20) {
+      if (history?.loading) return;
+      const id = navigation.target.citation.messageId;
+      if (history?.hasMoreHistory && history.unavailableEntryId !== id) {
+        const cursor = history.historyCursor ?? entries[0]?.id ?? "first";
+        // Other renders can arrive before the history read reports that it started.
+        if (navigation.requestedPages.has(cursor)) {
+          if (history.error) fail("Could not load the cited response", history.error);
+          return;
+        }
+        if (navigation.requestedPages.size >= 20) {
           fail(
             "Could not load the cited response",
             "Load earlier turns, then click the citation to try again. Your saved quote is unchanged.",
@@ -102,7 +103,7 @@ export function useAssistantCitationTarget({
           return;
         }
         navigation.requestedPages.add(cursor);
-        loadEarlier.onLoadEarlier();
+        history.onLoadEarlier(id);
         return;
       }
       fail(
@@ -131,7 +132,7 @@ export function useAssistantCitationTarget({
     historyLoading,
     listLoaded,
     listRef,
-    loadEarlier,
+    history,
     onExpandTurn,
     onManualNavigation,
     request,

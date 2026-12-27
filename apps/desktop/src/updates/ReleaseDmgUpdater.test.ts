@@ -417,6 +417,47 @@ describe("createReleaseDmgUpdater", () => {
     await expect(NodeFSP.stat(NodePath.join(root, "updates", "0.1.1"))).rejects.toThrow();
   });
 
+  it("removes an older uninstalled download before downloading a newer version", async () => {
+    const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "release-updater-old-"));
+    roots.push(root);
+    const app = NodePath.join(root, "Applications", "SSHCode.app");
+    await NodeFSP.mkdir(NodePath.join(app, "Contents", "MacOS"), { recursive: true });
+    const appUpdateYml = NodePath.join(root, "app-update.yml");
+    await NodeFSP.writeFile(appUpdateYml, "owner: SSHdotCodes\nrepo: sshcode\nprovider: github\n");
+    const stale = NodePath.join(root, "updates", "0.1.1");
+    await NodeFSP.mkdir(NodePath.join(stale, "SSHCode.app", "Contents"), { recursive: true });
+    let staleExistedAtDownload = true;
+    const updater = createReleaseDmgUpdater({
+      fetch: (async (url: string) => {
+        if (url.endsWith("/releases/latest")) {
+          return Response.json(
+            release("0.1.2", ["SSHCode-0.1.2-arm64.dmg", "SSHCode-0.1.2-arm64.dmg.sha256"]),
+          );
+        }
+        if (url.endsWith(".sha256")) {
+          return new Response(`${"b".repeat(64)}  SSHCode-0.1.2-arm64.dmg\n`);
+        }
+        staleExistedAtDownload = await NodeFSP.stat(stale)
+          .then(() => true)
+          .catch(() => false);
+        throw Object.assign(new Error("no space"), { code: "ENOSPC" });
+      }) as unknown as typeof globalThis.fetch,
+      run: async () => "",
+      spawnDetached: () => {},
+      quit: () => {},
+      currentVersion: () => "0.1.0",
+      arch: "arm64",
+      execPath: NodePath.join(app, "Contents", "MacOS", "SSHCode"),
+      pid: 4242,
+      appUpdateYmlPath: appUpdateYml,
+      updatesDir: () => NodePath.join(root, "updates"),
+    });
+    await updater.checkForUpdates();
+    await expect(updater.downloadUpdate()).rejects.toThrow("Couldn't reach GitHub");
+    expect(staleExistedAtDownload).toBe(false);
+    await expect(NodeFSP.stat(stale)).rejects.toThrow();
+  });
+
   it("distinguishes GitHub HTTP errors from missing checksums and wraps network check failures", async () => {
     const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "release-updater-http-"));
     roots.push(root);

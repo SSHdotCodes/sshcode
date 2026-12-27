@@ -1514,6 +1514,144 @@ describe("EnvironmentThreads", () => {
       }),
   );
 
+  it.effect.each(["found", "offline", "replaced"] as const)(
+    "loads consecutive older pages in one jump and keeps the last good cursor (%s)",
+    (outcome) =>
+      Effect.gen(function* () {
+        const at = "2026-06-20T00:00:00.000Z";
+        const second = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        const harness = yield* makeHarness({
+          historyHttpClient: HttpClient.make((request, url) =>
+            Effect.gen(function* () {
+              const ordinal = Number(url.searchParams.get("cursor"));
+              if (ordinal === 2) {
+                yield* Deferred.succeed(second, undefined);
+                yield* Deferred.await(resume);
+                if (outcome === "offline")
+                  return HttpClientResponse.fromWeb(request, new Response("", { status: 503 }));
+              }
+              const id = `item:${ordinal}`;
+              const item = {
+                id,
+                threadId: THREAD_ID,
+                runId: null,
+                nodeId: null,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal,
+                status: "completed",
+                title: null,
+                startedAt: at,
+                completedAt: at,
+                updatedAt: at,
+                type: "assistant_message",
+                messageId: `message:${ordinal}`,
+                text: `Reply ${ordinal}`,
+                streaming: false,
+              };
+              return HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  snapshotSequence: 14,
+                  items: [
+                    {
+                      position: 0,
+                      visibility: "local",
+                      sourceThreadId: THREAD_ID,
+                      sourceItemId: id,
+                      item,
+                    },
+                  ],
+                  nextCursor: String(ordinal - 1),
+                  hasMoreHistory: true,
+                }),
+              );
+            }),
+          ),
+        });
+        yield* Queue.offer(harness.inputs, {
+          ...snapshot(BASE_PROJECTION, 14),
+          historyCursor: "3",
+          hasMoreHistory: true,
+          latestLocalTurnOrdinal: 4,
+        });
+        yield* awaitThreadState(harness.observed, (state) => state.history.historyCursor === "3");
+        const loading = yield* harness.loadEarlier("message:1").pipe(Effect.forkScoped);
+        yield* Effect.raceFirst(Deferred.await(second), Fiber.join(loading));
+        const during = yield* SubscriptionRef.get(harness.threadState);
+        expect(during.history.loading).toBe(true);
+        expect(Option.getOrThrow(during.data).visibleTurnItems).toHaveLength(0);
+        if (outcome === "replaced") {
+          yield* Queue.offer(harness.inputs, snapshot(BASE_PROJECTION, 15));
+          yield* awaitThreadState(
+            harness.observed,
+            (state) => state.history.historyCursor === null,
+          );
+        } else {
+          yield* Queue.offer(harness.inputs, titleUpdated("Live", 15));
+          yield* awaitThreadState(harness.observed, (state) => state.appliedSequence === 15);
+        }
+        yield* Deferred.succeed(resume, undefined);
+        const result = yield* Fiber.join(loading);
+        const state = yield* SubscriptionRef.get(harness.threadState);
+        const data = Option.getOrThrow(state.data);
+        expect(state.history.loading).toBe(false);
+        if (outcome === "replaced") {
+          expect(result._tag).toBe("noop");
+          expect(state.history.historyCursor).toBeNull();
+          expect(data.visibleTurnItems).toHaveLength(0);
+        } else {
+          expect(data.thread.title).toBe("Live");
+          expect(result._tag).toBe(outcome === "found" ? "loaded" : "error");
+          expect(state.history.historyCursor).toBe(outcome === "found" ? "0" : "2");
+          expect(data.visibleTurnItems.map((row) => row.item.ordinal)).toEqual(
+            outcome === "found" ? [1, 2, 3] : [3],
+          );
+          expect(data.turnItems.map((item) => item.ordinal)).toEqual(
+            outcome === "found" ? [3, 2, 1] : [3],
+          );
+        }
+      }),
+  );
+
+  it.effect("does not ask again for activity already included on a jump", () =>
+    Effect.gen(function* () {
+      const requests: string[] = [];
+      const harness = yield* makeHarness({
+        historyHttpClient: HttpClient.make((request, url) => {
+          requests.push(url.searchParams.get("includeActivityOnMiss") ?? "absent");
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                snapshotSequence: 14,
+                items: [],
+                includesActivity: true,
+                nextCursor: null,
+                hasMoreHistory: false,
+              }),
+            ),
+          );
+        }),
+      });
+      yield* Queue.offer(harness.inputs, {
+        ...snapshot(BASE_PROJECTION, 14),
+        historyCursor: "before",
+        hasMoreHistory: true,
+      });
+      yield* awaitThreadState(
+        harness.observed,
+        (state) => state.history.historyCursor === "before",
+      );
+      expect(yield* harness.loadEarlier("older")).toEqual({ _tag: "loaded" });
+      expect(requests).toEqual(["1"]);
+      expect((yield* SubscriptionRef.get(harness.threadState)).history.hasMoreHistory).toBe(false);
+    }),
+  );
+
   it.effect("keeps what an older row became while its page was still loading", () =>
     Effect.gen(function* () {
       const at = "2026-06-20T00:00:00.000Z";
@@ -1708,6 +1846,268 @@ describe("EnvironmentThreads", () => {
         "completed",
       ]);
     }),
+  );
+
+  it.effect.each(["deleted", "reconnected"] as const)(
+    "stops the previous jump before fetching activity when the chat is %s",
+    (outcome) =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const views: (string | null)[] = [];
+        const harness = yield* makeHarness({
+          historyHttpClient: HttpClient.make((request, url) =>
+            Effect.gen(function* () {
+              views.push(url.searchParams.get("view"));
+              if (views.length === 1) {
+                yield* Deferred.succeed(started, undefined);
+                yield* Deferred.await(release);
+              }
+              return HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  snapshotSequence: 14,
+                  items: [],
+                  nextCursor: null,
+                  hasMoreHistory: false,
+                }),
+              );
+            }),
+          ),
+        });
+        const window = (sequence: number, ordinals: number[]) => {
+          const turnItems = ordinals.map((ordinal): OrchestrationV2TurnItem => ({
+            type: "command_execution",
+            id: TurnItemId.make(`item:${ordinal}`),
+            threadId: THREAD_ID,
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal,
+            status: "completed",
+            title: null,
+            input: "pwd",
+            startedAt: v2Now,
+            completedAt: v2Now,
+            updatedAt: v2Now,
+          }));
+          return {
+            ...snapshot(
+              {
+                ...BASE_PROJECTION,
+                turnItems,
+                visibleTurnItems: turnItems.map((item, position) => ({
+                  position,
+                  item,
+                  visibility: "local",
+                  sourceThreadId: THREAD_ID,
+                  sourceItemId: item.id,
+                })),
+              },
+              sequence,
+            ),
+            historyCursor: `cursor:${ordinals[0]}`,
+            hasMoreHistory: true,
+            latestLocalTurnOrdinal: 4,
+          };
+        };
+        yield* Queue.offer(harness.inputs, window(14, [2, 3]));
+        yield* awaitThreadState(harness.observed, (state) => state.appliedSequence === 14);
+        const jump = yield* harness.loadEarlier("item:1").pipe(Effect.forkScoped);
+        yield* Deferred.await(started);
+        yield* Queue.offer(
+          harness.inputs,
+          outcome === "deleted" ? deleted(15) : window(15, [3, 4]),
+        );
+        const current = yield* awaitThreadState(harness.observed, (state) =>
+          outcome === "deleted" ? state.status === "deleted" : state.appliedSequence === 15,
+        );
+        expect(current.history.loading).toBe(false);
+        if (outcome === "reconnected") {
+          expect(current.history.historyCursor).toBe("cursor:2");
+          expect(yield* harness.loadEarlier()).toEqual({ _tag: "loaded" });
+        }
+        yield* Deferred.succeed(release, undefined);
+        expect(yield* Fiber.join(jump)).toEqual({ _tag: "noop" });
+        expect(views).toEqual(outcome === "deleted" ? ["conversation"] : ["conversation", null]);
+      }),
+  );
+
+  it.effect(
+    "does not let a stale load clobber a newer load after a same-cursor reconnect snapshot",
+    () =>
+      Effect.gen(function* () {
+        const firstGate = yield* Deferred.make<void>();
+        const secondGate = yield* Deferred.make<void>();
+        let call = 0;
+        const harness = yield* makeHarness({
+          historyHttpClient: HttpClient.make((request) =>
+            Effect.gen(function* () {
+              const current = ++call;
+              if (current === 1) {
+                yield* Deferred.await(firstGate);
+                return HttpClientResponse.fromWeb(request, new Response("", { status: 503 }));
+              }
+              yield* Deferred.await(secondGate);
+              return HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  snapshotSequence: 14,
+                  items: [],
+                  nextCursor: null,
+                  hasMoreHistory: false,
+                }),
+              );
+            }),
+          ),
+        });
+        const sendSameCursorSnapshot = () =>
+          Queue.offer(harness.inputs, {
+            ...snapshot(BASE_PROJECTION, 14),
+            historyCursor: "same-cursor",
+            hasMoreHistory: true,
+            latestLocalTurnOrdinal: 47,
+          });
+        yield* sendSameCursorSnapshot();
+        yield* awaitThreadState(
+          harness.observed,
+          (state) => state.history.historyCursor === "same-cursor",
+        );
+
+        const first = yield* harness.loadEarlier().pipe(Effect.forkScoped);
+        yield* awaitThreadState(harness.observed, (state) => state.history.loading);
+        // Reconnect sends the same bounded snapshot (same cursor), clearing loading.
+        yield* sendSameCursorSnapshot();
+        yield* awaitThreadState(harness.observed, (state) => !state.history.loading);
+
+        const second = yield* harness.loadEarlier().pipe(Effect.forkScoped);
+        yield* awaitThreadState(harness.observed, (state) => state.history.loading);
+
+        // The first load fails on the old connection while the second load is still running.
+        yield* Deferred.succeed(firstGate, undefined);
+        expect(yield* Fiber.join(first)).toEqual({ _tag: "noop" });
+
+        const mid = yield* SubscriptionRef.get(harness.threadState);
+        expect(mid.history.loading).toBe(true);
+        expect(mid.history.error).toBeNull();
+
+        yield* Deferred.succeed(secondGate, undefined);
+        expect(yield* Fiber.join(second)).toEqual({ _tag: "loaded" });
+        const final = yield* SubscriptionRef.get(harness.threadState);
+        expect(final.history.loading).toBe(false);
+        expect(final.history.hasMoreHistory).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "does not resurrect items from an earlier page when an undo arrives before the batch merges",
+    () =>
+      Effect.gen(function* () {
+        const at = "2026-06-20T00:00:00.000Z";
+        const occurredAt = DateTime.makeUnsafe(at);
+        const undoneRunId = RunId.make("run:undone");
+        const keptRunId = RunId.make("run:kept");
+        const secondStarted = yield* Deferred.make<void>();
+        const releaseSecond = yield* Deferred.make<void>();
+        const harness = yield* makeHarness({
+          historyHttpClient: HttpClient.make((request, url) =>
+            Effect.gen(function* () {
+              const cursor = url.searchParams.get("cursor");
+              if (cursor === "2") {
+                yield* Deferred.succeed(secondStarted, undefined);
+                yield* Deferred.await(releaseSecond);
+              }
+              const ordinal = Number(cursor);
+              const runId = ordinal === 3 ? undoneRunId : keptRunId;
+              const id = `item:${ordinal}`;
+              return HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  snapshotSequence: 14,
+                  includesActivity: true,
+                  items: [
+                    {
+                      position: 0,
+                      visibility: "local",
+                      sourceThreadId: THREAD_ID,
+                      sourceItemId: id,
+                      item: {
+                        id,
+                        threadId: THREAD_ID,
+                        runId,
+                        nodeId: null,
+                        providerThreadId: null,
+                        providerTurnId: null,
+                        nativeItemRef: null,
+                        parentItemId: null,
+                        ordinal,
+                        status: "completed",
+                        title: null,
+                        startedAt: at,
+                        completedAt: at,
+                        updatedAt: at,
+                        type: "assistant_message",
+                        messageId: `message:${ordinal}`,
+                        text: `Reply ${ordinal}`,
+                        streaming: false,
+                      },
+                    },
+                  ],
+                  nextCursor: ordinal > 2 ? String(ordinal - 1) : null,
+                  hasMoreHistory: ordinal > 2,
+                }),
+              );
+            }),
+          ),
+        });
+        yield* Queue.offer(harness.inputs, {
+          ...snapshot(BASE_PROJECTION, 14),
+          historyCursor: "3",
+          hasMoreHistory: true,
+          latestLocalTurnOrdinal: 4,
+        });
+        yield* awaitThreadState(harness.observed, (state) => state.history.historyCursor === "3");
+
+        const loading = yield* harness.loadEarlier("message:2").pipe(Effect.forkScoped);
+        yield* Deferred.await(secondStarted);
+        // Undo arrives over the socket after page 3 was fetched and before the batch merges.
+        yield* Queue.offer(harness.inputs, {
+          kind: "event",
+          sequence: 15,
+          event: {
+            id: EventId.make("event-undo-15"),
+            type: "run.updated",
+            threadId: THREAD_ID,
+            occurredAt,
+            payload: {
+              id: undoneRunId,
+              threadId: THREAD_ID,
+              ordinal: 3,
+              providerInstanceId: "codex" as never,
+              modelSelection: { instanceId: "codex" as never, model: "gpt-5" },
+              providerThreadId: null,
+              userMessageId: MessageId.make("message:3"),
+              rootNodeId: "node:3" as never,
+              activeAttemptId: null,
+              status: "rolled_back",
+              requestedAt: occurredAt,
+              startedAt: occurredAt,
+              completedAt: occurredAt,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          },
+        });
+        yield* awaitThreadState(harness.observed, (state) => state.appliedSequence === 15);
+        yield* Deferred.succeed(releaseSecond, undefined);
+        expect(yield* Fiber.join(loading)).toEqual({ _tag: "loaded" });
+
+        const data = Option.getOrThrow((yield* SubscriptionRef.get(harness.threadState)).data);
+        expect(data.visibleTurnItems.map((row) => row.sourceItemId)).toEqual(["item:2"]);
+      }),
   );
 
   it.effect("restores compact socket snapshot turnItems before reducing and caching", () =>

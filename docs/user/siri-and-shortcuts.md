@@ -1,13 +1,13 @@
-# Siri, Shortcuts, and quick actions
+# Mobile shortcuts
 
-On iPhone and iPad, you can use SSHCode without opening it first. Find the actions in the Shortcuts app under SSHCode, or say them to Siri, for example "Check my agents in SSHCode":
+## Android
 
-- **Send Message to Agent** sends your words to a chat you pick. If the chat's computer is away, the message is saved on the phone and goes out when it is back.
-- **Start Chat** starts a chat in a project with your usual model and settings. If the computer is away, your words are kept as a draft.
-- **Run Scheduled Task** runs a task once, right now. The computer must be reachable.
-- **Check Agents** tells you which agents run and which need you. It answers with what the phone last knew.
-- **Open Chat** opens a chat. Spotlight finds your recent chats too.
+Touch and hold the SSHCode icon on your home screen. Choose **New task** to
+open a draft or pick one of up to three recently opened chats. The number
+shown depends on your launcher. Open a chat in the app to add it to the list.
 
-Hold the app icon for **New chat** and your last three chats.
+## iPhone and iPad
 
-The lists of chats, projects, and tasks are updated each time you leave the app. If they are empty, open SSHCode, wait until your computers are connected, and leave it once.
+The [mobile source build](./install.md#mobile-app) doesn't register Siri
+actions. With a hardware keyboard on iPad, use `Cmd+K` for the command
+palette or [jump to a chat by number](./keybindings.md#ipad).

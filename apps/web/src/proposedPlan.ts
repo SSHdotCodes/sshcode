@@ -13,10 +13,9 @@ export function resolvePlanFollowUpSubmission(input: { draftText: string; planMa
   text: string;
   interactionMode: "default" | "plan";
 } {
-  const trimmedDraftText = input.draftText.trim();
-  if (trimmedDraftText.length > 0) {
+  if (input.draftText.trim().length > 0) {
     return {
-      text: trimmedDraftText,
+      text: input.draftText,
       interactionMode: "plan",
     };
   }

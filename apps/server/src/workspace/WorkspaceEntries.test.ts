@@ -626,6 +626,30 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
       }),
     );
 
+    it.effect("finds a name however its accents and Korean letters are stored", () =>
+      Effect.gen(function* () {
+        // Finder and archives made on a Mac store these letters in parts, a keyboard types them whole.
+        const cwd = yield* makeTempDir();
+        const parts = ["회의록.md", "docs/café-notes.md"].map((name) => name.normalize("NFD"));
+        for (const name of [...parts, "docs/résumé.md", "src/main.ts", "src/other.ts"])
+          yield* writeTextFile(cwd, name, "x");
+
+        for (const [query, name] of [
+          ["회의", parts[0]],
+          ["café", parts[1]],
+          ["docs café", parts[1]],
+          ["résumé".normalize("NFD"), "docs/résumé.md"],
+        ] as const) {
+          const result = yield* searchWorkspaceEntries({ cwd, query, limit: 3 });
+          expect(result.entries[0]?.path, query).toBe(name);
+          expect(result.entries.length).toBeLessThanOrEqual(3);
+          expect(new Set(result.entries.map((entry) => entry.path)).size).toBe(
+            result.entries.length,
+          );
+        }
+      }),
+    );
+
     it.effect("finds names that contain a question mark", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTempDir({ prefix: "t3code-workspace-question-", git: true });
@@ -1277,6 +1301,31 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
       }),
     );
 
+    it.effect("finds the end of a line in a file with Windows line endings", () =>
+      Effect.gen(function* () {
+        const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+        const cwd = yield* makeTempDir();
+        yield* writeTextFile(cwd, "windows.ts", "price = 41;\r\nprice = 41; // old\r\n");
+        yield* writeTextFile(cwd, "unix.ts", "price = 41;\nprice = 41; // old\n");
+
+        for (const caseSensitive of [true, false])
+          for (const query of ["41;$", "^price = \\d+;$", "(?:41|42);$"]) {
+            const result = yield* workspaceEntries.searchContents({
+              cwd,
+              query,
+              limit: 10,
+              caseSensitive,
+              wholeWord: false,
+              useRegex: true,
+            });
+            expect(
+              result.matches.map((match) => `${match.path}:${match.lineNumber}`).toSorted(),
+              query,
+            ).toEqual(["unix.ts:1", "windows.ts:1"]);
+          }
+      }),
+    );
+
     it.effect("finds an escaped star at the start of a regex in both case modes", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTempDir({ prefix: "t3code-workspace-star-regex-", git: true });
@@ -1367,6 +1416,22 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
             { name: "alpine", fullPath: path.join(cwd, "alpine") },
           ],
         });
+      }),
+    );
+
+    it.effect("completes a folder whose accents a Mac stored in parts", () =>
+      Effect.gen(function* () {
+        const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir();
+        const folder = "Übungen".normalize("NFD");
+        yield* writeTextFile(cwd, `${folder}/a.md`, "x");
+
+        const result = yield* workspaceEntries.browse({
+          partialPath: path.join(cwd, "Übu".normalize("NFC")),
+        });
+
+        expect(result.entries.map((entry) => entry.name)).toEqual([folder]);
       }),
     );
 

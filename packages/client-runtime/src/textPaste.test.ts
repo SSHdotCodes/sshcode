@@ -78,6 +78,11 @@ describe("paste-as-text shortcut", () => {
     ).toBe(true);
   });
 
+  it("accepts the same key on a layout without Latin letters", () => {
+    const russian = { key: "\u041c", code: "KeyV", metaKey: true, ctrlKey: false };
+    expect(isPasteAsTextShortcut({ ...russian, shiftKey: true, altKey: false }, true)).toBe(true);
+  });
+
   it("does not claim ordinary or alternate paste chords", () => {
     expect(
       isPasteAsTextShortcut(

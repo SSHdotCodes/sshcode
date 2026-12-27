@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Playwright fixtures run outside the Effect runtime.
+import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
@@ -11,16 +12,7 @@ import {
   type CDPSession,
   type Page,
 } from "playwright-core";
-import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi,
-} from "vite-plus/test";
+import { afterAll, beforeAll, describe, expect, it as test, vi } from "vite-plus/test";
 
 import {
   persistentProfilePort,
@@ -37,6 +29,34 @@ const tempDir = useTempDirs();
 const chromiumExecutable = resolveTestChromiumExecutable();
 const chromiumSkipReason = chromiumExecutable ? "" : MISSING_TEST_CHROMIUM_REASON;
 
+// Chromium can return the context before publishing its debugging endpoint.
+// Subscribe before reading, and require the newline that ends the port number.
+async function desktopEndpoint(folder: string) {
+  const file = NodePath.join(folder, "DevToolsActivePort");
+  const watcher = NodeFS.watch(folder);
+  const signal = AbortSignal.timeout(10_000);
+  try {
+    for (;;) {
+      if (NodeFS.existsSync(file)) {
+        const port = /^(\d+)\r?\n/.exec(NodeFS.readFileSync(file, "utf8"))?.[1];
+        if (port) return `http://127.0.0.1:${port}`;
+      }
+      await NodeEvents.EventEmitter.once(watcher, "change", { signal });
+    }
+  } finally {
+    watcher.close();
+  }
+}
+
+test("connects to the desktop after Chromium finishes writing the port", async () => {
+  const folder = tempDir("t3-desktop-port-");
+  const file = NodePath.join(folder, "DevToolsActivePort");
+  NodeFS.writeFileSync(file, "42");
+  const endpoint = desktopEndpoint(folder);
+  NodeFS.writeFileSync(file, "42100\n/devtools/browser/example");
+  expect(await endpoint).toBe("http://127.0.0.1:42100");
+});
+
 describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipReason}`, () => {
   let browser: Browser;
   let context: BrowserContext;
@@ -49,13 +69,14 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
   afterAll(async () => {
     await browser?.close();
   });
-  beforeEach(async () => {
+
+  // Only the sequential tests use the current page. A viewport test can replace it.
+  const it = test.extend("currentPage", { auto: true }, async ({ onTestFinished }) => {
     context = await browser.newContext();
+    onTestFinished(() => context.close());
     page = await context.newPage();
     cdp = await context.newCDPSession(page);
-  });
-  afterEach(async () => {
-    await context.close();
+    return page;
   });
 
   it("keeps the exact scope of paired sign-ins in Chromium and clears only the requested path", async () => {
@@ -185,6 +206,39 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     expect(await page.title()).toBe("saved");
   });
 
+  it("finds the next and previous matches in Chromium without calling the page's own find function", async () => {
+    await page.setContent(
+      `<p id="first">Lift "A"</p><p id="second" style="margin-top:1500px">lift "A"</p>`,
+    );
+    await page.evaluate("window.find = () => { throw Error('unexpected page call') }");
+    const selected = () => page.evaluate("getSelection()?.anchorNode?.parentElement?.id");
+    const find = (backwards = false) => ServerBrowserPage.findInPage(cdp, 'lift "A"', backwards);
+    expect(await find()).toBe(true);
+    expect(await selected()).toBe("first");
+    expect(await find()).toBe(true);
+    expect(await selected()).toBe("second");
+    expect(await page.evaluate("scrollY > 0")).toBe(true);
+    expect(await find()).toBe(true);
+    expect(await selected()).toBe("first");
+    expect(await find(true)).toBe(true);
+    expect(await selected()).toBe("second");
+    expect(await ServerBrowserPage.findInPage(cdp, "no match", false)).toBe(false);
+  });
+
+  it("Escape leaves fullscreen before the page handles another Escape", async ({ skip }) => {
+    await page.setContent(`<button onclick="this.requestFullscreen().catch(e => window.refused = e.message)">Enter</button>
+      <script>onkeydown = e => { if (e.key === 'Escape') document.title = "dismissed" }</script>`);
+    await page.click("button");
+    await page.waitForFunction("document.fullscreenElement || window.refused");
+    // Installed Chrome without a window grants no page fullscreen on macOS.
+    skip(await page.evaluate<boolean>("!!window.refused"), "This browser has no fullscreen.");
+    await ServerBrowserPage.press(page, { key: "esc" });
+    expect(await page.evaluate("document.fullscreenElement === null")).toBe(true);
+    expect(await page.title()).toBe("");
+    await ServerBrowserPage.press(page, { key: "Escape" });
+    expect(await page.title()).toBe("dismissed");
+  });
+
   it("presses a letter that a US keyboard does not have", async () => {
     await page.setContent("<input autofocus>");
     await page.focus("input");
@@ -201,17 +255,6 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     await ServerBrowserPage.click(page, { locator });
     await ServerBrowserPage.waitForActionPaint(page);
     expect((await takeSnapshot()).accessibilityTree).toContain('"Saved"');
-  });
-
-  it("says that a field is read-only instead of missing", async () => {
-    await page.setContent('<input readonly value="fixed">');
-    const failure = await ServerBrowserPage.type(page, {
-      selector: "input",
-      text: "x",
-      clear: true,
-      timeoutMs: 1_000,
-    }).catch(ServerBrowserPage.toOperationError);
-    expect(failure).toMatchObject({ tag: "PreviewAutomationTargetNotEditableError" });
   });
 
   it("returns from a click once it opens a dialog", async () => {
@@ -524,6 +567,7 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     expect(result.accessibilityTree).toContain('heading "Account"');
   });
 
+  // Uppercase markers cannot occur in the random lowercase base-36 element refs.
   it("shows typed passwords as bullets and other field values as typed", async () => {
     await page.setContent(`
       <input type="password" aria-label='Key "a": b [ref=e1]' id="inline">
@@ -534,11 +578,11 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
       <script>
         host.attachShadow({ mode: "open" }).innerHTML = '<input type="password" aria-label="Shadow">';
       </script>`);
-    await page.fill("#inline", "pw-inline: one");
-    await page.fill("#placeholder", "pw-placeholder");
+    await page.fill("#inline", "QX-inline: one");
+    await page.fill("#placeholder", "QX-placeholder");
     await page.fill("#plain", "visible-account");
-    await page.locator("#host input").fill("pw-shadow");
-    await page.frameLocator("iframe").getByRole("textbox").fill('"pw-frame"');
+    await page.locator("#host input").fill("QX-shadow");
+    await page.frameLocator("iframe").getByRole("textbox").fill('"QX-frame"');
     for (const compact of [true, false]) {
       const result = await ServerBrowserPage.snapshot({
         page,
@@ -550,7 +594,7 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
         compact,
       });
       const accessibilityTree = String(result.accessibilityTree);
-      expect(accessibilityTree).not.toMatch(/pw-/);
+      expect(accessibilityTree).not.toMatch(/QX/);
       expect(accessibilityTree.match(/••••••••/g)).toHaveLength(4);
       expect(accessibilityTree).toContain("visible-account");
       expect(accessibilityTree).toContain("/placeholder: Paste the secret");
@@ -580,6 +624,7 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
   const refCount = (tree: string) => tree.match(/\[ref=/g)?.length ?? 0;
 
   // Use uppercase markers so random lowercase base-36 element refs cannot match them.
+  // Mark every word of a hidden value, so even a printed fragment fails the check.
   it("masks hidden field values wherever the tree prints them, in any role or frame", async () => {
     const server = NodeHttp.createServer((request, response) => {
       const port = (server.address() as { port: number }).port;
@@ -999,41 +1044,101 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     expect(screenshot.width).toBeGreaterThan(0);
   });
 
-  it("shows the page around a frame whose server never answers", async () => {
-    const server = NodeHttp.createServer(() => {});
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    try {
-      const { port } = server.address() as { port: number };
+  // Let the real Playwright deadlines elapse side by side. Each test has its
+  // own browser context and uses only its own page, frames and CDP session.
+  const waiting = test.extend("tab", async ({ onTestFinished }) => {
+    const context = await browser.newContext();
+    onTestFinished(() => context.close());
+    const page = await context.newPage();
+    return { page, cdp: await context.newCDPSession(page) };
+  }).concurrent;
+
+  waiting("says that a field is read-only instead of missing", async ({ tab: { page } }) => {
+    await page.setContent('<input readonly value="fixed">');
+    const failure = await ServerBrowserPage.type(page, {
+      selector: "input",
+      text: "x",
+      clear: true,
+      timeoutMs: 1_000,
+    }).catch(ServerBrowserPage.toOperationError);
+    expect(failure).toMatchObject({ tag: "PreviewAutomationTargetNotEditableError" });
+  });
+
+  waiting(
+    "says that an action did not run only when the page got no input",
+    async ({ tab: { page } }) => {
       await page.setContent(
-        '<button onclick="this.textContent=\'saved\'">Save</button><iframe srcdoc="<button>Near</button>"></iframe>',
+        '<button id="buy">Buy</button><button id="gone" hidden>Gone</button><select><option>S</option></select>',
       );
-      await page.frameLocator("iframe").getByRole("button").waitFor();
-      await page.evaluate(`(() => {
+      const failure = (action: Promise<unknown>) =>
+        action.then(
+          () => expect.unreachable(),
+          (cause: unknown) => ServerBrowserPage.toOperationError(cause).detail,
+        );
+      const timeoutMs = 300;
+      const { click, drag, select, type } = ServerBrowserPage;
+      expect(await failure(click(page, { locator: "#none", timeoutMs }))).toEqual({
+        reason: "absent",
+        notRun: true,
+      });
+      expect(
+        await failure(type(page, { locator: "#gone", text: "x", clear: true, timeoutMs })),
+      ).toEqual({ reason: "hidden", notRun: true });
+      expect(await failure(select(page, { locator: "select", values: ["XL"], timeoutMs }))).toEqual(
+        {
+          unmet: 'no option "XL"',
+          notRun: true,
+        },
+      );
+      // Here the mouse already went down on the source. The target is looked at last, so a slow
+      // computer needs a longer budget to see it at all.
+      expect(
+        await failure(drag(page, { source: "#buy", target: "#gone", timeoutMs: 2_000 })),
+      ).toEqual({ reason: "hidden" });
+    },
+  );
+
+  waiting(
+    "shows the page around a frame whose server never answers",
+    async ({ tab: { page, cdp } }) => {
+      const server = NodeHttp.createServer(() => {});
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      try {
+        const { port } = server.address() as { port: number };
+        await page.setContent(
+          '<button onclick="this.textContent=\'saved\'">Save</button><iframe srcdoc="<button>Near</button>"></iframe>',
+        );
+        await page.frameLocator("iframe").getByRole("button").waitFor();
+        await page.evaluate(`(() => {
         const frame = document.createElement("iframe");
         frame.src = "http://127.0.0.1:${port}/";
         document.body.append(frame);
       })()`);
-      const tree = await observeTree();
-      expect(tree).toContain('button "Near"');
-      await ServerBrowserPage.click(page, { locator: buttonLocator(tree, "Save") });
-      expect(await page.locator("button").textContent()).toBe("saved");
-    } finally {
-      server.closeAllConnections();
-      server.close();
-    }
-  });
+        const tree = await observeTree({ target: page, session: cdp });
+        expect(tree).toContain('button "Near"');
+        await ServerBrowserPage.click(page, { locator: buttonLocator(tree, "Save") });
+        expect(await page.locator("button").textContent()).toBe("saved");
+      } finally {
+        server.closeAllConnections();
+        server.close();
+      }
+    },
+  );
 
-  it("withholds the tree when it shows a frame that did not answer before", async () => {
-    await page.setContent('<iframe srcdoc="<input type=password aria-label=Inner>"></iframe>');
-    await page.frameLocator("iframe").getByRole("textbox").fill("QXinner");
-    vi.spyOn(page.frames()[1]!, "evaluateHandle").mockImplementation(
-      () => new Promise<never>(() => {}),
-    );
-    const tree = await observeTree();
-    expect(tree).not.toMatch(/QX/);
-    expect(tree).toContain("password fields could not be checked");
-    expect(refCount(tree)).toBe(0);
-  });
+  waiting(
+    "withholds the tree when it shows a frame that did not answer before",
+    async ({ tab: { page, cdp } }) => {
+      await page.setContent('<iframe srcdoc="<input type=password aria-label=Inner>"></iframe>');
+      await page.frameLocator("iframe").getByRole("textbox").fill("QXinner");
+      vi.spyOn(page.frames()[1]!, "evaluateHandle").mockImplementation(
+        () => new Promise<never>(() => {}),
+      );
+      const tree = await observeTree({ target: page, session: cdp });
+      expect(tree).not.toMatch(/QX/);
+      expect(tree).toContain("password fields could not be checked");
+      expect(refCount(tree)).toBe(0);
+    },
+  );
 
   it("masks a short value only where it stands alone and keeps the tree's structure", async () => {
     await page.setContent(`
@@ -1061,11 +1166,8 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
       args: ["--remote-debugging-port=0"],
     });
     try {
-      const [port] = NodeFS.readFileSync(
-        NodePath.join(userDataDir, "DevToolsActivePort"),
-        "utf8",
-      ).split("\n");
-      const connection = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+      const endpoint = await desktopEndpoint(userDataDir);
+      const connection = await chromium.connectOverCDP(endpoint);
       try {
         const tab = connection.contexts().flatMap((context) => context.pages())[0]!;
         await tab.setContent(`
@@ -1104,11 +1206,8 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
       profilesDir: NodePath.join(directory, "profiles"),
     });
     try {
-      const [port] = NodeFS.readFileSync(
-        NodePath.join(directory, "profile", "DevToolsActivePort"),
-        "utf8",
-      ).split("\n");
-      const tab = await contexts.connectDesktopPage(`http://127.0.0.1:${port}`);
+      const endpoint = await desktopEndpoint(NodePath.join(directory, "profile"));
+      const tab = await contexts.connectDesktopPage(endpoint);
       try {
         await tab.page.setContent('<input type="file">');
         await ServerBrowserPage.setInputFiles(tab.page, { locator: "input", paths: [film] });
@@ -1139,6 +1238,43 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     await ServerBrowserPage.type(page, { text: "1", clear: true });
     expect(await field.inputValue()).toBe("1");
     expect(await page.getByRole("textbox", { name: "parent" }).inputValue()).toBe("");
+  });
+
+  it("recognizes text consumed once by the terminal even though it clears its input", async () => {
+    await page.setContent(`
+      <textarea class="t3-ghostty-input" aria-label="Terminal input"
+        oninput="document.querySelector('output').textContent += this.value; this.value = ''"></textarea>
+      <output></output>
+    `);
+    const field = page.getByRole("textbox");
+    await field.focus();
+    await ServerBrowserPage.type(page, { text: "first" });
+    await ServerBrowserPage.type(page, { locator: "textarea", text: " second" });
+    expect(await field.inputValue()).toBe("");
+    expect(await page.locator("output").textContent()).toBe("first second");
+  });
+
+  it("reports terminal input blocked before delivery", async () => {
+    await page.setContent(
+      '<textarea class="t3-ghostty-input" onbeforeinput="event.preventDefault()"></textarea>',
+    );
+    await expect(
+      ServerBrowserPage.type(page, { locator: "textarea", text: "blocked" }),
+    ).rejects.toThrow(/did not retain/);
+  });
+
+  it("does not append a replacement to text already sent to a terminal", async () => {
+    await page.setContent(`
+      <textarea class="t3-ghostty-input" oninput="document.querySelector('output').textContent += this.value; this.value = ''"></textarea>
+      <output>prior</output>
+    `);
+    await page.locator("textarea").focus();
+    for (const locator of [undefined, "textarea"]) {
+      await expect(
+        ServerBrowserPage.type(page, { ...(locator && { locator }), text: "new", clear: true }),
+      ).rejects.toThrow(/cannot clear/i);
+    }
+    expect(await page.locator("output").textContent()).toBe("prior");
   });
 
   it("reports rejected typing without echoing field values", async () => {
@@ -1242,6 +1378,7 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     });
     expect(await page.locator("[contenteditable]").innerHTML()).toBe("<p>hello</p><p>world</p>");
     await ServerBrowserPage.type(page, { locator: "textarea", clear: true, text: "a\r\nb" });
+    expect(await page.locator("textarea").inputValue()).toBe("a\nb");
     await ServerBrowserPage.type(page, { locator: "textarea", text: "\r\nc" });
     expect(await page.locator("textarea").inputValue()).toBe("a\nb\nc");
   });
@@ -1314,35 +1451,6 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     );
   });
 
-  it("says that an action did not run only when the page got no input", async () => {
-    await page.setContent(
-      '<button id="buy">Buy</button><button id="gone" hidden>Gone</button><select><option>S</option></select>',
-    );
-    const failure = (action: Promise<unknown>) =>
-      action.then(
-        () => expect.unreachable(),
-        (cause: unknown) => ServerBrowserPage.toOperationError(cause).detail,
-      );
-    const timeoutMs = 300;
-    const { click, drag, select, type } = ServerBrowserPage;
-    expect(await failure(click(page, { locator: "#none", timeoutMs }))).toEqual({
-      reason: "absent",
-      notRun: true,
-    });
-    expect(
-      await failure(type(page, { locator: "#gone", text: "x", clear: true, timeoutMs })),
-    ).toEqual({ reason: "hidden", notRun: true });
-    expect(await failure(select(page, { locator: "select", values: ["XL"], timeoutMs }))).toEqual({
-      unmet: 'no option "XL"',
-      notRun: true,
-    });
-    // Here the mouse already went down on the source. The target is looked at last, so a slow
-    // computer needs a longer budget to see it at all.
-    expect(
-      await failure(drag(page, { source: "#buy", target: "#gone", timeoutMs: 2_000 })),
-    ).toEqual({ reason: "hidden" });
-  });
-
   it("right-clicks, double-clicks, hovers, selects, and drags like a pointer user", async () => {
     await page.setContent(`
       <style>#menu { position: absolute; display: none } #hover:hover + #menu { display: block }</style>
@@ -1376,6 +1484,29 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     await expect(
       ServerBrowserPage.select(page, { locator: "#target", values: ["s"] }),
     ).rejects.toMatchObject({ tag: "PreviewAutomationTargetNotEditableError" });
+  });
+
+  it("moves a card after the pointer has travelled far enough to start dragging", async () => {
+    await page.setContent(`
+      <button id="card">Card</button>
+      <button id="lane" style="margin-left:200px">Empty</button>
+      <script>
+        card.onpointerdown = (down) => {
+          card.setPointerCapture(down.pointerId);
+          let dragging = false;
+          let overLane = false;
+          card.onpointermove = (event) => {
+            if (!dragging) {
+              dragging = Math.abs(event.clientX - down.clientX) > 6;
+              return;
+            }
+            overLane = document.elementFromPoint(event.clientX, event.clientY) === lane;
+          };
+          card.onpointerup = () => { if (overLane) lane.textContent = 'Card'; };
+        };
+      </script>`);
+    await ServerBrowserPage.drag(page, { source: "#card", target: "#lane" });
+    expect(await page.textContent("#lane")).toBe("Card");
   });
 
   it("shows the agent's pointer at each target before the action reaches the page", async () => {
@@ -1493,7 +1624,7 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
 });
 
 describe("browser error recovery diagnostics", () => {
-  it.each([
+  test.each([
     ["element is not visible", "hidden"],
     ["element is not enabled", "disabled"],
     ["overlay intercepts pointer events", "covered"],
@@ -1508,7 +1639,7 @@ describe("browser error recovery diagnostics", () => {
     });
   });
 
-  it("classifies a removed native ref and bounds unclassified errors", () => {
+  test("classifies a removed native ref and bounds unclassified errors", () => {
     expect(
       ServerBrowserPage.toOperationError(new Error("No element found for aria-ref=e12")),
     ).toMatchObject({ tag: "PreviewAutomationInvalidSelectorError", detail: { staleRef: true } });
@@ -1522,7 +1653,7 @@ describe("browser error recovery diagnostics", () => {
 });
 
 describe("server browser drag", () => {
-  it("fails the drag, not the server, when it times out while the cursor is still moving", async () => {
+  test("fails the drag, not the server, when it times out while the cursor is still moving", async () => {
     const timedOut = new Error("locator.dragTo: Timeout 30000ms exceeded.");
     const box = { x: 0, y: 0, width: 20, height: 20 };
     const targetBox = Promise.withResolvers<typeof box>();
@@ -1563,7 +1694,7 @@ describe("server browser drag", () => {
   });
 });
 
-it("a recording that reaches its size limit ends there and keeps what it has", async () => {
+test("a recording that reaches its size limit ends there and keeps what it has", async () => {
   const recorders: FakeRecorder[] = [];
   class FakeRecorder {
     static isTypeSupported = () => true;

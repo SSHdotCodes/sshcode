@@ -963,6 +963,34 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   }
 }
 
+/* The details card and notices live in separate portals. Keep the Git menu
+   reachable after a failure, including when the card moves or closes. */
+@supports (right: anchor(--chat-details left, 0px)) and (position-try-fallbacks: --toast-below-chat) {
+  [data-thread-details-card] {
+    anchor-name: --chat-details;
+  }
+
+  :root:has([data-thread-details-card])
+    [data-slot="toast-viewport"][data-position="top-right"]:not(:empty) {
+    right: calc(anchor(--chat-details left, 0px) + var(--toast-inset));
+    position-try-fallbacks: --toast-beside-chat, --toast-below-chat;
+  }
+
+  @position-try --toast-beside-chat {
+    right: auto;
+    left: calc(anchor(--chat-details right) + var(--toast-inset));
+  }
+
+  @position-try --toast-below-chat {
+    right: var(--toast-inset);
+    top: clamp(
+      calc(var(--toast-inset) + var(--toast-header-offset)),
+      anchor(--chat-details bottom) + 1rem,
+      100dvh - var(--toast-frontmost-height) - var(--toast-inset)
+    );
+  }
+}
+
 @layer components {
   /* AnimatedHeight owns resizing for its contents. Nested collapsibles must
      expose their final layout immediately, otherwise each animation frame
@@ -1508,6 +1536,10 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 /* The non-empty marker adds enough specificity to outrank the generated root
    dark variant without reintroducing raw `.dark` selectors. */
 html[data-theme-id]:not([data-theme-id=""]) {
+  --appearance-contrast-target: var(--app-theme-canvas-contrast, var(--app-theme-text));
+  --attention-foreground: var(--app-theme-canvas-attention, var(--app-theme-warning-foreground));
+  --info-foreground: var(--app-theme-canvas-info, var(--app-theme-text));
+  --success-foreground: var(--app-theme-canvas-success, var(--app-theme-text));
   --background: var(--app-theme-canvas);
   --app-chrome-background: var(--app-theme-chrome);
   --toolbar-background: var(--app-theme-toolbar);
@@ -1747,6 +1779,14 @@ html[data-theme-id="t3-chat"] {
 }
 
 html[data-theme-id] [data-app-sidebar] {
+  --secondary-label: var(--app-theme-sidebar-secondary-label, var(--app-theme-secondary-label));
+  --attention-foreground: var(--app-theme-sidebar-attention, var(--app-theme-warning-foreground));
+  --info-foreground: var(--app-theme-sidebar-info, var(--app-theme-sidebar-foreground));
+  --success-foreground: var(--app-theme-sidebar-success, var(--app-theme-sidebar-foreground));
+  --appearance-contrast-target: var(
+    --app-theme-sidebar-contrast,
+    var(--app-theme-sidebar-foreground)
+  );
   --background: var(--app-theme-canvas);
   --foreground: var(--app-theme-text);
   --card: var(--app-theme-surface);
@@ -1754,12 +1794,15 @@ html[data-theme-id] [data-app-sidebar] {
   --accent: var(--app-theme-accent-surface);
   --accent-foreground: var(--app-theme-accent-surface-foreground);
   --muted: var(--app-theme-muted);
-  --muted-foreground: var(--app-theme-muted-foreground);
+  --muted-foreground: var(
+    --app-theme-sidebar-muted-label,
+    var(--app-theme-sidebar-muted-foreground)
+  );
   --border: var(--app-theme-border);
   --input: var(--app-theme-input);
   --sidebar: var(--app-theme-sidebar);
   --sidebar-foreground: var(--app-theme-sidebar-foreground);
-  --sidebar-muted-foreground: var(--app-theme-sidebar-muted-foreground);
+  --sidebar-muted-foreground: var(--muted-foreground);
   --sidebar-control-surface: var(--app-theme-sidebar-control-surface);
   --sidebar-row-hover: var(--app-theme-sidebar-row-hover);
   --sidebar-row-active: var(--app-theme-sidebar-row-active);
@@ -1791,7 +1834,8 @@ html[data-theme-id="t3-chat"] [data-app-sidebar] {
       var(--toolbar-foreground) var(--appearance-contrast-base),
       var(--toolbar-background)
     ),
-    var(--appearance-contrast-target) var(--appearance-contrast-boost)
+    var(--app-theme-toolbar-contrast, var(--appearance-contrast-target))
+      var(--appearance-contrast-boost)
   );
   --contrast-toolbar-border: color-mix(
     in srgb,
@@ -1805,7 +1849,8 @@ html[data-theme-id="t3-chat"] [data-app-sidebar] {
       var(--toolbar-control-foreground) var(--appearance-contrast-base),
       var(--toolbar-control)
     ),
-    var(--appearance-contrast-target) var(--appearance-contrast-boost)
+    var(--app-theme-toolbar-control-contrast, var(--appearance-contrast-target))
+      var(--appearance-contrast-boost)
   );
   --contrast-input: color-mix(
     in srgb,
@@ -1845,17 +1890,20 @@ html[data-theme-id="t3-chat"] [data-app-sidebar] {
   --contrast-card-foreground: color-mix(
     in oklab,
     color-mix(in oklab, var(--card-foreground) var(--appearance-contrast-base), var(--card)),
-    var(--appearance-contrast-target) var(--appearance-contrast-boost)
+    var(--app-theme-surface-contrast, var(--appearance-contrast-target))
+      var(--appearance-contrast-boost)
   );
   --contrast-popover-foreground: color-mix(
     in oklab,
     color-mix(in oklab, var(--popover-foreground) var(--appearance-contrast-base), var(--popover)),
-    var(--appearance-contrast-target) var(--appearance-contrast-boost)
+    var(--app-theme-surface-overlay-contrast, var(--appearance-contrast-target))
+      var(--appearance-contrast-boost)
   );
   --contrast-accent-foreground: color-mix(
     in oklab,
     color-mix(in oklab, var(--accent-foreground) var(--appearance-contrast-base), var(--accent)),
-    var(--appearance-contrast-target) var(--appearance-contrast-boost)
+    var(--app-theme-accent-surface-contrast, var(--appearance-contrast-target))
+      var(--appearance-contrast-boost)
   );
   --contrast-secondary-foreground: color-mix(
     in oklab,
@@ -1864,7 +1912,8 @@ html[data-theme-id="t3-chat"] [data-app-sidebar] {
       var(--secondary-foreground) var(--appearance-contrast-base),
       var(--secondary)
     ),
-    var(--appearance-contrast-target) var(--appearance-contrast-boost)
+    var(--app-theme-secondary-contrast, var(--appearance-contrast-target))
+      var(--appearance-contrast-boost)
   );
   --contrast-message-foreground: color-mix(
     in oklab,
@@ -1873,12 +1922,14 @@ html[data-theme-id="t3-chat"] [data-app-sidebar] {
       var(--message-foreground) var(--appearance-contrast-base),
       var(--message-surface)
     ),
-    var(--appearance-contrast-target) var(--appearance-contrast-boost)
+    var(--app-theme-message-surface-contrast, var(--appearance-contrast-target))
+      var(--appearance-contrast-boost)
   );
   --contrast-sidebar-foreground: color-mix(
     in oklab,
     color-mix(in oklab, var(--sidebar-foreground) var(--appearance-contrast-base), var(--sidebar)),
-    var(--appearance-contrast-target) var(--appearance-contrast-boost)
+    var(--app-theme-sidebar-contrast, var(--appearance-contrast-target))
+      var(--appearance-contrast-boost)
   );
   --contrast-sidebar-muted-foreground: color-mix(
     in oklab,
@@ -1887,7 +1938,8 @@ html[data-theme-id="t3-chat"] [data-app-sidebar] {
       var(--sidebar-muted-foreground) var(--appearance-contrast-base),
       var(--sidebar)
     ),
-    var(--appearance-contrast-target) var(--appearance-contrast-boost)
+    var(--app-theme-sidebar-contrast, var(--appearance-contrast-target))
+      var(--appearance-contrast-boost)
   );
   --contrast-sidebar-border: color-mix(
     in srgb,
@@ -1896,8 +1948,9 @@ html[data-theme-id="t3-chat"] [data-app-sidebar] {
   );
 }
 
-/* New design: sidebar row metadata sits a step below read titles (75% white). */
-[data-redesign] [data-app-sidebar] {
+/* New design: sidebar row metadata sits a step below read titles (75% white). A theme brings a
+   tone of its own that stays readable on its sidebar. */
+[data-redesign]:not([data-theme-id]) [data-app-sidebar] {
   @variant dark {
     --secondary-label: #8f8f8f;
   }
@@ -2904,7 +2957,16 @@ html[data-harness-density="comfortable"] [data-message-role="assistant"] .chat-m
   --chat-composer-floor: inherit;
 }
 
+/* Tab scrolls to the edges of the scrollport, even where the composer covers it. */
 [data-chat-embers] .messages-timeline-scroll {
+  scroll-padding-bottom: calc(var(--chat-composer-floor) + 26px);
+}
+
+.messages-timeline-scroll.topbar-scroll-fade {
+  scroll-padding-top: var(--workspace-titlebar-scroll-fade-height);
+}
+
+[data-chat-embers="true"] .messages-timeline-scroll {
   --chat-floor-fade: linear-gradient(
     to top,
     transparent calc(var(--chat-composer-floor, 0px) - 6px),
@@ -3237,7 +3299,7 @@ html.dark[data-ui-mode="discord"] {
 
 /* Shell-only Discord surfaces. The timeline and composer own their own styling. */
 html[data-ui-mode="discord"] {
-  --workspace-topbar-height: 48px;
+  --workspace-topbar-height: max(48px, 2rem);
   --dc-font:
     "gg sans", "Noto Sans", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial,
     sans-serif;
@@ -3385,8 +3447,8 @@ html[data-ui-mode="discord"] {
 }
 @utility dc-machine-header {
   display: flex;
-  flex: 0 0 48px;
-  height: 48px;
+  flex: 0 0 auto;
+  min-height: 48px;
   width: 100%;
   align-items: center;
   justify-content: space-between;
@@ -3407,18 +3469,19 @@ html[data-ui-mode="discord"] {
   min-width: 0;
 }
 .dc-machine-header strong {
-  font-size: 16px;
+  font-size: 1rem;
   font-weight: 600;
-  line-height: 20px;
+  line-height: 1.25rem;
   text-align: left;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
 .dc-machine-header small {
-  font-size: 10px;
-  line-height: 13px;
+  font-size: 0.625rem;
+  line-height: 0.8125rem;
   text-align: left;
+  overflow-wrap: anywhere;
   color: var(--dc-text-muted);
 }
 .dc-shell[data-electron="true"] .dc-server-rail {
@@ -3471,15 +3534,15 @@ html[data-ui-mode="discord"] {
   min-width: 0;
   flex: 1;
   text-align: left;
-  font-size: 12px;
-  line-height: 16px;
+  font-size: 0.75rem;
+  line-height: 1rem;
   font-weight: 600;
   letter-spacing: 0.02em;
   text-transform: uppercase;
   cursor: pointer;
 }
 .dc-category small {
-  font-size: 10px;
+  font-size: 0.625rem;
   margin-left: auto;
   opacity: 0.6;
 }
@@ -3509,7 +3572,7 @@ html[data-ui-mode="discord"] {
   position: relative;
   align-items: center;
   gap: 6px;
-  height: 34px;
+  min-height: 34px;
   padding: 6px 8px;
   border-radius: 4px;
   color: var(--dc-text-muted);
@@ -3519,9 +3582,9 @@ html[data-ui-mode="discord"] {
 }
 .dc-channel-row > span.min-w-0 {
   color: inherit;
-  font-size: 16px;
+  font-size: 1rem;
   font-weight: 500;
-  line-height: 22px;
+  line-height: 1.375rem;
 }
 @utility dc-channel-hash {
   flex-shrink: 0;
@@ -3559,15 +3622,15 @@ html[data-ui-mode="discord"] {
 }
 @utility dc-channel-badge {
   min-width: 16px;
-  height: 16px;
+  min-height: 1rem;
   padding: 0 4px;
   border-radius: 8px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  font-size: 12px;
-  line-height: 16px;
+  font-size: 0.75rem;
+  line-height: 1rem;
   font-weight: 700;
   color: white;
   background: var(--dc-button-danger);
@@ -3595,15 +3658,15 @@ html[data-ui-mode="discord"] {
 }
 @utility dc-more {
   padding: 8px 16px;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--dc-text-muted);
 }
 .dc-more button {
   cursor: pointer;
 }
 @utility dc-user-panel {
-  height: 52px;
-  flex: 0 0 52px;
+  min-height: 52px;
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -3639,13 +3702,16 @@ html[data-ui-mode="discord"] {
   flex: 1;
 }
 .dc-user-identity strong {
-  font-size: 14px;
-  line-height: 18px;
+  font-size: 0.875rem;
+  line-height: 1.125rem;
   font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .dc-user-identity small {
-  font-size: 12px;
-  line-height: 16px;
+  font-size: 0.75rem;
+  line-height: 1rem;
   color: var(--dc-text-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -3672,8 +3738,8 @@ html[data-ui-mode="discord"] {
   color: var(--dc-interactive-active);
 }
 html[data-ui-mode="discord"] [data-chat-header] {
-  height: 48px;
-  min-height: 48px;
+  height: var(--workspace-topbar-height);
+  min-height: var(--workspace-topbar-height);
   background: var(--dc-chat);
   box-shadow: var(--dc-header-shadow);
   z-index: 3;
@@ -3696,7 +3762,7 @@ html[data-ui-mode="discord"] [data-chat-header] {
   min-width: 0;
   max-width: 50%;
   align-items: center;
-  font-size: 16px;
+  font-size: 1rem;
   font-weight: 600;
   cursor: pointer;
 }
@@ -3710,8 +3776,8 @@ html[data-ui-mode="discord"] [data-chat-header] {
   padding-left: 12px;
   margin-left: 4px;
   border-left: 1px solid var(--dc-divider);
-  font-size: 14px;
-  line-height: 24px;
+  font-size: 0.875rem;
+  line-height: 1.5rem;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3726,16 +3792,19 @@ html[data-ui-mode="discord"] [data-chat-header] {
 @utility dc-members {
   width: 240px;
   flex: 0 0 240px;
-  padding: 48px 8px 12px;
-  background: linear-gradient(var(--dc-chat) 48px, var(--dc-sidebar) 48px);
+  padding: var(--workspace-topbar-height) 8px 12px;
+  background: linear-gradient(
+    var(--dc-chat) var(--workspace-topbar-height),
+    var(--dc-sidebar) var(--workspace-topbar-height)
+  );
   overflow-y: auto;
   color: var(--dc-text-normal);
   font-family: var(--dc-font);
 }
 .dc-members h3 {
   padding: 12px 8px 4px;
-  font-size: 12px;
-  line-height: 16px;
+  font-size: 0.75rem;
+  line-height: 1rem;
   font-weight: 600;
   letter-spacing: 0.02em;
   text-transform: uppercase;
@@ -3743,7 +3812,7 @@ html[data-ui-mode="discord"] [data-chat-header] {
 }
 @utility dc-member {
   display: flex;
-  height: 42px;
+  min-height: 42px;
   width: 100%;
   align-items: center;
   gap: 12px;
@@ -3771,8 +3840,8 @@ button.dc-member:hover {
   display: flex;
   align-items: center;
   gap: 4px;
-  font-size: 14px;
-  line-height: 18px;
+  font-size: 0.875rem;
+  line-height: 1.125rem;
   font-weight: 500;
 }
 .dc-member-name > span:first-child {
@@ -3786,17 +3855,17 @@ button.dc-member:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12px;
-  line-height: 16px;
+  font-size: 0.75rem;
+  line-height: 1rem;
 }
 @utility dc-app-tag {
   flex: 0 0 auto;
   background: var(--dc-brand);
   color: white;
-  height: 15px;
+  height: 0.9375rem;
   padding: 0 4px;
-  font-size: 10px;
-  line-height: 15px;
+  font-size: 0.625rem;
+  line-height: 0.9375rem;
   border-radius: 3px;
 }
 html[data-ui-mode="discord"] [data-command-palette] {
@@ -3807,7 +3876,7 @@ html[data-ui-mode="discord"] [data-command-palette] {
   box-shadow: 0 8px 32px #0005;
 }
 html[data-ui-mode="discord"] [data-command-palette] input {
-  font-size: 18px;
+  font-size: 1.125rem;
   background: var(--dc-composer);
 }
 html[data-ui-mode="discord"] [data-command-palette] [data-slot="command-item"][data-selected],

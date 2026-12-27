@@ -32,11 +32,15 @@ import { sendPageCommand } from "./GuestInput.ts";
 const encodeEvent = Schema.encodeSync(Schema.fromJsonString(DesktopBrowserEvent));
 const decodeCommand = Schema.decodeUnknownOption(Schema.fromJsonString(DesktopBrowserCommand));
 const lineEncoder = new TextEncoder();
-/** CDP commands through which an agent clicks, types, or navigates the page. */
-const AGENT_INPUT_COMMAND =
-  /"method":"(?:Input\.|Page\.navigate"|Runtime\.(?:evaluate|callFunctionOn)")/;
-/** How long after an agent's input a download still counts as the agent's. */
-const AGENT_DOWNLOAD_WINDOW_MS = 5_000;
+/**
+ * CDP commands that click, type or navigate for an agent, or for someone on another device.
+ * Scripts are not among them: the server also reads the page for its own needs, and says
+ * when a script is an agent's (`acting`).
+ */
+const AGENT_INPUT_COMMAND = /"method":"(?:Input\.|Page\.navigate")/;
+/** How long after an agent acted a download or file picker still counts as the agent's. */
+const AGENT_ACTED_WINDOW_MS = 5_000;
+const CATCH_FILE_PICKERS = "Page.setInterceptFileChooserDialog";
 /**
  * A screenshot waits for the guest's next frame. Short of the server's 15 s
  * request deadline, so the agent hears why instead of a bare timeout.
@@ -77,8 +81,14 @@ interface AttachedTab {
   readonly agentDownloads: Map<unknown, Electron.DownloadItem>;
   /** Gives the person and the server a file each once the person's download of that guid ends. */
   readonly personDownloads: Map<unknown, () => void>;
-  /** When the server last sent this page input, which only an agent does. */
-  agentInputAt: number;
+  /** When an agent, or someone on another device, last acted on the page; Infinity while it does. */
+  agentActedAt: number;
+  /** Overlapping agent actions in flight on this page. */
+  actingDepth: number;
+  /** Page sessions whose file pickers the server answers, while the page is the agent's. */
+  readonly pickerSessions: Set<string | undefined>;
+  /** Set while the page's file pickers go to the server instead of the Mac's own. */
+  catchingPickers: Fiber.Fiber<void> | "acting" | null;
   readonly onMessage: (
     event: Electron.Event,
     method: string,
@@ -149,6 +159,7 @@ export const make = Effect.gen(function* () {
   }>();
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
   const tabs = new Map<string, AttachedTab>();
+  let activeEventStreams = 0;
   const emit = (event: DesktopBrowserEventType) => runFork(PubSub.publish(outbox, event));
 
   const nextScreenshot = (tab: AttachedTab) => {
@@ -260,7 +271,63 @@ export const make = Effect.gen(function* () {
     }
   };
 
+  const catchPickers = (tab: AttachedTab, enabled: boolean) => {
+    for (const sessionId of tab.pickerSessions)
+      void sendPageCommand(
+        tab.debuggee.webContents,
+        tab.debuggee.debugger,
+        CATCH_FILE_PICKERS,
+        { enabled },
+        sessionId,
+      ).catch(() => {});
+  };
+
+  /** An agent's work starts, ends, or sends the page input. The page is its own a little longer. */
+  const agentActs = (tab: AttachedTab, phase: "start" | "end" | "input") => {
+    if (phase === "start") {
+      tab.actingDepth += 1;
+      tab.agentActedAt = Number.POSITIVE_INFINITY;
+      if (typeof tab.catchingPickers === "object") tab.catchingPickers?.interruptUnsafe();
+      if (tab.catchingPickers === null) catchPickers(tab, true);
+      tab.catchingPickers = "acting";
+      return;
+    }
+    if (phase === "end") {
+      if (tab.actingDepth === 0) return;
+      tab.actingDepth -= 1;
+      if (tab.actingDepth > 0) return;
+    } else if (tab.actingDepth > 0) {
+      return;
+    }
+    tab.agentActedAt = performance.now();
+    if (typeof tab.catchingPickers === "object") tab.catchingPickers?.interruptUnsafe();
+    if (tab.catchingPickers === null) catchPickers(tab, true);
+    const timer: Fiber.Fiber<void> = runFork(
+      Effect.sleep(Duration.millis(AGENT_ACTED_WINDOW_MS)).pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            if (tab.catchingPickers === timer) giveBackPickers(tab);
+          }),
+        ),
+      ),
+    );
+    tab.catchingPickers = timer;
+  };
+
+  const giveBackPickers = (tab: AttachedTab) => {
+    if (tab.catchingPickers === null) return;
+    tab.catchingPickers = null;
+    catchPickers(tab, false);
+  };
+
   const releaseRelay = (tab: AttachedTab, detached = false) => {
+    if (typeof tab.catchingPickers === "object") tab.catchingPickers?.interruptUnsafe();
+    giveBackPickers(tab);
+    tab.pickerSessions.clear();
+    tab.actingDepth = 0;
+    tab.agentActedAt = Number.NEGATIVE_INFINITY;
+    tab.downloadDirectory = null;
+    tab.pendingDownloadGuid = null;
     tab.relay = null;
     tab.activity?.timer?.interruptUnsafe();
     tab.activity = null;
@@ -286,6 +353,12 @@ export const make = Effect.gen(function* () {
         send: (method, params, sessionId) => {
           const run = () => send(method, params, sessionId);
           if (method === "Page.captureScreenshot") return takeScreenshot(tab, relay, run);
+          if (method === CATCH_FILE_PICKERS) {
+            // A caught picker opens nowhere on this Mac, so the person keeps the Mac's own.
+            if (params?.["enabled"] === true) tab.pickerSessions.add(sessionId);
+            else tab.pickerSessions.delete(sessionId);
+            return tab.catchingPickers === null ? Promise.resolve({}) : run();
+          }
           if (method === "Page.startScreencast") {
             const cast = {};
             tab.screencast = cast;
@@ -416,7 +489,10 @@ export const make = Effect.gen(function* () {
       pendingDownloadGuid: null,
       agentDownloads: new Map(),
       personDownloads: new Map(),
-      agentInputAt: Number.NEGATIVE_INFINITY,
+      agentActedAt: Number.NEGATIVE_INFINITY,
+      actingDepth: 0,
+      pickerSessions: new Set(),
+      catchingPickers: null,
       onMessage: (_event, method, params, sessionId) => {
         if (method === "Browser.downloadWillBegin") {
           const guid = (params as { guid?: unknown } | undefined)?.guid;
@@ -450,18 +526,22 @@ export const make = Effect.gen(function* () {
         runFork(PubSub.publish(pointers, { key: { threadId, tabId }, phase, x, y }));
         return;
       }
+      if (command.value.type === "acting") {
+        agentActs(tab, command.value.phase);
+        return;
+      }
       if (command.value.type === "release") {
         // A new server connection starts with a fresh relay and fresh sessions.
         releaseRelay(tab);
         return;
       }
-      if (AGENT_INPUT_COMMAND.test(command.value.message)) tab.agentInputAt = performance.now();
+      if (AGENT_INPUT_COMMAND.test(command.value.message)) agentActs(tab, "input");
       relayFor(tab).receive(command.value.message);
     });
 
   const humanStartedDownload = (source: Electron.WebContents) => {
     const tab = [...tabs.values()].find((candidate) => candidate.debuggee.webContents === source);
-    return tab !== undefined && performance.now() - tab.agentInputAt > AGENT_DOWNLOAD_WINDOW_MS;
+    return tab !== undefined && performance.now() - tab.agentActedAt > AGENT_ACTED_WINDOW_MS;
   };
 
   // Read when a backend starts, not when the host is built.
@@ -479,13 +559,24 @@ export const make = Effect.gen(function* () {
   return DesktopBrowserHost.of({
     captures: Stream.fromPubSub(captures),
     pointers: Stream.fromPubSub(pointers),
-    // Subscribes before announcing, so no attach falls between the two.
+    // Subscribes before announcing, so no attach falls between the two. When the
+    // backend goes away, release every relay so no tab stays "acting" without it.
     events: Stream.unwrap(
-      Effect.gen(function* () {
-        const subscription = yield* PubSub.subscribe(outbox);
-        yield* announceAll;
-        return Stream.fromSubscription(subscription);
-      }),
+      Effect.acquireRelease(
+        Effect.gen(function* () {
+          activeEventStreams += 1;
+          const subscription = yield* PubSub.subscribe(outbox);
+          yield* announceAll;
+          return subscription;
+        }),
+        () =>
+          Effect.sync(() => {
+            activeEventStreams = Math.max(0, activeEventStreams - 1);
+            if (activeEventStreams === 0) {
+              for (const tab of tabs.values()) releaseRelay(tab);
+            }
+          }),
+      ).pipe(Effect.map(Stream.fromSubscription)),
     ).pipe(Stream.map((event) => lineEncoder.encode(`${encodeEvent(event)}\n`))),
     handleCommandLine,
     announce: ({ threadId, tabId }) => emit({ type: "mounting", threadId, tabId }),

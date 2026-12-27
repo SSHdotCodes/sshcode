@@ -882,6 +882,8 @@ function contrastRatio(a: Rgb, b: Rgb): number {
   return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
 }
 
+const DIM_OPACITY = 0.65;
+
 function spanStyle(pen: string, palette: ReadonlyArray<string>): TerminalSpanStyle | null {
   if (pen === "") return null;
   const attributes = parsePen(pen);
@@ -901,6 +903,12 @@ function spanStyle(pen: string, palette: ReadonlyArray<string>): TerminalSpanSty
       color = luminance(background) > 0.35 ? "#1f2328" : "#ffffff";
     }
   }
+  // Opacity would fade the background too; terminals dim only the text.
+  const dimmedText =
+    attributes.dim && backgroundColor !== undefined && color !== undefined
+      ? parseCssColor(color)
+      : undefined;
+  if (dimmedText !== undefined) color = `rgba(${dimmedText.join(",")},${DIM_OPACITY})`;
   const textDecorationLine = attributes.underline
     ? attributes.strike
       ? "underline line-through"
@@ -912,7 +920,7 @@ function spanStyle(pen: string, palette: ReadonlyArray<string>): TerminalSpanSty
     ...(color === undefined ? {} : { color }),
     ...(backgroundColor === undefined ? {} : { backgroundColor }),
     ...(attributes.bold ? { fontWeight: "600" } : {}),
-    ...(attributes.dim ? { opacity: 0.65 } : {}),
+    ...(attributes.dim && dimmedText === undefined ? { opacity: DIM_OPACITY } : {}),
     ...(attributes.italic ? { fontStyle: "italic" } : {}),
     ...(textDecorationLine === undefined ? {} : { textDecorationLine }),
   };

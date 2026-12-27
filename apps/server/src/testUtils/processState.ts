@@ -1,16 +1,32 @@
-import { DEFAULT_AGENT_BEHAVIOR } from "@t3tools/contracts";
-import {
-  registerAgentBehavior,
-  registerGradingEnabled,
-  registerRankedTaskKinds,
-  registerRouterActive,
-} from "@t3tools/provider-core/server/orchestrationInstructions";
 import { vi } from "vite-plus/test";
 
-import { publishAppMonitors } from "../monitors/appMonitorCounts.ts";
+// Only the setup file runs afresh for each test file in this worker. A single-file
+// run has no server state to clear, so it needn't load the contracts and providers.
+let hasPreviousFile = false;
 
-/** Remembers what a test file starts with; the returned function brings that back. */
-export function rememberProcessState(): () => void {
+async function resetServerState() {
+  const { DEFAULT_AGENT_BEHAVIOR } = await import("@t3tools/contracts");
+  const {
+    registerAgentBehavior,
+    registerGradingEnabled,
+    registerRankedTaskKinds,
+    registerRouterActive,
+  } = await import("@t3tools/provider-core/server/orchestrationInstructions");
+  const { publishAppMonitors } = await import("../monitors/appMonitorCounts.ts");
+
+  // What services never take back, as the server keeps them for as long as it runs: the watched
+  // chats, and the agents' instructions.
+  publishAppMonitors([]);
+  registerAgentBehavior(() => DEFAULT_AGENT_BEHAVIOR);
+  registerGradingEnabled(() => true);
+  registerRankedTaskKinds(() => null);
+  registerRouterActive(() => false);
+}
+
+/** Clear the previous file's services before collecting tests. Restore process changes at teardown. */
+export async function rememberProcessState() {
+  if (hasPreviousFile) await resetServerState();
+  hasPreviousFile = true;
   const environment = { ...process.env };
   const directory = process.cwd();
   return () => {
@@ -25,12 +41,5 @@ export function rememberProcessState(): () => void {
     for (const [name, value] of Object.entries(environment)) {
       if (process.env[name] !== value) process.env[name] = value;
     }
-    // What services never take back, as the server keeps them for as long as it runs: the watched
-    // chats, and the agents' instructions.
-    publishAppMonitors([]);
-    registerAgentBehavior(() => DEFAULT_AGENT_BEHAVIOR);
-    registerGradingEnabled(() => true);
-    registerRankedTaskKinds(() => null);
-    registerRouterActive(() => false);
   };
 }

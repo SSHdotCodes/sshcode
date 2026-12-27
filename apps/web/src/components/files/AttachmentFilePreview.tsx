@@ -1,5 +1,6 @@
 import { lazyChunk } from "~/lib/lazyWithPreload";
 import { filePreviewDelimiter } from "@t3tools/shared/delimitedPreview";
+import { frontMatterAsCode } from "@t3tools/shared/markdownFrontMatter";
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
 import { readFilePreviewResponse } from "@t3tools/client-runtime/file-preview";
@@ -256,7 +257,11 @@ export function AttachmentFilePreview(props: {
       />
     ) : kind === "markdown" && rendered ? (
       <ScrollArea ref={keptScrollTop} className="min-h-0 flex-1">
-        <ChatMarkdown text={content.text} cwd={undefined} className="mx-auto max-w-4xl px-6 py-5" />
+        <ChatMarkdown
+          text={frontMatterAsCode(content.text)}
+          cwd={undefined}
+          className="mx-auto max-w-4xl px-6 py-5"
+        />
       </ScrollArea>
     ) : (
       <ReadOnlySourcePreview name={props.name} text={content.text} placeKey={placeKey} />

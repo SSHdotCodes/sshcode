@@ -324,6 +324,10 @@ export interface EventSinkV2Shape {
    */
   readonly writeIfProviderThreadUnchanged: (input: {
     readonly expected: OrchestrationV2ProviderThread;
+    /** On replacement, reject even a byte-identical report since the release snapshot. */
+    readonly unchangedSince?: () =>
+      | { readonly threadId: ThreadId; readonly sequence: number }
+      | undefined;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
   }) => Effect.Effect<
     {
@@ -366,6 +370,7 @@ export interface EventSinkV2Shape {
       readonly messageId: MessageId;
       readonly quietRunIds?: ReadonlyArray<RunId>;
       readonly linkedEditNoteId?: string;
+      readonly steer?: { readonly runId: RunId; readonly steerId: MessageId };
     },
   ) => Effect.Effect<void, EventSinkV2Error>;
   /** Takes an acknowledgement back when the agent never read that prompt: all of it goes again. */
@@ -374,6 +379,7 @@ export interface EventSinkV2Shape {
       readonly messageId: MessageId;
       readonly quietRunIds?: ReadonlyArray<RunId>;
       readonly linkedEditNote?: OrchestrationV2AppThread["linkedEditNote"];
+      readonly settleSteer?: MessageId;
     },
   ) => Effect.Effect<void, EventSinkV2Error>;
   readonly commandThreadLink: (input: ThreadLinkCommand) => Effect.Effect<void, ThreadLinkError>;
@@ -456,6 +462,8 @@ export interface EventSinkV2Shape {
   readonly stream: (input?: {
     readonly threadId?: ThreadId;
     readonly afterSequence?: number;
+    /** End replay here instead of following live events. */
+    readonly throughSequence?: number;
     /** Filter before queuing live events so a busy worker retains only the events it handles. */
     readonly eventType?: OrchestrationV2DomainEvent["type"];
     /** Multi-type filter applied at publish time so workers ignore streaming deltas. */
@@ -2046,12 +2054,26 @@ const layerBase: Layer.Layer<
       });
       const expectedJson = yield* ProjectionStore.encodeProviderThreadPayload(input.expected);
       return yield* writeIfStoredPayloadMatches(
-        sql<{ readonly payload_json: string }>`
-          SELECT payload_json
-          FROM orchestration_v2_projection_provider_threads
-          WHERE provider_thread_id = ${input.expected.id}
-          LIMIT 1
-        `,
+        Effect.suspend(() => {
+          const since = input.unchangedSince?.();
+          return sql<{ readonly payload_json: string }>`
+            SELECT payload_json
+            FROM orchestration_v2_projection_provider_threads
+            WHERE provider_thread_id = ${input.expected.id}
+              ${
+                since === undefined
+                  ? sql``
+                  : sql`AND NOT EXISTS (
+                SELECT 1 FROM orchestration_events INDEXED BY idx_orchestration_events_agent_stream_sequence
+                WHERE application_event_version = 2 AND aggregate_kind = 'thread'
+                  AND stream_id = ${since.threadId} AND sequence > ${since.sequence}
+                  AND event_type = 'provider-thread.updated'
+                  AND json_extract(payload_json, '$.id') = ${input.expected.id}
+              )`
+              }
+            LIMIT 1
+          `;
+        }),
         expectedJson,
         input.events,
       );
@@ -3176,6 +3198,7 @@ const layerBase: Layer.Layer<
           ...(input?.threadId === undefined ? {} : { threadId: input.threadId }),
           ...(input?.eventType === undefined ? {} : { eventType: input.eventType }),
         }).pipe(Stream.filter(matches));
+      if (input?.throughSequence !== undefined) return replay(input.throughSequence);
       return Stream.unwrap(
         Effect.gen(function* () {
           if (
@@ -3375,10 +3398,55 @@ const layerBase: Layer.Layer<
               const { linkedEditNote: _, ...rest } = next;
               next = rest;
             }
+            const acknowledgedReceipts: Array<{
+              readonly linkId: CommandId;
+              readonly key: string;
+            }> = [];
             for (const receipt of input.receipts ?? []) {
               const link = linkById(next, receipt.linkId);
               if (link === undefined || link.awarenessReceipt === receipt.key) continue;
+              acknowledgedReceipts.push(receipt);
               next = withLink(next, { ...link, awarenessReceipt: receipt.key });
+            }
+            // Save the provisional receipt in the same event that takes the note.
+            if (input.steer && next !== thread) {
+              const note = thread.linkedEditNote;
+              const prior = (thread.linkedSteerNotes ?? []).filter(
+                (entry) => entry.steerId !== input.steer!.steerId,
+              );
+              let unread = prior;
+              if (prior.length > 0) {
+                const runIds = [...new Set(prior.map((entry) => entry.runId))];
+                const completed = yield* sql<{
+                  readonly run_id: string | null;
+                  readonly message_id: string | null;
+                }>`
+                  SELECT run_id, json_extract(payload_json, '$.messageId') AS message_id
+                  FROM orchestration_v2_projection_turn_items
+                  WHERE thread_id = ${input.threadId}
+                    AND run_id IN ${sql.in(runIds)}
+                    AND type = 'user_message'
+                    AND status = 'completed'
+                `;
+                const read = new Set(
+                  completed
+                    .filter((row) => row.run_id !== null && row.message_id !== null)
+                    .map((row) => `${row.run_id}\0${row.message_id}`),
+                );
+                unread = prior.filter((entry) => !read.has(`${entry.runId}\0${entry.steerId}`));
+              }
+              // Only completed steers can be discarded. Two pending steers can be read independently.
+              const combined = [
+                ...unread,
+                {
+                  ...input.steer,
+                  receipts: acknowledgedReceipts,
+                  ...(note && note.editId === input.linkedEditNoteId
+                    ? { linkedEditNote: note }
+                    : {}),
+                },
+              ];
+              next = { ...next, linkedSteerNotes: combined };
             }
             const events: OrchestrationV2DomainEvent[] =
               next === thread ? [] : [threadLinkEvent(key, next, occurredAt)];
@@ -3407,10 +3475,16 @@ const layerBase: Layer.Layer<
             // Each attempt can give back the same message's notes, just as it can take them.
             const key = `${input.messageId}:${NodeCrypto.randomUUID()}`;
             let next = thread;
+            if (input.settleSteer !== undefined) {
+              const { linkedSteerNotes = [], ...rest } = thread;
+              const left = linkedSteerNotes.filter((note) => note.steerId !== input.settleSteer);
+              if (left.length === linkedSteerNotes.length) return [];
+              next = left.length ? { ...rest, linkedSteerNotes: left } : rest;
+            }
             // The files changed even if the link ended or another edit arrived meanwhile.
             if (input.linkedEditNote !== undefined) {
-              const note = mergeLinkedEdits(thread.linkedEditNote, input.linkedEditNote);
-              if (note !== thread.linkedEditNote) next = { ...thread, linkedEditNote: note };
+              const note = mergeLinkedEdits(next.linkedEditNote, input.linkedEditNote);
+              if (note !== next.linkedEditNote) next = { ...next, linkedEditNote: note };
             }
             for (const receipt of input.receipts ?? []) {
               const link = linkById(next, receipt.linkId);

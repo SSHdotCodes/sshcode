@@ -44,6 +44,7 @@ import { useEnvironmentDisplayLabel } from "../../state/environment-labels";
 import { usePrivacyMode } from "../../state/use-privacy-mode";
 import { useEnvironmentScope } from "../../state/session";
 import { useWorkspaceState } from "../../state/workspace";
+import { isSecondTap } from "../../lib/secondTap";
 import { OverviewActionCard } from "./OverviewActionCard";
 import { OverviewDigestSection, OverviewStuckChat } from "./OverviewDigestSections";
 import { useOverviewBriefing, useOverviewLook } from "./useOverviewBriefing";
@@ -487,13 +488,27 @@ function OverviewContent({
               className="max-h-32 min-h-11 flex-1 rounded-[22px] py-2.5"
             />
             <View className="pb-1">
-              <ControlPill
-                accessibilityLabel="Send"
-                icon="arrow.up"
-                variant="primary"
-                disabled={draft.trim().length === 0 || draft.length > 4_000 || !canAsk || working}
-                onPress={() => ask(draft)}
-              />
+              {mayOperate && overview.stop ? (
+                <ControlPill
+                  accessibilityLabel="Stop"
+                  icon="stop.fill"
+                  variant="danger"
+                  onPress={() => {
+                    // The second tap of a double tap on Send lands here.
+                    if (!isSecondTap()) void overview.stop?.();
+                  }}
+                />
+              ) : (
+                <ControlPill
+                  accessibilityLabel="Send"
+                  icon="arrow.up"
+                  variant="primary"
+                  disabled={draft.trim().length === 0 || draft.length > 4_000 || !canAsk || working}
+                  onPress={() => {
+                    if (!isSecondTap()) ask(draft);
+                  }}
+                />
+              )}
             </View>
           </View>
         )}

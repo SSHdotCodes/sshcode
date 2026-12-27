@@ -420,6 +420,19 @@ describe("terminalOutputSpans", () => {
     expect(fail?.style?.color).toBe("#ffffff");
   });
 
+  it("dims the text on a coloured background, not the background", () => {
+    const styled = (sequence: string) =>
+      terminalOutputSpans(
+        normalizeTerminalOutput(`\u001b[${sequence}m skip \u001b[0m`).text,
+        TERMINAL_PALETTES.dark,
+      )[0]?.style;
+    const { dimmed, plain } = { dimmed: styled("2;97;44"), plain: styled("97;44") };
+    expect(dimmed?.backgroundColor).toBe(plain?.backgroundColor);
+    expect(dimmed?.opacity).toBeUndefined();
+    expect(dimmed?.color).toMatch(/^rgba\(\d+,\d+,\d+,0\.65\)$/u);
+    expect(styled("2")?.opacity).toBe(0.65);
+  });
+
   it("collapses the rest into plain text past the span limit", () => {
     const text = normalizeTerminalOutput("\u001b[31mx\u001b[32my".repeat(50)).text;
     const spans = terminalOutputSpans(text, TERMINAL_PALETTES.light, 10);

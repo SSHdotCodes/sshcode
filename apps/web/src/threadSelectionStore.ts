@@ -59,7 +59,9 @@ export const useThreadSelectionStore = create<ThreadSelectionStore>((set, get) =
       } else {
         next.add(threadKey);
       }
-      const anchorThreadKey = next.has(threadKey) ? threadKey : state.anchorThreadKey;
+      // A range from the chat just taken out would select it again.
+      const keptAnchor = state.anchorThreadKey === threadKey ? null : state.anchorThreadKey;
+      const anchorThreadKey = next.has(threadKey) ? threadKey : keptAnchor;
       return {
         selectedThreadKeys: next,
         anchorThreadKey,

@@ -122,6 +122,37 @@ it("keeps a failed read distinct from an empty list and can load the ideas again
   expect(container.querySelector("textarea")!.value).toBe("Ship the thing\nwith details");
 });
 
+it("keeps the keyboard on the idea moving to and from Done, or its collapsed heading", async () => {
+  const NotesPage = Route.options.component!;
+  const toggle = () => container.querySelector<HTMLElement>('[role="checkbox"]')!;
+  const move = async (done: boolean) => {
+    const idea = items[0]!;
+    items[0] = { ...idea, done };
+    await act(async () => root.render(<NotesPage />));
+  };
+  const original = items[0]!;
+  try {
+    const field = container.querySelector("textarea")!;
+    const description = button("Start a chat").getAttribute("aria-describedby");
+    expect(document.getElementById(description ?? "")).toBe(field);
+    toggle().focus();
+    await move(true);
+    expect.soft(document.activeElement === button("Done (3)")).toBe(true);
+    await click("Done (3)");
+    toggle().focus();
+    await move(false);
+    expect.soft(document.activeElement === toggle()).toBe(true);
+    toggle().focus();
+    await move(true);
+    expect.soft(document.activeElement === toggle()).toBe(true);
+    button("Clear done").focus();
+    await move(false);
+    expect(document.activeElement === button("Clear done")).toBe(true);
+  } finally {
+    items[0] = original;
+  }
+});
+
 it("deletes an idea only after the question is answered", async () => {
   await click("Delete Ship the thing\nwith details");
   expect(confirm).toHaveBeenLastCalledWith("Delete this idea?\nShip the thing", {
@@ -246,6 +277,60 @@ async function editIdea(text: string) {
   return field;
 }
 
+const canReload = () => window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
+
+it("asks before a reload loses an edit, even off the page while waiting for a save", async () => {
+  let accept!: () => void;
+  mutate.mockReturnValueOnce(
+    new Promise((resolve) => {
+      accept = () => resolve({ _tag: "Success" });
+    }),
+  );
+  expect(canReload()).toBe(true);
+  await editIdea("Order eight spares");
+  expect(canReload()).toBe(false);
+  await editIdea(items[0]!.text);
+  expect(canReload()).toBe(true);
+  await editIdea("Order nine spares");
+  await act(async () => root.render(null));
+  expect(canReload()).toBe(false);
+  await act(async () => accept());
+  expect(canReload()).toBe(true);
+});
+
+it("gives the desktop the pending save on quit without sending the edit twice", async () => {
+  const saves: Promise<unknown>[] = [];
+  const quit = () =>
+    window.dispatchEvent(
+      new CustomEvent("t3code:flush-pending-storage", {
+        detail: { waitUntil: (save: Promise<unknown>) => saves.push(save) },
+      }),
+    );
+  let accept!: () => void;
+  mutate.mockReturnValueOnce(
+    new Promise((resolve) => {
+      accept = () => resolve({ _tag: "Success" });
+    }),
+  );
+  await editIdea("Check the night shift");
+  await act(async () => {
+    quit();
+    quit();
+  });
+  expect(mutate).toHaveBeenCalledTimes(1);
+  expect(saves).toHaveLength(2);
+  const finished = vi.fn();
+  void saves[1]!.then(finished);
+  await Promise.resolve();
+  expect(finished).not.toHaveBeenCalled();
+  await act(async () => {
+    accept();
+    await Promise.all(saves);
+  });
+  expect(finished).toHaveBeenCalledTimes(1);
+  expect(canReload()).toBe(true);
+});
+
 it("keeps a disconnected edit without writing it over a newer idea when leaving", async () => {
   const NotesPage = Route.options.component!;
   const original = items[0]!;
@@ -272,6 +357,49 @@ it("keeps a disconnected edit without writing it over a newer idea when leaving"
     expect(mutate).not.toHaveBeenCalled();
   } finally {
     items[0] = original;
+  }
+});
+
+it("keeps a local edit available to copy when another window deletes the idea", async () => {
+  const NotesPage = Route.options.component!;
+  const original = items[0]!;
+  const edit = "My draft\nwith a second line";
+  const field = await editIdea(edit);
+  items.shift();
+  try {
+    await act(async () => root.render(<NotesPage />));
+    expect(container.querySelector("textarea")?.value).toBe(edit);
+    expect(document.activeElement).toBe(field);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("deleted");
+    await act(async () => root.render(null));
+    expect(canReload()).toBe(false);
+    await act(async () => root.render(<NotesPage />));
+    const returned = container.querySelector("textarea")!;
+    expect(returned.value).toBe(edit);
+    await act(async () => {
+      returned.focus();
+      returned.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(container.querySelector("textarea")).toBeNull();
+    expect(canReload()).toBe(true);
+    expect(mutate).not.toHaveBeenCalled();
+  } finally {
+    items.unshift(original);
+  }
+});
+
+it("does not offer an undone edit as a deleted idea", async () => {
+  const NotesPage = Route.options.component!;
+  const original = items[0]!;
+  await editIdea("Change to undo");
+  await editIdea(original.text);
+  items.shift();
+  try {
+    await act(async () => root.render(<NotesPage />));
+    expect(container.querySelector("textarea")).toBeNull();
+    expect(mutate).not.toHaveBeenCalled();
+  } finally {
+    items.unshift(original);
   }
 });
 

@@ -9,6 +9,99 @@ import { planWorkflowDelegation, precedingResults } from "./delegation.ts";
 import { runFixture, selection } from "./fixtures.ts";
 
 describe("workflow delegation policy", () => {
+  it("does not use another box's brief when the model conflicts with the named sibling", () => {
+    const base = runFixture();
+    const run = {
+      ...base,
+      snapshot: {
+        ...base.snapshot,
+        nodes: base.snapshot.nodes.map((node) =>
+          node.kind === "agent" && node.id === "worker"
+            ? { ...node, label: "West dispatch", model: { ...selection, model: "fast" } }
+            : node.kind === "agent" && node.id === "helper"
+              ? { ...node, label: "West" }
+              : node,
+        ),
+        edges: base.snapshot.edges.map((edge) => ({ ...edge, from: WorkflowNodeId.make("lead") })),
+      },
+    };
+    const plan = (title: string, model?: string) =>
+      planWorkflowDelegation(
+        run,
+        run.leadThreadId,
+        { title, task: "Count boxes", ...(model ? { target: { model } } : {}) },
+        selection,
+      );
+    expect(plan("West dispatch")).toHaveProperty("error");
+    expect(plan("WEST DISPATCH: stock", selection.model)).toHaveProperty("error");
+    expect(plan("West dispatch", "fast")).toMatchObject({ node: { id: "worker" } });
+    expect(plan("West: stock")).toMatchObject({ node: { id: "helper" } });
+    expect(plan("Westward", "fast")).toMatchObject({ node: { id: "worker" } });
+  });
+
+  it("allows prose titles whose first word happens to match a different-model box", () => {
+    const base = runFixture();
+    const run = {
+      ...base,
+      snapshot: {
+        ...base.snapshot,
+        nodes: base.snapshot.nodes.map((node) =>
+          node.kind === "agent" && node.id === "worker"
+            ? { ...node, label: "Review", model: { ...selection, model: "fast" } }
+            : node.kind === "agent" && node.id === "helper"
+              ? { ...node, label: "Implementer" }
+              : node,
+        ),
+        edges: base.snapshot.edges.map((edge) => ({ ...edge, from: WorkflowNodeId.make("lead") })),
+      },
+    };
+    const plan = (title: string, model?: string) =>
+      planWorkflowDelegation(
+        run,
+        run.leadThreadId,
+        { title, task: "Check the parser", ...(model ? { target: { model } } : {}) },
+        selection,
+      );
+    // Prose starting with "Review" is a task description, not addressing the Review box.
+    expect(plan("Review and test the parser", selection.model)).toMatchObject({
+      node: { id: "helper" },
+    });
+    expect(plan("Review, test, and ship", selection.model)).toMatchObject({
+      node: { id: "helper" },
+    });
+    // Explicitly addressing the Review box with the wrong model is still refused.
+    expect(plan("Review", selection.model)).toHaveProperty("error");
+    expect(plan("Review: test the parser", selection.model)).toHaveProperty("error");
+    expect(plan("Review — test the parser", selection.model)).toHaveProperty("error");
+    expect(plan("Review：パーサーを確認", selection.model)).toHaveProperty("error");
+  });
+
+  it("does not misread combining marks or non-English prose as a sibling box label", () => {
+    const base = runFixture();
+    const run = {
+      ...base,
+      snapshot: {
+        ...base.snapshot,
+        nodes: base.snapshot.nodes.map((node) =>
+          node.kind === "agent" && node.id === "worker"
+            ? { ...node, label: "Cafe", model: { ...selection, model: "fast" } }
+            : node.kind === "agent" && node.id === "helper"
+              ? { ...node, label: "Builder" }
+              : node,
+        ),
+        edges: base.snapshot.edges.map((edge) => ({ ...edge, from: WorkflowNodeId.make("lead") })),
+      },
+    };
+    expect(
+      planWorkflowDelegation(
+        run,
+        run.leadThreadId,
+        { title: "Cafe\u0301 menu parser", task: "Parse menu", target: { model: selection.model } },
+        selection,
+      ),
+    ).toMatchObject({ node: { id: "helper" } });
+  });
+
   it("does not invent a workflow level and respects a requested effort without changing drawn options", () => {
     const run = runFixture();
     const input = { task: "Review", title: "Worker", target: { model: selection.model } };

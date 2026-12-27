@@ -25,6 +25,7 @@ interface ThreadFindBarProps {
   readonly onNext: () => void;
   readonly onPrevious: () => void;
   readonly onClose: () => void;
+  readonly onFocusFallback: () => void;
 }
 
 /**
@@ -35,9 +36,19 @@ export const THREAD_FIND_BAR_RESERVED_HEIGHT = 36 + THREAD_DETAILS_CARD_GAP;
 
 export function ThreadFindBar(props: ThreadFindBarProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const returnTarget = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
-    if (!props.open) return;
+    if (!props.open) {
+      returnTarget.current = null;
+      return;
+    }
+    // A second Find selects the query again. Keep the control that opened it.
+    const active = document.activeElement;
+    if (!active?.closest("[data-thread-find-bar]")) {
+      returnTarget.current =
+        active instanceof HTMLElement && active !== document.body ? active : null;
+    }
     inputRef.current?.focus();
     inputRef.current?.select();
   }, [props.focusRequestId, props.open]);
@@ -61,6 +72,14 @@ export function ThreadFindBar(props: ThreadFindBarProps) {
 
   if (!props.open) return null;
 
+  const close = () => {
+    const target = returnTarget.current;
+    props.onClose();
+    target?.focus();
+    // A search can scroll the message that opened it out of the virtual list.
+    if (!target || document.activeElement !== target) props.onFocusFallback();
+  };
+
   const navigationDisabled =
     props.matchCount === 0 || props.status === "loading" || props.counting === true;
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
@@ -82,6 +101,18 @@ export function ThreadFindBar(props: ThreadFindBarProps) {
       <InputGroup
         variant="popover"
         size="lg"
+        onKeyDown={(event) => {
+          if (
+            event.key !== "Escape" ||
+            event.defaultPrevented ||
+            event.nativeEvent.isComposing ||
+            event.keyCode === 229
+          )
+            return;
+          event.preventDefault();
+          event.stopPropagation();
+          close();
+        }}
         onContextMenu={(event) => event.stopPropagation()}
         role="search"
         aria-label="Find in chat"
@@ -137,7 +168,7 @@ export function ThreadFindBar(props: ThreadFindBarProps) {
           >
             <ChevronDownIcon />
           </Button>
-          <Button size="icon-xs" variant="ghost" aria-label="Close find" onClick={props.onClose}>
+          <Button size="icon-xs" variant="ghost" aria-label="Close find" onClick={close}>
             <XIcon />
           </Button>
         </InputGroupAddon>

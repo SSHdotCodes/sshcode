@@ -15,6 +15,7 @@ import * as NodePath from "node:path";
 import { OrchestrationWorkflowFileError } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
+import { withoutClaudeMemoryMarks } from "../provider/replyMarks.ts";
 import { field, text } from "./unknownField.ts";
 import { readContainedWorkflowFile } from "./workflowFileRead.ts";
 
@@ -68,7 +69,8 @@ export function parseWorkflowAgentAnswers(contents: string): ReadonlyArray<strin
     turns.push(body);
   }
 
-  return turns;
+  // The opening fence and a literal example can be in separate records.
+  return turns.map(withoutClaudeMemoryMarks).filter((turn) => turn.length > 0);
 }
 
 export const readWorkflowAgentAnswers = Effect.fn("orchestration.readWorkflowAgentAnswers")(

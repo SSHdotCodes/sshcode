@@ -1,10 +1,12 @@
 import { fileBasename, workspaceRelativeFilePath } from "@t3tools/shared/path";
 import { isWorkspaceBrowserPreviewPath } from "@t3tools/shared/filePreview";
 import {
+  fileLinkRange,
   inlineCodeFilePathCandidate,
   inlineCodePathNamesFromWorkspaceRoot,
   normalizeMarkdownLinkDestination,
   resolveMarkdownFileLinkTarget,
+  safeDecodeURIComponent,
 } from "@t3tools/shared/markdownLinks";
 import { parseFileUrlHref, splitFilePathPosition } from "@t3tools/shared/fileLinks";
 
@@ -19,6 +21,10 @@ export interface MarkdownFileLinkMeta {
   basename: string;
   line?: number;
   column?: number;
+  /** The last line of a range such as `:12-20`. */
+  endLine?: number;
+  /** The heading of a Markdown file that the link names, as in `guide.md#setup`. */
+  heading?: string;
 }
 
 export function shouldOpenMarkdownFileLinkInEditor(
@@ -67,8 +73,12 @@ export function resolveMarkdownFileLinkMeta(
   baseDir: string | undefined = cwd,
 ): MarkdownFileLinkMeta | null {
   const targetPath = resolveMarkdownFileLinkTarget(href, cwd, baseDir);
-  if (!targetPath) return null;
-  return buildFileLinkMetaFromTarget(targetPath, cwd);
+  if (!href || !targetPath) return null;
+  const meta = { ...buildFileLinkMetaFromTarget(targetPath, cwd), ...fileLinkRange(href) };
+  const heading = /\.mdx?#(.+)$/i.exec(normalizeMarkdownLinkDestination(href))?.[1];
+  return heading === undefined || meta.line !== undefined
+    ? meta
+    : { ...meta, heading: safeDecodeURIComponent(heading) };
 }
 
 function buildFileLinkMetaFromTarget(targetPath: string, cwd?: string): MarkdownFileLinkMeta {

@@ -9,7 +9,7 @@ extensions, skills, context files, and native session history.
    22.19 or newer; its platform installers can install Node if needed. SSHCode supports Pi
    0.80.5 or newer.
 2. Run `pi` in a terminal, then `/login` to connect your model provider or configure its API key.
-3. Open SSHCode Settings, enable Pi, and refresh the provider.
+3. Open **Settings → Providers**, enable **Pi** and choose **Refresh provider status**.
 
 For an npm installation, use:
 
@@ -17,11 +17,11 @@ For an npm installation, use:
 npm install -g --ignore-scripts @earendil-works/pi-coding-agent
 ```
 
-If `pi` is not on the server's `PATH`, set Pi's binary path to the executable. Provider environment
+If `pi` is not on the server's `PATH`, set **Binary path** to the executable. Provider environment
 variables and launch arguments are also available for installations that need a custom agent
 directory, endpoint, or model configuration. `--provider` must be paired with `--model`. SSHCode
-rejects launch arguments that change Pi's execution mode or select a session because SSHCode owns those
-parts of the process lifecycle.
+rejects launch arguments that change Pi's execution mode or select a session because SSHCode
+manages sessions.
 
 On a remote or headless server, connect to that machine over SSH and run `pi`, then `/login`.
 Open the authorization URL on your own computer. If the callback cannot reach the server,
@@ -61,7 +61,7 @@ SSHCode applies the composer permission mode through Pi's blocking tool hook:
 - **Full access** allows tools without SSHCode approval prompts.
 
 The **Auto** option is not shown for Pi because Pi does not expose an AI approval reviewer.
-Threads that already stored Auto before Pi support was added behave and display as Supervised.
+A chat saved with **Auto** uses **Supervised**.
 
 Changing the mode restarts the Pi provider session and resumes the same native conversation. The
 policy covers Pi tool calls; it is not an operating-system sandbox, and code that a trusted Pi

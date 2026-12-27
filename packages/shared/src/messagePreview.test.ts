@@ -51,8 +51,29 @@ describe("messagePreviewLine", () => {
     ).toBe("Summary. Machine · Chats Mac · 12");
   });
 
+  it("reads escaped marks and hidden comments as the chat shows them", () => {
+    expect(messagePreviewLine("The plan costs \\$20 (up from \\$15), 92\\% \\& rising.")).toBe(
+      "The plan costs $20 (up from $15), 92% & rising.",
+    );
+    expect(messagePreviewLine("<!-- status:\nok -->\nAll <!-- x -->checks passed.")).toBe(
+      "All checks passed.",
+    );
+    expect(messagePreviewLine(`Done. <!-- ${"notes ".repeat(100)} -->`)).toBe("Done.");
+    expect(messagePreviewLine("Escape `\\$HOME`, `__init__.py` and `<!-- x -->`.")).toBe(
+      "Escape \\$HOME, __init__.py and <!-- x -->.",
+    );
+  });
+
   it("keeps identifiers with single underscores and stars intact", () => {
     expect(messagePreviewLine("Renamed my_var and 2 * 3.")).toBe("Renamed my_var and 2 * 3.");
+  });
+
+  it("keeps Windows path separators before punctuation beside escaped prices", () => {
+    const path = String.raw`C:\_work\.config\_build\notes.txt`;
+    expect(messagePreviewLine(`Saved (${path}) for \\$20.`)).toBe(`Saved (${path}) for $20.`);
+    expect(messagePreviewLine(String.raw`See C:/work\.env and Note:\*done\*.`)).toBe(
+      String.raw`See C:/work\.env and Note:*done*.`,
+    );
   });
 
   it("reads slanted words without their marks", () => {

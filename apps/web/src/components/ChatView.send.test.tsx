@@ -1,7 +1,12 @@
 // @vitest-environment jsdom
 import { RegistryContext } from "@effect/atom-react";
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
+  scopedThreadKey,
+  scopeProjectRef,
+  scopeThreadRef,
+} from "@t3tools/client-runtime/environment";
+import {
+  CommandId,
   MessageId,
   RunId,
   RuntimeRequestId,
@@ -20,9 +25,10 @@ import { act, type ReactNode, type RefObject, useImperativeHandle } from "react"
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
-import { discardDeliveredSentDraft, useComposerDraftStore } from "../composerDraftStore";
+import { discardDeliveredSentDraft, DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { usePendingUserInputDraftStore } from "../pendingUserInputDraftStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { environmentServerConfigsAtom, serverEnvironment } from "../state/server";
 import { threadEnvironment } from "../state/threads";
 import { makeThreadFixture, makeThreadProjectionFixture } from "../test-fixtures";
 import { answeredRequestsAtom } from "./chat/answeredRequests";
@@ -98,8 +104,10 @@ const state = vi.hoisted(() => ({
 
 vi.mock("../state/entities", async (load) => ({
   ...(await load<typeof import("../state/entities")>()),
-  useThreadBootstrap: (ref: ScopedThreadRef) => bootstraps.get(ref.threadId),
-  useThreadProjection: (ref: ScopedThreadRef) => details.get(ref.threadId),
+  useThreadBootstrap: (ref: ScopedThreadRef) =>
+    bootstraps.get(ref.threadId) ?? { shell: null, detailRef: null },
+  useThreadProjection: (ref: ScopedThreadRef | null) =>
+    ref ? details.get(ref.threadId) : undefined,
   useThreadStatus: () => "live",
   useProject: () => project,
 }));
@@ -125,6 +133,7 @@ vi.mock("../hooks/useSettings", async (load) => ({
 }));
 const environments = {
   isReady: true,
+  presentationById: new Map(),
   environments: [
     {
       environmentId: first!.environmentId,
@@ -144,10 +153,13 @@ vi.mock("../state/use-atom-command", async (load) => {
     ...actual,
     useAtomCommand: ((command, options) => {
       const run = actual.useAtomCommand(command, options);
-      if (
-        (command as unknown) === threadEnvironment.editQueuedRun ||
-        (command as unknown) === threadEnvironment.dismissUserInput
-      )
+      if ((command as unknown) === threadEnvironment.editQueuedRun) {
+        return ({ input }: { input: unknown }) => {
+          state.sent.push(input);
+          return new Promise(() => {});
+        };
+      }
+      if ((command as unknown) === threadEnvironment.dismissUserInput)
         return () => new Promise(() => {});
       return run;
     }) as typeof actual.useAtomCommand,
@@ -157,7 +169,11 @@ vi.mock("../state/use-orchestration-command", async (load) => ({
   ...(await load<typeof import("../state/use-orchestration-command")>()),
   useOrchestrationCommand: () => async (command: { readonly input: unknown }) => {
     state.sent.push(command.input);
-    if (state.answer && "message" in (command.input as object)) return state.answer;
+    if (
+      state.answer &&
+      ("message" in (command.input as object) || "projectId" in (command.input as object))
+    )
+      return state.answer;
     return AsyncResult.success({ sequence: 1 });
   },
 }));
@@ -281,6 +297,20 @@ function view() {
     unmount: () => act(async () => root.unmount()),
   };
 }
+
+it.each([false, true])(
+  "sends code with its indentation, without the blank line after it (plan %s)",
+  async (plan) => {
+    const { open, press, unmount } = view();
+    state.plan = plan;
+    const text = "    if ready:\n        return result";
+    useComposerDraftStore.getState().setPrompt(first!, `\n${text}\n\n`);
+    await open(first!);
+    await press();
+    await unmount();
+    expect(state.sent.at(-1)).toMatchObject({ threadId: "first", message: { text } });
+  },
+);
 
 const failures = {
   refused: Cause.fail(new Error("Not allowed.")),
@@ -471,6 +501,17 @@ it("does not answer a question with the queued message that is being edited", as
   await unmount();
 });
 
+it("keeps empty cells on the edges of a spreadsheet in a queued edit", async () => {
+  const { open, press, unmount } = view();
+  await editQueuedMessage(open);
+  const text = "\tNorth\tSouth\nUnits\t13\t";
+  const target = state.composer!.composerDraftTarget;
+  await act(async () => useComposerDraftStore.getState().setPrompt(target, text));
+  await press();
+  await unmount();
+  expect(state.sent).toMatchObject([{ text }]);
+});
+
 it("does not lock the message box of another chat while an edit is being saved", async () => {
   const { open, press, isLocked, unmount } = view();
   await editQueuedMessage(open);
@@ -611,4 +652,74 @@ it("does not double a typed answer when a code comment was added and an option i
   });
   expect(store.getComposerDraft(other!)?.prompt.match(/Only today/g)).toHaveLength(1);
   await unmount();
+});
+
+it("reuses the draft thread creation commandId when reopening Schedule after a lost reply", async () => {
+  Object.defineProperty(document, "fonts", {
+    configurable: true,
+    value: { addEventListener() {}, removeEventListener() {} },
+  });
+  const getAtom = appAtomRegistry.get.bind(appAtomRegistry);
+  const configs = new Map([
+    [first!.environmentId, { scheduledMessages: true, environment: { capabilities: {} } }],
+  ]);
+  const schedulePermissionAtom = serverEnvironment.upsertScheduledTask.permissionAtom(
+    first!.environmentId,
+  );
+  const configSpy = vi
+    .spyOn(appAtomRegistry, "get")
+    .mockImplementation(((atom: unknown) =>
+      atom === environmentServerConfigsAtom
+        ? configs
+        : atom === schedulePermissionAtom
+          ? true
+          : getAtom(atom as never)) as typeof appAtomRegistry.get);
+  const draftId = DraftId.make("draft-schedule-retry");
+  const draftThreadId = ThreadId.make("thread-draft-schedule-retry");
+  const store = useComposerDraftStore.getState();
+  store.setProjectDraftThreadId(scopeProjectRef(first!.environmentId, project.id), draftId, {
+    threadId: draftThreadId,
+  });
+  store.setPrompt(draftId, "Check nightly logs");
+  state.answer = Promise.resolve(AsyncResult.failure(Cause.fail(new Error("Connection dropped"))));
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        <RegistryContext.Provider value={appAtomRegistry}>
+          <RouterContextProvider router={router}>
+            <ChatView
+              routeKind="draft"
+              environmentId={first!.environmentId}
+              threadId={draftThreadId}
+              draftId={draftId}
+            />
+          </RouterContextProvider>
+        </RegistryContext.Provider>,
+      ),
+    );
+    await expect(
+      state.composer!.onScheduleMessage(
+        "2027-01-08T14:00:00.000Z",
+        CommandId.make("dialog-open-1"),
+      ),
+    ).rejects.toThrow("Connection dropped");
+    await expect(
+      state.composer!.onScheduleMessage(
+        "2027-01-08T15:00:00.000Z",
+        CommandId.make("dialog-open-2"),
+      ),
+    ).rejects.toThrow("Connection dropped");
+    const createCommandIds = state.sent
+      .filter((input): input is { threadId: string; commandId: string } => {
+        return typeof input === "object" && input !== null && "projectId" in input;
+      })
+      .map((input) => input.commandId);
+    expect(createCommandIds).toHaveLength(2);
+    expect(createCommandIds[0]).toBe(createCommandIds[1]);
+  } finally {
+    configSpy.mockRestore();
+    await act(async () => root.unmount());
+  }
 });

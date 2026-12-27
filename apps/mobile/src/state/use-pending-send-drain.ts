@@ -10,11 +10,11 @@ import {
   pendingSends,
 } from "./pending-sends";
 import {
-  isClosedRuntimeRequestError,
   isClosedRuntimeRequestMessage,
   pendingSendKey,
   pendingThreadKey,
 } from "./pending-send-model";
+import { notifyClosedRequest } from "./closed-request-notice";
 import { appAtomRegistry } from "./atom-registry";
 import { readEnvironmentScope, useEnvironmentsWithScope } from "./session";
 import { serverEnvironment } from "./server";
@@ -133,7 +133,7 @@ export function usePendingSendDrain(): void {
             ) {
               throw error;
             }
-            if (send.kind === "user-input" && isClosedRuntimeRequestError(error)) {
+            if (send.kind === "user-input" && notifyClosedRequest(result)) {
               pendingSends.acknowledge(send);
               await pendingSends.remove(send);
               retries.clear(send.id);

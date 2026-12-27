@@ -36,6 +36,7 @@ export const ComposerAddMenu = memo(function ComposerAddMenu(props: {
   comparisonEnabled: boolean;
   comparisonDisabled: boolean;
   onAttachFiles: () => void;
+  onRemoveAttachments?: () => void;
   /** Opens the dialog to save an API key and insert its {{NAME}} placeholder. */
   onAddSecret?: () => void;
   /** Opens the list of prompts already sent in this chat. Absent while there are none. */
@@ -93,6 +94,12 @@ export const ComposerAddMenu = memo(function ComposerAddMenu(props: {
           <MenuItem onClick={props.onAttachFiles}>
             <PaperclipIcon />
             Attach files
+          </MenuItem>
+        ) : null}
+        {props.onRemoveAttachments ? (
+          <MenuItem onClick={props.onRemoveAttachments}>
+            <XIcon />
+            Remove all attachments
           </MenuItem>
         ) : null}
         {props.onAddSecret ? (

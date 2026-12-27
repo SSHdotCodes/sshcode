@@ -3,13 +3,14 @@ import { useEffect, useLayoutEffect, useRef } from "react";
 import { observeResize } from "../../lib/observeResize";
 import { cn } from "../../lib/utils";
 import {
-  areaCells,
+  barLayout,
+  blockLevel,
+  blockRows,
   MOSAIC_CELL,
   MOSAIC_STEPS,
   mosaicGapPixels,
   mosaicShade,
   USAGE_MOSAIC_LEVELS,
-  type AreaCells,
 } from "./usageDither.logic";
 
 const REVEAL_MS = 900;
@@ -126,6 +127,7 @@ export function UsageDither({
     let resolvedColor: { raw: string; theme: number; rgb: Rgb } | null = null;
 
     const draw = (now: number) => {
+      state.frame = 0;
       const field = fieldRef.current;
       const width = canvas.clientWidth;
       const height = canvas.clientHeight;
@@ -148,7 +150,7 @@ export function UsageDither({
         image = cellContext.createImageData(columns, rows);
       }
 
-      const reveal = still ? 1 : Math.min(1, (now - state.revealStart) / REVEAL_MS);
+      const reveal = still ? 1 : Math.min(1, Math.max(0, (now - state.revealStart) / REVEAL_MS));
       const eased = 1 - (1 - reveal) ** 3;
       const wave = state.pulsing && !still ? ((now - state.pulseStart) % PULSE_MS) / PULSE_MS : -1;
 
@@ -281,9 +283,9 @@ export function UsageDither({
   );
 }
 
-export interface UsageDitherArea {
-  /** SVG path in the view box, closed along the baseline. */
-  readonly path: string;
+export interface UsageBarSeries {
+  /** Its share of the plot's height in each period. */
+  readonly shares: readonly number[];
   /** Any CSS colour, variables included. */
   readonly color: string;
   /** Drawn faint, for a series still loading. */
@@ -291,31 +293,25 @@ export interface UsageDitherArea {
 }
 
 /**
- * Chart areas drawn as dithered tile-mosaic cells, one colour per series: a bright band
- * of tiles along each area's top edge, thinning and fraying toward the baseline. Areas are
- * listed back to front; one in front hides the fill behind it but not the edge of the one
- * behind, so every series' shape stays readable.
+ * One bar of mosaic tiles per period, split into a block per series, the first one at the
+ * baseline. Smooth stacked areas read as competing lines: the one on top looked the largest.
  */
-export function UsageDitherAreas({
+export function UsageDitherBars({
   className,
-  areas,
-  viewWidth,
-  viewHeight,
+  series,
   cell = MOSAIC_CELL,
   revealKey,
 }: {
   readonly className?: string;
-  readonly areas: ReadonlyArray<UsageDitherArea>;
-  readonly viewWidth: number;
-  readonly viewHeight: number;
+  readonly series: ReadonlyArray<UsageBarSeries>;
   /** CSS pixels from one mosaic tile to the next. */
   readonly cell?: number;
-  /** The areas dissolve in again whenever this changes. */
+  /** The bars dissolve in again whenever this changes. */
   readonly revealKey?: string | number;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const fieldRef = useRef({ areas, viewWidth, viewHeight, cell });
-  const stateRef = useRef({ revealStart: 0, frame: 0, theme: 0 });
+  const fieldRef = useRef({ series, cell });
+  const stateRef = useRef({ revealStart: 0, frame: 0 });
   const drawRef = useRef<(now: number) => void>(() => {});
 
   useLayoutEffect(() => {
@@ -326,128 +322,93 @@ export function UsageDitherAreas({
     const state = stateRef.current;
     const still = prefersReducedMotion();
     const cells = document.createElement("canvas");
-    const probe = document.createElement("canvas");
-    let image: ImageData | null = null;
-    // Rebuilt only when the areas or the grid change; animation frames reuse it.
-    let layout: {
-      areas: ReadonlyArray<UsageDitherArea>;
-      columns: number;
-      rows: number;
-      split: AreaCells[];
-    } | null = null;
-    let colors: { areas: ReadonlyArray<UsageDitherArea>; theme: number; values: Rgb[] } | null =
-      null;
+    // Resolving a colour costs a style pass; the frames of one reveal share theirs.
+    let colors: { series: ReadonlyArray<UsageBarSeries>; values: Rgb[] } | null = null;
 
     const draw = (now: number) => {
+      state.frame = 0;
       const field = fieldRef.current;
-      const width = canvas.clientWidth;
-      const height = canvas.clientHeight;
-      if (width === 0 || height === 0) return;
       const ratio = window.devicePixelRatio || 1;
-      const canvasWidth = Math.round(width * ratio);
-      const canvasHeight = Math.round(height * ratio);
-      if (canvas.width !== canvasWidth || canvas.height !== canvasHeight) {
-        canvas.width = canvasWidth;
-        canvas.height = canvasHeight;
+      const width = Math.round(canvas.clientWidth * ratio);
+      const height = Math.round(canvas.clientHeight * ratio);
+      if (width === 0 || height === 0) return;
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
       }
-      const columns = Math.max(1, Math.ceil(width / field.cell));
-      const rows = Math.max(1, Math.ceil(height / field.cell));
-      if (
-        layout === null ||
-        layout.areas !== field.areas ||
-        layout.columns !== columns ||
-        layout.rows !== rows
-      ) {
-        // One filled path per area at grid size: a tile is inside where its centre is covered.
-        probe.width = columns;
-        probe.height = rows;
-        const probeContext = probe.getContext("2d", { willReadFrequently: true });
-        if (probeContext === null) return;
-        // The view box is stretched over the canvas, and a tile is `cell` CSS pixels.
-        const toGrid = new DOMMatrix().scale(
-          width / (field.viewWidth * field.cell),
-          height / (field.viewHeight * field.cell),
-        );
-        const inside = field.areas.map((area) => {
-          probeContext.clearRect(0, 0, columns, rows);
-          const path = new Path2D();
-          path.addPath(new Path2D(area.path), toGrid);
-          // oxlint-disable-next-line unicorn/no-array-fill-with-reference-type -- A canvas fill, not Array#fill.
-          probeContext.fill(path);
-          const alpha = probeContext.getImageData(0, 0, columns, rows).data;
-          const mask = new Uint8Array(columns * rows);
-          for (let index = 0; index < mask.length; index++)
-            mask[index] = alpha[index * 4 + 3]! >= 128 ? 1 : 0;
-          return mask;
-        });
-        layout = { areas: field.areas, columns, rows, split: areaCells(inside, columns, rows) };
-      }
-      if (colors === null || colors.areas !== field.areas || colors.theme !== state.theme) {
-        colors = {
-          areas: field.areas,
-          theme: state.theme,
-          values: field.areas.map((area) => rgbOf(area.color, canvas)),
-        };
-      }
-
-      const reveal = still ? 1 : Math.min(1, (now - state.revealStart) / REVEAL_MS);
-      const eased = 1 - (1 - reveal) ** 3;
+      context.setTransform(1, 0, 0, 1, 0, 0);
+      context.clearRect(0, 0, width, height);
+      const periods = field.series[0]?.shares.length ?? 0;
       const cellContext = cells.getContext("2d");
-      if (cellContext === null) return;
-      if (image === null || cells.width !== columns || cells.height !== rows) {
+      if (periods === 0 || cellContext === null) return;
+
+      const { pitch, tiles, lefts } = barLayout(periods, width, field.cell * ratio);
+      const rows = Math.max(1, Math.floor(height / pitch));
+      const columns = periods * tiles;
+      const reveal = still ? 1 : Math.min(1, Math.max(0, (now - state.revealStart) / REVEAL_MS));
+      const eased = 1 - (1 - reveal) ** 3;
+      if (cells.width !== columns || cells.height !== rows) {
         cells.width = columns;
         cells.height = rows;
-        image = cellContext.createImageData(columns, rows);
       }
-      const pixels = image.data;
-      pixels.fill(0);
-      const paint = (pass: "fill" | "band") => {
-        layout!.split.forEach((split, index) => {
-          const [r, g, b] = colors!.values[index]!;
-          const fade = field.areas[index]?.faded ? 0.4 : 1;
-          const list = pass === "fill" ? split.fill : split.band;
-          for (let item = 0; item < list.length; item++) {
-            const at = list[item]!;
-            const column = at % columns;
-            const row = (at - column) / columns;
-            const level = (pass === "fill" ? split.fillLevel[item]! : 1) * eased;
-            const shade = mosaicShade(level, column, row, USAGE_MOSAIC_LEVELS);
-            if (shade === 0) continue;
-            const offset = at * 4;
-            pixels[offset] = r;
-            pixels[offset + 1] = g;
-            pixels[offset + 2] = b;
-            pixels[offset + 3] = Math.round((shade / MOSAIC_TOP) * fade * 255);
+      const image = cellContext.createImageData(columns, rows);
+      if (colors?.series !== field.series)
+        colors = {
+          series: field.series,
+          values: field.series.map((entry) => rgbOf(entry.color, canvas)),
+        };
+      const { values } = colors;
+      for (let period = 0; period < periods; period++) {
+        const blocks = blockRows(
+          field.series.map((entry) => entry.shares[period] ?? 0),
+          rows,
+        );
+        blocks.forEach(({ from, to }, index) => {
+          const [r, g, b] = values[index]!;
+          const fade = field.series[index]!.faded ? 0.4 : 1;
+          for (let row = from; row < to; row++) {
+            const level = blockLevel(to - 1 - row, to - from) * eased;
+            for (let tile = 0; tile < tiles; tile++) {
+              const column = period * tiles + tile;
+              const shade = mosaicShade(level, column, row, USAGE_MOSAIC_LEVELS);
+              if (shade === 0) continue;
+              const offset = ((rows - 1 - row) * columns + column) * 4;
+              image.data[offset] = r;
+              image.data[offset + 1] = g;
+              image.data[offset + 2] = b;
+              image.data[offset + 3] = Math.round((shade / MOSAIC_TOP) * fade * 255);
+            }
           }
         });
-      };
-      // Fills first, then every edge, so no series hides another's outline.
-      paint("fill");
-      paint("band");
+      }
       cellContext.putImageData(image, 0, 0);
 
-      context.setTransform(1, 0, 0, 1, 0, 0);
-      context.clearRect(0, 0, canvas.width, canvas.height);
       context.imageSmoothingEnabled = false;
-      const pitch = Math.max(2, Math.round(field.cell * ratio));
-      const gap = mosaicGapPixels(ratio);
-      context.drawImage(cells, 0, 0, columns * pitch, rows * pitch);
-      context.globalCompositeOperation = "destination-out";
-      context.fillStyle = gapPattern(context, pitch, gap);
-      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.fillStyle = gapPattern(context, pitch, Math.min(mosaicGapPixels(ratio), pitch - 1));
+      const barWidth = tiles * pitch;
+      const barHeight = rows * pitch;
+      lefts.forEach((left, period) => {
+        // Every bar carries its own tiles, whose lowest row stands on the baseline.
+        context.setTransform(1, 0, 0, 1, left, height - barHeight);
+        context.globalCompositeOperation = "source-over";
+        context.drawImage(cells, period * tiles, 0, tiles, rows, 0, 0, barWidth, barHeight);
+        context.globalCompositeOperation = "destination-out";
+        context.fillRect(0, 0, barWidth, barHeight);
+      });
       context.globalCompositeOperation = "source-over";
-      state.frame = !still && reveal < 1 ? requestAnimationFrame(draw) : 0;
+      if (reveal < 1) state.frame = requestAnimationFrame(draw);
     };
     drawRef.current = (now) => {
       if (state.frame === 0) draw(now);
     };
-    const stopResize = observeResize(canvas, () => drawRef.current(performance.now()));
+    const redraw = () => drawRef.current(performance.now());
+    const stopResize = observeResize(canvas, redraw);
     const themeObserver =
       typeof MutationObserver === "undefined"
         ? null
         : new MutationObserver(() => {
-            state.theme += 1;
-            drawRef.current(performance.now());
+            colors = null;
+            redraw();
           });
     themeObserver?.observe(document.documentElement, {
       attributes: true,
@@ -462,13 +423,11 @@ export function UsageDitherAreas({
       canvas.height = 0;
       cells.width = 0;
       cells.height = 0;
-      probe.width = 0;
-      probe.height = 0;
     };
   }, []);
 
   useLayoutEffect(() => {
-    fieldRef.current = { areas, viewWidth, viewHeight, cell };
+    fieldRef.current = { series, cell };
   });
 
   const revealToken = String(revealKey ?? "");

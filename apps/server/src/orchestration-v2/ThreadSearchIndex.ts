@@ -89,19 +89,29 @@ function scheduleVectorRelease() {
 // Activity and search context are projections. Keep them in memory so old
 // disposable indexes can be reused without a schema change.
 const threadMetadata = new Map();
-// How many messages each chat has here, counted by the first search and kept up to date after it.
+// The thread index gives a cheap upper bound. Only check row headers in a matching
+// chat large enough for its title or withdrawn messages to affect the ranking.
 let messageCounts = null;
-function countOf(threadId) {
+function hasMessages(threadId, minimum) {
   if (messageCounts === null) {
     messageCounts = new Map();
     for (const {threadId, count} of db.prepare('SELECT threadId, count(*) AS count FROM documents GROUP BY threadId').iterate()) {
-      messageCounts.set(threadId, count);
+      messageCounts.set(threadId, {count, exact: false});
     }
   }
-  return messageCounts.get(threadId) ?? 0;
+  const entry = messageCounts.get(threadId);
+  if (!entry || entry.count < minimum) return false;
+  if (!entry.exact) {
+    entry.count = db.prepare('SELECT count(*) AS count FROM documents WHERE threadId=? AND createdAt IS NOT NULL AND octet_length(text)>0').get(threadId).count;
+    entry.exact = true;
+  }
+  return entry.count >= minimum;
 }
 function counted(threadId, change) {
-  messageCounts?.set(threadId, (messageCounts.get(threadId) ?? 0) + change);
+  if (!messageCounts || !change) return;
+  const entry = messageCounts.get(threadId);
+  if (entry) entry.count += change;
+  else messageCounts.set(threadId, {count: change, exact: true});
 }
 function close() {
   lastKeywordPage = undefined;
@@ -220,7 +230,7 @@ async function loadVectors(dimensions) {
     if (vectors === mine) vectors = null;
   }
 }
-function transaction(f) { db.exec('BEGIN'); try { const result = f(); db.exec('COMMIT'); return result; } catch(e) { try { db.exec('ROLLBACK'); } catch {} throw e; } }
+function transaction(f) { db.exec('BEGIN'); try { const result = f(); db.exec('COMMIT'); return result; } catch(e) { messageCounts = null; try { db.exec('ROLLBACK'); } catch {} throw e; } }
 function fold(text) {
   return text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
 }
@@ -358,8 +368,7 @@ function neededWords(words) {
 // A large chat touches on everything once: in at most one of fifty of its messages, a word says
 // nothing about it.
 function isPassing(threadId, hits) {
-  const count = countOf(threadId);
-  return count >= 100 && hits * 50 < count;
+  return hasMessages(threadId, Math.max(100, hits * 50 + 1));
 }
 function quote(text) { return '"' + text.replaceAll('"', '""') + '"'; }
 function markMessageHit(row, candidates, priority, titleStrengths) {
@@ -562,7 +571,7 @@ function appendMostWords(query, candidates, cancel) {
   const thread = db.prepare('SELECT projectId, title, archived FROM threads WHERE threadId=?');
   const document = db.prepare('SELECT messageId FROM documents WHERE rowid=?');
   for (const [threadId, {count, rowid}] of found) {
-    if (count * 3 < words.length * 2 || candidates.has(threadId) || countOf(threadId) >= 100) continue;
+    if (count * 3 < words.length * 2 || candidates.has(threadId) || hasMessages(threadId, 100)) continue;
     const row = thread.get(threadId);
     if (!row) continue;
     candidates.set(threadId, {
@@ -695,40 +704,48 @@ function keyword({query, limit, cursor, projectId, allowedThreadIds, day}, cance
 // from the newest message back and says so (complete: false) when its time is up.
 function said({query, limit, projectId, threadIds, budgetMs}, cancel) {
   const end = performance.now() + budgetMs;
+  const batch = 256;
+  const allowed = threadIds && new Set(threadIds);
+  const wanted = projectId === undefined
+    ? allowed
+    : new Set(db.prepare('SELECT threadId FROM threads WHERE projectId=?').all(projectId)
+        .map(row => row.threadId).filter(threadId => !allowed || allowed.has(threadId)));
+  if (wanted?.size === 0) return {matches: []};
   const titleStrengths = new Map();
   const candidates = namedCandidates(query, cancel, titleStrengths);
+  if (wanted) for (const threadId of candidates.keys()) if (!wanted.has(threadId)) candidates.delete(threadId);
   const own = db.prepare('SELECT rowid FROM documents WHERE threadId=?');
-  const rowsOf = threadIds => {
-    const rows = new Set();
-    for (const threadId of threadIds) for (const {rowid} of own.iterate(threadId)) rows.add(rowid);
-    return rows;
-  };
-  // The rows of the chats asked for, or undefined for every chat.
-  let asked;
-  if (projectId !== undefined || threadIds) {
-    const allowed = threadIds && new Set(threadIds);
-    const wanted = projectId === undefined
-      ? allowed
-      : new Set(db.prepare('SELECT threadId FROM threads WHERE projectId=?').all(projectId)
-          .map(row => row.threadId).filter(threadId => !allowed || allowed.has(threadId)));
-    for (const threadId of candidates.keys()) if (!wanted.has(threadId)) candidates.delete(threadId);
-    asked = rowsOf(wanted);
-  }
+  own.setReturnArrays(true);
   const document = db.prepare('SELECT threadId, messageId, rowid FROM documents WHERE rowid=? AND createdAt IS NOT NULL');
+  // A rare word needs only its hits. For broad searches, preselect the rowids once so the
+  // rest of the scan can skip unrelated chats without reading each matching document.
+  const documentsIn = ids => {
+    let rows;
+    return (rowid, read) => {
+      if (!rows && read === batch) {
+        rows = new Set();
+        for (const id of ids.keys()) for (const [key] of own.iterate(id)) rows.add(key);
+      }
+      if (rows && !rows.has(rowid)) return;
+      const row = document.get(rowid);
+      if (row && ids.has(row.threadId)) return row;
+    };
+  };
+  const asked = wanted && documentsIn(wanted);
   let complete = true;
   // Until visit says it has enough.
-  const newestFirst = (table, expression, rows, until, visit) => {
-    const hits = db.prepare(rows
+  const newestFirst = (table, expression, lookup, until, visit) => {
+    const hits = db.prepare(lookup
       ? 'SELECT rowid FROM ' + table + ' WHERE ' + table + ' MATCH ? ORDER BY rowid DESC'
       : 'SELECT d.threadId, d.messageId, d.rowid FROM ' + table + ' JOIN documents d ON d.rowid = ' + table +
         '.rowid WHERE ' + table + ' MATCH ? AND d.createdAt IS NOT NULL ORDER BY ' + table + '.rowid DESC');
     let read = 0;
     for (const hit of hits.iterate('text : (' + expression + ')')) {
-      if (++read % 256 === 0 && (performance.now() > until || (cancel && Atomics.load(cancel, 0)))) {
+      if (++read % batch === 0 && (performance.now() > until || (cancel && Atomics.load(cancel, 0)))) {
         complete = false;
         return;
       }
-      const row = rows ? (rows.has(hit.rowid) ? document.get(hit.rowid) : undefined) : hit;
+      const row = lookup ? lookup(hit.rowid, read) : hit;
       if (row && !row.messageId.startsWith(boardNotePrefix) && visit(row)) return;
     }
   };
@@ -746,7 +763,7 @@ function said({query, limit, projectId, threadIds, budgetMs}, cancel) {
     let matching;
     for (const {word} of rarestFirst) {
       const next = new Map();
-      const near = matching?.size <= 200 ? rowsOf(matching.keys()) : asked;
+      const near = matching?.size <= 200 ? documentsIn(matching) : asked;
       newestFirst('words', word, near, end, row => {
         if (!next.has(row.threadId) && (!matching || matching.has(row.threadId)))
           next.set(row.threadId, matching?.get(row.threadId) ?? row);
@@ -782,7 +799,7 @@ async function semantic({vector, limit, projectId, allowedThreadIds}, cancel) {
   const {dimensions, count, blocks, scales, rowids} = vectors;
   const wanted = new Int8Array(dimensions);
   const wantedScale = shrink(vector, wanted, 0);
-  let evaluated = 0, sum = 0, squares = 0;
+  let evaluated = 0, sum = 0, squares = 0, first, varied = false;
   for (let slot = 0; slot < count; slot++) {
     if (slot % 1024 === 0 && cancel && Atomics.load(cancel, 0)) return [];
     if (allowedRowids !== null && !allowedRowids.has(rowids[slot])) continue;
@@ -791,6 +808,8 @@ async function semantic({vector, limit, projectId, allowedThreadIds}, cancel) {
     let total = 0;
     for (let i = 0; i < dimensions; i++) total += wanted[i] * block[at + i];
     const score = total * scales[slot] * wantedScale;
+    if (!evaluated) first = score;
+    else if (score !== first) varied = true;
     evaluated++; sum += score; squares += score*score;
     if (score >= 0.69) scored.push({rowid: rowids[slot], score});
   }
@@ -799,8 +818,11 @@ async function semantic({vector, limit, projectId, allowedThreadIds}, cancel) {
   // the best of as many random pieces would. A small index has no baseline to stand out from.
   const mean = evaluated ? sum/evaluated : 0;
   const spread = Math.sqrt(Math.max(0, evaluated ? squares/evaluated - mean*mean : 0));
-  const standsOut = evaluated >= 200 ? mean + 3.5*spread : 0;
-  const clearly = evaluated >= 200 ? mean + Math.max(3.5, Math.sqrt(2*Math.log(evaluated)))*spread : Infinity;
+  // Identical scores have no baseline either. Rounding the variance can otherwise
+  // make every weak hit stand out, or reject even an exact match.
+  const baseline = evaluated >= 200 && varied;
+  const standsOut = baseline ? mean + 3.5*spread : 0;
+  const clearly = baseline ? mean + Math.max(3.5, Math.sqrt(2*Math.log(evaluated)))*spread : Infinity;
   const enough = ({score}) => score >= standsOut && (score >= 0.725 || score >= clearly);
   const candidates = new Map();
   const lookup = db.prepare('SELECT d.threadId FROM chunks c JOIN documents d ON d.messageId=c.messageId WHERE c.rowid=?');
@@ -891,7 +913,8 @@ function run(op, input, cancel) {
         const old = db.prepare('SELECT text,updatedAt FROM documents WHERE messageId=?').get(d.messageId);
         if(old && (old.updatedAt > d.updatedAt || (old.text === d.text && old.updatedAt === d.updatedAt))) continue;
         forget(d.messageId);
-        if (!old) counted(d.threadId, 1);
+        // Keep the empty document's timestamp so a late replay cannot restore its words.
+        counted(d.threadId, Number(!!d.text) - Number(!!old?.text));
         db.prepare('DELETE FROM chunks WHERE messageId=?').run(d.messageId);
         const offsets = d.text.length ? [0] : [];
         while (offsets.length && offsets[offsets.length - 1] + 1500 < d.text.length) offsets.push(offsets.length * 1320);
@@ -904,9 +927,9 @@ function run(op, input, cancel) {
     });
     case 'removeMessages': return transaction(() => {
       for (const messageId of input) {
-        const old = db.prepare('SELECT threadId FROM documents WHERE messageId=?').get(messageId);
+        const old = db.prepare('SELECT threadId, octet_length(text) AS size FROM documents WHERE messageId=?').get(messageId);
         if (!old) continue;
-        counted(old.threadId, -1);
+        if (old.size) counted(old.threadId, -1);
         forget(messageId);
         db.prepare('DELETE FROM chunks WHERE messageId=?').run(messageId);
         db.prepare('DELETE FROM documents WHERE messageId=?').run(messageId);
@@ -984,6 +1007,41 @@ export interface OpenSearchIndexOptions {
   readonly vectorIdleTtlMs?: number;
   readonly onVectorsReleased?: () => void;
   readonly onKeywordScan?: () => void;
+}
+
+const months = [
+  "january",
+  "february",
+  "march",
+  "april",
+  "may",
+  "june",
+  "july",
+  "august",
+  "september",
+  "october",
+  "november",
+  "december",
+];
+
+/** Without a year, look back up to a year on the computer doing the search. */
+function rememberedDay(text: string, today: DateTime.Zoned) {
+  if (text === "today") return today;
+  if (text === "yesterday") return DateTime.subtract(today, { days: 1 });
+  const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+  const named = /^([a-z]{3,9})\s+(\d{1,2})(?:,?\s+(\d{4}))?$/.exec(text);
+  if (!iso && !named) return null;
+  const month = iso
+    ? Number(iso[2])
+    : months.findIndex((name) => name === named?.[1] || name.slice(0, 3) === named?.[1]) + 1;
+  const day = Number(iso?.[3] ?? named?.[2]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const now = DateTime.toParts(today);
+  const pastYear = month > now.month || (month === now.month && day > now.day);
+  const year = Number(iso?.[1] ?? named?.[3] ?? (pastYear ? now.year - 1 : now.year));
+  const start = DateTime.startOf(DateTime.setParts(today, { year, month, day }), "day");
+  // A date like February 30 must not turn into a preference for a day in March.
+  return DateTime.toParts(start).day === day ? start : null;
 }
 
 export const openSearchIndex = Effect.fnUntraced(function* (
@@ -1070,19 +1128,21 @@ export const openSearchIndex = Effect.fnUntraced(function* (
   // A remembered day breaks ties without hiding older chats or interpreting “yesterday”
   // in a literal search for a file or an error.
   const search = <T extends { readonly query: string }>(op: "names" | "keyword", input: T) => {
-    const topic =
-      /^(?:the\s+)?(?:one|chat|thread|conversation)\s+(?:from\s+)?yesterday\s+(?:about|on)\s+(.+)$/i.exec(
+    const match =
+      /^(?:the\s+)?(?:one|chat|thread|conversation)\s+(?:from\s+)?(\S+(?:\s+\d{1,2}(?:,?\s+\d{4})?)?)\s+(?:about|on)\s+(.+)$/i.exec(
         input.query,
-      )?.[1];
-    if (!topic) return request(op, input);
+      );
+    if (!match) return request(op, input);
     return Effect.flatMap(DateTime.now, (now) => {
       const today = DateTime.startOf(DateTime.setZone(now, DateTime.zoneMakeLocal()), "day");
+      const start = rememberedDay(match[1]!.toLowerCase(), today);
+      if (!start) return request(op, input);
       return request(op, {
         ...input,
-        query: topic,
+        query: match[2]!,
         day: {
-          start: DateTime.formatIso(DateTime.subtract(today, { days: 1 })),
-          end: DateTime.formatIso(today),
+          start: DateTime.formatIso(start),
+          end: DateTime.formatIso(DateTime.startOf(DateTime.add(start, { days: 1 }), "day")),
         },
       });
     });

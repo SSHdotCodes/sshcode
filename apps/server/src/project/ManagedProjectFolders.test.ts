@@ -17,6 +17,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Scope from "effect/Scope";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
 import * as GitManager from "../git/GitManager.ts";
@@ -389,6 +390,33 @@ it.effect("gives each Scratch thread its own folder, named from its message", ()
       assert.equal(path.dirname(pasted), root);
       assert.isAtMost(path.basename(pasted).length, 80);
     }),
+  ),
+);
+
+it.effect("dates a Scratch folder by the computer's own day", () =>
+  withScratch(() =>
+    Effect.gen(function* () {
+      const timeZone = process.env.TZ;
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          if (timeZone === undefined) delete process.env.TZ;
+          else process.env.TZ = timeZone;
+        }),
+      );
+      process.env.TZ = "America/New_York";
+      yield* TestClock.setTime(Date.parse("2026-12-27T00:42:00.000Z"));
+      const scratch = yield* ManagedProjectFolders.ManagedProjectFolders;
+      const path = yield* Path.Path;
+      const { projectId } = yield* scratch.ensureScratchProject;
+      const folder = Option.getOrThrow(
+        yield* scratch.folderForThread({
+          projectId,
+          threadId: ThreadId.make("thread:evening"),
+          text: "Sort the photos",
+        }),
+      );
+      assert.match(path.basename(folder), /^2026-12-26-sort-the-photos-/);
+    }).pipe(Effect.scoped),
   ),
 );
 

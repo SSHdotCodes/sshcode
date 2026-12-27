@@ -77,6 +77,27 @@ describe("detectComposerTrigger", () => {
   );
 });
 
+describe("a reference in Chinese, Japanese or Korean text, which has no spaces", () => {
+  it.each(["帮我看看", "了解，", "見て", "확인", "对比 [old.ts](src/old.ts) 和"])(
+    "finds the @ after %j",
+    (before) => {
+      const text = `${before}@src/ma`;
+      expect(detectComposerTrigger(text, text.length)).toEqual({
+        kind: "path",
+        query: "src/ma",
+        rangeStart: before.length,
+        rangeEnd: text.length,
+      });
+      expect(detectComposerTrigger(`${before}@[black hole`, before.length + 12)?.kind).toBe("chat");
+    },
+  );
+
+  it.each(["me@example.com", "react@19", "@docs/说明@2x"])("leaves %j as it was", (text) => {
+    const trigger = detectComposerTrigger(text, text.length);
+    expect(trigger?.rangeStart ?? null).toBe(text.startsWith("@") ? 0 : null);
+  });
+});
+
 describe("serializeComposerFileLink", () => {
   it("keeps character references literal in the rendered file label and target", () => {
     const source = serializeComposerFileLink("docs/R&copy;.md");

@@ -2909,4 +2909,91 @@ describe("limits last heard from a computer that is away", () => {
     );
     expect(risen?.limits.windows[0]?.recentUsageFlat).toBeUndefined();
   });
+
+  it("carries last-week comparison from another live computer only when the period and plan match", () => {
+    const weekly = {
+      id: "weekly",
+      kind: "weekly" as const,
+      label: "Weekly",
+      usedPercent: 40,
+      windowDurationMins: 10080,
+      resetsAt: "2026-09-10T12:00:00.000Z",
+    };
+
+    // Case 1: Runner-up saw an early restart; merged window must NOT keep winner's lastWeekUsedPercent.
+    const towerRestarted = computer("Tower", "connected", {
+      checkedAt: minutesAgo(2),
+      windows: [{ ...weekly, usedPercent: 12, restartedAt: "2026-09-03T10:00:00.000Z" }],
+    });
+    const macStaleCompare = computer("Mac", "connected", {
+      checkedAt: minutesAgo(1),
+      windows: [{ ...weekly, usedPercent: 14, lastWeekUsedPercent: 38 }],
+    });
+    const [restartedMerged] = collectLimitAccounts(
+      new Map([
+        [EnvironmentId.make("tower"), towerRestarted],
+        [EnvironmentId.make("mac"), macStaleCompare],
+      ]),
+      { now: at },
+    );
+    expect(restartedMerged?.limits.windows[0]?.restartedAt).toBe("2026-09-03T10:00:00.000Z");
+    expect(restartedMerged?.limits.windows[0]?.lastWeekUsedPercent).toBeUndefined();
+
+    // Case 2: Always-on runner-up has the 7-day archive while fresher Mac just woke up without it.
+    const towerArchived = computer("Tower", "connected", {
+      checkedAt: minutesAgo(2),
+      windows: [{ ...weekly, usedPercent: 40, lastWeekUsedPercent: 28 }],
+    });
+    const macFresh = computer("Mac", "connected", {
+      checkedAt: minutesAgo(1),
+      windows: [{ ...weekly, usedPercent: 42 }],
+    });
+    const [carried] = collectLimitAccounts(
+      new Map([
+        [EnvironmentId.make("tower"), towerArchived],
+        [EnvironmentId.make("mac"), macFresh],
+      ]),
+      { now: at },
+    );
+    expect(carried?.limits.windows[0]?.lastWeekUsedPercent).toBe(28);
+
+    // Case 3: Do not carry lastWeekUsedPercent if the fresher reading dropped >5 points (restart/resize)
+    // or has a different includedBudget.
+    const macDropped = computer("Mac", "connected", {
+      checkedAt: minutesAgo(1),
+      windows: [{ ...weekly, usedPercent: 10 }],
+    });
+    const [dropped] = collectLimitAccounts(
+      new Map([
+        [EnvironmentId.make("tower"), towerArchived],
+        [EnvironmentId.make("mac"), macDropped],
+      ]),
+      { now: at },
+    );
+    expect(dropped?.limits.windows[0]?.lastWeekUsedPercent).toBeUndefined();
+
+    const macBiggerBudget = computer("Mac", "connected", {
+      checkedAt: minutesAgo(1),
+      windows: [{ ...weekly, usedPercent: 42, includedBudget: { amount: 200, currency: "USD" } }],
+    });
+    const towerSmallerBudget = computer("Tower", "connected", {
+      checkedAt: minutesAgo(2),
+      windows: [
+        {
+          ...weekly,
+          usedPercent: 40,
+          lastWeekUsedPercent: 28,
+          includedBudget: { amount: 20, currency: "USD" },
+        },
+      ],
+    });
+    const [budgetMismatch] = collectLimitAccounts(
+      new Map([
+        [EnvironmentId.make("tower"), towerSmallerBudget],
+        [EnvironmentId.make("mac"), macBiggerBudget],
+      ]),
+      { now: at },
+    );
+    expect(budgetMismatch?.limits.windows[0]?.lastWeekUsedPercent).toBeUndefined();
+  });
 });

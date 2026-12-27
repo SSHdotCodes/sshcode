@@ -1641,7 +1641,7 @@ it.live("flushes the database before it takes the writer to start the WAL over",
   Effect.acquireUseRelease(
     Effect.sync(() => (flushes.counter = new Int32Array(new SharedArrayBuffer(4)))),
     (counter) =>
-      withCheckpointClient((sql) =>
+      withCheckpointClient((sql, filename) =>
         Effect.gen(function* () {
           const worker = startedWorkers.at(-1)!;
           const flushed: Array<number> = [];
@@ -1649,11 +1649,17 @@ it.live("flushes the database before it takes the writer to start the WAL over",
             flushed.push(Atomics.load(counter, 0));
           });
           yield* sql`CREATE TABLE pages(id INTEGER PRIMARY KEY, payload BLOB)`;
+          // Without a reader SQLite can start the WAL over by itself on a busy computer.
+          const reader = new NodeSqlite.DatabaseSync(filename, { readOnly: true });
+          yield* Effect.addFinalizer(() => Effect.sync(() => reader.close()));
+          reader.exec("BEGIN");
+          reader.prepare("SELECT count(*) FROM pages").get();
           for (let batch = 0; batch < 9; batch += 1) yield* addPages(sql, 1_000);
+          reader.exec("COMMIT");
           yield* checkpointWorkerReply(worker);
           yield* checkpointWorkerReply(worker);
           assert.isAbove(flushed[0] ?? 0, 0);
-        }),
+        }).pipe(Effect.scoped),
       ),
     () =>
       Effect.sync(() => {

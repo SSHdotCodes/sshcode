@@ -24,13 +24,8 @@
  * @module provider/Drivers/ClaudeSkillDispatch
  */
 
-/**
- * Same token shape the composer and timeline chips recognise
- * (`packages/shared/src/composerInlineTokens.ts`), so a rendered chip and a
- * dispatched skill are always the same set.
- */
-const SKILL_MENTION_PATTERN =
-  /(^|\s)\p{Sc}(?![0-9][0-9_]*(?:[kKmMbBtT]|[eE][0-9]+)?(?:\s|$))(?=[a-zA-Z0-9:_-]*[a-zA-Z])([a-zA-Z0-9][a-zA-Z0-9:_-]*)(?=\s|$)/gu;
+import { attachedDataRanges } from "@t3tools/shared/composerContextReferences";
+import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 
 export interface ClaudeSkillDispatch {
   /** Text before the dispatched mention, or `undefined` when it opens the prompt. */
@@ -45,17 +40,27 @@ export interface ClaudeSkillDispatch {
  * Returns `undefined` when there is nothing to dispatch, in which case the
  * prompt should go out unchanged. Mentions that do not match a discovered
  * skill stay literal: a `$HOME` in prose must not become a command.
+ *
+ * `request` is the part that asks for something now. What stands around it (the
+ * history of a chat that changed models, a subagent's report, attached files) and
+ * the data attached to it can name a skill without asking for it to run.
  */
 export function planClaudeSkillDispatch(
   prompt: string,
   skillNames: ReadonlySet<string>,
+  request: { readonly start: number; readonly end: number } = { start: 0, end: prompt.length },
 ): ClaudeSkillDispatch | undefined {
-  const mentions = [...prompt.matchAll(SKILL_MENTION_PATTERN)].flatMap((match) => {
+  const named = [...prompt.matchAll(SKILL_MENTION_PATTERN)].flatMap((match) => {
     const name = match[2] ?? "";
-    if (!skillNames.has(name)) return [];
-    const start = (match.index ?? 0) + (match[1]?.length ?? 0);
-    return [{ name, start, end: (match.index ?? 0) + match[0].length }];
+    const start = match.index + (match[1]?.length ?? 0);
+    const end = match.index + match[0].length;
+    if (!skillNames.has(name) || start < request.start || end > request.end) return [];
+    return [{ name, start, end }];
   });
+  const attached = named.length === 0 ? [] : attachedDataRanges(prompt);
+  const mentions = named.filter(
+    ({ start }) => !attached.some((range) => start >= range.start && start < range.end),
+  );
   const last = mentions.at(-1);
   if (!last) {
     return undefined;
@@ -72,9 +77,11 @@ export function planClaudeSkillDispatch(
     )
     .trimEnd();
 
+  // Claude Code takes everything up to the first space for the name, a comma too.
+  const separator = trailing.length > 0 && !/^\s/.test(trailing) ? " " : "";
   return {
     leadingText: leadingWithInlineSlashes.length > 0 ? leadingWithInlineSlashes : undefined,
-    commandText: `/${last.name}${trailing}`.trimEnd(),
+    commandText: `/${last.name}${separator}${trailing}`.trimEnd(),
     skillName: last.name,
   };
 }

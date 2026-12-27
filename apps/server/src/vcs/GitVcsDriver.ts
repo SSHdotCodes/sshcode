@@ -139,6 +139,8 @@ export interface ExecuteGitProgress {
  * submodule init. The tracker uses these to drive the worktree setup card.
  */
 export interface CreateWorktreeProgress {
+  /** Called only if Git created the branch. Return "claimed" to take over cleanup on failure. */
+  readonly onBranchCreated?: (startSha: string | null) => Effect.Effect<void | "claimed", never>;
   /**
    * Fires once `git worktree add` has created and registered the directory,
    * before the project's post-checkout hook and the (possibly long) submodule
@@ -210,6 +212,8 @@ export interface GitCommitOptions {
 }
 
 export interface GitDeleteLocalBranchInput {
+  /** During checkout rollback, compare this commit under Git's ref lock. */
+  readonly expectedTip?: string;
   readonly cwd: string;
   readonly refName: string;
   readonly force?: boolean;
@@ -500,6 +504,12 @@ const CHECKPOINT_RECOVERY_TIMEOUT = "5 seconds";
 const MAX_WRITTEN_REFS = 5_000;
 const GIT_CHECK_IGNORE_MAX_STDIN_BYTES = 256 * 1024;
 const CHECKPOINT_DIFF_MAX_OUTPUT_BYTES = 10_000_000;
+/**
+ * What Git notes in a ref's history when the ref only moves to a commit that exists. Anything else
+ * counts as making the commit, so a note Git may add later never hides a turn's own work.
+ */
+const REF_MOVE_REFLOG_SUBJECT =
+  /^(?:$|(?:checkout|reset|branch|clone|fetch)\b|[^:]*\((?:start|finish|abort|reset)\): |(?:merge|pull|rebase|cherry-pick)\b[^()]*: fast-forward$)/i;
 /** For what we do in a repository on our own: its hooks are for the commands of its users. */
 export const HOOKS_OFF = ["-c", "core.hooksPath=/dev/null"] as const;
 const WORKSPACE_GIT_HARDENED_CONFIG_ARGS = [
@@ -1946,14 +1956,88 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       }
 
       // Set to show signatures, Git writes one before the first path of each signed commit.
-      const listPaths = (args: ReadonlyArray<string>) =>
+      const listPaths = (args: ReadonlyArray<string>, stdin?: string) =>
         execute({
           operation,
           cwd: input.cwd,
           args: [...args, "--name-only", "-z", "--no-relative", "--no-renames", "--no-ext-diff"],
+          ...(stdin === undefined ? {} : { stdin }),
           maxOutputBytes: CHECKPOINT_DIFF_MAX_OUTPUT_BYTES,
           outputMode: "error",
         }).pipe(Effect.map((result) => result.stdout.split("\0")));
+      const listLines = (args: ReadonlyArray<string>, stdin?: string) =>
+        execute({
+          operation,
+          cwd: input.cwd,
+          args,
+          ...(stdin === undefined ? {} : { stdin }),
+          maxOutputBytes: CHECKPOINT_DIFF_MAX_OUTPUT_BYTES,
+          outputMode: "error",
+        }).pipe(Effect.map((result) => result.stdout.split("\n").filter((line) => line !== "")));
+
+      // Commits that a fetch brought in since the checkpoint and that no worktree of this
+      // repository made. `--all` reads the HEAD history of every worktree too, and with
+      // `--walk-reflogs` `--since` goes by the time of the entry, not of the commit.
+      const listImportedCommits = Effect.gen(function* () {
+        const entries = (yield* listLines([
+          "log",
+          "--no-show-signature",
+          "--walk-reflogs",
+          "--all",
+          `--since=@${capturedAt}`,
+          "--format=%H %gD %gs",
+        ])).map((line) => {
+          const [commit = "", ref = "", ...subject] = line.split(" ");
+          return {
+            commit,
+            remote: ref.startsWith("refs/remotes/"),
+            subject: subject.join(" "),
+          };
+        });
+        // A push only records commits that were here already.
+        const fetchedTips = new Set(
+          entries
+            .filter((entry) => entry.remote && entry.subject !== "update by push")
+            .map((entry) => entry.commit),
+        );
+        if (fetchedTips.size === 0) return fetchedTips;
+        // A fetch can also bring back a commit that was made here and pushed.
+        const madeHere = new Set(
+          entries
+            .filter((entry) => !entry.remote && !REF_MOVE_REFLOG_SUBJECT.test(entry.subject))
+            .map((entry) => entry.commit),
+        );
+        const fetched = yield* listLines(
+          ["rev-list", `--since=@${capturedAt}`, "--stdin"],
+          `${[...fetchedTips, `^${startHead}`].join("\n")}\n`,
+        );
+        return new Set(fetched.filter((commit) => !madeHere.has(commit)));
+      });
+      const listOwnCommitPaths = Effect.gen(function* () {
+        const recent = yield* listLines([
+          "rev-list",
+          `--since=@${capturedAt}`,
+          `${startHead}..${endHead}`,
+        ]);
+        if (recent.length === 0) return [];
+        // Where the histories cannot be read, every recent commit counts as the turn's own.
+        const imported = yield* listImportedCommits.pipe(
+          Effect.orElseSucceed(() => new Set<string>()),
+        );
+        const own = recent.filter((commit) => !imported.has(commit));
+        if (own.length === 0) return [];
+        return yield* listPaths(
+          [
+            "log",
+            "--no-show-signature",
+            "--no-walk=unsorted",
+            "--stdin",
+            "--format=",
+            "--diff-merges=remerge",
+          ],
+          `${own.join("\n")}\n`,
+        );
+      });
       // Remerge diff lists a merge's paths only where the result differs from Git's
       // automatic merge, so a merge keeps its conflict fixes and drops clean upstream changes.
       const pathLists = yield* Effect.all(
@@ -1967,14 +2051,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             "--diff-merges=remerge",
             `${endHead}..${startHead}`,
           ]),
-          listPaths([
-            "log",
-            "--no-show-signature",
-            "--format=",
-            "--diff-merges=remerge",
-            `--since=@${capturedAt}`,
-            `${startHead}..${endHead}`,
-          ]),
+          listOwnCommitPaths,
         ],
         { concurrency: "unbounded" },
       );

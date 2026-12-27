@@ -129,6 +129,8 @@ const runProviderMaintenanceCommandWithSpawner = Effect.fn("ProviderMaintenanceR
           .spawn(
             ChildProcess.make(resolved.command, resolved.args, {
               shell: resolved.shell,
+              // Nobody can answer an update's question. It reads an ended input instead of waiting.
+              stdin: "ignore",
               forceKillAfter: UPDATE_FORCE_KILL_AFTER,
               ...(input.env ? { env: input.env, extendEnv: true } : {}),
             }),

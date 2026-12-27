@@ -9,6 +9,7 @@ const h = vi.hoisted(() => ({
   listeners: new Set<() => void>(),
   computer: {} as unknown,
   suggestions: true,
+  routing: true,
   go: (hash: string) => {
     h.location = { ...h.location, hash };
     for (const listener of h.listeners) listener();
@@ -47,7 +48,13 @@ vi.mock("./SettingsScopeContext", () => {
     serverConfig: {
       settings: DEFAULT_UNIFIED_SETTINGS,
       environment: {
-        capabilities: { threadAutoSettlement: true, serverKeepAwake: true },
+        capabilities: {
+          threadAutoSettlement: true,
+          serverKeepAwake: true,
+          get autoModelRouting() {
+            return h.routing;
+          },
+        },
         platform: { os: "darwin" },
       },
       providers: [],
@@ -70,6 +77,7 @@ vi.mock("./SettingsScopeContext", () => {
 
 vi.mock("../../state/environments", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../state/environments")>()),
+  useEnvironment: () => h.computer,
   useEnvironments: () => ({ isReady: true, environments: [h.computer] }),
 }));
 vi.mock("./SettingsFontPreviews", () => ({
@@ -84,6 +92,7 @@ import {
   GeneralSettingsPanel,
 } from "./SettingsPanels";
 import { searchSettings, SETTINGS_SEARCH_ITEMS, type SettingsSearchItem } from "./settingsSearch";
+import { FunSettingsPanel } from "./FunSettings";
 import { ModelRankingsSettings } from "./ModelRankingsSettings";
 import { ScheduledTasksSettings } from "./ScheduledTasksSettings";
 
@@ -103,6 +112,7 @@ afterEach(async () => {
   await act(async () => root.unmount());
   document.body.replaceChildren();
   h.suggestions = true;
+  h.routing = true;
   h.go("");
   vi.unstubAllGlobals();
 });
@@ -113,6 +123,7 @@ it.each<[string, () => ReactNode]>([
   ["/settings/general", GeneralSettingsPanel],
   ["/settings/chats", ChatsSettingsPanel],
   ["/settings/appearance", AppearanceSettingsPanel],
+  ["/settings/fun", FunSettingsPanel],
   ["/settings/model-rankings", ModelRankingsSettings],
   ["/settings/scheduled-tasks", () => <ScheduledTasksSettings />],
 ])("a search result on %s lands on its row", async (path, Panel) => {
@@ -128,6 +139,14 @@ it.each<[string, () => ReactNode]>([
     await act(async () => h.go(""));
   }
   expect(missed).toEqual([]);
+});
+
+it("omits suggestion controls when the computer has no model router", async () => {
+  h.routing = false;
+  await act(async () => root.render(<GeneralSettingsPanel />));
+  expect(document.body.textContent).toContain("New chats");
+  expect(document.body.textContent).not.toContain("Suggest a better model");
+  expect(document.body.textContent).not.toContain("Ask a decision model");
 });
 
 it("finds how to turn on decision models when suggestions are off", async () => {

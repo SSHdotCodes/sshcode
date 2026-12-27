@@ -4,6 +4,9 @@ import {
   toKindScopedComposerContextId,
 } from "@t3tools/shared/composerContextReferences";
 
+/** A selected excerpt becomes a context chip. The whole history goes through file upload. */
+export type TerminalChatInput = TerminalContextSelection | File;
+
 export interface TerminalContextSelection {
   terminalId: string;
   terminalLabel: string;

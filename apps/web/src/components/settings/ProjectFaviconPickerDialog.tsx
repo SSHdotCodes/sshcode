@@ -66,6 +66,11 @@ export function ProjectFaviconPickerDialog(props: {
     [props.onSelect, resolvedTheme, result.entries, result.matchedQuery],
   );
 
+  // Rows kept from the last search raise no highlight event, so the first one is marked here.
+  const markedItemValue = items.some((item) => item.value === highlightedItemValue)
+    ? highlightedItemValue
+    : (items[0]?.value ?? null);
+
   return (
     <CommandDialog open={props.open} onOpenChange={props.onOpenChange}>
       {props.open ? (
@@ -125,11 +130,11 @@ export function ProjectFaviconPickerDialog(props: {
                   ? [{ value: "project-favicon-files", label: props.projectName, items }]
                   : []
               }
-              highlightedItemValue={highlightedItemValue}
+              highlightedItemValue={markedItemValue}
               isActionsOnly={false}
               keybindings={keybindings}
               onExecuteItem={(item) => {
-                if (item.kind !== "action") return;
+                if (item.kind !== "action" || result.isPending) return;
                 props.onOpenChange(false);
                 void item.run();
               }}

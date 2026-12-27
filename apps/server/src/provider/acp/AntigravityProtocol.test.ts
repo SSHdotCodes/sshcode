@@ -1291,9 +1291,12 @@ describe("normalizeAntigravitySessionUpdate large file diffs", () => {
     const toolCall = normalizeAntigravityToolCall(parsed.toolCall);
     const patch = acpToolCallDiffPatch(toolCall.data.content);
     expect(patch).toBeDefined();
-    expect(patch?.startsWith("--- /dev/null\n+++ /workspace/created.txt\n@@ -0,0 +1,300 @@")).toBe(
-      true,
-    );
+    expect(patch?.split("\n").slice(1, 5)).toEqual([
+      "new file mode 100644",
+      "--- /dev/null",
+      "+++ /workspace/created.txt",
+      "@@ -0,0 +1,300 @@",
+    ]);
     expect(patch).toContain("+created line 1:");
   });
 });

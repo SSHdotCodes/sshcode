@@ -43,7 +43,11 @@ for (const { file } of chunks) {
   if (!NodeFS.existsSync(map)) continue;
   const { sources } = JSON.parse(NodeFS.readFileSync(map, "utf8")) as { sources: string[] };
   for (const source of sources) {
-    if (/\/components\/settings\/(scopedSettings|settingsSearch)\.ts$/.test(source)) {
+    if (
+      /\/components\/settings\/(scopedSettings|settingsSearch|KeybindingsSettings\.logic|scheduledTasksSettings\.logic)\.ts$/.test(
+        source,
+      )
+    ) {
       console.error(`Startup loads ${source} through ${file}`);
       process.exitCode = 1;
     }

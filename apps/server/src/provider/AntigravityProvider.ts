@@ -462,8 +462,8 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     if (!settings.enabled) return;
     const authoritative = session?.resumed !== true;
     const setup = started.sessionSetupResult;
-    // A real session may resume offline. A catalog probe can authoritatively report no models.
-    const incomplete = session !== undefined && !hasSessionModels(setup);
+    // Offline, agy starts without any model, also for a catalog probe. The list known before stays.
+    const incomplete = !hasSessionModels(setup);
     const before = yield* SubscriptionRef.get(metadata);
     const supportsTextGeneration = yield* options.supportsTextGeneration;
     const updatedAt = DateTime.formatIso(yield* DateTime.now);
@@ -527,9 +527,9 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
     update?: { readonly fromCatalogProbe?: boolean },
   ) {
+    if (!hasSessionModels({ configOptions })) return;
     // Only catalog probes report a model's default level; live sessions carry per-thread overrides.
     const authoritative = update?.fromCatalogProbe === true;
-    if (!authoritative && !hasSessionModels({ configOptions })) return;
     observeThinkingLevels(configOptions, authoritative);
     const models = buildAntigravityModelsFromSession({ configOptions }, thinkingLevels, {
       defaultModel: defaultModelSlug,

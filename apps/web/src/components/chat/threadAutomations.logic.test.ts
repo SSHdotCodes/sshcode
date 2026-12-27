@@ -106,4 +106,20 @@ describe("a chat's automations", () => {
       threadAutomationStatus(once("Done", -3, { lastRunStatus: "succeeded" }), now).label,
     ).toBe("Done");
   });
+
+  it("distinguishes an expired pause from a delivered one-time message", () => {
+    expect(threadAutomationStatus(once("Missed", -1, { enabled: false }), now).label).toBe(
+      "Not sent",
+    );
+  });
+
+  it("keeps an overdue time distinct from the last delivery while the computer is away", () => {
+    const last = { lastRunStatus: "succeeded", lastRunAt: at(-1) } as const;
+    expect(threadAutomationStatus(task("Truck", { ...last, nextRunAt: at(0) }), now).label).toBe(
+      "Due now",
+    );
+    expect(threadAutomationStatus(task("Truck", { ...last, nextRunAt: at(-0.5) }), now).label).toBe(
+      "Due 30m ago",
+    );
+  });
 });

@@ -67,6 +67,19 @@ export function normalizeEventKey(key: string): string {
   return normalized;
 }
 
+/**
+ * The key of a shortcut that cannot be changed (copy, find, undo). A layout without Latin letters
+ * (Russian, Greek, Hebrew) counts by the letter that a US keyboard has on that key.
+ */
+export function fixedShortcutKey(
+  event: Pick<ShortcutEventLike, "key" | "code"> & { readonly altKey?: boolean },
+): string {
+  const layoutKey = normalizeEventKey(event.key);
+  // Option types signs such as "\u00e7" on the C key of a Latin layout.
+  if (layoutKey.length !== 1 || isPrintableAscii(layoutKey) || event.altKey) return layoutKey;
+  return event.code?.match(/^Key([A-Z])$/)?.[1]?.toLowerCase() ?? layoutKey;
+}
+
 export function shortcutKeyFromEvent(event: Pick<ShortcutEventLike, "key" | "code">): string {
   const layoutKey = normalizeEventKey(event.key);
   if (/^[a-z]$/.test(layoutKey)) return layoutKey;
@@ -180,6 +193,8 @@ export const DEFAULT_KEYBINDINGS: ReadonlyArray<KeybindingRule> = [
   { key: "mod+shift+j", command: "preview.toggle" },
   { key: "mod+r", command: "preview.refresh", when: "previewFocus" },
   { key: "mod+l", command: "preview.focusUrl", when: "previewFocus" },
+  // In a browser tab the page is part of the document, so the browser's own find covers it.
+  { key: "mod+f", command: "preview.find", when: "previewFocus && isDesktop" },
   { key: "mod+=", command: "preview.zoomIn", when: "previewFocus" },
   { key: "mod++", command: "preview.zoomIn", when: "previewFocus" },
   { key: "mod+-", command: "preview.zoomOut", when: "previewFocus" },

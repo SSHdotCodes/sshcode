@@ -103,10 +103,28 @@ const MESSAGE_PAGE_SIZE = 64;
 interface DatabaseSnapshot {
   readonly stamp: string;
   readonly sinceMs: number;
-  readonly rows: ReadonlyArray<{ readonly created: number; readonly record: UsageRecord }>;
+  readonly rows: ReadonlyArray<{
+    readonly created: number;
+    readonly record: UsageRecord;
+    /** Older than the session that holds it, so a fork copied it from another one. */
+    readonly copied?: true;
+  }>;
 }
 const snapshots = new Map<string, DatabaseSnapshot>();
 const MAX_SNAPSHOT_ROWS = 250_000;
+
+/** What a fork keeps of a reply it copies under a new ID. */
+const copiedReplyKey = ({ timestampMs, model, totals, reportedCostUsd }: UsageRecord) =>
+  [
+    timestampMs,
+    model,
+    totals.uncachedInputTokens,
+    totals.cachedInputTokens,
+    totals.cacheCreationTokens,
+    totals.outputTokens,
+    totals.reasoningTokens,
+    reportedCostUsd,
+  ].join("\0");
 
 function rememberSnapshot(file: string, snapshot: DatabaseSnapshot) {
   snapshots.delete(file);
@@ -177,13 +195,36 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
   let found = false;
   let error = false;
   let needsRefresh = false;
-  const append = (records: UsageRecord[], record: UsageRecord | null) => {
+  const copies: Array<{ records: UsageRecord[]; copy: UsageRecord }> = [];
+  const append = (records: UsageRecord[], record: UsageRecord | null, copied = false) => {
     if (record === null || record.timestampMs < sinceMs) return;
     if (record.dedupeKey !== null) {
       if (seen.has(record.dedupeKey)) return;
       seen.add(record.dedupeKey);
     }
-    records.push(record);
+    if (copied) copies.push({ records, copy: record });
+    else records.push(record);
+  };
+  /** An original can be in a later database or a legacy file. Only count copies once all are read. */
+  const appendCopies = () => {
+    if (copies.length === 0) return;
+    const times = new Set(copies.map(({ copy }) => copy.timestampMs));
+    const counted = new Set<string>();
+    for (const file of files) {
+      for (const record of file.records) {
+        if (times.has(record.timestampMs)) counted.add(copiedReplyKey(record));
+      }
+    }
+    for (const { records, copy } of copies) {
+      const key = copiedReplyKey(copy);
+      if (!counted.has(key)) records.push(copy);
+      counted.add(key);
+    }
+  };
+  const appendRows = (records: UsageRecord[], rows: DatabaseSnapshot["rows"]) => {
+    for (const row of rows) {
+      if (row.created >= sinceMs) append(records, row.record, row.copied);
+    }
   };
 
   const databases = yield* fileSystem.readDirectory(root).pipe(
@@ -220,16 +261,12 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
     const stamp = yield* Effect.promise(() => databaseStamp(file.path));
     const cached = snapshots.get(file.path);
     if (cached && cached.stamp === stamp && cached.sinceMs <= sinceMs) {
-      for (const row of cached.rows) {
-        if (row.created >= sinceMs) append(file.records, row.record);
-      }
+      appendRows(file.records, cached.rows);
       continue;
     }
     if (options?.preferCached === true && cached !== undefined) {
       needsRefresh = true;
-      for (const row of cached.rows) {
-        if (row.created >= sinceMs) append(file.records, row.record);
-      }
+      appendRows(file.records, cached.rows);
       continue;
     }
     let parsed: Array<DatabaseSnapshot["rows"][number]> | undefined = stamp ? [] : undefined;
@@ -247,13 +284,18 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
         error = true;
         parsed = undefined;
       }
+      const columnsOf = (table: string) =>
+        sql
+          .unsafe<{ readonly name: unknown }>(`PRAGMA table_info(${table})`)
+          .pipe(Effect.map((rows) => new Set(rows.map((row) => row.name))));
       for (const table of ["message", "session_message"] as const) {
         if (!tables.has(table)) continue;
-        const columns = new Set(
-          (yield* sql.unsafe<{ readonly name: unknown }>(`PRAGMA table_info(${table})`)).map(
-            (row) => row.name,
-          ),
-        );
+        const columns = yield* columnsOf(table);
+        const sessions =
+          table === "session_message" && tables.has("session_v2") ? "session_v2" : "session";
+        const sessionCreated = (yield* columnsOf(sessions)).has("time_created")
+          ? `(SELECT time_created FROM ${sessions} WHERE ${sessions}.id = ${table}.session_id)`
+          : "NULL";
         const timestamp = columns.has("time_created") ? "time_created" : "NULL";
         // OpenCode 2 records a compaction request's spend on its compaction message.
         const predicates =
@@ -284,6 +326,7 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
               readonly session_id: unknown;
               readonly data: unknown;
               readonly created: unknown;
+              readonly session_created: unknown;
             }>(
               `WITH page AS MATERIALIZED (
                  SELECT COALESCE((
@@ -292,10 +335,11 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
                    LIMIT 1 OFFSET ${MESSAGE_PAGE_SIZE - 1}
                  ), ?) AS through
                )
-               SELECT id, session_id, data, ${timestamp} AS created, rowid AS cursor, 0 AS boundary
+               SELECT id, session_id, data, ${timestamp} AS created,
+                 ${sessionCreated} AS session_created, rowid AS cursor, 0 AS boundary
                FROM ${table} NOT INDEXED WHERE ${predicates.join(" AND ")}
                UNION ALL
-               SELECT NULL, NULL, NULL, NULL, page.through, 1 FROM page
+               SELECT NULL, NULL, NULL, NULL, NULL, page.through, 1 FROM page
                ORDER BY cursor, boundary`,
               [after, lastRowId, lastRowId, ...(timestamp === "NULL" ? [] : [sinceMs]), after],
             )
@@ -308,7 +352,9 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
               ...(typeof row.created === "number" ? { timestampMs: row.created } : {}),
             });
             if (!record) continue;
-            append(file.records, record);
+            const copied =
+              typeof row.session_created === "number" && record.timestampMs < row.session_created;
+            append(file.records, record, copied);
             if (!parsed) continue;
             if (
               parsed.length >= MAX_SNAPSHOT_ROWS ||
@@ -319,6 +365,7 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
               parsed.push({
                 created: typeof row.created === "number" ? row.created : record.timestampMs,
                 record,
+                ...(copied ? { copied } : {}),
               });
             }
           }
@@ -415,6 +462,7 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
       }),
     );
   }
+  appendCopies();
   return {
     files,
     missing: !found && !error,

@@ -108,12 +108,12 @@ export function useMediaActions(source: MediaActionSource) {
     reportFailure: false,
     refresh: true,
   });
-  const resolveUrl = useCallback(
+  const resolveAsset = useCallback(
     async (target: MediaActionSource) => {
       assertCanReadMedia();
       if (!target.asset) {
         if (!target.src) throw new Error("This media is unavailable. Try reopening the preview.");
-        return target.src;
+        return { url: target.src, fileRevision: undefined };
       }
       const { environmentId, resource } = target.asset;
       const connection = readPreparedConnection(environmentId);
@@ -123,14 +123,15 @@ export function useMediaActions(source: MediaActionSource) {
       assertCanReadMedia();
       const url = resolveAssetUrl(connection.httpBaseUrl, result.value.relativeUrl);
       if (!url) throw new Error("The computer returned an invalid media URL.");
-      return url;
+      return { url, fileRevision: result.value.fileRevision };
     },
     [createAssetUrl, assertCanReadMedia],
   );
-  const actionUrl = useCallback(() => resolveUrl(byteSource), [resolveUrl, byteSource]);
+  const actionAsset = useCallback(() => resolveAsset(byteSource), [resolveAsset, byteSource]);
+  const actionUrl = useCallback(async () => (await actionAsset()).url, [actionAsset]);
   const decodableUrl = useCallback(
-    () => resolveUrl(mediaDecodableSource(source)),
-    [resolveUrl, source],
+    async () => (await resolveAsset(mediaDecodableSource(source))).url,
+    [resolveAsset, source],
   );
   const save = useCallback(async () => {
     await downloadMedia(await actionUrl(), mediaFileName(byteSource));
@@ -151,7 +152,7 @@ export function useMediaActions(source: MediaActionSource) {
       new ClipboardItem({ "image/png": decodableUrl().then(readMediaPng) }),
     ]);
   }, [decodableUrl, assertCanReadMedia]);
-  return { save, copyFile, copyImage, canReadMedia, assertCanReadMedia, actionUrl, decodableUrl };
+  return { save, copyFile, copyImage, canReadMedia, assertCanReadMedia, actionAsset, decodableUrl };
 }
 
 type MediaByteAction = "save" | "copy-image";
@@ -251,7 +252,6 @@ export function MediaActions({
   const showMenu = async (position: { x: number; y: number }) => {
     const api = readLocalApi();
     if (!api || menuOpen.current) return;
-    menuOpen.current = true;
     setTooltipOpen(false);
     let failureTitle = "Could not open media menu";
     let progressToast: ReturnType<typeof toastManager.add> | undefined;
@@ -283,7 +283,12 @@ export function MediaActions({
       if (canCopyFile(source.asset?.environmentId ?? source.environmentId))
         items.push({ id: "copy-file", label: "Copy file", disabled: unavailable });
 
-      const action = await api.contextMenu.show(items, position);
+      menuOpen.current = true;
+      // Free again once a choice is made: a save of a large file can go on for long after it.
+      const openMenu = async () => api.contextMenu.show(items, position);
+      const action = await openMenu().finally(() => {
+        menuOpen.current = false;
+      });
       if (!action) return;
       failureTitle = `Could not ${items.find((item) => item.id === action)?.label.toLowerCase() ?? "complete media action"}`;
       const text =
@@ -318,8 +323,6 @@ export function MediaActions({
       });
       if (progressToast) toastManager.update(progressToast, toast);
       else toastManager.add(toast);
-    } finally {
-      menuOpen.current = false;
     }
   };
 

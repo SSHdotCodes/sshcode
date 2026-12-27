@@ -2,14 +2,7 @@ import { WorkerPoolContext, useWorkerPool } from "@pierre/diffs/react";
 import { WorkerPoolManager } from "@pierre/diffs/worker";
 import DiffsWorker from "@pierre/diffs/worker/worker.js?worker";
 import * as Schema from "effect/Schema";
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useState,
-  useSyncExternalStore,
-  type ReactNode,
-} from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useResolvedTheme } from "../hooks/useTheme";
 import { resolveDiffThemeName, type DiffThemeName } from "../lib/diffRendering";
 import { PREFERRED_HIGHLIGHTER } from "../lib/syntaxHighlighting";
@@ -63,6 +56,36 @@ function acquireDiffWorkerPool(themeName: DiffThemeName, poolSize: number) {
   entry.idleTimer = undefined;
   entry.consumers += 1;
   return entry;
+}
+
+function releaseDiffWorkerPool(entry: NonNullable<typeof sharedWorkerPool>) {
+  entry.consumers -= 1;
+  if (entry.consumers !== 0) return;
+  entry.idleTimer = setTimeout(() => {
+    entry.idleTimer = undefined;
+    entry.pool.terminate();
+    if (sharedWorkerPool === entry) sharedWorkerPool = undefined;
+  }, DIFF_WORKER_IDLE_TTL_MS);
+}
+
+function diffWorkerPoolSize() {
+  const cores = Math.max(1, navigator.hardwareConcurrency || 4);
+  return Math.max(2, Math.min(6, Math.floor(cores / 2)));
+}
+
+/**
+ * Starts the workers before a viewer has its code, so both load side by side. They end after the
+ * usual idle time unless a viewer opens.
+ */
+export function warmDiffWorkerPool() {
+  const dark = document.documentElement.classList.contains("dark");
+  const entry = acquireDiffWorkerPool(
+    resolveDiffThemeName(dark ? "dark" : "light"),
+    diffWorkerPoolSize(),
+  );
+  releaseDiffWorkerPool(entry);
+  // The viewer asks again and shows the failure, or highlights without workers.
+  void entry.pool.initialize().catch(() => undefined);
 }
 
 function DiffWorkerThemeSync({ themeName }: { themeName: DiffThemeName }) {
@@ -139,28 +162,15 @@ function DiffWorkerReady({ children }: { children?: ReactNode }) {
 export function DiffWorkerPoolProvider({ children }: { children?: ReactNode }) {
   const resolvedTheme = useResolvedTheme();
   const diffThemeName = resolveDiffThemeName(resolvedTheme);
-  const workerPoolSize = useMemo(() => {
-    const cores =
-      typeof navigator === "undefined" ? 4 : Math.max(1, navigator.hardwareConcurrency || 4);
-    return Math.max(2, Math.min(6, Math.floor(cores / 2)));
-  }, []);
   const workerPool = useSyncExternalStore(
     useCallback(
       (onStoreChange) => {
         if (typeof window === "undefined") return () => {};
-        const entry = acquireDiffWorkerPool(diffThemeName, workerPoolSize);
+        const entry = acquireDiffWorkerPool(diffThemeName, diffWorkerPoolSize());
         onStoreChange();
-        return () => {
-          entry.consumers -= 1;
-          if (entry.consumers !== 0) return;
-          entry.idleTimer = setTimeout(() => {
-            entry.idleTimer = undefined;
-            entry.pool.terminate();
-            if (sharedWorkerPool === entry) sharedWorkerPool = undefined;
-          }, DIFF_WORKER_IDLE_TTL_MS);
-        };
+        return () => releaseDiffWorkerPool(entry);
       },
-      [diffThemeName, workerPoolSize],
+      [diffThemeName],
     ),
     () => sharedWorkerPool?.pool,
     () => undefined,

@@ -78,6 +78,13 @@ it("keeps what is typed to an agent while the message before it is on its way", 
     await act(async () => mocks.answer());
     expect(mocks.sent).toEqual(["Use the small set", "Use the small set, then the big one"]);
     expect(field().value).toBe("");
+
+    await type("Check again");
+    await send();
+    await type("");
+    await type("Check again");
+    await act(async () => mocks.answer());
+    expect(field().value).toBe("Check again");
   } finally {
     await act(async () => root.unmount());
     container.remove();

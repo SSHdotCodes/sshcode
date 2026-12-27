@@ -28,12 +28,14 @@ import {
   projectAxisValue,
   selectEnvironmentAxis,
   selectProjectAxis,
+  settingsProjectLabels,
   settingsScopeEnvironmentLabel,
 } from "./settingsScopeAxis";
 
 /** Pages whose every row is saved on this client; they have no scope to pick. */
 export const SETTINGS_DEVICE_ONLY_PATHS: ReadonlySet<string> = new Set([
   "/settings/appearance",
+  "/settings/fun",
   "/settings/snap-shot",
   "/settings/connections",
 ]);
@@ -218,19 +220,16 @@ function EnvironmentScopeMenu({
   );
 }
 
-function ProjectScopeMenu({ value, groups, onChange }: SettingsScopeMenuProps) {
+function ProjectScopeMenu({ value, groups, environments, onChange }: SettingsScopeMenuProps) {
   const privateLabel = usePrivacyLabel();
+  const labels = settingsProjectLabels(groups, environments, privateLabel);
   const selected = groups.find((group) => group.projectKey === value.project);
   return (
     <ScopeMenu
       ariaLabel="Project scope"
       icon={selected ? <ProjectFavicon project={selected} className="size-3.5 shrink-0" /> : null}
       label={
-        selected
-          ? privateLabel("Project", selected.projectKey, selected.displayName)
-          : value.project
-            ? "Unavailable project"
-            : "All projects"
+        selected ? labels.get(selected)! : value.project ? "Unavailable project" : "All projects"
       }
     >
       <MenuRadioGroup
@@ -250,9 +249,7 @@ function ProjectScopeMenu({ value, groups, onChange }: SettingsScopeMenuProps) {
           <MenuRadioItem key={group.projectKey} value={group.projectKey} closeOnClick>
             <span className="flex min-w-0 items-center gap-2">
               <ProjectFavicon project={group} className="size-3.5" />
-              <span className="min-w-0 flex-1 truncate">
-                {privateLabel("Project", group.projectKey, group.displayName)}
-              </span>
+              <span className="min-w-0 flex-1 wrap-anywhere">{labels.get(group)}</span>
               <MenuRadioItemIndicator />
             </span>
           </MenuRadioItem>

@@ -198,6 +198,9 @@ const ARGUMENT_NAMES: Words<string> = {
   },
 };
 
+/** What a bare word in a list names, where no single field of its entries is required. */
+const WORD_MEANS: Readonly<Record<string, string>> = { "council.members": "model" };
+
 /** `{team: true, cursor: 12}` asks for the page at 12: the yes is not the argument, the number is. */
 const NUMBER_OVER_YES = new Set(["task_status.team"]);
 
@@ -322,7 +325,9 @@ interface Options {
 /** Reads one entry of a list, where `"Red"` may stand for `{label: "Red"}`: all it has to say. */
 const repairEntry = (schema: unknown, value: unknown, path: string, options: Options): unknown => {
   const [form] = branches(schema);
-  const [name, ...more] = form?.type === "object" ? requiredOf(form) : [];
+  const means = own(WORD_MEANS, path);
+  const [name, ...more] =
+    form?.type !== "object" ? [] : means === undefined ? requiredOf(form) : [means];
   const worded =
     typeof value === "string" &&
     !/^\s*(?:[[{]|$)/u.test(value) &&

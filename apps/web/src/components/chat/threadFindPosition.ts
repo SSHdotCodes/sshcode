@@ -25,3 +25,26 @@ export function readThreadFindPosition(
   }
   return undefined;
 }
+
+/** Read only a searchable occurrence in this pane. A selection in another chat or
+ * the composer must never become a query sent to this chat's computer. */
+export function readThreadFindSelection(container: HTMLElement) {
+  const selection = container.ownerDocument.getSelection();
+  if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return;
+  const range = selection.getRangeAt(0);
+  const node = range.commonAncestorContainer;
+  if (!container.contains(node)) return;
+  const element = node.nodeType === 1 ? (node as Element) : node.parentElement;
+  const row = element
+    ?.closest("[data-thread-find-text]")
+    ?.closest<HTMLElement>("[data-timeline-row-id]");
+  if (!row) return;
+  const query = range.toString().trim();
+  if (!query || query.length > 200 || /[\r\n]/.test(query)) return;
+  const match = collectThreadFindRanges(row, query).find(
+    ({ range: candidate }) =>
+      range.comparePoint(candidate.startContainer, candidate.startOffset) === 0 &&
+      range.comparePoint(candidate.endContainer, candidate.endOffset) === 0,
+  );
+  if (match) return { query, start: { entryId: match.rowId, occurrence: match.occurrence } };
+}

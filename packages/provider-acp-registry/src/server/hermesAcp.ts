@@ -742,12 +742,56 @@ export const discardLostHermesTurns = (
   };
 };
 
+// After a cut stream Hermes asks the model to continue. Each part ends with
+// usage, then Hermes sends their newline-joined text as a last chunk on the
+// same message. Only that exact recap is a replacement.
+function makeHermesUpdates() {
+  let messageId: string | undefined;
+  let current = "";
+  const parts: string[] = [];
+  return (notification: Acp.SessionNotification): Acp.SessionNotification => {
+    if (sessionUpdateIsReplay(notification)) return notification;
+    const { update } = notification;
+    if (update.sessionUpdate === "usage_update" && current) {
+      parts.push(current);
+      current = "";
+    }
+    if (
+      update.sessionUpdate !== "agent_message_chunk" ||
+      update.content.type !== "text" ||
+      !update.messageId
+    )
+      return notification;
+    if (messageId !== update.messageId) {
+      messageId = update.messageId;
+      current = "";
+      parts.length = 0;
+    }
+    const text = update.content.text;
+    if (
+      !current &&
+      parts.length > 1 &&
+      text.startsWith("\n\n") &&
+      text.slice(2) === parts.join("\n").replace(/^\n\n/, "")
+    ) {
+      parts.length = 0;
+      return {
+        ...notification,
+        update: { ...update, sessionUpdate: "agent_message", messageId, content: [update.content] },
+      };
+    }
+    current += text;
+    return notification;
+  };
+}
+
 export function hermesAcpPresentation(
   settings: Parameters<typeof isHermesAcpInstance>[0],
   host: Parameters<typeof makeHermesRetryWatcher>[0],
 ) {
   if (!isHermesAcpInstance(settings)) return {};
   return {
+    makeTurnUpdateNormalizer: makeHermesUpdates,
     normalizeToolCall: normalizeHermesToolCall,
     watchProviderRetries: makeHermesRetryWatcher(host),
     captureToolPermissionDetails: captureEditProposal,

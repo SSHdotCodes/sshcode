@@ -79,6 +79,11 @@ describe("buildDayActivity", () => {
     expect(activity.levels[15]).toBeGreaterThan(0);
   });
 
+  it("leaves out a chat nobody wrote in, like the one a new computer comes with", () => {
+    const activity = buildDayActivity([thread({ createdAt: at(15) })], NOW, DAY_START);
+    expect(dayActivitySummary(activity)).toBe("Nothing yet");
+  });
+
   it("reads the same chat again when the minute passes or the shown day moves", () => {
     const working = thread({ run: [at(14, 50), null], working: true });
     const lit = (now: number, start: number) =>

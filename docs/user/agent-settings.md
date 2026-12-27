@@ -1,12 +1,16 @@
 # Agent settings
 
-Open **Settings > Agents** on web or desktop. On iPhone, open **Settings** and tap **Agents** under **Agents & models**; the row lists any levels you changed from Default.
+Open **Settings → Agents** on web or desktop, select **All projects** and choose **Unlock**. On iPhone, tap the lock at
+the top of **Agents**. Changes save immediately and take effect on the next
+turn. The controls lock again when you leave.
 
-Five sliders shape how agents work in every chat: **Token use**, **Subagents**, **Questions**, **Checking work** and **Replies**. **Default** on each slider is SSHCode as it works today, and a small dot above its stop marks it. Changes apply to new turns. **Reset all to Default** puts every slider back.
+Adjust **Token use**, **Subagents**, **Questions**, **Checking work** and
+**Replies**. Choose **Reset all to Default** to reset all five sliders.
+**Heavy commands at once** sets how many typechecks and test suites can
+run together on the selected computer.
 
-## Where changes are saved
-
-On web and desktop, the sliders change the environment chosen at the top of the page, usually this Mac. On iPhone, a change goes to every connected machine, and the screen shows the most recent choice among them, whichever device made it.
+On web and desktop, check which computer is selected at the top of the page.
+On iPhone a change goes to all connected computers you can edit.
 
 ## Subagents at None
 

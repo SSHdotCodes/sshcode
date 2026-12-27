@@ -1003,6 +1003,85 @@ describe("UsageService", () => {
       );
     }).pipe(Effect.scoped),
   );
+  it.live("counts Hermes model rows and only the remainder of session totals", () =>
+    Effect.gen(function* () {
+      const { home, settings } = yield* setup;
+      const dir = NodePath.join(home, "agent");
+      const instance = {
+        driver: ProviderDriverKind.make("acpRegistry"),
+        environment: [{ name: "HERMES_HOME", value: dir, sensitive: false }],
+        config: { source: "local", agentId: "hermes" },
+      };
+      const seed = (folder: string, session: string) =>
+        Effect.promise(async () => {
+          await NodeFSP.mkdir(folder, { recursive: true });
+          const db = new NodeSqlite.DatabaseSync(NodePath.join(folder, "state.db"));
+          try {
+            db.exec(`CREATE TABLE sessions(id TEXT PRIMARY KEY, model TEXT, started_at REAL,
+            input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,
+            cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL,
+            actual_cost_usd REAL, cost_status TEXT);
+            CREATE TABLE session_model_usage(session_id TEXT, model TEXT, last_seen REAL,
+            input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,
+            cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL,
+            actual_cost_usd REAL, cost_status TEXT);`);
+            db.prepare(
+              "INSERT INTO sessions VALUES (?, 'first', ?, 12, 5, 7, 3, 4, 0.2, 0.1, 'actual')",
+            ).run(session, BEFORE_NARROW_WINDOW);
+            const row = db.prepare(
+              "INSERT INTO session_model_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            );
+            row.run(session, "first", BEFORE_NARROW_WINDOW, 10, 4, 7, 3, 3, 0.2, 0.1, "actual");
+            row.run(session, "second", BEFORE_NARROW_WINDOW, 1, 1, 0, 0, 1, 0, 0, "unknown");
+          } finally {
+            db.close();
+          }
+        });
+      yield* Effect.gen(function* () {
+        yield* seed(dir, "sample");
+        const service = yield* UsageService.make;
+        const summary = yield* service.readSummary({ ...WINDOW, awaitRefresh: true });
+        const buckets = summary.buckets.filter((bucket) => bucket.provider === "hermes");
+        assert.deepEqual(
+          buckets
+            .map((bucket) => [
+              summary.sources.find(
+                (source) => source.fingerprint.resolvedHomePath === bucket.sourcePath,
+              )?.instanceId,
+              bucket.model,
+              totalTokens(bucket.totals),
+              bucket.costUsd,
+            ])
+            .toSorted(),
+          [
+            ["my-hermes", "first", 25, 0.1],
+            ["my-hermes", "second", 2, 0],
+          ],
+        );
+        assert.isTrue(
+          buckets.filter((b) => b.model === "second").every((b) => b.costSource === "unpriced"),
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerService({
+            prefix: "usage-hermes",
+            home,
+            ratesDocument: { second: { input_cost_per_token: 1, output_cost_per_token: 3 } },
+            settings: {
+              ...settings,
+              providerInstances: {
+                ...settings.providerInstances,
+                [ProviderInstanceId.make("my-hermes")]: instance,
+                [ProviderInstanceId.make("same-home")]: instance,
+              },
+            },
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped),
+  );
+
   it.live(
     "reads Pi per-model usage and auxiliary costs once across forks and repeated entries",
     () =>

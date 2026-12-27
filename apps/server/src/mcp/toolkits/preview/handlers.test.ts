@@ -1088,7 +1088,12 @@ describe("preview_* restricted caller isolation (SEC-14)", () => {
               Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({
                 invoke: (request) =>
                   Effect.sync(() => {
+                    if (request.operation === "evaluate") {
+                      if (request.tabId === tabId) request.onReload?.();
+                      return 17 as never;
+                    }
                     if (request.operation === "click") {
+                      request.onReload?.();
                       request.onTargetTab?.(current);
                       current = PreviewTabId.make("other");
                       return {} as never;
@@ -1125,6 +1130,20 @@ describe("preview_* restricted caller isolation (SEC-14)", () => {
             page: { baseSnapshotId: first.snapshotId, unchanged: true },
           });
           expect(current).toBe("other");
+          expect(result.structuredContent).toHaveProperty(
+            "notice",
+            expect.stringMatching(/reloaded/i),
+          );
+          const evaluate = (target: string) =>
+            server.callTool({
+              name: "preview_evaluate",
+              arguments: { tabId: target, expression: "17" },
+            });
+          expect((yield* evaluate(tabId)).structuredContent).toMatchObject({
+            value: 17,
+            notice: expect.stringMatching(/reloaded/i),
+          });
+          expect((yield* evaluate("ordinary")).structuredContent).not.toHaveProperty("notice");
         }).pipe(
           Effect.provide(layer),
           Effect.provideService(McpInvocationContext, {

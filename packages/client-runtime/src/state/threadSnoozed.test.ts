@@ -227,6 +227,23 @@ describe("resolveSnoozePresets", () => {
     ]);
   });
 
+  it("offers the morning about to come after midnight, until it is near", () => {
+    const morning = (now: Date) =>
+      resolveSnoozePresets(now).find((preset) => preset.id === "morning")?.snoozedUntil;
+    expect(morning(localDate(2026, 4, 8, 1, 21))).toBe(localDate(2026, 4, 8, 9).toISOString());
+    expect(morning(localDate(2026, 4, 8, 8, 30))).toBeUndefined();
+    expect(morning(localDate(2026, 4, 8, 23, 30))).toBeUndefined();
+  });
+
+  it("says which day Tomorrow is after midnight", () => {
+    const tomorrow = (now: Date) =>
+      resolveSnoozePresets(now).find((preset) => preset.id === "tomorrow")!.whenLabel;
+    // Wednesday 1:21 AM: "Tomorrow" is Thursday, not the morning about to come.
+    expect(tomorrow(localDate(2026, 4, 8, 1, 21))).toMatch(/^Thu /);
+    expect(tomorrow(localDate(2026, 4, 8, 10))).not.toMatch(/Thu/);
+    expect(tomorrow(localDate(2026, 4, 8, 23, 30))).not.toMatch(/Thu/);
+  });
+
   it("puts next week on the following Monday", () => {
     const nextWeek = new Date(
       resolveSnoozePresets(localDate(2026, 4, 6, 10)).find((preset) => preset.id === "next-week")!
@@ -242,6 +259,7 @@ describe("resolveSnoozePresets", () => {
     expect(presets.map((preset) => preset.id)).toEqual([
       "hour",
       "three-hours",
+      "morning",
       "evening",
       "tomorrow",
     ]);

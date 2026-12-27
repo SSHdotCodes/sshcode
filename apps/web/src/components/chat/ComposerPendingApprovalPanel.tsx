@@ -4,12 +4,14 @@ import { type PendingApproval } from "../../session-logic";
 import { cn } from "~/lib/utils";
 
 interface ComposerPendingApprovalPanelProps {
+  detailId: string;
   approval: PendingApproval;
   pendingCount: number;
   className?: string;
 }
 
 export const ComposerPendingApprovalPanel = memo(function ComposerPendingApprovalPanel({
+  detailId,
   approval,
   pendingCount,
   className,
@@ -60,9 +62,11 @@ export const ComposerPendingApprovalPanel = memo(function ComposerPendingApprova
         data-approval-detail="complete"
         tabIndex={0}
       >
-        {approval.responseCapability === "not_resumable"
-          ? "Provider process is gone — interrupt or restart the run to respond."
-          : approval.detail || fallbackLabel}
+        <span id={detailId}>
+          {approval.responseCapability === "not_resumable"
+            ? "Provider process is gone — interrupt or restart the run to respond."
+            : approval.detail || fallbackLabel}
+        </span>
       </Detail>
     </span>
   );

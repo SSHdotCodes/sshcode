@@ -41,6 +41,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as Semaphore from "effect/Semaphore";
 
+import * as SideChatService from "./sideChat/SideChatService.ts";
 import * as ChatTemp from "./provider/ChatTemp.ts";
 import * as ServerConfig from "./config.ts";
 import * as GitManager from "./git/GitManager.ts";
@@ -50,6 +51,7 @@ import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import { threadHasQueuedTurnStart } from "./orchestration-v2/ThreadSettlementService.ts";
 import { forkParked, forkParkedChore } from "./serverActivation.ts";
+import { keptWorktreePath } from "./git/keptWorktreePath.ts";
 import * as Settings from "./serverSettings.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import * as ExecutionResources from "./execution/ExecutionResources.ts";
@@ -313,6 +315,7 @@ export const readStaleQueuedRuns = Effect.gen(function* () {
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const chatTemp = yield* Effect.serviceOption(ChatTemp.ChatTemp);
+  const sideChats = yield* SideChatService.SideChatService;
   const warmWorktrees = yield* Effect.serviceOption(WarmWorktreePool.WarmWorktreePool);
   const settingsService = yield* Settings.ServerSettingsService;
   const projectStore = yield* ProjectStore.ProjectStoreV2;
@@ -633,16 +636,17 @@ const make = Effect.gen(function* () {
     return false;
   });
 
-  // Whether cwd stopped being a checkout of this branch. Two small Git reads,
+  // Whether a checkout is busy or no longer on the expected branch. Two small Git reads,
   // since every worktree in a sweep is asked; statusDetailsLocal also diffs and
   // counts.
-  const branchChanged = Effect.fn("StorageCleanup.branchChanged")(function* (
+  const checkoutBlocked = Effect.fn("StorageCleanup.checkoutBlocked")(function* (
     cwd: string,
-    branch: string | null,
+    // Nested worktrees and Review storage have no expected branch from a chat.
+    branch?: string | null,
   ) {
     const failure = (detail: string) =>
       new GitCommandError({
-        operation: "StorageCleanup.branchChanged",
+        operation: "StorageCleanup.checkoutBlocked",
         command: "git",
         cwd,
         detail,
@@ -652,7 +656,7 @@ const make = Effect.gen(function* () {
     const read = Effect.fnUntraced(function* (args: string[], allowedExitCode?: number) {
       const result = yield* git
         .execute({
-          operation: "StorageCleanup.branchChanged",
+          operation: "StorageCleanup.checkoutBlocked",
           cwd,
           args,
           env: { LC_ALL: "C" },
@@ -678,17 +682,23 @@ const make = Effect.gen(function* () {
         result.stderr.trim().split(/\r?\n/)[0]?.slice(0, 1000) || "command failed",
       );
     });
+    // Git refuses to remove a locked worktree or one with submodules, but does
+    // not check either condition when removing the checkout that contains it.
+    const markers =
+      branch === undefined
+        ? [...PAUSED_OPERATION_STATES, "locked", "modules"]
+        : PAUSED_OPERATION_STATES;
     const paths = yield* read([
       "rev-parse",
       "--git-path",
       "index",
       "--git-path",
       "reftable",
-      ...PAUSED_OPERATION_STATES.flatMap((name) => ["--git-path", name]),
+      ...markers.flatMap((name) => ["--git-path", name]),
     ]);
     if (paths === null) return true;
     const [index, reftable, ...states] = paths.stdout.trimEnd().split(/\r?\n/);
-    if (!index || !reftable || states.length !== PAUSED_OPERATION_STATES.length) return true;
+    if (!index || !reftable || states.length !== markers.length) return true;
     // Another Git process is writing to this checkout.
     if (yield* fs.exists(`${path.resolve(cwd, index)}.lock`))
       return yield* failure(
@@ -699,6 +709,7 @@ const make = Effect.gen(function* () {
     }
     if ((yield* fs.exists(path.resolve(cwd, reftable))) && (yield* pausedOperationRef(cwd)))
       return true;
+    if (branch === undefined) return false;
     // Exits 1 for a detached HEAD. Reads the full ref name, which is never
     // shortened to "heads/<branch>" when a tag shares the branch name.
     const head = yield* read(["symbolic-ref", "--quiet", "HEAD"], 1);
@@ -709,6 +720,11 @@ const make = Effect.gen(function* () {
     // with a leading "(" has always been read as one.
     return (name?.startsWith("(") ? null : name) !== branch;
   });
+
+  const keptPath = (cwd: string, settings: ServerSettings) =>
+    keptWorktreePath(cwd, settings.storageCleanup.keptPaths).pipe(
+      Effect.provideService(Path.Path, path),
+    );
 
   const localChangesReason = Effect.fn("StorageCleanup.localChangesReason")(function* (
     cwd: string,
@@ -748,6 +764,35 @@ const make = Effect.gen(function* () {
       .split("\0")
       .find((entry) => entry !== "" && !/(^|\/)node_modules\/$/.test(entry));
     return file === undefined ? null : `has ignored files (${file})`;
+  });
+
+  // Git says nothing of a worktree in an ignored folder, such as the one Claude gives a subagent,
+  // and would remove it with this one.
+  const worktreeInsideReason = Effect.fn("StorageCleanup.worktreeInsideReason")(function* (
+    cwd: string,
+    rules: WorktreeCleanupRules,
+    serverSettings: ServerSettings,
+  ) {
+    const root = yield* fs.realPath(cwd);
+    for (const folder of yield* git.listWorktreePaths(cwd)) {
+      const realFolder = yield* fs.realPath(folder).pipe(Effect.orElseSucceed(() => folder));
+      const candidate = inside(root, realFolder)
+        ? realFolder
+        : inside(root, folder)
+          ? folder
+          : null;
+      if (candidate === null) continue;
+      const nested = `a Git worktree inside it (${path.relative(root, candidate)})`;
+      if (yield* checkoutBlocked(candidate))
+        return `${nested} is locked, has submodules or has a paused Git operation`;
+      if (yield* keptPath(candidate, serverSettings)) return `${nested} contains a kept file`;
+      const reason =
+        (yield* git.countLooseCommits({ cwd: candidate })) > 0
+          ? "has commits on no branch"
+          : yield* localChangesReason(candidate, rules);
+      if (reason !== null) return `${nested} ${reason}`;
+    }
+    return null;
   });
 
   const cleanupGit = Effect.fn("StorageCleanup.cleanupGit")(function* (
@@ -889,8 +934,9 @@ const make = Effect.gen(function* () {
         // Moving a project breaks its worktrees' Git link, which would read as a changed branch.
         if (!(yield* fs.exists(path.resolve(project.workspaceRoot))))
           return keep("project folder is missing");
-        if (yield* branchChanged(worktreePath, thread.branch))
+        if (yield* checkoutBlocked(worktreePath, thread.branch))
           return keep("its branch changed, or a Git operation is paused in it");
+        if (yield* keptPath(worktreePath, serverSettings)) return keep("contains a kept file");
         const changes = yield* localChangesReason(worktreePath, settings);
         if (changes !== null) return keep(changes);
         // The project's settle script starts in the worktree right after a
@@ -1066,7 +1112,11 @@ const make = Effect.gen(function* () {
             )
               return "an agent is still open in it";
           }
-          return null;
+          return yield* worktreeInsideReason(
+            worktreePath,
+            settings,
+            yield* settingsService.getSettings,
+          );
         });
         // Most cancelled removals are caught here, before the worktree is walked.
         const blocked = yield* blockedSinceCheck();
@@ -1074,6 +1124,8 @@ const make = Effect.gen(function* () {
         // A deleted chat has released its path. Saved chats keep their path
         // so the next turn can recreate the checkout from their branch.
         if (deleted && Option.isSome(warmWorktrees)) {
+          if (yield* keptPath(worktreePath, yield* settingsService.getSettings))
+            return keep("contains a kept file");
           const changes = yield* localChangesReason(worktreePath, settings);
           if (changes !== null) return keep(changes);
           const outcome = yield* warmWorktrees.value.recycle({
@@ -1092,7 +1144,7 @@ const make = Effect.gen(function* () {
         // The walk can take a while; ask again for anything that started during it.
         const blockedWhileMeasuring = yield* blockedSinceCheck();
         if (blockedWhileMeasuring !== null) return keep(blockedWhileMeasuring);
-        if (yield* branchChanged(worktreePath, thread.branch))
+        if (yield* checkoutBlocked(worktreePath, thread.branch))
           return keep("its branch just changed, or a Git operation is paused in it");
         if (
           (yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" })).commitSha !==
@@ -1101,10 +1153,8 @@ const make = Effect.gen(function* () {
           return keep("it just got a new commit");
         const finalChanges = yield* localChangesReason(worktreePath, settings);
         if (finalChanges !== null) return keep(finalChanges);
-        const current = resolveWorktreeCleanup(
-          yield* settingsService.getSettings,
-          thread.projectId,
-        );
+        const latest = yield* settingsService.getSettings;
+        const current = resolveWorktreeCleanup(latest, thread.projectId);
         if (
           Object.keys(settings).some(
             (key) =>
@@ -1115,6 +1165,7 @@ const make = Effect.gen(function* () {
         // Clean only untracked files; Git must still refuse removal if a tracked
         // edit arrives after our last status check.
         if (yield* ownsCwd(worktreePath)) return keep("an agent or a command is still using it");
+        if (yield* keptPath(worktreePath, latest)) return keep("contains a kept file");
         const remove = cleanupGit(
           project.workspaceRoot,
           ["-c", "status.showUntrackedFiles=normal", "worktree", "remove", worktreePath],
@@ -1129,9 +1180,17 @@ const make = Effect.gen(function* () {
                   isGitCommandError(error) &&
                   error.detail.includes("contains modified or untracked files"),
                 () =>
-                  cleanupGit(worktreePath, ["clean", "-ffdx"], "git clean").pipe(
-                    Effect.andThen(remove),
-                  ),
+                  Effect.gen(function* () {
+                    if (yield* keptPath(worktreePath, yield* settingsService.getSettings))
+                      return yield* new GitCommandError({
+                        operation: "StorageCleanup.cleanupGit",
+                        command: "git clean",
+                        cwd: worktreePath,
+                        detail: "This worktree now contains a kept file.",
+                      });
+                    yield* cleanupGit(worktreePath, ["clean", "-ffdx"], "git clean");
+                    yield* remove;
+                  }),
               ),
             )
           : remove;
@@ -1337,11 +1396,18 @@ const make = Effect.gen(function* () {
       )
         return keep("An agent is still open in it");
     }
-    const changes = yield* localChangesReason(canonical, {
-      ...resolveWorktreeCleanup(yield* settingsService.getSettings, null),
-      worktreeKeepWhen: "any-local-files",
-    });
+    const settings = yield* settingsService.getSettings;
+    if (yield* checkoutBlocked(canonical))
+      return keep("It is locked, has submodules or has a paused Git operation");
+    if (yield* keptPath(canonical, settings)) return keep("Contains a kept file.");
+    const reviewRules = {
+      ...resolveWorktreeCleanup(settings, null),
+      worktreeKeepWhen: "any-local-files" as const,
+    };
+    const changes = yield* localChangesReason(canonical, reviewRules);
     if (changes !== null) return keep(sentence(changes));
+    const nested = yield* worktreeInsideReason(canonical, reviewRules, settings);
+    if (nested !== null) return keep(sentence(nested));
     const unpushed = yield* git.execute({
       operation: "StorageCleanup.unpushed",
       cwd: canonical,
@@ -1531,6 +1597,10 @@ const make = Effect.gen(function* () {
                     message:
                       "An agent or a command started in this worktree. Wait until it is done, then try again.",
                   });
+                if (yield* keptPath(target, yield* settingsService.getSettings))
+                  return yield* new StorageMaintenanceError({
+                    message: "This worktree now contains a kept file.",
+                  });
                 yield* cleanupGit(
                   path.dirname(gitDirectory),
                   [
@@ -1572,6 +1642,8 @@ const make = Effect.gen(function* () {
               }),
         ),
       );
+  const removeDeletedSideChats = (id?: ThreadId) =>
+    sideChats.removeDeleted(id).pipe(Effect.provideService(SqlClient.SqlClient, sql));
   const sweepChatTemp = Effect.gen(function* () {
     if (Option.isNone(chatTemp)) return;
     const states = yield* readTempStates.pipe(Effect.orElseSucceed(() => null));
@@ -1582,6 +1654,7 @@ const make = Effect.gen(function* () {
     trigger: StorageCleanupReport["trigger"],
   ) {
     const now = yield* Clock.currentTimeMillis;
+    yield* removeDeletedSideChats();
     yield* sweepChatTemp;
     if (now >= cleanGitAt) cleanGitAt = (yield* cleanGit) ? now : now + DAY_MS;
     const serverSettings = yield* settingsService.getSettings;
@@ -1771,9 +1844,14 @@ const make = Effect.gen(function* () {
           )
         )
           return Effect.void;
-        if (anyWorktreePolicy(lastSettings, (rules) => rules.worktreeOnDelete))
-          return requestSweep("all");
-        return Option.isSome(chatTemp) ? requestSweep("chat-temp") : Effect.void;
+        const request = anyWorktreePolicy(lastSettings, (rules) => rules.worktreeOnDelete)
+          ? requestSweep("all")
+          : Option.isSome(chatTemp)
+            ? requestSweep("chat-temp")
+            : Effect.void;
+        return event.type === "thread.deleted"
+          ? removeDeletedSideChats(event.threadId).pipe(Effect.andThen(request))
+          : request;
       }).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("Storage cleanup event stream failed", { cause }),

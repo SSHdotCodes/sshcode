@@ -223,6 +223,18 @@ describe("PreviewViewportSetting", () => {
 });
 
 describe("PreviewAutomationResizeInput", () => {
+  it("checks reported preset names and areas while accepting a restored legacy preset", () => {
+    const result = (presetId: string, size = 400) =>
+      decodeResizeResult({
+        tabId: "tab",
+        setting: { _tag: "preset", presetId, width: size, height: size },
+        viewport: { width: size, height: size },
+      });
+    expect(result("pixel-8").setting).toMatchObject({ presetId: "pixel-8" });
+    expect(() => result("unknown")).toThrow();
+    expect(() => result("pixel-7", 3840)).toThrow();
+  });
+
   it("requires fields that match the selected mode", () => {
     expect(decodeResizeInput({ mode: "fill" })).toEqual({ mode: "fill" });
     expect(

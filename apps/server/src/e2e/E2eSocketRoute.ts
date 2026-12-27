@@ -45,7 +45,7 @@ import * as SourceControlBuiltInDrivers from "../sourceControl/builtInDrivers.ts
 import * as SourceControlDiscovery from "../sourceControl/SourceControlDiscovery.ts";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
-import { withTerminalOutputWindow } from "../terminal/OutputProtocol.ts";
+import { withOutputWindow } from "../wsOutputWindow.ts";
 import * as ThreadUsageService from "../usage/ThreadUsageService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
@@ -161,7 +161,7 @@ export const layer = Layer.unwrap(
                     ),
                   ),
                   OwnerSession.withAuthenticatedSession(session, "e2e"),
-                  Effect.provideService(RpcServer.Protocol, withTerminalOutputWindow(protocol)),
+                  Effect.provideService(RpcServer.Protocol, withOutputWindow(protocol)),
                   Effect.forkScoped,
                 );
                 // @effect-diagnostics-next-line returnEffectInGen:off

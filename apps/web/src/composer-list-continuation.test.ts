@@ -34,6 +34,12 @@ describe("composer list continuation", () => {
     );
   });
 
+  it.each(["* [X] done", "+ [x] done"])("continues %j with its own bullet", (value) => {
+    expect(applyEdit(value, listContinuationForEnter(value, value.length)!)).toBe(
+      `${value}\n${value[0]} [ ] `,
+    );
+  });
+
   it("splits mid-line items", () => {
     expect(applyEdit("1. foobar", listContinuationForEnter("1. foobar", 5)!)).toBe(
       "1. fo\n2. obar",

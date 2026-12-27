@@ -34,7 +34,7 @@ contents, browser previews, and terminal output remain visible.
 Git-backed projects show branch and worktree controls below the composer while you create a thread.
 The controls retreat as the composer docks after you send the first message.
 
-Turn on **Settings → Chats → Composer context** to keep those controls visible after the thread
+Turn on **Composer context** under **Settings → Chats → Advanced** to keep those controls visible after the thread
 starts. This preference applies to the web and desktop clients.
 
 ## New chat dashboard
@@ -47,14 +47,11 @@ behind conversations too. Both choices are saved separately on each device.
 
 ## Motion
 
-The main sidebar, right panel, and terminal drawer open and close immediately by default. Move the
-**Panel animations** slider above 0 ms to add motion, up to 400 ms, unless reduced motion is enabled
-in your operating system. Moving between threads always snaps to the selected thread's panel state
-without replaying its transitions.
-
-Turn on **Swarm stampede** in **Settings → Appearance** for a small show: when the agent of an open
-chat puts three or more subagents to work at once, the window shakes and the mascots of their models
-run across it. It stays still while your computer asks for reduced motion.
+In **Settings → Appearance**, **Panel animations** controls how quickly the sidebar,
+right panel and terminal drawer open and close. The default is 175 ms. Choose
+0 ms for instant changes or up to 400 ms for slower ones. Reduced motion turns
+off the animation. **Sidebar peek** reveals a hidden sidebar when the pointer
+rests on the left edge of the window.
 
 ## Harness themes
 
@@ -76,8 +73,8 @@ default harness assignments.
 
 ## Custom themes
 
-On web and desktop, choose **Create theme** to adjust a palette, or import a SSHCode or VS Code
-theme. The theme editor's color picker lets you select an area of the app to find the color to
+On web and desktop, choose **Create theme** to adjust a palette or **Add theme** to import
+an SSHCode or VS Code theme. The theme editor's color picker lets you select an area of the app to find the color to
 change. Export your theme as JSON to share it.
 
 ## Environment themes
@@ -95,7 +92,7 @@ standard theme.
 Run this on the server to set a default and switch connected clients to it:
 
 ```bash
-sshcode theme set nightfall
+sshcode theme set ocean
 ```
 
 Clients that are offline apply it when they reconnect. Each client applies the setting once;
@@ -107,9 +104,11 @@ the default and published themes.
 
 ### Publish a theme
 
-Save a theme exported from SSHCode into `~/.sshcode/userdata/themes/` on the server, or the `themes`
-directory under your custom state directory. The filename supplies the theme ID: `nightfall.json`
-can be selected with `sshcode theme set nightfall`. Keep the filename stable when updating its colors.
+On the server, run `sshcode theme set ./nightfall.json` to publish the file and
+switch clients to it. Use `--id nightfall` to override the filename. You can
+also save the file in `userdata/themes/` inside the data folder shown in
+**Settings → Storage**. Keep its name stable so clients pick up changes.
+
 Do not use `system`, `light`, `dark`, or a built-in theme's ID.
 
 For an integration that generates a palette, this shorter format also works:
@@ -134,9 +133,27 @@ view.
 Write updates to a temporary file and rename it into place so clients never read a partial theme.
 Invalid files are not published.
 
+## Fun
+
+Open **Settings → Fun** on web or desktop to choose a pet, preview effects or
+[look back on your year](./usage.md#look-back-on-your-year).
+
+A pet keeps you company beside the chat; click it to pet it. It changes with the program a chat runs
+in, unless you pick one under **Choose your pet**. Turn off **Desktop pet** to be alone.
+
+Three small shows wait to be switched on. **Play** tries one first.
+
+- **Swarm stampede**: when an agent starts three or more subagents at once, the window shakes and
+  the pets of their models run across it.
+- **Victory dance**: when a swarm is done and most of it worked out, its pets line up and dance.
+- **Merge confetti**: when you merge a pull request in SSHCode.
+
+They play in the window you are using, and never while your computer asks for reduced motion.
+
 ## Discord mode
 
-Turn on **Discord mode** in **Settings → Appearance** on each device. Agent replies use mascot
+Turn on **Discord mode** in **Settings → Fun** on each device (on the phone, in
+**Settings → Appearance**). Agent replies use mascot
 profile pictures. Choose your own **Profile picture** there too; pictures stay on the device
 where you choose them.
 
@@ -145,7 +162,7 @@ or move a chat with **Move to server** in its menu. **Home** shows all chats. Ri
 server and open **Server settings** to rename it or choose an emoji or image. Deleting a
 server keeps its chats in Home. The same groups appear as tabs in the main layout.
 
-**Discord mode** and **Casual voice** are experimental previews in **Settings → Appearance**.
+**Discord mode** and **Casual voice** are experimental previews in **Settings → Fun**.
 Both stay off until you turn them on. Casual voice rewrites replies in either layout, including
 steer replies. With it off, Discord mode still shows the original messages.
 
@@ -188,7 +205,7 @@ chose. Steer calls in **Local + cloud for steers** do not.
 
 **save cloud rewrites for training** keeps a private log on this server of the masked text the
 cloud model saw, what it wrote, and whether the rewrite was kept. The log lives in your SSHCode
-data folder. It stays on your server. Turn the switch off to stop
+data folder. SSHCode doesn't upload the log. Turn the switch off to stop
 saving new rows. Choosing **show original** on a cloud rewrite is saved as a note that you
 preferred the original, without storing the message again.
 

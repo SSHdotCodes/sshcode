@@ -19,7 +19,7 @@ import { useCallback, useMemo, useState } from "react";
 
 import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { findProjectForChangeRequest, useOpenPrLink } from "~/lib/openPullRequestLink";
-import { preloadPullRequestDetailPanel } from "../chat/rightPanelSurfacePreload";
+import { PullRequestDetailPanel } from "./LazyPullRequestDetailPanel";
 import { cn } from "~/lib/utils";
 import { useShortcutModifierState } from "~/shortcutModifierState";
 import { toastCommandFailure } from "~/state/commandFailureToast";
@@ -133,8 +133,8 @@ function LinkRow({
   return (
     <div
       className={cn(PULL_REQUEST_ROW_CLASS, "relative hover:bg-accent/60")}
-      onPointerEnter={preloadPullRequestDetailPanel}
-      onFocus={preloadPullRequestDetailPanel}
+      onPointerEnter={PullRequestDetailPanel.preload}
+      onFocus={PullRequestDetailPanel.preload}
       onContextMenu={(event) => {
         event.preventDefault();
         event.stopPropagation();

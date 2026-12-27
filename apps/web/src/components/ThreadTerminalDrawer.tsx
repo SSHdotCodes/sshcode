@@ -19,9 +19,11 @@ import {
   Trash2,
 } from "lucide-react";
 import {
+  AuthFilesystemReadScope,
   AuthPreviewOperateScope,
   AuthOrchestrationOperateScope,
   AuthTerminalOperateScope,
+  AuthTerminalReadScope,
   type ContextMenuItem,
   type ProviderInstanceId,
   type ResolvedKeybindingsConfig,
@@ -49,8 +51,13 @@ import { Button } from "~/components/ui/button";
 import { PanelTabCloseButton } from "~/components/ui/panel-tab-close-button";
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 import { readTextFromClipboard, writeTextToClipboard } from "~/hooks/useCopyToClipboard";
-import { cn } from "~/lib/utils";
-import { type TerminalContextSelection } from "~/lib/terminalContext";
+import { cn, isMacPlatform } from "~/lib/utils";
+import { downloadBlob } from "~/lib/environmentDownload";
+import {
+  normalizeTerminalContextText,
+  type TerminalContextSelection,
+  type TerminalChatInput,
+} from "~/lib/terminalContext";
 import {
   observeSelectionActions,
   resolveSelectionActionPosition,
@@ -60,10 +67,18 @@ import {
   GhosttyTerminalSurface,
   type GhosttyTerminalSurfaceOptions,
 } from "~/terminal/ghostty/surface";
+export { prepareGhosttyTerminal } from "~/terminal/ghostty/surface";
 import { type GhosttyColor, type GhosttyTheme } from "~/terminal/ghostty/core";
-import { useOpenInPreferredEditor } from "../editorPreferences";
-import { resolvePathLinkTarget } from "@t3tools/shared/fileLinks";
+import {
+  PreferredEditorUnavailableError,
+  RemoteEditorOpenError,
+  useOpenInPreferredEditor,
+} from "../editorPreferences";
+import { resolvePathLinkTarget, splitFilePathPosition } from "@t3tools/shared/fileLinks";
+import { isAbsolutePath, workspaceRelativeFilePath } from "@t3tools/shared/path";
+import { useRightPanelStore } from "../rightPanelStore";
 import { isTerminalUrl } from "../terminal-links";
+import { isElectron } from "../env";
 import {
   isDiffToggleShortcut,
   isTerminalClearShortcut,
@@ -71,6 +86,8 @@ import {
   isTerminalSplitShortcut,
   isTerminalSplitVerticalShortcut,
   isTerminalToggleShortcut,
+  isThreadNavigationShortcut,
+  resolveShortcutCommand,
   terminalDeleteShortcutData,
   terminalNavigationShortcutData,
 } from "../keybindings";
@@ -98,6 +115,9 @@ import {
   TYPOGRAPHY_ADVANCED_STORAGE_KEY,
 } from "../appearanceFonts";
 import { observeResize } from "~/lib/observeResize";
+
+const isPreferredEditorUnavailable = Schema.is(PreferredEditorUnavailableError);
+const isRemoteEditorOpenError = Schema.is(RemoteEditorOpenError);
 
 const MIN_DRAWER_HEIGHT = 180;
 const COMPACT_MIN_DRAWER_HEIGHT = 96;
@@ -372,6 +392,8 @@ export type TerminalContextMenuAction =
   | "copy"
   | "paste"
   | "select-all"
+  | "save-history"
+  | "attach-history"
   | "scroll-to-bottom";
 
 /** Post-selection popup: available selection actions, always enabled. */
@@ -394,18 +416,28 @@ export function terminalSelectionMenuItems(options?: {
  */
 export function terminalContextMenuItems(options: {
   hasSelection: boolean;
+  hasLine?: boolean;
+  canSaveHistory?: boolean;
+  canAttachHistory?: boolean;
   canAddToChat?: boolean;
   readOnly?: boolean;
 }): ContextMenuItem<TerminalContextMenuAction>[] {
   const { hasSelection, canAddToChat = true } = options;
   return [
-    ...terminalSelectionMenuItems({ canAddToChat }).map((item) => ({
-      ...item,
-      disabled: !hasSelection,
-    })),
+    ...terminalSelectionMenuItems({ canAddToChat }).map((item) =>
+      item.id === "add-to-chat" && !hasSelection && options.hasLine
+        ? { ...item, label: "Add line to chat", disabled: false }
+        : { ...item, disabled: !hasSelection },
+    ),
     { id: "paste", label: "Paste", ...(options.readOnly ? { disabled: true } : {}) },
     { id: "select-all", label: "Select all" },
     { id: "scroll-to-bottom", label: "Jump to latest" },
+    ...(options.canSaveHistory
+      ? [{ id: "save-history" as const, label: "Save history as text" }]
+      : []),
+    ...(canAddToChat && options.canAttachHistory
+      ? [{ id: "attach-history" as const, label: "Attach history to chat" }]
+      : []),
   ];
 }
 
@@ -445,11 +477,12 @@ interface TerminalViewportProps {
   terminalId: string;
   terminalLabel: string;
   cwd: string;
+  workspaceRoot?: string | undefined;
   worktreePath?: string | null;
   runtimeEnv?: Record<string, string>;
   providerInstanceId?: ProviderInstanceId;
   onSessionExited: () => void;
-  onAddTerminalContext?: (selection: TerminalContextSelection) => void;
+  onAddTerminalContext?: (selection: TerminalChatInput) => void;
   focusRequestId: number;
   autoFocus: boolean;
   visible: boolean;
@@ -471,6 +504,7 @@ export function TerminalViewport({
   terminalId,
   terminalLabel,
   cwd,
+  workspaceRoot,
   worktreePath,
   runtimeEnv,
   providerInstanceId,
@@ -502,6 +536,17 @@ export function TerminalViewport({
     serverConfig?.availableEditors ?? [],
   );
   const openTerminalPath = useEffectEvent((target: string) => openInPreferredEditor(target));
+  const showTerminalFile = useEffectEvent((target: string) => {
+    const { path, line } = splitFilePathPosition(target);
+    if (!isAbsolutePath(path) || !readEnvironmentScope(environmentId, AuthFilesystemReadScope)) {
+      return false;
+    }
+    // A terminal can start in a subfolder or outside this chat's checkout.
+    useRightPanelStore
+      .getState()
+      .openFile(threadRef, workspaceRelativeFilePath(path, workspaceRoot) ?? path, line);
+    return true;
+  });
   const openPreview = useAtomCommand(previewEnvironment.open, {
     reportFailure: false,
   });
@@ -518,10 +563,22 @@ export function TerminalViewport({
   const openSelectionMenuRequestIdRef = useRef<number | null>(null);
   const keybindingsRef = useRef(keybindings);
   const runtimeEnvKey = useMemo(() => runtimeEnvSignature(runtimeEnv), [runtimeEnv]);
-  const handleAddTerminalContext = useEffectEvent((selection: TerminalContextSelection) => {
+  const handleAddTerminalContext = useEffectEvent((selection: TerminalChatInput) => {
     onAddTerminalContext?.(selection);
   });
   const canAddSelectionToChat = useEffectEvent(() => onAddTerminalContext !== undefined);
+  const historyActions = useEffectEvent(() => {
+    const allowed =
+      readEnvironmentScope(environmentId, AuthTerminalReadScope) &&
+      readEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+    return {
+      canSaveHistory: allowed && serverConfig?.saveFiles === true,
+      canAttachHistory:
+        allowed &&
+        onAddTerminalContext !== undefined &&
+        Boolean(serverConfig?.environment.capabilities.fileAttachments),
+    };
+  });
   const readTerminalLabel = useEffectEvent(() => terminalLabel);
   const terminalFontFamily = useClientSettings((settings) =>
     resolveTerminalFontPreference({
@@ -755,6 +812,7 @@ export function TerminalViewport({
         beforeKey: (event) => handleBeforeKey(event),
         onLinkActivate: (text, event) => handleLinkActivate(text, event),
         canActivateLink: (text) => canActivateTerminalLink(text),
+        linkFolder: cwd,
         // The surface listens from construction, so a right-click can land
         // while `create` is still awaiting WASM — before the handler below it
         // exists. The ref is only assigned once that setup has run.
@@ -821,7 +879,7 @@ export function TerminalViewport({
         }
         const selectionText = activeTerminal.getSelection();
         const selectionPosition = activeTerminal.getSelectionPosition();
-        const normalizedText = selectionText.replace(/\r\n/g, "\n").replace(/^\n+|\n+$/g, "");
+        const normalizedText = normalizeTerminalContextText(selectionText);
         if (!selectionPosition || normalizedText.length === 0) {
           return null;
         }
@@ -905,13 +963,31 @@ export function TerminalViewport({
         // A right-click supersedes a selection popup that is pending or open.
         clearSelectionAction();
         const selectionAction = readSelectionAction();
+        // Snapshot the line now. More output can scroll it away while the menu is open.
+        const canAddToChat = canAddSelectionToChat();
+        const line =
+          canAddToChat && !selectionAction && !terminalRef.current.hasSelection()
+            ? terminalRef.current.getLineAt(event.clientX, event.clientY)
+            : null;
+        const context =
+          selectionAction?.selection ??
+          (line?.text.trim()
+            ? {
+                terminalId,
+                terminalLabel: readTerminalLabel(),
+                ...terminalSelectionLineRange(line.range),
+                text: normalizeTerminalContextText(line.text),
+              }
+            : null);
         const requestId = selectionActionRequestIdRef.current;
         let clicked: TerminalContextMenuAction | null;
         try {
           clicked = await localApi.contextMenu.show(
             terminalContextMenuItems({
               hasSelection: selectionAction !== null,
-              canAddToChat: canAddSelectionToChat(),
+              hasLine: context !== null,
+              ...historyActions(),
+              canAddToChat,
               readOnly: !canSendInput(),
             }),
             { x: event.clientX, y: event.clientY },
@@ -926,8 +1002,8 @@ export function TerminalViewport({
         }
         switch (clicked) {
           case "add-to-chat":
-            if (selectionAction && canAddSelectionToChat()) {
-              addSelectionToChat(selectionAction.selection);
+            if (context && canAddSelectionToChat()) {
+              addSelectionToChat(context);
             }
             return;
           case "copy":
@@ -936,6 +1012,28 @@ export function TerminalViewport({
           case "paste":
             await pasteFromClipboard(requestId);
             return;
+          case "save-history":
+          case "attach-history": {
+            const actions = historyActions();
+            if (
+              !terminalRef.current ||
+              !(clicked === "save-history" ? actions.canSaveHistory : actions.canAttachHistory)
+            )
+              return;
+            try {
+              const output = terminalRef.current.historyText();
+              if (!output) {
+                toastManager.add({ type: "info", title: "No terminal output to save" });
+                return;
+              }
+              const file = new File([output], "terminal-history.txt", { type: "text/plain" });
+              if (clicked === "save-history") downloadBlob(file, file.name);
+              else handleAddTerminalContext(file);
+            } catch {
+              toastManager.add({ type: "error", title: "Could not export terminal history" });
+            }
+            return;
+          }
           case "select-all":
             terminalRef.current?.selectAll();
             focusIfCurrent(requestId);
@@ -1036,7 +1134,19 @@ export function TerminalViewport({
           return false;
         }
 
-        if (!isTerminalClearShortcut(event)) return true;
+        if (!isTerminalClearShortcut(event)) {
+          // A shell never gets ⌘ with a letter. A program that asked for every key (the Kitty
+          // keyboard mode) would, and the app's own shortcuts would then stop while it runs.
+          const appOptions = {
+            context: { ...options.context, isWeb: !isElectron, isDesktop: isElectron },
+          };
+          return !(
+            isThreadNavigationShortcut(event, currentKeybindings, appOptions) ||
+            (event.metaKey &&
+              isMacPlatform(navigator.platform) &&
+              resolveShortcutCommand(event, currentKeybindings, appOptions) !== null)
+          );
+        }
         event.preventDefault();
         event.stopPropagation();
         activeTerminal?.revealPrompt();
@@ -1044,22 +1154,28 @@ export function TerminalViewport({
         return false;
       }
 
+      // Writing a link error to the grid moves the shell cursor and can overwrite a running program.
+      function reportLinkError(error: unknown) {
+        if (cancelled) return;
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: "Could not open link",
+            description: error instanceof Error ? error.message : "An error occurred.",
+          }),
+        );
+      }
+
+      let lastPathRequest = 0;
       function handleLinkActivate(text: string, event: MouseEvent): void {
-        if (!canActivateTerminalLink(text)) return;
-        const latestTerminal = terminalRef.current;
-        if (!latestTerminal) return;
+        if (!canActivateTerminalLink(text) || !terminalRef.current) return;
         if (isTerminalUrl(text)) {
           if (!localApi) {
-            writeSystemMessage(latestTerminal, "Opening links is unavailable in this browser.");
+            reportLinkError(new Error("Opening links is unavailable in this browser."));
             return;
           }
           const fallbackToBrowser = (url: string) => {
-            void localApi.shell.openExternal(url).catch((error: unknown) => {
-              writeSystemMessage(
-                latestTerminal,
-                error instanceof Error ? error.message : "Could not open link",
-              );
-            });
+            void localApi.shell.openExternal(url).catch(reportLinkError);
           };
           void openTerminalLinkInPreview({
             url: text,
@@ -1070,29 +1186,28 @@ export function TerminalViewport({
               event.metaKey ||
               event.ctrlKey ||
               !readEnvironmentScope(environmentId, AuthPreviewOperateScope),
-          }).catch((error: unknown) => {
-            toastManager.add(
-              stackedThreadToast({
-                type: "error",
-                title: "Could not open link",
-                description: error instanceof Error ? error.message : "An error occurred.",
-              }),
-            );
-          });
+          }).catch(reportLinkError);
           return;
         }
         const target = resolvePathLinkTarget(text, cwd);
+        const request = ++lastPathRequest;
+        const revision = useRightPanelStore.getState().getUserActionRevision(threadRef);
         void (async () => {
           const result = await openTerminalPath(target);
-          if (result._tag === "Success" || isAtomCommandInterrupted(result)) {
+          if (cancelled || result._tag === "Success" || isAtomCommandInterrupted(result)) {
             return;
           }
           const error = squashAtomCommandFailure(result);
-          writeSystemMessage(
-            latestTerminal,
-            error instanceof Error ? error.message : "Could not open path",
-          );
-        })();
+          if (isPreferredEditorUnavailable(error) || isRemoteEditorOpenError(error)) {
+            if (
+              request !== lastPathRequest ||
+              revision !== useRightPanelStore.getState().getUserActionRevision(threadRef)
+            )
+              return;
+            if (canActivateTerminalLink(text) && showTerminalFile(target)) return;
+          }
+          reportLinkError(error);
+        })().catch(reportLinkError);
       }
 
       function handleData(data: string, source: "input" | "reply"): void {
@@ -1239,6 +1354,7 @@ export interface ThreadTerminalDrawerProps {
   threadRef: ScopedThreadRef;
   threadId: ThreadId;
   cwd: string;
+  workspaceRoot?: string;
   worktreePath?: string | null;
   runtimeEnv?: Record<string, string>;
   visible?: boolean;
@@ -1258,7 +1374,7 @@ export interface ThreadTerminalDrawerProps {
   onActiveTerminalChange: (terminalId: string) => void;
   onCloseTerminal: (terminalId: string) => void;
   onHeightChange: (height: number) => void;
-  onAddTerminalContext: (selection: TerminalContextSelection) => void;
+  onAddTerminalContext: (selection: TerminalChatInput) => void;
   keybindings: ResolvedKeybindingsConfig;
   /** Prefer server-provided tab titles when present (e.g. active subprocess name). */
   terminalLabelsById?: ReadonlyMap<string, string>;
@@ -1306,6 +1422,7 @@ export default function ThreadTerminalDrawer({
   threadRef,
   threadId,
   cwd,
+  workspaceRoot,
   worktreePath,
   runtimeEnv,
   visible = true,
@@ -1852,6 +1969,7 @@ export default function ThreadTerminalDrawer({
                       terminalId={terminalId}
                       terminalLabel={terminalLabelById.get(terminalId) ?? "Terminal"}
                       cwd={terminalLaunchLocation.cwd}
+                      workspaceRoot={workspaceRoot}
                       {...(terminalLaunchLocation.worktreePath !== undefined
                         ? { worktreePath: terminalLaunchLocation.worktreePath }
                         : {})}

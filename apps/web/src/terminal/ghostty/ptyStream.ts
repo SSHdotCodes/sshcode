@@ -6,6 +6,8 @@ interface Sink {
   anchor(active: boolean): void;
   size(cols: number, rows: number): void;
   redraw(up: number, repeated: string): void;
+  /** The program asked for a color (OSC 10 to 12), or whether the window is light or dark (996). */
+  color(query: string): void;
 }
 
 // eslint-disable-next-line no-control-regex -- Line editor boundaries and terminal reset.
@@ -15,8 +17,10 @@ const EDITOR = /\x1b\[0m\x1b\[27m\x1b\[24m\x1b\[J|\x1b\[\?2004[hl]|\x1bc/;
 const REDRAW =
   // eslint-disable-next-line no-control-regex -- Readline and Node redraw controls.
   /\r\x1b\[K\r\x1b\[A|\x1b\[(\d{1,3})A|(?:\r\x1b\[K\r|\x1b\[1G\x1b\[0J)([ -~]{1,1001})/;
+// eslint-disable-next-line no-control-regex -- Ghostty leaves these to the window.
+const COLOR_QUERY = /\x1b\]1[0-2];\?(?:\x07|\x1b\\)|\x1b\[\?996n/;
 const CONTROLS = new RegExp(
-  `${TERMINAL_SIZE_MARK.source}(${REDRAW.source})?|${EDITOR.source}`,
+  `${TERMINAL_SIZE_MARK.source}(${REDRAW.source})?|${EDITOR.source}|(${COLOR_QUERY.source})`,
   "g",
 );
 const MAX_PREFIX = "\x1b]7770;1000;500\x07\r\x1b[K\r\x1b[A".length - 1;
@@ -62,7 +66,7 @@ export class PtyStream {
     let from = offset;
     let keep = MAX_PREFIX;
     for (const match of text.matchAll(CONTROLS)) {
-      const [, cols, rows, redraw = "", up, run = ""] = match;
+      const [, cols, rows, redraw = "", up, run = "", query] = match;
       const end = match.index + match[0].length;
       if (end <= offset) continue;
       if (cols) {
@@ -88,6 +92,12 @@ export class PtyStream {
         continue;
       }
       this.output(data, text, from, end);
+      if (query) {
+        // In order with Ghostty's own answers: programs stop waiting at the next one.
+        this.sink.color(query);
+        from = end;
+        continue;
+      }
       // ZLE enables paste after its prompt. Readline does so before it.
       const pasteOn = match[0].endsWith("h");
       if (!pasteOn || this.editor !== "zle") {

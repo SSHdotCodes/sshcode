@@ -658,9 +658,9 @@ export const make = Effect.gen(function* () {
         normalizedWorkspaceRoot,
       });
     }
-    // macOS can allow stat even after a person denies access to Desktop or Documents.
+    // Both Linux and macOS can allow stat on a folder we cannot open for reading.
     // Only check when choosing a project folder, so background lookups never prompt.
-    if (options?.requireReadable && platform === "darwin") {
+    if (options?.requireReadable && (platform === "darwin" || platform === "linux")) {
       yield* Effect.scoped(fileSystem.open(normalizedWorkspaceRoot, { flag: "r" })).pipe(
         Effect.mapError(
           (cause) =>

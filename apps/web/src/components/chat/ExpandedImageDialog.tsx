@@ -388,10 +388,7 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
                 <div
                   draggable={desktopMedia.enabled}
                   onDragStart={desktopMedia.onDragStart}
-                  onMouseEnter={() => {
-                    if (desktopMedia.enabled) void desktopMedia.prepare();
-                  }}
-                  onMouseLeave={desktopMedia.cancelPreparation}
+                  onMouseDown={desktopMedia.onMouseDown}
                 >
                   <ZoomableImage
                     ref={zoomableImageRef}

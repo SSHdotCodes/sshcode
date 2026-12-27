@@ -48,6 +48,7 @@ import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as Persistence from "../platform/persistence.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
+import { atomWhileHidden } from "./runtime.ts";
 import { createServerEnvironmentAtoms } from "./server.ts";
 import { createWrappedAtoms, wrappedKey } from "./wrapped.ts";
 import { refreshUsage } from "./usage.ts";
@@ -822,6 +823,52 @@ it.effect("asks once per chat usage refresh and stops after the last reader leav
       yield* Effect.promise(() => vi.advanceTimersByTimeAsync(180_000));
       yield* Effect.yieldNow;
       expect(requests.length).toBe(4);
+    }),
+  ),
+);
+
+it.effect("a kept chat saves its totals without scanning usage again until it comes back", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      yield* Effect.addFinalizer(() => Effect.sync(() => vi.useRealTimers()));
+      const requests: ThreadUsageInput[] = [];
+      const { registry, atoms } = yield* makeHarness(undefined, undefined, (input) =>
+        Effect.sync(() => {
+          requests.push(input);
+          const totals = baseTotals(requests.length);
+          return {
+            readAt: "2026-09-04T12:00:00Z",
+            allTime: totals,
+            today: totals,
+            compactions: { count: 0, summarizedTokens: 0, unknownSizes: 0, last: null },
+            subagentRuns: 0,
+            subagents: [],
+            weeklyShare: null,
+            notes: [],
+          };
+        }),
+      );
+      const input = { threadId: ThreadId.make("kept"), timeZone: "UTC" };
+      const query = atoms.threadUsage({ environmentId: TARGET.environmentId, input });
+      const leave = registry.mount(query);
+      const settled = AtomRegistry.getResult(registry, query, { suspendOnWaiting: true });
+      expect((yield* settled).allTime.tokens.outputTokens).toBe(1);
+
+      // A hidden pane keeps its quieter subscription even past the five-minute cache lifetime.
+      const drop = registry.mount(atomWhileHidden(query));
+      leave();
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(10 * 60_000));
+      expect(requests).toEqual([input]);
+      const close = registry.mount(query);
+      drop();
+      expect(
+        Option.getOrThrow(AsyncResult.value(registry.get(query))).allTime.tokens.outputTokens,
+      ).toBe(1);
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(0));
+      expect((yield* settled).allTime.tokens.outputTokens).toBe(2);
+      expect(requests).toEqual([input, { ...input, awaitRefresh: true }]);
+      close();
     }),
   ),
 );

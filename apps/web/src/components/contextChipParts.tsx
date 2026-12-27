@@ -19,6 +19,7 @@ import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "./ui/popove
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 import { PullRequestLinkPreview } from "./pullRequest/PullRequestLinkPreview";
 import { usePullRequestPreviewTarget } from "~/lib/openPullRequestLink";
+import type { fileDragProps } from "~/lib/fileDrag";
 
 /** ContextChip kind for a pull request context in each display state. */
 export const PULL_REQUEST_CHIP_KINDS = {
@@ -217,6 +218,7 @@ export function ImageChipButton({
 }
 
 export function FileChip(props: {
+  dragProps?: ReturnType<typeof fileDragProps>;
   name: string;
   size: string;
   isVideo: boolean;
@@ -250,7 +252,7 @@ export function FileChip(props: {
         render={
           props.onOpen ? (
             <ContextChip
-              render={<button type="button" disabled={props.disabled} />}
+              render={<button type="button" disabled={props.disabled} {...props.dragProps} />}
               onClick={props.onOpen}
               onContextMenu={props.onContextMenu}
               {...attributes}

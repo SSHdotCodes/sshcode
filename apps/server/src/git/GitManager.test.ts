@@ -780,6 +780,7 @@ function preparePullRequestThread(
 }
 
 function makeManager(input?: {
+  prCacheSize?: number;
   ghScenario?: FakeGhScenario;
   sourceControlProvider?: SourceControlProvider["Service"];
   textGeneration?: Partial<FakeGitTextGeneration>;
@@ -923,7 +924,7 @@ function makeManager(input?: {
     if (input?.seed !== undefined) {
       yield* input.seed.pipe(Effect.provideContext(stores), Effect.orDie);
     }
-    const manager = yield* GitManager.make.pipe(
+    const manager = yield* GitManager.make(input?.prCacheSize).pipe(
       Effect.provide(layerManager),
       Effect.provideContext(stores),
     );
@@ -1016,6 +1017,7 @@ it.layer(layerGitManagerTest)("GitManager", (one) => {
       let remoteReads = 0;
       const workflowContext = yield* Layer.build(
         GitWorkflowService.layer.pipe(
+          Layer.provide(ServerSettings.layerTest()),
           Layer.provide(
             Layer.succeed(GitManager.GitManager, {
               ...manager,
@@ -1421,6 +1423,28 @@ it.layer(layerGitManagerTest)("GitManager", (one) => {
       expect(first.pr?.number).toBe(113);
       expect(second.pr?.number).toBe(113);
       expect(ghCalls.filter((call) => call.startsWith("pr list "))).toHaveLength(1);
+    }),
+  );
+
+  it.effect("refreshing one checkout does not evict another checkout's warm PR lookup", () =>
+    Effect.gen(function* () {
+      const first = yield* makeTempDir("git-quiet-");
+      const second = yield* makeTempDir("git-busy-");
+      yield* initRepoWithOrigin(first);
+      yield* initRepoWithOrigin(second);
+      const { manager, ghCalls } = yield* makeManager({ prCacheSize: 2 });
+      const read = (cwd: string) => manager.remoteStatus({ cwd }, { refreshUpstream: false });
+      const lookups = () => ghCalls.filter((call) => call.startsWith("pr list "));
+
+      yield* read(first);
+      yield* read(second);
+      expect(lookups()).toHaveLength(2);
+      yield* manager.invalidateStatus(second);
+      yield* read(second);
+      expect(lookups()).toHaveLength(3);
+
+      yield* read(first);
+      expect(lookups()).toHaveLength(3);
     }),
   );
 
@@ -4358,6 +4382,25 @@ it.layer(layerGitManagerTest)("GitManager", (one) => {
     }),
   );
 
+  it.effect("keeps the indentation of a typed message's first body line", () =>
+    Effect.gen(function* () {
+      const repoDir = yield* makeTempDir("t3code-git-manager-");
+      yield* initRepo(repoDir);
+      NodeFS.writeFileSync(NodePath.join(repoDir, "README.md"), "hello\nindented\n");
+
+      const { manager } = yield* makeManager();
+      yield* runStackedAction(manager, {
+        cwd: repoDir,
+        action: "commit",
+        commitMessage: "Fix the build\r\n \r\n    pnpm build\r\n    pnpm test\r\n",
+      });
+
+      expect((yield* runGit(repoDir, ["log", "-1", "--format=%B"])).stdout.trimEnd()).toBe(
+        "Fix the build\n\n    pnpm build\n    pnpm test",
+      );
+    }),
+  );
+
   it.effect("commits nothing when the checkout moves while the message is written", () =>
     Effect.gen(function* () {
       const repoDir = yield* makeTempDir("t3code-git-manager-");
@@ -4663,6 +4706,31 @@ it.layer(layerGitManagerTest)("GitManager", (one) => {
       expect(mergeBase).toBe(mainSha);
       expect(generatedCount).toBe(1);
     }),
+  );
+
+  it.effect.each(["typed", "written by the model"])(
+    "a slash in a commit subject %s does not become a branch folder",
+    (source) =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("t3code-git-manager-");
+        yield* initRepo(repoDir);
+        NodeFS.writeFileSync(NodePath.join(repoDir, "README.md"), "hello\nslash\n");
+        const { manager } = yield* makeManager({
+          textGeneration: {
+            generateCommitMessage: () =>
+              Effect.succeed({ subject: "Fix A/B test colours", body: "" }),
+          },
+        });
+
+        const result = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "commit",
+          featureBranch: true,
+          ...(source === "typed" ? { commitMessage: "Fix A/B test colours" } : {}),
+        });
+
+        expect(result.branch.name).toBe("feature/fix-a-b-test-colours");
+      }),
   );
 
   it.effect.each([
@@ -6473,6 +6541,7 @@ it.layer(layerGitManagerTest)("GitManager", (one) => {
         const events: string[] = [];
         const workflows = yield* Effect.forEach([0, 1], () =>
           GitWorkflowService.make.pipe(
+            Effect.provide(ServerSettings.layerTest()),
             // Cache the real filesystem result so startImmediately reaches lease acquisition.
             Effect.provideService(FileSystem.FileSystem, {
               ...fileSystem,
@@ -8277,16 +8346,17 @@ it.layer(layerGitManagerTest)("GitManager", (one) => {
           },
         });
 
-        const errorMessage = yield* preparePullRequestThread(manager, {
+        const error = yield* preparePullRequestThread(manager, {
           cwd,
           reference: "79",
           mode: "worktree",
-        }).pipe(
-          Effect.flip,
-          Effect.map((error) => error.message),
-        );
+        }).pipe(Effect.flip);
 
-        expect(errorMessage).toContain("already open in the project folder");
+        expect(error.message).toContain("already open in the project folder");
+        expect(error._tag === "GitManagerError" && error.checkoutConflict).toEqual({
+          path: NodeFS.realpathSync(repoDir),
+          branch: "feature/pr-root-only",
+        });
       }),
   );
 

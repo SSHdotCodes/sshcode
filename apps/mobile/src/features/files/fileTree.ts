@@ -53,7 +53,8 @@ function buildNodeSearchTerms(path: string): {
   const segments: string[] = [];
   const words: string[] = [];
 
-  for (const segment of path.split("/")) {
+  // A Mac stores some names with "é" or "회" in parts, which a keyboard types whole.
+  for (const segment of path.normalize("NFC").split("/")) {
     if (!segment) {
       continue;
     }

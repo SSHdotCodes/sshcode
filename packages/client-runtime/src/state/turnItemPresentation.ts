@@ -50,11 +50,9 @@ export function workspacePreparationRetryRunIds(
 
 /** A replaced streamed reply or the placeholder for a wake that did nothing. */
 export function turnItemIsWithdrawnReply(item: OrchestrationV2TurnItem): boolean {
-  return (
-    (item.type === "notification" && item.emptyWake === true) ||
-    (item.type === "assistant_message" &&
-      item.status === "cancelled" &&
-      !item.text &&
-      !item.attachments?.length)
-  );
+  if (item.type === "notification") return item.emptyWake === true;
+  if (item.status !== "cancelled") return false;
+  if (item.type === "reasoning") return !item.text;
+  if (item.type === "proposed_plan") return !item.markdown;
+  return item.type === "assistant_message" && !item.text && !item.attachments?.length;
 }

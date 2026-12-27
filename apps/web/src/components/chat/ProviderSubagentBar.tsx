@@ -8,10 +8,9 @@ import { isOrchestrationV2WorkActive } from "@t3tools/contracts";
 import { ArrowUpIcon, ArrowUpLeftIcon } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
 
-import { useKeptText } from "../../hooks/useKeptText";
+import { useKeptMessage } from "../../hooks/useKeptMessage";
 import { readNowSecond, subscribeNowSecond } from "../../hooks/useNowSecond";
 import type { ProviderInstanceEntry } from "../../providerInstances";
-import { useSendOnce } from "../../state/sendOnce";
 import { Button } from "../ui/button";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 
@@ -37,14 +36,18 @@ export function ProviderSubagentBar(props: {
   readonly onOpenParent: (() => void) | null;
   /** Sends a message through the parent chat; resolves false when it didn't go. */
   readonly onSendThroughParent:
-    | ((text: string, sendOnce: ReturnType<typeof useSendOnce>["sendOnce"]) => Promise<boolean>)
+    | ((text: string, sendOnce: ReturnType<typeof useKeptMessage>["sendOnce"]) => Promise<boolean>)
     | null;
   /** What this device sent through the parent, oldest first. */
   readonly sentThroughParent: ReadonlyArray<RelayedSubagentMessage>;
 }) {
   const statusRef = useRef<HTMLSpanElement>(null);
-  const [draft, setDraft] = useKeptText(`provider-subagent:${props.threadKey}`);
-  const { sendOnce, edited } = useSendOnce();
+  const {
+    text: draft,
+    setText: setDraft,
+    sendOnce,
+    clearSent,
+  } = useKeptMessage(`provider-subagent:${props.threadKey}`);
   const [sending, setSending] = useState(false);
   // Only decides whether a sent time needs its date; a mounted day is fine.
   const [labelNow] = useState(() => Date.now());
@@ -54,7 +57,7 @@ export function ProviderSubagentBar(props: {
     if (text === "" || sending || onSendThroughParent === null) return;
     setSending(true);
     try {
-      if (await onSendThroughParent(text, sendOnce)) setDraft("");
+      if (await onSendThroughParent(text, sendOnce)) clearSent();
     } finally {
       setSending(false);
     }
@@ -150,7 +153,6 @@ export function ProviderSubagentBar(props: {
           <input
             value={draft}
             onChange={(event) => {
-              edited();
               setDraft(event.target.value);
             }}
             disabled={sending}

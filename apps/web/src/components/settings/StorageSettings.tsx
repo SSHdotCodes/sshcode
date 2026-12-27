@@ -1,3 +1,4 @@
+import { parseKeptWorktreePaths } from "@t3tools/contracts";
 import {
   privateNameNow,
   usePrivacyLabel,
@@ -145,6 +146,66 @@ function WorktreesDirectoryRow() {
             if (!refused) updateSettings({ worktreesDirectory: folder });
           }}
         />
+      }
+    />
+  );
+}
+
+function KeptWorktreeFilesRow() {
+  const { environments, connectedEnvironments, targets } = useSettingsScope();
+  const { storageCleanup } = useScopedSettings();
+  const update = useUpdateScopedSettings();
+  const hidden = usePrivacyMode();
+  const key = JSON.stringify([
+    "keptPaths",
+    environments.map((entry) => entry.environmentId).sort(),
+  ]);
+  const [refused, setRefused] = useRefusedText(key);
+  if (
+    connectedEnvironments.some(
+      (entry) => !entry.serverConfig?.environment.capabilities.worktreeKeptPaths,
+    )
+  )
+    return null;
+  const value = storageCleanup.keptPaths ?? "";
+  const mixed = targets.some(({ settings }) => (settings.storageCleanup.keptPaths ?? "") !== value);
+  const savedInvalid = !mixed && parseKeptWorktreePaths(value) === null;
+  const invalid = refused !== null || savedInvalid;
+  return (
+    <SettingsRow
+      {...searchableSetting("storage-kept-files")}
+      description="Keep the whole worktree if any of these paths exist, even if Git ignores them. Separate paths with commas."
+      serverScoped
+      status={
+        invalid && !hidden ? (
+          <span role="alert">
+            {refused !== null ? "Not saved. " : "Invalid saved rule. "}Use paths from the worktree
+            root, without wildcards.
+          </span>
+        ) : mixed ? (
+          "Mixed across selected computers"
+        ) : undefined
+      }
+      control={
+        hidden ? (
+          "Names hidden"
+        ) : (
+          <DraftInput
+            key={key}
+            size="sm"
+            aria-label="Keep worktrees containing"
+            autoCapitalize="none"
+            spellCheck={false}
+            placeholder={mixed ? "Mixed" : ".env, data/local.db"}
+            aria-invalid={invalid || undefined}
+            value={refused ?? (mixed ? "" : value)}
+            onCommit={(text) => {
+              const entries = parseKeptWorktreePaths(text);
+              setRefused(entries ? null : text);
+              if (entries) update({ storageCleanup: { keptPaths: entries.join(", ") } });
+            }}
+          />
+        )
       }
     />
   );
@@ -861,8 +922,8 @@ export function StorageSettingsPanel() {
                     : settings.worktreeKeepWhen === "any-local-files"
                       ? "Includes ignored files, except node_modules."
                       : settings.worktreeKeepWhen === "tracked-changes"
-                        ? "Deletes untracked and ignored files, including .env."
-                        : "Keeps edits and untracked files. Deletes ignored files, including .env."
+                        ? "Deletes untracked and ignored files unless a kept path is present."
+                        : "Keeps edits and untracked files. Deletes ignored files unless a kept path is present."
                 }
                 serverScoped={!isProjectScope}
                 control={
@@ -895,6 +956,7 @@ export function StorageSettingsPanel() {
             )}
           </>
         )}
+        {!isProjectScope && <KeptWorktreeFilesRow />}
       </SettingsSection>
 
       {!isProjectScope && (

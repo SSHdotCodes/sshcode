@@ -1,8 +1,18 @@
 # Mobile notifications
 
-Sign in to T3 Connect, link your environments, and enable **Device Notifications** in **Settings → Notifications** to receive alerts when an agent finishes, fails, needs approval, or asks for input. Tap a notification to open its thread. Your environment must have agent activity publishing enabled.
+On a mobile build with T3 Connect, sign in and link the computer running
+your chats. On that computer, turn on **Publish agent activity** in
+**Settings → Connections**. For a command-line host, use `sshcode connect publish`
+to enable it and `sshcode connect publish --disable` to turn it off.
 
-Enable **Ongoing Agent Activity** on Android or **Live Activity Updates** on iOS to follow work without opening the app. Finished results remain visible for up to 15 minutes. You can dismiss an Android activity card without disabling alerts; turn off ongoing activity in Settings to stop future cards.
+On your phone, open **Settings → Notifications** and enable **Device Notifications**
+for finished chats, failures, approvals and questions. Tap an alert to open
+the chat.
+
+To follow work without opening the app, enable **Live Activity Updates** on
+iOS. On Android the switch is **Agent Live Updates** or **Ongoing Agent Activity**,
+depending on the device. Finished results remain visible for up to 15 minutes.
+Dismissing an Android card leaves future alerts on.
 
 Ordinary alerts stay quiet while the mobile app is in the foreground. Ongoing activity continues to update. Viewing a thread on another device does not silence your phone's alerts.
 

@@ -7,6 +7,7 @@ import {
 } from "~/lib/assistantTextSelection";
 import { toastManager } from "../ui/toast";
 import { observeResize } from "~/lib/observeResize";
+import { isLongTimelineJumpOffset } from "./timelineScrollTarget";
 import { deleteTextHighlight, setTextHighlight } from "~/lib/textHighlights";
 
 const CITATION_PULSE_DURATION_MS = 650;
@@ -187,24 +188,37 @@ export function observeAssistantCitationSource({
       );
       if (Math.abs(offset - state.scroll) > 1) {
         scrolling = true;
-        void list.scrollToOffset({ offset, animated: !reducedMotion }).then(
-          () => {
-            scrolling = false;
-            if (!stopped && !activation.dismissed) schedule();
-          },
-          () => {
-            scrolling = false;
-            if (stopped || activation.dismissed) return;
-            activation.dismissed = true;
-            clear();
-            request.onComplete();
-            toastManager.add({
-              type: "warning",
-              title: "Could not open the cited response",
-              description: "Click the citation to try again.",
-            });
-          },
-        );
+        void list
+          .scrollToOffset({
+            offset,
+            animated:
+              !reducedMotion &&
+              !isLongTimelineJumpOffset(
+                {
+                  scroll: state.scroll,
+                  scrollLength: state.scrollLength || scrollNode.clientHeight,
+                },
+                offset,
+              ),
+          })
+          .then(
+            () => {
+              scrolling = false;
+              if (!stopped && !activation.dismissed) schedule();
+            },
+            () => {
+              scrolling = false;
+              if (stopped || activation.dismissed) return;
+              activation.dismissed = true;
+              clear();
+              request.onComplete();
+              toastManager.add({
+                type: "warning",
+                title: "Could not open the cited response",
+                description: "Click the citation to try again.",
+              });
+            },
+          );
         return;
       }
       // A prepend or row measurement can still change geometry during the scroll promise.

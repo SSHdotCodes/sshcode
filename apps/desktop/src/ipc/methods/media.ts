@@ -104,7 +104,7 @@ export function startDesktopMediaDrag(
   allowedOriginUrl?: string,
 ): boolean {
   if (!isTrustedMediaSender(event, window, allowedOriginUrl)) return false;
-  const file = store.get(token);
+  const file = store.get(token, "drag");
   if (!file || !window) return false;
   try {
     const dragIcon = icon();

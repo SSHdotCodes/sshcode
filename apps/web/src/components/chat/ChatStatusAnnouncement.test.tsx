@@ -9,6 +9,9 @@ vi.mock("../../state/entities", () => ({ useChildThreadInputs: () => asking.chil
 import { useAnnouncements } from "../../lib/announce";
 import { ScreenReaderAnnouncer } from "../ScreenReaderAnnouncer";
 import { ChatStatusAnnouncement } from "./ChatStatusAnnouncement";
+import { DiscordTypingIndicator } from "./DiscordTypingIndicator";
+
+vi.mock("~/hooks/useTheme", () => ({ useUiMode: () => ["discord"] }));
 
 type Thread = Parameters<typeof ChatStatusAnnouncement>[0]["thread"];
 const chat = (runtime: string, over: object = {}) =>
@@ -68,6 +71,31 @@ it("says when the open chat starts, asks and finishes, and nothing in between", 
 
   act(() => vi.advanceTimersByTime(10_000));
   expect(spoken()).toEqual([]);
+});
+
+it("reports a turn once while the Discord composer also shows who is working", () => {
+  const turn = (working: boolean) =>
+    act(() =>
+      root.render(
+        <>
+          <ScreenReaderAnnouncer />
+          <ChatStatusAnnouncement
+            chatKey="sample"
+            thread={chat(working ? "running" : "completed")}
+          />
+          <DiscordTypingIndicator working={working} startedAt={null} providerName="Sample" />
+        </>,
+      ),
+    );
+  turn(false);
+  turn(true);
+  expect(host.textContent).toContain("Sample is working…");
+  const updates = [...host.querySelectorAll('[role="status"],[aria-live="polite"]')]
+    .map((region) => region.textContent)
+    .filter(Boolean);
+  expect(updates).toEqual(["Working"]);
+  turn(false);
+  expect(spoken()).toEqual(["Working", "Finished"]);
 });
 
 it("tells a stopped and a failed answer from a finished one", () => {

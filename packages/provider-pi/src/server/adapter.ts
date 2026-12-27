@@ -407,6 +407,7 @@ const PI_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "
 
 interface PiStreamItemState {
   readonly nativeItemId: string;
+  readonly messageOrdinal: number;
   readonly kind: "assistant_message" | "reasoning";
   text: string;
   completed: boolean;
@@ -475,6 +476,7 @@ interface AsyncPiStep {
 interface AsyncPiRun {
   readonly turn: ActivePiTurn;
   readonly toolCallId: string;
+  readonly toolItemId: string;
   readonly members: Map<string, string>;
   awaitingWake?: boolean;
   reported?: boolean;
@@ -498,6 +500,11 @@ const makeItemPosition = (
 
 const STEP_TASK_TOOLS = new Set(["task_create", "task_update", "task_list"]);
 
+interface PiToolItem {
+  readonly id: string;
+  parent?: string;
+}
+
 interface ActivePiTurn {
   readonly turnInput: ProviderAdapter.ProviderAdapterV2TurnInput;
   readonly providerTurn: OrchestrationV2ProviderTurn;
@@ -511,6 +518,8 @@ interface ActivePiTurn {
   readonly streamItems: Map<string, PiStreamItemState>;
   readonly openSubagents: Map<string, Map<string, OpenPiSubagent>>;
   readonly toolArgs: Map<string, unknown>;
+  readonly toolItems: Map<string, PiToolItem>;
+  nextToolOrdinal: number;
   /** The plan that carries Step Code's to-do list in this turn. */
   taskPlanId?: PlanId;
   /**
@@ -1303,6 +1312,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         startedAt: DateTime.Utc,
         updatedAt: DateTime.Utc,
         parentNativeItemId?: string,
+        nativeRefId = nativeItemId,
       ) => ({
         id: idAllocator.derive.turnItemFromProviderItem({
           driver,
@@ -1313,7 +1323,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           driver,
           nativeItemId,
         }),
-        nativeItemRef: providerRef(nativeItemId),
+        nativeItemRef: providerRef(nativeRefId),
         parentItemId:
           parentNativeItemId === undefined
             ? null
@@ -1334,6 +1344,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         startedAt: DateTime.Utc,
         completedAt: DateTime.Utc | null,
         parentNativeItemId?: string,
+        nativeRefId = nativeItemId,
       ) =>
         emit({
           type: "node.updated",
@@ -1358,7 +1369,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             countsForRun: false,
             providerThreadId: turn.turnInput.providerThread.id,
             providerTurnId: turn.providerTurn.id,
-            nativeItemRef: providerRef(nativeItemId),
+            nativeItemRef: providerRef(nativeRefId),
             runtimeRequestId: null,
             checkpointScopeId: null,
             startedAt,
@@ -1432,8 +1443,13 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
 
       // ── streaming text / reasoning ────────────────────────
 
-      const emitStreamItem = (turn: ActivePiTurn, item: PiStreamItemState, streaming: boolean) =>
+      const emitStreamItem = (
+        turn: ActivePiTurn,
+        item: PiStreamItemState,
+        status: "running" | "completed" | "cancelled",
+      ) =>
         Effect.gen(function* () {
+          const streaming = status === "running";
           const emittedAt = yield* DateTime.now;
           item.publishedText = item.text;
           const base = baseItemFields(turn, item.nativeItemId, item.startedAt, emittedAt);
@@ -1441,7 +1457,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             turn,
             item.nativeItemId,
             item.kind,
-            streaming ? "running" : "completed",
+            status,
             item.startedAt,
             streaming ? null : emittedAt,
           );
@@ -1455,7 +1471,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               driver,
               turnItem: {
                 ...base,
-                status: streaming ? "running" : "completed",
+                status,
                 title: null,
                 completedAt: streaming ? null : emittedAt,
                 type: "assistant_message",
@@ -1492,7 +1508,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             driver,
             turnItem: {
               ...base,
-              status: streaming ? "running" : "completed",
+              status,
               title: null,
               completedAt: streaming ? null : emittedAt,
               type: "reasoning",
@@ -1515,7 +1531,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                   item.publishedText === item.text ||
                   item.text.trim().length === 0
                   ? Effect.void
-                  : emitStreamItem(turn, item, true);
+                  : emitStreamItem(turn, item, "running");
               }),
             ),
             Effect.forkIn(scope),
@@ -1536,6 +1552,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         const startedAt = yield* DateTime.now;
         const item: PiStreamItemState = {
           nativeItemId,
+          messageOrdinal: turn.messageOrdinal,
           kind,
           text: "",
           completed: false,
@@ -1558,7 +1575,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           // A block that was shown and then started again empty still replaces what it showed.
           return item.text.trim().length === 0 && item.publishedText === undefined
             ? Effect.void
-            : emitStreamItem(turn, item, false);
+            : emitStreamItem(turn, item, "completed");
         });
 
       const completeOpenStreamItems = (turn: ActivePiTurn) =>
@@ -1567,6 +1584,21 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           (item) => completeStreamItem(turn, item),
           { discard: true },
         );
+
+      // Pi usually ends a failed message before announcing the retry, or can retry while
+      // a block of that message is still open. Only that message is written again, even if
+      // an earlier tool round also had text.
+      const withdrawFailedReply = Effect.fnUntraced(function* (turn: ActivePiTurn) {
+        const failedItems = [...turn.streamItems.values()].filter(
+          (item) => item.messageOrdinal === turn.messageOrdinal,
+        );
+        if (turn.failure === null && failedItems.every((item) => item.completed)) return;
+        for (const item of failedItems) {
+          item.completed = true;
+          item.text = "";
+          if (item.publishedText) yield* emitStreamItem(turn, item, "cancelled");
+        }
+      });
 
       // ── tools ─────────────────────────────────────────────
 
@@ -1647,6 +1679,16 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         });
       });
 
+      // Model-supplied ids can repeat, even within a turn. Keep the wire id for RPC
+      // updates and approvals, and give each execution its own node and row.
+      const toolItem = (turn: ActivePiTurn, callId: string): PiToolItem => {
+        const existing = turn.toolItems.get(callId);
+        if (existing !== undefined) return existing;
+        const item = { id: `${turn.turnInput.attemptId}:tool:${turn.nextToolOrdinal++}` };
+        turn.toolItems.set(callId, item);
+        return item;
+      };
+
       const emitToolItem = Effect.fnUntraced(function* (
         turn: ActivePiTurn,
         event: PiRpcRecord,
@@ -1655,6 +1697,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         const toolCallId = recordString(event, "toolCallId");
         const toolName = recordString(event, "toolName") ?? "tool";
         if (toolCallId === undefined) return;
+        if (phase === "start" && !openTools.has(toolCallId) && turn.toolStartedAt.has(toolCallId)) {
+          turn.toolItems.delete(toolCallId);
+          turn.toolStartedAt.delete(toolCallId);
+          turn.toolArgs.delete(toolCallId);
+        }
         if (phase === "end") openTools.delete(toolCallId);
         else openTools.set(toolCallId, turn);
         if (phase === "start") {
@@ -1687,17 +1734,22 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               : "failed"
             : "completed"
           : "running";
-        // Pi includes the parent on every phase of a nested call, even when an update arrives first.
-        const parent = recordString(event, "parentToolCallId");
-        const base = baseItemFields(turn, toolCallId, startedAt, emittedAt, parent);
+        // A background child can outlive its caller. Bind it at its first event,
+        // even an update, before another execution can reuse the caller's id.
+        const item = toolItem(turn, toolCallId);
+        const parentCallId = recordString(event, "parentToolCallId");
+        if (parentCallId !== undefined) item.parent ??= toolItem(turn, parentCallId).id;
+        const { id: itemId, parent } = item;
+        const base = baseItemFields(turn, itemId, startedAt, emittedAt, parent, toolCallId);
         yield* emitItemNode(
           turn,
-          toolCallId,
+          itemId,
           "tool_call",
           status,
           startedAt,
           completed ? emittedAt : null,
           parent,
+          toolCallId,
         );
         const shared = {
           ...base,
@@ -1713,7 +1765,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               threadId: turn.turnInput.threadId,
               runId: turn.turnInput.runId,
             });
-            const planNativeId = `${toolCallId}:proposal`;
+            const planNativeId = `${itemId}:proposal`;
             const planBase = baseItemFields(turn, planNativeId, startedAt, emittedAt);
             yield* emitItemNode(turn, planNativeId, "plan", "completed", startedAt, emittedAt);
             yield* emit({
@@ -1845,6 +1897,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           yield* emitSubagentTasks(
             turn,
             toolCallId,
+            itemId,
             resultRecord,
             status,
             isError ? outputText : "",
@@ -1854,8 +1907,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
 
       const publishSubagent = Effect.fnUntraced(function* (
         turn: ActivePiTurn,
-        toolCallId: string,
-        nativeTaskId: string,
+        parentItemId: string,
+        subagentNativeId: string,
+        nativeTaskRefId: string,
         { agent, description, task, model }: OpenPiSubagent,
         status: OrchestrationV2Subagent["status"],
         outputText: string,
@@ -1863,15 +1917,15 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         const emittedAt = yield* DateTime.now;
         const parentNodeId = idAllocator.derive.nodeFromProviderItem({
           driver,
-          nativeItemId: toolCallId,
+          nativeItemId: parentItemId,
         });
         const finished = status !== "running" && status !== "pending" && status !== "waiting";
         const subagentId = idAllocator.derive.nodeFromProviderItem({
           driver,
-          nativeItemId: nativeTaskId,
+          nativeItemId: subagentNativeId,
         });
-        const startedAt = turn.toolStartedAt.get(nativeTaskId) ?? emittedAt;
-        turn.toolStartedAt.set(nativeTaskId, startedAt);
+        const startedAt = turn.toolStartedAt.get(subagentNativeId) ?? emittedAt;
+        turn.toolStartedAt.set(subagentNativeId, startedAt);
         const progress =
           !finished && outputText.length > 0 ? { progress: outputText.slice(0, 200) } : {};
         const resultText = finished && outputText.length > 0 ? outputText.slice(0, 10_000) : null;
@@ -1889,7 +1943,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             providerInstanceId: options.instanceId,
             providerThreadId: turn.turnInput.providerThread.id,
             childThreadId: null,
-            nativeTaskRef: providerRef(nativeTaskId),
+            nativeTaskRef: providerRef(nativeTaskRefId),
             prompt: task,
             title: description ?? agent,
             model,
@@ -1906,7 +1960,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           type: "turn_item.updated",
           driver,
           turnItem: {
-            ...baseItemFields(turn, nativeTaskId, startedAt, emittedAt),
+            ...baseItemFields(
+              turn,
+              subagentNativeId,
+              startedAt,
+              emittedAt,
+              undefined,
+              nativeTaskRefId,
+            ),
             status,
             title: description ?? agent,
             completedAt: finished ? emittedAt : null,
@@ -2002,7 +2063,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           tracked.emitted.set(id, { status, agent, model });
           yield* publishSubagent(
             tracked.turn,
-            tracked.toolCallId,
+            tracked.toolItemId,
+            `${tracked.toolItemId}:subagent:${id}`,
             `${tracked.toolCallId}:subagent:${id}`,
             { agent, task: "", model },
             status,
@@ -2037,7 +2099,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       ) =>
         publishSubagent(
           run.turn,
-          run.toolCallId,
+          run.toolItemId,
+          `${run.toolItemId}:subagent:${index}`,
           `${run.toolCallId}:subagent:${index}`,
           task,
           status,
@@ -2048,12 +2111,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const openStepLane = Effect.fnUntraced(function* (
         turn: ActivePiTurn,
         toolCallId: string,
+        parentItemId: string,
         laneId: string,
         results: ReadonlyArray<unknown>,
       ) {
         const run = {
           turn,
           toolCallId,
+          toolItemId: parentItemId,
           members: new Map<string, string>(),
           emitted: new Map<string, AsyncPiStep>(),
           reported: true,
@@ -2182,13 +2247,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const emitSubagentTasks = Effect.fnUntraced(function* (
         turn: ActivePiTurn,
         toolCallId: string,
+        parentItemId: string,
         resultRecord: unknown,
         toolStatus: "running" | "failed" | "completed" | "interrupted",
         error: string,
       ) {
         const completed = toolStatus !== "running";
         const results = recordField(recordField(resultRecord, "details"), "results");
-        const open = turn.openSubagents.get(toolCallId) ?? new Map<string, OpenPiSubagent>();
+        const open = turn.openSubagents.get(parentItemId) ?? new Map<string, OpenPiSubagent>();
         if (!Array.isArray(results) && open.size === 0) return;
         const laneId = recordString(recordField(resultRecord, "details"), "agentId");
         if (
@@ -2198,8 +2264,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           Array.isArray(results) &&
           recordString(recordField(resultRecord, "details"), "status") === "running"
         ) {
-          turn.openSubagents.delete(toolCallId);
-          return yield* openStepLane(turn, toolCallId, laneId, results);
+          turn.openSubagents.delete(parentItemId);
+          return yield* openStepLane(turn, toolCallId, parentItemId, laneId, results);
         }
         const asyncId = recordString(recordField(resultRecord, "details"), "asyncId");
         if (
@@ -2213,6 +2279,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           const tracked: AsyncPiRun = {
             turn,
             toolCallId,
+            toolItemId: parentItemId,
             emitted: new Map<string, AsyncPiStep>(),
             members: new Map<string, string>(),
           };
@@ -2247,7 +2314,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           const agent = recordString(result, "agent");
           const task = recordString(result, "task");
           if (agent === undefined || task === undefined) continue;
-          const nativeTaskId = `${toolCallId}:subagent:${recordNumber(result, "step") ?? index}`;
+          const stepKey = recordNumber(result, "step") ?? index;
+          const nativeTaskRefId = `${toolCallId}:subagent:${stepKey}`;
+          const subagentNativeId = `${parentItemId}:subagent:${stepKey}`;
           const finished = completed || recordField(result, "finished") === true;
           const stopReason = recordString(result, "stopReason");
           const interrupted = finished && stopReason === "aborted";
@@ -2269,19 +2338,36 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             task,
             model: recordString(result, "model") ?? null,
           };
-          if (finished) open.delete(nativeTaskId);
-          else open.set(nativeTaskId, member);
-          yield* publishSubagent(turn, toolCallId, nativeTaskId, member, status, outputText);
+          if (finished) open.delete(String(stepKey));
+          else open.set(String(stepKey), member);
+          yield* publishSubagent(
+            turn,
+            parentItemId,
+            subagentNativeId,
+            nativeTaskRefId,
+            member,
+            status,
+            outputText,
+          );
         }
         if (!completed) {
-          if (open.size > 0) turn.openSubagents.set(toolCallId, open);
+          if (open.size > 0) turn.openSubagents.set(parentItemId, open);
           return;
         }
         // A thrown launch returns just the tool error, omitting children
         // already published as running. Close those exact rows.
-        turn.openSubagents.delete(toolCallId);
-        for (const [id, member] of open)
-          yield* publishSubagent(turn, toolCallId, id, member, toolStatus, error);
+        turn.openSubagents.delete(parentItemId);
+        for (const [stepKey, member] of open) {
+          yield* publishSubagent(
+            turn,
+            parentItemId,
+            `${parentItemId}:subagent:${stepKey}`,
+            `${toolCallId}:subagent:${stepKey}`,
+            member,
+            toolStatus,
+            error,
+          );
+        }
       });
 
       // ── extension UI prompts ──────────────────────────────
@@ -3170,7 +3256,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               if (!item.publishedText || firstParagraph) {
                 if (!item.text.trim()) return;
                 item.sentParagraph = firstParagraph;
-                yield* emitStreamItem(turn, item, true);
+                yield* emitStreamItem(turn, item, "running");
               } else yield* scheduleStreamFlush(turn, item);
               return;
             }
@@ -3315,7 +3401,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             // that failure only when Pi confirms that compaction will retry;
             // a successful non-retrying compaction must not erase an exhausted
             // provider retry.
-            if (event["willRetry"] === true) turn.failure = null;
+            if (event["willRetry"] === true) {
+              yield* withdrawFailedReply(turn);
+              turn.failure = null;
+            }
             turn.latestCompactionAfterTokens =
               nonNegativeInteger(result, "estimatedTokensAfter") ?? null;
             const summary = recordString(result, "summary");
@@ -3335,6 +3424,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           // The summary request of a compaction retries by itself, without an agent-level retry.
           case "summarization_retry_scheduled": {
             if (turn === null) return;
+            if (event["type"] === "auto_retry_start") yield* withdrawFailedReply(turn);
             const emittedAt = yield* DateTime.now;
             const attempt = Math.max(1, Math.trunc(recordNumber(event, "attempt") ?? 1));
             const reportedMaximum = Math.trunc(recordNumber(event, "maxAttempts") ?? attempt);
@@ -4764,6 +4854,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               messageOrdinal: 0,
               streamItems: new Map(),
               toolArgs: new Map(),
+              toolItems: new Map(),
+              nextToolOrdinal: 0,
               openSubagents: new Map(),
               toolStartedAt: new Map(),
               interrupted: false,

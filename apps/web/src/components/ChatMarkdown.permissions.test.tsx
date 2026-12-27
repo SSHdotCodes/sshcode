@@ -166,7 +166,7 @@ beforeEach(() => {
   state.toast.mockReset();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("window", {});
-  vi.stubGlobal("navigator", { clipboard: { writeText: state.copy } });
+  vi.stubGlobal("navigator", { platform: "MacIntel", clipboard: { writeText: state.copy } });
 });
 
 afterEach(async () => {
@@ -212,6 +212,52 @@ it("removes host actions after revocation while keeping file preview and copying
   await act(async () => anchor().props.onClick(menuEvent()));
   expect(state.openFile).toHaveBeenCalledWith(threadRef, "docs/readme.md", undefined);
   expect(state.openEditor).not.toHaveBeenCalled();
+});
+
+it("opens the file an agent named from inside its package, and one that exists as written", async () => {
+  const files = ["packages/server/src/cloud/http.ts", "docs/readme.md"];
+  state.search.mockImplementation(async ({ input }) =>
+    AsyncResult.success(
+      input.path === undefined
+        ? { entries: files.map((path) => ({ path, kind: "file" })) }
+        : files.some((path) => input.path === `/work/${path}`)
+          ? { kind: "file" }
+          : null,
+    ),
+  );
+  await renderMarkdown("[http.ts](cloud/http.ts:42)");
+  await act(async () => anchor().props.onClick(menuEvent()));
+  expect(state.openFile).toHaveBeenLastCalledWith(threadRef, files[0], 42);
+  state.choose.mockResolvedValue("open");
+  await openContextMenu();
+  expect(state.openEditor).toHaveBeenLastCalledWith(
+    expect.objectContaining({ input: expect.objectContaining({ cwd: `/work/${files[0]}:42` }) }),
+  );
+
+  state.search.mockClear();
+  await renderMarkdown("[Readme](docs/readme.md)");
+  await act(async () => anchor().props.onClick(menuEvent()));
+  expect(state.openFile).toHaveBeenLastCalledWith(threadRef, files[1], undefined);
+  // Nothing is searched for a link that is right.
+  expect(state.search).toHaveBeenCalledOnce();
+  await renderMarkdown("[Install](docs/readme.md#6-%E8%AE%BE%E7%BD%AE)");
+  await act(async () => anchor().props.onClick(menuEvent()));
+  expect(state.openFile).toHaveBeenLastCalledWith(threadRef, files[1], "6-设置");
+});
+
+it("opens a file link as written while its computer is reconnecting and gives no answer", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    state.search.mockReturnValue(new Promise(() => undefined));
+    await renderMarkdown("[http.ts](cloud/http.ts:42)");
+    await act(async () => anchor().props.onClick(menuEvent()));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    expect(state.openFile).toHaveBeenLastCalledWith(threadRef, "cloud/http.ts", 42);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("does not launch an editor after revocation during a native context menu", async () => {

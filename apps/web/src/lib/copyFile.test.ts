@@ -1,6 +1,7 @@
 import { AssetFileSaveError, EnvironmentId, ThreadId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
+import type { DragEvent, MouseEvent } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 interface ToastOptions {
@@ -30,6 +31,7 @@ vi.mock("../rpc/atomRegistry", () => ({ appAtomRegistry: { get: () => mocks.conf
 vi.mock("../state/server", () => ({ serverEnvironment: { configValueAtom: () => ({}) } }));
 vi.mock("../state/assets", () => ({ assetEnvironment: { createUrl: mocks.createUrl } }));
 vi.mock("../state/session", () => ({
+  readEnvironmentScope: () => true,
   readPreparedConnection: (environmentId: string) => ({
     httpBaseUrl: "http://127.0.0.1:3773",
     target: mocks.preparedTarget
@@ -45,6 +47,7 @@ vi.mock("./environmentFetch", async (importOriginal) => ({
 }));
 
 const { canCopyFile, copyAsset, copyKeptFile, copyLinkedFile } = await import("./copyFile");
+const { fileDragProps } = await import("./fileDrag");
 
 const here = EnvironmentId.make("this-mac");
 const elsewhere = EnvironmentId.make("tower");
@@ -58,6 +61,7 @@ const file = {
 function macApp(options?: { readonly localEnvironmentEnabled?: boolean }) {
   const clipboard: Array<{ readonly name: string; readonly bytes?: number[] }> = [];
   const bridge = {
+    prepareDrag: vi.fn(async () => "prepared"),
     written: [] as number[],
     replaced: false,
     original: vi.fn(async (path: string) => {
@@ -75,8 +79,10 @@ function macApp(options?: { readonly localEnvironmentEnabled?: boolean }) {
     }),
     drop: vi.fn(async () => undefined),
   };
+  const drag = vi.fn();
   vi.stubGlobal("window", {
     desktopBridge: {
+      dragDesktopMedia: drag,
       getHostEnvironmentId: async () => here,
       ...(options?.localEnvironmentEnabled === undefined
         ? {}
@@ -84,7 +90,7 @@ function macApp(options?: { readonly localEnvironmentEnabled?: boolean }) {
       copyFile: bridge,
     },
   });
-  return { bridge, clipboard };
+  return { bridge, clipboard, drag };
 }
 const said = () => {
   const last = mocks.update.mock.calls.at(-1)?.[1] ?? mocks.add.mock.calls.at(-1)?.[0];
@@ -120,6 +126,58 @@ it("is offered in the Mac app to whoever may save files from that computer, and 
   // A guest, a linked or a lesser device: the computer does not announce it to them.
   mocks.config = { saveFiles: undefined };
   expect(canCopyFile(elsewhere)).toBe(false);
+});
+
+it("drags the saved attachment without replacing the clipboard or giving out a path", async () => {
+  const { bridge, clipboard, drag } = macApp();
+  const attachment = {
+    type: "file",
+    id: "notes",
+    mimeType: "text/plain",
+    name: "notes.txt",
+    sizeBytes: 3,
+  } as const;
+  const source = { environmentId: elsewhere, attachment };
+  const target = fileDragProps(source)!;
+  await target.onMouseDown({ button: 0 } as MouseEvent);
+  expect(mocks.createUrl).toHaveBeenCalledWith({
+    environmentId: elsewhere,
+    input: {
+      resource: {
+        _tag: "attachment",
+        attachmentId: "notes",
+        fileName: "notes.txt",
+        mimeType: "text/plain",
+        disposition: "attachment",
+      },
+    },
+  });
+  expect(bridge.prepareDrag).toHaveBeenCalledWith("notes.txt", new Uint8Array([1, 2, 3]));
+  target.onDragStart({ preventDefault: vi.fn() } as unknown as DragEvent);
+  expect(drag).toHaveBeenCalledExactlyOnceWith("prepared");
+  expect(clipboard).toEqual([]);
+  expect(
+    fileDragProps({ ...source, attachment: { ...attachment, downloadable: false } }),
+  ).toBeUndefined();
+});
+
+it("does not prepare a drag without save access or hand out an oversized file", async () => {
+  const { bridge, drag } = macApp();
+  const target = fileDragProps(file)!;
+  const down = () => target.onMouseDown({ button: 0 } as MouseEvent);
+  mocks.config = { saveFiles: undefined };
+  await down();
+  expect(mocks.createUrl).not.toHaveBeenCalled();
+  mocks.config = { saveFiles: true };
+  mocks.environmentFetch.mockResolvedValueOnce(
+    new Response(null, { headers: { "content-length": "500000000" } }),
+  );
+  await down();
+  target.onDragStart({ preventDefault: vi.fn() } as unknown as DragEvent);
+  await Promise.resolve();
+  expect(bridge.prepareDrag).not.toHaveBeenCalled();
+  expect(drag).not.toHaveBeenCalled();
+  expect(said().description).toContain("Use Copy file");
 });
 
 it("puts a file of this Mac on the clipboard as it is, after its server agreed", async () => {

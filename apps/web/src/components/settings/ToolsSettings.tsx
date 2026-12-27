@@ -19,16 +19,19 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import type {
   AgentToolPolicy,
+  AgentToolsState,
   EnvironmentId,
   ProviderInstanceId,
   ServerProvider,
 } from "@t3tools/contracts";
+import { ChevronRightIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { agentToolsEnvironment, serverEnvironment } from "../../state/server";
 import { useEnvironmentQuery } from "../../state/query";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { Input } from "../ui/input";
 import { ListState } from "../ui/list-state";
 import { Switch } from "../ui/switch";
@@ -39,16 +42,14 @@ import { searchableSetting } from "./settingsSearch";
 import { McpServersSettings, SkillDefaultsSettings } from "./McpServersSettings";
 import { SharedSkillsSettings } from "./SharedSkillsSettings";
 
-/** `state` greys out the button that would change nothing, so a long list reads at a glance. */
+/** Every tool at once clears single choices too, so it takes a named button, not a switch. */
 function BulkToolActions({
   label,
   disabled,
-  state,
   onChange,
 }: {
   readonly label: string;
   readonly disabled: boolean;
-  readonly state?: "all" | "none" | "some";
   readonly onChange: (enabled: boolean) => void;
 }) {
   return (
@@ -56,7 +57,7 @@ function BulkToolActions({
       <Button
         size="sm"
         variant="outline"
-        disabled={disabled || state === "all"}
+        disabled={disabled}
         onClick={() => onChange(true)}
         aria-label={`Enable all ${label}`}
       >
@@ -65,7 +66,7 @@ function BulkToolActions({
       <Button
         size="sm"
         variant="outline"
-        disabled={disabled || state === "none"}
+        disabled={disabled}
         onClick={() => onChange(false)}
         aria-label={`Disable all ${label}`}
       >
@@ -75,17 +76,135 @@ function BulkToolActions({
   );
 }
 
-function providerToolSource(policy: AgentToolPolicy, tool: string, provider: ProviderInstanceId) {
-  const setting = resolveAgentToolSetting(policy, tool, provider);
-  switch (setting.source) {
-    case "provider-tool":
-      return `Chosen for this provider. ${resolveAgentToolSetting(policy, tool).enabled ? "On" : "Off"} for all providers.`;
-    case "provider-default":
-      return `${setting.enabled ? "On" : "Off"} for this whole provider.`;
-    case "global-tool":
-    case "global-default":
-      return `${setting.enabled ? "On" : "Off"} for all providers.`;
-  }
+type AgentTool = AgentToolsState["tools"][number];
+
+/** One group: its switch, and its tools once it is opened or a search finds some of them. */
+function ToolGroup({
+  group,
+  tools,
+  shownTools,
+  policy,
+  provider,
+  providerIds,
+  searching,
+  disabled,
+  save,
+}: {
+  readonly group: string;
+  readonly tools: ReadonlyArray<AgentTool>;
+  readonly shownTools: ReadonlyArray<AgentTool>;
+  readonly policy: AgentToolPolicy;
+  readonly provider: ServerProvider | undefined;
+  readonly providerIds: ReadonlyArray<ProviderInstanceId>;
+  readonly searching: boolean;
+  readonly disabled: boolean;
+  readonly save: (policy: AgentToolPolicy) => void;
+}) {
+  const [opened, setOpened] = useState(false);
+  // What a search found is in view at once; a group can still be folded away while it lasts.
+  const [foldedSearch, setFoldedSearch] = useState(false);
+  if (!searching && foldedSearch) setFoldedSearch(false);
+  const open = searching ? !foldedSearch : opened;
+  const providerId = provider?.instanceId;
+  const providerName = provider ? (provider.displayName ?? provider.driver) : "All providers";
+  const title = group.slice(0, 1).toUpperCase() + group.slice(1);
+  const enabledCount = tools.filter(
+    (tool) => resolveAgentToolSetting(policy, tool.name, providerId).enabled,
+  ).length;
+  const mixed = enabledCount > 0 && enabledCount < tools.length;
+
+  return (
+    <Collapsible
+      open={open}
+      onOpenChange={(next) => (searching ? setFoldedSearch(!next) : setOpened(next))}
+    >
+      <SettingsRow
+        serverScoped
+        compactControl
+        className="relative"
+        title={
+          // The whole row opens it; the switch lies above.
+          <CollapsibleTrigger className="group flex items-center gap-1 rounded-md text-left outline-none before:absolute before:inset-0 before:rounded-lg focus-visible:before:ring-2 focus-visible:before:ring-inset focus-visible:before:ring-ring">
+            {title}
+            <ChevronRightIcon
+              aria-hidden
+              className="size-4 shrink-0 text-muted-foreground transition-transform duration-150 group-data-panel-open:rotate-90 motion-reduce:transition-none"
+            />
+          </CollapsibleTrigger>
+        }
+        description={
+          <span className="line-clamp-1">{tools.map((tool) => tool.title).join(", ")}</span>
+        }
+        control={
+          <div className="relative flex items-center gap-3">
+            <span className="text-xs text-muted-foreground tabular-nums">
+              {mixed
+                ? `${enabledCount} of ${tools.length} on`
+                : `${tools.length} ${tools.length === 1 ? "tool" : "tools"}`}
+            </span>
+            <Switch
+              aria-label={`${providerName}: all ${group.endsWith("tools") ? group : `${group} tools`}`}
+              checked={enabledCount === tools.length}
+              mixed={mixed}
+              disabled={disabled}
+              onCheckedChange={(enabled) =>
+                save(setAgentToolGroupEnabled(policy, tools, Boolean(enabled), providerId))
+              }
+            />
+          </div>
+        }
+      />
+      <CollapsiblePanel>
+        <div className="border-t border-border/50 pl-3 *:not-first:border-t *:not-first:border-border/50 sm:pl-4 [&>[data-slot=settings-row]]:rounded-none">
+          {shownTools.map((tool) => {
+            const setting = resolveAgentToolSetting(policy, tool.name, providerId);
+            const overrideCount =
+              providerId === undefined
+                ? countProviderAgentToolOverrides(policy, tool.name, providerIds)
+                : 0;
+            const notes = [
+              tool.readonly ? "Read only" : null,
+              overrideCount > 0
+                ? `${overrideCount} ${overrideCount === 1 ? "provider has its" : "providers have their"} own choice`
+                : null,
+              setting.source === "provider-tool"
+                ? `Chosen for this provider. ${resolveAgentToolSetting(policy, tool.name).enabled ? "On" : "Off"} for all providers.`
+                : null,
+            ].filter((note) => note !== null);
+            return (
+              <SettingsRow
+                key={tool.name}
+                serverScoped
+                compactControl
+                title={tool.title}
+                description={agentToolSummary(tool.description)}
+                status={notes.join(" · ") || undefined}
+                control={
+                  <Switch
+                    aria-label={`${providerName}: ${tool.title}`}
+                    checked={setting.enabled}
+                    disabled={disabled}
+                    onCheckedChange={(enabled) =>
+                      save(
+                        providerId === undefined
+                          ? setGlobalAgentToolEnabled(policy, tool.name, Boolean(enabled))
+                          : setProviderAgentToolEnabled(
+                              policy,
+                              providerId,
+                              tool.name,
+                              Boolean(enabled),
+                            ),
+                      )
+                    }
+                  />
+                }
+              />
+            );
+          })}
+        </div>
+      </CollapsiblePanel>
+    </Collapsible>
+  );
 }
 
 /** Skills & tools: the shared skill library, then which SSHCode tools agents get. */
@@ -188,6 +307,8 @@ function ToolsEnvironmentSettings({
   const providerIds = useMemo(() => providers.map((provider) => provider.instanceId), [providers]);
   const groups = useMemo(() => groupAgentToolDescriptors(state?.tools ?? []), [state?.tools]);
   const disabled = saving || !canWrite || policy === undefined;
+  const searching = search.trim() !== "";
+  const selectedName = selectedProvider?.displayName ?? selectedProvider?.driver;
   const refreshTools = useAtomCommand(agentToolsEnvironment.refresh, {
     label: "refresh agent tools",
     reportFailure: false,
@@ -256,255 +377,146 @@ function ToolsEnvironmentSettings({
     );
   }
 
+  const shownGroups = Array.from(groups).flatMap(([group, tools]) => {
+    const shownTools = tools.filter((tool) => visibleTools.includes(tool));
+    return shownTools.length > 0 ? [{ group, tools, shownTools }] : [];
+  });
+
   return (
     <SettingsPageContainer>
       {skills}
-      <div className="space-y-3 px-3 sm:px-4">
-        <p className="max-w-2xl text-xs leading-relaxed text-muted-foreground">
-          Turn SSHCode's own tools on or off. Tools that come with an agent or a plugin are not
-          affected. A choice for one provider wins over the one for all providers.
-        </p>
-        <div className="flex flex-wrap gap-2">
-          <Select
-            value={selectedProvider?.instanceId ?? ""}
-            onValueChange={(value) => setSelectedProviderId(value ?? "")}
-          >
-            <SelectTrigger className="w-full sm:w-72" aria-label="Tool settings provider">
-              <SelectValue>
-                {selectedProvider?.displayName ?? selectedProvider?.driver ?? "All providers"}
-              </SelectValue>
-            </SelectTrigger>
-            <SelectPopup>
-              <SelectItem value="">All providers</SelectItem>
-              {providers.map((provider) => (
-                <SelectItem key={provider.instanceId} value={provider.instanceId}>
-                  {provider.displayName ?? provider.driver}
-                </SelectItem>
-              ))}
-            </SelectPopup>
-          </Select>
-          <Input
-            type="search"
-            value={search}
-            onChange={(event) => setSearch(event.currentTarget.value)}
-            placeholder="Search tools"
-            aria-label="Search SSHCode tools"
-            className="min-w-48 flex-1"
-          />
+      <SettingsSection
+        {...searchableSetting("tools")}
+        title="SSHCode tools"
+        headerAction={
+          selectedProvider && policy?.providers[selectedProvider.instanceId] !== undefined ? (
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={disabled || isProjectScope}
+              onClick={() =>
+                void save(resetProviderAgentTools(policy, selectedProvider.instanceId))
+              }
+            >
+              Use the choices for all providers
+            </Button>
+          ) : undefined
+        }
+      >
+        <div className="space-y-3 px-3 pt-2 pb-3 sm:px-4">
+          <p className="max-w-2xl text-xs leading-relaxed text-muted-foreground">
+            What agents can do in SSHCode. Tools that come with an agent or a plugin are not
+            affected. A choice for one provider wins over the one for all providers.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Select
+              value={selectedProvider?.instanceId ?? ""}
+              onValueChange={(value) => setSelectedProviderId(value ?? "")}
+            >
+              <SelectTrigger className="w-full sm:w-72" aria-label="Tool settings provider">
+                <SelectValue>{selectedName ?? "All providers"}</SelectValue>
+              </SelectTrigger>
+              <SelectPopup>
+                <SelectItem value="">All providers</SelectItem>
+                {providers.map((provider) => (
+                  <SelectItem key={provider.instanceId} value={provider.instanceId}>
+                    {provider.displayName ?? provider.driver}
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
+            <Input
+              type="search"
+              value={search}
+              onChange={(event) => setSearch(event.currentTarget.value)}
+              placeholder="Search tools"
+              aria-label="Search SSHCode tools"
+              className="min-w-48 flex-1"
+            />
+          </div>
+          {query.error ? (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-4 rounded-xl border border-destructive/40 bg-destructive/5 px-4 py-3 text-xs text-destructive"
+            >
+              <span>Could not load the tool catalog: {query.error}</span>
+              <Button size="xs" variant="outline" onClick={() => void reload()}>
+                Try again
+              </Button>
+            </div>
+          ) : null}
+          {saveError ? (
+            <p role="alert" className="text-xs text-destructive">
+              Tool settings were not saved: {saveError}
+            </p>
+          ) : null}
+          {!canWrite ? (
+            <p className="text-xs text-muted-foreground">
+              This connection has read-only access. Ask for settings write permission to change
+              tools.
+            </p>
+          ) : null}
         </div>
-      </div>
 
-      {query.error ? (
-        <div
-          role="alert"
-          className="mx-3 flex items-center justify-between gap-4 rounded-xl border border-destructive/40 bg-destructive/5 px-4 py-3 text-xs text-destructive sm:mx-4"
-        >
-          <span>Could not load the tool catalog: {query.error}</span>
-          <Button size="xs" variant="outline" onClick={() => void reload()}>
-            Try again
-          </Button>
-        </div>
-      ) : null}
-      {saveError ? (
-        <p role="alert" className="px-3 text-xs text-destructive sm:px-4">
-          Tool settings were not saved: {saveError}
-        </p>
-      ) : null}
-      {!canWrite ? (
-        <p className="px-3 text-xs text-muted-foreground sm:px-4">
-          This connection has read-only access. Ask for settings write permission to change tools.
-        </p>
-      ) : null}
-
-      {!state && query.isPending ? (
-        <SettingsSection title="Tools">
+        {!state && query.isPending ? (
           <ListState
             loading
             title="Loading SSHCode tools"
             description="Loading the tool catalog."
           />
-        </SettingsSection>
-      ) : !state ? null : policy === undefined ? null : (
-        <>
-          <SettingsSection {...searchableSetting("tools")} title="Tool groups">
-            {Array.from(groups)
-              .filter(([, tools]) => tools.some((tool) => visibleTools.includes(tool)))
-              .map(([group, tools]) => {
-                const enabledCount = tools.filter(
-                  (tool) =>
-                    resolveAgentToolSetting(policy, tool.name, selectedProvider?.instanceId)
-                      .enabled,
-                ).length;
-                return (
-                  <SettingsRow
-                    key={group}
-                    serverScoped
-                    title={group.slice(0, 1).toUpperCase() + group.slice(1)}
-                    description={`${enabledCount} of ${tools.length} on`}
-                    control={
-                      <BulkToolActions
-                        label={group.endsWith("tools") ? group : `${group} tools`}
-                        disabled={disabled}
-                        // A provider row can still pin an inherited value, so only global rows go inert.
-                        state={
-                          selectedProvider !== undefined
-                            ? "some"
-                            : enabledCount === tools.length
-                              ? "all"
-                              : enabledCount === 0
-                                ? "none"
-                                : "some"
-                        }
-                        onChange={(enabled) =>
-                          void save(
-                            setAgentToolGroupEnabled(
-                              policy,
-                              tools,
-                              enabled,
-                              selectedProvider?.instanceId,
-                            ),
-                          )
-                        }
-                      />
-                    }
-                  />
-                );
-              })}
-          </SettingsSection>
-          {selectedProvider === undefined ? (
-            <SettingsSection title="All providers">
-              <SettingsRow
-                serverScoped
-                title="All SSHCode tools"
-                description="Turns every tool on or off for all providers, and clears what you chose for a single provider."
-                control={
-                  <BulkToolActions
-                    label="SSHCode tools globally"
-                    disabled={disabled}
-                    onChange={(enabled) => void save(replaceAgentToolPolicy(enabled))}
-                  />
+        ) : null}
+        {state && policy !== undefined && !searching ? (
+          <SettingsRow
+            serverScoped
+            title={selectedProvider ? `All tools for ${selectedName}` : "All SSHCode tools"}
+            description={
+              selectedProvider
+                ? "Turns every tool on or off for this provider only."
+                : "Turns every tool on or off for all providers, and clears what you chose for a single provider."
+            }
+            control={
+              <BulkToolActions
+                label={selectedProvider ? `tools for ${selectedName}` : "SSHCode tools globally"}
+                disabled={disabled}
+                onChange={(enabled) =>
+                  void save(
+                    selectedProvider
+                      ? setAllProviderAgentToolsEnabled(
+                          policy,
+                          selectedProvider.instanceId,
+                          enabled,
+                        )
+                      : replaceAgentToolPolicy(enabled),
+                  )
                 }
               />
-              {visibleTools.map((tool) => {
-                const setting = resolveAgentToolSetting(policy, tool.name);
-                const overrideCount = countProviderAgentToolOverrides(
-                  policy,
-                  tool.name,
-                  providerIds,
-                );
-                return (
-                  <SettingsRow
-                    key={tool.name}
-                    serverScoped
-                    title={tool.title}
-                    description={agentToolSummary(tool.description)}
-                    status={
-                      <>
-                        {tool.group}
-                        {tool.readonly ? " · Read only" : ""}
-                        {overrideCount > 0
-                          ? ` · ${overrideCount} ${overrideCount === 1 ? "provider has its" : "providers have their"} own choice`
-                          : ""}
-                      </>
-                    }
-                    control={
-                      <Switch
-                        aria-label={`All providers: ${tool.title}`}
-                        checked={setting.enabled}
-                        disabled={disabled}
-                        onCheckedChange={(enabled) =>
-                          void save(setGlobalAgentToolEnabled(policy, tool.name, Boolean(enabled)))
-                        }
-                      />
-                    }
-                  />
-                );
-              })}
-            </SettingsSection>
-          ) : null}
-
-          {providers
-            .filter((provider) => provider === selectedProvider)
-            .map((provider) => {
-              const providerName = provider.displayName ?? provider.driver;
-              const customized = policy.providers[provider.instanceId] !== undefined;
-              return (
-                <SettingsSection
-                  key={provider.instanceId}
-                  title={providerName}
-                  id={`tools-provider-${provider.instanceId}`}
-                  headerAction={
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      disabled={disabled || !customized || isProjectScope}
-                      onClick={() =>
-                        void save(resetProviderAgentTools(policy, provider.instanceId))
-                      }
-                    >
-                      Use the choices for all providers
-                    </Button>
-                  }
-                >
-                  <SettingsRow
-                    serverScoped
-                    title={`All tools for ${providerName}`}
-                    description="Turns every tool on or off for this provider only."
-                    control={
-                      <BulkToolActions
-                        label={`tools for ${providerName}`}
-                        disabled={disabled}
-                        onChange={(enabled) =>
-                          void save(
-                            setAllProviderAgentToolsEnabled(policy, provider.instanceId, enabled),
-                          )
-                        }
-                      />
-                    }
-                  />
-                  {visibleTools.map((tool) => {
-                    const setting = resolveAgentToolSetting(policy, tool.name, provider.instanceId);
-                    return (
-                      <SettingsRow
-                        key={tool.name}
-                        serverScoped
-                        title={tool.title}
-                        description={agentToolSummary(tool.description)}
-                        status={providerToolSource(policy, tool.name, provider.instanceId)}
-                        control={
-                          <Switch
-                            aria-label={`${providerName}: ${tool.title}`}
-                            checked={setting.enabled}
-                            disabled={disabled}
-                            onCheckedChange={(enabled) =>
-                              void save(
-                                setProviderAgentToolEnabled(
-                                  policy,
-                                  provider.instanceId,
-                                  tool.name,
-                                  Boolean(enabled),
-                                ),
-                              )
-                            }
-                          />
-                        }
-                      />
-                    );
-                  })}
-                </SettingsSection>
-              );
-            })}
-          {visibleTools.length === 0 ? (
-            <SettingsSection title="Search results">
-              <ListState
-                title="No tools found"
-                description="Try a tool name, description, or group."
-                align="center"
+            }
+          />
+        ) : null}
+        {state && policy !== undefined
+          ? shownGroups.map(({ group, tools, shownTools }) => (
+              <ToolGroup
+                key={group}
+                group={group}
+                tools={tools}
+                shownTools={shownTools}
+                policy={policy}
+                provider={selectedProvider}
+                providerIds={providerIds}
+                searching={searching}
+                disabled={disabled}
+                save={(next) => void save(next)}
               />
-            </SettingsSection>
-          ) : null}
-        </>
-      )}
+            ))
+          : null}
+        {state && shownGroups.length === 0 ? (
+          <ListState
+            title="No tools found"
+            description="Try a tool name, description, or group."
+            align="center"
+          />
+        ) : null}
+      </SettingsSection>
     </SettingsPageContainer>
   );
 }

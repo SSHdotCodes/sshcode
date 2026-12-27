@@ -15,8 +15,10 @@ import { connectWindows } from "./chatWindow/windowMessages";
 import { installChatSwitchTiming } from "./lib/chatSwitchTiming";
 import { installPendingControlFocus } from "./lib/pendingControlFocus";
 import { renderRoot } from "./lib/renderRoot";
+import { installUnseenPage } from "./lib/unseenPage";
 
 prepareProviderAuthDelivery();
+installUnseenPage();
 
 // Electron loads the app from a file-backed shell, so hash history avoids path resolution issues.
 const history = isElectron ? createHashHistory() : createBrowserHistory();

@@ -15,6 +15,7 @@ const state = vi.hoisted(() => ({
     serverConfig: { settings: ServerSettings };
   }>,
   save: vi.fn(),
+  hosts: [] as object[],
 }));
 
 vi.mock("~/hooks/usePrivacyMode", () => import("~/test/namesShown"));
@@ -59,7 +60,7 @@ vi.mock("../../state/query", () => ({
           installHint: "",
         },
       ],
-      sourceControlProviders: [],
+      sourceControlProviders: state.hosts,
     },
     error: null,
     isPending: false,
@@ -150,4 +151,25 @@ it("sets the fetch interval on every computer without copying the first one's ot
   expect(tower!.baseProfile).toBe("performance");
   expect(Duration.toSeconds(tower!.overrides.providerHealthRefreshInterval!)).toBe(77);
   expect(tower!.overrides.pauseWhenHostLocked).toBeUndefined();
+});
+
+it("warns only about a host whose tool is installed but signed out", async () => {
+  const signedOut = {
+    status: "unauthenticated",
+    account: Option.none(),
+    host: Option.none(),
+    detail: Option.none(),
+  };
+  const host = { version: Option.none(), installHint: "Install it.", auth: signedOut };
+  state.hosts = [
+    { ...host, kind: "github", label: "GitHub", status: "available", executable: "gh" },
+    { ...host, kind: "gitlab", label: "GitLab", status: "missing", executable: "glab" },
+    { ...host, kind: "bitbucket", label: "Bitbucket", status: "available" },
+  ];
+  state.environments = [computer("Mac", DEFAULT_SERVER_SETTINGS.backgroundActivity)];
+  await act(async () => root.render(<SourceControlSettingsPanel />));
+  state.hosts = [];
+  expect(container.textContent).toContain("Bitbucket");
+  expect(container.textContent?.match(/Not signed in/g)).toHaveLength(1);
+  expect(container.querySelectorAll("[aria-hidden].bg-warning")).toHaveLength(1);
 });

@@ -66,6 +66,8 @@ import type {
 import { isSignOutCommand } from "./CommandPolicy.ts";
 export { selectInheritedBackgroundTurnItems } from "./ProjectionStore.ts";
 import {
+  CLIENT_REQUESTED,
+  RUNTIME_MODE_CHANGED,
   knownProviderFailureMessage,
   makeProviderFailure,
   makeProviderFailureTurnItem,
@@ -816,6 +818,7 @@ export const layer: Layer.Layer<
       readonly openRunOwnedSubagents?: OpenRunOwnedSubagentProjection;
       /** Root tool calls whose provider runtime is gone; they settle as interrupted. */
       readonly lostToolCalls?: LostToolCalls;
+      readonly stoppedByUser?: boolean;
       readonly stoppedProviderTurn?: OrchestrationV2ProviderTurn;
       readonly terminal: ProviderTerminalEvent;
       /** The turn worked on for long, so earlier automatic retries no longer count. */
@@ -829,12 +832,15 @@ export const layer: Layer.Layer<
     }) =>
       Effect.gen(function* () {
         const completedAt = yield* DateTime.now;
+        // A deliberate detach closes the stream with an error. Keep its explanation,
+        // but settle the turn and its open children just as an interrupt would.
+        const status = input.stoppedByUser ? "interrupted" : input.terminal.status;
         const finalizedAttempt: OrchestrationV2RunAttempt | null = {
           ...input.attempt,
           ...(input.stoppedProviderTurn === undefined
             ? {}
             : { providerTurnId: input.stoppedProviderTurn.id }),
-          status: input.terminal.status,
+          status,
           completedAt,
         };
         const shouldFinalizeRun =
@@ -845,7 +851,7 @@ export const layer: Layer.Layer<
           // Superseded attempt (steer / selection restart). Emit
           // run_interrupt_result only when hard Stop left an unpaired request
           // for this run; plain steers and already-paired stops emit nothing.
-          if (input.terminal.status === "interrupted") {
+          if (status === "interrupted") {
             const hasUnpairedRequest =
               input.hasUnpairedRunInterruptRequest === undefined
                 ? false
@@ -885,13 +891,13 @@ export const layer: Layer.Layer<
           open.childTurnItems.size > 0 ||
           open.nodes.size > 0;
         const cascadedSubagentEvents =
-          isRunOwnedSubagentTerminalStatus(input.terminal.status) &&
+          isRunOwnedSubagentTerminalStatus(status) &&
           !childTurnsContinue(input.terminal) &&
           hasOpenSubagentProjection
             ? yield* cascadeTerminalizeRunOwnedSubagents({
                 run: input.run,
                 open,
-                status: input.terminal.status,
+                status,
                 completedAt,
                 allocateEventId,
               })
@@ -902,17 +908,17 @@ export const layer: Layer.Layer<
           completedAt,
           allocateEventId,
         });
-        const persistedStatus =
-          input.terminal.status === "completed" ? "waiting" : input.terminal.status;
+        const persistedStatus = status === "completed" ? "waiting" : status;
         // Completion cohorts are advanced by Orchestrator while a provider
         // turn is in flight. Do not replay the run snapshot captured at start
         // over a newer acknowledgement, successor, or Stop barrier.
         const { delegatedCompletion: _delegatedCompletion, ...runWithoutDelegatedCompletion } =
           input.run;
         const stopRequested =
-          input.terminal.status === "failed" && input.hasUnpairedRunInterruptRequest !== undefined
-            ? yield* input.hasUnpairedRunInterruptRequest()
-            : false;
+          input.stoppedByUser === true ||
+          (input.terminal.status === "failed" &&
+            input.hasUnpairedRunInterruptRequest !== undefined &&
+            (yield* input.hasUnpairedRunInterruptRequest()));
         const automaticProviderRetry =
           !stopRequested &&
           !input.signOut &&
@@ -1013,7 +1019,7 @@ export const layer: Layer.Layer<
                     occurredAt: completedAt,
                     payload: isTerminalProviderTurnStatus(input.stoppedProviderTurn.status)
                       ? input.stoppedProviderTurn
-                      : { ...input.stoppedProviderTurn, status: "failed" as const, completedAt },
+                      : { ...input.stoppedProviderTurn, status, completedAt },
                   },
                 ]),
             ...(finalizedAttempt === null
@@ -1073,6 +1079,9 @@ export const layer: Layer.Layer<
                         failure: input.terminal.failure,
                         occurredAt: completedAt,
                       }),
+                      // Keep the error item status "failed" (with TURN_STOPPED_CODE) so older
+                      // web/phone clients still render the stopped notice prominently; the run,
+                      // attempt, provider turn and thread shell are all "interrupted".
                       ...(automaticProviderRetry === undefined ? {} : { automaticProviderRetry }),
                     },
                   },
@@ -1351,6 +1360,7 @@ export const layer: Layer.Layer<
           let lastToolCallAt = eventsSince;
           const openRunOwnedSubagents = yield* Ref.make(emptyOpenRunOwnedSubagentProjection());
           const openRootToolCalls = new Map<TurnItemId, NodeId | null>();
+          const messageUserInputNodeIds = new Set<NodeId>();
           const finalizeRootRun = (terminal: ProviderTerminalEvent) =>
             Effect.gen(function* () {
               if (yield* Ref.get(rootRunFinalized)) {
@@ -1624,13 +1634,20 @@ export const layer: Layer.Layer<
               }
             }
             if (event.type === "node.updated") {
-              const belongsToRootSubagent =
-                event.node.kind === "subagent" && event.node.runId === input.run.id;
+              // Stop can land after the provider opens an approval or question node
+              // but before it sends the request. No answer or request cancellation
+              // can close it then.
+              const endsWithRoot =
+                (event.node.kind === "subagent" ||
+                  event.node.kind === "approval_request" ||
+                  (event.node.kind === "user_input_request" &&
+                    !messageUserInputNodeIds.has(event.node.id))) &&
+                event.node.runId === input.run.id;
               const belongsToOwnedChildThread =
                 event.node.threadId !== input.run.threadId &&
                 routing.ownedThreadIds.has(event.node.threadId);
               if (
-                !belongsToRootSubagent &&
+                !endsWithRoot &&
                 !(
                   belongsToOwnedChildThread &&
                   (event.node.runId === null || event.node.runId === input.run.id)
@@ -1645,6 +1662,20 @@ export const layer: Layer.Layer<
                 } else {
                   nodes.delete(event.node.id);
                 }
+                return { ...current, nodes };
+              });
+            }
+            if (
+              event.type === "runtime_request.updated" &&
+              event.runtimeRequest.kind === "user_input" &&
+              event.runtimeRequest.responseCapability.type === "message"
+            ) {
+              // Message-capability questions can outlive a failed turn once persisted.
+              messageUserInputNodeIds.add(event.runtimeRequest.nodeId);
+              yield* Ref.update(openRunOwnedSubagents, (current) => {
+                if (!current.nodes.has(event.runtimeRequest.nodeId)) return current;
+                const nodes = new Map(current.nodes);
+                nodes.delete(event.runtimeRequest.nodeId);
                 return { ...current, nodes };
               });
             }
@@ -1728,6 +1759,23 @@ export const layer: Layer.Layer<
             if (text !== undefined && text.threadId === input.run.threadId) return Effect.void;
             return trackChildEvent(event, deliverable, eventRouting);
           };
+          let storedRosterHasWork = false;
+          // Claude background Bash has no turn-item projection. Keep the
+          // stream open while this root's provider thread still reports
+          // pending roster work so late empty updates can clear Waiting.
+          // Use only the thread-scoped probe: session-wide pending work
+          // (siblings, wake buffers, session subagents) must not pin this
+          // root subscription. Session idle release still uses
+          // hasPendingBackgroundWork via ProviderSessionManager.
+          const threadHasPendingBackgroundWork = Effect.gen(function* () {
+            // The probe reads the adapter's own list, which can be ahead of the events read
+            // here. Until the end of the listed work is stored too, the chat would go on waiting.
+            if (storedRosterHasWork) return true;
+            if (input.session.hasPendingBackgroundWorkForThread === undefined) return false;
+            return yield* input.session
+              .hasPendingBackgroundWorkForThread(yield* Ref.get(latestProviderThread))
+              .pipe(Effect.catchCause(() => Effect.succeed(false)));
+          });
           const shouldStopProviderEventIngestion = Effect.gen(function* () {
             if (!(yield* Ref.get(rootTerminalSeen))) {
               return false;
@@ -1739,7 +1787,12 @@ export const layer: Layer.Layer<
               terminal.status !== "completed" &&
               !childTurnsContinue(terminal)
             ) {
-              return true;
+              // A failed turn can leave background commands running in a live process.
+              return (
+                terminal.status !== "failed" ||
+                (yield* Ref.get(providerThreadOwnerLost)) ||
+                !(yield* threadHasPendingBackgroundWork)
+              );
             }
             const childProviderTurns = yield* Ref.get(activeChildProviderTurns);
             if (childProviderTurns.size > 0) {
@@ -1770,23 +1823,7 @@ export const layer: Layer.Layer<
             if (yield* Ref.get(providerThreadOwnerLost)) {
               return true;
             }
-            // Claude background Bash has no turn-item projection. Keep the
-            // stream open while this root's provider thread still reports
-            // pending roster work so late empty updates can clear Waiting.
-            // Use only the thread-scoped probe: session-wide pending work
-            // (siblings, wake buffers, session subagents) must not pin this
-            // root subscription. Session idle release still uses
-            // hasPendingBackgroundWork via ProviderSessionManager.
-            const latestProviderThreadSnapshot = yield* Ref.get(latestProviderThread);
-            if (input.session.hasPendingBackgroundWorkForThread !== undefined) {
-              const hasPendingWork = yield* input.session
-                .hasPendingBackgroundWorkForThread(latestProviderThreadSnapshot)
-                .pipe(Effect.catchCause(() => Effect.succeed(false)));
-              if (hasPendingWork) {
-                return false;
-              }
-            }
-            return true;
+            return !(yield* threadHasPendingBackgroundWork);
           });
           const listening = { superseded: false };
           const earlier = listeningTurns.get(input.run.threadId);
@@ -1981,6 +2018,8 @@ export const layer: Layer.Layer<
             ) {
               if (event.providerThread.id === input.providerThread.id && storedEventCount > 0) {
                 yield* Ref.set(latestProviderThread, event.providerThread);
+                storedRosterHasWork =
+                  (event.providerThread.pendingBackgroundTasks?.length ?? 0) > 0;
               }
             }
             yield* noteItemOrdinal(event);
@@ -2146,6 +2185,10 @@ export const layer: Layer.Layer<
                       expectedStatus: "running",
                     },
                     openRunOwnedSubagents: openSubagents,
+                    stoppedByUser:
+                      streamError?.raisedByT3 === true &&
+                      (streamError.cause === CLIENT_REQUESTED ||
+                        streamError.cause === RUNTIME_MODE_CHANGED),
                     lostToolCalls,
                     terminal: makeFailedTerminalEvent(
                       makeProviderFailure({

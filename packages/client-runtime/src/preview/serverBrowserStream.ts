@@ -92,10 +92,17 @@ export type PreviewStreamInput =
       readonly modifiers: number;
     }
   | { readonly type: "text"; readonly text: string }
+  | {
+      readonly type: "find";
+      readonly text: string;
+      readonly sequence: number;
+      readonly backwards: boolean;
+    }
   | { readonly type: "resize"; readonly width: number; readonly height: number }
   | { readonly type: "navigate"; readonly url: string }
   | { readonly type: "history"; readonly delta: -1 | 1 }
   | { readonly type: "reload"; readonly ignoreCache?: boolean }
+  | { readonly type: "stopLoading" }
   /** Asks whether the page point takes text. Touch viewers send it on touch start. */
   | { readonly type: "probe"; readonly x: number; readonly y: number };
 
@@ -226,6 +233,8 @@ export interface PreviewStreamEvents {
   readonly onControl?: (control: PreviewStreamControl) => void;
   /** Text the page just copied or cut while this viewer had control. */
   readonly onClipboard?: (text: string) => void;
+  /** Null when the page could not be searched. Only the viewer that asked receives it. */
+  readonly onFind?: (sequence: number, found: boolean | null) => void;
   /** A file the page downloaded while this viewer had control. */
   readonly onDownload?: (download: PreviewStreamDownload) => void;
   /** The page this viewer controls opened a new tab (a link or `window.open`). */
@@ -344,6 +353,7 @@ export function createPreviewStreamClient(
         accept,
         phase,
         sequence,
+        found,
         tabId,
       } = message as Record<string, unknown>;
       if (
@@ -375,6 +385,12 @@ export function createPreviewStreamClient(
         events.onPopup?.(tabId);
       } else if (type === "clipboard" && typeof text === "string") {
         events.onClipboard?.(text);
+      } else if (
+        type === "find" &&
+        typeof sequence === "number" &&
+        (typeof found === "boolean" || found === null)
+      ) {
+        events.onFind?.(sequence, found);
       } else if (
         type === "download" &&
         typeof id === "string" &&

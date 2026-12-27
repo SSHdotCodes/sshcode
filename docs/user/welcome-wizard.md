@@ -10,10 +10,10 @@ server or the desktop app, that computer is already connected and selected.
 It is identified by its name, which may differ from the device running your
 browser.
 
-You can add more computers before continuing.
+To work here, choose **Continue**. To add another computer, pick a connection method first.
 
-- **T3 Connect** connects computers that are signed in to your account.
-  [Install the CLI](./install.md#command-line) and run `sshcode connect` on each
+- **T3 Connect** appears in builds configured for it. Sign in with the same account on each computer.
+  [Set up the CLI](./install.md#command-line) and run `sshcode connect` on each
   computer you want to add, then start SSHCode or run `sshcode serve` so the
   computer stays available.
 - **Add a computer** connects directly to a server on your network or tailnet.
@@ -41,8 +41,7 @@ If setup opens a terminal, review the command and press Enter to run it.
 The **Install** command uses the vendor’s installer so **Update now** works
 in Settings.
 
-For Gemini, choose **Continue** and finish setup. Then open **Settings →
-Providers** and enable [Antigravity](./providers-antigravity.md).
+For Gemini, choose **Continue** and finish setup. Then open **Settings → Providers** and enable [Antigravity](./providers-antigravity.md).
 
 You can skip this step. A new chat without a usable agent offers **Set up an
 agent**, which returns here. After setting up the agent, skip project import

@@ -316,6 +316,7 @@ export function registerMistralVibeAcpExtensions(context: AcpAdapterV2ExtensionC
     (notice) =>
       context.reportProviderRetry({
         sessionId: notice.sessionId,
+        inStream: true,
         failure: makeProviderFailure({
           message: /^(?:HTTP \d{3}|\w+)$/u.test(notice.detail)
             ? `${VIBE_RETRY_REASON[notice.category]} (${notice.detail}).`
@@ -376,6 +377,7 @@ function registerQwenRetryStatus(context: AcpAdapterV2ExtensionContext) {
       active
         ? context.reportProviderRetry({
             sessionId,
+            inStream: true,
             failure: makeProviderFailure({
               message: errorMessage,
               class: "provider_error",
@@ -734,6 +736,7 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
           // Copilot wakes the root when a background agent finishes after assistant.idle.
           enablePostSettleContinuation: true,
           wakeOnDetachedRequest: true,
+          sendReportedModel: true,
           clientCapabilitiesMeta: copilotClientCapabilitiesMeta,
           registerExtensions: copilotRouting.registerExtensions,
           normalizeSessionUpdate: copilotRouting.normalizeSessionUpdate,
@@ -828,6 +831,7 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
     ...(isMiniMax
       ? {
           steer: (input) => steerMiniMaxTurn({ ...input, driver: ACP_REGISTRY_PROVIDER }),
+          steerWaitsForNextReply: true,
           normalizeSessionUpdate: miniMaxModelNotice,
           makeTurnUpdateNormalizer: makeMiniMaxUpdates,
           normalizeToolCall: normalizeMiniMaxToolCall,

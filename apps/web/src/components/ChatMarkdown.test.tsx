@@ -13,7 +13,11 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { chatMarkdownClipboardPayload } from "../markdown-clipboard";
+import {
+  chatMarkdownClipboardPayload,
+  serializeTableElementToCsv,
+  serializeTableElementToHtml,
+} from "../markdown-clipboard";
 import { getSyntaxHighlighterPromise } from "../lib/syntaxHighlighting";
 import { GitHubIcon } from "./Icons";
 import { Button } from "./ui/button";
@@ -588,6 +592,58 @@ describe("ChatMarkdown streaming", () => {
     }
   });
 
+  it("lets go of a code block's tokenizer once the block is finished", async () => {
+    const highlighter = await getSyntaxHighlighterPromise("typescript");
+    const createStreamTokenizer = highlighter.createStreamTokenizer.bind(highlighter);
+    let held = 0;
+    let made = 0;
+    const spy = vi.spyOn(highlighter, "createStreamTokenizer").mockImplementation((...args) => {
+      const tokenizer = createStreamTokenizer(...args);
+      const dispose = tokenizer.dispose.bind(tokenizer);
+      held += 1;
+      made += 1;
+      vi.spyOn(tokenizer, "dispose").mockImplementation(() => {
+        held -= 1;
+        dispose();
+      });
+      return tokenizer;
+    });
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    let text = "Four files:\n\n";
+    const message = (isStreaming: boolean) => (
+      <ChatMarkdown cwd="/tmp/project" text={text} isStreaming={isStreaming} />
+    );
+    let renderer!: ReactTestRenderer;
+    const show = (more: string, isStreaming = true) => {
+      text += more;
+      return act(async () => renderer.update(message(isStreaming)));
+    };
+    try {
+      await act(async () => {
+        renderer = create(message(true));
+      });
+      for (const name of ["first", "second", "third", "fourth"]) {
+        await show("```typescript\nconst ");
+        await show(`${name} = `);
+        await show("1;");
+        expect(held).toBe(1);
+        await show("\nexport {};");
+        await show("\n```\n\n");
+        await show(`That was ${name}.\n\n`);
+        expect(held).toBe(0);
+      }
+      expect(made).toBe(4);
+      const shown = JSON.stringify(renderer.toJSON());
+      for (const name of ["first", "second", "third", "fourth"]) expect(shown).toContain(name);
+      await show("Done.", false);
+      expect([held, made]).toEqual([0, 4]);
+    } finally {
+      await act(async () => renderer.unmount());
+      vi.unstubAllGlobals();
+      spy.mockRestore();
+    }
+  });
+
   it("recovers highlighting after a failed fence changes without resetting its controls", async () => {
     const highlighter = await getSyntaxHighlighterPromise("text");
     const codeToTokens = highlighter.codeToTokens.bind(highlighter);
@@ -700,7 +756,8 @@ describe("ChatMarkdown streaming", () => {
 
   it("preserves code controls and details without highlighting an unchanged fence again", async () => {
     const highlighter = await getSyntaxHighlighterPromise("text");
-    const highlight = vi.spyOn(highlighter, "createStreamTokenizer");
+    // A fence that arrives finished is highlighted in one go.
+    const highlight = vi.spyOn(highlighter, "codeToHtml");
     const writeText = vi.fn(async (_text: string) => {});
     vi.stubGlobal("navigator", { clipboard: { writeText } });
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -1092,6 +1149,38 @@ describe("ChatMarkdown Codex follow-up suggestions", () => {
     expect(html).toContain("Prepare print version");
     expect(html).not.toContain("codex-followup");
     expect(html).not.toContain("Prepare the document for printing.");
+  });
+
+  it("shows typed list numbers as typed only where asked", () => {
+    const numbers = (text: string, writtenListNumbers: boolean) => {
+      const list = document.createElement("div");
+      list.innerHTML = renderToStaticMarkup(
+        <ChatMarkdown
+          cwd={undefined}
+          text={text}
+          lineBreaks
+          parseRawHtml={false}
+          writtenListNumbers={writtenListNumbers}
+        />,
+      );
+      return [...list.querySelectorAll("ol")].map((ol) => {
+        let next = ol.start;
+        const shown = [...ol.children].map((item) => {
+          const number = Number(item.getAttribute("value") ?? next);
+          next = number + 1;
+          return number;
+        });
+        return { shown, gutter: ol.style.getPropertyValue("--list-gutter") };
+      });
+    };
+    const answers = "3. yes\n5. no\n6) later\n\ntext\n\n8. a\n   1. b\n   4. c\n12. d";
+    expect(numbers(answers, true)).toEqual([
+      { shown: [3, 5], gutter: "" },
+      { shown: [6], gutter: "" },
+      { shown: [8, 12], gutter: "4ch" },
+      { shown: [1, 4], gutter: "" },
+    ]);
+    expect(numbers("1. a\n1. b\n1. c", false)).toEqual([{ shown: [1, 2, 3], gutter: "" }]);
   });
 
   it("keeps the label of a malformed follow-up created by over-indented list recovery", () => {
@@ -1650,6 +1739,18 @@ describe("ChatMarkdown right-to-left text", () => {
     ]);
   });
 
+  it("turns around a Hebrew or Arabic block that only starts with a Latin name", () => {
+    expect(
+      directions(
+        "## Codex עם ושילובים\n\n" +
+          "**Claude Code** يدعم هذا الخيار الآن\n\n" +
+          "- GitHub: אירוח קוד\n\n" +
+          "https://example.com/a/b/c הוא קישור\n\n" +
+          "The word سلام means peace\n\n- hello: مرحبا",
+      ),
+    ).toEqual(["h2:rtl", "p:rtl", "ul:rtl", "li:-", "p:rtl", "p:-", "ul:-", "li:-"]);
+  });
+
   it("keeps a formula left to right inside right-to-left text", async () => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     const container = document.createElement("div");
@@ -1816,6 +1917,41 @@ describe("ChatMarkdown in-page links", () => {
       }
     },
   );
+
+  it("follows a link to a named anchor, and one back to the top", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    const scrollIntoView = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scrollIntoView;
+    try {
+      await act(async () => {
+        root.render(
+          <ChatMarkdown
+            cwd="/tmp/project"
+            text={
+              '[Install](#install) [Top](#top) [Up](#)\n\n<a name="install"></a>\n## How to install it'
+            }
+          />,
+        );
+      });
+      const [install, top, up] = [...container.querySelectorAll("a")];
+      const click = () => new MouseEvent("click", { bubbles: true, cancelable: true });
+      install!.dispatchEvent(click());
+      top!.dispatchEvent(click());
+      up!.dispatchEvent(click());
+      const document_ = container.querySelector(".chat-markdown");
+      expect(scrollIntoView.mock.contexts).toEqual([
+        container.querySelector("a[name]"),
+        document_,
+        document_,
+      ]);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
 });
 
 describe("ChatMarkdown fragment links across chats", () => {
@@ -1962,6 +2098,175 @@ it.each(["Markdown", "CSV"])(
     }
   },
 );
+
+it("keeps a reader's selection and wrapping while a streaming table grows past 128 rows", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const show = (size: number) => {
+    const rows = Array.from({ length: size }, (_, index) => `| Item ${index} | ${index} |`);
+    const text = ["| Name | Value |", "| --- | ---: |", ...rows].join("\n");
+    return act(async () => root.render(<ChatMarkdown cwd={undefined} text={text} isStreaming />));
+  };
+  try {
+    await show(0);
+    const wrap = () =>
+      container.querySelector<HTMLButtonElement>('button[aria-label$="table cells"]')!;
+    const initial = wrap().getAttribute("aria-pressed");
+    await act(async () => wrap().click());
+    await show(12);
+    const selection = document.getSelection()!;
+    selection.selectAllChildren(container.querySelector("td")!);
+    await show(128);
+    expect(selection.toString()).toBe("Item 0");
+    await show(129);
+    expect(selection.toString()).toBe("Item 0");
+    expect(wrap().getAttribute("aria-pressed")).not.toBe(initial);
+    expect(container.querySelector("table")!.rows[129]!.textContent).toContain("Item 128");
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("extends a long table in sections while selection, find and copy cover the entire table", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const header = "Trial results\n\n| Sample | Count |\n|---|---:|\n";
+  const rows = Array.from({ length: 1025 }, (_, i) => `| **Row ${i + 1}** | ${i + 7} |`);
+  const show = (size: number, isStreaming: boolean) =>
+    act(async () =>
+      root.render(
+        <div data-timeline-row-id="answer">
+          <div data-thread-find-text>
+            <ChatMarkdown
+              cwd={undefined}
+              isStreaming={isStreaming}
+              text={header + rows.slice(0, size).join("\n")}
+            />
+          </div>
+        </div>,
+      ),
+    );
+  try {
+    await show(1024, true);
+    const table = container.querySelector("table")!;
+    const range = document.createRange();
+    range.setStartBefore(table.rows[1]!);
+    range.setEndAfter(table.rows[900]!);
+    const selected = range.toString();
+    await show(1025, true);
+    await show(1025, false);
+    expect(table.tBodies.length).toBeGreaterThan(1);
+    expect(container.querySelectorAll("table")).toHaveLength(1);
+    expect(range.toString()).toBe(selected);
+    expect(selected).toContain("Row 900");
+    expect(table.rows).toHaveLength(1026);
+    expect(table.rows[1025]?.cells[1]?.style.textAlign).toBe("right");
+    expect(table.rows[1025]?.querySelector("strong")?.textContent).toBe("Row 1025");
+    expect(collectThreadFindRanges(container, "Row 1025")).toHaveLength(1);
+    const csv = serializeTableElementToCsv(table).trim().split("\n");
+    expect(csv).toHaveLength(1026);
+    expect(csv[0]).toBe("Sample,Count");
+    expect(csv.at(-1)).toBe("Row 1025,1031");
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("keeps a long settled table without outer pipes, escaped cells and the paragraph after it", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    const rows = Array.from({ length: 280 }, (_, i) => `Trial ${i} | a\\|b`);
+    const text = ["Results", "", "Trial | Value", "--- | ---", ...rows, "", "End."].join("\n");
+    const show = (source: string, isStreaming = false) =>
+      act(async () =>
+        root.render(<ChatMarkdown cwd={undefined} text={source} isStreaming={isStreaming} />),
+      );
+    await show(text);
+    const table = container.querySelector("table")!;
+    await show(text.slice(0, text.lastIndexOf(" |")), true);
+    expect(container.querySelector("table")).toBe(table);
+    expect(table.rows[280]?.cells[0]?.textContent).toBe("Trial 279");
+    await show(text);
+    expect(table.rows).toHaveLength(281);
+    expect(table.tBodies.length).toBeGreaterThan(1);
+    expect(table.rows[280]?.cells[1]?.textContent).toBe("a|b");
+    expect(container.querySelector("p:last-child")?.textContent).toBe("End.");
+    await show(text.replace("\n\nEnd.", "\n1. list | item"));
+    expect(container.querySelector("ol li")?.textContent).toBe("list | item");
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("copies selections across split table sections as Markdown and HTML, merges exported tbodies, and handles table edge cases", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const show = (source: string, isStreaming = false) =>
+    act(async () =>
+      root.render(<ChatMarkdown cwd={undefined} text={source} isStreaming={isStreaming} />),
+    );
+  try {
+    const rows = Array.from({ length: 140 }, (_, i) => `| Row ${i + 1} | ${i + 1} |`);
+    const tableMd = ["| Name | Value |", "| --- | ---: |", ...rows].join("\n");
+    await show(tableMd);
+    const table = container.querySelector("table")!;
+    expect(table.tBodies.length).toBeGreaterThan(1);
+
+    // Selecting across the 128-row tbody boundary must copy as a proper table, not mashed text.
+    const range = document.createRange();
+    range.setStartBefore(table.rows[128]!);
+    range.setEndAfter(table.rows[130]!);
+    const selection = { rangeCount: 1, getRangeAt: () => range } as unknown as Selection;
+    const copied = chatMarkdownClipboardPayload(selection);
+    expect(copied?.text).toBe(
+      ["| Row 128 | 128 |", "| --- | ---: |", "| Row 129 | 129 |", "| Row 130 | 130 |"].join("\n"),
+    );
+    expect(copied?.html).toContain("<table");
+    expect(copied?.html).toContain("</table>");
+
+    // Exporting HTML merges split tbodies into one tbody for paste targets like spreadsheets.
+    const exportedHtml = serializeTableElementToHtml(table);
+    expect(exportedHtml.match(/<tbody>/g)).toHaveLength(1);
+    expect(exportedHtml.match(/<tr>/g)).toHaveLength(141);
+
+    // Edge cases: code fence, -/# rows, | inside code, checkbox cells, footnotes, external link defs.
+    const withLinkDef = [
+      "| Item | Note |",
+      "| --- | --- |",
+      ...Array.from({ length: 135 }, (_, i) =>
+        i === 130 ? "| [ref link][r1] | `a \\| b` |" : `| -item ${i} | [x] #${i} |`,
+      ),
+      "",
+      "[r1]: https://example.com/ref",
+    ].join("\n");
+    await show(withLinkDef);
+    const link = container.querySelector<HTMLAnchorElement>('a[href="https://example.com/ref"]');
+    expect(link?.textContent).toBe("ref link");
+    expect(container.querySelectorAll("table tr")).toHaveLength(136);
+
+    const cutByFence = [tableMd, "```ts", "const x = 1;", "```"].join("\n");
+    await show(cutByFence);
+    expect(container.querySelector("pre code")?.textContent).toContain("const x = 1;");
+    expect(container.querySelectorAll("table tr")).toHaveLength(141);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
 
 it("releases table column widths on collapse so a narrower chat can reflow", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);

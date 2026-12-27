@@ -1,4 +1,8 @@
-import { createFileHeaderElement, hydratePartialDiff } from "@pierre/diffs";
+import {
+  createFileHeaderElement,
+  getFiletypeFromFileName,
+  hydratePartialDiff,
+} from "@pierre/diffs";
 import { describe, expect, it } from "vite-plus/test";
 import { resolveDiffReviewPosition } from "../reviewCommentContext";
 import {
@@ -13,6 +17,23 @@ import {
   resolveFileDiffPath,
   resolveFileDiffPreviousPath,
 } from "./diffRendering";
+
+describe("the language of a file", () => {
+  it.each([
+    ["Cargo.lock", "toml"],
+    ["packages/api/composer.lock", "json"],
+    ["apps/web/.env.local", "dotenv"],
+    ["home/.zshrc", "zsh"],
+    ["ci/Jenkinsfile", "groovy"],
+    ["public/icon.svg", "xml"],
+    ["ios/App/AppDelegate.m", "objective-c"],
+    ["src/a.ts", "typescript"],
+    ["Makefile", "makefile"],
+    ["LICENSE", "text"],
+  ])("knows %s by its name", (path, language) => {
+    expect(getFiletypeFromFileName(path)).toBe(language);
+  });
+});
 
 describe("buildPatchCacheKey", () => {
   it("normalizes outer whitespace before hashing", () => {

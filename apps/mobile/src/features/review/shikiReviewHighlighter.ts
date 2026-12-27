@@ -9,7 +9,11 @@ import typescriptLanguage from "@shikijs/langs/typescript";
 import yamlLanguage from "@shikijs/langs/yaml";
 import githubDarkDefault from "@shikijs/themes/github-dark-default";
 import githubLightDefault from "@shikijs/themes/github-light-default";
-import { getFiletypeFromFileName } from "@pierre/diffs/utils/getFiletypeFromFileName";
+import {
+  getFiletypeFromFileName,
+  setCustomExtension,
+} from "@pierre/diffs/utils/getFiletypeFromFileName";
+import { CODE_FILE_LANGUAGES } from "@t3tools/shared/codeFileNames";
 import * as Schema from "effect/Schema";
 
 import {
@@ -180,6 +184,10 @@ const languageAliases: Record<string, string> = {
   plaintext: "text",
   txt: "text",
 };
+for (const [name, language] of Object.entries(CODE_FILE_LANGUAGES)) {
+  setCustomExtension(name, language);
+}
+
 let highlighterPromise: Promise<HighlighterCore> | null = null;
 
 type LoadedLanguageModule = {

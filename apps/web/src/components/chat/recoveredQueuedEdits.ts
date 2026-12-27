@@ -9,6 +9,7 @@ import { typedMessageText } from "@t3tools/client-runtime/user-message";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { localRecords } from "../../lib/storage";
+import { sentPromptText } from "../../composer-logic";
 import type { ComposerThreadDraftState, DraftId } from "../../composerDraftStore";
 
 export interface RecoveredQueuedEdit {
@@ -40,7 +41,7 @@ export function isUnchangedQueuedEdit(
   if (original !== undefined && entry.existingAttachments.length !== original.length) return false;
   if (!draft) return true;
   return (
-    draft.prompt.trim() === entry.originalText.trim() &&
+    sentPromptText(draft.prompt) === sentPromptText(entry.originalText) &&
     draft.images.length === 0 &&
     draft.files.length === 0 &&
     draft.persistedAttachments.length === 0 &&

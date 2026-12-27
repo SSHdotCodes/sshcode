@@ -54,6 +54,7 @@ import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { OrchestrationEffectRequestV2 } from "./EffectOutbox.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -941,6 +942,69 @@ it.effect.each(["lost reply", "failed projection read"] as const)(
     }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect.each([0, 1000])(
+  "withdrawing a scheduled message keeps an edit made after %i ms visible as cancelled, without sending it",
+  (delay) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("thread:withdraw-schedule");
+      yield* createWatchingThread(threadId, 91);
+      yield* send(threadId, "active", "start_immediately");
+      for (const name of ["edited", "untouched"]) {
+        const messageId = MessageId.make(`message:${name}:scheduled`);
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`send:${name}`),
+          threadId,
+          messageId,
+          text: "Check the delivery",
+          scheduledTaskId: ScheduledTaskId.make("scheduled:nightly"),
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+        });
+        const run = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (candidate) => candidate.userMessageId === messageId,
+        )!;
+        assert.equal(run.status, "queued");
+        yield* TestClock.adjust(delay);
+        if (name === "edited") {
+          yield* orchestrator.dispatch({
+            type: "queued-run.edit",
+            commandId: CommandId.make("edit-delivery"),
+            threadId,
+            runId: run.id,
+            text: "Include the boxes from Tuesday",
+          });
+        }
+        yield* orchestrator.dispatch({
+          type: "queued-run.cancel",
+          commandId: CommandId.make(`withdraw:${name}`),
+          threadId,
+          runId: run.id,
+          retainEditedMessage: true,
+        });
+        const snapshot = yield* orchestrator.getThreadSnapshot(threadId);
+        const saved = snapshot.projection.visibleTurnItems.find(
+          ({ item }) => item.type === "user_message" && item.messageId === messageId,
+        );
+        if (name === "edited") {
+          assert.equal(saved?.item.status, "cancelled");
+          assert.equal(
+            saved?.item.type === "user_message" && saved.item.text,
+            "Include the boxes from Tuesday",
+          );
+        } else assert.isUndefined(saved);
+        assert.equal(
+          snapshot.projection.runs.find((candidate) => candidate.id === run.id)?.status,
+          "cancelled",
+        );
+      }
+      assert.equal(yield* orchestrator.resumeQueuedRuns, 0);
+    }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("storage cancellation keeps the queued message visible and does not deliver it", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -1495,6 +1559,71 @@ it.effect("a working subagent taken over from an interrupted lead reports to its
     assert.equal(lead.subagents[0]?.status, "completed");
     assert.equal(lead.subagents[0]?.completionDelivery?.state, "claimed");
     assert.deepEqual(lead.runs[0]?.delegatedCompletion?.delivery?.taskIds, [lead.subagents[0]!.id]);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("moves to the current front or back even after another window changed the queue", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = ThreadId.make("thread:moving-queue");
+    yield* createWatchingThread(threadId, 8);
+    yield* send(threadId, "active", "start_immediately");
+    for (const text of ["one", "two", "three"]) yield* send(threadId, text, "queue_after_active");
+    const queue = orchestrator
+      .getThreadProjection(threadId)
+      .pipe(Effect.map(queuedRunsInDeliveryOrder));
+    const initial = yield* queue;
+    const one = initial[0]!.id;
+    const two = initial[1]!.id;
+    const three = initial[2]!.id;
+    const front = {
+      type: "queued-run.reorder",
+      threadId,
+      beforeRunId: one,
+      toFront: true,
+    } as const;
+    yield* orchestrator.dispatch({
+      ...front,
+      commandId: CommandId.make("first-window"),
+      runId: two,
+    });
+    yield* orchestrator.dispatch({
+      ...front,
+      commandId: CommandId.make("second-window"),
+      runId: three,
+    });
+    assert.deepEqual(
+      (yield* queue).map((run) => run.id),
+      [three, two, one],
+    );
+    yield* orchestrator.dispatch({
+      type: "queued-run.cancel",
+      threadId,
+      commandId: CommandId.make("remove-former-front"),
+      runId: one,
+    });
+    yield* orchestrator.dispatch({
+      ...front,
+      commandId: CommandId.make("stale-front"),
+      runId: two,
+    });
+    assert.deepEqual(
+      (yield* queue).map((run) => run.id),
+      [two, three],
+    );
+    yield* send(threadId, "four", "queue_after_active");
+    const four = (yield* queue)[2]!.id;
+    yield* orchestrator.dispatch({
+      type: "queued-run.reorder",
+      threadId,
+      commandId: CommandId.make("move-to-back"),
+      runId: two,
+      beforeRunId: null,
+    });
+    assert.deepEqual(
+      (yield* queue).map((run) => run.id),
+      [three, four, two],
+    );
   }).pipe(Effect.provide(layerTest)),
 );
 

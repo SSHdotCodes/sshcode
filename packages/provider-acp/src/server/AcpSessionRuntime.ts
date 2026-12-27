@@ -1394,7 +1394,7 @@ export class AcpSessionRuntime extends Context.Service<
     readonly setConfigOption: (
       configId: string,
       value: string | boolean,
-      options?: { readonly allowUnlistedValue?: boolean },
+      options?: { readonly allowUnlistedValue?: boolean; readonly force?: boolean },
     ) => Effect.Effect<EffectAcpSchema.SetSessionConfigOptionResponse, EffectAcpErrors.AcpError>;
     /**
      * Selects the base model through the negotiated model configuration option.
@@ -2140,12 +2140,12 @@ export const make = (
           loadingThisSession &&
           sessionUpdateCountsAsLoadReplayActivity(notification, gate.value.sessionId)
         ) {
-          const lastActivityAtMillis = yield* Clock.currentTimeMillis;
+          const lastActivityAtNanos = yield* Clock.monotonicTimeNanos;
           yield* Ref.set(
             sessionLoadGateRef,
             Option.some({
               ...gate.value,
-              lastActivityAtMillis,
+              lastActivityAtNanos,
             }),
           );
         }
@@ -2479,7 +2479,7 @@ export const make = (
             Option.some({
               active: true,
               sessionId: loadPayload.sessionId,
-              lastActivityAtMillis: undefined,
+              lastActivityAtNanos: undefined,
               idleGap: sessionLoadReplayIdleGap,
               initializeResult,
             }),
@@ -2493,6 +2493,23 @@ export const make = (
             });
 
             const loadSession = acp.agent.loadSession(loadPayload);
+            // A long history can take longer than the limit to arrive, and giving up loses the
+            // agent's own memory of the chat. So the limit counts from the last piece of it.
+            const requestedAtNanos = yield* Clock.monotonicTimeNanos;
+            const replayStopped = Effect.gen(function* () {
+              while (true) {
+                const gate = Ref.getUnsafe(sessionLoadGateRef);
+                const lastActivityAtNanos = Option.isSome(gate)
+                  ? gate.value.lastActivityAtNanos
+                  : undefined;
+                const leftNanos =
+                  (lastActivityAtNanos ?? requestedAtNanos) +
+                  Duration.toNanosUnsafe(sessionLoadTimeout) -
+                  (yield* Clock.monotonicTimeNanos);
+                if (leftNanos <= 0n) return;
+                yield* Effect.sleep(Duration.nanos(leftNanos));
+              }
+            });
             const loadOrReplayIdle =
               options.sessionLoadReplayIdleReadiness === true
                 ? Effect.gen(function* () {
@@ -2504,23 +2521,21 @@ export const make = (
                     );
                   })
                 : loadSession;
-            const loaded = yield* loadOrReplayIdle.pipe(
-              Effect.timeoutOption(sessionLoadTimeout),
-              Effect.flatMap((result) =>
-                Option.match(result, {
-                  onNone: () =>
-                    Effect.fail(
-                      new EffectAcpErrors.AcpTransportError({
-                        operation: "call-rpc",
-                        method: "session/load",
-                        detail:
-                          "session/load timed out waiting for RPC response or replay idle gap",
-                        cause: undefined,
-                      }),
-                    ),
-                  onSome: Effect.succeed,
-                }),
+            const loaded = yield* Effect.raceFirst(
+              loadOrReplayIdle,
+              replayStopped.pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new EffectAcpErrors.AcpTransportError({
+                      operation: "call-rpc",
+                      method: "session/load",
+                      detail: "session/load timed out waiting for RPC response or replay idle gap",
+                      cause: undefined,
+                    }),
+                  ),
+                ),
               ),
+            ).pipe(
               Effect.catch((error) =>
                 enrichProcessExitWithStderr(error).pipe(Effect.flatMap(Effect.fail)),
               ),

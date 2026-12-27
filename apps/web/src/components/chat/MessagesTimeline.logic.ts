@@ -29,7 +29,6 @@ import {
   liveToolActivityLabel,
   normalizeCompactToolLabel,
   resolveWorkEntryToolPresentation,
-  runningToolStatusLabel,
   summarizeToolGroup,
   toolGroupAction,
   toolGroupSummaryKind,
@@ -290,6 +289,34 @@ function workEntryReadPaths(entry: WorkLogEntry, workspaceRoot: string | undefin
   );
 }
 
+/** Only rearrange a known path. A tool title, command or diagnostic can also contain slashes. */
+export function workEntryFileLabel(
+  entry: WorkLogEntry,
+  label: string,
+  workspaceRoot: string | undefined,
+) {
+  if (!label.includes("/") || entry.command || entry.questionAnswer) return null;
+  const read = label.startsWith("Read ");
+  const paths = read ? workEntryReadRawPaths(entry) : entry.changedFiles;
+  if (!paths?.[0]) return null;
+  const prefix = read ? "Read " : "";
+  const suffix = paths.length > 1 ? ` +${paths.length - 1} more` : "";
+  const path = formatWorkspaceRelativePath(paths[0], workspaceRoot);
+  if (label !== prefix + path + suffix) return null;
+  const start = path.lastIndexOf("/") + 1;
+  if (!start || start === path.length) return null;
+  let folder = path.slice(0, start);
+  // The folder stands apart from the name, so beside "+2 more" it must hold all of the files.
+  for (const other of paths.slice(1)) {
+    const otherPath = formatWorkspaceRelativePath(other, workspaceRoot);
+    while (folder && !otherPath.startsWith(folder)) {
+      folder = folder.slice(0, folder.slice(0, -1).lastIndexOf("/") + 1);
+    }
+  }
+  if (!folder) return null;
+  return { prefix, folder, name: path.slice(start), suffix };
+}
+
 export function workEntryDisplayLabel(entry: WorkLogEntry, workspaceRoot: string | undefined) {
   if (entry.itemType === "system_notice") return entry.label;
   if (entry.itemType === "reasoning" || entry.tone === "thinking") {
@@ -421,7 +448,18 @@ export function liveWorkEntryLabel(
       (status === "inProgress" ? "Thinking" : "Thought")
     );
   }
-  return liveToolActivityLabel(entry, active) ?? workEntryDisplayLabel(entry, workspaceRoot);
+  const live = liveToolActivityLabel(entry, active);
+  // A provider may supply the absolute path while running. Keep custom tool
+  // titles and commands, but format a file label as it will appear when done.
+  if (
+    live &&
+    workspaceRoot &&
+    (live.startsWith("Read ") || entry.itemType === "file_change") &&
+    live === workEntryDisplayLabel(entry, undefined)
+  ) {
+    return workEntryDisplayLabel(entry, workspaceRoot);
+  }
+  return live ?? workEntryDisplayLabel(entry, workspaceRoot);
 }
 
 export function workEntryIsVisibleInGroup(
@@ -805,7 +843,7 @@ type MessagesTimelineRowContent =
       expanded?: boolean;
       /** The reply is streaming above this row: the agent is writing, not thinking. */
       writing?: true;
-      runningToolLabel?: string;
+      runningTool?: WorkLogEntry;
     }
   | {
       kind: "work-toggle";
@@ -850,6 +888,7 @@ type MessagesTimelineRowContent =
       id: string;
       createdAt: string;
       label: string;
+      summary?: string;
       active: boolean;
     }
   | {
@@ -887,6 +926,8 @@ type MessagesTimelineRowContent =
       stopReason?: string;
       /** The interrupt only moved the work to another account; the work goes on. */
       stopForAccountMove?: true;
+      /** A stopped turn's marker directly above the next user bubble. */
+      beforeUserBubble?: true;
     }
   | {
       kind: "proposed-plan";
@@ -1035,7 +1076,7 @@ export function resolveAssistantMessageCopyState({
  */
 function deriveAssistantReplyEnds(timelineEntries: ReadonlyArray<TimelineEntry>) {
   const lastAssistantMessageIdByResponseKey = new Map<string, string>();
-  const openReplyIdByRun = new Map<string, string>();
+  const openReplyIdByRun = new Map<RunId, MessageId>();
   const replyCountByRun = new Map<string, number>();
   let nullTurnResponseIndex = 0;
 
@@ -1073,7 +1114,7 @@ function deriveAssistantReplyEnds(timelineEntries: ReadonlyArray<TimelineEntry>)
 
   return {
     terminalIds: new Set(lastAssistantMessageIdByResponseKey.values()),
-    openReplyIds: new Set(openReplyIdByRun.values()),
+    openReplyIdByRun,
   };
 }
 
@@ -1695,7 +1736,8 @@ function attachTrailingToolGroupsToAssistant(
             (entry) =>
               workLogEntryIsToolLike(entry) ||
               (entry.projectedItem?.item.type === "error" &&
-                entry.projectedItem.item.status === "failed"),
+                (entry.projectedItem.item.status === "failed" ||
+                  entry.projectedItem.item.failure.code === "turn_stopped")),
           )
         ) {
           hasTrailingToolGroup = true;
@@ -1955,10 +1997,16 @@ export function deriveMessagesTimelineRows(input: {
           : [],
     ),
   );
+  const { terminalIds: terminalAssistantMessageIds, openReplyIdByRun } =
+    deriveAssistantReplyEnds(timelineEntries);
   const turnDiffSummaryByAssistantMessageId = new Map<MessageId, TurnDiffSummary>();
   for (const summary of input.turnDiffSummaries) {
     if (summary.assistantMessageId) {
-      turnDiffSummaryByAssistantMessageId.set(summary.assistantMessageId, summary);
+      // A retry can leave a withdrawn message at the end of the checkpoint's records.
+      const id = terminalAssistantMessageIds.has(summary.assistantMessageId)
+        ? summary.assistantMessageId
+        : openReplyIdByRun.get(summary.runId);
+      if (id) turnDiffSummaryByAssistantMessageId.set(id, summary);
     }
   }
   const revertTurnCountByUserMessageId = input.supportsConversationRollback
@@ -1973,8 +2021,6 @@ export function deriveMessagesTimelineRows(input: {
   const durationStartByMessageId = computeMessageDurationStart(
     timelineEntries.flatMap((entry) => (entry.kind === "message" ? [entry.message] : [])),
   );
-  const { terminalIds: terminalAssistantMessageIds, openReplyIds } =
-    deriveAssistantReplyEnds(timelineEntries);
   const unsettledRunId = deriveUnsettledRunId(input.latestRun ?? null, input.runningRunId ?? null);
   const failedRunIds = failedTimelineRunIds(timelineEntries, input.latestRun ?? null, input.runs);
   const liveSubagentEntryIds = liveSubagentCardEntryIds(timelineEntries);
@@ -2222,11 +2268,13 @@ export function deriveMessagesTimelineRows(input: {
     ) {
       const active = workEntryIsInActiveRun(timelineEntry.entry);
       hasActiveCompaction ||= active;
+      const summary = timelineEntry.entry.detail?.trim();
       nextRows.push({
         kind: "context-compaction",
         id: timelineEntry.id,
         createdAt: timelineEntry.createdAt,
         label: timelineEntry.entry.label,
+        ...(summary ? { summary } : {}),
         active,
       });
       continue;
@@ -2530,7 +2578,7 @@ export function deriveMessagesTimelineRows(input: {
     const replyEnded =
       timelineEntry.message.runId != null &&
       terminalAssistantMessageIds.has(timelineEntry.message.id) &&
-      !openReplyIds.has(timelineEntry.message.id);
+      openReplyIdByRun.get(timelineEntry.message.runId) !== timelineEntry.message.id;
     const assistantResponseStillInProgress =
       timelineEntry.message.role === "assistant" &&
       !replyEnded &&
@@ -2649,13 +2697,7 @@ export function deriveMessagesTimelineRows(input: {
         kind: "thinking",
         id: LIVE_ACTIVITY_ROW_ID,
         createdAt: input.activeTurnStartedAt ?? null,
-        ...(runningToolShown
-          ? {}
-          : {
-              runningToolLabel: runningToolStatusLabel(
-                liveWorkEntryLabel(runningTool.entry, undefined, true),
-              ),
-            }),
+        ...(runningToolShown ? {} : { runningTool: runningTool.entry }),
       });
     }
   } else if (showsActivityTail && (!hasTailActivityRow || latestToolFailed)) {
@@ -2707,9 +2749,8 @@ export function deriveMessagesTimelineRows(input: {
       return { ...row, continuesWorkLog: true };
     }
     if (
-      row.kind === "message" &&
-      row.message.role === "assistant" &&
-      !row.showAssistantMeta &&
+      ((row.kind === "message" && row.message.role === "assistant" && !row.showAssistantMeta) ||
+        (row.kind === "event" && row.projectedItem.item.type === "run_interrupt_result")) &&
       rowIsUserBubble(next)
     ) {
       return { ...row, beforeUserBubble: true as const };
@@ -2874,6 +2915,7 @@ const WORKTREE_SETUP_ROW_ID = "worktree-setup-row";
 type MessagesTimelineRowsInput = Parameters<typeof deriveMessagesTimelineRows>[0];
 
 export interface MessagesTimelineRowsProjection {
+  readonly boundary?: ActiveTurnBoundary | undefined;
   readonly input: MessagesTimelineRowsInput;
   readonly rows: MessagesTimelineRow[];
 }
@@ -2897,6 +2939,44 @@ export function timelineEntryTurnFoldRunId(
   entryId: string,
 ): RunId | null {
   return timelineTurnFoldRunIdsByEntryId(input).get(entryId) ?? null;
+}
+
+const settledFindTarget = new WeakMap<
+  ActiveTurnBoundary,
+  {
+    entryId: string;
+    runId: RunId | null;
+    attemptId: RunAttemptId | undefined;
+  }
+>();
+
+/** A message or plan never hides in a turn fold. A subagent can, including under
+ * a synthetic run key in imported history. Only resolve the selected entry. */
+export function timelineFindTarget(
+  { input, boundary }: MessagesTimelineRowsProjection,
+  entryId: string,
+) {
+  const previous = boundary && settledFindTarget.get(boundary);
+  if (previous?.entryId === entryId) return previous;
+  const index = input.timelineEntries.findIndex((entry) => entry.id === entryId);
+  const entry = input.timelineEntries[index];
+  if (!entry) return;
+  const settled = boundary && index < boundary.entryIndex;
+  const target = {
+    entryId,
+    attemptId: entry.attempt?.id,
+    runId:
+      entry.kind === "work" || entry.kind === "event"
+        ? timelineEntryTurnFoldRunId(
+            boundary && !settled
+              ? { ...input, timelineEntries: input.timelineEntries.slice(boundary.entryIndex) }
+              : input,
+            entryId,
+          )
+        : null,
+  };
+  if (settled) settledFindTarget.set(boundary, target);
+  return target;
 }
 
 /** Every folded entry's fold key, computed once for callers that check many entries. */
@@ -3258,17 +3338,210 @@ function replaceStreamingContentRows(
   });
 }
 
-/** Keep one projection per timeline. Reuse rows only when streaming content changes. */
+interface ActiveTurnBoundary {
+  readonly runId: RunId;
+  readonly settledRuns: ReadonlySet<RunId>;
+  readonly entryIndex: number;
+  readonly rowIndex: number;
+  readonly hasCards: boolean;
+  readonly hasDelegations: boolean;
+  readonly hasSubagents: boolean;
+  readonly hasSecrets: boolean;
+  readonly hasNotifications: boolean;
+}
+
+function entryRun(entry: TimelineEntry) {
+  if (entry.kind === "message") return entry.message.runId;
+  if (entry.kind === "event") return entry.projectedItem.item.runId;
+  if (entry.kind === "agent-card") return entry.runId;
+  return timelineEntryRunId(entry);
+}
+
+function isDelegation(entry: TimelineEntry) {
+  const tool = timelineEntryToolName(entry);
+  return tool !== null && resolveT3McpToolDefinition(tool)?.summaryAction === "delegate";
+}
+
+// A user prompt resets duration, grouping, response and fold boundaries.
+// A handoff can precede the new prompt. In that case include the previous
+// response in the tail so all rows of the new run stay together.
+function activeTurnBoundary(
+  input: MessagesTimelineRowsInput,
+  rows: readonly MessagesTimelineRow[],
+): ActiveTurnBoundary | undefined {
+  const runId = input.runningRunId ?? input.latestRun?.runId;
+  if (
+    !runId ||
+    input.runlessWorkActive ||
+    input.worktreeSetup ||
+    (input.latestRun && input.latestRun.runId !== runId)
+  )
+    return;
+  const entries = input.timelineEntries;
+  let entryIndex = entries.findIndex((entry) => entryRun(entry) === runId);
+  while (entryIndex > 0) {
+    const candidate = entries[entryIndex]!;
+    if (candidate.kind === "message" && timelineEntryStartsResponse(candidate)) break;
+    entryIndex--;
+  }
+  if (entryIndex <= 0) return;
+  const prompt = entries[entryIndex]!;
+  const rowIndex = rows.findLastIndex((row) => row.kind === "message" && row.id === prompt.id);
+  if (rowIndex <= 0) return;
+
+  const settledRuns = new Set<RunId>();
+  let hasCards = false,
+    hasDelegations = false,
+    hasSubagents = false,
+    hasSecrets = false,
+    hasNotifications = false;
+  for (let index = 0; index < entryIndex; index++) {
+    const entry = entries[index]!;
+    const id = entryRun(entry);
+    if (id != null) settledRuns.add(id);
+    else if (timelineEntryStartsResponse(entry)) settledRuns.add(RunId.make(`runless:${entry.id}`));
+    if (entry.attempt) settledRuns.add(entry.attempt.runId);
+    hasCards ||= entry.kind === "agent-card";
+    hasDelegations ||= isDelegation(entry);
+    hasSubagents ||= entry.kind === "event" && entry.projectedItem.item.type === "subagent";
+    hasSecrets ||= entry.kind === "event" && entry.projectedItem.item.type === "secret_request";
+    hasNotifications ||= entry.kind === "work" && entry.entry.itemType === "notification";
+  }
+  const boundary = {
+    runId,
+    settledRuns,
+    entryIndex,
+    rowIndex,
+    hasCards,
+    hasDelegations,
+    hasSubagents,
+    hasSecrets,
+    hasNotifications,
+  };
+  return independentTurn(entries, boundary) ? boundary : undefined;
+}
+
+// A card can match an answer or a delegation in a different run. Rebuild
+// both sides together whenever a match could cross the split.
+function independentTurn(entries: readonly TimelineEntry[], boundary: ActiveTurnBoundary) {
+  for (let i = boundary.entryIndex; i < entries.length; i++) {
+    const entry = entries[i]!;
+    const id = entryRun(entry);
+    if (
+      (id != null && boundary.settledRuns.has(id)) ||
+      (entry.attempt && boundary.settledRuns.has(entry.attempt.runId))
+    )
+      return false;
+    if (
+      entry.kind === "message" &&
+      entry.message.role === "user" &&
+      i > boundary.entryIndex &&
+      boundary.hasCards
+    )
+      return false;
+    if (
+      entry.kind === "work" &&
+      ((boundary.hasSecrets && entry.entry.itemType === "notification") ||
+        (boundary.hasSubagents && isDelegation(entry)))
+    )
+      return false;
+    if (
+      entry.kind === "event" &&
+      ((boundary.hasDelegations && entry.projectedItem.item.type === "subagent") ||
+        (boundary.hasNotifications && entry.projectedItem.item.type === "secret_request"))
+    )
+      return false;
+  }
+  return true;
+}
+
+// A finishing run changes status and gains a checkpoint. Those changes belong
+// to the tail unless they also relabel a stopped turn or revise older history.
+function sameSettledTurns(
+  before: MessagesTimelineRowsInput,
+  next: MessagesTimelineRowsInput,
+  settled: ReadonlySet<RunId>,
+) {
+  if (
+    next.runlessWorkActive ||
+    next.worktreeSetup ||
+    (next.latestRun && settled.has(next.latestRun.runId)) ||
+    (next.runningRunId && settled.has(next.runningRunId)) ||
+    next.supportsConversationRollback !== before.supportsConversationRollback ||
+    next.botChat !== before.botChat ||
+    !shallow(before.expandedRunIds, next.expandedRunIds) ||
+    !shallow(before.expandedAttemptIds, next.expandedAttemptIds) ||
+    !shallow(before.expandedWorkGroupIds, next.expandedWorkGroupIds)
+  )
+    return false;
+  if (before.runs !== next.runs) {
+    const affectsHistory = (run: TimelineRunTiming) =>
+      settled.has(run.id) ||
+      (run.restartContinuationOfRunId != null && settled.has(run.restartContinuationOfRunId));
+    if (!Equal.equals(before.runs?.filter(affectsHistory), next.runs?.filter(affectsHistory)))
+      return false;
+  }
+  if (before.turnDiffSummaries === next.turnDiffSummaries) return true;
+  const historical = (summary: TurnDiffSummary) => settled.has(summary.runId);
+  return sameCheckpointSummaries(
+    before.turnDiffSummaries.filter(historical),
+    next.turnDiffSummaries.filter(historical),
+  );
+}
+
+function projectActiveTurn(
+  input: MessagesTimelineRowsInput,
+  previous: MessagesTimelineRowsProjection,
+  boundary: ActiveTurnBoundary,
+) {
+  const { timelineEntries } = input;
+  const before = previous.input.timelineEntries;
+  const { entryIndex, rowIndex } = boundary;
+  // Starting or closing the attempt changes the prompt's wrapper. The
+  // message itself still starts this turn and gives older cards the same answer.
+  const prompt = timelineEntries[entryIndex];
+  const prior = before[entryIndex];
+  if (
+    prompt?.kind !== "message" ||
+    prior?.kind !== "message" ||
+    prompt.message !== prior.message ||
+    !sameSettledTurns(previous.input, input, boundary.settledRuns) ||
+    !independentTurn(timelineEntries, boundary)
+  )
+    return;
+  if (before !== timelineEntries) {
+    for (let i = 0; i < entryIndex; i++) if (before[i] !== timelineEntries[i]) return;
+  }
+  const tail = { ...input, timelineEntries: timelineEntries.slice(entryIndex) };
+  const rows =
+    replaceStreamingContentRows(tail, {
+      input: { ...previous.input, timelineEntries: before.slice(entryIndex) },
+      rows: previous.rows.slice(rowIndex),
+    }) ?? deriveMessagesTimelineRows(tail);
+  return previous.rows.slice(0, rowIndex).concat(rows);
+}
+
+/** Keep one projection per timeline. Rebuild the current turn with the same rules as history. */
 export function deriveMessagesTimelineRowsWithState(
   input: MessagesTimelineRowsInput,
   previous: MessagesTimelineRowsProjection | null = null,
 ): MessagesTimelineRowsProjection {
-  return {
-    input,
-    rows:
-      (previous === null ? null : replaceStreamingContentRows(input, previous)) ??
-      deriveMessagesTimelineRows(input),
-  };
+  if (previous?.boundary) {
+    const rows = projectActiveTurn(input, previous, previous.boundary);
+    if (rows) {
+      // Advance the split as the next prompt arrives, so the tail stays one turn long.
+      const latest = input.runningRunId ?? input.latestRun?.runId;
+      const boundary =
+        latest && latest !== previous.boundary.runId
+          ? (activeTurnBoundary(input, rows) ?? previous.boundary)
+          : previous.boundary;
+      return { input, rows, boundary };
+    }
+  }
+  const rows =
+    (previous === null ? null : replaceStreamingContentRows(input, previous)) ??
+    deriveMessagesTimelineRows(input);
+  return { input, rows, boundary: activeTurnBoundary(input, rows) };
 }
 
 export function computeStableMessagesTimelineRows(
@@ -3322,7 +3595,7 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.groupId === bt.groupId &&
         a.expanded === bt.expanded &&
         a.writing === bt.writing &&
-        a.runningToolLabel === bt.runningToolLabel
+        a.runningTool === bt.runningTool
       );
     }
     case "worktree-setup":
@@ -3356,7 +3629,12 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
 
     case "context-compaction": {
       const bc = b as typeof a;
-      return a.createdAt === bc.createdAt && a.label === bc.label && a.active === bc.active;
+      return (
+        a.createdAt === bc.createdAt &&
+        a.label === bc.label &&
+        a.active === bc.active &&
+        a.summary === bc.summary
+      );
     }
 
     case "proposed-plan":
@@ -3394,6 +3672,7 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.resourceSummary === (b as typeof a).resourceSummary &&
         a.stopReason === (b as typeof a).stopReason &&
         a.stopForAccountMove === (b as typeof a).stopForAccountMove &&
+        a.beforeUserBubble === (b as typeof a).beforeUserBubble &&
         Equal.equals(a.subagents, (b as typeof a).subagents)
       );
 
@@ -3554,6 +3833,24 @@ export function agentActivityRunId(row: MessagesTimelineRow): RunId | null | und
   }
 }
 
+// The boundary is shared only by projections with identical settled entries and rows.
+// Keep the state immediately before the prompt, including a fold spanning midnight.
+const decoratedHistory = new WeakMap<
+  ActiveTurnBoundary,
+  {
+    context: object;
+    includesVisit: boolean;
+    unreadBoundaryLoaded: boolean;
+    firstUnseen: TimelineEntry | undefined;
+    rows: MessagesTimelineRow[];
+    previousDay: string | null;
+    previousAuthor: string | null;
+    previousMessageAt: number;
+    foldedRunId: RunId | null;
+    foundUnread: boolean;
+  }
+>();
+
 /** Decorates existing virtual rows, preserving ids and scroll anchors. */
 export function decorateMessagesTimelineRows(
   rows: ReadonlyArray<MessagesTimelineRow>,
@@ -3575,6 +3872,7 @@ export function decorateMessagesTimelineRows(
       >
     >;
   },
+  projection?: MessagesTimelineRowsProjection,
 ): MessagesTimelineRow[] {
   let previousDay: string | null = null;
   let previousAuthor: string | null = null;
@@ -3594,31 +3892,55 @@ export function decorateMessagesTimelineRows(
   // When older history has not yet loaded back to the last visit, every loaded
   // turn is newer than the watermark; wait to draw "New" until the real boundary
   // enters view (or all history is loaded) so it never lies at a page seam.
-  const earliestLoadedAt = (options.timelineEntries ?? rows).reduce<number>((min, entry) => {
-    const at = entry.createdAt === null ? NaN : Date.parse(entry.createdAt);
-    return Number.isFinite(at) && at < min ? at : min;
-  }, Infinity);
-  const unreadBoundaryLoaded =
-    !options.hasMoreHistory ||
-    markedUnread !== undefined ||
-    (Number.isFinite(watermark) && earliestLoadedAt <= watermark);
-  // What the owner wrote is not news to them, whichever window or phone it was sent from.
+  const boundary =
+    projection?.rows === rows &&
+    projection.input.timelineEntries === options.timelineEntries &&
+    !options.casualVoice
+      ? projection.boundary
+      : undefined;
+  const context = {
+    day: localDayKey(options.now),
+    watermark,
+    openedAt,
+    hasMoreHistory: options.hasMoreHistory,
+    markedUnread: markedUnread !== undefined,
+    providerByRunId: options.providerByRunId,
+    discord: options.discord,
+    preserveWorkingRow: options.preserveWorkingRow,
+  };
+  const cached = boundary && decoratedHistory.get(boundary);
+  const history = cached && shallow(cached.context, context) ? cached : undefined;
+  const includesVisit = (entry: { createdAt: string | null }) =>
+    entry.createdAt !== null && Date.parse(entry.createdAt) <= watermark;
   const ownMessage = (message: ChatMessage) =>
     message.role === "user" &&
     message.senderThreadId === undefined &&
     resolveUserMessagePresentation(message).attribution === null;
+  const isUnseen = (entry: TimelineEntry) => {
+    if (entry.kind !== "message") return false;
+    const at = Date.parse(entry.createdAt);
+    return (
+      at > watermark &&
+      at <= openedAt &&
+      !ownMessage(entry.message) &&
+      !isBlankAssistantMessage(entry)
+    );
+  };
+  const entries = options.timelineEntries;
+  const past = boundary && !history ? entries?.slice(0, boundary.entryIndex) : undefined;
+  const current = boundary ? entries?.slice(boundary.entryIndex) : entries;
+  const checkVisit = options.hasMoreHistory && !markedUnread && Number.isFinite(watermark);
+  const pastIncludesVisit = history?.includesVisit ?? (!!checkVisit && !!past?.some(includesVisit));
+  const unreadBoundaryLoaded =
+    !options.hasMoreHistory ||
+    markedUnread !== undefined ||
+    pastIncludesVisit ||
+    (!!checkVisit && (current ?? rows).some(includesVisit));
+  const pastUnseen =
+    history?.firstUnseen ?? (Number.isFinite(watermark) ? past?.find(isUnseen) : undefined);
   const firstUnseen =
     unreadBoundaryLoaded && Number.isFinite(watermark)
-      ? options.timelineEntries?.find((entry) => {
-          const at = Date.parse(entry.createdAt);
-          return (
-            entry.kind === "message" &&
-            at > watermark &&
-            at <= openedAt &&
-            !ownMessage(entry.message) &&
-            !isBlankAssistantMessage(entry)
-          );
-        })
+      ? (pastUnseen ?? current?.find(isUnseen))
       : undefined;
   const replies = options.casualVoice
     ? selectSteerReasoningReplies(
@@ -3658,7 +3980,7 @@ export function decorateMessagesTimelineRows(
           : [row];
       })
     : rows;
-  return displayedRows.flatMap<MessagesTimelineRow>((row) => {
+  const decorate = (row: MessagesTimelineRow): MessagesTimelineRow[] => {
     if (options.discord && row.kind === "working" && !options.preserveWorkingRow) return [];
     if (
       options.discord &&
@@ -3686,7 +4008,11 @@ export function decorateMessagesTimelineRows(
     const at = row.createdAt === null ? NaN : Date.parse(row.createdAt);
     // Metadata follows its message, and must not split the next author's group.
     if (row.kind === "assistant-meta") return options.discord ? [] : [row];
-    if (row.kind === "turn-fold") foldedRunId = row.runId;
+    if (row.kind === "turn-fold") {
+      foldedRunId = row.runId;
+      // Discord mode shows only the button that opens hidden work, not the time alone.
+      if (options.discord && !row.hidesWork) return [];
+    }
     // A reply stays with the turn it answers: a turn that runs past midnight must not have
     // the new day's divider wedged between its "Worked for" header and its reply.
     const replyUnderFold =
@@ -3764,7 +4090,28 @@ export function decorateMessagesTimelineRows(
         ...(startsAgentGroup ? { startsAgentGroup } : {}),
       },
     ];
-  });
+  };
+  if (!boundary) return displayedRows.flatMap(decorate);
+  let prefix: MessagesTimelineRow[];
+  if (history && history.unreadBoundaryLoaded === unreadBoundaryLoaded) {
+    prefix = history.rows;
+    ({ previousDay, previousAuthor, previousMessageAt, foldedRunId, foundUnread } = history);
+  } else {
+    prefix = displayedRows.slice(0, boundary.rowIndex).flatMap(decorate);
+    decoratedHistory.set(boundary, {
+      context,
+      includesVisit: pastIncludesVisit,
+      unreadBoundaryLoaded,
+      firstUnseen: pastUnseen,
+      rows: prefix,
+      previousDay,
+      previousAuthor,
+      previousMessageAt,
+      foldedRunId,
+      foundUnread,
+    });
+  }
+  return prefix.concat(displayedRows.slice(boundary.rowIndex).flatMap(decorate));
 }
 
 /** A selection wider than this (Select All, then a long scroll) is not kept mounted. */

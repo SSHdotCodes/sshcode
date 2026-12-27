@@ -17,6 +17,7 @@ import * as ProviderContinuationRequests from "@t3tools/provider-core/server/Pro
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import { forkParked } from "../serverActivation.ts";
 import { isUndeliveredMailboxSteer } from "./NotificationMailbox.ts";
 import { taskReference } from "./taskReference.ts";
 
@@ -411,7 +412,8 @@ export const layer = Layer.effectDiscard(
         }),
       ),
       Effect.forever,
-      Effect.forkScoped,
+      // Startup recovery cancels outstanding turn starts, including new wakes.
+      forkParked,
     );
   }),
 );

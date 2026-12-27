@@ -61,22 +61,29 @@ export function SessionBoxPainting({
   box,
   size,
   showBadge = true,
+  inSidebarBox = false,
 }: {
   readonly box: SessionBoxPaint;
   readonly identity?: string;
   readonly size: number;
   /** The chat list's picture rows leave it off: their status column already says it. */
   readonly showBadge?: boolean;
+  readonly inSidebarBox?: boolean;
 }) {
   return (
     <span
       aria-hidden
       data-tone={box.tone}
       style={{ "--box-hue": box.hue, width: size, height: size } as CSSProperties}
-      className="session-box-colors relative shrink-0"
+      className={cn("relative shrink-0", !inSidebarBox && "session-box-colors")}
     >
-      {/* No entrance: a list draws these again on every return and scroll, which is not news. */}
-      <PaintedIcon key={box.face} id={box.face} size={size} />
+      {/* A list and the board redraw these on every return and scroll. Only sidebar boxes animate. */}
+      <PaintedIcon
+        key={box.face}
+        id={box.face}
+        size={size}
+        className={inSidebarBox ? "session-box-paint-in" : ""}
+      />
       {showBadge && box.badge !== null ? (
         <span
           key={box.badge}
@@ -142,100 +149,117 @@ export function SessionBox({
   const privateLabel = usePrivacyLabel();
   const elapsed = useElapsed(box.tone === "working" ? box.since : null);
   const board = size === "board";
-  const faceSize = board ? 44 : 30;
+  const name = privateLabel("Chat", identity ?? box.label, box.label);
+  const machine = machineLabel && privateLabel("Computer", machineLabel, machineLabel);
+  const marks = (
+    <span className="flex shrink-0 items-center gap-1">
+      {accessory}
+      {isPinned ? <PinIcon aria-label="Pinned" className="size-3 shrink-0 opacity-60" /> : null}
+      {driver ? (
+        <HarnessMascot
+          driver={driver}
+          agentId={agentId}
+          size={17}
+          state={box.mascot}
+          still={box.mascot === "idle"}
+        />
+      ) : null}
+    </span>
+  );
+  // A reported stage may name the project or repeat the request.
+  const status = (
+    <span
+      className={cn(
+        "flex min-w-0 items-center gap-1 opacity-70",
+        board ? "text-xs leading-4" : "mt-0.5 text-3xs leading-tight",
+        box.tone === "asking" && "font-medium text-(--box-asking-ink) opacity-100",
+        box.tone === "failed" && "font-medium text-(--box-failed-ink) opacity-100",
+      )}
+    >
+      <span className="truncate">{board && !privacy ? box.status : box.statusShort}</span>
+      {elapsed ? <span className="shrink-0 tabular-nums">{elapsed}</span> : null}
+      {box.tone === "unread" ? (
+        <span
+          role="img"
+          aria-label="Unread"
+          className="ml-auto size-1.5 shrink-0 rounded-full bg-primary"
+        />
+      ) : null}
+    </span>
+  );
+  const request =
+    box.now && !privacy ? (
+      <div
+        className={cn(
+          "truncate opacity-65",
+          board ? "text-xs leading-4" : "text-3xs leading-tight",
+        )}
+      >
+        ↳ {box.now}
+      </div>
+    ) : null;
   return (
-    <div className="@container w-full">
+    <div className={cn("@container w-full", board && "h-full")}>
       <div
         data-tone={box.tone}
         style={{ "--box-hue": box.hue } as CSSProperties}
         className={cn(
-          "session-box relative flex w-full flex-col overflow-hidden rounded-xl border text-left transition-[box-shadow,transform] duration-150",
-          board ? "aspect-square p-2.5" : "session-box-shape p-1.5",
+          "session-box relative flex w-full flex-col overflow-hidden text-left",
+          board
+            ? "h-full gap-0.5 border-b bg-transparent px-1 py-1.25 group-hover/sidebar-row:bg-accent/50 group-focus-visible/sidebar-row:ring-2 group-focus-visible/sidebar-row:ring-inset group-focus-visible/sidebar-row:ring-ring"
+            : "session-box-shape rounded-xl border p-1.5 transition-[box-shadow,transform] duration-150 group-hover/sidebar-row:-translate-y-px group-hover/sidebar-row:shadow-md",
           isActive && "ring-2 ring-primary/70 ring-inset",
           !isActive && isSelected && "ring-2 ring-primary/40 ring-inset",
-          "group-hover/sidebar-row:-translate-y-px group-hover/sidebar-row:shadow-md",
         )}
       >
-        <div className="relative flex items-start justify-between gap-1">
-          <span className="relative shrink-0" style={{ width: faceSize, height: faceSize }}>
-            <PaintedIcon
-              key={box.face}
-              id={box.face}
-              size={faceSize}
-              className="session-box-paint-in"
-            />
-            {box.badge !== null ? (
-              <span
-                key={box.badge}
-                data-working={box.tone === "working"}
+        {board ? (
+          <>
+            <div className="flex items-start gap-2">
+              <SessionBoxPainting box={box} size={30} />
+              <div className="min-w-0 flex-1">
+                <div className="line-clamp-2 text-sm leading-tight font-medium text-balance wrap-anywhere">
+                  {name}
+                </div>
+                {request}
+              </div>
+            </div>
+            <div className="mt-auto flex min-w-0 flex-wrap items-center gap-x-2">
+              <span className="flex min-w-[30px] justify-center">{marks}</span>
+              {status}
+              {machine ? (
+                <span className="ml-auto max-w-full truncate text-xs text-muted-foreground">
+                  {machine}
+                </span>
+              ) : null}
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="relative flex items-start justify-between gap-1">
+              <SessionBoxPainting box={box} size={30} inSidebarBox />
+              <span className="flex min-w-0 flex-col items-end gap-0.5">
+                {marks}
+                {machine ? (
+                  <span className="max-w-full truncate rounded-sm bg-(--box-edge) px-1 text-4xs leading-3.25 font-semibold tracking-wide uppercase opacity-80">
+                    {machine}
+                  </span>
+                ) : null}
+              </span>
+            </div>
+            <div className="relative mt-auto min-w-0">
+              <div
                 className={cn(
-                  "session-box-badge session-box-paint-in absolute inline-flex rounded-full bg-(--box-surface) p-px leading-none shadow-sm ring-1 ring-(--box-edge)",
-                  board ? "-right-2 -bottom-1.5" : "-right-1.5 -bottom-1",
+                  "text-xs leading-tight font-semibold tracking-tight break-words",
+                  box.now ? "line-clamp-1" : "line-clamp-2",
                 )}
               >
-                <PaintedIcon id={box.badge} size={board ? 22 : 15} />
-              </span>
-            ) : null}
-          </span>
-          <span className="flex min-w-0 flex-col items-end gap-0.5">
-            <span className="flex items-center gap-1">
-              {accessory}
-              {isPinned ? (
-                <PinIcon aria-label="Pinned" className="size-3 shrink-0 opacity-60" />
-              ) : null}
-              {driver ? (
-                <HarnessMascot
-                  driver={driver}
-                  agentId={agentId}
-                  size={board ? 22 : 17}
-                  state={box.mascot}
-                  still={box.mascot === "idle"}
-                />
-              ) : null}
-            </span>
-            {machineLabel ? (
-              <span className="max-w-full truncate rounded-sm bg-(--box-edge) px-1 text-4xs leading-3.25 font-semibold tracking-wide uppercase opacity-80">
-                {privateLabel("Computer", machineLabel, machineLabel)}
-              </span>
-            ) : null}
-          </span>
-        </div>
-        <div className="relative mt-auto min-w-0">
-          <div
-            className={cn(
-              "leading-tight font-semibold tracking-tight break-words",
-              box.now ? "line-clamp-1" : "line-clamp-2",
-              board ? "text-sm" : "text-xs",
-            )}
-          >
-            {privateLabel("Chat", identity ?? box.label, box.label)}
-          </div>
-          {box.now && !privacy ? (
-            <div
-              className={cn("truncate leading-tight opacity-65", board ? "text-xs" : "text-3xs")}
-            >
-              ↳ {box.now}
+                {name}
+              </div>
+              {request}
+              {status}
             </div>
-          ) : null}
-          <div
-            className={cn(
-              "mt-0.5 flex min-w-0 items-center gap-1 opacity-70",
-              board ? "text-xs" : "text-3xs leading-tight",
-              box.tone === "asking" && "font-medium text-(--box-asking-ink) opacity-100",
-              box.tone === "failed" && "font-medium text-(--box-failed-ink) opacity-100",
-            )}
-          >
-            <span className="truncate">{board ? box.status : box.statusShort}</span>
-            {elapsed ? <span className="shrink-0 tabular-nums">{elapsed}</span> : null}
-            {box.tone === "unread" ? (
-              <span
-                role="img"
-                aria-label="Unread"
-                className="ml-auto size-1.5 shrink-0 rounded-full bg-primary"
-              />
-            ) : null}
-          </div>
-        </div>
+          </>
+        )}
         {box.tone === "working" ? (
           <span aria-hidden className="session-box-paintline absolute inset-x-2 bottom-0 h-1.5" />
         ) : null}

@@ -1,3 +1,4 @@
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
 import { EnvironmentId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -7,6 +8,7 @@ import {
   projectAxisValue,
   selectEnvironmentAxis,
   selectProjectAxis,
+  settingsProjectLabels,
   settingsScopeEnvironmentLabel,
 } from "./settingsScopeAxis";
 
@@ -20,6 +22,36 @@ const second = {
   label: "Development",
   displayUrl: "https://second.example.com",
 };
+
+it("distinguishes projects by folder and computer without exposing them in privacy mode", () => {
+  const app = {
+    id: "one",
+    environmentId: first.environmentId,
+    title: "App",
+    workspaceRoot: "/work/old/app",
+  };
+  const projects = [
+    app,
+    { ...app, id: "two", workspaceRoot: "/work/new/app" },
+    { ...app, id: "three", environmentId: second.environmentId },
+    { ...app, id: "four", displayName: "Service", projectKey: "group" },
+  ];
+  const labels = (hidden: boolean) =>
+    Array.from(
+      settingsProjectLabels(projects, [first, second], (kind, id, label) =>
+        privacyLabel(hidden, kind, id, label),
+      ).values(),
+    );
+  expect(labels(false)).toEqual([
+    "App · work/old/app · Development · https://first.example.com",
+    "App · work/new/app",
+    "App · work/old/app · Development · https://second.example.com",
+    "Service",
+  ]);
+  expect(labels(true)).toEqual(
+    ["one", "two", "three", "group"].map((id) => privacyLabel(true, "Project", id, "")),
+  );
+});
 
 describe("settings scope environment labels", () => {
   it("distinguishes same-name environments by address", () => {

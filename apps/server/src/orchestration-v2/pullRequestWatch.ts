@@ -5,6 +5,7 @@ import type {
   PullRequestDetail,
   ThreadPullRequestWatch,
 } from "@t3tools/contracts";
+import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 
 /**
  * Wakes in a row that bring only comments. Check, conflict, or push news resets the count, so
@@ -47,7 +48,8 @@ export function evaluatePullRequestWatch(
   remarks: ReadonlyArray<PullRequestComment> | null,
 ): PullRequestWatchReport {
   const changes: Array<PullRequestWatchChange> = [];
-  const headSha = detail.headSha ?? null;
+  // A read without the head is no push.
+  const headSha = detail.headSha ?? watch.headSha;
   const headMoved = headSha !== watch.headSha;
 
   // An empty list keeps the last state: a host can answer with one when its check read fails.
@@ -98,12 +100,14 @@ export function evaluatePullRequestWatch(
     ...atLatest.map((remark) => remark.id),
   ];
 
-  if (detail.mergeability === "conflicting" && !watch.conflicting) {
+  // Like a failed check, a conflict that a push did not resolve is news again.
+  const toldConflict = !headMoved && watch.conflicting;
+  if (detail.mergeability === "conflicting" && !toldConflict) {
     changes.push({ kind: "conflicting" });
   }
   // "unknown" is GitHub still computing after a push; only a clean answer clears a conflict.
   const conflicting =
-    detail.mergeability === "unknown" ? watch.conflicting : detail.mergeability === "conflicting";
+    detail.mergeability === "unknown" ? toldConflict : detail.mergeability === "conflicting";
 
   const commentsOnly = changes.length > 0 && changes.every((change) => change.kind === "remarks");
   const progress = headMoved || (changes.length > 0 && !commentsOnly);
@@ -123,6 +127,19 @@ export function evaluatePullRequestWatch(
     },
     exhausted: commentsOnly && wakes >= PULL_REQUEST_WATCH_WAKE_LIMIT,
   };
+}
+
+/**
+ * What programs act on wherever it stands in a prompt: Codex loads a named skill, Claude attaches
+ * a file and Antigravity runs a command. Anybody can write a comment, so none of it may count.
+ */
+function quoteMentions(text: string): string {
+  return (
+    text
+      .replace(/(?<!\/)(?:\$(?=[^\s\d])|@(?=\S))|(?<=^|\s)\/(?=[^\s/]+(?:\s|$))/gu, "$&\u2060")
+      // The composer also accepts names starting with a digit and other currency symbols.
+      .replace(SKILL_MENTION_PATTERN, (match) => match.replace(/\p{Sc}/u, "$&\u2060"))
+  );
 }
 
 function snippet(body: string): string {
@@ -150,7 +167,7 @@ function changeLines(
         ...listed(
           change.failed,
           (check) =>
-            `  - ${check.name}${check.status === "failure" ? "" : ` (${check.status})`}${check.url ? ` ${check.url}` : ""}`,
+            `  - ${quoteMentions(check.name)}${check.status === "failure" ? "" : ` (${check.status})`}${check.url ? ` ${check.url}` : ""}`,
         ),
       ];
     case "checks-passed":
@@ -161,9 +178,10 @@ function changeLines(
       return [
         `- ${change.remarks.length} new ${change.remarks.length === 1 ? "comment" : "comments"}:`,
         ...listed(change.remarks, (remark) => {
-          const where = remark.path === null ? "" : ` on ${remark.path}`;
+          const where = remark.path === null ? "" : ` on ${quoteMentions(remark.path)}`;
           const body = snippet(remark.body);
-          const said = body.length === 0 ? (remark.reviewState ?? "reviewed") : `"${body}"`;
+          const said =
+            body.length === 0 ? (remark.reviewState ?? "reviewed") : `"${quoteMentions(body)}"`;
           return `  - ${remark.author?.login ?? "someone"}${where}: ${said}${remark.url ? ` ${remark.url}` : ""}`;
         }),
       ];

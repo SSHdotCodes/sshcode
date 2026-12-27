@@ -6,6 +6,7 @@
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
 import { formatReadToolLabel, formatSearchToolLabel } from "@t3tools/shared/toolActivity";
+import { toolOutputImages } from "@t3tools/shared/toolOutput";
 
 // Search results stay on the timeline wire, so keep their text a preview.
 const SEARCH_PREVIEW_MAX_CHARS = 8_000;
@@ -15,11 +16,15 @@ type ToolItemBase = Omit<
   "type" | "toolName" | "input" | "output"
 >;
 
+const NATIVE_TOOL_WITH_UNDERSCORE = /^(?:apply_patch|code_search|lsp_\w+)$/;
+
 export function openCodeToolProjectionKind(
   toolName: string,
 ): "command_execution" | "file_change" | "file_search" | "web_search" | "dynamic_tool" {
   const normalized = toolName.toLowerCase();
-  if (normalized === "todowrite") {
+  // The tool of an MCP server is named `<server>_<tool>`, whatever words are in it.
+  const fromServer = normalized.includes("_") && !NATIVE_TOOL_WITH_UNDERSCORE.test(normalized);
+  if (normalized === "todowrite" || fromServer) {
     return "dynamic_tool";
   }
   if (normalized.includes("bash") || normalized.includes("shell")) {
@@ -100,6 +105,31 @@ export function openCodeCodeModeToolCalls(metadata: unknown, server: string) {
   });
 }
 
+/** A file a tool returned. Files that are no picture in a data URL are not shown. */
+export type OpenCodeToolFile = { readonly uri: string; readonly mime: string };
+
+/** A tool's text, with the pictures it returned beside it in the shape of an MCP result. */
+export function openCodeToolOutput(
+  output: string | undefined,
+  files: ReadonlyArray<OpenCodeToolFile> = [],
+): unknown {
+  const images = toolOutputImages(
+    files.flatMap(({ uri, mime }) => {
+      const comma = uri.indexOf(",");
+      return uri.startsWith("data:") && uri.slice(0, comma).endsWith(";base64")
+        ? [{ type: "image", mimeType: mime, data: uri.slice(comma + 1) }]
+        : [];
+    }),
+  );
+  if (images.length === 0) return output;
+  return {
+    content: [
+      ...(output ? [{ type: "text", text: output }] : []),
+      ...images.map((image) => ({ type: "image", ...image })),
+    ],
+  };
+}
+
 /**
  * The turn item for one tool call. `completedMetadata` is the tool's metadata
  * once it succeeded: exit codes and diffs are only trusted from a finished call.
@@ -111,6 +141,7 @@ export function openCodeToolTurnItem(
     readonly input: Record<string, unknown>;
     readonly output: string | undefined;
     readonly completedMetadata: unknown;
+    readonly files?: ReadonlyArray<OpenCodeToolFile> | undefined;
   },
 ): OrchestrationV2TurnItem {
   const { input, output } = tool;
@@ -187,6 +218,7 @@ export function openCodeToolTurnItem(
     }
     case "dynamic_tool": {
       const readPath = recordString(input, "filePath", "path", "file");
+      const shown = openCodeToolOutput(output, tool.files);
       return {
         ...base,
         title:
@@ -196,7 +228,7 @@ export function openCodeToolTurnItem(
         type: "dynamic_tool",
         toolName: tool.name,
         input,
-        ...(output === undefined ? {} : { output }),
+        ...(shown === undefined ? {} : { output: shown }),
       };
     }
   }

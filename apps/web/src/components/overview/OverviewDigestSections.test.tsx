@@ -14,15 +14,19 @@ vi.mock("../../state/environments", async (original) => ({
 }));
 vi.mock("../../state/entities", async (original) => ({
   ...(await original<typeof import("../../state/entities")>()),
-  useProjects: () => [],
+  useProjects: () => [
+    { environmentId: "away", id: "app", title: "Other checkout" },
+    { environmentId: "here", id: "app", title: "Billing app" },
+  ],
   useServerConfigs: () =>
     new Map([["here", { environment: { capabilities: { threadCatchUp: true } } }]]),
 }));
 vi.mock("../../state/session", async (original) => ({
   ...(await original<typeof import("../../state/session")>()),
-  useEnvironmentScope: () => true,
+  useEnvironmentScope: (id: string) => id !== "read-only",
 }));
-vi.mock("../../state/server", () => ({
+vi.mock("../../state/server", async () => ({
+  environmentServerConfigsAtom: (await import("effect/reactivity")).Atom.make(new Map()),
   serverEnvironment: { threadCatchUp: (query: { input: { through: string } }) => query.input },
 }));
 vi.mock("../../state/query", () => ({
@@ -35,7 +39,46 @@ vi.mock("@tanstack/react-router", async (original) => ({
   useNavigate: () => () => undefined,
 }));
 
-import { OverviewDigestSection } from "./OverviewDigestSections";
+import { OverviewDigestSection, OverviewStuckChat } from "./OverviewDigestSections";
+
+it.each(["failed", "no-progress"] as const)(
+  "only lets devices with control act on a %s chat",
+  async (kind) => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    const show = (id: string) =>
+      act(async () =>
+        root.render(
+          <OverviewStuckChat
+            namesComputers={false}
+            row={{
+              kind,
+              detail: "Check this",
+              at: 1,
+              environmentId: EnvironmentId.make(id),
+              shell: {
+                id: ThreadId.make("chat"),
+                title: "Build",
+                activeRunId: kind === "failed" ? null : "run",
+              } as never,
+            }}
+          />,
+        ),
+      );
+    const enabled = () =>
+      [...host.querySelectorAll("button")].filter((b) => !b.disabled).map((b) => b.textContent);
+    try {
+      await show("read-only");
+      expect(enabled()).toEqual(["Open"]);
+      await show("here");
+      expect(enabled()).toContain(kind === "failed" ? "Try again" : "Stop");
+    } finally {
+      await act(async () => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  },
+);
 
 it("tells same-named chats apart on two computers without expanding their updates", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -97,6 +140,7 @@ it("keeps a row's history while coming back to the window asks for it again", as
     shell: {
       id: ThreadId.make("chat"),
       title: "Fix the login",
+      projectId: "app",
       lineage: { rootThreadId: "chat", parentThreadId: null, relationshipToParent: null },
       latestUserMessageAt: DateTime.makeUnsafe(time(minutes)),
       latestRunCompletedAt: null,
@@ -129,6 +173,14 @@ it("keeps a row's history while coming back to the window asks for it again", as
       ],
     });
     await show(20);
+    expect(container.textContent).toContain("Billing app");
+    expect(container.textContent).not.toContain("Other checkout");
+    privacy.hidden = true;
+    await show(20);
+    expect(container.textContent).not.toContain("Billing app");
+    expect(container.textContent).not.toContain("The form works now");
+    privacy.hidden = false;
+    await show(20);
     expect(container.textContent).toContain("The form works now");
     expect(container.textContent).toContain("History");
 
@@ -140,6 +192,8 @@ it("keeps a row's history while coming back to the window asks for it again", as
     await show(30, 28);
     expect(container.textContent).not.toContain("The form works now");
   } finally {
+    privacy.hidden = false;
+    answers.clear();
     await act(async () => root.unmount());
     container.remove();
     vi.unstubAllGlobals();

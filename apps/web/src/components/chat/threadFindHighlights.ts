@@ -88,6 +88,17 @@ export function collectThreadFindRanges(container: HTMLElement, query: string): 
       }
       if (element?.matches(`${THREAD_FIND_IGNORE_SELECTOR}, [role="toolbar"]`)) {
         flush();
+        const name = element.getAttribute("data-thread-find-attachment");
+        if (name) {
+          const label = element.querySelector('[data-slot="context-chip-label"]');
+          if (label?.textContent === name) visit(label);
+          else {
+            // A long name is shortened in the middle. Mark the chip for a match in that gap.
+            text = name;
+            nodes.push({ node: label ?? element, start: 0, end: name.length, whole: true });
+          }
+          flush();
+        }
         return;
       }
       const tag = element?.tagName.toLowerCase() ?? "";
@@ -240,6 +251,7 @@ export function useThreadFindHighlights(input: {
         "data-thread-find-text",
         THREAD_FIND_ENTRY_ATTRIBUTE,
         "data-thread-find-ignore",
+        "data-thread-find-attachment",
       ],
     });
     // The virtual list scrolls inside the viewport. Its scroll events do not bubble.

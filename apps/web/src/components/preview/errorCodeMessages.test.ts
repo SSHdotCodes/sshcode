@@ -31,6 +31,15 @@ describe("describePreviewError", () => {
     expect(describePreviewError("custom error message")).toBe("custom error message");
   });
 
+  it("explains an empty reply and a rejected sign-in instead of repeating the code", () => {
+    expect(describePreviewError("ERR_EMPTY_RESPONSE")).toBe(
+      "The site closed the connection without replying",
+    );
+    expect(describePreviewError("ERR_INVALID_AUTH_CREDENTIALS")).toBe(
+      "The site requires valid sign-in details",
+    );
+  });
+
   it("returns 'Network error' for empty string", () => {
     expect(describePreviewError("")).toBe("Network error");
   });

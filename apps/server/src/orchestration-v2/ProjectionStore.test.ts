@@ -234,6 +234,10 @@ it.effect(
         VALUES (${"reply-" + i}, ${owner}, ${role}, ${i === 4 ? 1 : 0}, ${at(i)},
         ${at(i === 5 ? 13 : i)}, ${encodeUnknownJsonString({ runId: "job", text: String(i).repeat(500) })})`;
       }
+      yield* sql`INSERT INTO orchestration_v2_projection_messages
+        (message_id, thread_id, role, streaming, created_at, updated_at, payload_json)
+        VALUES ('withdrawn', ${threadId}, 'assistant', 0, ${at(11)}, ${at(12)},
+          ${encodeUnknownJsonString({ runId: "job", text: "", attachments: [] })})`;
       for (const [id, status, time] of [
         ["a", "completed", 2],
         ["b", "failed", 3],
@@ -276,6 +280,19 @@ it.effect(
       assert.deepEqual(overview.current, { at: at(4), text: "4".repeat(319) + "…" });
       assert.deepEqual(overview.updates, updates);
       assert.strictEqual(overview.replies, counts.replies);
+      // The cutoff falls inside a single timestamp. One of the six replies is attachment-only.
+      for (let i = 0; i < 6; i++) {
+        yield* sql`INSERT INTO orchestration_v2_projection_messages
+          (message_id, thread_id, role, streaming, created_at, updated_at, payload_json)
+          VALUES (${"tie-" + i}, ${threadId}, 'assistant', 0, ${at(12)}, ${at(12)},
+            ${encodeUnknownJsonString(i === 4 ? { text: "", attachments: [{}] } : { text: String(i) })})`;
+      }
+      const tied = yield* readThreadCatchUp(sql, input);
+      assert.equal(tied.replies, 13);
+      assert.deepEqual(
+        tied.updates,
+        ["5", "", "3", "2", "1"].map((text) => ({ at: at(12), text })),
+      );
       for (const request of [
         { ...job, currentRunId: RunId.make("new-job") },
         { ...job, threadId: other },
@@ -375,6 +392,56 @@ it.effect("reads a full thread projection on the SQLite reader", () =>
       assert.deepEqual(connections, ["reader"]);
     }).pipe(Effect.provide(ProjectionStore.layer.pipe(Layer.provide(database))));
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([
+  ["memory", ProjectionStore.layerMemory],
+  ["SQL", layerTest],
+] as const)(
+  "%s waits can read a run and later continuations without earlier history",
+  ([, layer]) =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = yield* addRolledBackRecoveryCandidate("wait");
+      const original = (yield* store.getThreadRecords(threadId, ["runs"])).runs[0]!;
+      const now = yield* DateTime.now;
+      const stopped = RunId.make("run:wait:interrupted");
+      const resumed = RunId.make("run:wait:resumed");
+      for (const run of [
+        { ...original, id: stopped, ordinal: 2, status: "interrupted" as const },
+        {
+          ...original,
+          id: resumed,
+          ordinal: 3,
+          restartContinuationOfRunId: stopped,
+          status: "running" as const,
+          completedAt: null,
+        },
+      ]) {
+        yield* store.apply({
+          id: EventId.make(`event:wait:${run.id}`),
+          type: "run.created",
+          threadId,
+          runId: run.id,
+          driver,
+          occurredAt: now,
+          payload: run,
+        });
+      }
+      // Damage to an old turn must not stop a wait for a later one.
+      const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
+      if (Option.isSome(sql)) {
+        yield* sql.value`UPDATE orchestration_v2_projection_runs
+        SET payload_json = json_remove(payload_json, '$.requestedAt') WHERE run_id = ${original.id}`;
+      }
+      const ids = (runsFrom: NonNullable<ProjectionStore.ProjectionRecordFilter["runsFrom"]>) =>
+        store
+          .getThreadRecords(threadId, ["runs"], { runsFrom })
+          .pipe(Effect.map(({ runs }) => runs.map((run) => run.id)));
+      assert.deepEqual(yield* ids("latest"), [resumed]);
+      assert.deepEqual(yield* ids({ runId: stopped }), [stopped, resumed]);
+      assert.deepEqual(yield* ids({ runId: RunId.make("run:missing") }), []);
+    }).pipe(Effect.provide(layer)),
 );
 
 it.effect("reads only live background routes from earlier interrupted attempts", () =>
@@ -2222,7 +2289,7 @@ const assertProjectScopedShells = Effect.fn("assertProjectScopedShells")(functio
     all.archivedThreads.map((thread) => thread.id),
     [archivedThreadId],
   );
-  return { projectId, activeThreadId, forkThreadId, otherThreadId };
+  return { projectId, activeThreadId, forkThreadId, sourceThreadId, otherThreadId };
 });
 
 it.effect("memory shell snapshots scope to one project", () =>
@@ -2230,6 +2297,34 @@ it.effect("memory shell snapshots scope to one project", () =>
     Effect.asVoid,
     Effect.provide(ProjectionStore.layerMemory),
   ),
+);
+
+it.effect("lists chats without counting history or opening archived fork sources", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const { projectId, sourceThreadId } = yield* assertProjectScopedShells("compact-list");
+    const options = { projectId, location: "active", skipSessionBoxReads: true } as const;
+    const full = yield* store.getShellSnapshot(options);
+    // This source belongs to another project. Only the inherited item count needs it.
+    yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = '{}'
+      WHERE thread_id = ${sourceThreadId}`;
+    const { statements, tracer } = traceSqlStatements();
+    const compact = yield* store
+      .getShellSnapshot({ ...options, skipItemCounts: true })
+      .pipe(Effect.withTracer(tracer));
+    assert.deepEqual(
+      compact.threads,
+      full.threads.map((thread) => ({ ...thread, itemCount: 0, visibleItemCount: 0 })),
+    );
+    assert.isFalse(
+      statements.some((query) =>
+        /COUNT\(\*\)\s+(?:AS item_count\s+)?FROM orchestration_v2_projection_turn_items/i.test(
+          query,
+        ),
+      ),
+    );
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect.each([
@@ -5688,6 +5783,21 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           streaming: false,
         },
       });
+      yield* projectionStore.apply({
+        id: EventId.make("event:session-box:withdrawn-thought"),
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          ...item,
+          id: TurnItemId.make("item:session-box:withdrawn-thought"),
+          ordinal: 104,
+          type: "reasoning",
+          status: "cancelled",
+          text: "",
+          streaming: false,
+        },
+      });
       for (const shell of yield* shells) {
         assert.equal(shell.currentStep?.itemType, "command_execution");
         assert.equal(shell.currentStep?.detail, "pnpm vitest run");
@@ -7741,7 +7851,11 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       const run = (yield* store.getThreadProjection(threadId)).runs[0]!;
       const now = yield* DateTime.now;
       assert.isNull(yield* store.getRunFinalReply(threadId, run.id));
-      const reply = (ordinal: number, text: string) =>
+      const reply = (
+        ordinal: number,
+        text: string,
+        status: "completed" | "cancelled" = "completed",
+      ) =>
         store.apply({
           id: EventId.make(`event:final-reply:${ordinal}`),
           type: "turn-item.updated",
@@ -7757,7 +7871,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             nativeItemRef: null,
             parentItemId: null,
             ordinal,
-            status: "completed" as const,
+            status,
             title: null,
             startedAt: now,
             completedAt: now,
@@ -7771,6 +7885,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       // Applied out of order: the transcript position decides, not arrival.
       yield* reply(5, "⚠ agent executor error");
       yield* reply(3, "Rendering the frames.");
+      yield* reply(6, "", "cancelled");
       assert.equal(yield* store.getRunFinalReply(threadId, run.id), "⚠ agent executor error");
       assert.isNull(yield* store.getRunFinalReply(threadId, RunId.make("run:final-reply:other")));
     }).pipe(Effect.provide(layer)),
@@ -8305,6 +8420,88 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           `${SECRET_REQUEST_TURN_ITEM_ID_PREFIX}b`,
         );
       }
+    }),
+  );
+
+  it.effect("shows a key asked for after a question that still waits", () =>
+    Effect.gen(function* () {
+      const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const suffix = "shell-question-then-key";
+      const threadId = yield* addRolledBackRecoveryCandidate(suffix);
+      const runId = RunId.make(`run:${suffix}:rolled-back`);
+      const nodeId = NodeId.make(`node:${suffix}:rolled-back`);
+      const now = yield* DateTime.now;
+      const minute = (count: number) => DateTime.add(now, { minutes: count });
+      const request = (id: string, kind: "user_input" | "command", at: DateTime.Utc) =>
+        projectionStore.apply({
+          id: EventId.make(`event:${suffix}:${id}`),
+          type: "runtime-request.updated",
+          threadId,
+          runId,
+          nodeId,
+          driver,
+          occurredAt: at,
+          payload: {
+            id: RuntimeRequestId.make(id),
+            nodeId,
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind,
+            status: "pending",
+            responseCapability: { type: "message" },
+            createdAt: at,
+            resolvedAt: null,
+          },
+        });
+      const key = (id: string, at: DateTime.Utc) =>
+        projectionStore.apply({
+          id: EventId.make(`event:${suffix}:${id}`),
+          type: "turn-item.updated",
+          threadId,
+          runId,
+          nodeId,
+          driver,
+          occurredAt: at,
+          payload: {
+            id: TurnItemId.make(id),
+            threadId,
+            runId,
+            nodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 9,
+            status: "waiting",
+            title: null,
+            startedAt: at,
+            completedAt: null,
+            updatedAt: at,
+            type: "secret_request",
+            label: "Deploy token",
+            reason: "Test two requests at once",
+            secretStatus: "pending",
+          },
+        });
+      const shown = Effect.gen(function* () {
+        const snapshot = yield* projectionStore.getShellSnapshot({ location: "active" });
+        const listed = snapshot.threads.find((candidate) => candidate.id === threadId);
+        const alone = yield* projectionStore.getThreadShell(threadId);
+        assert.equal(alone?.pendingRuntimeRequest?.id, listed?.pendingRuntimeRequest?.id);
+        return listed?.pendingRuntimeRequest?.id;
+      });
+
+      const keyId = `${SECRET_REQUEST_TURN_ITEM_ID_PREFIX}two-at-once`;
+      yield* request("question-1", "user_input", minute(1));
+      assert.equal(yield* shown, "question-1");
+      yield* key(keyId, minute(2));
+      assert.equal(yield* shown, keyId);
+      yield* request("question-2", "user_input", minute(3));
+      assert.equal(yield* shown, "question-2");
+      // An approval holds the agent, so a key asked for beside it waits its turn.
+      yield* request("approval", "command", minute(4));
+      yield* key(keyId, minute(5));
+      assert.equal(yield* shown, "approval");
     }),
   );
 

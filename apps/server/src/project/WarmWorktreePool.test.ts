@@ -332,6 +332,7 @@ const fixture = Effect.gen(function* () {
           Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({
             resolve: () => Effect.succeed({ kind: "git" } as VcsDriverRegistry.VcsDriverHandle),
           }),
+          ServerSettings.layerTest(),
           Layer.succeed(WarmWorktreePool.WarmWorktreePool, pool),
         ),
       ),

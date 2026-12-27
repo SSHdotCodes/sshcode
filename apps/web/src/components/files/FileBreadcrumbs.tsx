@@ -3,6 +3,7 @@ import { Skeleton } from "~/components/ui/skeleton";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { ArrowLeftIcon, ChevronRightIcon } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { MiddleTruncate } from "~/components/ui/middle-truncate";
 
 import { PierreEntryIcon } from "~/components/chat/PierreEntryIcon";
 import {
@@ -36,6 +37,7 @@ interface FileBreadcrumbsProps {
   readonly onOpenFile: (relativePath: string) => void;
   readonly projectName: string;
   readonly relativePath: string;
+  readonly isDirectory?: boolean;
   readonly workspaceMutationId: string | null;
 }
 
@@ -54,13 +56,19 @@ function BreadcrumbLabel(props: {
         render={
           <span
             className={cn(
-              "block max-w-40 truncate rounded-sm px-0.5",
-              props.current ? "font-medium text-foreground" : "text-muted-foreground",
+              "block rounded-sm px-0.5",
+              props.current
+                ? "max-w-[100cqw] font-medium text-foreground"
+                : "max-w-40 truncate text-muted-foreground",
             )}
           />
         }
       >
-        {props.label}
+        {props.current ? (
+          <MiddleTruncate value={props.label} className="align-bottom" showTitle={false} />
+        ) : (
+          props.label
+        )}
       </TooltipTrigger>
       <TooltipPopup side="top">{props.pathLabel}</TooltipPopup>
     </Tooltip>
@@ -332,15 +340,11 @@ export function FileBreadcrumbs(props: FileBreadcrumbsProps) {
   );
 
   return breadcrumbs.map((crumb, index) => (
-    <div
-      key={crumb.path || "project"}
-      className="flex min-w-0 shrink-0 items-center"
-      data-current-file-crumb={crumb.kind === "file"}
-    >
+    <div key={crumb.path || "project"} className="flex min-w-0 shrink-0 items-center">
       {index > 0 ? (
         <ChevronRightIcon className="mx-1 size-3.5 shrink-0 text-muted-foreground/60" />
       ) : null}
-      {crumb.kind === "file" ? (
+      {crumb.kind === "file" && !props.isDirectory ? (
         <span aria-current="page">
           <BreadcrumbLabel current label={crumb.label} pathLabel={crumb.path} />
         </span>

@@ -1,7 +1,7 @@
 # OpenCode
 
 Install and authenticate OpenCode on the machine running your environment, then
-enable it in **Settings > Providers**. See [provider setup](./install.md#providers).
+enable it in **Settings → Providers**. See [provider setup](./install.md#providers).
 SSHCode requires OpenCode 1.14.19 or newer, including when you connect an existing
 OpenCode server.
 
@@ -29,13 +29,13 @@ provider settings applies to both that server and SSHCode's connection. With no
 password setting, the local server uses `OPENCODE_SERVER_PASSWORD` from its
 environment.
 
-To use an existing OpenCode server, set **Server URL** and its password in provider
+To use an existing OpenCode server, set **Server URL** and **Server password** in provider
 settings. SSHCode uses only that configured password for an external server; it
 does not forward a local `OPENCODE_SERVER_PASSWORD`. If connection or version checks
 fail, check the URL, credentials, and OpenCode version, then refresh provider status.
 
-After a lost connection, send another prompt to reconnect to the same OpenCode
-session.
+If the chat shows a connection retry, wait for it to reconnect or press **Stop**
+to cancel. A new message retries immediately.
 
 ## Approvals
 
@@ -52,8 +52,9 @@ does not stop the whole turn.
 ## Refresh models, commands, and skills
 
 After changing an OpenCode login or configuration, use **Refresh provider status**
-in **Settings > Providers** for that environment. On mobile, use **Refresh models**
-in the thread settings. Reconnecting also refreshes the catalog; periodic provider
+in **Settings → Providers** for that computer. On mobile, pull down in chat
+settings or choose **Refresh providers** under **Settings → Environments**
+after selecting the computer. Reconnecting also refreshes the catalog; periodic provider
 health checks do not.
 
 Credential changes are read on refresh. Native OpenCode configuration can remain

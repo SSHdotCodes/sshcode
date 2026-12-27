@@ -10,7 +10,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function focusAddress(onSubmit: (url: string) => boolean) {
+async function focusAddress(onSubmit: (url: string) => boolean, inputDisabled = false) {
   const container = document.body.appendChild(document.createElement("div"));
   const root = createRoot(container);
   await act(() =>
@@ -21,6 +21,7 @@ async function focusAddress(onSubmit: (url: string) => boolean) {
         canGoBack={false}
         canGoForward={false}
         refreshDisabled={false}
+        inputDisabled={inputDisabled}
         onBack={vi.fn()}
         onForward={vi.fn()}
         onRefresh={vi.fn()}
@@ -32,6 +33,23 @@ async function focusAddress(onSubmit: (url: string) => boolean) {
   await act(() => field.focus());
   return { root, field };
 }
+
+it("lets a viewer select and copy the address without submitting it", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const onSubmit = vi.fn(() => true);
+  const { root, field } = await focusAddress(onSubmit, true);
+  expect(document.activeElement).toBe(field);
+  expect(field.readOnly).toBe(true);
+  expect(field.value.slice(field.selectionStart!, field.selectionEnd!)).toBe(
+    "https://example.com/",
+  );
+  await act(() => {
+    field.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Enter" }));
+    field.form!.dispatchEvent(new Event("submit", { bubbles: true }));
+  });
+  expect(onSubmit).not.toHaveBeenCalled();
+  await act(() => root.unmount());
+});
 
 it("opens the address once Enter no longer only picks a word in an input method", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);

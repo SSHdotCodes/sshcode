@@ -396,7 +396,7 @@ function WorkflowRunView({
             <ArrowLeftIcon />
           </Button>
           <h1 className="truncate text-sm font-medium">{run.snapshot.name}</h1>
-          <RunStatusBadge status={run.status} />
+          <RunStatusBadge run={run} />
           <span className="text-xs text-muted-foreground">
             <RunElapsed run={run} />
           </span>

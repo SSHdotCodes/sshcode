@@ -22,6 +22,7 @@ import {
   createThreadJumpHintVisibilityController,
   deleteSelectedThreadEntries,
   filterSidebarSearchArchives,
+  sidebarSearchComputers,
   filterSidebarProjectScopeItems,
   filterSidebarV2VisibleThreads,
   filterSidebarThreads,
@@ -833,6 +834,16 @@ describe("buildBulkTitleRegenerationContextMenuItem", () => {
 });
 
 describe("buildMultiSelectThreadContextMenuItems", () => {
+  it("says how many monitors a bulk archive stops across the selected chats", () => {
+    expect(
+      buildMultiSelectThreadContextMenuItems({
+        count: 3,
+        hasRunningThread: false,
+        monitorCount: 2,
+      }),
+    ).toContainEqual({ id: "archive", label: "Archive (3) and stop 2 monitors", disabled: false });
+  });
+
   it("offers bulk archive with the selected count", () => {
     expect(
       buildMultiSelectThreadContextMenuItems({ count: 3, hasRunningThread: false }),
@@ -3306,6 +3317,21 @@ describe("holdSidebarOrder", () => {
     // A row that left the list frees its place.
     expect(holdSidebarOrder(["b", "a"], ["a", "gone", "b"], keyOf)).toEqual(["a", "b"]);
     expect(holdSidebarOrder(["b", "a"], [], keyOf)).toEqual(["b", "a"]);
+  });
+});
+
+it("searches connected computers within the selection and keeps an offline selection visible", () => {
+  const near = EnvironmentId.make("near");
+  const far = EnvironmentId.make("far");
+  const computers = [
+    { environmentId: near, connection: { phase: "connected" as const } },
+    { environmentId: far, connection: { phase: "offline" as const } },
+  ];
+  expect(sidebarSearchComputers(computers, "all").connectedIds).toEqual([near]);
+  expect(sidebarSearchComputers(computers, near).connectedIds).toEqual([near]);
+  expect(sidebarSearchComputers(computers, far)).toEqual({
+    computers: [computers[1]],
+    connectedIds: [],
   });
 });
 

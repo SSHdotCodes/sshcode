@@ -1,4 +1,4 @@
-import { type ReactNode } from "react";
+import { type ReactNode, useRef } from "react";
 
 import { Sheet, SheetPopup } from "./ui/sheet";
 
@@ -8,6 +8,7 @@ export function RightPanelSheet(props: {
   open: boolean;
   onClose: () => void;
 }) {
+  const popup = useRef<HTMLDivElement>(null);
   return (
     <Sheet
       open={props.open}
@@ -18,6 +19,13 @@ export function RightPanelSheet(props: {
       }}
     >
       <SheetPopup
+        ref={popup}
+        // The first button closes a tab, which may even be scrolled out of sight.
+        initialFocus={() =>
+          popup.current?.querySelector<HTMLElement>(
+            '[data-right-panel-activate-tab][aria-current="true"]',
+          ) ?? true
+        }
         aria-label="Side panel"
         transitionDurationMs={props.animationDurationMs}
         side="right"

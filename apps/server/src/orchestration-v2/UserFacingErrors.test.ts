@@ -96,6 +96,27 @@ describe("plainDispatchFailure", () => {
       }),
       texts[2],
     );
+    assert.equal(
+      said({ message: "A later turn came in before the rollback." }),
+      "A newer message is in this chat by now. Look at it, then try again.",
+    );
+  });
+
+  it("recognizes a repeated Stop that had nothing left to interrupt, also from its receipt", () => {
+    const empty = "Command produced no domain events.";
+    for (const cause of [
+      { cause: empty },
+      { message: `Command stop-1 was previously rejected: ${empty}` },
+    ]) {
+      assert.equal(
+        plainDispatchFailure({ commandType: "run.interrupt", ...cause }, FALLBACK),
+        "The agent had already stopped.",
+      );
+      assert.equal(
+        plainDispatchFailure({ commandType: "message.dispatch", ...cause }, FALLBACK),
+        FALLBACK,
+      );
+    }
   });
 
   it("keeps the words installed phones use to drop an answer that is no longer needed", () => {

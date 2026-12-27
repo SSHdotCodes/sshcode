@@ -12,7 +12,11 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { deriveMessageRewindPlan, deriveThreadCheckpointSummaries } from "./threadCheckpoints.ts";
+import {
+  deriveMessageRewindPlan,
+  deriveThreadCheckpointSummaries,
+  sameMessageRewindPlan,
+} from "./threadCheckpoints.ts";
 
 function checkpoint(
   run: string,
@@ -325,6 +329,7 @@ describe("deriveMessageRewindPlan", () => {
   it("keeps the file choice when git checkpoints exist", () => {
     expect(plan({ status: "ready" })).toEqual({
       turnCount: 0,
+      throughRunOrdinal: 1,
       canRestoreFiles: true,
       stoppedLatestRun: false,
       startsNewSession: false,
@@ -389,11 +394,21 @@ describe("deriveMessageRewindPlan", () => {
   it("rewinds only the conversation when checkpoints are missing", () => {
     expect(plan({ status: "missing" })).toEqual({
       turnCount: 0,
+      throughRunOrdinal: 1,
       canRestoreFiles: false,
       stoppedLatestRun: false,
       startsNewSession: false,
       skipConfirmation: false,
     });
+  });
+
+  it("is another plan once a later message has run, but not while one waits", () => {
+    const first = plan({ status: "ready" });
+    const later = plan({ status: "ready", laterRunStatus: "completed" });
+    expect(later).toMatchObject({ turnCount: 0, throughRunOrdinal: 2 });
+    expect(sameMessageRewindPlan(first, later)).toBe(false);
+    const waiting = plan({ status: "ready", laterRunStatus: "queued" });
+    expect(sameMessageRewindPlan(first, waiting)).toBe(true);
   });
 
   it("refuses checkpoints that cannot be rewound", () => {

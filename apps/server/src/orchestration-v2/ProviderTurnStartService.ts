@@ -32,6 +32,7 @@ import {
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProviderThread,
+  type OrchestrationV2AppThread,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
   type OrchestrationV2ThreadProjection,
@@ -82,6 +83,7 @@ import {
 import * as BackgroundCompactionService from "./BackgroundCompactionService.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import * as MediaLimitRecovery from "./MediaLimitRecoveryWorker.ts";
+import { codexHistoryRefused } from "./codexRefusedHistory.ts";
 import {
   DEFAULT_HANDOFF_TOKEN_CAP,
   handoffTokenCapConfig,
@@ -104,6 +106,7 @@ import { wholeTurnStartHistory } from "./turnStartHistory.ts";
 import {
   delegatedCompletionWakeDetail,
   isProviderStartedTurn,
+  requestLength,
   resultsForNextTurn,
 } from "./NotificationMailbox.ts";
 import {
@@ -142,7 +145,6 @@ import {
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as TerminalHandoffState from "./TerminalHandoffState.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
-import { takeSteerNotes } from "./steerNotes.ts";
 import {
   messageIdsWithoutNotes,
   continuesAccountMove,
@@ -688,27 +690,48 @@ export const layer: Layer.Layer<
           };
 
     /** What went along with a steer the agent never read is owed again. */
-    const returnUnreadSteerNotes = Effect.fnUntraced(
-      function* (threadId: ThreadId, runId: RunId) {
-        const told = takeSteerNotes(threadId, runId);
-        if (told.length === 0) return;
-        const { turnItems } = yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
-          turnItemRunIds: told.map((entry) => entry.runId),
-          turnItemTypes: ["user_message"],
-        });
-        for (const { runId: steeredRunId, steerId, notes } of told) {
-          const read = turnItems.some(
-            (item) =>
-              item.type === "user_message" &&
-              item.messageId === steerId &&
-              item.runId === steeredRunId &&
-              item.status === "completed",
+    const returnUnreadSteerNotes = Effect.fnUntraced(function* (thread: OrchestrationV2AppThread) {
+      const threadId = thread.id;
+      const told = thread.linkedSteerNotes;
+      if (!told?.length) return thread;
+      const { turnItems } = yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
+        turnItemRunIds: [...new Set(told.map((entry) => entry.runId))],
+        turnItemTypes: ["user_message"],
+      });
+      let changed = false;
+      for (const { runId: steeredRunId, steerId, ...notes } of told) {
+        const read = turnItems.some(
+          (item) =>
+            item.type === "user_message" &&
+            item.messageId === steerId &&
+            item.runId === steeredRunId &&
+            item.status === "completed" &&
+            // A continuation claims the unread text before its prompt is built. Only a
+            // read by the original turn included the notes that accompanied the steer.
+            (item.steerDeliveryRunId === undefined || item.steerDeliveryRunId === steeredRunId),
+        );
+        yield* eventSink
+          .returnThreadLink({
+            threadId,
+            messageId: steerId,
+            settleSteer: steerId,
+            ...(read ? {} : notes),
+          })
+          .pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                changed = true;
+              }),
+            ),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Linked chat notes not returned", cause),
+            ),
           );
-          if (!read) yield* eventSink.returnThreadLink(notes);
-        }
-      },
-      Effect.ignore({ log: "Warn" }),
-    );
+      }
+      return changed
+        ? yield* projectionStore.getThread(threadId).pipe(Effect.orElseSucceed(() => thread))
+        : thread;
+    });
 
     const start = Effect.fn("orchestrationV2.providerTurnStart.start")(function* (input: {
       readonly threadId: ThreadId;
@@ -718,9 +741,8 @@ export const layer: Layer.Layer<
     }) {
       const { runId } = input;
       yield* Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId });
-      yield* returnUnreadSteerNotes(input.threadId, runId);
-      const projection = yield* projectionStore.getTurnStartContext(input.threadId, runId);
-      const run = projection.runs.find((candidate) => candidate.id === runId);
+      const context = yield* projectionStore.getTurnStartContext(input.threadId, runId);
+      const run = context.runs.find((candidate) => candidate.id === runId);
       if (run === undefined) {
         return yield* new ProviderTurnStartError({ runId, cause: `Run ${runId} was not found.` });
       }
@@ -728,6 +750,18 @@ export const layer: Layer.Layer<
         // The effect is idempotent once the run has advanced or terminalized.
         return;
       }
+      const projection = context.thread.linkedSteerNotes
+        ? {
+            ...context,
+            // Still saved when this fails, so the next turn tries again. It never costs the turn.
+            thread: yield* returnUnreadSteerNotes(context.thread).pipe(
+              Effect.tapError((cause) =>
+                Effect.logWarning("Linked chat notes not returned", cause),
+              ),
+              Effect.orElseSucceed(() => context.thread),
+            ),
+          }
+        : context;
       // The start decides by a few runs; only a handoff, a prepared compaction and an estimate
       // of the session's size go through all of them.
       const wholeHistory = yield* Effect.cached(
@@ -1997,15 +2031,30 @@ export const layer: Layer.Layer<
                 handoff.delivery?.nativeThreadId === providerThread.nativeThreadRef?.nativeId &&
                 handoff.delivery?.status === "pending",
             );
+          const lastRun = MediaLimitRecovery.previousSessionRun(
+            { run, providerThread, runs: projection.runs, attempts: projection.attempts },
+            "codex",
+          );
+          // Codex resumes such a session, then every turn in it fails the same way.
+          const refusedHistory =
+            lastRun?.status === "failed" &&
+            (yield* projectionStore.getThreadRecords(input.threadId, ["turnItems"], {
+              turnItemRunIds: [lastRun.id],
+              turnItemTypes: ["error"],
+            })).turnItems.some(
+              (item) => item.type === "error" && codexHistoryRefused(item.failure),
+            );
           const resumed = yield* Effect.result(
-            uncertainDelivery
+            uncertainDelivery || refusedHistory
               ? Effect.fail(
                   new ProviderAdapter.ProviderAdapterTurnStartError({
                     driver: session.driver,
                     threadId: projection.thread.id,
                     providerThreadId: providerThread.id,
                     runId,
-                    cause: "Uncertain native history injection",
+                    cause: refusedHistory
+                      ? "Refused native history"
+                      : "Uncertain native history injection",
                   }),
                 )
               : session.resumeThread({
@@ -2074,7 +2123,11 @@ export const layer: Layer.Layer<
             driver: session.driver,
             providerThreadId: providerThread.id,
             runId,
-            reason: uncertainDelivery ? "uncertain_history_delivery" : "resume_failed",
+            reason: refusedHistory
+              ? "refused_history"
+              : uncertainDelivery
+                ? "uncertain_history_delivery"
+                : "resume_failed",
             errorTag: resumed.failure._tag,
           });
           return yield* recoverWithHandoff();
@@ -2086,12 +2139,13 @@ export const layer: Layer.Layer<
           yield* writeProviderStart(
             endProviderStartItem(slowStart, "completed", yield* DateTime.now),
           );
+        const projectedText = projectComposerContextForProvider({
+          text: providerMessage.text,
+          records: providerMessage.context?.records ?? [],
+        });
         const originalUserText = linkedPeerPrompt(
           providerMessage.linkedPeer,
-          projectComposerContextForProvider({
-            text: providerMessage.text,
-            records: providerMessage.context?.records ?? [],
-          }),
+          projectedText,
           providerMessage.senderThreadId,
           providerMessage.senderLabel,
         );
@@ -2252,6 +2306,21 @@ export const layer: Layer.Layer<
         };
         const carriedTasks = takesNotes ? resultsForNextTurn(projection) : [];
         const carriedTaskIds = carriedTasks.map((task) => task.id);
+        // A retry can quote the original wake inside a new system message. Keep ownership
+        // of those results on this run, but don't prepend them to the prompt again.
+        const repeated =
+          carriedTaskIds.length &&
+          run.carriesRequestOfRunId &&
+          attempt.reason !== "steering_restart"
+            ? projection.runs.find((source) => source.id === run.carriesRequestOfRunId)
+            : undefined;
+        const repeatedWake =
+          repeated === undefined
+            ? undefined
+            : (yield* projectionStore.getThreadRecords(input.threadId, ["messages"], {
+                messageIds: [repeated.userMessageId],
+              })).messages.find((source) => source.id === repeated.userMessageId)
+                ?.delegatedCompletion;
         const runningRun: OrchestrationV2Run = {
           ...run,
           status: "running",
@@ -2436,7 +2505,9 @@ export const layer: Layer.Layer<
         }
         // A wake sent again names its results in its own text.
         const toldTaskIds = carriedTaskIds.filter(
-          (id) => !providerMessage.delegatedCompletion?.taskIds.includes(id),
+          (id) =>
+            !providerMessage.delegatedCompletion?.taskIds.includes(id) &&
+            !repeatedWake?.taskIds.includes(id),
         );
         // Delivered once: this run's provider turn marks the work as told. A
         // restart continuation is prompted by its own text or resumes natively.
@@ -3070,6 +3141,22 @@ export const layer: Layer.Layer<
         const notes =
           returnSubagentsNotice === null ? undefined : makeOnceTold(returnSubagentsNotice);
         const notedSession = notes?.session(cutSession) ?? cutSession;
+        const currentRequestLength = requestLength(providerMessage, projectedText);
+        // Cut steers can widen skill dispatch only when every cut message and the current
+        // message are owner-side requests with no carried reports or notices in between.
+        const cutExtendsRequest =
+          cutMessages.length > 0 &&
+          currentRequestLength > 0 &&
+          providerMessage.senderLabel === undefined &&
+          toldTaskIds.length === 0 &&
+          setupNotice === undefined &&
+          userStartNotice === undefined &&
+          cutMessages.every(
+            (item) =>
+              !fromLinkedChat(item) &&
+              item.senderLabel === undefined &&
+              !(item.createdBy === "agent" && item.creationSource === "server"),
+          );
         const start = runExecution.startRootRun({
           commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
           appThread: projection.thread,
@@ -3121,6 +3208,9 @@ export const layer: Layer.Layer<
           message: {
             messageId: message.id,
             text: userText,
+            // The messages a cut turn never read are asked for now too, unless untrusted text
+            // or a non-request turn would be brought into the skill-dispatch suffix.
+            requestLength: cutExtendsRequest ? userText.length : currentRequestLength,
             attachments: [...cut.attachments, ...providerMessage.attachments],
             createdBy: message.createdBy,
             creationSource: message.creationSource,

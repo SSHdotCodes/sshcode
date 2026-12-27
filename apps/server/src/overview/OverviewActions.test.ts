@@ -189,6 +189,10 @@ describe("overview_offer_action", () => {
       overviewOfferFromToolResult([{ type: "text", text: JSON.stringify({ offer }) }]),
       offer,
     );
+    // What Claude Code 2.1.358 reports for this tool, and the same without the structured part.
+    const content = JSON.stringify({ offer });
+    assert.deepEqual(overviewOfferFromToolResult({ content, structuredContent: { offer } }), offer);
+    assert.deepEqual(overviewOfferFromToolResult({ content }), offer);
     assert.isUndefined(overviewOfferFromToolResult("I offered an action."));
     assert.isUndefined(overviewOfferFromToolResult({ error: "Failed" }));
   });

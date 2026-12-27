@@ -213,7 +213,8 @@ export function createPageScrollController({
     const startTime = env.now();
 
     const step = (now: number) => {
-      const progress = Math.min(1, (now - startTime) / PAGE_SCROLL_ANIMATION_MS);
+      // A frame can have begun before the key was handled.
+      const progress = Math.min(1, Math.max(0, now - startTime) / PAGE_SCROLL_ANIMATION_MS);
       container.scrollTop = startScrollTop + deltaY * easeInOut(progress);
 
       if (progress < 1) {
@@ -239,7 +240,7 @@ export function createPageScrollController({
         return;
       }
 
-      const deltaMs = now - state.lastFrameTime;
+      const deltaMs = Math.max(0, now - state.lastFrameTime);
       state.lastFrameTime = now;
 
       const velocityPxPerMs = getPageScrollVelocityPxPerMs({

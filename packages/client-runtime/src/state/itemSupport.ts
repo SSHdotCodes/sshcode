@@ -1,5 +1,7 @@
 import type { OrchestrationV2ThreadProjection, TurnItemId } from "@t3tools/contracts";
 
+import { findProjectedTurnItem } from "./orchestrationV2Projection.ts";
+
 type Projection = OrchestrationV2ThreadProjection;
 
 export interface V2ItemSupport {
@@ -38,11 +40,8 @@ export const EMPTY_V2_ITEM_SUPPORT: V2ItemSupport = Object.freeze({
  * rows, so every returned entity retains its original projection identity.
  */
 export function resolveV2ItemSupport(projection: Projection, itemId: TurnItemId): V2ItemSupport {
-  const item =
-    projection.turnItems.find((candidate) => candidate.id === itemId) ??
-    projection.visibleTurnItems.find((candidate) => candidate.sourceItemId === itemId)?.item ??
-    null;
-  if (item === null) return EMPTY_V2_ITEM_SUPPORT;
+  const item = findProjectedTurnItem(projection, itemId);
+  if (item === undefined) return EMPTY_V2_ITEM_SUPPORT;
 
   const run =
     item.runId === null

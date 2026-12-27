@@ -4,20 +4,21 @@ import { type ComponentType, lazy, Suspense, useEffect } from "react";
 import { hasCloudPublicConfig } from "../cloud/publicConfig";
 import { finishCustomSnooze, useCustomSnoozeRequest } from "./customSnoozeDialogStore";
 import { trackRequiredChunkLoad } from "../lib/chunkReloadGuard";
-import { lazyChunk } from "../lib/lazyWithPreload";
-import { useBroadcastRequest } from "../state/broadcast";
-import { mcpSetupRequestAtom } from "./mcp/mcpSetupState";
+import { lazyWithPreload } from "../lib/lazyWithPreload";
+import { closeBroadcast, useBroadcastRequest } from "../state/broadcast";
+import { closeMcpSetup, mcpSetupRequestAtom } from "./mcp/mcpSetupState";
 
-const LazyCustomSnoozeDialog = lazyChunk(() =>
-  import("./CustomSnoozeDialog").then((module) => ({ default: module.CustomSnoozeDialog })),
+const LazyCustomSnoozeDialog = lazyWithPreload(
+  () => import("./CustomSnoozeDialog").then((module) => module.CustomSnoozeDialog),
+  { dismiss: () => finishCustomSnooze(null) },
 );
-const LazyBroadcastDialog = lazyChunk(() =>
-  import("./broadcast/BroadcastDialog").then((module) => ({ default: module.BroadcastDialog })),
+const LazyBroadcastDialog = lazyWithPreload(
+  () => import("./broadcast/BroadcastDialog").then((module) => module.BroadcastDialog),
+  { dismiss: () => closeBroadcast() },
 );
-const LazyUseInAnotherAppDialog = lazyChunk(() =>
-  import("./mcp/UseInAnotherAppDialog").then((module) => ({
-    default: module.UseInAnotherAppDialog,
-  })),
+const LazyUseInAnotherAppDialog = lazyWithPreload(
+  () => import("./mcp/UseInAnotherAppDialog").then((module) => module.UseInAnotherAppDialog),
+  { dismiss: closeMcpSetup },
 );
 
 /**
@@ -63,31 +64,19 @@ export function CustomSnoozeDialogHost() {
   const request = useCustomSnoozeRequest((state) => state.request);
   useEffect(() => () => finishCustomSnooze(null), []);
   if (!request) return null;
-  return (
-    <Suspense fallback={null}>
-      <LazyCustomSnoozeDialog />
-    </Suspense>
-  );
+  return <LazyCustomSnoozeDialog />;
 }
 
 /** Hosted once at the root: Cmd-K, a chat's menus and its subagents list all open it. */
 export function BroadcastDialogHost() {
   const isOpen = useBroadcastRequest((state) => state.request !== null);
   if (!isOpen) return null;
-  return (
-    <Suspense fallback={null}>
-      <LazyBroadcastDialog />
-    </Suspense>
-  );
+  return <LazyBroadcastDialog />;
 }
 
 /** Hosted once at the root, so Cmd-K and Settings can open it from anywhere. */
 export function UseInAnotherAppDialogHost() {
   const request = useAtomValue(mcpSetupRequestAtom);
   if (request === null) return null;
-  return (
-    <Suspense fallback={null}>
-      <LazyUseInAnotherAppDialog requested={request.environmentId} />
-    </Suspense>
-  );
+  return <LazyUseInAnotherAppDialog requested={request.environmentId} />;
 }

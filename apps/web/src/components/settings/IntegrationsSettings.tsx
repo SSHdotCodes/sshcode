@@ -1591,18 +1591,17 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
 }
 
 export function IntegrationsSettingsPanel() {
-  // Client-local preview defaults are editable only where the preview exists.
-  const previewDefaultsDisabled = !isElectron;
-  const previewDefaults = (
+  const configs = useServerConfigs();
+  const streamedBrowser =
+    !isElectron &&
+    Array.from(configs.values()).some((config) => config.environment.capabilities.serverBrowser);
+  const disabled = !isElectron && !streamedBrowser;
+  // These preferences are read by the client even when the page runs on another computer.
+  const viewport = <BrowserViewportSetting disabled={disabled} />;
+  const linkAndPreviewSettings = (
     <>
-      <BrowserProfilesSetting disabled={previewDefaultsDisabled} />
-      <BrowserViewportSetting disabled={previewDefaultsDisabled} />
-      <BrowserZoomSetting disabled={previewDefaultsDisabled} />
-      <BrowserAppearanceSetting disabled={previewDefaultsDisabled} />
-      <BrowserRecordingFrameRateSetting disabled={previewDefaultsDisabled} />
-      <BrowserRecordingInputSettings disabled={previewDefaultsDisabled} />
-      <BrowserLinkTargetSetting disabled={previewDefaultsDisabled} />
-      <BrowserAutoShowFloatingPreviewSetting disabled={previewDefaultsDisabled} />
+      <BrowserLinkTargetSetting disabled={disabled} />
+      <BrowserAutoShowFloatingPreviewSetting disabled={disabled} />
     </>
   );
 
@@ -1612,13 +1611,19 @@ export function IntegrationsSettingsPanel() {
         {/* Server-authoritative agent access follows the header's scope;
             the preview defaults below are device-local and ignore it. */}
         <AgentBrowserAccessRow />
-        {previewDefaultsDisabled ? (
-          <SettingsUnavailableGroup message="Only available in the desktop app.">
-            {previewDefaults}
-          </SettingsUnavailableGroup>
-        ) : (
-          previewDefaults
-        )}
+        <SettingsUnavailableGroup
+          message={isElectron ? undefined : "Only available in the desktop app."}
+        >
+          <BrowserProfilesSetting disabled={!isElectron} />
+          {!streamedBrowser && viewport}
+          <BrowserZoomSetting disabled={!isElectron} />
+          <BrowserAppearanceSetting disabled={!isElectron} />
+          <BrowserRecordingFrameRateSetting disabled={!isElectron} />
+          <BrowserRecordingInputSettings disabled={!isElectron} />
+          {!streamedBrowser && linkAndPreviewSettings}
+        </SettingsUnavailableGroup>
+        {streamedBrowser && viewport}
+        {streamedBrowser && linkAndPreviewSettings}
         <PullRequestLinksOpenInAppSetting />
       </SettingsSection>
       <DeviceIntegrationSettings />

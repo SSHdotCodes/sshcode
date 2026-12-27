@@ -51,6 +51,7 @@ import { cn } from "../../lib/cn";
 import { isSecondTap } from "../../lib/secondTap";
 import { uuidv4 } from "../../lib/uuid";
 import { useServerConfigs, useThreadShells } from "../../state/entities";
+import { notifyClosedRequest } from "../../state/closed-request-notice";
 import { useEnvironmentDisplayLabel } from "../../state/environment-labels";
 import { useEnvironmentQuery } from "../../state/query";
 import { runScheduleOnce, sendOnce, sentMessageIds } from "../../state/sendOnce";
@@ -364,6 +365,10 @@ export function NeedsYouList(props: {
       });
     }
     if (result === null) return;
+    if ((action.type === "answer" || action.type === "approval") && notifyClosedRequest(result)) {
+      setResolved((current) => new Set(current).add(row.key));
+      return;
+    }
     const failure = actionFailure(result);
     setErrors((current) => {
       const next = new Map(current);

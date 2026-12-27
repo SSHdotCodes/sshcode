@@ -365,6 +365,11 @@ export class ServerBrowserContexts {
         ...(wasm ? [wasm.disabled] : []),
       ],
       headless: true,
+      // The server closes these contexts in its finalizer. Playwright's own signal
+      // handlers would close pages first, indistinguishable from a user closing tabs.
+      handleSIGINT: false,
+      handleSIGTERM: false,
+      handleSIGHUP: false,
       // Only an explicit operator opt-out disables sandboxing. Launch errors never do.
       chromiumSandbox: !sandboxDisabled(env),
     };

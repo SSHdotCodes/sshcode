@@ -459,6 +459,10 @@
       "types": "./src/promptLinks.ts",
       "import": "./src/promptLinks.ts"
     },
+    "./markdownProse": {
+      "types": "./src/markdownProse.ts",
+      "import": "./src/markdownProse.ts"
+    },
     "./threadLinks": {
       "types": "./src/threadLinks.ts",
       "import": "./src/threadLinks.ts"
@@ -727,6 +731,10 @@
       "types": "./src/desktopLinkScheme.ts",
       "import": "./src/desktopLinkScheme.ts"
     },
+    "./codeFileNames": {
+      "types": "./src/codeFileNames.ts",
+      "import": "./src/codeFileNames.ts"
+    },
     "./codexAuthCallback": {
       "types": "./src/codexAuthCallback.ts",
       "import": "./src/codexAuthCallback.ts"
@@ -778,6 +786,10 @@
     "./markdownLinks": {
       "types": "./src/markdownLinks.ts",
       "import": "./src/markdownLinks.ts"
+    },
+    "./markdownFrontMatter": {
+      "types": "./src/markdownFrontMatter.ts",
+      "import": "./src/markdownFrontMatter.ts"
     },
     "./markdownPlainValues": {
       "types": "./src/markdownPlainValues.ts",

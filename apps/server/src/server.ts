@@ -1,6 +1,3 @@
-import * as AutoModelFeedback from "./autoModel/AutoModelFeedback.ts";
-import * as AutoModel from "./modelRouting/AutoModel.ts";
-import * as AutoModelReport from "./modelRouting/AutoModelReport.ts";
 import * as ModelRoutingHook from "./modelRouting/ModelRoutingHook.ts";
 import * as TeamBoard from "./teamBoard/TeamBoard.ts";
 import * as DebugLog from "./debug/DebugLog.ts";
@@ -8,7 +5,6 @@ import * as DebugLogHttp from "./debug/DebugLogHttp.ts";
 import * as WorkflowsService from "./workflows/WorkflowsService.ts";
 import * as ComputerUseService from "./computer/ComputerUseService.ts";
 import * as CuaComputerDriver from "./computer/CuaComputerDriver.ts";
-import * as LinkHost from "./link/LinkHost.ts";
 import * as LinkHostHttp from "./link/LinkHostHttp.ts";
 import * as CasualVoice from "./textGeneration/CasualVoice.ts";
 import * as ModelManager from "./modelManager/ModelManager.ts";
@@ -70,7 +66,6 @@ import * as QuickFiles from "./process/QuickFiles.ts";
 import * as SpawnLauncher from "./process/SpawnLauncher.ts";
 import * as ServerConfig from "./config.ts";
 import * as ControlListener from "./control/ControlListener.ts";
-import * as LinkServices from "./link/LinkServices.ts";
 import * as E2eDeviceStore from "./e2e/E2eDeviceStore.ts";
 import * as E2eEnrollment from "./e2e/E2eEnrollment.ts";
 import * as E2eRequire from "./e2e/E2eRequire.ts";
@@ -136,6 +131,7 @@ import * as DeviceHubProxy from "./device/DeviceHubProxy.ts";
 import * as PreviewManager from "./preview/Manager.ts";
 import * as PortScanner from "./preview/PortScanner.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
+import * as ServerBrowserTabs from "./preview/ServerBrowserTabs.ts";
 import * as DesktopBrowserChannel from "./preview/DesktopBrowserChannel.ts";
 import * as ServerBrowserStream from "./preview/ServerBrowserStream.ts";
 import * as PreviewBrowser from "./preview/PreviewBrowser.ts";
@@ -203,7 +199,6 @@ import * as OutsideAgents from "./auth/OutsideAgents.ts";
 import * as McpOAuthHttp from "./auth/mcpOAuthHttp.ts";
 import {
   relayHookBaseUrl,
-  ScheduledTaskService,
   ScheduledTaskWebhookOrigin,
 } from "./scheduledTasks/ScheduledTaskService.ts";
 import {
@@ -477,6 +472,7 @@ const layerGit = Layer.empty.pipe(
 );
 
 const layerGitWorkflow = GitWorkflowService.layer.pipe(
+  Layer.provide(layerServerSettings),
   Layer.provide(RuntimeLayer.layerWarmWorktreePool),
   Layer.provideMerge(layerVcsDriverRegistry),
   Layer.provideMerge(layerGit),
@@ -530,7 +526,7 @@ const layerTerminal = TerminalManager.layer.pipe(
 );
 
 const layerPreview = Layer.empty.pipe(
-  Layer.provideMerge(PreviewManager.layer),
+  Layer.provideMerge(PreviewManager.layer.pipe(Layer.provide(ServerBrowserTabs.layer))),
   Layer.provideMerge(layerPortScanner),
 );
 
@@ -830,7 +826,6 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     Layer.mergeAll(
       BoxFaces.layer,
       ChatTabs.layer,
-      AutoModelFeedback.layer.pipe(Layer.provide(layerPersistence)),
       ChatControls.layer,
       ScheduledTaskShells.layer.pipe(Layer.provide(layerPersistence)),
     ),
@@ -843,26 +838,9 @@ const layerRuntimeCoreDependenciesWithBoxNamer = Layer.mergeAll(
   // Optional local model routing hook; no-op when inactive.
   ModelRoutingHook.layer.pipe(Layer.provide(layerPersistence)),
 ).pipe(Layer.provideMerge(layerRuntimeCoreDependenciesBase));
-// Picks the model of a new chat on Auto; offered only while the hook above has a router. A
-// scheduled message that starts a chat asks it too.
-const layerAutoModel = Layer.effectDiscard(
-  Effect.gen(function* () {
-    const auto = yield* AutoModel.AutoModel;
-    const scheduledTasks = yield* ScheduledTaskService;
-    yield* scheduledTasks.useAutoModel(auto.pickForNewChat);
-  }),
-).pipe(
-  Layer.provideMerge(
-    AutoModel.layer.pipe(Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry)),
-  ),
-);
-const layerRuntimeCoreDependenciesWithAutoModel = Layer.mergeAll(
-  layerAutoModel,
-  AutoModelReport.layer.pipe(Layer.provide(layerPersistence)),
-).pipe(Layer.provideMerge(layerRuntimeCoreDependenciesWithBoxNamer));
 // Bots stay idle (no subscriptions, no timers) unless Settings > Bots is on with a bot.
 const layerRuntimeCoreDependencies = Layer.merge(WorkflowsService.layer, BotService.layer).pipe(
-  Layer.provideMerge(layerRuntimeCoreDependenciesWithAutoModel),
+  Layer.provideMerge(layerRuntimeCoreDependenciesWithBoxNamer),
   Layer.provideMerge(layerPtyAdapter),
   // Search, prepare, status inspection, and turn launch share one registry
   // cache so every client and provider instance sees the same prepared agents.
@@ -1360,10 +1338,6 @@ const layerMakeServer = Layer.unwrap(
     );
 
     return layerServerApplication.pipe(
-      // The host and dialer observe the same remote-links switch.
-      Layer.provideMerge(LinkServices.layer),
-      Layer.provideMerge(LinkHost.layer),
-      Layer.provideMerge(LinkServices.layerSwitch),
       // One instance: the sign-in page registers requests the app's RPCs answer.
       Layer.provideMerge(OutsideAgents.layer.pipe(Layer.provideMerge(McpOAuth.layer))),
       // The connect routes and the startup/shutdown link work share one instance.

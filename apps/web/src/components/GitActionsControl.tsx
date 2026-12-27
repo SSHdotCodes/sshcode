@@ -1,5 +1,6 @@
 import { ThreadDetailsControl } from "./chat/ThreadDetailsControl";
 import { useAtomValue } from "@effect/atom-react";
+import { prepareDiffPanel } from "./chat/lazyPanels";
 import {
   AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,
@@ -24,10 +25,11 @@ import type {
   SourceControlProviderDiscoveryItem,
   SourceControlPublishRepositoryResult,
   SourceControlRepositoryVisibility,
+  VcsStatusResult,
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import * as Option from "effect/Option";
-import { type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import {
   CheckIcon,
@@ -35,7 +37,9 @@ import {
   CloudDownloadIcon,
   CloudUploadIcon,
   FileDiffIcon,
+  GitBranchIcon,
   GitBranchPlusIcon,
+  XIcon,
   GitCommitIcon,
   InfoIcon,
   LockIcon,
@@ -74,7 +78,6 @@ import {
   resolveThreadBranchUpdate,
 } from "./GitActionsControl.logic";
 import { WizardPopup, WizardHeader, WizardSteps, WizardPanel, WizardFooter } from "./ui/wizard";
-import { StartTruncatedPath } from "./StartTruncatedPath";
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
 import {
@@ -120,6 +123,7 @@ import { sourceControlEnvironment } from "~/state/sourceControl";
 import { threadEnvironment } from "~/state/threads";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { vcsActionManager, vcsEnvironment } from "~/state/vcs";
+import { prepareOnHover } from "~/lib/prepareOnHover";
 import { randomUUID } from "~/lib/utils";
 import { resolvePathLinkTarget } from "@t3tools/shared/fileLinks";
 import { type DraftId, useComposerDraftStore } from "~/composerDraftStore";
@@ -134,6 +138,8 @@ import { getSourceControlPresentation, sourceControlIcon } from "~/sourceControl
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { formatDiffCount, formatDiffSummary } from "@t3tools/client-runtime/diff-count";
 import { useOpenLink } from "~/browser/useOpenLink";
+
+const prepareDiffPanelOnHover = prepareOnHover(() => prepareDiffPanel());
 
 interface GitActionsControlProps {
   presentation?: "toolbar" | "menu";
@@ -277,8 +283,7 @@ function getPublishProviderReadiness(input: {
 }
 
 const COMMIT_DIALOG_TITLE = "Commit changes";
-const COMMIT_DIALOG_DESCRIPTION =
-  "Review and confirm your commit. Leave the message blank to auto-generate one.";
+const NO_FILES: VcsStatusResult["workingTree"]["files"] = [];
 
 function GitActionItemIcon({
   icon,
@@ -365,6 +370,180 @@ function LineCounts({
     </>
   );
 }
+
+/** Git can report a new folder as one path without listing the files inside. */
+function workingTreeCount(paths: VcsStatusResult["workingTree"]["files"]) {
+  const folders = paths.reduce((count, file) => count + Number(file.path.endsWith("/")), 0);
+  const files = paths.length - folders;
+  const fileCount = `${files.toLocaleString()} ${files === 1 ? "file" : "files"}`;
+  if (!folders) return fileCount;
+  const folderCount = `${folders.toLocaleString()} ${folders === 1 ? "folder" : "folders"}`;
+  return files ? `${fileCount} · ${folderCount}` : folderCount;
+}
+
+/** Kept apart from the message: thousands of rows must not be drawn again for each letter. */
+const CommitFiles = memo(function CommitFiles({
+  files,
+  selected,
+  onSelect,
+  onOpen,
+}: {
+  files: VcsStatusResult["workingTree"]["files"];
+  selected: VcsStatusResult["workingTree"]["files"];
+  onSelect: (paths: ReadonlySet<string> | null) => void;
+  onOpen: ((path: string) => void) | null;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [query, setQuery] = useState("");
+  const needle = query.trim().toLowerCase();
+  const shown = needle ? files.filter((file) => file.path.toLowerCase().includes(needle)) : files;
+  const checked = new Set(selected.map((file) => file.path));
+  const allShown = shown.length > 0 && shown.every((file) => checked.has(file.path));
+  const toggle = (paths: typeof files, include: boolean) => {
+    const next = new Set(checked);
+    for (const file of paths) {
+      if (include) next.add(file.path);
+      else next.delete(file.path);
+    }
+    onSelect(next);
+  };
+
+  return (
+    <div className="space-y-2">
+      <div className="flex min-h-7 flex-wrap items-center gap-2 text-xs">
+        {editing && (
+          <Checkbox
+            aria-label={needle ? "Matching files" : "All files"}
+            disabled={shown.length === 0}
+            checked={allShown}
+            indeterminate={!allShown && shown.some((file) => checked.has(file.path))}
+            onCheckedChange={() => {
+              // Only an explicit choice of all files includes new arrivals.
+              if (!needle && !allShown) onSelect(null);
+              else toggle(shown, !allShown);
+            }}
+          />
+        )}
+        <span className="font-medium tabular-nums">
+          {needle
+            ? `${shown.length} matching`
+            : selected.length === files.length
+              ? workingTreeCount(files)
+              : `${selected.length} of ${files.length} selected`}
+        </span>
+        {files.length > 0 && (
+          <Button variant="ghost" size="xs" onClick={() => setEditing(!editing)}>
+            {editing ? "Done" : "Edit"}
+          </Button>
+        )}
+        {(files.length > 8 || query.length > 0) && (
+          <div className="flex min-w-28 flex-1 items-center gap-1 sm:max-w-56">
+            <Input
+              size="sm"
+              type="search"
+              placeholder="Filter files"
+              aria-label="Filter files"
+              spellCheck={false}
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key !== "Escape" || !query || event.nativeEvent.isComposing) return;
+                event.stopPropagation();
+                event.preventDefault();
+                setQuery("");
+              }}
+            />
+            {query && (
+              <Button
+                size="icon-xs"
+                variant="ghost-muted"
+                aria-label="Clear filter"
+                onClick={() => setQuery("")}
+              >
+                <XIcon className="size-3.5" />
+              </Button>
+            )}
+          </div>
+        )}
+        <div className="ms-auto flex items-center gap-3 tabular-nums">
+          {needle && (
+            <span>
+              {selected.length} of {files.length} selected
+            </span>
+          )}
+          <span className="font-mono">
+            <LineCounts files={selected} />
+          </span>
+        </div>
+      </div>
+      {files.length > 0 && (
+        <div className="border-y border-border/60">
+          <ScrollArea
+            className="h-auto max-h-[min(26rem,46dvh)]"
+            // Keep the field under the pointer as the list narrows.
+            style={{ minHeight: `min(${files.length * 1.5}rem, 26rem, 46dvh)` }}
+          >
+            {shown.length === 0 && (
+              <p className="py-5 text-center text-sm text-muted-foreground">No matching files</p>
+            )}
+            {shown.map((file) => {
+              const included = checked.has(file.path);
+              // Git names a new folder once, with a slash at its end.
+              const slash = file.path.lastIndexOf("/", file.path.length - 2);
+              return (
+                <div
+                  key={file.path}
+                  className="flex min-w-0 items-center gap-2 rounded-md hover:bg-accent/50"
+                >
+                  {editing && (
+                    <Checkbox
+                      aria-label={file.path}
+                      checked={included}
+                      onCheckedChange={() => toggle([file], !included)}
+                    />
+                  )}
+                  <button
+                    type="button"
+                    className="grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 rounded-md py-1 pe-2 text-left text-xs outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_4.5rem]"
+                    disabled={!onOpen}
+                    aria-label={`Open ${file.path} in editor`}
+                    onClick={() => onOpen?.(file.path)}
+                  >
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <bdi
+                            className={cn(
+                              "font-medium whitespace-pre-wrap wrap-anywhere",
+                              !included && "text-muted-foreground",
+                            )}
+                          />
+                        }
+                      >
+                        {file.path.slice(slash + 1)}
+                      </TooltipTrigger>
+                      <TooltipPopup variant="code">{file.path}</TooltipPopup>
+                    </Tooltip>
+                    <bdi className="col-start-1 whitespace-pre-wrap text-muted-foreground wrap-anywhere sm:col-start-2">
+                      {file.path.slice(0, slash + 1)}
+                    </bdi>
+                    <span className="col-start-2 row-start-1 text-right font-mono sm:col-start-3">
+                      {included ? (
+                        <LineCounts files={[file]} />
+                      ) : (
+                        <span className="text-muted-foreground">Excluded</span>
+                      )}
+                    </span>
+                  </button>
+                </div>
+              );
+            })}
+          </ScrollArea>
+        </div>
+      )}
+    </div>
+  );
+});
 
 function GitActionProgressButtonContent({
   progress,
@@ -1095,14 +1274,17 @@ export default function GitActionsControl({
   // Undefined closes the dialog. Null means the user opened it on a detached HEAD.
   const [commitBranch, setCommitBranch] = useState<string | null>();
   const isCommitDialogOpen = commitBranch !== undefined;
+  const [commitOpening, setCommitOpening] = useState(0);
+  const commitMessageRef = useRef<HTMLTextAreaElement>(null);
   const commitDraft = useCommitDrafts((drafts) => drafts[successScopeKey]);
   const dialogCommitMessage = commitDraft?.message ?? "";
   const messageError = commitMessageError(dialogCommitMessage);
   const chosenFiles = commitDraft?.files ?? null;
   const setDialogCommitMessage = (message: string) => editCommitDraft(successScopeKey, { message });
-  const setChosenFiles = (files: ReadonlySet<string> | null) =>
-    editCommitDraft(successScopeKey, { files });
-  const [isEditingFiles, setIsEditingFiles] = useState(false);
+  const setChosenFiles = useCallback(
+    (files: ReadonlySet<string> | null) => editCommitDraft(successScopeKey, { files }),
+    [successScopeKey],
+  );
   const [isPublishDialogOpen, setIsPublishDialogOpen] = useState(false);
   const [inlineSuccess, setInlineSuccess] = useState<InlineGitActionSuccess | null>(null);
   const [pendingDefaultBranchAction, setPendingDefaultBranchAction] =
@@ -1234,12 +1416,14 @@ export default function GitActionsControl({
   const changedFileCount =
     gitStatusForActions?.branchChanges?.files ?? gitStatusForActions?.workingTree.files.length ?? 0;
 
-  const allFiles = gitStatusForActions?.workingTree.files ?? [];
+  const allFiles = gitStatusForActions?.workingTree.files ?? NO_FILES;
   // Changed-file paths are repository-relative, so they must resolve against
   // the worktree root from the same status snapshot, not the project cwd.
   const workingTreeRoot = gitStatusForActions?.workingTree.rootPath ?? null;
-  const selectedFiles = allFiles.filter((f) => chosenFiles?.has(f.path) ?? true);
-  const allSelected = selectedFiles.length === allFiles.length;
+  const selectedFiles = useMemo(
+    () => (chosenFiles === null ? allFiles : allFiles.filter((f) => chosenFiles.has(f.path))),
+    [allFiles, chosenFiles],
+  );
   const noneSelected = selectedFiles.length === 0;
   const commitBlocked = commitBranchChanged || noneSelected || messageError !== null;
 
@@ -1599,7 +1783,6 @@ export default function GitActionsControl({
 
   const closeCommitDialog = () => {
     setCommitBranch(undefined);
-    setIsEditingFiles(false);
   };
 
   /** The message and the choice of files are only needed again when the commit fails. */
@@ -1707,7 +1890,7 @@ export default function GitActionsControl({
     }
     // A choice whose files are all committed or gone by now chooses nothing.
     if (chosenFiles !== null && noneSelected) setChosenFiles(null);
-    setIsEditingFiles(false);
+    setCommitOpening((opening) => opening + 1);
     setCommitBranch(gitStatusForActions?.refName);
   };
 
@@ -2051,6 +2234,7 @@ export default function GitActionsControl({
                 part="row"
                 disabled={!onOpenChanges}
                 onClick={onOpenChanges}
+                {...prepareDiffPanelOnHover}
               />
             }
           >
@@ -2073,7 +2257,9 @@ export default function GitActionsControl({
                   <span className="font-sans text-xs text-muted-foreground">
                     {changedFileCount === 0
                       ? "None"
-                      : `${changedFileCount.toLocaleString()} ${changedFileCount === 1 ? "file" : "files"}`}
+                      : gitStatusForActions?.branchChanges?.files === undefined
+                        ? workingTreeCount(allFiles)
+                        : `${changedFileCount.toLocaleString()} ${changedFileCount === 1 ? "file" : "files"}`}
                   </span>
                 )}
               </span>
@@ -2089,123 +2275,50 @@ export default function GitActionsControl({
           if (!open) closeCommitDialog();
         }}
       >
-        <DialogPopup>
+        <DialogPopup className="max-w-3xl" initialFocus={commitMessageRef}>
           <DialogHeader>
             <DialogTitle>{COMMIT_DIALOG_TITLE}</DialogTitle>
             <DialogDescription>
-              {commitBranchChanged
-                ? "The branch changed. Close this dialog and check the current branch before committing."
-                : COMMIT_DIALOG_DESCRIPTION}
+              <span className="flex items-center gap-2">
+                <GitBranchIcon aria-hidden className="size-4 shrink-0" />
+                <span className="min-w-0 wrap-anywhere">
+                  <span className="sr-only">Branch </span>
+                  {gitStatusForActions?.refName ?? "(detached HEAD)"}
+                </span>
+                {isDefaultRef && (
+                  <span className="shrink-0 text-xs text-warning-foreground">Default branch</span>
+                )}
+              </span>
+              {commitBranchChanged && (
+                <span className="text-warning-foreground">
+                  The branch changed. Close this dialog and check the current branch before
+                  committing.
+                </span>
+              )}
             </DialogDescription>
           </DialogHeader>
           <DialogPanel>
-            <div className="space-y-3 rounded-xl bg-zinc-25 p-3 text-sm ring-1 ring-black/5 dark:bg-white/[0.035] dark:ring-white/5">
-              <div className="grid grid-cols-[auto_1fr] items-center gap-x-2 gap-y-1">
-                <span className="text-muted-foreground">Branch</span>
-                <span className="flex items-center justify-between gap-2">
-                  <span className="font-medium">
-                    {gitStatusForActions?.refName ?? "(detached HEAD)"}
-                  </span>
-                  {isDefaultRef && (
-                    <span className="text-right text-warning-foreground">Default branch</span>
-                  )}
-                </span>
-              </div>
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    {isEditingFiles && allFiles.length > 0 && (
-                      <Checkbox
-                        aria-label="All files"
-                        checked={allSelected}
-                        indeterminate={!allSelected && !noneSelected}
-                        onCheckedChange={() => {
-                          setChosenFiles(allSelected ? new Set() : null);
-                        }}
-                      />
-                    )}
-                    <span className="text-muted-foreground">Files</span>
-                    {!allSelected && !isEditingFiles && (
-                      <span className="text-muted-foreground">
-                        ({selectedFiles.length} of {allFiles.length})
-                      </span>
-                    )}
-                  </div>
-                  {allFiles.length > 0 && (
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      onClick={() => setIsEditingFiles((prev) => !prev)}
-                    >
-                      {isEditingFiles ? "Done" : "Edit"}
-                    </Button>
-                  )}
-                </div>
-                {!gitStatusForActions || allFiles.length === 0 ? (
-                  <p className="font-medium">none</p>
-                ) : (
-                  <div className="space-y-2">
-                    <div className="h-44 rounded-lg bg-card ring-1 ring-black/5 dark:bg-white/[0.025] dark:ring-white/5">
-                      <ScrollArea>
-                        <div className="space-y-1 p-1">
-                          {allFiles.map((file) => {
-                            const isExcluded = chosenFiles?.has(file.path) === false;
-                            return (
-                              <div
-                                key={file.path}
-                                className="flex w-full items-center gap-2 rounded-md px-2 py-1 font-mono hover:bg-accent/50"
-                              >
-                                {isEditingFiles && (
-                                  <Checkbox
-                                    aria-label={file.path}
-                                    checked={!isExcluded}
-                                    onCheckedChange={() => {
-                                      const next = new Set(selectedFiles.map((f) => f.path));
-                                      if (isExcluded) next.add(file.path);
-                                      else next.delete(file.path);
-                                      setChosenFiles(next);
-                                    }}
-                                  />
-                                )}
-                                <button
-                                  type="button"
-                                  className="flex min-w-0 flex-1 items-center justify-between gap-3 text-left"
-                                  disabled={!canOperateThread || workingTreeRoot === null}
-                                  aria-label={`Open ${file.path} in editor`}
-                                  onClick={() => openChangedFileInEditor(file.path)}
-                                >
-                                  <StartTruncatedPath
-                                    path={file.path}
-                                    className={`flex-1${isExcluded ? " text-muted-foreground" : ""}`}
-                                  />
-                                  <span className="shrink-0">
-                                    {isExcluded ? (
-                                      <span className="text-muted-foreground">Excluded</span>
-                                    ) : (
-                                      <LineCounts files={[file]} />
-                                    )}
-                                  </span>
-                                </button>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </ScrollArea>
-                    </div>
-                    <div className="flex justify-end font-mono">
-                      <LineCounts files={selectedFiles} />
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
+            <CommitFiles
+              key={commitOpening}
+              files={allFiles}
+              selected={selectedFiles}
+              onSelect={setChosenFiles}
+              onOpen={canOperateThread && workingTreeRoot !== null ? openChangedFileInEditor : null}
+            />
             <div className="space-y-1">
               <p className="text-sm font-medium">Commit message (optional)</p>
               <Textarea
+                ref={commitMessageRef}
                 aria-label="Commit message"
                 aria-invalid={messageError !== null}
                 value={dialogCommitMessage}
                 onChange={(event) => setDialogCommitMessage(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey)) return;
+                  event.preventDefault();
+                  if (canWriteSourceControl && !commitBlocked && !event.repeat)
+                    runDialogAction(false);
+                }}
                 placeholder="Leave empty to auto-generate"
                 size="sm"
               />
@@ -2279,7 +2392,7 @@ export default function GitActionsControl({
               size="sm"
               onClick={() => setPendingDefaultBranchAction(null)}
             >
-              Abort
+              Cancel
             </Button>
             <Button
               className="w-full max-w-full sm:w-auto"
@@ -2296,7 +2409,7 @@ export default function GitActionsControl({
               onClick={() => void checkoutFeatureBranchAndContinuePendingAction()}
               disabled={!canChangeThreadBranch || confirmationProblem !== null}
             >
-              Check out feature branch & continue
+              Use a new branch
             </Button>
           </DialogFooter>
         </DialogPopup>

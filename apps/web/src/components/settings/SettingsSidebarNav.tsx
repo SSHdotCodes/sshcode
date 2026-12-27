@@ -1,3 +1,4 @@
+import { focusFieldOnPress } from "../../lib/focusFieldOnPress";
 import {
   lazy,
   Suspense,
@@ -24,12 +25,14 @@ import {
   Link2Icon,
   MonitorIcon,
   PaletteIcon,
+  PartyPopperIcon,
   SearchIcon,
   Settings2Icon,
   SlidersHorizontalIcon,
   WrenchIcon,
   XIcon,
 } from "lucide-react";
+import { fixedShortcutKey } from "@t3tools/shared/keybindings";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 
 import { Button } from "../ui/button";
@@ -91,6 +94,7 @@ const SETTINGS_SECTION_ICONS: Readonly<
   "/settings/general": Settings2Icon,
   "/settings/chats": MessagesSquareIcon,
   "/settings/appearance": PaletteIcon,
+  "/settings/fun": PartyPopperIcon,
   "/settings/keybindings": KeyboardIcon,
   "/settings/archived": ArchiveIcon,
   "/settings/providers": BotIcon,
@@ -161,7 +165,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       const isFindShortcut =
-        event.key.toLowerCase() === "f" &&
+        fixedShortcutKey(event) === "f" &&
         (event.metaKey || event.ctrlKey) &&
         !event.altKey &&
         !event.shiftKey;
@@ -283,7 +287,10 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
       <SidebarContent scrollCue className="overflow-x-hidden">
         <SidebarGroup>
           <div className="flex flex-col gap-2">
-            <div className="flex h-8 items-center gap-2 rounded-md px-2.5 py-1.5 text-sm font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-within:bg-sidebar-row-hover focus-within:text-sidebar-foreground focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring/60">
+            <div
+              className="flex h-8 cursor-text items-center gap-2 rounded-md px-2.5 py-1.5 text-sm font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-within:bg-sidebar-row-hover focus-within:text-sidebar-foreground focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring/60"
+              onMouseDown={focusFieldOnPress}
+            >
               <SearchIcon className="size-4 shrink-0 text-sidebar-muted-foreground/80" />
               <SidebarInput
                 ref={searchInputRef}

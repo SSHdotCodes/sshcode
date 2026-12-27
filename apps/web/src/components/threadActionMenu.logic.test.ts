@@ -44,6 +44,13 @@ function allIds(state: ThreadActionMenuState): string[] {
 }
 
 describe("buildThreadActionMenuItems", () => {
+  it("only offers both chat exports on an owner's connection", () => {
+    const owner = { ...baseState, canExport: true };
+    expect(allIds(owner)).toEqual(expect.arrayContaining(["export-markdown", "export-json"]));
+    expect(ids(baseState)).not.toContain("export");
+    expect(ids({ ...owner, canOperate: false })).not.toContain("export");
+  });
+
   it("explains why a settled chat cannot be marked unread", () => {
     const mark = (isSettled: boolean) =>
       buildThreadActionMenuItems({ ...baseState, isSettled, isOnSettledShelf: isSettled }).find(
@@ -266,6 +273,17 @@ describe("buildThreadActionMenuItems", () => {
         },
       }),
     ).toContain("archive");
+  });
+
+  it("warns that archiving stops the chat’s monitors even when the agent has finished", () => {
+    const archive = (monitorCount: number) =>
+      buildThreadActionMenuItems({ ...baseState, monitorCount }).find(
+        (item) => item.id === "archive",
+      );
+    expect(archive(0)?.label).toBe("Archive");
+    expect(archive(1)?.label).toBe("Archive and stop 1 monitor");
+    expect(archive(2)?.label).toBe("Archive and stop 2 monitors");
+    expect(archive(2)?.disabled).toBeFalsy();
   });
 
   it("disables archive while the thread is running", () => {

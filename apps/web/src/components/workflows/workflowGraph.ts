@@ -1,4 +1,4 @@
-import { currentWorkflowAgents } from "@t3tools/client-runtime/workflow-run";
+import { currentWorkflowAgents, isRunLive } from "@t3tools/client-runtime/workflow-run";
 import { layoutWorkflow } from "@t3tools/shared/workflows";
 import { MARK_WEIGHTS } from "@t3tools/shared/workflowSketch";
 import {
@@ -311,11 +311,19 @@ function contentKey(node: WorkflowNode): string {
 // ---------------------------------------------------------------------------
 // Runs
 
+/** A lead can finish its turn without starting every required agent. */
+export function isWorkflowIncomplete(run: Pick<WorkflowRun, "status" | "diagnostics">) {
+  return (
+    run.status === "completed" && run.diagnostics?.some((item) => item.kind === "missing") === true
+  );
+}
+
 export interface RunBox {
   readonly node: WorkflowAgentNode;
   /** Agents filling this box, by slot. Empty while the box is still planned. */
   readonly agents: ReadonlyArray<WorkflowRunAgent>;
   readonly status: WorkflowAgentStatus;
+  readonly didNotStart?: boolean;
 }
 
 const STATUS_WEIGHT: Record<WorkflowAgentStatus, number> = {
@@ -351,7 +359,13 @@ export function runBoxes(run: WorkflowRun): Map<WorkflowNodeId, RunBox> {
   for (const node of run.snapshot.nodes) {
     if (!isAgent(node)) continue;
     const agents = (agentsByNode.get(node.id) ?? []).toSorted((a, b) => a.slot - b.slot);
-    boxes.set(node.id, { node, agents, status: boxStatus(agents) });
+    const status = boxStatus(agents);
+    boxes.set(node.id, {
+      node,
+      agents,
+      status,
+      didNotStart: status === "planned" && !isRunLive(run.status),
+    });
   }
   return boxes;
 }

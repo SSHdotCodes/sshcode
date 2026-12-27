@@ -524,6 +524,35 @@ describe("assistant citation source lifecycle", () => {
     expect(source.scrollToOffset).toHaveBeenCalledTimes(2);
   });
 
+  it("jumps directly without animation when the cited response is many screens away", () => {
+    const near = createSource();
+    try {
+      near.scrollNode.scrollTop = 2_000;
+      near.mount();
+      near.flushFrame();
+      expect(near.scrollToOffset).toHaveBeenCalledExactlyOnceWith({
+        offset: 80,
+        animated: true,
+      });
+    } finally {
+      near.cleanup();
+    }
+
+    const far = createSource();
+    try {
+      far.scrollNode.scrollTop = 50_000;
+      far.scrollNode.scrollHeight = 60_000;
+      far.mount();
+      far.flushFrame();
+      expect(far.scrollToOffset).toHaveBeenCalledExactlyOnceWith({
+        offset: 80,
+        animated: false,
+      });
+    } finally {
+      far.cleanup();
+    }
+  });
+
   it("does not erase another highlight when its source unmounts", async () => {
     const source = createSource();
     source.mount();

@@ -54,7 +54,7 @@ export class GhosttyRuntime {
   }
 
   static async load(): Promise<GhosttyRuntime> {
-    const modules = await loadModules();
+    const modules = await loadGhosttyModules();
     let instance: WebAssembly.Instance | undefined;
     const imports = {
       env: {
@@ -253,7 +253,7 @@ let modulesPromise: Promise<{
 }> | null = null;
 
 /** The compiled code is shared by all terminals, and tried again after it failed to load. */
-function loadModules() {
+export function loadGhosttyModules() {
   modulesPromise ??= Promise.all([compile(ghosttyWasmUrl), compile(ghosttyWritePtyWasmUrl)]).then(
     ([terminal, writePty]) => ({ terminal, writePty }),
     (error: unknown) => {

@@ -1,7 +1,10 @@
 # Terminal history
 
-Each terminal keeps up to 5,000 lines and 8 MiB of scrollback on its environment
-server. SSHCode removes the oldest output when either limit is reached. A long
+On web and desktop, press `Cmd/Ctrl+J` to show or hide the terminal. Closing
+a terminal stops its running process and clears its history. Hide the panel
+to keep both.
+
+Each terminal keeps up to 5,000 lines and 8 MiB of scrollback on its computer. SSHCode removes the oldest output when either limit is reached. A long
 line can be shortened at the start. New terminal output is not truncated.
 
 These limits apply when you reconnect and when SSHCode restores saved terminal
@@ -16,6 +19,15 @@ To copy all retained output, choose Select all in the terminal's context menu,
 then copy. Cmd+A on macOS and Ctrl+Shift+A elsewhere select the same output.
 Ctrl+A still moves to the beginning of shell input on Windows and Linux.
 Jump to latest in the context menu returns to the current output.
+
+Right-click a command or error and choose **Add line to chat** to put that line
+in your draft, including any wrapped text. To include several lines, select
+them and choose **Add to chat**.
+
+Right-click a terminal and choose **Save history as text** to download `terminal-history.txt`
+when your connection allows saving files, or **Attach history to chat** to put it in the draft. Both include all scrollback still held
+in that terminal window, even if only a few lines are visible. In a full-screen program,
+they capture its current screen. Review the text for private information before sending it.
 
 ## fish
 

@@ -427,9 +427,13 @@ describe("composer rich text document model", () => {
     ).toBe(true);
   });
 
-  it("normalizes uppercase checkboxes to lowercase", () => {
-    expect(roundTrip("- [X] done").value).toBe("- [x] done");
-  });
+  it.each(["- [X] done", "* [X] done\n  + [x] tested", "+  [ ] open"])(
+    "keeps the checkbox marker in %j",
+    (value) => {
+      const map = roundTrip(value);
+      expect(map.value).toBe(value);
+    },
+  );
 
   it.each([
     "plain text",
@@ -686,12 +690,12 @@ describe("composer rich text document model", () => {
     }
   });
 
-  it.each([
-    ["```\n\n```", "```\n```"],
-    ["```\n", "```"],
-  ])("canonicalizes the empty fence %s", (value, expected) => {
-    expect(roundTrip(value).value).toBe(expected);
-  });
+  it.each(["```\n```", "```\n\n```", "```\n", "Example:\n~~~js\n\n~~~\nDone"])(
+    "keeps the line breaks in the empty fence %j",
+    (value) => {
+      expect(roundTrip(value).value).toBe(value);
+    },
+  );
 
   it("keeps a chip in a fence info string as source and keeps later chips aligned", () => {
     const value = "```@README.md\ncode\n```\n$my-skill after";

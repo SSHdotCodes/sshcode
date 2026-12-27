@@ -202,6 +202,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { useLocation, useParams, useRouter, useRouterState } from "@tanstack/react-router";
 
@@ -240,6 +241,7 @@ import {
   getThreadKeysToDeselectAfterDelete,
   useThreadSelectionStore,
 } from "../threadSelectionStore";
+import { chatReadTargets, useMarkChatsRead } from "../hooks/useMarkChatsRead";
 import { useAcknowledgeThreadWoke, useThreadActions } from "../hooks/useThreadActions";
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { useScratchProject } from "../hooks/useScratchProject";
@@ -304,6 +306,7 @@ import {
 } from "./discord/discordShell.logic";
 import { DiscordServerSettings } from "./discord/DiscordServerSettings";
 import { useEnvironments } from "../state/environments";
+import { copySelectedChatIds } from "./sidebar/copySelectedChatIds";
 import { useSidebarLayout } from "./sessionBoxes/sidebarLayout";
 import { useChatAttentionNow } from "../hooks/useChatAttentionNow";
 import { useNowMinute, useNowMinuteMs, useNowMinuteValue } from "../hooks/useNowMinute";
@@ -311,11 +314,11 @@ import { useNowSecond } from "../hooks/useNowSecond";
 import { TurnWaitClock } from "./TurnWaitClock";
 import {
   useEnvironmentIdentities,
-  useConnectedEnvironmentIds,
   useEnvironmentMachines,
   usePrimaryEnvironmentId,
   usePrimaryEnvironmentPending,
 } from "../state/environments";
+import { chatNotificationMenu } from "./chatNotificationMenu";
 import { ThreadMutedMark } from "./ThreadMutedMark";
 import { ChatWindowMark } from "./ChatWindowMark";
 import {
@@ -347,19 +350,23 @@ import { cn } from "~/lib/utils";
 import { EnvironmentMachineIcon } from "./EnvironmentMachineIcon";
 import {
   buildDraftActionMenuItems,
+  archiveActionLabel,
   buildThreadActionMenuItems,
-  markUnreadMenuItem,
+  bulkReadMenuItems,
   threadActionRequiresOperate,
   type ThreadActionMenuId,
 } from "./threadActionMenu.logic";
+import { exportChat } from "../lib/exportChat";
 import {
   animateSidebarLayoutChanges,
   applySidebarThreadDrop,
   filterSidebarV2VisibleThreads,
   filterSidebarSearchArchives,
+  sidebarSearchComputers,
   filterSidebarThreads,
   buildBulkTitleRegenerationContextMenuItem,
   buildBulkUnpinContextMenuItem,
+  copyChatIdsMenuItem,
   deleteSelectedThreadEntries,
   formatWorkingDurationLabel,
   workingDurationShownMs,
@@ -435,7 +442,7 @@ import {
   createSidebarSortingStrategy,
   restrictBelowSidebarLabel,
 } from "./Sidebar.drag";
-import { SidebarDragLifecycle, SidebarPointerSensor } from "./Sidebar.pointer";
+import { SIDEBAR_AUTO_SCROLL, SidebarDragLifecycle, SidebarPointerSensor } from "./Sidebar.pointer";
 import { hoverChat } from "./chat/chatIntent";
 import { createSidebarPrefetch } from "./Sidebar.prefetch";
 import { createSidebarPendingActions, type SidebarPendingAction } from "./Sidebar.optimistic";
@@ -1418,6 +1425,33 @@ function SidebarDragBoundary(props: {
       ) : null}
     </SortableSidebarMarker>
   );
+}
+
+function useSidebarShelf(
+  storageKey: string,
+  first: EnvironmentThreadShell | undefined,
+  list: RefObject<HTMLUListElement | null>,
+) {
+  const [expanded, setExpanded] = useLocalStorage(storageKey, false, Schema.Boolean);
+  // The header can be the last visible line. Reveal the first chat only for
+  // a click here, never on startup or when another window opens the shelf.
+  const opening = useRef(false);
+  const toggle = useCallback(() => {
+    opening.current = !expanded;
+    setExpanded((value) => !value);
+  }, [expanded, setExpanded]);
+  useLayoutEffect(() => {
+    if (!opening.current) return;
+    opening.current = false;
+    if (!expanded || !first) return;
+    const key = scopedThreadKey(scopeThreadRef(first.environmentId, first.id));
+    list.current
+      ?.querySelector(
+        `[data-thread-item="${globalThis.CSS.escape(key)}"] [data-sidebar-thread-row]`,
+      )
+      ?.scrollIntoView({ block: "nearest" });
+  }, [expanded, first, list]);
+  return [expanded, toggle] as const;
 }
 
 // Shelf headers stay visible and keep their measured height while dragging.
@@ -3993,6 +4027,7 @@ export default memo(function Sidebar() {
     archiveThread,
     deleteThread,
   } = useThreadActions();
+  const markChatsRead = useMarkChatsRead();
   const updateThreadMetadata = useOrchestrationCommand(threadEnvironment.updateMetadata, {
     reportFailure: false,
   });
@@ -4107,10 +4142,16 @@ export default memo(function Sidebar() {
   // While the mouse is over the list, rows keep the order last shown and any
   // reorder lands once it leaves. Window blur, leaving the document and hiding
   // the page also release, so a missed leave can never freeze the list.
-  const [heldSearchOrder, setHeldSearchOrder] = useState<readonly string[] | null>(null);
+  const [heldSearchOrder, setHeldSearchOrder] = useState<{
+    readonly machine: string;
+    readonly tab: string;
+    readonly keys: readonly string[];
+  } | null>(null);
   const [heldActiveOrder, setHeldActiveOrder] = useState<readonly string[] | null>(null);
   const shownActiveKeysRef = useRef<readonly string[]>([]);
   const orderHoldRef = useRef<OrderHoldController | null>(null);
+  // Through React, so that a menu or card opened from a row counts as the list too.
+  const lastPointerOverListRef = useRef<Event | null>(null);
   useEffect(() => {
     const controller = createOrderHoldController({
       scrollSettleMs: 450,
@@ -4126,11 +4167,18 @@ export default memo(function Sidebar() {
     const handleVisibilityChange = () => {
       if (document.hidden) controller.forceRelease();
     };
+    // React tells nobody that the pointer left when the row under it goes away at that moment.
+    const handlePointerOver = (event: PointerEvent) => {
+      if (event.pointerType === "mouse" && event !== lastPointerOverListRef.current)
+        controller.endPointer();
+    };
     window.addEventListener("blur", controller.forceRelease);
+    document.addEventListener("pointerover", handlePointerOver);
     document.addEventListener("mouseleave", controller.forceRelease);
     document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
       window.removeEventListener("blur", controller.forceRelease);
+      document.removeEventListener("pointerover", handlePointerOver);
       document.removeEventListener("mouseleave", controller.forceRelease);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       controller.dispose();
@@ -4869,6 +4917,13 @@ export default memo(function Sidebar() {
     }
     setActiveSearchResult({ key, index, reveal: true });
   }, []);
+  // Another window can change the filter without moving this window's pointer.
+  const heldSearchKeys =
+    heldSearchOrder &&
+    heldSearchOrder.machine === selectedMachineId &&
+    heldSearchOrder.tab === selectedChatTab
+      ? heldSearchOrder.keys
+      : null;
   const pointAtSearchResult = useCallback(
     (key: string | null, index: number) =>
       setActiveSearchResult((current) =>
@@ -4876,11 +4931,6 @@ export default memo(function Sidebar() {
       ),
     [],
   );
-  const toggleNeedsYouFilter = useCallback(() => {
-    setQuickFilter((filter) => (filter === "needs-you" ? "all" : "needs-you"));
-    setActiveSearchResultKey(null);
-    setSearchVisibleCount(SESSION_LIST_INITIAL_COUNT);
-  }, [setActiveSearchResultKey]);
   const archivedSearchThreads = useMemo(
     () =>
       keepList.archived(
@@ -4920,9 +4970,12 @@ export default memo(function Sidebar() {
     snoozedThreads,
     workingThreads,
   ]);
-  const searchEnvironmentIds = useConnectedEnvironmentIds();
+  const search = useMemo(
+    () => sidebarSearchComputers(machineEnvironments, selectedMachineId),
+    [machineEnvironments, selectedMachineId],
+  );
   // useThreadSearch owns the debounce and the two-character floor.
-  const threadSearch = useThreadSearch(searchEnvironmentIds, threadSearchQuery);
+  const threadSearch = useThreadSearch(search.connectedIds, threadSearchQuery);
   const threadSearchMatchByKey = useMemo(
     () =>
       new Map(threadSearch.matches.map((match) => [threadSearchMatchKey(match), match] as const)),
@@ -4991,7 +5044,7 @@ export default memo(function Sidebar() {
       query: threadSearchQuery,
       matches,
       known: searchable,
-      heldKeys: heldSearchOrder,
+      heldKeys: heldSearchKeys,
       projectOf: (thread) => projectByKey.get(`${thread.environmentId}:${thread.projectId}`),
       projectNameOf: (thread) =>
         projectDisplayNameByKey.get(`${thread.environmentId}:${thread.projectId}`),
@@ -5002,7 +5055,7 @@ export default memo(function Sidebar() {
     projectByKey,
     projectDisplayNameByKey,
     quickFilterResult.threads,
-    heldSearchOrder,
+    heldSearchKeys,
     threadSearchQuery,
     threadSearch.matches,
     selectedMachineId,
@@ -5094,8 +5147,12 @@ export default memo(function Sidebar() {
   ]);
   const highlightSearchResult = useStableCallback((index: number) => {
     const key = threadSearchResultKeys[index] ?? null;
-    if (isSearchingThreads && key !== null && heldSearchOrder?.[index] !== key)
-      setHeldSearchOrder(threadSearchResultKeys.slice(0, visibleThreadSearchResults.length));
+    if (isSearchingThreads && key !== null && heldSearchKeys?.[index] !== key)
+      setHeldSearchOrder({
+        machine: selectedMachineId,
+        tab: selectedChatTab,
+        keys: threadSearchResultKeys.slice(0, visibleThreadSearchResults.length),
+      });
     pointAtSearchResult(key, index);
   });
   const revealSearchResult = useCallback(
@@ -5166,14 +5223,11 @@ export default memo(function Sidebar() {
     () => setSettledVisibleCount((count) => count + SETTLED_TAIL_PAGE_COUNT),
     [],
   );
-  const [settledShelfExpanded, setSettledShelfExpanded] = useLocalStorage(
+  const threadListRef = useRef<HTMLUListElement | null>(null);
+  const [settledShelfExpanded, toggleSettledShelf] = useSidebarShelf(
     SETTLED_SHELF_EXPANDED_KEY,
-    false,
-    Schema.Boolean,
-  );
-  const toggleSettledShelf = useCallback(
-    () => setSettledShelfExpanded((value) => !value),
-    [setSettledShelfExpanded],
+    visibleSettledThreads[0],
+    threadListRef,
   );
   const renderedSettledThreads = useMemo(() => {
     if (settledShelfExpanded) return visibleSettledThreads;
@@ -5188,14 +5242,10 @@ export default memo(function Sidebar() {
   // The snoozed shelf is collapsed by default: out of the way, never gone.
   // Collapsed threads don't render (and so don't participate in jump
   // shortcuts or multi-select), matching the settled tail's paging model.
-  const [snoozedShelfExpanded, setSnoozedShelfExpanded] = useLocalStorage(
+  const [snoozedShelfExpanded, toggleSnoozedShelf] = useSidebarShelf(
     SNOOZED_SHELF_EXPANDED_KEY,
-    false,
-    Schema.Boolean,
-  );
-  const toggleSnoozedShelf = useCallback(
-    () => setSnoozedShelfExpanded((value) => !value),
-    [setSnoozedShelfExpanded],
+    snoozedThreads[0],
+    threadListRef,
   );
   const visibleSnoozedThreads = useMemo(() => {
     if (snoozedShelfExpanded) return snoozedThreads;
@@ -5214,14 +5264,10 @@ export default memo(function Sidebar() {
   // The Working shelf (beta) collapses the same way, with the same route
   // exception: sending a message folds the open thread into the shelf, and
   // its row must stay visible there.
-  const [workingShelfExpanded, setWorkingShelfExpanded] = useLocalStorage(
+  const [workingShelfExpanded, toggleWorkingShelf] = useSidebarShelf(
     WORKING_SHELF_EXPANDED_KEY,
-    false,
-    Schema.Boolean,
-  );
-  const toggleWorkingShelf = useCallback(
-    () => setWorkingShelfExpanded((value) => !value),
-    [setWorkingShelfExpanded],
+    workingThreads[0],
+    threadListRef,
   );
   const visibleWorkingThreads = useMemo(() => {
     if (workingShelfExpanded) return workingThreads;
@@ -5678,13 +5724,23 @@ export default memo(function Sidebar() {
     if (!privacy) useSearchQueryHistoryStore.getState().remember(threadSearchQuery);
   }, [privacy, threadSearchQuery]);
 
-  const clearThreadSearch = useCallback(() => {
-    rememberThreadSearch();
-    setThreadSearchQuery("");
-    setQuickFilter("all");
-    setActiveSearchResultKey(null);
-    setSearchVisibleCount(SESSION_LIST_INITIAL_COUNT);
-  }, [rememberThreadSearch, setActiveSearchResultKey]);
+  const resetThreadSearch = useCallback(
+    (filter: SidebarQuickFilter) => {
+      rememberThreadSearch();
+      setThreadSearchQuery("");
+      setQuickFilter(filter);
+      setActiveSearchResultKey(null);
+      setSearchVisibleCount(SESSION_LIST_INITIAL_COUNT);
+    },
+    [rememberThreadSearch, setActiveSearchResultKey],
+  );
+  const clearThreadSearch = useCallback(() => resetThreadSearch("all"), [resetThreadSearch]);
+  // The bell counts every request in this tab and computer, even with a search open.
+  const showingBellResults = quickFilter === "needs-you" && !isSearchingThreads;
+  const toggleNeedsYouFilter = useCallback(
+    () => resetThreadSearch(showingBellResults ? "all" : "needs-you"),
+    [resetThreadSearch, showingBellResults],
+  );
   const selectThreadSearchResult = useCallback(
     (thread: EnvironmentThreadShell | EnvironmentThreadSearchMatch) => {
       rememberThreadSearch();
@@ -5698,7 +5754,6 @@ export default memo(function Sidebar() {
     },
     [navigateToThread, rememberThreadSearch, threadSearchMatchByKey],
   );
-  const threadListRef = useRef<HTMLUListElement | null>(null);
   // The palette can open the same chat again. Wait for the resolved entry: the URL changes
   // while the previous chat still supplies the route params.
   const entryKey = useRouterState({
@@ -5884,7 +5939,12 @@ export default memo(function Sidebar() {
         rangeSelectTo(threadKey, orderedThreadKeysRef.current);
         return;
       }
-      if (isTrailingDoubleClick(event.detail)) {
+      // A Mac counts quick clicks on across rows: one that began on another chat opens this one.
+      // None is known when the click before it was on a row's button and this row moved up.
+      if (
+        isTrailingDoubleClick(event.detail) &&
+        (clickSeries.row === null || clickSeries.row === threadKey)
+      ) {
         return;
       }
       if (threadKey !== routeThreadKey) keepInputWhileOpening(event.currentTarget, threadRef);
@@ -7008,7 +7068,7 @@ export default memo(function Sidebar() {
         const thread = threadByKeyRef.current.get(threadKey);
         return thread ? [thread] : [];
       });
-      const canMarkUnread = selectedThreads.filter((thread) => !isChatOnSettledShelf(thread));
+      const { unread, canMarkUnread } = chatReadTargets(selectedThreads, discordMode);
       const settlingThreads = selectedThreads.filter(
         (thread) => thread.settledOverride !== "settled",
       );
@@ -7016,6 +7076,7 @@ export default memo(function Sidebar() {
         (thread) =>
           serverConfigs.get(thread.environmentId)?.environment.capabilities.threadSnooze === true,
       );
+      const muteChoices = chatNotificationMenu(selectedThreads, updateThreadMetadata);
       const titleRegenerationThreads = selectedThreads.filter(
         (thread) =>
           serverConfigs.get(thread.environmentId)?.environment.capabilities
@@ -7080,6 +7141,7 @@ export default memo(function Sidebar() {
                   },
                 ]
               : []),
+            ...muteChoices.map(({ item }) => item),
             ...(titleRegenerationMenuItem
               ? [
                   {
@@ -7093,7 +7155,8 @@ export default memo(function Sidebar() {
             ...(tabMenuItem === null
               ? []
               : [{ ...tabMenuItem, disabled: !canOperateThreads(selectedThreads) }]),
-            markUnreadMenuItem(canMarkUnread.length === 0, canMarkUnread.length),
+            ...bulkReadMenuItems(unread.length, canMarkUnread.length),
+            copyChatIdsMenuItem(count),
             {
               id: "delete",
               label: `Delete (${count})`,
@@ -7105,6 +7168,15 @@ export default memo(function Sidebar() {
         ),
       );
       if (clicked._tag === "Failure" || clicked.value === null) return;
+      if (clicked.value === "mark-read") {
+        clearSelection();
+        await markChatsRead(unread);
+        return;
+      }
+      if (clicked.value === "copy-chat-ids") {
+        await copySelectedChatIds(selectedThreads, environments);
+        return;
+      }
       if (isChatTabMenuId(clicked.value)) {
         if (checkThreadOperations(selectedThreads)) {
           pickChatTabMenu(
@@ -7113,6 +7185,11 @@ export default memo(function Sidebar() {
             selectedThreads[0]?.title ?? "",
           );
         }
+        return;
+      }
+      const muteChoice = muteChoices.find(({ item }) => item.id === clicked.value);
+      if (muteChoice) {
+        removeFromSelection(await muteChoice.run());
         return;
       }
       const actionTargets =
@@ -7209,9 +7286,7 @@ export default memo(function Sidebar() {
         return;
       }
       if (clicked.value === "mark-unread") {
-        for (const thread of canMarkUnread) {
-          markThreadUnread(scopeThreadRef(thread.environmentId, thread.id));
-        }
+        for (const threadRef of canMarkUnread) markThreadUnread(threadRef);
         clearSelection();
         return;
       }
@@ -7372,7 +7447,10 @@ export default memo(function Sidebar() {
                 projectRef.projectId === thread.projectId,
             ),
           ) ?? null;
+        const { unread } = chatReadTargets([thread], discordMode);
         const actionItems = buildThreadActionMenuItems({
+          isUnread: unread.length > 0,
+          canExport: serverConfigs.get(threadRef.environmentId)?.saveFiles === true,
           canOperate: readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope),
           operateRefusal: readOperateRefusal(threadRef.environmentId),
           branch: thread.branch ?? null,
@@ -7389,6 +7467,7 @@ export default memo(function Sidebar() {
           canMessageSubagents: hasSubagentsToMessage(threadRef),
           isRegeneratingTitle,
           isRunning: !threadRuntimeCanArchive(thread.runtime),
+          monitorCount: thread.longRunningWork?.monitorCount ?? 0,
           supports: {
             settlement: supportsSettlement && !isArchived,
             autoSettleOptOut: supportsAutoSettleOptOut && !isArchived,
@@ -7634,6 +7713,9 @@ export default memo(function Sidebar() {
             }
             return;
           }
+          case "mark-read":
+            await markChatsRead(unread);
+            return;
           case "mark-unread":
             markThreadUnread(threadRef);
             return;
@@ -7658,11 +7740,17 @@ export default memo(function Sidebar() {
           case "copy-thread-id":
             copyThreadIdToClipboard(thread.id, { threadId: thread.id });
             return;
+          case "export-markdown":
+          case "export-json":
+            return exportChat(threadRef, clicked.value);
           case "archive": {
             if (confirmThreadArchive) {
               const confirmed = await settlePromise(() =>
                 api.dialogs.confirm(
-                  `Archive chat "${privateLabel("Chat", thread.id, thread.title)}"?`,
+                  archiveActionLabel(
+                    `Archive chat "${privateLabel("Chat", thread.id, thread.title)}"`,
+                    thread.longRunningWork?.monitorCount,
+                  ) + "?",
                 ),
               );
               if (confirmed._tag === "Failure" || !confirmed.value) return;
@@ -8203,6 +8291,9 @@ export default memo(function Sidebar() {
               orderHoldRef.current?.beginPointer();
             }
           }}
+          onPointerOver={(event) => {
+            lastPointerOverListRef.current = event.nativeEvent;
+          }}
           onPointerLeave={() => {
             orderHoldRef.current?.endPointer();
           }}
@@ -8533,8 +8624,8 @@ export default memo(function Sidebar() {
                       : isSearchingThreads
                         ? (threadSearchNotice(
                             threadSearch,
-                            machineEnvironments.map(({ label, connection }) => ({
-                              label,
+                            search.computers.map(({ environmentId, label, connection }) => ({
+                              label: privateLabel("Computer", environmentId, label),
                               phase: connection.phase,
                             })),
                           ) ??
@@ -8578,7 +8669,7 @@ export default memo(function Sidebar() {
               >
                 <DndContext
                   sensors={dndSensors}
-                  autoScroll={!isContextDrag}
+                  autoScroll={isContextDrag ? false : SIDEBAR_AUTO_SCROLL}
                   collisionDetection={dndCollisionDetection}
                   modifiers={[
                     restrictToVerticalAxis,
@@ -9081,7 +9172,7 @@ export default memo(function Sidebar() {
                 <SidebarStatusDock
                   needsYouCount={quickFilterResult.needsYouCount}
                   needsYouElsewhere={needsYouElsewhere}
-                  needsYouActive={quickFilter === "needs-you"}
+                  needsYouActive={showingBellResults}
                   onToggleNeedsYou={toggleNeedsYouFilter}
                   trailing={<SidebarUtilityMenu inline />}
                 />

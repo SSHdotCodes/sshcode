@@ -1,6 +1,8 @@
+// @vitest-environment jsdom
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { act, type ReactNode } from "react";
+import { createRoot } from "react-dom/client";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 
@@ -141,6 +143,69 @@ it("places each subagent by what its chat does now, as the panel beside the lead
     Finished: ["done"],
   });
   expect(JSON.stringify(renderer.toJSON())).toContain("2 running · 1 paused · 1 finished");
+});
+
+it("keeps the keyboard on the same subagent when it finishes and reads its result", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  state.subagents = [finished("first"), { ...finished("second"), result: "Second result" }];
+  const working = chat("second", {
+    status: "running",
+    activityRunStatus: "running",
+    activityRunStartedAt: at("11:00"),
+    latestRunRequestedAt: at("11:00"),
+  });
+  const draw = async (running: boolean) => {
+    state.shells = [chat("first", {}), running ? working : chat("second", {})];
+    await act(async () =>
+      root.render(
+        <TeamPage environmentId={EnvironmentId.make("mac")} threadId={ThreadId.make("lead")} />,
+      ),
+    );
+  };
+  try {
+    await draw(true);
+    const row = container.querySelector<HTMLButtonElement>('[aria-label="Running"] button')!;
+    row.focus();
+    expect(document.activeElement).toBe(row);
+    await draw(false);
+    const result = container.querySelector('[aria-label="Finished"] [aria-label="Open second"]')!;
+    expect(document.activeElement).toBe(result);
+    const description = document.getElementById(result.getAttribute("aria-describedby") ?? "");
+    expect(description?.textContent).toContain("Second result");
+    expect(container.querySelector("h2")?.textContent).toBe("Finished 2");
+
+    const other = container.querySelector<HTMLButtonElement>('[aria-label="Open first"]')!;
+    other.focus();
+    await draw(true);
+    expect(document.activeElement).toBe(other);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it("distinguishes stopped work from results after Stop all", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  state.subagents = [
+    finished("done"),
+    { ...finished("cancelled"), status: "cancelled", result: null },
+    { ...finished("interrupted"), status: "interrupted", result: null },
+    { ...finished("failed"), status: "failed", result: "No reply" },
+  ];
+  state.shells = [];
+  await act(async () => {
+    renderer = create(
+      <TeamPage environmentId={EnvironmentId.make("mac")} threadId={ThreadId.make("lead")} />,
+    );
+  });
+  expect(JSON.stringify(renderer.toJSON())).toContain("1 finished · 1 failed · 2 stopped");
+  expect(groups()).toEqual({
+    Failed: ["failed"],
+    Stopped: ["cancelled", "interrupted"],
+    Finished: ["done"],
+  });
 });
 
 it("counts the subagents of turns that are not loaded, and shows them on request", async () => {

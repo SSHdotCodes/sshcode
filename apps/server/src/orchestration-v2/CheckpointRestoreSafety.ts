@@ -15,6 +15,8 @@ import type { ProjectionStoreV2 } from "./ProjectionStore.ts";
 import type * as ProjectStore from "./ProjectStore.ts";
 
 const UNFINISHED_RUN_STATUSES = new Set(["queued", "preparing", "starting", "running", "waiting"]);
+/** Not "failed": a session that failed can go on writing files. */
+const STOPPED_SUBAGENT_STATUSES = new Set(["completed", "interrupted", "cancelled"]);
 
 export const SHARED_WORKSPACE_RESTORE_MESSAGE =
   "File restore requires an isolated worktree. This workspace may contain changes from another chat. Rewind the chat without restoring files instead.";
@@ -122,7 +124,7 @@ export const isCheckpointRestoreIsolated = Effect.fn("orchestrationV2.isCheckpoi
           // Native children can be runless; their completion lives on the parent's task record.
           if (
             otherThread.worktreePath === worktreePath &&
-            (otherThread.status === "completed" ||
+            (STOPPED_SUBAGENT_STATUSES.has(otherThread.status) ||
               (nativeSubagent && otherThread.status === "idle" && other.runs.length === 0)) &&
             otherThread.activeRunId === null &&
             !isLiveSubagentShell(otherThread) &&
@@ -143,11 +145,19 @@ export const isCheckpointRestoreIsolated = Effect.fn("orchestrationV2.isCheckpoi
                 candidate.id === taskNodeId && candidate.childThreadId === otherThread.id,
             );
             if (
-              task?.status === "completed" &&
+              task !== undefined &&
+              STOPPED_SUBAGENT_STATUSES.has(task.status) &&
               task.origin === (nativeSubagent ? "provider_native" : "app_owned")
             ) {
-              if (!nativeSubagent) continue;
-              // Runless shells omit background work; inspect the raw records before restoring files.
+              // The parent task can be complete even if a later turn in the child was stopped.
+              if (
+                !nativeSubagent &&
+                task.status === "completed" &&
+                otherThread.status === "completed"
+              )
+                continue;
+              // Runless shells omit background work, and a Stop can leave a tool running; inspect
+              // the raw records before restoring files.
               const { providerThreads, turnItems } = yield* projections.getThreadRecords(
                 otherThread.id,
                 ["providerThreads", "turnItems"],

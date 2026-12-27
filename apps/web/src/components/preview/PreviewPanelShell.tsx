@@ -73,6 +73,28 @@ function PreviewPanelShellFrame(
   const maximized = props.maximized ?? false;
   const localHostRef = useRef<HTMLDivElement | null>(null);
   const hostRef = props.hostRef ?? localHostRef;
+  const returnTarget = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const panel = hostRef.current;
+    if (!collapsible || !open || !panel) return;
+    return () => {
+      const previous = returnTarget.current;
+      const hadFocus = panel.contains(document.activeElement);
+      if (!previous) return;
+      // A close can remove the panel immediately or leave it animating out.
+      // Let a new chat or dialog take focus first.
+      queueMicrotask(() => {
+        if (panel.isConnected && !panel.hasAttribute("inert")) return;
+        returnTarget.current = null;
+        if (
+          hadFocus &&
+          (document.activeElement === document.body || panel.contains(document.activeElement))
+        ) {
+          previous.focus();
+        }
+      });
+    };
+  }, [collapsible, hostRef, open]);
   const { width, handlers } = props.inlineSize;
   // Derive suppression before the layout commits so the browser never creates
   // a width transition for resize or maximize changes.
@@ -114,6 +136,18 @@ function PreviewPanelShellFrame(
   return (
     <div
       ref={hostRef}
+      inert={collapsible && !open}
+      onFocusCapture={(event) => {
+        const from = event.relatedTarget;
+        if (
+          collapsible &&
+          open &&
+          from instanceof HTMLElement &&
+          !event.currentTarget.contains(from)
+        ) {
+          returnTarget.current = from;
+        }
+      }}
       className={cn(
         "relative flex h-full min-h-0 min-w-0 max-w-full flex-col self-stretch bg-background",
         isInline

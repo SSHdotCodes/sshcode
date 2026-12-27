@@ -39,6 +39,7 @@ import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
@@ -84,6 +85,7 @@ export interface SideChatServiceShape {
   readonly open: (input: SideChatOpenInput) => Effect.Effect<SideChatState, SideChatError>;
   readonly send: (input: SideChatSendInput) => Effect.Effect<void, SideChatError>;
   readonly close: (input: SideChatRefInput) => Effect.Effect<void, SideChatError>;
+  readonly removeDeleted: (parent?: ThreadId) => Effect.Effect<void, never, SqlClient.SqlClient>;
   readonly subscribe: (
     input: SideChatSubscribeInput,
   ) => Stream.Stream<SideChatState | null, SideChatError>;
@@ -258,6 +260,8 @@ const make = Effect.gen(function* () {
     new Map([...saved].map(([id, chat]) => [id, chat.state])),
   );
 
+  // A failed deletion must reach disk on a later cleanup even if no more messages arrive.
+  let retrySave = false;
   // Nobody knows what a file that could not be read holds, so it stays until the next start.
   const save =
     initial === null
@@ -269,10 +273,12 @@ const make = Effect.gen(function* () {
                 version: 1,
                 chats: [...saved.values()],
               });
+              retrySave = true;
               yield* writeFileStringAtomically({ filePath, contents: `${contents}\n` }).pipe(
                 Effect.provideService(FileSystem.FileSystem, fs),
                 Effect.provideService(Path.Path, path),
               );
+              retrySave = false;
             }),
           )
           .pipe(
@@ -286,6 +292,7 @@ const make = Effect.gen(function* () {
     publishLock.withPermit(
       Effect.gen(function* () {
         const state = entry.state;
+        if (state.status !== "closed" && entries.get(state.sideChatId) !== entry) return;
         saved.delete(state.threadId);
         saved.set(state.threadId, { state, lastUsedAt: entry.lastUsedAt });
         while (saved.size > MAX_SAVED_SIDE_CHATS) {
@@ -349,14 +356,19 @@ const make = Effect.gen(function* () {
     return updated;
   };
 
-  const closeEntry = (sideChatId: SideChatId, entry: SideChatEntry, serverStops = false) =>
+  const closeEntry = (
+    sideChatId: SideChatId,
+    entry: SideChatEntry,
+    reason: "close" | "shutdown" | "delete" = "close",
+  ) =>
     Effect.gen(function* () {
       if (entries.get(sideChatId) !== entry) return;
       entries.delete(sideChatId);
       const answering = entry.state.status === "starting" || entry.state.status === "running";
-      const error = serverStops && answering ? RESTARTED : entry.state.error;
+      const error = reason === "shutdown" && answering ? RESTARTED : entry.state.error;
       if (entry.running !== null) yield* Fiber.interrupt(entry.running);
       yield* Scope.close(entry.scope, Exit.void);
+      if (reason === "delete") return;
       yield* update(
         entry,
         (state) => ({
@@ -403,7 +415,12 @@ const make = Effect.gen(function* () {
             Effect.suspend(() => {
               // A provider notification can arrive after the next question has started.
               const current = entry.state.messages.at(-1);
-              if (current?.status !== "streaming" || current.id !== answerId) return Effect.void;
+              if (
+                entries.get(entry.state.sideChatId) !== entry ||
+                current?.status !== "streaming" ||
+                current.id !== answerId
+              )
+                return Effect.void;
               return updateLastAssistant(entry, (message) =>
                 event.type === "text"
                   ? { ...message, text: event.text }
@@ -491,6 +508,7 @@ const make = Effect.gen(function* () {
       .getThreadRecords(input.threadId, ["providerThreads"])
       .pipe(Effect.mapError((cause) => failed("failed", errorText(cause))));
     const thread = records.thread;
+    if (thread.deletedAt != null) return yield* failed("not-found");
     let providerThread =
       records.providerThreads.find((candidate) => candidate.id === thread.activeProviderThreadId) ??
       records.providerThreads.at(-1);
@@ -783,6 +801,54 @@ const make = Effect.gen(function* () {
     },
   );
 
+  // Cleanup after restart also covers a crash between committing a deletion and
+  // receiving its event. A missing row alone is no evidence of a deletion.
+  const deletedParents = Effect.gen(function* () {
+    if (!saved.size) return [];
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{ threadId: ThreadId }>`
+      SELECT thread_id AS threadId FROM orchestration_v2_projection_threads
+      WHERE thread_id IN ${sql.in([...saved.keys()])} AND deleted_at IS NOT NULL
+    `;
+    return rows.map((row) => row.threadId);
+  }).pipe(
+    Effect.catch((cause) =>
+      Effect.logWarning("Could not check deleted side chats.", { cause }).pipe(Effect.as([])),
+    ),
+  );
+
+  const removeDeleted: SideChatServiceShape["removeDeleted"] = Effect.fn(
+    "SideChatService.removeDeleted",
+  )(function* (parent) {
+    const ids = parent === undefined ? yield* deletedParents : [parent];
+    if (!ids.length && !retrySave) return;
+    yield* admission
+      .withPermit(
+        Effect.gen(function* () {
+          let changed = false;
+          for (const id of ids) {
+            const chat = saved.get(id);
+            if (!chat) continue;
+            const entry = entries.get(chat.state.sideChatId);
+            if (entry) yield* closeEntry(chat.state.sideChatId, entry, "delete");
+            saved.delete(id);
+            changed = true;
+          }
+          if (!changed && !retrySave) return;
+          yield* publishLock.withPermit(
+            Effect.gen(function* () {
+              yield* save;
+              yield* SubscriptionRef.set(
+                snapshots,
+                new Map([...saved].map(([id, chat]) => [id, chat.state])),
+              );
+            }),
+          );
+        }),
+      )
+      .pipe(Effect.uninterruptible);
+  });
+
   const subscribe: SideChatServiceShape["subscribe"] = (input) =>
     Stream.suspend(() => {
       if ("threadId" in input) {
@@ -837,12 +903,16 @@ const make = Effect.gen(function* () {
     .pipe(Effect.repeat(Schedule.spaced("5 minutes")), Effect.forkIn(serviceScope));
 
   yield* Effect.addFinalizer(() =>
-    Effect.forEach([...entries], ([sideChatId, entry]) => closeEntry(sideChatId, entry, true), {
-      discard: true,
-    }),
+    Effect.forEach(
+      [...entries],
+      ([sideChatId, entry]) => closeEntry(sideChatId, entry, "shutdown"),
+      {
+        discard: true,
+      },
+    ),
   );
 
-  return SideChatService.of({ open, send, close, subscribe });
+  return SideChatService.of({ open, send, close, subscribe, removeDeleted });
 });
 
 export const layer = Layer.effect(SideChatService, make);

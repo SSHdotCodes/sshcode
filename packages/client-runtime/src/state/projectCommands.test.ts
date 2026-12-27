@@ -45,6 +45,8 @@ const PROJECT = {
 
 const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
   const metadataRequests: string[][] = [];
+  const searches: string[] = [];
+  const match = { path: "abc.ts", kind: "file" };
   let ensureScratchCalls = 0;
   const file = { byteLength: 5 };
   const readResponse = { wait: Effect.void as Effect.Effect<void>, contents: "old" };
@@ -57,6 +59,11 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
             Effect.sync(() => {
               ensureScratchCalls++;
               return { projectId: PROJECT_ID };
+            }),
+          [WS_METHODS.projectsSearchEntries]: ({ query }: { query: string }) =>
+            Effect.sync(() => {
+              searches.push(query);
+              return { entries: [{ ...match }], truncated: false };
             }),
           [WS_METHODS.projectsReadFile]: () =>
             Effect.gen(function* () {
@@ -141,12 +148,56 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
     openScratch,
     commands,
     metadataRequests,
+    searches,
+    match,
     get ensureScratchCalls() {
       return ensureScratchCalls;
     },
     readResponse,
     supervisor,
   };
+});
+
+describe("searchEntries", () => {
+  it.effect(
+    "repeats only the visible search on reconnect and updates the other when reopened",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const search = (query: string) =>
+          h.commands.searchEntries({
+            environmentId: ENVIRONMENT_ID,
+            input: { cwd: "/repo", query, limit: 10 },
+          });
+        const previous = search("a");
+        const current = search("ab");
+        const read = (query: typeof current) =>
+          AtomRegistry.getResult(h.registry, query, { suspendOnWaiting: true }).pipe(
+            Effect.map((result) => result.entries[0]?.path),
+          );
+        const close = h.registry.mount(previous);
+        expect(yield* read(previous)).toBe("abc.ts");
+        close();
+        yield* Effect.yieldNow;
+        const closeAgain = h.registry.mount(previous);
+        expect(yield* read(previous)).toBe("abc.ts");
+        expect(h.searches).toEqual(["a"]);
+        closeAgain();
+        h.registry.mount(current);
+        expect(yield* read(current)).toBe("abc.ts");
+        yield* Effect.yieldNow;
+
+        h.match.path = "abc.md";
+        yield* SubscriptionRef.update(h.supervisor.state, (state) => ({ ...state, generation: 2 }));
+        yield* Effect.yieldNow;
+        expect(yield* read(current)).toBe("abc.md");
+        expect(h.searches).toEqual(["a", "ab", "ab"]);
+
+        h.registry.mount(previous);
+        expect(yield* read(previous)).toBe("abc.md");
+        expect(h.searches).toEqual(["a", "ab", "ab", "a"]);
+      }).pipe(Effect.scoped),
+  );
 });
 
 describe("readFile", () => {

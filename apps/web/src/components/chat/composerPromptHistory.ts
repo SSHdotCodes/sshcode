@@ -1,8 +1,15 @@
-import { type OrchestrationMessageContext, ThreadContextRecord } from "@t3tools/contracts";
+import {
+  type ComposerContextRecord,
+  type OrchestrationMessageContext,
+  ThreadContextRecord,
+} from "@t3tools/contracts";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
 import * as Schema from "effect/Schema";
 import {
   ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
   collectComposerContextReferences,
+  plainContextText,
+  replaceComposerContextReferences,
 } from "@t3tools/shared/composerContextReferences";
 import { PLAN_IMPLEMENTATION_PROMPT_PREFIX } from "@t3tools/shared/proposedPlanText";
 
@@ -130,7 +137,7 @@ export function recallableComposerPrompt(
   messageText: string,
   keptContextIds: ReadonlySet<string> = new Set(),
 ): string {
-  let prompt = messageText.trim();
+  let prompt = messageText;
   if (prompt.startsWith(CLAUDE_ULTRATHINK_PREFIX)) {
     prompt = prompt.slice(CLAUDE_ULTRATHINK_PREFIX.length);
   }
@@ -164,18 +171,20 @@ export function recallableComposerPrompt(
     let { start, end } = reference;
     if (prompt[end] === " ") end += 1;
     else if (prompt[start - 1] === " ") start -= 1;
+    else if (end === prompt.length && prompt[start - 1] === "\n") start -= 1;
     prompt = prompt.slice(0, start) + prompt.slice(end);
   }
 
   // App-composed sends are not text the user typed, so they are not history.
   const trimmed = prompt.trim();
   if (
+    !trimmed ||
     trimmed === ATTACHMENT_ONLY_BOOTSTRAP_PROMPT ||
     trimmed.startsWith(PLAN_IMPLEMENTATION_PROMPT_PREFIX)
   ) {
     return "";
   }
-  return trimmed;
+  return prompt;
 }
 
 /**
@@ -263,6 +272,33 @@ export interface EarlierPrompt {
   readonly preview: string;
 }
 
+/** Replace the chips for display only. A reference can arrive before its record. */
+export function promptWithVisibleLabels(
+  prompt: string,
+  records: readonly ComposerContextRecord[] | undefined,
+  privacy: boolean,
+  hideImageLabels = false,
+): string {
+  if (!prompt.includes("](t3-context:")) return prompt;
+  return replaceComposerContextReferences(prompt, (ref) => {
+    if (hideImageLabels && ref.kind === "image") return "";
+    if (!privacy || ref.kind !== "thread") return ref.label;
+    const chat = records?.find((record) => record.contextId === ref.contextId);
+    return isThreadContextRecord(chat)
+      ? privacyLabel(true, "Chat", chat.threadId, ref.label)
+      : "Chat";
+  });
+}
+
+/** The text to show and search in prompt lists. Inserting still uses the original prompt. */
+export function promptPreviewText(
+  prompt: string,
+  records: readonly ComposerContextRecord[] | undefined,
+  privacy: boolean,
+): string {
+  return plainContextText(privacy ? promptWithVisibleLabels(prompt, records, privacy) : prompt);
+}
+
 /**
  * Earlier prompts for the picker: newest first, each text once, and only those containing every
  * word of the query.
@@ -270,6 +306,7 @@ export interface EarlierPrompt {
 export function matchEarlierPrompts(
   entries: ReadonlyArray<ComposerPromptHistoryEntry>,
   query: string,
+  privacy = false,
 ): EarlierPrompt[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const seen = new Set<string>();
@@ -278,12 +315,13 @@ export function matchEarlierPrompts(
     const entry = entries[index]!;
     if (seen.has(entry.prompt)) continue;
     seen.add(entry.prompt);
-    const haystack = entry.prompt.toLowerCase();
+    const text = promptPreviewText(entry.prompt, entry.mentions, privacy);
+    const haystack = text.toLowerCase();
     if (!words.every((word) => haystack.includes(word))) continue;
     matches.push({
       id: entry.id,
       prompt: entry.prompt,
-      preview: entry.prompt.replace(/\s+/g, " ").trim().slice(0, 240),
+      preview: text.slice(0, 240),
     });
   }
   return matches;

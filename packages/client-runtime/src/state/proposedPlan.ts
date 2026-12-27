@@ -6,6 +6,7 @@ import type {
   RunId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import { projectedPlanItems } from "./orchestrationV2Projection.ts";
 
 export interface LatestProposedPlanState {
   readonly id: PlanId;
@@ -20,7 +21,7 @@ function loadedPlanItemTime(
   projection: OrchestrationV2ThreadProjection,
   planId: PlanId,
 ): string | null {
-  const item = projection.turnItems.findLast(
+  const item = projectedPlanItems(projection.turnItems).findLast(
     (candidate) =>
       (candidate.type === "proposed_plan" || candidate.type === "todo_list") &&
       candidate.planId === planId,
@@ -52,16 +53,30 @@ export function findLatestProposedPlan(
   latestRunId: RunId | string | null | undefined,
 ): LatestProposedPlanState | null {
   if (projection === null) return null;
-  const plans = projection.plans.filter((plan) => plan.kind === "proposed_plan");
+  const plans = projection.plans.filter(
+    (plan): plan is Extract<OrchestrationV2PlanArtifact, { readonly kind: "proposed_plan" }> =>
+      plan.kind === "proposed_plan" && !(plan.status === "superseded" && !plan.markdown),
+  );
   const candidates = latestRunId ? plans.filter((plan) => plan.runId === latestRunId) : plans;
-  // A plan whose row is not loaded is from the history above, so older than every loaded one.
-  const orderTime = (planId: PlanId) => loadedPlanItemTime(projection, planId) ?? "";
-  const plan = [...(candidates.length > 0 ? candidates : plans)]
-    .sort(
+  const available = candidates.length > 0 ? candidates : plans;
+  if (available.length > 1) {
+    // A replaced draft can close last, and an earlier long run can have higher item ordinals
+    // than a newer run. Unloaded rows belong to history above the visible plans.
+    const runOrdinals = new Map<RunId, number>();
+    for (const run of projection.runs) runOrdinals.set(run.id, run.ordinal);
+    const positions = new Map<PlanId, number>();
+    for (const item of projectedPlanItems(projection.turnItems)) {
+      if (item.type === "proposed_plan") positions.set(item.planId, item.ordinal);
+    }
+    available.sort(
       (left, right) =>
-        orderTime(left.id).localeCompare(orderTime(right.id)) || left.id.localeCompare(right.id),
-    )
-    .at(-1);
+        (left.runId === null ? -1 : (runOrdinals.get(left.runId) ?? -1)) -
+          (right.runId === null ? -1 : (runOrdinals.get(right.runId) ?? -1)) ||
+        (positions.get(left.id) ?? -1) - (positions.get(right.id) ?? -1) ||
+        left.id.localeCompare(right.id),
+    );
+  }
+  const plan = available.at(-1);
   return plan === undefined ? null : toLatestProposedPlanState(projection, plan);
 }
 

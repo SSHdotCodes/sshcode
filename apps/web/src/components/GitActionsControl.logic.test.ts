@@ -521,6 +521,7 @@ describe("when: on default ref without open PR", () => {
     });
   });
 
+  // The confirmation can stay open while an agent writes files; Push must not commit those.
   it("resolveQuickAction returns push when ref is ahead", () => {
     const quick = resolveQuickAction(
       status({ refName: "main", aheadCount: 2, pr: null }),
@@ -529,7 +530,7 @@ describe("when: on default ref without open PR", () => {
     );
     assert.deepInclude(quick, {
       kind: "run_action",
-      action: "commit_push",
+      action: "push",
       label: "Push",
       disabled: false,
     });
@@ -827,7 +828,7 @@ describe("when: ref has no upstream configured", () => {
     );
     assert.deepInclude(quick, {
       kind: "run_action",
-      action: "commit_push",
+      action: "push",
       label: "Push",
       disabled: false,
     });

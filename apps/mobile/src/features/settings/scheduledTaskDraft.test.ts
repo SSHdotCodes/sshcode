@@ -751,6 +751,32 @@ describe("scheduledTaskInput", () => {
     const moved = scheduledTaskInput({ ...draft, modelSelection: other }, now);
     expect("input" in moved && moved.input.accountPinned).toBeUndefined();
   });
+
+  it("saves a permission mode supported by the selected program after changing models", () => {
+    const museId = ProviderInstanceId.make("muse");
+    const restrictedConfig = {
+      scheduledMessages: true,
+      scheduledTaskCatchUp: true,
+      scheduledTaskIntervalLimits: true,
+      providers: [
+        {
+          instanceId: museId,
+          driver: ProviderDriverKind.make("muse"),
+          supportedRuntimeModes: ["approval-required", "full-access"] as const,
+          models: [{ slug: "muse-1", name: "Muse 1", isCustom: false, capabilities: null }],
+        },
+      ],
+    } as unknown as ServerConfig;
+    const result = scheduledTaskInput(
+      {
+        ...ready,
+        modelSelection: { instanceId: museId, model: "muse-1" },
+        runtimeMode: "auto",
+      },
+      { ...now, config: restrictedConfig },
+    );
+    expect("input" in result && result.input.runtimeMode).toBe("approval-required");
+  });
 });
 
 it("reads a typed time in either clock and rejects what is not one", () => {

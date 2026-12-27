@@ -238,55 +238,50 @@ describe("chart series", () => {
   ]);
   const shown = ["codex", "claude", "pi"] as const;
 
-  it("draws one line per provider by default", () => {
+  it("splits each bar by provider, the one with the most at the bottom", () => {
     const chart = buildChart(days, byDay, "tokens", shown, new Set());
 
-    expect(chart.paths.map((path) => path.key).sort()).toEqual(["claude", "codex", "pi"]);
-    expect(chart.paths.every((path) => path.foreground === false)).toBe(true);
-    expect(chart.scale.max).toBe(200);
+    expect(chart.blocks.map(({ key, values }) => [key, values])).toEqual([
+      ["claude", [200, 0, 50]],
+      ["codex", [100, 0, 0]],
+      ["pi", [50, 0, 0]],
+    ]);
+    expect(chart.scale.max).toBe(400);
   });
 
-  it("draws one total line that sums the providers on screen", () => {
+  it("draws one block that sums the providers on screen for the total", () => {
     const tokens = buildChart(days, byDay, "tokens", shown, new Set(), "total");
     const cost = buildChart(days, byDay, "cost", ["codex", "claude"], new Set(), "total");
 
-    expect(tokens.paths).toHaveLength(1);
-    expect(tokens.paths[0]).toMatchObject({
-      key: "total",
-      foreground: true,
-      stroke: "currentColor",
-      loading: false,
-      values: [350, 0, 50],
-    });
-    expect(tokens.paths[0]?.line.startsWith("M")).toBe(true);
-    expect(cost.paths[0]?.values).toEqual([30, 0, 5]);
+    expect(tokens.blocks).toEqual([
+      { key: "total", loading: false, color: "var(--foreground)", values: [350, 0, 50] },
+    ]);
+    expect(cost.blocks[0]?.values).toEqual([30, 0, 5]);
     expect(tokens.scale.max).toBeGreaterThanOrEqual(350);
     expect(cost.scale.max).toBeGreaterThanOrEqual(30);
   });
 
-  it("scales provider lines to the tallest series and the total to the summed peak", () => {
+  it("scales to the highest sum of what is on screen", () => {
     const columns = buildPeriodColumns(days, byDay, "cost");
 
-    expect(chartScale(columns, new Set()).max).toBe(20);
-    expect(chartScale(columns, new Set(), "total", ["codex", "claude", "pi"]).max).toBe(40);
+    expect(chartScale(columns, new Set()).max).toBe(40);
+    expect(chartScale(columns, new Set(), ["codex", "claude"]).max).toBe(30);
   });
 
   it("keeps placeholder gridlines while a total has nothing to show yet", () => {
     const columns = buildPeriodColumns(["2026-08-01"], new Map(), "tokens");
 
-    expect(chartScale(columns, new Set(["codex" as const]), "total", ["codex"]).labeled).toBe(
-      false,
-    );
+    expect(chartScale(columns, new Set(["codex" as const]), ["codex"]).labeled).toBe(false);
   });
 
   it("mutes the total only while a provider on screen is still loading", () => {
     expect(
-      buildChart(days, byDay, "tokens", shown, new Set(["claude" as const]), "total").paths[0]
+      buildChart(days, byDay, "tokens", shown, new Set(["claude" as const]), "total").blocks[0]
         ?.loading,
     ).toBe(true);
     expect(
       buildChart(days, byDay, "tokens", ["codex", "claude"], new Set(["pi" as const]), "total")
-        .paths[0]?.loading,
+        .blocks[0]?.loading,
     ).toBe(false);
   });
 });

@@ -67,6 +67,28 @@ function run(id: string, ordinal: number, status: OrchestrationV2RunStatus) {
 }
 
 describe("thread execution presentation", () => {
+  it("keeps the answer as the run's last message when a later draft was withdrawn", () => {
+    const finished = run("run", 1, "completed");
+    const summary = deriveLatestThreadRun({
+      ...v2Projection,
+      runs: [finished],
+      messages: ["Done.", ""].map((text, index) => ({
+        id: MessageId.make(`message-${index}`),
+        threadId: finished.threadId,
+        runId: finished.id,
+        nodeId: null,
+        role: "assistant" as const,
+        text,
+        attachments: [],
+        streaming: false,
+        createdBy: "agent" as const,
+        creationSource: "provider" as const,
+        createdAt: now,
+        updatedAt: now,
+      })),
+    });
+    expect(summary?.assistantMessageId).toBe("message-0");
+  });
   it("warns after 30 quiet minutes and clears with fresh command progress", () => {
     const since = "2026-12-08T07:11:00.000Z";
     const at = Date.parse(since);

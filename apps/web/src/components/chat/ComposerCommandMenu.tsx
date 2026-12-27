@@ -1,4 +1,4 @@
-import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import type { ComposerPathSearchTarget } from "@t3tools/client-runtime/state/threads";
 import {
   resolveProviderSkillSourceKind,
@@ -115,6 +115,7 @@ export const ComposerCommandMenu = memo(function ComposerCommandMenu(props: {
   onSelect: (item: ComposerCommandItem) => void;
 }) {
   const listRef = useRef<HTMLDivElement>(null);
+  const privateLabel = usePrivacyLabel();
 
   useLayoutEffect(() => {
     if (!props.activeItemId || !listRef.current) return;
@@ -170,6 +171,11 @@ export const ComposerCommandMenu = memo(function ComposerCommandMenu(props: {
                       key={item.id}
                       optionId={composerSuggestionOptionId(props.listId, item.id)}
                       item={item}
+                      label={
+                        item.type === "thread"
+                          ? privateLabel("Chat", item.thread.threadId, item.label)
+                          : item.label
+                      }
                       triggerKind={props.triggerKind}
                       resolvedTheme={props.resolvedTheme}
                       isActive={props.activeItemId === item.id}
@@ -208,6 +214,7 @@ export const ComposerCommandMenu = memo(function ComposerCommandMenu(props: {
 const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
   optionId: string;
   item: ComposerCommandItem;
+  label: string;
   triggerKind: ComposerTriggerKind | null;
   resolvedTheme: "light" | "dark";
   isActive: boolean;
@@ -269,7 +276,7 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
       ) : null}
       <span className="flex min-w-0 flex-1 items-center gap-2">
         <span className="min-w-0 max-w-[45%] shrink-0 truncate font-sans text-xs font-medium">
-          {props.item.type === "thread" ? displayThreadTitle(props.item.label) : props.item.label}
+          {props.label}
         </span>
         <span className="min-w-0 flex-1 truncate text-left text-secondary-label text-xs">
           {props.item.description}

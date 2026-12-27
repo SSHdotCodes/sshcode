@@ -176,9 +176,13 @@ export const ChatImageOriginal = Schema.Struct({
 });
 export type ChatImageOriginal = typeof ChatImageOriginal.Type;
 
+/** A question's local attachment ID survives the server claiming the upload under a new ID. */
+const draftAttachmentId = Schema.optionalKey(ChatAttachmentId);
+
 export const ChatImageAttachment = Schema.Struct({
   type: Schema.Literal("image"),
   id: ChatAttachmentId,
+  draftAttachmentId,
   name: TrimmedNonEmptyString.check(Schema.isMaxLength(255)),
   mimeType: TrimmedNonEmptyString.check(Schema.isMaxLength(100), Schema.isPattern(/^image\//i)),
   sizeBytes: NonNegativeInt.check(Schema.isLessThanOrEqualTo(PROVIDER_SEND_TURN_MAX_IMAGE_BYTES)),
@@ -229,9 +233,10 @@ export const AgentChatFileAttachment = Schema.Struct(
   chatFileAttachmentFields(PROVIDER_SEND_TURN_MAX_FILE_BYTES),
 );
 
-const directFileAttachmentFields = chatFileAttachmentFields(
-  PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
-);
+const directFileAttachmentFields = {
+  ...chatFileAttachmentFields(PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES),
+  draftAttachmentId,
+};
 // Older clients and servers refuse a `sizeBytes` past the usual cap and fail the whole thread, so
 // a larger file is written with `sizeBytes` held at that cap and its real size in `fullSizeBytes`.
 export const ChatFileAttachment = Schema.Struct({

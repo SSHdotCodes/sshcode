@@ -18,7 +18,7 @@ interface Incoming {
 const remove = (directory: string) => NodeFSP.rm(directory, { recursive: true, force: true });
 
 /** Marks a file from elsewhere the way a browser marks a download, so macOS can warn on opening it. */
-const markDownloaded = (file: string) =>
+export const markDownloaded = (file: string) =>
   new Promise<void>((resolve) => {
     const seconds = Math.floor(Date.now() / 1000).toString(16);
     NodeChildProcess.execFile(

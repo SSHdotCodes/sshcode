@@ -147,7 +147,7 @@ export const OrchestratorMcpTarget = Schema.Struct({
   userNamedModel: Schema.optional(
     Schema.Boolean.annotate({
       description:
-        "Use only for an exact user request for a legacy, superseded or custom id with an empty catalog.",
+        "Use only if the user named the exact model, including hidden, legacy, superseded or custom ids.",
     }),
   ),
 });

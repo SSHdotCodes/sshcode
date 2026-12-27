@@ -77,6 +77,8 @@ jobs:
           test -f "$dmg"
           mount=$(hdiutil attach -nobrowse -readonly "$dmg" | grep -o '/Volumes/.*' | head -1)
           codesign --verify --deep --strict "$mount/SSHCode.app"
+          # Without it the app could never update itself again.
+          grep "repo: ${GITHUB_REPOSITORY#*/}" "$mount/SSHCode.app/Contents/Resources/app-update.yml"
           hdiutil detach "$mount" -quiet
           # Name the bare file so `shasum -a 256 -c` works beside the download.
           (cd release && shasum -a 256 "SSHCode-$VERSION-arm64.dmg" > "SSHCode-$VERSION-arm64.dmg.sha256")

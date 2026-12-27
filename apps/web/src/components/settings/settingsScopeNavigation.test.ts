@@ -9,9 +9,11 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import { resolveSettingsScope } from "./settingsScope";
-import { retainSettingsScope, validateSettingsRouteSearch } from "./settingsScopeNavigation";
-
-import { validateScheduledTasksSearch } from "./scheduledTasksSettings.logic";
+import {
+  retainSettingsScope,
+  validateScheduledTasksSearch,
+  validateSettingsRouteSearch,
+} from "./settingsScopeNavigation";
 
 const checkoutSearch = {
   project: "repository:t3code",

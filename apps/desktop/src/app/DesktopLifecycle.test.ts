@@ -113,6 +113,7 @@ function layerDesktopWindow(
     dispatchSnapShotEvent: () => Effect.void,
     zoomMain: () => Effect.void,
     runMainContentsCommand: () => Effect.void,
+    runHistoryCommand: () => Effect.void,
     syncAppearance: Effect.void,
   });
 }

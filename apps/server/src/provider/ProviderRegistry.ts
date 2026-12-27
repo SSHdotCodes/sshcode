@@ -932,12 +932,21 @@ export const layer = Layer.effect(
     };
     type StaleUsageProbe = { readonly startedAt: number; readonly done: Deferred.Deferred<void> };
     const usageLimitRetryByInstance = new Map<ProviderInstanceId, UsageLimitRetryState>();
+    // A cold archive must never hold up publishing the first limits.
+    let compareWeek:
+      | Effect.Success<ReturnType<typeof makeUsageLimitRecorder>>["compareWeek"]
+      | undefined;
     const getUsageLimitRecorder = yield* Effect.cached(
       makeUsageLimitRecorder({
         filePath: path.join(config.providerStatusCacheDir, "usage-limit-readings.ndjson"),
       }).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
+        Effect.tap((recorder) =>
+          Effect.sync(() => {
+            compareWeek = recorder.compareWeek;
+          }),
+        ),
         Effect.tapError(() => Effect.logWarning("usage limit recording unavailable")),
         Effect.orElseSucceed(() => ({ append: () => Effect.void })),
       ),
@@ -1347,12 +1356,14 @@ export const layer = Layer.effect(
                 previousReading?.refreshing ? previousReading : savedReading,
                 now,
               );
-          const withPace = limits
+          const paced =
+            limits && !limits.refreshing
+              ? usageLimitHistory.record(key, limits, previousReading ?? savedReading)
+              : limits;
+          const withPace = paced
             ? {
                 ...provider,
-                usageLimits: limits.refreshing
-                  ? limits
-                  : usageLimitHistory.record(key, limits, previousReading ?? savedReading),
+                usageLimits: compareWeek?.(key, provider.driver, paced, provider.auth) ?? paced,
               }
             : provider;
           if (
@@ -1407,7 +1418,12 @@ export const layer = Layer.effect(
           updatedProviders,
           (provider) =>
             provider.usageLimits && !provider.usageLimits.refreshing
-              ? recorder.append(provider.instanceId, provider.driver, provider.usageLimits)
+              ? recorder.append(
+                  provider.instanceId,
+                  provider.driver,
+                  provider.usageLimits,
+                  provider.auth,
+                )
               : Effect.void,
           { discard: true },
         );

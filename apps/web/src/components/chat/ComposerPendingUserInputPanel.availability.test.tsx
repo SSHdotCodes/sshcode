@@ -2,9 +2,18 @@
 import { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { Atom } from "effect/reactivity";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
+import type { PendingUserInputDraftAnswer } from "../../pendingUserInput";
 import type { PendingUserInput } from "../../session-logic";
 
+const { notify } = vi.hoisted(() => ({ notify: vi.fn() }));
+const pending = Atom.make<{ userInputs: PendingUserInput[] } | null>(null).pipe(Atom.keepAlive);
+vi.mock("../../state/threads", () => ({
+  environmentThreadDetails: { pendingRequestsAtom: () => pending },
+}));
+vi.mock("../ui/toast", () => ({ toastManager: { add: notify } }));
 vi.mock("../ChatMarkdown", () => ({ default: ({ text }: { text: string }) => <p>{text}</p> }));
 import { ComposerPendingUserInputPanel } from "./ComposerPendingUserInputPanel";
 
@@ -34,6 +43,7 @@ function render(
   responding = false,
   id = "request",
   multiSelect = false,
+  answers: Record<string, PendingUserInputDraftAnswer> = {},
 ) {
   act(() =>
     root.render(
@@ -49,7 +59,7 @@ function render(
         cwd="/repo"
         threadRef={{ environmentId: EnvironmentId.make("env"), threadId: ThreadId.make("thread") }}
         respondingRequestIds={responding ? [prompt.requestId] : []}
-        answers={{}}
+        answers={answers}
         questionIndex={0}
         onToggleOption={onToggleOption}
         onAdvance={onAdvance}
@@ -71,6 +81,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.clearAllMocks();
+  appAtomRegistry.set(pending, { userInputs: [prompt] });
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -80,6 +91,22 @@ afterEach(() => {
   container.remove();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+it("keeps the shortcut visible to undo a selection and counts choices separately from typed text", () => {
+  render("live", false, "request", true, {
+    approach: { selectedOptionValues: ["Incremental"], customAnswer: "Start today" },
+  });
+  expect(container.textContent).toContain("1 of 1 selected");
+  expect(option().querySelector("kbd")?.textContent).toBe("1");
+  readQuestion();
+  press("1");
+  expect(onToggleOption).toHaveBeenCalledWith("approach", "Incremental");
+  render("live", false, "request", true, {
+    approach: { selectedOptionValues: [], customAnswer: "Start today" },
+  });
+  expect(container.textContent).not.toContain("1 of 1 selected");
+  expect(onAdvance).not.toHaveBeenCalled();
 });
 
 it("cannot select or advance a question that is no longer resumable", () => {
@@ -100,6 +127,27 @@ it.each(["not_resumable", "responding"] as const)(
     render(state === "responding" ? "live" : state, state === "responding");
     act(() => vi.advanceTimersByTime(200));
     expect(onAdvance).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["closed", "open", "unloaded"] as const)(
+  "warns about a lost choice only when the question closed before auto-send (%s)",
+  (state) => {
+    render();
+    act(() => option().click());
+    act(() => vi.advanceTimersByTime(100));
+    if (state !== "open")
+      appAtomRegistry.set(pending, state === "closed" ? { userInputs: [] } : null);
+    act(() => root.render(null));
+    act(() => vi.advanceTimersByTime(200));
+    expect(onAdvance).not.toHaveBeenCalled();
+    if (state === "closed") {
+      expect(notify).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ type: "warning", description: "Your answer wasn't sent." }),
+      );
+    } else {
+      expect(notify).not.toHaveBeenCalled();
+    }
   },
 );
 

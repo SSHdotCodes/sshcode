@@ -550,6 +550,36 @@ it("does not name the chat in the Discord look's message box while names are hid
   }
 });
 
+it("reveals controls that Tab leaves partly under Add or Send on a narrow composer", async () => {
+  await act(async () => root.render(<ChatComposer {...props} />));
+  const strip = host.querySelector<HTMLElement>("[data-chat-composer-footer-controls]")!;
+  // jsdom has no layout. Reproduce the visible strip and its two clipped controls.
+  const model = strip.appendChild(document.createElement("button"));
+  const mode = strip.appendChild(document.createElement("button"));
+  // Programmatic focus in jsdom does not simulate the keyboard modality.
+  for (const button of [model, mode]) {
+    const matches = button.matches.bind(button);
+    vi.spyOn(button, "matches").mockImplementation(
+      (selector) => selector === ":focus-visible" || matches(selector),
+    );
+  }
+  Object.defineProperties(strip, {
+    clientWidth: { value: 266 },
+    scrollWidth: { value: 420 },
+  });
+  strip.getBoundingClientRect = () => new DOMRect(441, 0, 266, 50);
+  model.getBoundingClientRect = () => new DOMRect(449 - strip.scrollLeft, 0, 224, 50);
+  strip.scrollLeft = 154;
+  await act(async () => model.focus());
+  expect(document.activeElement === model).toBe(true);
+  expect(model.getBoundingClientRect().left).toBeGreaterThanOrEqual(441);
+  await act(async () => model.blur());
+  strip.scrollLeft = 0;
+  mode.getBoundingClientRect = () => new DOMRect(681 - strip.scrollLeft, 0, 98, 50);
+  await act(async () => mode.focus());
+  expect(mode.getBoundingClientRect().right).toBeLessThanOrEqual(707);
+});
+
 it("names the permission mode only when the chat is not in the default mode", async () => {
   const modes = (["approval-required", "auto", "full-access"] as const).map((mode) => ({
     mode,
@@ -840,23 +870,40 @@ it("schedules a message from the dialog without also sending the draft now", asy
     slashCommands: [],
     skills: [],
   };
-  await act(async () =>
-    root.render(
-      <ChatComposer
-        {...props}
-        canScheduleMessage
-        providerStatuses={[provider]}
-        onSend={onSend}
-        onScheduleMessage={onScheduleMessage}
-      />,
-    ),
-  );
+  const render = (offline: boolean) =>
+    act(async () =>
+      root.render(
+        <ChatComposer
+          {...props}
+          canScheduleMessage
+          providerStatuses={[provider]}
+          environmentUnavailable={
+            offline
+              ? {
+                  label: "Workshop",
+                  connection: { phase: "reconnecting", error: null, traceId: null },
+                }
+              : null
+          }
+          onSend={onSend}
+          onScheduleMessage={onScheduleMessage}
+        />,
+      ),
+    );
+  await render(false);
   const find = (selector: string, text: string) =>
     [...document.querySelectorAll<HTMLElement>(selector)].find((element) =>
       element.textContent?.includes(text),
     )!;
   await act(async () => host.querySelector<HTMLElement>('[aria-label="Add menu"]')!.click());
   await act(async () => find('[role="menuitem"]', "Schedule message").click());
+  await render(true);
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+    "Reconnect Workshop before scheduling this message.",
+  );
+  expect(find('button[type="submit"]', "Schedule message")).toHaveProperty("disabled", true);
+  await render(false);
+  expect(document.querySelector('[role="dialog"]')?.textContent).not.toContain("Reconnect");
   // A clipboard read can still turn this text-only draft into a message with attachments.
   pendingDraftWork.begin(draftId);
   try {
@@ -923,6 +970,44 @@ it("keeps live dictation in the draft when Send is clicked before the last words
     });
     await submit();
     expect(sent).toEqual(["compare both versions"]);
+  } finally {
+    notice.mockRestore();
+    useComposerDraftStore.getState().setPrompt(draftId, "");
+  }
+});
+
+it("says why Enter did not send while agents are still loading right after a start", async () => {
+  const promptRef = { current: "hello right after start" };
+  const onSend = vi.fn();
+  useComposerDraftStore.getState().setPrompt(draftId, promptRef.current);
+  await act(async () =>
+    root.render(
+      <ChatComposer
+        {...props}
+        providerStatuses={[]}
+        providerCatalogKnown={false}
+        onSend={onSend}
+        promptRef={promptRef}
+      />,
+    ),
+  );
+  const form = host.querySelector("form")!;
+  const notice = vi.spyOn(toastManager, "add").mockReturnValue("notice");
+  try {
+    await act(async () => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(notice).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: "composer-send-disabled",
+        title: "Message still in the composer",
+        description: "Loading agents",
+      }),
+    );
+    expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.prompt).toBe(
+      "hello right after start",
+    );
   } finally {
     notice.mockRestore();
     useComposerDraftStore.getState().setPrompt(draftId, "");
@@ -1066,6 +1151,52 @@ it("removes a picture at once, and asks only when the text mentions it more than
   useComposerDraftStore.getState().removeImage(target, "twice");
 });
 
+it("leaves the keyboard in the message box when a click opens a picture in it", async () => {
+  const threadId = ThreadId.make("look-at-picture");
+  const target = { environmentId, threadId };
+  const file = new File(["garden"], "garden.png", { type: "image/png" });
+  useComposerDraftStore.getState().addImage(target, {
+    type: "image",
+    id: "garden",
+    name: file.name,
+    mimeType: file.type,
+    sizeBytes: file.size,
+    previewUrl: "blob:garden",
+    file,
+  });
+  // The preview gives focus back to what has it as it opens.
+  const focused: Array<string | null> = [];
+  const onExpandImage = () =>
+    void focused.push(
+      document.activeElement?.getAttribute("aria-label") ?? document.activeElement!.tagName,
+    );
+  await act(async () =>
+    root.render(
+      <ChatComposer
+        {...props}
+        routeKind="server"
+        activeThreadId={threadId}
+        routeThreadRef={target}
+        composerDraftTarget={target}
+        isServerThread
+        isLocalDraftThread={false}
+        onExpandImage={onExpandImage}
+      />,
+    ),
+  );
+  const picture = host.querySelector<HTMLElement>('[aria-label="Preview garden.png"]')!;
+  const press = (detail: number) =>
+    act(async () => {
+      picture.focus();
+      picture.dispatchEvent(new MouseEvent("click", { bubbles: true, detail }));
+    });
+  await press(1);
+  // Enter on the picture reports no click count, and leads back to the picture.
+  await press(0);
+  expect(focused).toEqual(["Message", "Preview garden.png"]);
+  useComposerDraftStore.getState().removeImage(target, "garden");
+});
+
 const emptyRouter = () =>
   createRouter({
     routeTree: createRootRoute(),
@@ -1141,8 +1272,15 @@ it("stashes a mentioned chat with its prompt and brings both back in another cha
 
   await act(async () => root.unmount());
   root = createRoot(host);
-  await show(second);
-  await pressStash();
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: true });
+  try {
+    await show(second);
+    await pressStash();
+    expect(editorText()).toMatch(/compare with Chat \w+ first/);
+    expect(host.querySelector('[aria-label*="Older chat"]')).toBeNull();
+  } finally {
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+  }
   expect(draftOf(second.composerDraftTarget)).toMatchObject({
     prompt,
     threadContexts: [mentioned],
@@ -1170,6 +1308,32 @@ it("stashes once while the key is held", async () => {
   expect(draftOf(chat.composerDraftTarget)).toBeNull();
   await pressStash();
   expect(draftOf(chat.composerDraftTarget)?.prompt).toBe("half a message");
+});
+
+it.each([
+  "read @./src/a.ts  ",
+  "use $review\n",
+  "use $review now  ",
+  "    if ready:\n        return result\n",
+])("brings %j back from the stash verbatim, its last chip included", async (typed) => {
+  const chat = threadProps(ThreadId.make("stash-chip-" + typed.length));
+  useComposerDraftStore.getState().setPrompt(chat.composerDraftTarget, typed);
+  await act(async () =>
+    root.render(
+      <RouterContextProvider router={emptyRouter()}>
+        <ChatComposer
+          {...props}
+          {...chat}
+          keybindings={stashKeybindings}
+          promptRef={{ current: typed }}
+        />
+      </RouterContextProvider>,
+    ),
+  );
+  await pressStash();
+  expect(draftOf(chat.composerDraftTarget)).toBeNull();
+  await pressStash();
+  expect(draftOf(chat.composerDraftTarget)?.prompt).toBe(typed);
 });
 
 it.each(["queue", "steer"] as const)(
@@ -1321,6 +1485,97 @@ function QuestionComposer({
 const editorText = () =>
   host.querySelector('[role="textbox"][aria-label="Message"]')?.textContent ?? null;
 
+it("identifies the question from both a focused option and the custom answer field", async () => {
+  const chat = threadProps(ThreadId.make("question-context"));
+  await act(async () => root.render(<QuestionComposer {...chat} />));
+  const option = host.querySelector<HTMLButtonElement>("[data-question-option]")!;
+  act(() => option.focus());
+  const group = document.activeElement?.closest('[role="group"]');
+  const question = document.getElementById(group?.getAttribute("aria-labelledby") ?? "");
+  expect(question?.textContent).toContain("How should I do it?");
+  const editor = host.querySelector<HTMLElement>('[role="textbox"][aria-label="Message"]')!;
+  act(() => editor.focus());
+  expect(document.activeElement?.getAttribute("aria-describedby")).toBe(question?.id);
+  await act(async () => root.render(<QuestionComposer {...chat} answered />));
+  expect(
+    host.querySelector('[role="textbox"][aria-label="Message"]')?.hasAttribute("aria-describedby"),
+  ).toBe(false);
+});
+
+it("identifies the exact command from the approval choices when the provider asks again", async () => {
+  const chat = threadProps(ThreadId.make("approval-context"));
+  for (const detail of ["cat package.json", "cat packages/app/package.json"]) {
+    const approval = {
+      requestId: RuntimeRequestId.make(detail),
+      requestKind: "command" as const,
+      createdAt: "2026-12-01T00:00:00Z",
+      responseCapability: "live" as const,
+      detail,
+    };
+    await act(async () =>
+      root.render(
+        <ChatComposer
+          {...props}
+          {...chat}
+          pendingRequestsHydrated
+          pendingApprovals={[approval]}
+          activePendingApproval={approval}
+        />,
+      ),
+    );
+    const approve = host.querySelector<HTMLButtonElement>('[data-approval-decision="accept"]')!;
+    act(() => approve.focus());
+    const group = document.activeElement?.closest('[role="group"]');
+    expect(document.getElementById(group?.getAttribute("aria-labelledby") ?? "")?.textContent).toBe(
+      detail,
+    );
+  }
+});
+
+it("waits for a stashed prompt's pictures before it brings the prompt back", async () => {
+  const chat = threadProps(ThreadId.make("stash-saving"));
+  const picture = "data:image/png;base64,iVBORw0KGgo=";
+  usePromptStashStore.getState().stashEntry({
+    id: "saving",
+    createdAt: "2026-12-26T12:00:00.000Z",
+    prompt: "look at this",
+    attachments: [],
+    droppedImageNames: [],
+    unreadableImageNames: [],
+    pendingImageCount: 1,
+  });
+  await act(async () =>
+    root.render(
+      <RouterContextProvider router={emptyRouter()}>
+        <ChatComposer
+          {...props}
+          {...chat}
+          keybindings={stashKeybindings}
+          promptRef={{ current: "" }}
+        />
+      </RouterContextProvider>,
+    ),
+  );
+  await pressStash();
+  await act(async () =>
+    document.querySelector<HTMLElement>('[data-stash-restore="saving"]')!.click(),
+  );
+  await act(async () => {
+    usePromptStashStore.getState().finalizeEntryImages("saving", {
+      attachments: [
+        { id: "shot", name: "shot.png", mimeType: "image/png", sizeBytes: 8, dataUrl: picture },
+      ],
+      droppedImageNames: [],
+      unreadableImageNames: [],
+    });
+  });
+
+  const draft = draftOf(chat.composerDraftTarget);
+  expect(draft?.prompt).toBe("look at this");
+  expect(draft?.images.map((image) => image.name)).toEqual(["shot.png"]);
+  expect(usePromptStashStore.getState().entries).toEqual([]);
+});
+
 it("adds a stashed prompt to the answer shown while a question is open", async () => {
   const chat = threadProps(ThreadId.make("stash-question"));
   const stash = (id: string, prompt: string, records?: PromptStashEntry["records"]) =>
@@ -1353,6 +1608,47 @@ it("adds a stashed prompt to the answer shown while a question is open", async (
   expect(editorText()).toBe("the long plan I put away");
   expect(usePromptStashStore.getState().entries.map((entry) => entry.id)).toEqual(["review"]);
   usePromptStashStore.getState().takeEntry("review");
+});
+
+it("does not restore a stashed prompt whose pictures are still saving while a question is open", async () => {
+  const chat = threadProps(ThreadId.make("stash-question-pending-image"));
+  usePromptStashStore.getState().stashEntry({
+    id: "saving-for-question",
+    createdAt: "2026-12-26T12:00:00.000Z",
+    prompt: "with a screenshot",
+    attachments: [],
+    droppedImageNames: [],
+    unreadableImageNames: [],
+    pendingImageCount: 1,
+  });
+  useComposerDraftStore.getState().setPrompt(chat.composerDraftTarget, "");
+  await act(async () => root.render(<QuestionComposer {...chat} keybindings={stashKeybindings} />));
+
+  await pressStash();
+  await act(async () =>
+    document.querySelector<HTMLElement>('[data-stash-restore="saving-for-question"]')!.click(),
+  );
+  await act(async () => {
+    usePromptStashStore.getState().finalizeEntryImages("saving-for-question", {
+      attachments: [
+        {
+          id: "shot",
+          name: "shot.png",
+          mimeType: "image/png",
+          sizeBytes: 8,
+          dataUrl: "data:image/png;base64,iVBORw0KGgo=",
+        },
+      ],
+      droppedImageNames: [],
+      unreadableImageNames: [],
+    });
+  });
+
+  expect(editorText()).toBe("");
+  expect(usePromptStashStore.getState().entries.map((entry) => entry.id)).toEqual([
+    "saving-for-question",
+  ]);
+  usePromptStashStore.getState().takeEntry("saving-for-question");
 });
 
 it("restores both stashed versions of a file with the same name and size", async () => {
@@ -1497,6 +1793,7 @@ async function fileComposer(id: string, prompt: string) {
         }}
         promptRef={{ current: prompt }}
         composerRef={composer}
+        focusComposer={() => composer.current?.focusAtEnd()}
       />,
     ),
   );
@@ -1580,6 +1877,56 @@ it.each(["drop", "large paste"])("places a %s in the middle of the draft", async
   expect(draft.prompt).toBe(
     `Check ${formatInlineContextReference(fileContextReference(draft.files[0]!))} before editing`,
   );
+});
+
+it("keeps a long text pasted beside the message box while its caret stands inside the text", async () => {
+  const { box, composer, draft } = await fileComposer("paste-beside", "Check before editing");
+  await act(async () => void box.editor.commands.setTextSelection(7));
+  await act(async () => void composer.current!.pasteTextAtEnd("x".repeat(32768)));
+  expect(draft().files).toHaveLength(1);
+  expect(draft().prompt.trim()).toBe(
+    `Check before editing ${formatInlineContextReference(fileContextReference(draft().files[0]!))}`,
+  );
+});
+
+it.each([false, true])(
+  "focuses the message after a large paste unless another control took focus (search opened: %s)",
+  async (openSearch) => {
+    const { composer, box, draft } = await fileComposer(`paste-search-${openSearch}`, "Check this");
+    vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame"] });
+    await act(async () => void composer.current!.pasteTextAtEnd("x".repeat(32768)));
+    expect(draft().files).toHaveLength(1);
+    const search = document.createElement("input");
+    host.append(search);
+    if (openSearch) search.focus();
+    await act(async () => vi.advanceTimersToNextFrame());
+    expect(document.activeElement).toBe(openSearch ? search : box);
+  },
+);
+
+it("does not take focus in the next chat when a large paste finishes", async () => {
+  const { composer, draft } = await fileComposer("paste-start", "Check this");
+  vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame"] });
+  await act(async () => void composer.current!.pasteTextAtEnd("x".repeat(32768)));
+  expect(draft().files).toHaveLength(1);
+  const next = threadProps(ThreadId.make("paste-next"));
+  await act(async () =>
+    root.render(
+      <ChatComposer
+        {...props}
+        {...next}
+        key="next"
+        composerRef={composer}
+        promptRef={{ current: "" }}
+        focusComposer={() => composer.current?.focusAtEnd()}
+      />,
+    ),
+  );
+  const search = document.createElement("input");
+  host.append(search);
+  search.focus();
+  await act(async () => vi.advanceTimersToNextFrame());
+  expect(document.activeElement).toBe(search);
 });
 
 it.each(["chip", "all"])(
@@ -1820,6 +2167,76 @@ it("keeps a pasted picture ahead of a drop while the Mac checks the clipboard", 
   expect(draft.prompt).toBe(`Compare ${chips[0]} with ${chips[1]} `);
 });
 
+// Chromium offers a photo that is still on its way from the phone as an item without a file, or as
+// an empty one.
+it.each(["no file", "an empty file"])(
+  "says so when a pasted phone photo is %s yet",
+  async (kind) => {
+    const chat = threadProps(ThreadId.make(`phone-photo-${kind === "no file" ? "none" : "empty"}`));
+    const setThreadError = vi.fn();
+    await act(async () =>
+      root.render(<ChatComposer {...props} {...chat} setThreadError={setThreadError} />),
+    );
+    const files = kind === "no file" ? [] : [new File([], "image.png", { type: "image/png" })];
+    const paste = new Event("paste", { bubbles: true, cancelable: true });
+    Object.assign(paste, {
+      clipboardData: {
+        files,
+        items: [{ kind: "file", type: "image/png", getAsFile: () => files[0] ?? null }],
+        types: ["Files"],
+        getData: () => "",
+      },
+    });
+    const box = host.querySelector<HTMLElement>('[role="textbox"][aria-label="Message"]')!;
+    await act(async () => void box.dispatchEvent(paste));
+    expect(paste.defaultPrevented).toBe(true);
+    expect(setThreadError).toHaveBeenLastCalledWith(
+      chat.activeThreadId,
+      "The picture is still being copied. Paste again in a moment.",
+    );
+    expect(draftOf(chat.composerDraftTarget)?.images ?? []).toEqual([]);
+  },
+);
+
+it.each([
+  { modifier: {}, sent: 0, what: "Enter picks" },
+  { modifier: { ctrlKey: true }, sent: 1, what: "Ctrl+Enter sends beside" },
+])("$what the suggestion that is open", async ({ modifier, sent }) => {
+  const onSend = vi.fn();
+  const chat = threadProps(ThreadId.make(`menu-enter-${sent}`));
+  useComposerDraftStore.getState().setPrompt(chat.composerDraftTarget, "/mod");
+  const composer = createRef<ChatComposerHandle>();
+  await act(async () =>
+    root.render(
+      <ChatComposer
+        {...props}
+        {...chat}
+        providerStatuses={[readyProvider]}
+        onSend={onSend}
+        promptRef={{ current: "/mod" }}
+        composerRef={composer}
+        focusComposer={() => composer.current?.focusAtEnd()}
+      />,
+    ),
+  );
+  await act(async () => composer.current!.focusAtEnd());
+  expect(document.querySelector('[role="option"]')).not.toBeNull();
+  const box = host.querySelector<HTMLElement>('[role="textbox"][aria-label="Message"]')!;
+  await act(
+    async () =>
+      void box.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          keyCode: 13,
+          ...modifier,
+          bubbles: true,
+          cancelable: true,
+        }),
+      ),
+  );
+  expect(onSend).toHaveBeenCalledTimes(sent);
+});
+
 describe("a paste of words and files", () => {
   const png = (name = "image.png", bytes = name) => new File([bytes], name, { type: "image/png" });
   async function pasteInto(box: HTMLElement, files: File[], text: string, html = "") {
@@ -1867,6 +2284,225 @@ describe("a paste of words and files", () => {
 
   const select = (box: HTMLElement & { editor: Editor }, from: number, to: number) =>
     act(async () => void box.editor.commands.setTextSelection({ from, to }));
+
+  async function removeAll() {
+    await act(async () => host.querySelector<HTMLElement>('[aria-label="Add menu"]')!.click());
+    const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((element) =>
+      element.textContent?.includes("Remove all attachments"),
+    );
+    expect(item).toBeDefined();
+    await act(async () => item!.click());
+  }
+
+  const undoRemoval = () =>
+    host.querySelector<HTMLButtonElement>('[aria-label="Undo removing attachments"]');
+
+  it("undoes removing shelf pictures, chips and files as a single edit", async () => {
+    ready.resolve();
+    const { box, draft } = await fileComposer("remove-all-mixed", "");
+    await pasteInto(box, [png("first.png")], "");
+    await pasteInto(box, [png("second.png"), new File(["note"], "note.txt")], "Compare");
+    const original = draft();
+    expect(original.images).toHaveLength(2);
+    expect(original.files).toHaveLength(1);
+    await removeAll();
+    expect(draft()).toMatchObject({
+      prompt: "Compare",
+      files: [],
+      images: [],
+      persistedAttachments: [],
+    });
+    await act(async () => undoRemoval()!.click());
+    expect(draft().prompt).toBe(original.prompt);
+    expect(draft().files).toEqual(original.files);
+    expect(draft().images.map((i) => i.id)).toEqual(original.images.map((i) => i.id));
+    expect(undoRemoval()).toBeNull();
+    await act(async () => void box.editor.commands.redo());
+    expect(draft()).toMatchObject({ prompt: "Compare", files: [], images: [] });
+    await pressUndo(box);
+    expect(draft().prompt).toBe(original.prompt);
+    expect(draft().images.map((i) => i.id)).toEqual(original.images.map((i) => i.id));
+    expect(draft().files).toEqual(original.files);
+  });
+
+  it("restores both uploaded versions of a file and every occurrence, leaving other edits alone", async () => {
+    const id = "remove-uploaded";
+    const target = threadProps(ThreadId.make(id)).composerDraftTarget;
+    const files = ["before", "after"].map((id) => ({
+      id,
+      type: "file" as const,
+      name: "config.json",
+      mimeType: "application/json",
+      sizeBytes: 20,
+      file: null,
+      uploadedAttachmentId: "upload-" + id,
+      uploadEnvironmentId: environmentId,
+    }));
+    useComposerDraftStore.getState().addFiles(target, files, { allowDuplicates: true });
+    const [a, b] = files.map((file) => formatInlineContextReference(fileContextReference(file)));
+    const prompt = `Compare ${a} with ${b} then check ${a} again`;
+    const { box, draft } = await fileComposer(id, prompt);
+    await removeAll();
+    expect(draft()).toMatchObject({ prompt: "Compare with then check again", files: [] });
+    await act(async () => void box.editor.commands.insertContent(" now"));
+    expect(undoRemoval()).toBeNull();
+    await pressUndo(box);
+    expect(draft().files).toHaveLength(0);
+    await pressUndo(box);
+    expect(draft().prompt).toBe(prompt);
+    expect(draft().files).toEqual(files);
+  });
+
+  it("waits for incoming files and leaves terminal selections in the message", async () => {
+    const id = "remove-pending";
+    const key = composerTargetKey(threadProps(ThreadId.make(id)).composerDraftTarget);
+    const { composer, draft } = await fileComposer(id, "Check");
+    await act(async () =>
+      composer.current!.addTerminalContext({
+        terminalLabel: "Terminal 1",
+        terminalId: "shell",
+        lineStart: 1,
+        lineEnd: 2,
+        text: "Build passed",
+      }),
+    );
+    const terminal = draft().terminalContexts;
+    expect(terminal).toHaveLength(1);
+    await act(async () =>
+      composer.current!.addDroppedFiles([new File(["a"], "a.txt"), new File(["b"], "b.txt")]),
+    );
+    pendingDraftWork.begin(key);
+    try {
+      await removeAll();
+      expect(draft().files).toHaveLength(2);
+      expect(undoRemoval()).toBeNull();
+    } finally {
+      pendingDraftWork.end(key);
+    }
+    await removeAll();
+    expect(draft().files).toEqual([]);
+    expect(draft().terminalContexts).toEqual(terminal);
+    expect(draft().prompt).toContain("t3-context://v1/terminal/");
+  });
+
+  it("never publishes half a removal or restores dangling file chips after eviction", async () => {
+    const id = "remove-evicted";
+    const { composer, draft } = await fileComposer(id, "Read");
+    await act(async () =>
+      composer.current!.addDroppedFiles([new File(["a"], "a.txt"), new File(["b"], "b.txt")]),
+    );
+    expect(draft().files).toHaveLength(2);
+    const counts = new Set<number>();
+    const unsubscribe = useComposerDraftStore.subscribe(() =>
+      counts.add(draft()?.files.length ?? 0),
+    );
+    try {
+      await removeAll();
+    } finally {
+      unsubscribe();
+    }
+    expect(counts.has(1)).toBe(false);
+    const remaining = draft().prompt;
+    await act(async () => root.render(null));
+    const reopened = await fileComposer(id, remaining);
+    await pressUndo(reopened.box);
+    expect(reopened.draft().prompt).toBe(remaining);
+    expect(reopened.draft().files).toEqual([]);
+  });
+
+  it("restores a draft that held only thumbnails, with no chips to undo", async () => {
+    ready.resolve();
+    const { box, draft } = await fileComposer("remove-all-shelf", "");
+    await pasteInto(box, [png("one.png"), png("two.png")], "");
+    const original = draft();
+    await removeAll();
+    expect(draft()?.images ?? []).toEqual([]);
+    await pressUndo(box);
+    expect(draft().images.map((i) => i.id)).toEqual(original.images.map((i) => i.id));
+    expect(draft().prompt).toBe("");
+    await pressUndo(box);
+    expect(draft()?.images ?? []).toEqual([]);
+  });
+
+  it("releases removed uploads on send or target switch, while keeping undone uploads across eviction", async () => {
+    const { useAttachmentUploadStore } = await import("../../lib/attachmentUploadQueue");
+    const seedUploaded = (id: string) => {
+      const target = threadProps(ThreadId.make(id)).composerDraftTarget;
+      const files = ["first", "second"].map((suffix) => {
+        const fileId = `${id}-${suffix}`;
+        useAttachmentUploadStore.setState((state) => ({
+          uploadsByImageId: {
+            ...state.uploadsByImageId,
+            [fileId]: {
+              status: "ready",
+              environmentId,
+              attachmentId: `pending-${fileId}`,
+            },
+          },
+        }));
+        return {
+          id: fileId,
+          type: "file" as const,
+          name: `${suffix}.txt`,
+          mimeType: "text/plain",
+          sizeBytes: 10,
+          file: null,
+          uploadedAttachmentId: `pending-${fileId}`,
+          uploadEnvironmentId: environmentId,
+        };
+      });
+      useComposerDraftStore.getState().addFiles(target, files, { allowDuplicates: true });
+      const prompt = `Keep ${files.map((f) => formatInlineContextReference(fileContextReference(f))).join(" ")}`;
+      return { files, prompt };
+    };
+
+    // 1. Undone removal keeps uploads even after composer eviction.
+    const kept = seedUploaded("remove-undo-kept");
+    const keptComposer = await fileComposer("remove-undo-kept", kept.prompt);
+    await removeAll();
+    await act(async () => undoRemoval()!.click());
+    await act(async () => root.render(null));
+    await Promise.resolve();
+    for (const file of kept.files) {
+      expect(useAttachmentUploadStore.getState().uploadsByImageId[file.id]?.status).toBe("ready");
+    }
+
+    // 2. Switching draft targets on the same mounted composer releases removed uploads.
+    const switched = seedUploaded("remove-switch-target");
+    await fileComposer("remove-switch-target", switched.prompt);
+    await removeAll();
+    await fileComposer("remove-switch-next", "Other chat");
+    await Promise.resolve();
+    for (const file of switched.files) {
+      expect(useAttachmentUploadStore.getState().uploadsByImageId[file.id]).toBeUndefined();
+    }
+
+    // 3. Sending the draft releases removed uploads without waiting for eviction.
+    const sent = seedUploaded("remove-then-send");
+    const sentChat = threadProps(ThreadId.make("remove-then-send"));
+    const onSend = vi.fn();
+    useComposerDraftStore.getState().setPrompt(sentChat.composerDraftTarget, sent.prompt);
+    await act(async () =>
+      root.render(
+        <ChatComposer
+          {...props}
+          {...sentChat}
+          providerStatuses={[readyProvider]}
+          maxFileAttachmentBytes={1024 * 1024}
+          promptRef={{ current: sent.prompt }}
+          onSend={onSend}
+        />,
+      ),
+    );
+    await removeAll();
+    const sendButton = host.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    await act(async () => sendButton.click());
+    expect(onSend).toHaveBeenCalledTimes(1);
+    for (const file of sent.files) {
+      expect(useAttachmentUploadStore.getState().uploadsByImageId[file.id]).toBeUndefined();
+    }
+    void keptComposer;
+  });
 
   it("goes in and out with one undo, also in the middle of a message", async () => {
     const { box, draft } = await fileComposer("caption-undo", "A CUT B");
@@ -2267,6 +2903,54 @@ it("brings a pasted file into the chat it was pasted in after another chat was o
   expect(draftOf(second.composerDraftTarget)).toMatchObject({ prompt: "unrelated", files: [] });
 });
 
+it("puts what is added behind a code block on a line of its own", async () => {
+  const chat = threadProps(ThreadId.make("chip-after-code"));
+  const prompt = "Why?\n```ts\nconst a = 1;\n```";
+  useComposerDraftStore.getState().setPrompt(chat.composerDraftTarget, prompt);
+  const composer = createRef<ChatComposerHandle>();
+  await act(async () =>
+    root.render(
+      <RouterContextProvider router={emptyRouter()}>
+        <ChatComposer {...props} {...chat} promptRef={{ current: prompt }} composerRef={composer} />
+      </RouterContextProvider>,
+    ),
+  );
+  await act(async () => {
+    composer.current!.insertTextAtEnd("[a.ts](src/a.ts) ", { ensureLeadingBoundary: true });
+  });
+  expect(draftOf(chat.composerDraftTarget)?.prompt).toBe(`${prompt}\n[a.ts](src/a.ts) `);
+});
+
+it("keeps a dropped folder when the caret stands in the middle of the text", async () => {
+  const chat = threadProps(ThreadId.make("folder-mid-text"));
+  useComposerDraftStore.getState().setPrompt(chat.composerDraftTarget, "Look at this folder");
+  const composer = createRef<ChatComposerHandle>();
+  const promptRef = { current: "Look at this folder" };
+  vi.stubGlobal("desktopBridge", { getPathForFile: () => "/home/me/photos" });
+  try {
+    await act(async () =>
+      root.render(
+        <RouterContextProvider router={emptyRouter()}>
+          <ChatComposer
+            {...props}
+            {...chat}
+            promptRef={promptRef}
+            composerRef={composer}
+            focusComposer={() => composer.current?.focusAtEnd()}
+          />
+        </RouterContextProvider>,
+      ),
+    );
+    await act(async () => composer.current!.focusAt(4));
+    await act(async () => composer.current!.addDroppedFolders([new File([], "photos")]));
+    expect(draftOf(chat.composerDraftTarget)?.prompt).toBe(
+      "Look at this folder [photos](/home/me/photos) ",
+    );
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 it("attaches a dropped chat to the message it was dropped on after another chat was opened", async () => {
   const first = threadProps(ThreadId.make("drop-from"));
   const second = threadProps(ThreadId.make("drop-other"));
@@ -2363,6 +3047,21 @@ it("does not undo back to the answer of another chat's question", async () => {
   expect(draftOf(second.composerDraftTarget)?.prompt ?? "").toBe("");
   await show(first);
   expect(editorText()).toBe("only for the first");
+});
+
+it("leaves a chat's inline comment in place when a question takes over its words", async () => {
+  const chat = threadProps(ThreadId.make("question-inline-comment"));
+  const store = useComposerDraftStore.getState();
+  const chip = formatInlineContextReference(reviewCommentContextReference(codeComment));
+  const prompt = `Before ${chip} after`;
+  store.addReviewComment(chat.composerDraftTarget, codeComment);
+  store.setPrompt(chat.composerDraftTarget, prompt);
+  usePendingUserInputDraftStore.getState().setAnswersByRequestKey({
+    [`ask-${chat.activeThreadId}`]: { how: { customAnswer: "Before  after" } },
+  });
+  await act(async () => root.render(<QuestionComposer {...chat} />));
+  expect(editorText()).toBe("Before  after");
+  expect(draftOf(chat.composerDraftTarget)?.prompt).toBe(prompt);
 });
 
 it("keeps a code comment left on a diff while a question was being answered", async () => {

@@ -27,6 +27,7 @@ import type {
   WorkflowRunAgent,
 } from "@t3tools/contracts";
 import { WORKFLOW_MAX_MARKS, WORKFLOW_MAX_NODES } from "@t3tools/contracts";
+import { fixedShortcutKey } from "@t3tools/shared/keybindings";
 import { createModelSelection } from "@t3tools/shared/model";
 import { validateWorkflow } from "@t3tools/shared/workflows";
 import {
@@ -264,6 +265,14 @@ export const unsavedDrawings = new Map<
     readonly failedSave: { updatedAt: string; doc: WorkflowDefinition } | null;
   }
 >();
+
+// Edits left on another page still live only in this window. Electron waits for a
+// flush instead: cancelling beforeunload there would silently block closing.
+if (typeof window !== "undefined" && window.desktopBridge === undefined) {
+  window.addEventListener?.("beforeunload", (event) => {
+    if (unsavedDrawings.size > 0) event.preventDefault();
+  });
+}
 
 export function WorkflowEditorPage({
   environmentId,
@@ -591,9 +600,33 @@ function WorkflowEditor({
     const timer = setTimeout(() => void save(), 600);
     return () => clearTimeout(timer);
   }, [conflict, connected, doc, save]);
-  useEffect(
-    () => () =>
-      void save().then((saved) => {
+  const visitRef = useRef(0);
+  useEffect(() => {
+    const visit = ++visitRef.current;
+    // This visit now guards its own drawing, including the choice to load theirs.
+    if (left && unsavedDrawings.get(unsavedKey) === left) unsavedDrawings.delete(unsavedKey);
+    const ask = (event: BeforeUnloadEvent) => {
+      if (
+        docRef.current !== savedRef.current ||
+        savingRef.current ||
+        failedSave.current ||
+        conflictRef.current
+      )
+        event.preventDefault();
+    };
+    let leaving: Promise<boolean> | undefined;
+    const flush = (event: Event) => {
+      if (event instanceof CustomEvent) event.detail?.waitUntil?.(leaving ?? save());
+    };
+    if (window.desktopBridge === undefined) window.addEventListener("beforeunload", ask);
+    window.addEventListener("t3code:flush-pending-storage", flush);
+    return () => {
+      leaving = save();
+      void leaving.then((saved) => {
+        window.removeEventListener("t3code:flush-pending-storage", flush);
+        window.removeEventListener("beforeunload", ask);
+        // A replayed effect or a change of editing rights kept this editor open.
+        if (visitRef.current !== visit) return;
         if (saved) {
           // The save of an earlier visit may have failed since: its drawing waits for the next one.
           if (unsavedDrawings.get(unsavedKey) === kept.current) unsavedDrawings.delete(unsavedKey);
@@ -606,9 +639,9 @@ function WorkflowEditor({
           failedSave: failedSave.current,
         };
         unsavedDrawings.set(unsavedKey, kept.current);
-      }),
-    [save, unsavedKey],
-  );
+      });
+    };
+  }, [left, save, unsavedKey]);
 
   const issues = useMemo(() => {
     const local = validateWorkflow(doc);
@@ -1228,7 +1261,7 @@ function WorkflowEditor({
       // Keys typed into an open menu or list (the model picker) aren't canvas shortcuts.
       if (target?.closest("[role=menu],[role=listbox],[role=menuitem],[role=option]")) return;
       const mod = event.metaKey || event.ctrlKey;
-      const key = event.key.toLowerCase();
+      const key = fixedShortcutKey(event);
       if (mod && key === "z") {
         event.preventDefault();
         if (proposal) return;

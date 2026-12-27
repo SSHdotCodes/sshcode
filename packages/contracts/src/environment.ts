@@ -160,6 +160,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
       would drop the connection on those calls, so clients hide Bots for them. */
   bots: Schema.optionalKey(Schema.Boolean),
   storageCleanup: Schema.optionalKey(Schema.Boolean),
+  worktreeKeptPaths: Schema.optionalKey(Schema.Boolean),
   storageCleanupRun: Schema.optionalKey(Schema.Boolean),
   storageMaintenance: Schema.optionalKey(Schema.Boolean),
   /** Server checks OTLP endpoints for the telemetry export settings. */

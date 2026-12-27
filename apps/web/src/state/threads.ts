@@ -91,6 +91,11 @@ export const createdChatShellAtom = createCreatedChatShellAtoms(
 
 /** Taking a tree out rebuilds every thread list, which a quick visit elsewhere must not cost. */
 const FAMILY_LINGER_MS = 60_000;
+// Each visit to a chat shares the same mount, including while it waits for a return.
+const heldFamilies = new Map<
+  ReturnType<typeof threadFamilies.familyAtom>,
+  { readers: number; release: () => void; timer?: ReturnType<typeof setTimeout> }
+>();
 
 /**
  * Keeps the subagent tree under `threadId`, or only its `newest` part, in the thread list while the
@@ -103,8 +108,29 @@ export function useThreadFamily(
 ): void {
   useEffect(() => {
     if (environmentId === null || threadId === null) return;
-    const release = threadFamilies.mount(appAtomRegistry, environmentId, threadId, part);
-    return () => void setTimeout(release, FAMILY_LINGER_MS);
+    const family = threadFamilies.familyAtom(environmentId, threadId, part);
+    let held = heldFamilies.get(family);
+    if (!held) {
+      held = {
+        readers: 0,
+        release: threadFamilies.mount(appAtomRegistry, environmentId, threadId, part),
+      };
+      heldFamilies.set(family, held);
+    } else {
+      clearTimeout(held.timer);
+      // A return still retries a failed read, just like a fresh mount.
+      if (threadFamilyRead(appAtomRegistry.get(family)) === "failed") {
+        threadFamilies.refresh(appAtomRegistry, environmentId, threadId, part);
+      }
+    }
+    held.readers++;
+    return () => {
+      if (--held.readers > 0) return;
+      held.timer = setTimeout(() => {
+        heldFamilies.delete(family);
+        held.release();
+      }, FAMILY_LINGER_MS);
+    };
   }, [environmentId, part, threadId]);
 }
 

@@ -918,6 +918,7 @@ interface CursorProjectionTarget {
 const MAX_CURSOR_STREAMED_OUTPUT_CHARS = 256 * 1024;
 
 interface ActiveCursorToolCall {
+  inputOnly?: boolean;
   readonly callId: string;
   toolCall: ToolCall;
   readonly target: CursorProjectionTarget;
@@ -958,9 +959,16 @@ interface ActiveCursorTurn {
   // Item ordinals allocated in this turn. No later turn looks items up here.
   readonly itemOrdinals: Map<string, number>;
   readonly tools: Map<string, ActiveCursorToolCall>;
+  pendingPlans?: Map<string, Extract<ToolCall, { type: "createPlan" | "updateTodos" }>>;
+  completedPlanOrdinal?: number;
   readonly subagents: Map<string, ActiveCursorSubagent>;
   readonly assistant: ActiveCursorTextStream;
-  readonly assistantReply: CursorTransportFailure;
+  assistantReply: CursorTransportFailure;
+  /** Open only between step-started and its end, tool or prompt boundary. */
+  stepOpen?: boolean;
+  /** Set on step-started when the step immediately follows a completed answer pass. */
+  repeatingAnswerPass?: boolean;
+  lastAnswer?: string;
   readonly reasoning: ActiveCursorTextStream;
   interrupted: boolean;
   finalized: boolean;
@@ -983,11 +991,13 @@ function startsRepeatedCursorAnswer(context: ActiveCursorTurn, update: Interacti
   switch (update.type) {
     case "step-started":
       context.stepAnswered = false;
+      context.repeatingAnswerPass = context.answerPasses > 0;
       return context.answerPasses >= MAX_CURSOR_ANSWER_PASSES;
     case "text-delta":
       context.stepAnswered = true;
       return false;
     case "step-completed":
+      context.stepOpen = false;
       if (context.stepAnswered || context.answerPasses > 0) context.answerPasses += 1;
       return false;
     // The only sign of web searches and fetches that Cursor runs on its own servers.
@@ -995,9 +1005,15 @@ function startsRepeatedCursorAnswer(context: ActiveCursorTurn, update: Interacti
       if (update.callCount > 0) {
         context.stepAnswered = false;
         context.answerPasses = 0;
+        context.stepOpen = false;
+        context.repeatingAnswerPass = false;
       }
       return false;
     case "turn-ended":
+      context.stepAnswered = false;
+      context.answerPasses = 0;
+      context.stepOpen = false;
+      return false;
     case "user-message-appended":
     case "partial-tool-call":
     case "tool-call-started":
@@ -1007,6 +1023,8 @@ function startsRepeatedCursorAnswer(context: ActiveCursorTurn, update: Interacti
     case "summary-completed":
       context.stepAnswered = false;
       context.answerPasses = 0;
+      context.stepOpen = false;
+      context.repeatingAnswerPass = false;
       return false;
     default:
       return false;
@@ -1120,12 +1138,14 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
 
         const emitAssistant = Effect.fnUntraced(function* (
           context: ActiveCursorTurn,
-          completed: boolean,
+          status: "running" | "completed" | "cancelled",
         ) {
           const segment = context.assistant.current;
           if (segment === null || segment.text.length === 0) {
             return;
           }
+          const completed = status !== "running";
+          const text = status === "cancelled" ? "" : segment.text;
           const now = yield* DateTime.now;
           const ordinal = yield* resolveItemOrdinal(context, segment.nativeItemId);
           const nodeId = idAllocator.derive.nodeFromProviderItem({
@@ -1155,7 +1175,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               parentNodeId: context.input.rootNodeId,
               rootNodeId: context.input.rootNodeId,
               kind: "assistant_message",
-              status: completed ? "completed" : "running",
+              status,
               countsForRun: false,
               providerThreadId: context.input.providerThread.id,
               providerTurnId: context.providerTurnId,
@@ -1177,7 +1197,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               runId: context.input.runId,
               nodeId,
               role: "assistant",
-              text: segment.text,
+              text,
               attachments: [],
               streaming: !completed,
               createdAt: segment.startedAt,
@@ -1197,14 +1217,14 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               nativeItemRef,
               parentItemId: null,
               ordinal,
-              status: completed ? "completed" : "running",
+              status,
               title: null,
               startedAt: segment.startedAt,
               completedAt: completed ? now : null,
               updatedAt: now,
               type: "assistant_message",
               messageId,
-              text: segment.text,
+              text,
               streaming: !completed,
             },
           });
@@ -1212,12 +1232,14 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
 
         const emitReasoning = Effect.fnUntraced(function* (
           context: ActiveCursorTurn,
-          completed: boolean,
+          status: "running" | "completed" | "cancelled",
         ) {
           const segment = context.reasoning.current;
           if (segment === null || segment.text.length === 0) {
             return;
           }
+          const completed = status !== "running";
+          const text = status === "cancelled" ? "" : segment.text;
           const now = yield* DateTime.now;
           const ordinal = yield* resolveItemOrdinal(context, segment.nativeItemId);
           const nodeId = idAllocator.derive.nodeFromProviderItem({
@@ -1243,7 +1265,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               parentNodeId: context.input.rootNodeId,
               rootNodeId: context.input.rootNodeId,
               kind: "reasoning",
-              status: completed ? "completed" : "running",
+              status,
               countsForRun: false,
               providerThreadId: context.input.providerThread.id,
               providerTurnId: context.providerTurnId,
@@ -1267,13 +1289,13 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               nativeItemRef,
               parentItemId: null,
               ordinal,
-              status: completed ? "completed" : "running",
+              status,
               title: null,
               startedAt: segment.startedAt,
               completedAt: completed ? now : null,
               updatedAt: now,
               type: "reasoning",
-              text: segment.text,
+              text,
               streaming: !completed,
             },
           });
@@ -1300,7 +1322,12 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           if (context.assistant.current === null) {
             return;
           }
-          yield* emitAssistant(context, true);
+          const text = context.assistant.current.text;
+          // After a checkpoint resume the SDK can repeat an already finished step.
+          // A tool, user prompt or turn end breaks the sequence of answer passes.
+          const repeated = context.repeatingAnswerPass === true && context.lastAnswer === text;
+          yield* emitAssistant(context, repeated ? "cancelled" : "completed");
+          if (text) context.lastAnswer = text;
           context.assistant.current = null;
         });
 
@@ -1308,7 +1335,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           if (context.reasoning.current === null) {
             return;
           }
-          yield* emitReasoning(context, true);
+          yield* emitReasoning(context, "completed");
           context.reasoning.current = null;
         });
 
@@ -1531,8 +1558,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           readonly context: ActiveCursorTurn;
           readonly callId: string;
           readonly markdown: string;
-          readonly completed: boolean;
-          readonly failed: boolean;
+          readonly status: "running" | "completed" | "failed" | "interrupted";
         }) {
           const nativeItemId = `plan:${input.callId}`;
           const now = yield* DateTime.now;
@@ -1546,7 +1572,10 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             driver: CursorAgentSdk.CURSOR_PROVIDER,
             nativeItemId,
           });
-          const status = input.failed ? "failed" : input.completed ? "completed" : "running";
+          const status =
+            ordinal < (input.context.completedPlanOrdinal ?? -1) ? "cancelled" : input.status;
+          if (status === "completed") input.context.completedPlanOrdinal = ordinal;
+          const markdown = status === "cancelled" ? "" : input.markdown;
           const nativeItemRef = {
             driver: CursorAgentSdk.CURSOR_PROVIDER,
             nativeId: input.callId,
@@ -1558,8 +1587,9 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             runId: input.context.input.runId,
             nodeId,
             kind: "proposed_plan",
-            status: input.completed ? "active" : "draft",
-            markdown: input.markdown,
+            status:
+              status === "cancelled" ? "superseded" : status === "completed" ? "active" : "draft",
+            markdown,
           };
           yield* emitProviderEvent({
             type: "node.updated",
@@ -1579,7 +1609,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               runtimeRequestId: null,
               checkpointScopeId: null,
               startedAt: input.context.startedAt,
-              completedAt: input.completed ? now : null,
+              completedAt: status === "running" ? null : now,
             },
           });
           yield* emitProviderEvent({
@@ -1603,12 +1633,12 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               status,
               title: null,
               startedAt: input.context.startedAt,
-              completedAt: input.completed ? now : null,
+              completedAt: status === "running" ? null : now,
               updatedAt: now,
               type: "proposed_plan",
               planId,
-              markdown: input.markdown,
-              streaming: !input.completed,
+              markdown,
+              streaming: status === "running",
             },
           });
         });
@@ -1617,8 +1647,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           readonly context: ActiveCursorTurn;
           readonly callId: string;
           readonly toolCall: Extract<ToolCall, { readonly type: "updateTodos" }>;
-          readonly completed: boolean;
-          readonly failed: boolean;
+          readonly status: "running" | "completed" | "failed" | "interrupted";
         }) {
           const nativeItemId = `todos:${input.callId}`;
           const now = yield* DateTime.now;
@@ -1632,7 +1661,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             driver: CursorAgentSdk.CURSOR_PROVIDER,
             nativeItemId,
           });
-          const status = input.failed ? "failed" : input.completed ? "completed" : "running";
+          const { status } = input;
           const steps = cursorTodoSteps(input.toolCall);
           const nativeItemRef = {
             driver: CursorAgentSdk.CURSOR_PROVIDER,
@@ -1657,7 +1686,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               runtimeRequestId: null,
               checkpointScopeId: null,
               startedAt: input.context.startedAt,
-              completedAt: input.completed ? now : null,
+              completedAt: status === "running" ? null : now,
             },
           });
           yield* emitProviderEvent({
@@ -1669,7 +1698,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               runId: input.context.input.runId,
               nodeId,
               kind: "todo_list",
-              status: input.completed ? "active" : "draft",
+              status: status === "completed" ? "active" : "draft",
               steps: [...steps],
             },
           });
@@ -1689,7 +1718,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               status,
               title: null,
               startedAt: input.context.startedAt,
-              completedAt: input.completed ? now : null,
+              completedAt: status === "running" ? null : now,
               updatedAt: now,
               type: "todo_list",
               planId,
@@ -2022,23 +2051,35 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           const toolCall = update.toolCall;
           switch (toolCall.type) {
             case "createPlan":
-              yield* emitPlanArtifacts({
-                context,
-                callId: update.callId,
-                markdown: toolCall.args.plan,
-                completed,
-                failed: completed && cursorToolFailed(toolCall),
-              });
+            case "updateTodos": {
+              const { callId } = update;
+              if (completed) context.pendingPlans?.delete(callId);
+              else (context.pendingPlans ??= new Map()).set(callId, toolCall);
+              const status = !completed
+                ? "running"
+                : cursorToolFailed(toolCall)
+                  ? "failed"
+                  : "completed";
+              if (toolCall.type === "createPlan") {
+                yield* emitPlanArtifacts({ context, callId, markdown: toolCall.args.plan, status });
+                if (status === "completed" && context.pendingPlans !== undefined) {
+                  for (const [pendingId, pendingCall] of context.pendingPlans) {
+                    if (pendingCall.type !== "createPlan") continue;
+                    const pendingOrdinal = yield* resolveItemOrdinal(context, `plan:${pendingId}`);
+                    if (pendingOrdinal < (context.completedPlanOrdinal ?? -1)) {
+                      context.pendingPlans.delete(pendingId);
+                      yield* emitPlanArtifacts({
+                        context,
+                        callId: pendingId,
+                        markdown: pendingCall.args.plan,
+                        status: "interrupted",
+                      });
+                    }
+                  }
+                }
+              } else yield* emitTodoArtifacts({ context, callId, toolCall, status });
               return;
-            case "updateTodos":
-              yield* emitTodoArtifacts({
-                context,
-                callId: update.callId,
-                toolCall,
-                completed,
-                failed: completed && cursorToolFailed(toolCall),
-              });
-              return;
+            }
             case "task":
               if (update.type === "partial-tool-call") {
                 return;
@@ -2052,7 +2093,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               return;
             default: {
               const active = yield* ensureToolStarted(context, update.callId, toolCall);
-              active.toolCall = toolCall;
+              active.inputOnly = update.type === "partial-tool-call";
               if (update.type !== "tool-call-started") {
                 yield* emitToolArtifacts({ active, completed });
               }
@@ -2120,6 +2161,25 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             return;
           }
           switch (update.type) {
+            case "step-started":
+              if (context.stepOpen && !context.interrupted) {
+                // The stream ended before step-completed. The resumed step writes afresh.
+                if (context.assistant.current !== null) {
+                  yield* emitAssistant(context, "cancelled");
+                  context.assistant.current = null;
+                  if (!context.lastAnswer) context.assistantReply = new CursorTransportFailure();
+                }
+                if (context.reasoning.current !== null) {
+                  yield* emitReasoning(context, "cancelled");
+                  context.reasoning.current = null;
+                }
+              } else if (context.assistant.current || context.reasoning.current) {
+                // A steer can separate two steps without a step-completed in between.
+                yield* completeAssistant(context);
+                yield* completeReasoning(context);
+              }
+              context.stepOpen = true;
+              return;
             case "text-delta":
               context.assistantReply.push(update.text);
               yield* completeReasoning(context);
@@ -2129,7 +2189,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 kind: "assistant",
                 text: update.text,
               });
-              yield* emitAssistant(context, false);
+              yield* emitAssistant(context, "running");
               return;
             case "thinking-delta":
               yield* completeAssistant(context);
@@ -2139,7 +2199,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 kind: "reasoning",
                 text: update.text,
               });
-              yield* emitReasoning(context, false);
+              yield* emitReasoning(context, "running");
               return;
             case "thinking-completed":
               yield* completeReasoning(context);
@@ -2151,10 +2211,12 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               yield* completeReasoning(context);
               yield* handleToolUpdate(context, update);
               return;
+            case "user-message-appended":
             case "step-completed":
             case "turn-ended":
               yield* completeAssistant(context);
               yield* completeReasoning(context);
+              if (update.type === "turn-ended") context.repeatingAnswerPass = false;
               return;
             case "shell-output-delta": {
               const shell = Array.from(context.tools.values())
@@ -2228,10 +2290,34 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             yield* emitToolArtifacts({
               active: tool,
               completed: true,
-              ...(input.status === "completed" ? {} : { unfinishedStatus: input.status }),
+              ...(input.status !== "completed"
+                ? { unfinishedStatus: input.status }
+                : tool.inputOnly
+                  ? { unfinishedStatus: "interrupted" as const }
+                  : {}),
             });
           }
           input.context.tools.clear();
+          // No tool result confirmed these drafts. Keep a stopped proposal readable but inactive.
+          const unfinishedPlanStatus = input.status === "failed" ? "failed" : "interrupted";
+          for (const [callId, toolCall] of input.context.pendingPlans ?? []) {
+            const context = input.context;
+            if (toolCall.type === "createPlan")
+              yield* emitPlanArtifacts({
+                context,
+                callId,
+                markdown: toolCall.args.plan,
+                status: unfinishedPlanStatus,
+              });
+            else
+              yield* emitTodoArtifacts({
+                context,
+                callId,
+                toolCall,
+                status: unfinishedPlanStatus,
+              });
+          }
+          input.context.pendingPlans?.clear();
           // This interaction stops delivering updates at finalization. Tasks
           // without a completion have an unknown outcome. Background launch
           // acknowledgements have already settled their rows.
@@ -2565,7 +2651,8 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 Effect.gen(function* () {
                   if (
                     context !== null &&
-                    context.assistant.nextSegment === 0 &&
+                    !context.lastAnswer &&
+                    !context.assistant.current?.text &&
                     result.result !== undefined &&
                     result.result.length > 0
                   ) {
@@ -2759,8 +2846,6 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 attachments: turnInput.message.attachments,
                 resolveAttachmentPath: host.resolveAttachmentPath,
               });
-              // The agent answers a steer with new steps in the same run.
-              context.answerPasses = 0;
               const outcome =
                 context.run.steer === undefined
                   ? "revert_to_followup"
@@ -2781,6 +2866,10 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                   providerThreadId: turnInput.providerThread.id,
                 });
               }
+              // The agent answers a delivered steer with new steps in the same run.
+              context.answerPasses = 0;
+              context.stepOpen = false;
+              context.repeatingAnswerPass = false;
             }),
           interruptTurn: Effect.fn("CursorAdapterV2.interruptTurn")(
             function* (turnInput: ProviderAdapter.ProviderAdapterV2InterruptInput) {

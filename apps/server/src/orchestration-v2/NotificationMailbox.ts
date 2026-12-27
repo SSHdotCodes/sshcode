@@ -11,6 +11,7 @@ import {
   type ProviderTurnId,
 } from "@t3tools/contracts";
 import { providerAccountFailureReason } from "@t3tools/provider-core/server/failure";
+import { fromLinkedChat } from "@t3tools/provider-core/server/linkedPeerText";
 import { reportLabel, truncateWorkLabel } from "@t3tools/provider-core/server/notification";
 
 import { CREATED_CHAT_FAILURE_MESSAGE_ID_PREFIX } from "./createdChatFailure.ts";
@@ -492,6 +493,17 @@ export function isAutomaticWakeMessage(
     message.creationSource === "server" &&
     (message.notification !== undefined || message.delegatedCompletion !== undefined)
   );
+}
+
+/**
+ * How much of a prompt that ends in `projectedText` asks for something now. News for the agent and
+ * words of a linked chat can name a skill, but only the owner's chats ask for one to run.
+ */
+export function requestLength(
+  message: Parameters<typeof isAutomaticWakeMessage>[0] & Parameters<typeof fromLinkedChat>[0],
+  projectedText: string,
+): number {
+  return isAutomaticWakeMessage(message) || fromLinkedChat(message) ? 0 : projectedText.length;
 }
 
 /**

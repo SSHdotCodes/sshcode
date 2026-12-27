@@ -1,6 +1,7 @@
 import { AuthTerminalOperateScope } from "@t3tools/contracts";
 import { useLayoutEffect, useRef, useState } from "react";
 
+import { preloadChunk } from "../lib/chunkReloadGuard";
 import { lazyWithPreload } from "../lib/lazyWithPreload";
 import { cn } from "../lib/utils";
 import { useEnvironmentScope } from "../state/session";
@@ -54,6 +55,14 @@ export const TerminalDrawer = lazyWithPreload<Props>(
   () => import("./ThreadTerminalDrawer").then((module) => module.default),
   (props) => <TerminalLoadingShell {...props} />,
 );
+
+/** Has the terminal's code, engine and fonts there before the drawer is opened. */
+export function prepareTerminal() {
+  TerminalDrawer.preload();
+  preloadChunk(() =>
+    import("./ThreadTerminalDrawer").then((module) => module.prepareGhosttyTerminal()),
+  );
+}
 
 /** Keep dormant chats out of the terminal renderer; retain live sessions once mounted. */
 export default function LazyThreadTerminalDrawer(props: Props) {

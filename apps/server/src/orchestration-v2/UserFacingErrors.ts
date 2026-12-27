@@ -141,6 +141,10 @@ const OVERTAKEN: ReadonlyArray<readonly [RegExp, string]> = [
   [/Runtime request \S+ (?:was not found|no longer exists)/, "This no longer needs an answer."],
   [/Checkpoint (?:scope )?\S+ was not found/, "This restore point is gone."],
   [/Checkpoint \S+ is \S+ and cannot be restored/, "This restore point cannot be used."],
+  [
+    /^A later turn came in before the rollback/,
+    "A newer message is in this chat by now. Look at it, then try again.",
+  ],
 ];
 
 /** Refusals written for agents and logs, in words for the person who clicked. */
@@ -254,6 +258,14 @@ export function plainDispatchFailure(cause: unknown, fallback: string): string {
   if (storage !== undefined) return storage;
   for (const raw of dispatchErrorMessages(cause).toReversed()) {
     const message = raw.replace(/^Command \S+ was previously rejected: /, "");
+    // An interrupt of an ended turn can be a no-op. A remote lead must distinguish
+    // that refusal (including a saved receipt) from an unsuccessful write.
+    if (
+      message === "Command produced no domain events." &&
+      Predicate.isObject(cause) &&
+      cause.commandType === "run.interrupt"
+    )
+      return ALREADY_STOPPED;
     const known =
       OVERTAKEN.find(([pattern]) => pattern.test(message)) ??
       REWORDED.find(([pattern]) => pattern.test(message));

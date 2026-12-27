@@ -17,7 +17,10 @@ export function subagentFinder(query: string): ((text: string) => boolean) | nul
 
 export const tellSubagentWords = (working: boolean) =>
   working
-    ? { placeholder: "Tell it something", effect: "It reads this while it works." }
+    ? {
+        placeholder: "Tell it something",
+        effect: "It reads this now if it can, or after this turn.",
+      }
     : { placeholder: "Give it more to do", effect: "It starts on this right away." };
 
 /** Said when the computer gives no reason of its own. */

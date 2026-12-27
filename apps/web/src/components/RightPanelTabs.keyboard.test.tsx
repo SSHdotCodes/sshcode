@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, type ComponentProps } from "react";
+import { act, type ComponentProps, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import {
@@ -9,6 +9,8 @@ import {
 } from "@t3tools/shared/keybindings";
 
 import { RightPanelTabs } from "./RightPanelTabs";
+import { RightPanelSheet } from "./RightPanelSheet";
+import { PreviewChromeRow } from "./preview/PreviewChromeRow";
 import { Popover, PopoverPopup } from "./ui/popover";
 
 vi.mock("~/hooks/useTheme", () => ({ useResolvedTheme: () => "light" }));
@@ -49,9 +51,22 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-async function renderPanel(overrides: Partial<ComponentProps<typeof RightPanelTabs>> = {}) {
-  await act(() =>
+async function renderPanel(
+  overrides: Partial<ComponentProps<typeof RightPanelTabs>> = {},
+  inSheet = false,
+) {
+  const render = (panel: ReactNode) =>
     root.render(
+      inSheet ? (
+        <RightPanelSheet open onClose={noop} animationDurationMs={0}>
+          {panel}
+        </RightPanelSheet>
+      ) : (
+        panel
+      ),
+    );
+  await act(() =>
+    render(
       <RightPanelTabs
         mode="inline"
         open
@@ -110,6 +125,29 @@ async function press(key: string, options: KeyboardEventInit = {}) {
   return event;
 }
 
+it("opens a narrow panel on the current tab without arming a background tab's close button", async () => {
+  const close = vi.fn();
+  const activate = vi.fn();
+  const tabs = ["first", "current"].map((resourceId) => ({
+    id: `browser:${resourceId}` as const,
+    kind: "preview" as const,
+    resourceId,
+  }));
+  await renderPanel(
+    {
+      mode: "sheet",
+      surfaces: tabs,
+      activeSurfaceId: "browser:current",
+      onActivate: activate,
+      onCloseSurface: close,
+    },
+    true,
+  );
+  await act(() => (document.activeElement as HTMLElement).click());
+  expect(close).not.toHaveBeenCalled();
+  expect(activate).toHaveBeenCalledWith(tabs[1]);
+});
+
 describe("right panel new-tab shortcut", () => {
   it.each(["MacIntel", "Win32", "Linux x86_64"])(
     "opens the menu on %s and chooses a tab",
@@ -143,6 +181,8 @@ describe("right panel new-tab shortcut", () => {
   it("leaves the shortcut alone while the mounted panel is closed", async () => {
     await renderPanel({ open: false });
     expect((await press("t", { metaKey: true })).defaultPrevented).toBe(false);
+    expect((await press("f")).defaultPrevented).toBe(false);
+    expect(addFiles).not.toHaveBeenCalled();
     expect(document.querySelector('[role="menu"]:not([data-closed])')).toBeNull();
   });
 
@@ -269,11 +309,134 @@ describe("right panel new-tab shortcut", () => {
 describe("right panel launcher", () => {
   const filesTab = { id: "files" as const, kind: "files" as const };
 
+  const openBlankTab = (tabId: string, focusUrlNonce?: number) => {
+    const preview = {
+      id: `browser:${tabId}` as const,
+      kind: "preview" as const,
+      resourceId: tabId,
+    };
+    return renderPanel({
+      surfaces: [preview],
+      activeSurfaceId: preview.id,
+      children: (
+        <PreviewChromeRow
+          url=""
+          blankTabId={tabId}
+          focusUrlNonce={focusUrlNonce}
+          loading={false}
+          refreshDisabled
+          canGoBack={false}
+          canGoForward={false}
+          onBack={noop}
+          onForward={noop}
+          onRefresh={noop}
+          onSubmit={() => true}
+        />
+      ),
+    });
+  };
+
+  it("focuses a new address from the launcher or add button unless focus moved on", async () => {
+    await renderPanel();
+    await openBlankTab("first");
+    const address = container.querySelector<HTMLInputElement>("[data-preview-url-input]")!;
+    expect(document.activeElement).toBe(address);
+
+    const add = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Open another tab"]',
+    )!;
+    await act(() => add.focus());
+    await openBlankTab("second");
+    expect(document.activeElement).toBe(address);
+    const draft = document.body.appendChild(document.createElement("textarea"));
+    try {
+      await act(() => draft.focus());
+      await openBlankTab("third");
+      expect(document.activeElement).toBe(draft);
+    } finally {
+      draft.remove();
+    }
+  });
+
+  it("can focus the new address before the portaled add menu releases focus", async () => {
+    await renderPanel();
+    await press("t", { metaKey: true });
+    expect(document.activeElement?.closest('[role="menu"]')).not.toBeNull();
+    await openBlankTab("local");
+    expect(document.activeElement).toBe(container.querySelector("[data-preview-url-input]"));
+  });
+
+  it("selects the address again when the shortcut is used while editing it", async () => {
+    await openBlankTab("first", 1);
+    const address = container.querySelector<HTMLInputElement>("[data-preview-url-input]")!;
+    await act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        address,
+        "deli",
+      );
+      address.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    address.setSelectionRange(4, 4);
+    await openBlankTab("first", 2);
+    expect(address.value.slice(address.selectionStart!, address.selectionEnd!)).toBe("deli");
+  });
+
+  it("returns the keyboard to where it entered a closing panel, unless the user moved on", async () => {
+    const composer = document.body.appendChild(document.createElement("textarea"));
+    const other = document.body.appendChild(document.createElement("input"));
+    try {
+      composer.focus();
+      await renderPanel();
+      const files = {
+        surfaces: [filesTab],
+        activeSurfaceId: "files",
+        children: <input aria-label="Find file" />,
+      };
+      await renderPanel(files);
+      const search = container.querySelector<HTMLInputElement>('[aria-label="Find file"]')!;
+      search.focus();
+      await renderPanel({ ...files, open: false });
+      expect(document.activeElement).toBe(composer);
+      expect(search.closest("[inert]")).not.toBeNull();
+
+      await renderPanel(files);
+      search.focus();
+      other.focus();
+      await renderPanel({ ...files, open: false });
+      expect(document.activeElement).toBe(other);
+    } finally {
+      other.remove();
+      composer.remove();
+    }
+  });
+
+  it("moves keyboard focus with the arrows, including after tabbing onto a row", async () => {
+    await renderPanel({ terminalAvailable: true, deviceAvailable: true });
+    const row = (label: string) =>
+      [...container.querySelectorAll<HTMLElement>('button, [role="button"]')].find((button) =>
+        button.textContent?.startsWith(label),
+      )!;
+    await press("ArrowDown");
+    expect(document.activeElement).toBe(row("Terminal"));
+    await press("ArrowUp");
+    expect(document.activeElement).toBe(row("Device"));
+    act(() => row("Files").focus());
+    await press("ArrowRight");
+    expect(document.activeElement).toBe(row("Device"));
+    await press("ArrowLeft");
+    expect(document.activeElement).toBe(row("Files"));
+    // Native Enter clicks the focused button.
+    act(() => (document.activeElement as HTMLButtonElement).click());
+    expect(addFiles).toHaveBeenCalledOnce();
+  });
+
   it("keeps the keyboard in the panel when something opens from it", async () => {
     await renderPanel();
     expect(document.activeElement?.getAttribute("aria-label")).toBe("Open in this panel");
     await renderPanel({ surfaces: [filesTab], activeSurfaceId: "files" });
     expect(document.activeElement?.hasAttribute("data-right-panel-surface-content")).toBe(true);
+    const titleId = document.activeElement?.getAttribute("aria-labelledby");
+    expect(document.getElementById(titleId ?? "")?.textContent).toBe("Files");
     expect(document.activeElement?.textContent).toBe("content");
   });
 
@@ -304,6 +467,92 @@ it("goes on renaming a device tab after Enter picks a Japanese conversion", asyn
   expect(rename).not.toHaveBeenCalled();
   await press("Enter");
   expect(rename).toHaveBeenCalledExactlyOnceWith(device.id, "テスト");
+});
+
+it("marks only the tab an agent is recording and restores its title on stop", async () => {
+  const tabs = ["left", "right"].map((resourceId) => ({
+    id: `browser:${resourceId}` as const,
+    kind: "preview" as const,
+    resourceId,
+  }));
+  const page = (tabId: string, agentRecording: boolean) => ({
+    tabId,
+    threadId: "thread",
+    navStatus: { _tag: "Idle" as const },
+    canGoBack: false,
+    canGoForward: false,
+    updatedAt: "2026-01-01T00:00:00Z",
+    agentRecording,
+  });
+  const render = (recording: boolean) =>
+    renderPanel({
+      surfaces: tabs,
+      activeSurfaceId: "browser:left",
+      previewSessions: { left: page("left", false), right: page("right", recording) },
+    });
+  const titles = () =>
+    [...container.querySelectorAll("[data-right-panel-activate-tab]")].map(
+      (button) => button.textContent,
+    );
+  await render(true);
+  expect(titles()).toEqual(["Browser", "Recording · Browser"]);
+  await render(false);
+  expect(titles()).toEqual(["Browser", "Browser"]);
+});
+
+it("keeps the active tab visible as page titles arrive unless the user scrolled away", async () => {
+  const observers = new Map<Element, ResizeObserverCallback>();
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(private readonly callback: ResizeObserverCallback) {}
+      observe(target: Element) {
+        observers.set(target, this.callback);
+      }
+      unobserve(target: Element) {
+        observers.delete(target);
+      }
+      disconnect() {
+        observers.clear();
+      }
+    },
+  );
+  const tabs = ["a", "b", "c", "d"].map((resourceId) => ({
+    id: `browser:${resourceId}` as const,
+    kind: "preview" as const,
+    resourceId,
+  }));
+  await renderPanel({ surfaces: tabs, activeSurfaceId: "browser:d" });
+  const viewport = container.querySelector<HTMLElement>(
+    '[data-right-panel-tab-list] [data-slot="scroll-area-viewport"]',
+  )!;
+  const content = viewport.firstElementChild!;
+  const tab = container.querySelector<HTMLElement>('[data-active-tab="true"]')!;
+  let width = 400;
+  Object.defineProperties(viewport, {
+    clientWidth: { value: 300 },
+    scrollWidth: { get: () => width },
+  });
+  viewport.getBoundingClientRect = () => new DOMRect(0, 0, 300, 32);
+  tab.getBoundingClientRect = () => new DOMRect(width - 120 - viewport.scrollLeft, 0, 100, 32);
+  tab.scrollIntoView = () => {
+    viewport.scrollLeft = width - 320;
+  };
+  const resize = async (next: number) => {
+    width = next;
+    const entry = { target: content, contentRect: new DOMRect(0, 0, width, 32) };
+    await act(async () =>
+      observers.get(content)!([entry as ResizeObserverEntry], {} as ResizeObserver),
+    );
+  };
+  await resize(400);
+  expect(viewport.scrollLeft).toBe(80);
+  await resize(620);
+  expect(tab.getBoundingClientRect().right).toBeLessThanOrEqual(300);
+  viewport.scrollLeft = 0;
+  await act(() => viewport.dispatchEvent(new Event("scroll")));
+  await resize(660);
+  expect(viewport.scrollLeft).toBe(0);
 });
 
 it("shows the folder of files that share a name, also in what closes them", async () => {

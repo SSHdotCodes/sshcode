@@ -32,6 +32,14 @@ const status = {
   logPath: "/home/me/.t3/userdata/logs/boot-service.log",
 } as const;
 
+it("only suggests installing a missing service if this build offers a download", () => {
+  const missing = { ...status, installed: false, current: false };
+  const output = formatServiceStatus(missing, "0.0.29", false);
+  assert.include(output, SERVER_DOWNLOADS_UNAVAILABLE);
+  assert.notInclude(output, "sshcode service install");
+  assert.include(formatServiceStatus(missing, "0.0.29", true), "sshcode service install");
+});
+
 it("reports the installed service version and host paths", () => {
   assert.equal(
     formatServiceStatus(status, "0.0.29"),

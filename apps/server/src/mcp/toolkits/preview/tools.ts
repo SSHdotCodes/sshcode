@@ -40,13 +40,19 @@ const dependencies = [
 /** What a browser action fails with, including the access gate's refusal. */
 const PreviewToolFailure = Schema.Union([PreviewAutomationError, OrchestratorMcpFailure]);
 
-const pageUrlFields = { url: Schema.optional(Schema.String) };
+const pageUrlFields = {
+  url: Schema.optional(Schema.String),
+  notice: Schema.optional(Schema.String),
+};
 
 // What an action changed on an observed tab (see BrowserObservations). Kept
 // loose here: its full shape would be advertised to every agent session.
 const PreviewActPageChange = Schema.Record(Schema.String, Schema.Unknown);
 
-const actFields = { page: Schema.optional(PreviewActPageChange) };
+const actFields = {
+  page: Schema.optional(PreviewActPageChange),
+  notice: Schema.optional(Schema.String),
+};
 
 const PreviewActResult = Schema.Struct(actFields).annotate({
   description: "The preview action completed successfully.",
@@ -219,7 +225,7 @@ const PreviewWaitForTool = readonlyBrowserTool(
     description:
       "Wait until tabId or your current tab matches every supplied locator, selector, text and URL check.",
     parameters: PreviewAutomationWaitForInput,
-    success: Schema.Struct({ ...pageUrlFields, notice: Schema.optional(Schema.String) }),
+    success: Schema.Struct(pageUrlFields),
     failure: PreviewToolFailure,
     dependencies,
   }).annotate(Tool.Title, "Wait for preview page condition"),

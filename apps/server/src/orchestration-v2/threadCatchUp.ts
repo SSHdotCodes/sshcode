@@ -10,9 +10,9 @@ import type * as SqlClient from "effect/sql/SqlClient";
 
 // SQLite substr counts Unicode code points. Read one extra to distinguish
 // a finished sentence from a clipped one, including when it ends with emoji.
-function excerpt(row: { at: string; text: string }) {
-  const points = Array.from(row.text);
-  return points.length > 320 ? { at: row.at, text: points.slice(0, 319).join("") + "…" } : row;
+function excerpt({ at, text }: { at: string; text: string }) {
+  const points = Array.from(text);
+  return { at, text: points.length > 320 ? points.slice(0, 319).join("") + "…" : text };
 }
 
 // The current window of a large thread can start in the middle of a single
@@ -42,11 +42,20 @@ export function readThreadCatchUp(sql: SqlClient.SqlClient, input: ThreadCatchUp
       WHERE m.thread_id = ${threadId} AND m.role = 'assistant' AND m.streaming = 0
         AND m.created_at > ${since} AND m.created_at <= ${through}
         AND m.updated_at <= ${through}`;
-        const [count] = yield* sql<{ replies: number }>`SELECT COUNT(*) AS replies ${messages}`;
-        const updates = yield* sql<{ at: string; text: string }>`
-      SELECT m.created_at AS at, substr(json_extract(m.payload_json, '$.text'), 1, 321) AS text
-      ${messages}
+        const visible = sql`
+        AND (json_extract(m.payload_json, '$.text') <> ''
+          OR json_array_length(m.payload_json, '$.attachments') > 0)`;
+        const updates = yield* sql<{ id: string; at: string; text: string }>`
+      SELECT m.message_id AS id, m.created_at AS at, substr(json_extract(m.payload_json, '$.text'), 1, 321) AS text
+      ${messages} ${visible}
       ORDER BY m.created_at DESC, m.message_id DESC LIMIT 5`;
+        // The excerpt scan already checked every newer body. Count only the
+        // remaining range of the same index, including ties on creation time.
+        const last = updates[4];
+        const [older] = last
+          ? yield* sql<{ replies: number }>`SELECT COUNT(*) AS replies ${messages}
+          AND (m.created_at, m.message_id) < (${last.at}, ${last.id}) ${visible}`
+          : [];
         const [current] = input.currentRunId
           ? yield* sql<{ at: string; text: string }>`
       SELECT m.updated_at AS at, substr(json_extract(m.payload_json, '$.text'), 1, 321) AS text
@@ -69,7 +78,7 @@ export function readThreadCatchUp(sql: SqlClient.SqlClient, input: ThreadCatchUp
       WHERE thread_id = ${threadId} AND requested_at > ${since} AND requested_at <= ${through}
         AND json_extract(payload_json, '$.startedAt') <= ${through}`;
         return {
-          replies: count?.replies ?? 0,
+          replies: updates.length + (older?.replies ?? 0),
           agentsCompleted: agents?.completed ?? 0,
           agentsFailed: agents?.failed ?? 0,
           restarts: runs?.restarts ?? 0,

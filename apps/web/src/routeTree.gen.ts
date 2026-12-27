@@ -30,6 +30,7 @@ import { Route as SettingsModelRankingsRouteImport } from './routes/settings.mod
 import { Route as SettingsKeybindingsRouteImport } from './routes/settings.keybindings'
 import { Route as SettingsIntegrationsRouteImport } from './routes/settings.integrations'
 import { Route as SettingsGeneralRouteImport } from './routes/settings.general'
+import { Route as SettingsFunRouteImport } from './routes/settings.fun'
 import { Route as SettingsDiagnosticsRouteImport } from './routes/settings.diagnostics'
 import { Route as SettingsConnectionsRouteImport } from './routes/settings.connections'
 import { Route as SettingsComputerUseRouteImport } from './routes/settings.computer-use'
@@ -157,6 +158,11 @@ const SettingsIntegrationsRoute = SettingsIntegrationsRouteImport.update({
 const SettingsGeneralRoute = SettingsGeneralRouteImport.update({
   id: '/general',
   path: '/general',
+  getParentRoute: () => SettingsRoute,
+} as any)
+const SettingsFunRoute = SettingsFunRouteImport.update({
+  id: '/fun',
+  path: '/fun',
   getParentRoute: () => SettingsRoute,
 } as any)
 const SettingsDiagnosticsRoute = SettingsDiagnosticsRouteImport.update({
@@ -304,6 +310,7 @@ export interface FileRoutesByFullPath {
   '/settings/computer-use': typeof SettingsComputerUseRoute
   '/settings/connections': typeof SettingsConnectionsRoute
   '/settings/diagnostics': typeof SettingsDiagnosticsRoute
+  '/settings/fun': typeof SettingsFunRoute
   '/settings/general': typeof SettingsGeneralRoute
   '/settings/integrations': typeof SettingsIntegrationsRoute
   '/settings/keybindings': typeof SettingsKeybindingsRoute
@@ -348,6 +355,7 @@ export interface FileRoutesByTo {
   '/settings/computer-use': typeof SettingsComputerUseRoute
   '/settings/connections': typeof SettingsConnectionsRoute
   '/settings/diagnostics': typeof SettingsDiagnosticsRoute
+  '/settings/fun': typeof SettingsFunRoute
   '/settings/general': typeof SettingsGeneralRoute
   '/settings/integrations': typeof SettingsIntegrationsRoute
   '/settings/keybindings': typeof SettingsKeybindingsRoute
@@ -395,6 +403,7 @@ export interface FileRoutesById {
   '/settings/computer-use': typeof SettingsComputerUseRoute
   '/settings/connections': typeof SettingsConnectionsRoute
   '/settings/diagnostics': typeof SettingsDiagnosticsRoute
+  '/settings/fun': typeof SettingsFunRoute
   '/settings/general': typeof SettingsGeneralRoute
   '/settings/integrations': typeof SettingsIntegrationsRoute
   '/settings/keybindings': typeof SettingsKeybindingsRoute
@@ -443,6 +452,7 @@ export interface FileRouteTypes {
     | '/settings/computer-use'
     | '/settings/connections'
     | '/settings/diagnostics'
+    | '/settings/fun'
     | '/settings/general'
     | '/settings/integrations'
     | '/settings/keybindings'
@@ -487,6 +497,7 @@ export interface FileRouteTypes {
     | '/settings/computer-use'
     | '/settings/connections'
     | '/settings/diagnostics'
+    | '/settings/fun'
     | '/settings/general'
     | '/settings/integrations'
     | '/settings/keybindings'
@@ -533,6 +544,7 @@ export interface FileRouteTypes {
     | '/settings/computer-use'
     | '/settings/connections'
     | '/settings/diagnostics'
+    | '/settings/fun'
     | '/settings/general'
     | '/settings/integrations'
     | '/settings/keybindings'
@@ -715,6 +727,13 @@ declare module '@tanstack/react-router' {
       path: '/general'
       fullPath: '/settings/general'
       preLoaderRoute: typeof SettingsGeneralRouteImport
+      parentRoute: typeof SettingsRoute
+    }
+    '/settings/fun': {
+      id: '/settings/fun'
+      path: '/fun'
+      fullPath: '/settings/fun'
+      preLoaderRoute: typeof SettingsFunRouteImport
       parentRoute: typeof SettingsRoute
     }
     '/settings/diagnostics': {
@@ -931,6 +950,7 @@ interface SettingsRouteChildren {
   SettingsComputerUseRoute: typeof SettingsComputerUseRoute
   SettingsConnectionsRoute: typeof SettingsConnectionsRoute
   SettingsDiagnosticsRoute: typeof SettingsDiagnosticsRoute
+  SettingsFunRoute: typeof SettingsFunRoute
   SettingsGeneralRoute: typeof SettingsGeneralRoute
   SettingsIntegrationsRoute: typeof SettingsIntegrationsRoute
   SettingsKeybindingsRoute: typeof SettingsKeybindingsRoute
@@ -955,6 +975,7 @@ const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsComputerUseRoute: SettingsComputerUseRoute,
   SettingsConnectionsRoute: SettingsConnectionsRoute,
   SettingsDiagnosticsRoute: SettingsDiagnosticsRoute,
+  SettingsFunRoute: SettingsFunRoute,
   SettingsGeneralRoute: SettingsGeneralRoute,
   SettingsIntegrationsRoute: SettingsIntegrationsRoute,
   SettingsKeybindingsRoute: SettingsKeybindingsRoute,

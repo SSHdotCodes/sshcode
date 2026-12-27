@@ -1,5 +1,6 @@
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { AuthFilesystemReadScope, EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import {
   applyTerminalAttachStreamEvent,
   combineTerminalSessionState,
@@ -8,11 +9,19 @@ import {
   type TerminalSessionState,
 } from "@t3tools/client-runtime/state/terminal";
 import { AsyncResult } from "effect/reactivity";
+import * as Cause from "effect/Cause";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 const state = vi.hoisted(() => ({
   createSurface: vi.fn(),
+  openEditor: vi.fn(),
+  canRead: true,
+  notice: vi.fn(),
+  menu: vi.fn(),
+  download: vi.fn(),
+  add: vi.fn(),
+  allowed: true,
   resize: vi.fn(),
   write: vi.fn(),
   close: vi.fn(),
@@ -20,14 +29,28 @@ const state = vi.hoisted(() => ({
   session: null as unknown,
 }));
 
-vi.mock("@effect/atom-react", () => ({ useAtomValue: () => null }));
+vi.mock("../env", async (original) => ({ ...(await original<object>()), isElectron: true }));
+vi.mock("~/components/ui/toast", () => ({
+  toastManager: { add: state.notice },
+  stackedThreadToast: (options: unknown) => options,
+}));
+vi.mock("@effect/atom-react", () => ({
+  useAtomValue: () => ({
+    saveFiles: true,
+    environment: { capabilities: { fileAttachments: { maxUploadBytes: 8192 } } },
+  }),
+}));
 vi.mock("../hooks/useSettings", () => ({
   getClientSettings: () => DEFAULT_CLIENT_SETTINGS,
   useClientSettings: (select: (settings: typeof DEFAULT_CLIENT_SETTINGS) => unknown) =>
     select(DEFAULT_CLIENT_SETTINGS),
 }));
-vi.mock("../editorPreferences", () => ({ useOpenInPreferredEditor: () => vi.fn() }));
-vi.mock("../localApi", () => ({ readLocalApi: () => null }));
+vi.mock("../editorPreferences", async (original) => ({
+  ...(await original<object>()),
+  useOpenInPreferredEditor: () => state.openEditor,
+}));
+vi.mock("../localApi", () => ({ readLocalApi: () => ({ contextMenu: { show: state.menu } }) }));
+vi.mock("../lib/environmentDownload", () => ({ downloadBlob: state.download }));
 vi.mock("../state/server", () => ({ serverEnvironment: { configValueAtom: () => "config" } }));
 vi.mock("../state/preview", () => ({ previewEnvironment: { open: "open" } }));
 vi.mock("../state/terminal", () => ({ terminalEnvironment: { resize: "resize", write: "write" } }));
@@ -43,7 +66,8 @@ vi.mock("~/terminal/ghostty/surface", () => ({
   GhosttyTerminalSurface: { create: state.createSurface },
 }));
 vi.mock("../state/session", () => ({
-  readEnvironmentScope: () => true,
+  readEnvironmentScope: (_id: EnvironmentId, scope: string) =>
+    state.allowed && (scope !== AuthFilesystemReadScope || state.canRead),
   useEnvironmentScope: () => true,
 }));
 vi.mock("~/lib/selectionActions", () => ({
@@ -52,6 +76,8 @@ vi.mock("~/lib/selectionActions", () => ({
 }));
 
 import { TerminalViewport } from "./ThreadTerminalDrawer";
+import { PreferredEditorUnavailableError, RemoteEditorOpenError } from "../editorPreferences";
+import { selectThreadRightPanelState, useRightPanelStore } from "../rightPanelStore";
 
 const threadRef = {
   environmentId: EnvironmentId.make("computer"),
@@ -71,13 +97,15 @@ const show = async (session: TerminalSessionState, target = threadRef) => {
       terminalId="term-1"
       terminalLabel="Terminal 1"
       cwd="/repo"
+      workspaceRoot="/repo"
       onSessionExited={state.close}
+      onAddTerminalContext={state.add}
       focusRequestId={0}
       autoFocus={false}
       visible={true}
       resizeEpoch={0}
       drawerHeight={200}
-      keybindings={[]}
+      keybindings={DEFAULT_RESOLVED_KEYBINDINGS}
     />
   );
   await act(async () => {
@@ -92,6 +120,14 @@ const show = async (session: TerminalSessionState, target = threadRef) => {
 
 beforeEach(() => {
   shown = "";
+  state.allowed = true;
+  state.openEditor.mockReset().mockResolvedValue(AsyncResult.success("vscode"));
+  state.canRead = true;
+  state.notice.mockReset();
+  useRightPanelStore.setState({ byThreadKey: {} });
+  state.add.mockReset();
+  state.menu.mockReset();
+  state.download.mockReset();
   delayFirstFit = false;
   state.resize.mockReset();
   state.close.mockReset();
@@ -109,6 +145,10 @@ beforeEach(() => {
         shown = data;
       },
       clearSelection: () => {},
+      focus: () => {},
+      hasSelection: () => false,
+      getLineAt: () => ({ text: shown, range: { start: { y: 6 }, end: { y: 7 } } }),
+      historyText: () => shown,
       setVisible: () => {},
       setTheme: () => {},
       fit: () => {},
@@ -170,6 +210,40 @@ it("says why a terminal could not be opened, however late the answer comes", asy
   expect(shown).toContain("This folder is not there: /repo");
 });
 
+it.each([
+  { platform: "MacIntel", key: "2", metaKey: true, app: true },
+  {
+    platform: "MacIntel",
+    key: "]",
+    code: "BracketRight",
+    metaKey: true,
+    shiftKey: true,
+    app: true,
+  },
+  { platform: "MacIntel", key: "o", metaKey: true, app: true },
+  { platform: "Linux", key: "]", code: "BracketRight", ctrlKey: true, shiftKey: true, app: true },
+  // What a shell reads itself, and a chord the app does not use, stay in the terminal.
+  { platform: "Linux", key: "o", ctrlKey: true, app: false },
+  { platform: "MacIntel", key: "o", ctrlKey: true, app: false },
+  { platform: "MacIntel", key: "9", metaKey: true, altKey: true, app: false },
+])("gives $key ($platform) to the app: $app", async ({ platform, app, ...keys }) => {
+  vi.stubGlobal("navigator", { platform });
+  await show(EMPTY_TERMINAL_SESSION_STATE);
+  const { beforeKey } = state.createSurface.mock.calls[0]![1];
+  const event = {
+    type: "keydown",
+    code: "",
+    metaKey: false,
+    ctrlKey: false,
+    shiftKey: false,
+    altKey: false,
+    preventDefault: () => {},
+    stopPropagation: () => {},
+    ...keys,
+  };
+  expect(beforeKey(event)).toBe(!app);
+});
+
 const running = (outputs: ReadonlyArray<string>) =>
   combineTerminalSessionState(
     null,
@@ -185,6 +259,116 @@ const running = (outputs: ReadonlyArray<string>) =>
     ),
   );
 const sizes = () => state.resize.mock.calls.map(([input]) => [input.cols, input.rows]);
+
+it.each([
+  new PreferredEditorUnavailableError({
+    environmentId: threadRef.environmentId,
+    targetPath: "/repo/src/build.ts:12:4",
+    availableEditorIds: [],
+  }),
+  new RemoteEditorOpenError({ targetPath: "/repo/src/build.ts:12:4", reachable: false }),
+])("opens the linked line in Files without disturbing the shell on $_tag", async (error) => {
+  await show(running(["src/build.ts:12:4 error\r\n$ "]));
+  const activate = () =>
+    act(async () => {
+      state.createSurface.mock.calls[0]![1].onLinkActivate("src/build.ts:12:4", {});
+    });
+  const panel = () =>
+    selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, threadRef);
+  await activate();
+  expect(state.openEditor).toHaveBeenCalledWith(error.targetPath);
+  expect(panel().isOpen).toBe(false);
+  state.openEditor.mockResolvedValue(AsyncResult.failure(Cause.fail(error)));
+  await activate();
+  expect(panel()).toMatchObject({
+    isOpen: true,
+    activeSurfaceId: "file:src/build.ts",
+    surfaces: expect.arrayContaining([expect.objectContaining({ revealLine: 12 })]),
+  });
+  expect(shown).toBe("src/build.ts:12:4 error\r\n$ ");
+});
+
+it("rechecks file access and leaves a newer panel choice alone after a failed editor launch", async () => {
+  await show(running(["main.ts:4\r\n$ "]));
+  const error = new RemoteEditorOpenError({ targetPath: "/repo/main.ts:4", reachable: false });
+  state.openEditor.mockResolvedValue(AsyncResult.failure(Cause.fail(error)));
+  const { onLinkActivate } = state.createSurface.mock.calls[0]![1];
+  const panel = () =>
+    selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, threadRef);
+  await act(async () => {
+    onLinkActivate("main.ts:4", {});
+    state.canRead = false;
+  });
+  expect(state.notice).toHaveBeenCalledOnce();
+  expect(panel().isOpen).toBe(false);
+  expect(shown).toBe("main.ts:4\r\n$ ");
+  state.canRead = true;
+  await act(async () => {
+    onLinkActivate("main.ts:4", {});
+    useRightPanelStore.getState().openFile(threadRef, "later.txt");
+  });
+  expect(panel().activeSurfaceId).toBe("file:later.txt");
+});
+
+it("offers the clicked error line and keeps it even if the terminal scrolls under the menu", async () => {
+  await show(running(["build failed"]));
+  const open = async () => {
+    await act(async () => {
+      state.createSurface.mock.calls[0]![1].onContextMenu({
+        preventDefault: () => {},
+        clientX: 30,
+        clientY: 40,
+      });
+    });
+  };
+  state.menu.mockImplementationOnce(async () => {
+    shown = "later output";
+    return "add-to-chat";
+  });
+  await open();
+  expect(state.menu.mock.calls[0]![0]).toEqual(
+    expect.arrayContaining([
+      { id: "add-to-chat", label: "Add line to chat", disabled: false },
+      { id: "copy", label: "Copy", disabled: true },
+    ]),
+  );
+  expect(state.add).toHaveBeenCalledWith({
+    terminalId: "term-1",
+    terminalLabel: "Terminal 1",
+    lineStart: 7,
+    lineEnd: 8,
+    text: "build failed",
+  });
+  shown = "   ";
+  state.menu.mockResolvedValueOnce("add-to-chat");
+  await open();
+  expect(state.add).toHaveBeenCalledTimes(1);
+});
+
+it("saves or attaches the same terminal history and checks the grant again after the menu", async () => {
+  await show(running(["first\n", "last"]));
+  const open = async (id: string, revoke = false) => {
+    state.menu.mockImplementationOnce(async () => {
+      if (revoke) state.allowed = false;
+      return id;
+    });
+    await act(async () => {
+      state.createSurface.mock.calls[0]![1].onContextMenu({
+        preventDefault: () => {},
+        clientX: 0,
+        clientY: 0,
+      });
+    });
+  };
+  await open("save-history");
+  const [file, name] = state.download.mock.calls[0]!;
+  expect(name).toMatch(/\.txt$/);
+  expect(await file.text()).toBe("first\nlast");
+  await open("attach-history");
+  expect(await state.add.mock.calls[0]![0].text()).toBe("first\nlast");
+  await open("save-history", true);
+  expect(state.download).toHaveBeenCalledTimes(1);
+});
 
 it("asks a full-screen program for its whole picture when only the end of it is kept", async () => {
   vi.useFakeTimers();

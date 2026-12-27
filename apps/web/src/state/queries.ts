@@ -26,7 +26,7 @@ import { isOneEditApart } from "@t3tools/shared/threadSearch";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { useFilesystemReadAccess } from "./filesystem";
@@ -73,19 +73,59 @@ const threadSearchResultsAtom = createVisibleThreadSearchResultsAtomFamily({
   labelPrefix: "web:thread-search",
 });
 
-export function useDebouncedValue<A>(value: A, delayMs: number): A {
+/**
+ * The value once it has rested for `delayMs`. With `leading`, a change after a rest counts at
+ * once: a letter typed at a normal pace is searched right away, and only a burst waits for its end.
+ */
+export function useDebouncedValue<A>(value: A, delayMs: number, leading = false): A {
   const [debounced, setDebounced] = useState(value);
+  const changedAtRef = useRef(Infinity);
 
   useEffect(() => {
+    const now = performance.now();
+    const rested = now - changedAtRef.current > delayMs;
+    changedAtRef.current = now;
+    if (leading && rested) {
+      setDebounced(value);
+      return;
+    }
     const timer = window.setTimeout(() => {
       setDebounced(value);
     }, delayMs);
     return () => {
       window.clearTimeout(timer);
     };
-  }, [delayMs, value]);
+  }, [delayMs, leading, value]);
 
   return debounced;
+}
+
+/**
+ * Sends the search for a letter typed after a pause with the key press itself. The list that
+ * shows the answer only asks once it has been redrawn for the letter, some frames later, and
+ * then joins this search. Takes the text as typed, where the list follows a deferred one.
+ */
+export function useThreadSearchAhead(
+  environmentIds: ReadonlyArray<EnvironmentId>,
+  query: string,
+): void {
+  const typed = query.trim();
+  const searchKey = useMemo(
+    () =>
+      environmentIds.length > 0 && typed.length >= 2
+        ? makeThreadSearchKey(environmentIds, typed)
+        : null,
+    [environmentIds, typed],
+  );
+  const typedAtRef = useRef(Infinity);
+  useEffect(() => {
+    const now = performance.now();
+    const rested = now - typedAtRef.current > THREAD_SEARCH_DEBOUNCE_MS;
+    typedAtRef.current = now;
+    // Released by the next letter, as the list lets go of a search that is no longer wanted.
+    if (rested && searchKey !== null)
+      return appAtomRegistry.mount(threadSearchResultsAtom(searchKey));
+  }, [searchKey, typed]);
 }
 
 export function useThreadSearch(
@@ -99,8 +139,9 @@ export function useThreadSearch(
   readonly isPending: boolean;
   readonly pagination: ThreadSearchResultsState["pagination"];
 } {
+  useThreadSearchAhead(environmentIds, query);
   const normalizedQuery = query.trim();
-  const debouncedQuery = useDebouncedValue(normalizedQuery, THREAD_SEARCH_DEBOUNCE_MS);
+  const debouncedQuery = useDebouncedValue(normalizedQuery, THREAD_SEARCH_DEBOUNCE_MS, true);
   const canSearch = environmentIds.length > 0 && normalizedQuery.length >= 2;
   const settledQuery = canSearch && normalizedQuery === debouncedQuery ? debouncedQuery : null;
   const searchKey = useMemo(
@@ -145,6 +186,15 @@ export function useThreadSearch(
   };
 }
 
+function branchPageValues<Failure>(
+  pages: ReadonlyArray<AsyncResult.AsyncResult<VcsListRefsResult, Failure>>,
+): VcsListRefsResult[] {
+  return pages.flatMap((page) => {
+    const value = Option.getOrNull(AsyncResult.value(page));
+    return value === null ? [] : [value];
+  });
+}
+
 export function usePaginatedBranches(target: VcsRefTarget) {
   const query = target.query?.trim() ?? "";
   const targetKey =
@@ -184,10 +234,7 @@ export function usePaginatedBranches(target: VcsRefTarget) {
     [pageAtoms, targetKey],
   );
   const results = useAtomValue(pagesAtom);
-  const values = results.flatMap((result) => {
-    const value = Option.getOrNull(AsyncResult.value(result));
-    return value === null ? [] : [value];
-  });
+  const values = branchPageValues(results);
   const refs = new Map<string, VcsRef>();
   for (const value of values) {
     for (const ref of value.refs) {
@@ -206,6 +253,27 @@ export function usePaginatedBranches(target: VcsRefTarget) {
           nextCursor: last.nextCursor,
           totalCount: Math.max(...values.map((value) => value.totalCount)),
         };
+  const isPending = results.some((result) => result.waiting);
+  const shown = useShownAnswer(
+    { data: data === null ? null : results, isPending },
+    [target.environmentId, target.cwd],
+    query,
+  );
+  // While the next answer is still to come, the branches of the last one that match it as well.
+  const keptPages = data === null && shown !== null ? shown.data : null;
+  const keptRefs = useMemo(() => {
+    if (keptPages === null) return EMPTY_REFS;
+    const wanted = query.toLowerCase();
+    const deduped = new Map<string, VcsRef>();
+    for (const value of branchPageValues(keptPages)) {
+      for (const ref of value.refs) {
+        if (ref.name.toLowerCase().includes(wanted)) {
+          deduped.set(ref.name, ref);
+        }
+      }
+    }
+    return [...deduped.values()];
+  }, [keptPages, query]);
   const failed = results.find((result) => result._tag === "Failure");
   const isFetchingNextPage = isPaginatedBranchesNextPagePending(results);
   const error =
@@ -240,9 +308,9 @@ export function usePaginatedBranches(target: VcsRefTarget) {
 
   return {
     data,
-    refs: data?.refs ?? EMPTY_REFS,
+    refs: data?.refs ?? keptRefs,
     error,
-    isPending: results.some((result) => result.waiting),
+    isPending,
     isFetchingNextPage,
     refresh,
     loadNext,
@@ -267,6 +335,28 @@ export function areProjectPathSearchTargetsEqual(
   );
 }
 
+/**
+ * What a search shows: its own answer, or while that is still to come the last one from the same
+ * source, so a list does not go empty at every letter. `query` names the one the answer belongs to.
+ */
+function useShownAnswer<Data, Query>(
+  result: { readonly data: Data | null; readonly isPending: boolean },
+  source: ReadonlyArray<unknown>,
+  query: Query,
+): { readonly data: Data; readonly query: Query } | null {
+  const sourceKey = JSON.stringify(source);
+  const [last, setLast] = useState<{
+    readonly sourceKey: string;
+    readonly data: Data;
+    readonly query: Query;
+  } | null>(null);
+  if (result.data !== null) {
+    if (last?.data !== result.data) setLast({ sourceKey, data: result.data, query });
+    return { data: result.data, query };
+  }
+  return result.isPending && last?.sourceKey === sourceKey ? last : null;
+}
+
 export function useProjectPathSearch(
   target: ProjectPathSearchTarget,
   limit: number,
@@ -283,7 +373,11 @@ export function useProjectPathSearch(
     }),
     [target.cwd, target.environmentId, target.imageOnly, target.kind, target.query],
   );
-  const debouncedTarget = useDebouncedValue(normalizedTarget, PROJECT_PATH_SEARCH_DEBOUNCE_MS);
+  const debouncedTarget = useDebouncedValue(
+    normalizedTarget,
+    PROJECT_PATH_SEARCH_DEBOUNCE_MS,
+    true,
+  );
   const fileAccess = useFilesystemReadAccess(debouncedTarget.environmentId);
   const { canReadFiles } = fileAccess;
   const searchTarget =
@@ -306,9 +400,21 @@ export function useProjectPathSearch(
     canReadFiles && searchTarget !== null ? projectEnvironment.searchEntries(searchTarget) : null,
   );
   const hasTarget = searchTarget !== null;
+  const shown = useShownAnswer(
+    result,
+    [
+      debouncedTarget.environmentId,
+      debouncedTarget.cwd,
+      debouncedTarget.kind,
+      debouncedTarget.imageOnly === true,
+    ],
+    debouncedTarget,
+  );
+  // Names the query the shown files answer, so nobody picks one of them for the new query.
+  const shownTarget = shown?.query ?? debouncedTarget;
 
   return {
-    entries: result.data?.entries ?? EMPTY_PROJECT_ENTRIES,
+    entries: shown?.data.entries ?? EMPTY_PROJECT_ENTRIES,
     error:
       !hasTarget || fileAccess.isPending
         ? null
@@ -318,11 +424,11 @@ export function useProjectPathSearch(
     isPending:
       !areProjectPathSearchTargetsEqual(normalizedTarget, debouncedTarget) ||
       (hasTarget && (fileAccess.isPending || result.isPending)),
-    searchedTarget: debouncedTarget,
-    searchedQuery: debouncedTarget.query ?? "",
+    searchedTarget: shownTarget,
+    searchedQuery: shownTarget.query ?? "",
     isSuccess:
       areProjectPathSearchTargetsEqual(normalizedTarget, debouncedTarget) && result.isSuccess,
-    truncated: result.data?.truncated ?? false,
+    truncated: shown?.data.truncated ?? false,
     refresh: result.refresh,
   };
 }
@@ -350,7 +456,12 @@ export function useProjectContentSearch(target: ProjectContentSearchTarget) {
   // decide whether the input is blank.
   const query = target.query;
   const hasQuery = query.trim().length > 0;
-  const debouncedQuery = useDebouncedValue(query, PROJECT_CONTENT_SEARCH_DEBOUNCE_MS);
+  // One or two letters match nearly every line, so those searches still wait for a pause.
+  const debouncedQuery = useDebouncedValue(
+    query,
+    PROJECT_CONTENT_SEARCH_DEBOUNCE_MS,
+    query.trim().length > 2,
+  );
   const result = useEnvironmentQuery(
     canReadFiles &&
       target.environmentId !== null &&
@@ -371,10 +482,16 @@ export function useProjectContentSearch(target: ProjectContentSearchTarget) {
       : null,
   );
 
+  const shown = useShownAnswer(
+    result,
+    [target.environmentId, target.cwd, target.caseSensitive, target.wholeWord, target.useRegex],
+    debouncedQuery,
+  );
+
   return {
     canReadFiles,
     isCheckingAccess,
-    matches: result.data?.matches ?? EMPTY_CONTENT_MATCHES,
+    matches: shown?.data.matches ?? EMPTY_CONTENT_MATCHES,
     error:
       !hasTarget || isCheckingAccess
         ? null
@@ -385,8 +502,8 @@ export function useProjectContentSearch(target: ProjectContentSearchTarget) {
       isCheckingAccess ||
       (canReadFiles && hasQuery && (query !== debouncedQuery || result.isPending)),
     hasQuery,
-    truncated: result.data?.truncated ?? false,
-    invalidRegex: target.useRegex && result.data?.regexFallbackError !== undefined,
+    truncated: shown?.data.truncated ?? false,
+    invalidRegex: target.useRegex && shown?.data.regexFallbackError !== undefined,
   };
 }
 

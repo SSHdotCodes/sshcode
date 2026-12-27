@@ -1,3 +1,4 @@
+import * as NodeEvents from "node:events";
 import * as NodeV8 from "node:v8";
 import * as NodeVM from "node:vm";
 import { it as effectIt } from "@effect/vitest";
@@ -942,8 +943,11 @@ describe("PreviewManager", () => {
           );
           expect(contents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
 
-          beforeInput({ preventDefault } as never, { ...input, key: "w" } as never);
+          beforeInput({ preventDefault } as never, { ...input, key: "k" } as never);
           expect(contents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+          // Cmd+W closes a popup, a window of its own. In a tab it must not close the app's.
+          beforeInput({ preventDefault } as never, { ...input, key: "w" } as never);
+          expect(contents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(browser === preview);
 
           // An injected paste in an unfocused guest cannot edit the active renderer.
           getFocusedWebContents.mockReturnValue(null);
@@ -952,6 +956,44 @@ describe("PreviewManager", () => {
           expect(preventDefault).not.toHaveBeenCalled();
         }
       }),
+    ),
+  );
+
+  effectIt.effect("hides and minimizes the app from a focused page, on a Mac only", () =>
+    Effect.forEach(["darwin", "linux"] as const, (platform) =>
+      withManager(
+        (manager) =>
+          Effect.gen(function* () {
+            const preview = makeFaviconWebContents();
+            const contents = preview.webContents as Electron.WebContents;
+            fromId.mockReturnValue(preview.webContents);
+            yield* manager.createTab("tab_window_keys");
+            yield* manager.registerWebview("tab_window_keys", 42);
+            const beforeInput = preview.listeners.get("before-input-event")!;
+            const press = (key: string, alt = false) => {
+              beforeInput(
+                { preventDefault: vi.fn() } as never,
+                {
+                  type: "keyDown",
+                  key,
+                  code: key === "m" ? "KeyM" : "KeyH",
+                  meta: true,
+                  control: false,
+                  shift: false,
+                  alt,
+                } as never,
+              );
+              return vi.mocked(contents.setIgnoreMenuShortcuts).mock.lastCall?.[0] === false;
+            };
+            const mac = platform === "darwin";
+            getFocusedWebContents.mockReturnValue(preview.webContents as never);
+            // Option makes the H of Hide Others another character.
+            expect([press("h"), press("˙", true), press("m")]).toEqual([mac, mac, mac]);
+            getFocusedWebContents.mockReturnValue(null);
+            expect([press("h"), press("m")]).toEqual([false, false]);
+          }),
+        platform,
+      ),
     ),
   );
 
@@ -1108,6 +1150,26 @@ describe("PreviewManager", () => {
 
         expect(preview.loadURL).not.toHaveBeenCalled();
         expect(states.at(-1)?.navStatus).toMatchObject({ kind: "Success" });
+      }),
+    ),
+  );
+
+  effectIt.effect("Stop never reloads the guest, even if the page just finished", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const preview = makeFaviconWebContents();
+        const stop = vi.fn();
+        fromId.mockReturnValue(Object.assign(preview.webContents, { stop }));
+        yield* manager.createTab("tab_stop");
+        yield* manager.registerWebview("tab_stop", 42);
+        preview.setLoading(true);
+        yield* manager.stopLoading("tab_stop");
+        expect(stop).toHaveBeenCalledOnce();
+        preview.setLoading(false);
+        yield* manager.stopLoading("tab_stop");
+        expect(preview.reload).not.toHaveBeenCalled();
+        yield* manager.refresh("tab_stop");
+        expect(preview.reload).toHaveBeenCalledOnce();
       }),
     ),
   );
@@ -2138,6 +2200,26 @@ describe("PreviewManager", () => {
     ),
   );
 
+  effectIt.effect("stops Electron passing a guest's console messages on to the app page", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const guest = makeAttachingGuest(51);
+        // Electron adds its own forwarder before it announces the guest.
+        const events = new NodeEvents.EventEmitter();
+        const toAppPage = vi.fn();
+        events.on("console-message", toAppPage);
+        events.on("did-finish-load", toAppPage);
+        Object.assign(guest.wc, { removeAllListeners: events.removeAllListeners.bind(events) });
+        yield* manager.prepareWebview(guest.wc);
+
+        events.emit("console-message", { message: "Maximum update depth exceeded" });
+        expect(toAppPage).not.toHaveBeenCalled();
+        events.emit("did-finish-load");
+        expect(toAppPage).toHaveBeenCalledTimes(1);
+      }),
+    ),
+  );
+
   effectIt.effect("reattaches a debugger that Chromium dropped on its own", () =>
     withManager((manager) =>
       Effect.gen(function* () {
@@ -2918,6 +3000,90 @@ describe("PreviewManager", () => {
         expect(secondWebContents.setBackgroundThrottling.mock.calls).toEqual([[false], [true]]);
       }),
     ),
+  );
+
+  effectIt.effect.each([
+    { name: "a window nobody sees", before: "hidden", after: "hidden", told: ["unseen"] },
+    {
+      name: "a window that comes back",
+      before: "hidden",
+      after: "visible",
+      told: ["unseen", "seen"],
+    },
+    { name: "a window in view", before: "visible", after: "visible", told: ["seen"] },
+  ])("tells the page of $name what a capture does to its visibility", ({ before, after, told }) =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const calls: Array<string> = [];
+        const capturePage = vi.fn(async () => ({
+          toJPEG: () => Buffer.from("recording-frame"),
+          getSize: () => ({ width: 1280, height: 720 }),
+        }));
+        const host = makeTestHostWebContents();
+        const guest = makeTestPreviewWebContents(capturePage, 41, host);
+        fromId.mockImplementation((id) => (id === 41 ? guest : null));
+        const mainFrame = { visibilityState: before };
+        yield* manager.createTab("tab_capture_unseen");
+        yield* manager.registerWebview("tab_capture_unseen", 41);
+        yield* manager.setMainWindow({
+          isDestroyed: () => false,
+          once: vi.fn(),
+          webContents: {
+            mainFrame,
+            send: (_channel: string, unseen: boolean) => calls.push(unseen ? "unseen" : "seen"),
+            // As Electron 44 does it.
+            setBackgroundThrottling: (enabled: boolean) => {
+              calls.push(enabled ? "throttled" : "unthrottled");
+              mainFrame.visibilityState = enabled ? after : "visible";
+            },
+          },
+        } as never);
+        yield* manager.startRecording("tab_capture_unseen");
+        yield* manager.stopRecording("tab_capture_unseen");
+        expect(calls.filter((call) => call === "seen" || call === "unseen")).toEqual(told);
+        // Said before the page can turn visible, and taken back only once it is throttled again.
+        if (before === "hidden") expect(calls.slice(0, 2)).toEqual(["unseen", "unthrottled"]);
+        if (after === "visible") expect(calls.slice(-2)).toEqual(["throttled", "seen"]);
+      }),
+    ),
+  );
+
+  effectIt.effect(
+    "clears the unseen override if unthrottling keeps the page hidden or throws",
+    () =>
+      withManager((manager) =>
+        Effect.gen(function* () {
+          const calls: Array<string> = [];
+          const capturePage = vi.fn(async () => ({
+            toJPEG: () => Buffer.from("recording-frame"),
+            getSize: () => ({ width: 1280, height: 720 }),
+          }));
+          const host = makeTestHostWebContents();
+          const guest = makeTestPreviewWebContents(capturePage, 41, host);
+          fromId.mockImplementation((id) => (id === 41 ? guest : null));
+          const mainFrame = { visibilityState: "hidden" };
+          yield* manager.createTab("tab_capture_unseen_stuck");
+          yield* manager.registerWebview("tab_capture_unseen_stuck", 41);
+          yield* manager.setMainWindow({
+            isDestroyed: () => false,
+            once: vi.fn(),
+            webContents: {
+              mainFrame,
+              send: (_channel: string, unseen: boolean) => calls.push(unseen ? "unseen" : "seen"),
+              setBackgroundThrottling: (enabled: boolean) => {
+                calls.push(enabled ? "throttled" : "unthrottled");
+                // Visibility stayed hidden: Chromium will not emit a later hidden event.
+              },
+            },
+          } as never);
+          yield* manager.startRecording("tab_capture_unseen_stuck");
+          yield* manager.stopRecording("tab_capture_unseen_stuck");
+          expect(calls.filter((call) => call === "seen" || call === "unseen")).toEqual([
+            "unseen",
+            "seen",
+          ]);
+        }),
+      ),
   );
 
   effectIt.effect("a capture Chromium never finishes does not hold the tab", () =>

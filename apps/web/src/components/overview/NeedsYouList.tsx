@@ -29,6 +29,7 @@ import {
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
 import {
+  AuthOrchestrationOperateScope,
   CommandId,
   ThreadId,
   type AssetResource,
@@ -53,14 +54,15 @@ import { deriveProviderInstanceEntries, type ProviderInstanceEntry } from "../..
 import { useEnvironmentShellLoaded, useServerConfigs, useThreadShells } from "../../state/entities";
 import { useConnectedEnvironmentIds, useEnvironment } from "../../state/environments";
 import { useEnvironmentQuery } from "../../state/query";
+import { useEnvironmentScope } from "../../state/session";
 import { serverEnvironment } from "../../state/server";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { runScheduleOnce, sendOnce, sentMessageIds } from "../../state/sendOnce";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { ExpandedImageDialog } from "../chat/ExpandedImageDialog";
+import { notifyClosedAnswer } from "../chat/closedAnswerNotice";
 import { expandedImageKey, type ExpandedImagePreview } from "../chat/ExpandedImagePreview";
-import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { heldRowOrder } from "../chat/useHeldRows";
 import {
   buildQuestionImagePreview,
@@ -390,6 +392,10 @@ export function NeedsYouList(props: {
       });
     }
     if (result === null) return;
+    if ((action.type === "answer" || action.type === "approval") && notifyClosedAnswer(result)) {
+      setResolved((current) => new Set(current).add(row.key));
+      return;
+    }
     const failure = actionFailure(result, "That didn't go through. Try again.");
     setErrors((current) => {
       const next = new Map(current);
@@ -407,13 +413,14 @@ export function NeedsYouList(props: {
   const [showEarlier, setShowEarlier] = useState(props.initiallyShowEarlier ?? false);
   const shown = useMemo(() => withoutRepeatedRequests(rows), [rows]);
   const { current, earlier } = overviewAttention(shown, now);
+  const requestCount = current.length + (props.checks?.length ?? 0);
   const olderCount = earlier.length + props.stuckRows.length;
   const list = useRef<HTMLElement>(null);
   const sections = [
     {
       key: "needs",
       label: "Needs you",
-      count: hidden ? 0 : current.length + (props.checks?.length ?? 0),
+      count: hidden ? 0 : requestCount,
     },
     { key: "working", label: "In progress", count: props.workingCount ?? 0 },
     { key: "finished", label: "Finished", count: props.finishedCount ?? 0 },
@@ -483,13 +490,18 @@ export function NeedsYouList(props: {
           ))}
         </nav>
       ) : null}
-      {!hidden && (current.length || props.checks?.length) ? (
+      {hidden && sections.length === 0 && requestCount > 0 ? (
+        <p className="text-sm text-muted-foreground">
+          Screen recording privacy hides requests in Overview.
+        </p>
+      ) : null}
+      {!hidden && requestCount > 0 ? (
         <div className="flex flex-col gap-1">
           <h2
             id="needs-you-heading"
             tabIndex={-1}
             data-overview-jump="needs"
-            className="scroll-mt-14 text-sm font-medium"
+            className="scroll-mt-14 text-sm font-semibold text-warning-foreground"
           >
             Needs you
           </h2>
@@ -583,6 +595,10 @@ const NeedsYouRowView = memo(function NeedsYouRowView(props: {
   const lead = needsYouLeadTitle(row);
   const label = useEnvironment(row.environmentId)?.label;
   const machine = props.namesComputers ? label : undefined;
+  const canOperate = useEnvironmentScope(
+    row.kind === "failed" || row.kind === "restart-stopped" ? row.environmentId : null,
+    AuthOrchestrationOperateScope,
+  );
   const canChangeLink = useAtomValue(
     serverEnvironment.threadLinksCommand.permissionAtom(
       row.kind === "link-paused" ? row.environmentId : null,
@@ -603,20 +619,8 @@ const NeedsYouRowView = memo(function NeedsYouRowView(props: {
       )}
       onClick={opens ? openRow : undefined}
     >
-      <div className="flex min-w-0 items-baseline gap-2 text-sm [grid-area:title]">
-        <OverviewStateMark tone="act">
-          {entry ? (
-            <ProviderInstanceIcon
-              model={row.shell?.modelSelection.model}
-              driverKind={entry.driverKind}
-              displayName={entry.displayName}
-              accentColor={entry.accentColor}
-              acpRegistryAgentId={entry.acpRegistryAgentId}
-              acpRegistryIconUrl={entry.acpRegistryIconUrl}
-              iconClassName="size-3.5 opacity-70"
-            />
-          ) : null}
-        </OverviewStateMark>
+      <div className="flex min-w-0 items-center gap-2 text-sm [grid-area:title]">
+        <OverviewStateMark tone="act" entry={entry} modelSelection={row.shell?.modelSelection} />
         <span
           className={cn(
             "min-w-0 font-medium",
@@ -628,7 +632,11 @@ const NeedsYouRowView = memo(function NeedsYouRowView(props: {
         {lead ? (
           <span className="min-w-0 shrink truncate text-muted-foreground">{lead}</span>
         ) : null}
-        {machine ? <span className="shrink-0 text-xs text-muted-foreground">{machine}</span> : null}
+        {machine ? (
+          <span className="max-w-[32%] shrink-0 wrap-anywhere text-xs text-muted-foreground">
+            {machine}
+          </span>
+        ) : null}
       </div>
       {/* The chevron button's 5px inset is pulled into the row's padding so its glyph closes
           the line at the same edge as the bare chevrons of Recently finished. */}
@@ -662,7 +670,7 @@ const NeedsYouRowView = memo(function NeedsYouRowView(props: {
           pictures === null && "@lg/needs-you:self-center",
         )}
       >
-        <p className="line-clamp-2 text-sm break-words text-muted-foreground">
+        <p className="line-clamp-2 text-sm wrap-anywhere">
           {needsYouDetailText(row)}
           {row.resetsAt !== null ? ` · ${needsYouResetLabel(row.resetsAt, now)}` : null}
         </p>
@@ -689,7 +697,11 @@ const NeedsYouRowView = memo(function NeedsYouRowView(props: {
               row={row}
               action={action}
               primary={index === 0}
-              disabled={busy || (row.kind === "link-paused" && !canChangeLink)}
+              disabled={
+                busy ||
+                (row.kind === "link-paused" && !canChangeLink) ||
+                ((action.type === "retry" || action.type === "continue") && !canOperate)
+              }
               onAction={onAction}
             />
           ))}

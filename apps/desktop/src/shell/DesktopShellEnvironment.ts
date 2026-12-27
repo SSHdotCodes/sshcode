@@ -1,4 +1,8 @@
-import { listLoginShellCandidates } from "@t3tools/shared/shell";
+import {
+  listLoginShellCandidates,
+  LOGIN_SHELL_TIMEOUT_MS,
+  OWN_LOGIN_SHELL_TIMEOUT_MS,
+} from "@t3tools/shared/shell";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -98,7 +102,7 @@ const WINDOWS_PROFILE_ENV_NAMES = ["PATH", "FNM_DIR", "FNM_MULTISHELL_PATH"] as 
 const LOCALE_ENV_NAMES = ["LANG", "LC_ALL", "LC_CTYPE"] as const;
 const FALLBACK_LC_CTYPE = "en_US.UTF-8";
 const WINDOWS_SHELL_CANDIDATES = ["pwsh.exe", "powershell.exe"] as const;
-const LOGIN_SHELL_TIMEOUT = Duration.seconds(5);
+const LOGIN_SHELL_TIMEOUT = Duration.millis(LOGIN_SHELL_TIMEOUT_MS);
 const LAUNCHCTL_TIMEOUT = Duration.seconds(2);
 const PROCESS_TERMINATE_GRACE = Duration.seconds(1);
 
@@ -106,6 +110,15 @@ const trimNonEmpty = (value: string | null | undefined): Option.Option<string> =
   Option.fromNullishOr(value).pipe(
     Option.map((entry) => entry.trim()),
     Option.filter((entry) => entry.length > 0),
+  );
+
+// macOS crashes the app at start when the language in LANG or LC_ALL is longer than 11 bytes.
+// An "i-" or "x-" prefix counts as part of it.
+const usableMacLocale = (value: string | null | undefined): Option.Option<string> =>
+  trimNonEmpty(value).pipe(
+    Option.filter(
+      (locale) => Buffer.byteLength(/^(?:[ix][_-])?[^_.@-]*/iu.exec(locale)?.[0] ?? "") <= 11,
+    ),
   );
 
 const pathDelimiter = (platform: NodeJS.Platform) => (platform === "win32" ? ";" : ":");
@@ -333,6 +346,7 @@ const runCommandOutput = Effect.fn("desktop.shellEnvironment.runCommandOutput")(
 const readLoginShellEnvironment = (
   shell: string,
   names: ReadonlyArray<string>,
+  timeout: Duration.Duration,
 ): Effect.Effect<EnvironmentPatch, never, ChildProcessSpawner.ChildProcessSpawner> =>
   names.length === 0
     ? Effect.succeed({})
@@ -340,7 +354,7 @@ const readLoginShellEnvironment = (
         probe: "login-shell",
         command: shell,
         args: ["-ilc", capturePosixEnvironmentCommand(names)],
-        timeout: LOGIN_SHELL_TIMEOUT,
+        timeout,
         lastLine: endMarker(names.at(-1)!),
       }).pipe(Effect.map((output) => extractEnvironment(output, names)));
 
@@ -429,10 +443,15 @@ const installPosixEnvironment = Effect.fn("desktop.shellEnvironment.installPosix
     const fileSystem = yield* FileSystem.FileSystem;
     const shellEnvironment: EnvironmentPatch = {};
 
-    for (const shell of listLoginShellCandidates(config.platform, config.env.SHELL)) {
+    const shells = listLoginShellCandidates(config.platform, config.env.SHELL);
+    for (const [index, shell] of shells.entries()) {
       Object.assign(
         shellEnvironment,
-        yield* readLoginShellEnvironment(shell, LOGIN_SHELL_ENV_NAMES),
+        yield* readLoginShellEnvironment(
+          shell,
+          LOGIN_SHELL_ENV_NAMES,
+          index === 0 ? Duration.millis(OWN_LOGIN_SHELL_TIMEOUT_MS) : LOGIN_SHELL_TIMEOUT,
+        ),
       );
       if (shellEnvironment.PATH) break;
     }
@@ -500,7 +519,7 @@ const installPosixEnvironment = Effect.fn("desktop.shellEnvironment.installPosix
       LOCALE_ENV_NAMES.every((name) => Option.isNone(trimNonEmpty(config.env[name])))
     ) {
       for (const name of LOCALE_ENV_NAMES) {
-        const value = trimNonEmpty(shellEnvironment[name]);
+        const value = usableMacLocale(shellEnvironment[name]);
         if (Option.isSome(value)) {
           config.env[name] = value.value;
         }

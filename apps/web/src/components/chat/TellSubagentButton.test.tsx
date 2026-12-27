@@ -32,7 +32,7 @@ function Lists(props: { readonly live: readonly string[]; readonly finished: rea
           >[0]["child"]
         }
         title={id}
-        working
+        working={live.includes(id)}
         onOpenChange={onMessagingChange}
       />
     </li>
@@ -81,9 +81,11 @@ const names = (list: string) =>
 it("keeps the message being typed while its subagent finishes", async () => {
   await show(["one", "two"], []);
   await press("Message two");
+  expect(document.body.textContent).toContain("after this turn");
   await type("Also check the iPad");
   await show(["one"], ["two"]);
   expect(box()?.value).toBe("Also check the iPad");
+  expect(document.body.textContent).toContain("starts on this");
   expect(names("live")).toEqual(["Message one", "Message two"]);
 
   startTurn.mockResolvedValue({ _tag: "Success" });
@@ -121,9 +123,15 @@ it("a message sent again after a lost answer is the same message", async () => {
   await send();
   await send();
   expect(sent()[1]).toEqual(sent()[0]);
+  await press("Message one");
+  await show([], ["one"]);
+  await press("Message one");
+  expect(box()?.value).toBe("Also check the iPad");
+  await send();
+  expect(sent()[2]).toEqual(sent()[0]);
   // Typed anew it is another message, even with the same words.
   await type("");
   await type("Also check the iPad");
   await send();
-  expect(sent()[2]).not.toEqual(sent()[0]);
+  expect(sent()[3]).not.toEqual(sent()[0]);
 });

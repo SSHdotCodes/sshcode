@@ -4,7 +4,7 @@ import {
   proposedPlanTitle,
   stripDisplayedPlanMarkdown,
 } from "@t3tools/shared/proposedPlanText";
-import { memo, useCallback, useState, useId } from "react";
+import { memo, useCallback, useState, useId, useRef } from "react";
 import { useFindRevealRef } from "./markdownFindContext";
 import { usePersistentDisclosure } from "./usePersistentDisclosure";
 import {
@@ -13,6 +13,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   AuthFilesystemWriteScope,
+  ProjectWriteFileError,
   type EnvironmentId,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
@@ -38,10 +39,14 @@ import {
   DialogTitle,
 } from "../ui/dialog";
 import { stackedThreadToast, toastManager } from "../ui/toast";
+import { showAnchoredCopySuccessToast } from "../ui/anchoredCopyToast";
 import { projectEnvironment } from "~/state/projects";
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
+import * as Schema from "effect/Schema";
+
+const isWriteFileError = Schema.is(ProjectWriteFileError);
 
 export const ProposedPlanCard = memo(function ProposedPlanCard({
   planMarkdown,
@@ -70,12 +75,17 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
   const canWriteFiles = useEnvironmentScope(environmentId, AuthFilesystemWriteScope);
   const [isSaveDialogOpen, setIsSaveDialogOpen] = useState(false);
   const [savePath, setSavePath] = useState("");
+  /** The path at which another file was found: only a second press of the button replaces it. */
+  const [takenPath, setTakenPath] = useState<string | null>(null);
   const [isSavingToWorkspace, setIsSavingToWorkspace] = useState(false);
   const writeProjectFile = useAtomCommand(projectEnvironment.writeFile, {
     reportFailure: false,
   });
-  const { copyToClipboard, isCopied } = useCopyToClipboard({
+  const actionsRef = useRef<HTMLButtonElement>(null);
+  const savePathRef = useRef<HTMLInputElement>(null);
+  const { copyToClipboard } = useCopyToClipboard({
     target: "plan",
+    onCopy: () => showAnchoredCopySuccessToast(actionsRef),
     onError: (error) => {
       toastManager.add(
         stackedThreadToast({
@@ -101,6 +111,7 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
   const findRevealRef = useFindRevealRef(revealForFind);
   const downloadFilename = buildProposedPlanMarkdownFilename(planMarkdown);
   const saveContents = normalizePlanMarkdownForExport(planMarkdown);
+  const isPathTaken = takenPath !== null && takenPath === savePath.trim();
 
   const handleDownload = () => {
     downloadPlanAsTextFile(downloadFilename, saveContents);
@@ -123,6 +134,7 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
       return;
     }
     setSavePath((existing) => (existing.length > 0 ? existing : downloadFilename));
+    setTakenPath(null);
     setIsSaveDialogOpen(true);
   };
 
@@ -147,6 +159,7 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
           cwd: workspaceRoot,
           relativePath,
           contents: saveContents,
+          ...(takenPath === relativePath ? {} : { createOnly: true as const }),
         },
       });
       setIsSavingToWorkspace(false);
@@ -160,7 +173,12 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
         return;
       }
       if (!isAtomCommandInterrupted(result)) {
+        savePathRef.current?.focus();
         const error = squashAtomCommandFailure(result);
+        if (isWriteFileError(error) && error.failure === "file_changed") {
+          setTakenPath(relativePath);
+          return;
+        }
         toastManager.add(
           stackedThreadToast({
             type: "error",
@@ -188,14 +206,14 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
         </div>
         <Menu>
           <MenuTrigger
-            render={<Button aria-label="Plan actions" size="icon-xs" variant="outline" />}
+            render={
+              <Button ref={actionsRef} aria-label="Plan actions" size="icon-xs" variant="outline" />
+            }
           >
             <EllipsisIcon aria-hidden="true" className="size-4" />
           </MenuTrigger>
           <MenuPopup align="end">
-            <MenuItem onClick={handleCopyPlan}>
-              {isCopied ? "Copied!" : "Copy to clipboard"}
-            </MenuItem>
+            <MenuItem onClick={handleCopyPlan}>Copy to clipboard</MenuItem>
             <MenuItem onClick={handleDownload}>Download as markdown</MenuItem>
             <MenuItem
               onClick={openSaveDialog}
@@ -274,13 +292,31 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
               <span className="text-xs font-medium text-foreground">Workspace path</span>
               <Input
                 id={savePathInputId}
+                ref={savePathRef}
                 value={savePath}
                 onChange={(event) => setSavePath(event.target.value)}
+                onKeyDown={(event) => {
+                  if (
+                    event.key !== "Enter" ||
+                    event.nativeEvent.isComposing ||
+                    event.keyCode === 229
+                  )
+                    return;
+                  event.preventDefault();
+                  // Holding Return must never confirm a replacement.
+                  if (!event.repeat && !isSavingToWorkspace && !isPathTaken)
+                    handleSaveToWorkspace();
+                }}
                 placeholder={downloadFilename}
                 spellCheck={false}
-                disabled={isSavingToWorkspace}
+                readOnly={isSavingToWorkspace}
               />
             </label>
+            {isPathTaken ? (
+              <p role="alert" className="mt-2 text-xs text-warning-foreground">
+                There's already a file here. Replace its contents?
+              </p>
+            ) : null}
           </DialogPanel>
           <DialogFooter>
             <Button
@@ -296,7 +332,7 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
               onClick={() => void handleSaveToWorkspace()}
               disabled={!canWriteFiles || isSavingToWorkspace}
             >
-              {isSavingToWorkspace ? "Saving…" : "Save"}
+              {isSavingToWorkspace ? "Saving…" : isPathTaken ? "Replace" : "Save"}
             </Button>
           </DialogFooter>
         </DialogPopup>

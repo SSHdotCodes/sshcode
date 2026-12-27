@@ -367,6 +367,16 @@ describe("descriptor helpers", () => {
 });
 
 describe("applyClaudePromptEffortPrefix", () => {
+  it("keeps the original draft when adding effort, even if it already has the prefix", () => {
+    const draft = "    return 1\n";
+    const prefixed = "Ultrathink:\n" + draft;
+    const options = { preserveWhitespace: true };
+    expect(applyClaudePromptEffortPrefix(draft, "ultrathink", options)).toBe(prefixed);
+    expect(applyClaudePromptEffortPrefix(prefixed, "ultrathink", options)).toBe(prefixed);
+    expect(applyClaudePromptEffortPrefix(draft, null, options)).toBe(draft);
+    expect(applyClaudePromptEffortPrefix(draft, "ultrathink")).toBe("Ultrathink:\nreturn 1");
+  });
+
   it("keeps slash commands intact when ultrathink is selected", () => {
     expect(applyClaudePromptEffortPrefix("/compact", "ultrathink")).toBe("/compact");
     expect(applyClaudePromptEffortPrefix(" /compact keep recent errors ", "ultrathink")).toBe(

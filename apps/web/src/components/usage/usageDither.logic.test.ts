@@ -1,52 +1,57 @@
 import { describe, expect, it } from "vite-plus/test";
-import { AREA_BAND_ROWS, areaCells, areaLevel } from "./usageDither.logic";
+import { barLayout, blockLevel, blockRows } from "./usageDither.logic";
 
-describe("areaLevel", () => {
-  it("is solid along the edge, then thins toward the baseline without emptying", () => {
-    for (let depth = 0; depth < AREA_BAND_ROWS; depth++) expect(areaLevel(depth, 40)).toBe(1);
-    const levels = Array.from({ length: 38 }, (_, index) => areaLevel(index + AREA_BAND_ROWS, 40));
-    for (let index = 1; index < levels.length; index++) {
-      expect(levels[index]!).toBeLessThanOrEqual(levels[index - 1]!);
-    }
-    expect(levels[0]).toBeLessThan(1);
-    expect(levels.at(-1)!).toBeGreaterThan(0.05);
+describe("blockLevel", () => {
+  it("has a solid edge over a body that thins toward its foot without emptying", () => {
+    const levels = Array.from({ length: 30 }, (_, depth) => blockLevel(depth, 30));
+
+    expect(levels[0]).toBe(1);
+    for (let depth = 1; depth < levels.length; depth++)
+      expect(levels[depth]!).toBeLessThan(levels[depth - 1]!);
+    expect(levels.at(-1)!).toBeGreaterThan(0.3);
+    expect(blockLevel(0, 1)).toBe(1);
   });
 });
 
-describe("areaCells", () => {
-  // 1 column, 8 rows. Back area covers rows 2–7, front area rows 5–7.
-  const column = (rows: number[]) =>
-    Uint8Array.from({ length: 8 }, (_, row) => +rows.includes(row));
-  const back = column([2, 3, 4, 5, 6, 7]);
-  const front = column([5, 6, 7]);
+describe("barLayout", () => {
+  it("keeps every bar the same width, inside the plot and clear of the next", () => {
+    for (const periods of [1, 2, 7, 24, 30, 31, 90]) {
+      for (let width = 180; width <= 1900; width += 37) {
+        for (const ratio of [1, 2]) {
+          const { pitch, tiles, lefts } = barLayout(periods, width * ratio, 5 * ratio);
+          const at = `${periods} periods, ${width} wide, ${ratio}x`;
 
-  it("gives covered cells to the area in front, and keeps every area's top band", () => {
-    const [behind, ahead] = areaCells([back, front], 1, 8);
-    expect([...behind!.band]).toEqual([2]);
-    expect([...behind!.fill]).toEqual([3, 4]);
-    expect([...ahead!.band]).toEqual([5]);
-    expect([...ahead!.fill]).toEqual([6, 7]);
+          expect(lefts, at).toHaveLength(periods);
+          expect(lefts[0]!, at).toBeGreaterThanOrEqual(-1);
+          expect(lefts.at(-1)! + tiles * pitch, at).toBeLessThanOrEqual(width * ratio + 1);
+          for (let index = 1; index < periods; index++)
+            expect(lefts[index]! - lefts[index - 1]!, at).toBeGreaterThanOrEqual(tiles * pitch);
+        }
+      }
+    }
   });
 
-  it("measures each area's fade from its own top edge", () => {
-    const [behind] = areaCells([back], 1, 8);
-    expect([...behind!.fill]).toEqual([3, 4, 5, 6, 7]);
-    expect(behind!.fillLevel[0]).toBeCloseTo(areaLevel(1, 6));
-    expect(behind!.fillLevel[4]).toBeCloseTo(areaLevel(5, 6));
+  it("leaves a gap between days where there is room for one", () => {
+    const { pitch, tiles, lefts } = barLayout(7, 455, 5);
+
+    expect(tiles * pitch).toBe(45);
+    expect(lefts[1]! - lefts[0]!).toBe(65);
+  });
+});
+
+describe("blockRows", () => {
+  it("stacks each block on the one below, and the bar is as tall as its total", () => {
+    expect(blockRows([0.5, 0.25, 0.1], 40)).toEqual([
+      { from: 0, to: 20 },
+      { from: 20, to: 30 },
+      { from: 30, to: 34 },
+    ]);
+    const thirds = blockRows([1 / 3, 1 / 3, 1 / 3], 10);
+    expect(thirds.at(-1)!.to).toBe(10);
   });
 
-  it("keeps a steep edge connected down to the lower neighbour's top", () => {
-    // 2 columns, 10 rows: the left column starts at row 1, the right one at row 6.
-    const mask = new Uint8Array(20);
-    for (let row = 1; row < 10; row++) mask[row * 2] = 1;
-    for (let row = 6; row < 10; row++) mask[row * 2 + 1] = 1;
-    const [area] = areaCells([mask], 2, 10);
-    const leftBand = [...area!.band].filter((cell) => cell % 2 === 0).map((cell) => cell / 2);
-    expect(leftBand).toEqual([1, 2, 3, 4, 5]);
-  });
-
-  it("skips columns an area does not reach", () => {
-    const [empty] = areaCells([new Uint8Array(8)], 1, 8);
-    expect(empty!.fill.length + empty!.band.length).toBe(0);
+  it("draws nothing for a period without usage, at any height", () => {
+    for (let rows = 1; rows < 60; rows++)
+      expect(blockRows([0, 0], rows).every(({ from, to }) => from === 0 && to === 0)).toBe(true);
   });
 });

@@ -380,6 +380,19 @@ export function makeQwenBackgroundWork(input: {
       },
       normalizeSessionUpdate,
       normalizeToolCall: normalizeQwenToolCall,
+      // For a command that never starts, only the approval request carries the command line.
+      captureToolPermissionDetails: ({ toolCall }, tools) => {
+        const pending = tools.get(toolCall.toolCallId);
+        if (
+          toolCall.kind !== "execute" ||
+          pending?.kind !== "execute" ||
+          pending.status !== "pending" ||
+          pending.command !== undefined
+        )
+          return undefined;
+        const command = text(record(toolCall.rawInput)?.command);
+        return command === undefined ? undefined : { ...pending, command };
+      },
       extractSubagentUpdate: extractQwenSubagentUpdate,
       extractPlanReview: extractQwenPlanReview,
       compactionReport: qwenCompactionReport,

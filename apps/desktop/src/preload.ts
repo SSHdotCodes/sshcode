@@ -122,6 +122,21 @@ if (canExposeDesktopApi) {
     ...(clientPlatform === "darwin"
       ? {
           copyFile: {
+            prepareDrag: (name, bytes) => {
+              if (
+                typeof name !== "string" ||
+                name.length > 255 ||
+                !(bytes instanceof Uint8Array) ||
+                bytes.byteLength > DESKTOP_MEDIA_MAX_BYTES
+              )
+                return Promise.reject(new Error("Invalid file data."));
+              return ipcRenderer.invoke(IpcChannels.PREPARE_DESKTOP_MEDIA_CHANNEL, {
+                name,
+                bytes,
+                mimeType: "application/octet-stream",
+                dragOnly: true,
+              });
+            },
             original: (path) => ipcRenderer.invoke(IpcChannels.COPY_ORIGINAL_FILE_CHANNEL, path),
             start: () => ipcRenderer.invoke(IpcChannels.START_FILE_COPY_CHANNEL),
             write: (token, bytes) =>
@@ -373,6 +388,16 @@ if (canExposeDesktopApi) {
         };
       },
     },
+    onPageUnseen: (listener) => {
+      const wrappedListener = (_event: Electron.IpcRendererEvent, unseen: unknown) => {
+        if (typeof unseen === "boolean") listener(unseen);
+      };
+
+      ipcRenderer.on(IpcChannels.PAGE_UNSEEN_CHANNEL, wrappedListener);
+      return () => {
+        ipcRenderer.removeListener(IpcChannels.PAGE_UNSEEN_CHANNEL, wrappedListener);
+      };
+    },
     getWindowFullscreenState: () =>
       ipcRenderer.sendSync(IpcChannels.GET_WINDOW_FULLSCREEN_STATE_CHANNEL) === true,
     onWindowFullscreenStateChange: (listener) => {
@@ -459,6 +484,8 @@ if (canExposeDesktopApi) {
       goBack: (tabId) => ipcRenderer.invoke(IpcChannels.PREVIEW_GO_BACK_CHANNEL, { tabId }),
       goForward: (tabId) => ipcRenderer.invoke(IpcChannels.PREVIEW_GO_FORWARD_CHANNEL, { tabId }),
       refresh: (tabId) => ipcRenderer.invoke(IpcChannels.PREVIEW_REFRESH_CHANNEL, { tabId }),
+      stopLoading: (tabId) =>
+        ipcRenderer.invoke(IpcChannels.PREVIEW_STOP_LOADING_CHANNEL, { tabId }),
       zoomIn: (tabId) => ipcRenderer.invoke(IpcChannels.PREVIEW_ZOOM_IN_CHANNEL, { tabId }),
       zoomOut: (tabId) => ipcRenderer.invoke(IpcChannels.PREVIEW_ZOOM_OUT_CHANNEL, { tabId }),
       resetZoom: (tabId) => ipcRenderer.invoke(IpcChannels.PREVIEW_RESET_ZOOM_CHANNEL, { tabId }),

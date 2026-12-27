@@ -41,6 +41,7 @@ import {
 } from "../lib/threadActivity";
 import { appAtomRegistry } from "./atom-registry";
 import { pendingThreadKey, PendingAnswerConflict } from "./pending-send-model";
+import { notifyClosedRequest } from "./closed-request-notice";
 import { acknowledgedUserInputKeysAtom, pendingSends, pendingSendMetadata } from "./pending-sends";
 import { useSelectedThreadPendingRequests } from "./use-thread-detail";
 import { useThreadSelection } from "./use-thread-selection";
@@ -428,6 +429,7 @@ export function useSelectedThreadRequests(composerDraftKey?: string | null) {
       });
       approvalResponsesInFlight.current.delete(requestId);
       setRespondingApprovalId((current) => (current === requestId ? null : current));
+      notifyClosedRequest(result);
       return result;
     },
     [activePendingApprovals, respondToApproval, selectedThreadShell],

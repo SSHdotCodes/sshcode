@@ -1304,13 +1304,16 @@ it.layer(
         phone.length = 0;
         process.emitData(draw + ask + colors + draw);
         expect(window.join("")).toBe(draw + ask + colors + draw);
-        // Web Ghostty doesn't answer color requests. The native terminal does.
-        expect(phone.join("")).toBe(draw + colors + draw);
+        expect(phone.join("")).toBe(draw + draw);
         phone.length = 0;
         process.emitData("\x1b[6");
         yield* manager.resize({ threadId, terminalId, cols: 120, rows: 30 });
         process.emitData("n" + draw + ask + colors);
-        expect(phone.join("")).toBe("\x1b[6\x18\x1b]7770;120;30\x07" + draw + colors);
+        expect(phone.join("")).toBe("\x1b[6\x18\x1b]7770;120;30\x07" + draw);
+        phone.length = 0;
+        process.emitData("\x1b]11;");
+        process.emitData("?\x07" + draw + "\x1b]11;#ffffff\x07\x1b]4;1;?\x07");
+        expect(phone.join("")).toBe("\x1b]11;\x18" + draw + "\x1b]11;#ffffff\x07\x1b]4;1;?\x07");
         closeWindow();
         phone.length = 0;
         process.emitData(ask + colors);
@@ -3683,6 +3686,11 @@ it.layer(
           TMUX_PANE: "%3",
           ZELLIJ_SESSION_NAME: "work",
           ZELLIJ_CONFIG_DIR: "/home/user/.config/zellij",
+          TERM_PROGRAM: "WarpTerminal",
+          TERM_PROGRAM_VERSION: "v1",
+          TERM_SESSION_ID: "w0t0p0:1",
+          LC_TERMINAL: "iTerm2",
+          WT_SESSION: "1",
         },
       });
       yield* manager.open(openInput());
@@ -3702,6 +3710,37 @@ it.layer(
       expect(spawnInput.env.ZELLIJ_SESSION_NAME).toBeUndefined();
       expect(spawnInput.env.ZELLIJ_CONFIG_DIR).toBe("/home/user/.config/zellij");
       expect(ptyAdapter.spawnInputs[1]?.env.TMUX_PANE).toBe("%9");
+      // Prompts and programs draw for the terminal these name, which is not this one.
+      for (const key of ["TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TERM_SESSION_ID", "LC_TERMINAL"])
+        expect(spawnInput.env[key]).toBeUndefined();
+      expect(spawnInput.env.WT_SESSION).toBeUndefined();
+    }),
+  );
+
+  it.effect("leaves out the Git password helper of the VS Code window it was started in", () =>
+    Effect.gen(function* () {
+      const gitVariables = (env: NodeJS.ProcessEnv) =>
+        createManager(5, { env }).pipe(
+          Effect.flatMap(({ manager, ptyAdapter }) =>
+            manager
+              .open(openInput())
+              .pipe(
+                Effect.map(() =>
+                  Object.keys(ptyAdapter.spawnInputs[0]!.env).filter((key) => key.includes("GIT")),
+                ),
+              ),
+          ),
+        );
+      expect(
+        yield* gitVariables({
+          GIT_ASKPASS: "/opt/code/extensions/git/dist/askpass.sh",
+          VSCODE_GIT_ASKPASS_NODE: "/opt/code/code",
+          VSCODE_GIT_ASKPASS_MAIN: "/opt/code/extensions/git/dist/askpass-main.js",
+          VSCODE_GIT_IPC_HANDLE: "/run/user/1000/vscode-git-1.sock",
+          GIT_EDITOR: "vim",
+        }),
+      ).toEqual(["GIT_EDITOR"]);
+      expect(yield* gitVariables({ GIT_ASKPASS: "/usr/bin/ksshaskpass" })).toEqual(["GIT_ASKPASS"]);
     }),
   );
 

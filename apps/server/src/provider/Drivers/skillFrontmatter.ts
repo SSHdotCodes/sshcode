@@ -21,3 +21,29 @@ export function quoteColonPlainScalars(frontmatter: string): string {
     },
   );
 }
+
+/**
+ * Quotes every other one-line value YAML could refuse, such as `[issue] [branch]`, `*.ts` or
+ * `@name`, as Claude does before it gives up on a header. Values that were lists become text, so
+ * use it only after the header failed to parse. Block scalars, quoted values, tags, anchors and
+ * trailing comments stay.
+ */
+export function quoteSpecialValues(frontmatter: string): string {
+  return frontmatter.replace(
+    /^([\w-]+:[ \t]+)(\S[^\r\n]*)/gm,
+    (line, prefix: string, value: string) => {
+      const trimmed = value.trimEnd();
+      if (
+        /^[|>](?:[1-9][+-]?|[+-][1-9]?)?(?:[ \t]+#.*)?$/.test(trimmed) ||
+        /^(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')(?:[ \t]+#.*)?$/.test(trimmed) ||
+        /^(?:#|(?:!!?\S*|&\S+)(?:\s|$))/.test(trimmed)
+      ) {
+        return line;
+      }
+      const comment = trimmed.search(/[ \t]#/);
+      const scalar = comment === -1 ? trimmed : trimmed.slice(0, comment).trimEnd();
+      if (!/["'{}[\]*&#!|>%@`]|:[ \t]/.test(scalar)) return line;
+      return `${prefix}${JSON.stringify(scalar)}${trimmed.slice(scalar.length)}`;
+    },
+  );
+}

@@ -322,6 +322,20 @@ export function toolOutputImages(value: unknown): ReadonlyArray<ToolOutputImage>
 }
 
 /**
+ * What a tool item keeps of an MCP result: its structured data, or else its content. Structured
+ * data has no pictures, so a result with pictures keeps both.
+ */
+export function mcpToolResultOutput(result: {
+  readonly content?: unknown;
+  readonly structuredContent?: unknown;
+}): unknown {
+  const { content, structuredContent } = result;
+  return structuredContent != null && toolOutputImages(content).length > 0
+    ? { content, structuredContent }
+    : (structuredContent ?? content ?? undefined);
+}
+
+/**
  * Replaces each image's bytes with `{ type: "image", mimeType }` and keeps its
  * position, so detail reads stay small and clients load the bytes as assets.
  */

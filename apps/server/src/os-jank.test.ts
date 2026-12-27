@@ -126,6 +126,34 @@ effectIt.effect("hydrates PATH when the desktop handoff is absent", () =>
   ),
 );
 
+effectIt.effect("waits for a login shell that is slow, as after the computer started", () =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => {
+      const print = shellPrinting(
+        "__T3CODE_ENV_PATH_START__\n/opt/tools/bin\n__T3CODE_ENV_PATH_END__\n",
+      );
+      return vi.spyOn(NodeChildProcess, "execFileSync").mockImplementation((...call) => {
+        const { timeout = 0 } = call[2] as { readonly timeout?: number };
+        if (call[0] !== "/bin/zsh" || timeout < 8_000) throw new Error("ETIMEDOUT");
+        return print(...call);
+      });
+    }),
+    () =>
+      Effect.gen(function* () {
+        const env: NodeJS.ProcessEnv = { SHELL: "/bin/zsh", PATH: "/usr/bin" };
+
+        yield* fixPath().pipe(
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.Environment, env),
+          Effect.provide(NodeServices.layer),
+        );
+
+        assert.equal(env.PATH, "/opt/tools/bin:/usr/bin");
+      }),
+    (probe) => Effect.sync(() => probe.mockRestore()),
+  ),
+);
+
 effectIt.effect("finds an agent its installer adds to the home folder while the server runs", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;

@@ -109,4 +109,25 @@ describe("chat switch timing", () => {
     await flushFrame();
     expect(performance.getEntriesByName(CHAT_SWITCH_MEASURE)).toHaveLength(1);
   });
+
+  it("keeps a bounded history while reporting every switch and leaving other timings alone", async () => {
+    const router = fakeRouter();
+    uninstall = installChatSwitchTiming(router);
+    performance.measure("unrelated");
+    using trace = vi.spyOn(ClientTracer, "recordSpan");
+    for (let i = 1; i <= 300; i++) {
+      const done = new Promise<void>((resolve) => {
+        trace.mockImplementationOnce(() => resolve());
+      });
+      router.navigate(`/env-1/chat-${i - 1}`, `/env-1/chat-${i}`);
+      reportChatShown(`env-1:chat-${i}`, false);
+      for (const frame of frames.splice(0)) frame(performance.now());
+      await done;
+    }
+
+    const measures = performance.getEntriesByName(CHAT_SWITCH_MEASURE) as PerformanceMeasure[];
+    expect(measures.length).toBeLessThanOrEqual(128);
+    expect(measures.at(-1)?.detail.threadKey).toBe("env-1:chat-300");
+    expect(performance.getEntriesByName("unrelated")).toHaveLength(1);
+  });
 });

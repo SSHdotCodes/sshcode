@@ -26,6 +26,9 @@ export function placeLinkedPrompt(
   notes: ReadonlyArray<string> = [],
 ): void {
   warnAboutHiddenCharacters(prompt);
+  const threadRef =
+    typeof target === "string" ? useComposerDraftStore.getState().getDraftSession(target) : target;
+  const readPrompt = () => useComposerDraftStore.getState().getComposerDraft(target)?.prompt ?? "";
   const place = () => {
     useComposerDraftStore.getState().setPrompt(target, prompt.text);
     // It was not written here, so it must be read before it is sent.
@@ -33,24 +36,37 @@ export function placeLinkedPrompt(
       type: "info",
       title: "Prompt added from a link",
       description: ["Read it before you send.", ...notes].join(" "),
+      data: { threadRef },
     });
   };
-  const existing = useComposerDraftStore.getState().getComposerDraft(target)?.prompt ?? "";
+  const existing = readPrompt();
   if (existing.trim().length === 0 || existing === prompt.text) {
     place();
     return;
   }
-  const id = toastManager.add({
-    type: "info",
-    title: "Linked prompt ready",
-    description: "This chat already has a draft. Replace it with the linked prompt?",
-    timeout: 0,
-    actionProps: {
-      children: "Replace draft",
-      onClick: () => {
-        toastManager.close(id);
-        place();
+  function askToReplace(expected: string) {
+    const id = toastManager.add({
+      type: "info",
+      title: "Linked prompt ready",
+      description:
+        expected === existing
+          ? "This chat already has a draft. Replace it with the linked prompt?"
+          : "The draft changed. Replace the current draft with the linked prompt?",
+      data: { threadRef },
+      timeout: 0,
+      actionProps: {
+        children: "Replace draft",
+        onClick: () => {
+          toastManager.close(id);
+          const current = readPrompt();
+          if (current !== expected) {
+            askToReplace(current);
+            return;
+          }
+          place();
+        },
       },
-    },
-  });
+    });
+  }
+  askToReplace(existing);
 }

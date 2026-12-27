@@ -28,10 +28,15 @@ import {
   scheduledTaskMerge,
 } from "@t3tools/client-runtime/scheduled-task-form";
 import { parseMaxDeliveryAge } from "@t3tools/client-runtime/scheduled-task-webhook";
+import { findAcpApprovalModes } from "@t3tools/shared/acpComposer";
 import {
   resolveProjectSettings,
   type LegacyProjectSettingsFields,
 } from "@t3tools/shared/projectSettings";
+import {
+  compatibleRuntimeModeForChoices,
+  runtimeModeChoicesForSupportedModes,
+} from "../threads/thread-settings-options";
 import {
   buildModelOptions,
   resolveDefaultableModelSelection,
@@ -428,14 +433,39 @@ function mergeDraft(local: EditableDraft, original: ScheduledTask, latest: Sched
   return { draft, conflicts };
 }
 
+function compatibleScheduledTaskRuntimeMode(
+  draft: Pick<EditableDraft, "runtimeMode" | "modelSelection" | "threadId" | "schedule">,
+  providers: ServerConfig["providers"] | undefined,
+): RuntimeMode {
+  if (
+    (draft.threadId !== null && !draft.schedule.prepareWorkspace) ||
+    !draft.modelSelection ||
+    !providers?.length
+  ) {
+    return draft.runtimeMode;
+  }
+  const provider = providers.find((entry) => entry.instanceId === draft.modelSelection?.instanceId);
+  if (!provider) return draft.runtimeMode;
+  const model = provider.models.find((entry) => entry.slug === draft.modelSelection?.model);
+  const approvalModes = findAcpApprovalModes(model?.capabilities?.optionDescriptors ?? []);
+  const choices = runtimeModeChoicesForSupportedModes(
+    provider.supportedRuntimeModes,
+    provider.driver,
+    approvalModes,
+  );
+  return compatibleRuntimeModeForChoices(draft.runtimeMode, choices);
+}
+
 /** What saving a draft sends, or why it cannot be saved yet. */
 export function scheduledTaskInput(
   local: EditableDraft,
   current: {
-    readonly config: Pick<
-      ServerConfig,
-      "scheduledMessages" | "scheduledTaskCatchUp" | "scheduledTaskIntervalLimits"
-    > | null;
+    readonly config:
+      | (Pick<
+          ServerConfig,
+          "scheduledMessages" | "scheduledTaskCatchUp" | "scheduledTaskIntervalLimits"
+        > & { readonly providers?: ServerConfig["providers"] | undefined })
+      | null;
     /** The task as the server has it now, not as it was when the form opened. */
     readonly task: ScheduledTask | undefined;
     readonly projects: ReadonlyArray<{ readonly id: ProjectId }>;
@@ -548,7 +578,7 @@ export function scheduledTaskInput(
                 baseRef: draft.baseRef.trim() || "main",
                 startFromOrigin: draft.startFromOrigin,
               },
-      runtimeMode: draft.runtimeMode,
+      runtimeMode: compatibleScheduledTaskRuntimeMode(draft, current.config?.providers),
       interactionMode: draft.interactionMode ?? task?.interactionMode ?? "default",
       creationSource: task?.creationSource ?? "mobile",
     },

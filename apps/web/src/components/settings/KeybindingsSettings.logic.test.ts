@@ -23,9 +23,31 @@ import {
   unknownWhenVariables,
   whenAstToExpression,
   whenNodeRemoveLabel,
+  whenLabel,
 } from "./KeybindingsSettings.logic";
 
 describe("KeybindingsSettings.logic", () => {
+  it("finds shortcuts by their visible condition as well as the exact editor expression", () => {
+    const find = (query: string) =>
+      buildKeybindingRows(DEFAULT_RESOLVED_KEYBINDINGS, query, "MacIntel").map(
+        (row) => row.command,
+      );
+    expect(find("outside the terminal")).toContain("commandPalette.toggle");
+    expect(find("outside the terminal")).not.toContain("terminal.split");
+    expect(find("!terminalFocus")).toContain("commandPalette.toggle");
+    expect(find("model picker closed")).toContain("thread.jump.1");
+    expect(find("model picker closed")).not.toContain("modelPicker.jump.1");
+  });
+
+  it("keeps custom combinations exact and distinguishes disabled shortcuts", () => {
+    expect(whenLabel("")).toBe("Always");
+    expect(whenLabel("false")).toBe("Never");
+    expect(whenLabel("previewFocus && isDesktop")).toBe("Desktop · in the browser panel");
+    expect(whenLabel("terminalFocus || draftThreadRoute")).toBe(
+      "terminalFocus || draftThreadRoute",
+    );
+  });
+
   it("adds on a second computer only when it did not show the replaced shortcut", () => {
     const original = { key: "mod+shift+j", command: "terminal.toggle" } as const;
     const next = { key: "mod+alt+j", command: original.command };

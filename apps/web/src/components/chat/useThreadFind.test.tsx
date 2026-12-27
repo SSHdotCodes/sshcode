@@ -97,6 +97,24 @@ describe("V2 find state", () => {
     };
   }
 
+  it("opens on selected text and keeps the edited search on a second Find", async () => {
+    await act(async () => {
+      renderer = create(<Probe environmentId={a} />);
+    });
+    const start = { entryId: "reply", occurrence: 2 };
+    find.timelineProps.findSelectionReaderRef.current = () => ({ query: "parser", start });
+    await act(async () => find.open());
+    expect(find.barProps.query).toBe("parser");
+    expect(vi.mocked(orchestrationEnvironment.threadFind).mock.lastCall![0].input).toMatchObject({
+      query: "parser",
+      start,
+    });
+    find.timelineProps.findSelectionReaderRef.current = () => undefined;
+    await act(async () => find.barProps.onQueryChange("input"));
+    await act(async () => requestThreadFindOpen());
+    expect(find.barProps.query).toBe("input");
+  });
+
   // The computer refuses a search with more, or longer, skill names than its limits.
   it("still searches a chat whose agent has very many skills", async () => {
     const skills = [

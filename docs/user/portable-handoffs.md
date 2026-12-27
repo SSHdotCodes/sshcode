@@ -18,15 +18,15 @@ constraint, you can still repeat it in your next message.
 
 ## The previous model's brief
 
-When you pick a model on another provider and the current one still has its session open (Claude
-Code, for example), SSHCode asks it right away, in the background, for a brief of up to about 1,500
-words: your goal and requirements, where things stand, decisions, what is done and verified, open
-problems, the next step, pitfalls and the key files. The new model reads the brief first, then the
-selected history. The brief never appears in the chat; the handoff row notes it ("with a brief from
-…").
+In **Settings → General** under **Text generation**, **Handoff brief** is on by
+default. When you switch providers, the model you're leaving can summarize
+the goal, decisions, progress and remaining work. Use **Handoff brief writer**
+to choose a different model. That model reads the transcript to write the brief.
 
-Send whenever you like. Your message waits up to about 20 seconds for a brief that is still being
-written, then goes without it. Changing the model again before you send discards the brief.
+You can send your next message right away. SSHCode normally waits up to
+30 seconds for the brief. A writer working from the transcript can have up to
+90 seconds from when it started. If the brief isn't ready, the message goes
+ahead without it. Switching again before you send discards the pending brief.
 
 The handoff also names the branch and worktree, summarizes uncommitted changes, lists the files the
 chat changed, and lists background work, such as subagents and monitors, that was still running.

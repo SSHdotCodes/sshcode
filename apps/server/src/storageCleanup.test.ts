@@ -23,6 +23,7 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerConfig from "./config.ts";
+import * as SideChatService from "./sideChat/SideChatService.ts";
 import * as ChatTemp from "./provider/ChatTemp.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import {
@@ -349,7 +350,13 @@ const cleanupFixture = (
         stop: () => Effect.void,
       });
     }
-    const context = yield* Layer.build(StorageCleanup.layer).pipe(
+    const context = yield* Layer.build(
+      StorageCleanup.layer.pipe(
+        Layer.provide(
+          Layer.mock(SideChatService.SideChatService)({ removeDeleted: () => Effect.void }),
+        ),
+      ),
+    ).pipe(
       Effect.provideService(GitVcsDriver.GitVcsDriver, {
         ...git,
         execute: (input) =>
@@ -866,6 +873,40 @@ describe("owner-selected storage maintenance", () => {
     ),
   );
 
+  it.effect("a path protected after Review storage prevents removal even under node_modules", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup);
+        const remote = yield* fixture.fs.makeTempDirectoryScoped();
+        yield* fixture.command(remote, ["init", "--bare"]);
+        yield* fixture.command(fixture.repo, ["remote", "add", "origin", remote]);
+        yield* fixture.command(fixture.worktree, ["push", "origin", "feature"]);
+        const file = `${fixture.worktree}/node_modules/local.db`;
+        yield* fixture.fs.makeDirectory(`${fixture.worktree}/node_modules`);
+        yield* fixture.fs.writeFileString(file, "keep");
+        const preview = yield* fixture.service.maintain({ action: "preview" });
+        expect(preview.entries).toContainEqual(
+          expect.objectContaining({ path: fixture.worktree, removable: true }),
+        );
+        fixture.setSettings({
+          storageCleanup: {
+            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            keptPaths: "node_modules/local.db",
+          },
+        });
+        const result = yield* fixture.service
+          .maintain({
+            action: "remove-worktree",
+            path: fixture.worktree,
+            previewId: preview.maintenance!.previewId,
+          })
+          .pipe(Effect.result);
+        expect(result._tag).toBe("Failure");
+        expect(yield* fixture.fs.readFileString(file)).toBe("keep");
+      }),
+    ),
+  );
+
   it.effect("removes a previewed clean pushed orphan and rechecks edits made after preview", () =>
     runCleanupTest(
       Effect.gen(function* () {
@@ -910,6 +951,42 @@ describe("owner-selected storage maintenance", () => {
         ).toContain("feature");
       }),
     ),
+  );
+
+  it.effect(
+    "keeps a reviewed worktree with a paused Git operation or a nested worktree under node_modules",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fixture = yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup);
+          const remote = yield* fixture.fs.makeTempDirectoryScoped({ prefix: "storage-remote-" });
+          yield* fixture.command(remote, ["init", "--bare"]);
+          yield* fixture.command(fixture.repo, ["remote", "add", "origin", remote]);
+          yield* fixture.command(fixture.worktree, ["push", "origin", "feature"]);
+
+          const rebaseDir = (yield* fixture.command(fixture.worktree, [
+            "rev-parse",
+            "--git-path",
+            "rebase-merge",
+          ])).stdout.trim();
+          yield* fixture.fs.makeDirectory(rebaseDir);
+          const pausedPreview = yield* fixture.service.maintain({ action: "preview" });
+          expect(pausedPreview.entries).toContainEqual(
+            expect.objectContaining({ path: fixture.worktree, removable: false }),
+          );
+          yield* fixture.fs.remove(rebaseDir, { recursive: true });
+
+          const inner = `${fixture.worktree}/node_modules/agent-1`;
+          yield* fixture.fs.makeDirectory(`${fixture.worktree}/node_modules`, { recursive: true });
+          yield* fixture.command(fixture.worktree, ["worktree", "add", "-b", "agent-1", inner]);
+          yield* fixture.fs.writeFileString(`${inner}/draft.txt`, "subagent work\n");
+          const nestedPreview = yield* fixture.service.maintain({ action: "preview" });
+          expect(nestedPreview.entries).toContainEqual(
+            expect.objectContaining({ path: fixture.worktree, removable: false }),
+          );
+          expect(yield* fixture.fs.readFileString(`${inner}/draft.txt`)).toBe("subagent work\n");
+        }),
+      ),
   );
 });
 
@@ -1074,6 +1151,56 @@ describe("subagent worktree ownership", () => {
           expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
         }),
       ),
+  );
+
+  it.live("does not recycle a deleted chat's checkout after a kept-path rule is added", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const received: string[] = [];
+        const git = yield* GitVcsDriver.GitVcsDriver;
+        let addRule: (() => void) | undefined;
+        const fixture = yield* cleanupFixture().pipe(
+          Effect.provideService(GitVcsDriver.GitVcsDriver, {
+            ...git,
+            resolveCommit: (input) => {
+              addRule?.();
+              addRule = undefined;
+              return git.resolveCommit(input);
+            },
+          }),
+          Effect.provideService(WarmWorktreePool.WarmWorktreePool, {
+            claim: () => Effect.succeed(null),
+            noteWorktreeStart: () => Effect.void,
+            reserveForegroundSetup: Effect.void,
+            recycle: (input) =>
+              Effect.sync(() => {
+                received.push(input.path);
+                return "recycled" as const;
+              }),
+          }),
+        );
+        yield* fixture.fs.writeFileString(`${fixture.repo}/.git/info/exclude`, ".env\n");
+        yield* fixture.fs.writeFileString(`${fixture.worktree}/.env`, "secret\n");
+        fixture.setThreads([]);
+        fixture.setDeletedThreads([
+          shell({ worktreePath: fixture.worktree, branch: "feature", deletedAt: at(0) }),
+        ]);
+        addRule = () =>
+          fixture.setSettings({
+            storageCleanup: {
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeOnDelete: true,
+              keptPaths: ".env",
+            },
+          });
+        const report = yield* fixture.service.runNow;
+        expect(received).toEqual([]);
+        expect(report.entries[0]).toMatchObject({
+          outcome: "kept",
+          reason: "Contains a kept file",
+        });
+      }),
+    ),
   );
   it.effect.each([
     "idle",
@@ -2181,6 +2308,177 @@ describe("storage cleanup reports and local file policies", () => {
           expect(report.entries[0]?.reason).toContain(
             file === ".env" ? "ignored files (.env)" : "uncommitted changes (1 file)",
           );
+      }),
+    ),
+  );
+  // Claude gives a subagent a worktree in `.claude/worktrees`, which many repositories ignore.
+  it.live.each(["locked", "paused", "using submodules"] as const)(
+    "keeps an ignored nested checkout that is %s even with clean status",
+    (state) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { service, fs, worktree, command, setPolicy } = yield* cleanupFixture();
+          setPolicy("uncommitted-changes");
+          const inner = `${worktree}/dist/agent-1`;
+          yield* command(worktree, ["worktree", "add", "-b", "agent-1", inner]);
+          if (state === "locked") yield* command(worktree, ["worktree", "lock", inner]);
+          else {
+            const dir = yield* command(inner, [
+              "rev-parse",
+              "--git-path",
+              state === "paused" ? "rebase-merge" : "modules",
+            ]);
+            yield* fs.makeDirectory(dir.stdout.trim());
+          }
+          yield* fs.writeFileString(`${inner}/.env`, "local data\n");
+          const report = yield* service.runNow;
+          expect(report.entries.find((entry) => entry.path === worktree)?.outcome).toBe("kept");
+          expect(yield* fs.readFileString(`${inner}/.env`)).toBe("local data\n");
+        }),
+      ),
+  );
+
+  it.live.each([
+    ["an unsaved file", "kept"],
+    ["a commit on no branch", "kept"],
+    ["everything on its branch", "removed"],
+  ] as const)("with a worktree inside it that has %s, a checkout is %s", ([work, outcome]) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, worktree, command, setPolicy } = yield* cleanupFixture();
+        setPolicy("uncommitted-changes");
+        const inner = `${worktree}/dist/agent-1`;
+        yield* command(worktree, ["worktree", "add", "-b", "agent-1", inner]);
+        yield* fs.writeFileString(`${inner}/result.txt`, "the subagent's work\n");
+        if (work !== "an unsaved file") {
+          if (work === "a commit on no branch") yield* command(inner, ["checkout", "--detach"]);
+          yield* command(inner, ["add", "."]);
+          yield* command(inner, ["commit", "-m", "result"]);
+        }
+        const report = yield* service.runNow;
+        expect(report.entries.find((entry) => entry.path === worktree)?.outcome).toBe(outcome);
+        expect(yield* fs.exists(`${inner}/result.txt`)).toBe(outcome === "kept");
+        if (outcome === "kept")
+          expect(report.entries[0]?.reason).toContain("orktree inside it (dist/agent-1)");
+      }),
+    ),
+  );
+
+  it.live("keeps an ignored nested checkout that contains a kept file", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, worktree, command, setSettings } = yield* cleanupFixture();
+        setSettings({
+          storageCleanup: {
+            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            worktreeAfterDays: 8,
+            worktreeKeepWhen: "uncommitted-changes",
+            keptPaths: ".env",
+          },
+        });
+        const inner = `${worktree}/dist/agent-1`;
+        yield* command(worktree, ["worktree", "add", "-b", "agent-1", inner]);
+        yield* fs.writeFileString(`${inner}/.env`, "SECRET=1\n");
+        const report = yield* service.runNow;
+        expect(report.entries.find((entry) => entry.path === worktree)).toMatchObject({
+          outcome: "kept",
+        });
+        expect(report.entries.find((entry) => entry.path === worktree)?.reason).toContain(
+          "contains a kept file",
+        );
+        expect(yield* fs.readFileString(`${inner}/.env`)).toBe("SECRET=1\n");
+      }),
+    ),
+  );
+
+  it.live.each(["kept file", "nested lock", "nested rebase", "rebase"] as const)(
+    "rechecks worktree protection after Review storage (%s)",
+    (state) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { service, fs, worktree, command, setSettings } = yield* cleanupFixture();
+          yield* command(worktree, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+          const inner = `${worktree}/node_modules/audit`;
+          yield* command(worktree, ["worktree", "add", "-b", "audit", inner]);
+          const preview = yield* service.maintain({ action: "preview" });
+          expect(preview.entries).toContainEqual(
+            expect.objectContaining({ path: worktree, removable: true }),
+          );
+          if (state === "nested lock") yield* command(worktree, ["worktree", "lock", inner]);
+          if (state === "nested rebase" || state === "rebase") {
+            const dir = yield* command(state === "rebase" ? worktree : inner, [
+              "rev-parse",
+              "--git-path",
+              "rebase-merge",
+            ]);
+            yield* fs.makeDirectory(dir.stdout.trim());
+          }
+          if (state === "kept file") {
+            yield* fs.writeFileString(`${inner}/.env`, "keep this file");
+            setSettings({
+              storageCleanup: { ...DEFAULT_SERVER_SETTINGS.storageCleanup, keptPaths: ".env" },
+            });
+          }
+          const result = yield* service
+            .maintain({
+              action: "remove-worktree",
+              path: worktree,
+              previewId: preview.maintenance!.previewId,
+            })
+            .pipe(Effect.result);
+          expect(result._tag).toBe("Failure");
+          expect(yield* fs.exists(`${inner}/tracked.txt`)).toBe(true);
+        }),
+      ),
+  );
+
+  it.live("applies kept paths from the root of each nested worktree", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const policy = {
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeAfterDays: 8,
+          worktreeKeepWhen: "tracked-changes" as const,
+        };
+        const { service, fs, worktree, command, setSettings } = yield* cleanupFixture({
+          ...policy,
+          keptPaths: ".env",
+        });
+        const inner = `${worktree}/dist/audit`;
+        yield* command(worktree, ["worktree", "add", "-b", "audit", inner]);
+        yield* fs.writeFileString(`${inner}/.env`, "keep this file");
+        const entry = (yield* service.runNow).entries.find((item) => item.path === worktree);
+        expect(entry?.outcome).toBe("kept");
+        expect(yield* fs.readFileString(`${inner}/.env`)).toBe("keep this file");
+        setSettings({ storageCleanup: policy });
+        expect((yield* service.runNow).entries[0]?.outcome).toBe("removed");
+      }),
+    ),
+  );
+
+  it.live("keeps named files inside ignored folders even when deleting untracked files", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const policy = {
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeAfterDays: 8,
+          worktreeKeepWhen: "tracked-changes" as const,
+        };
+        const { service, fs, worktree, setSettings } = yield* cleanupFixture({
+          ...policy,
+          keptPaths: ".env, dist/local.db",
+        });
+        yield* fs.makeDirectory(`${worktree}/dist`);
+        yield* fs.writeFileString(`${worktree}/dist/local.db`, "keep");
+        yield* fs.writeFileString(`${worktree}/notes.txt`, "untracked");
+        for (const _ of [1, 2]) {
+          const report = yield* service.runNow;
+          expect(report.entries[0]?.outcome).toBe("kept");
+          expect(yield* fs.readFileString(`${worktree}/dist/local.db`)).toBe("keep");
+          expect(yield* fs.readFileString(`${worktree}/notes.txt`)).toBe("untracked");
+        }
+        setSettings({ storageCleanup: { ...policy, keptPaths: ".env" } });
+        expect((yield* service.runNow).entries[0]?.outcome).toBe("removed");
       }),
     ),
   );

@@ -3,7 +3,8 @@ import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { useThreadSearch } from "./queries";
+import { appAtomRegistry } from "../rpc/atomRegistry";
+import { useThreadSearch, useThreadSearchAhead } from "./queries";
 
 const searchResults = vi.hoisted(() => ({
   matches: [{ environmentId: "local", threadId: "thread-1", source: "user", snippet: "a link" }],
@@ -143,5 +144,61 @@ describe("useThreadSearch", () => {
       searchResults.matches = found;
       searchResults.isLoading = false;
     }
+  });
+
+  it("searches a letter typed after a pause at once, and a burst only when it ends", () => {
+    const results: ThreadSearch[] = [];
+    const type = (query: string, afterMs: number) => {
+      act(() => vi.advanceTimersByTime(afterMs));
+      const element = <Probe query={query} onResult={(result) => results.push(result)} />;
+      act(() => {
+        if (renderer) renderer.update(element);
+        else renderer = create(element);
+      });
+      return results.at(-1)!.query;
+    };
+    type("", 0);
+    expect(type("li", 100)).toBe("li");
+    expect(["lin", "link", "links"].map((query) => type(query, 40))).toEqual(["li", "li", "li"]);
+    act(() => vi.advanceTimersByTime(75));
+    expect(results.at(-1)!.query).toBe("links");
+    // At a normal pace every letter is answered as it is typed.
+    expect(["link", "lin", "line"].map((query) => type(query, 120))).toEqual([
+      "link",
+      "lin",
+      "line",
+    ]);
+  });
+
+  it("asks for a rested letter before anything is redrawn for it, and for one search at a time", () => {
+    const open = new Set<string>();
+    const asked: string[] = [];
+    vi.spyOn(appAtomRegistry, "mount").mockImplementation((atom) => {
+      const label = String(atom.label?.[0]);
+      asked.push(label);
+      open.add(label);
+      return () => open.delete(label);
+    });
+    function Ahead(props: { query: string }) {
+      useThreadSearchAhead(environmentIds, props.query);
+      return null;
+    }
+    const type = (query: string, afterMs: number) => {
+      act(() => vi.advanceTimersByTime(afterMs));
+      act(() => {
+        if (renderer) renderer.update(<Ahead query={query} />);
+        else renderer = create(<Ahead query={query} />);
+      });
+      return asked.length;
+    };
+    expect([type("", 0), type("l", 100)]).toEqual([0, 0]);
+    // The second letter of a burst waits like the list does.
+    expect([type("li", 40), type("lin", 120)]).toEqual([0, 1]);
+    expect([...open][0]).toContain("lin");
+    expect([type("lin ", 120), type("link", 120)]).toEqual([1, 2]);
+    expect([...open]).toEqual([asked[1]]);
+    expect(type("links", 40)).toBe(2);
+    expect(open.size).toBe(0);
+    vi.restoreAllMocks();
   });
 });

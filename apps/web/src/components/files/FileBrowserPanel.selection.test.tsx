@@ -7,6 +7,10 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 const mocks = vi.hoisted(() => ({
   model: null as unknown,
+  search: {
+    isPending: false,
+    entries: [] as Array<{ path: string; kind: "file" }>,
+  },
   directory: {
     entries: [
       { path: "src", kind: "directory" },
@@ -31,7 +35,13 @@ vi.mock("@pierre/trees/react", async (original) => ({
 }));
 vi.mock("./useDirectoryEntries", () => ({ useDirectoryEntries: () => mocks.directory }));
 vi.mock("~/state/queries", () => ({
-  useProjectPathSearch: () => ({ entries: [], isPending: false, error: null, refresh: () => {} }),
+  useProjectPathSearch: ({ query }: { query: string }) => ({
+    ...mocks.search,
+    isSuccess: !mocks.search.isPending,
+    searchedQuery: query,
+    error: null,
+    refresh: () => {},
+  }),
 }));
 vi.mock("~/hooks/useTheme", () => ({ useResolvedTheme: () => "light" }));
 vi.mock("~/composerHandleContext", () => ({ useComposerHandleContext: () => null }));
@@ -66,6 +76,9 @@ const click = async (path: string) => {
       if (other !== path) model().getItem(other)!.deselect();
     }
     model().getItem(path)!.select();
+    model().getItem(path)!.focus();
+    // The tree's click handler closes the built-in search after moving focus.
+    if (model().isSearchOpen()) model().closeSearch();
   });
 };
 
@@ -78,6 +91,8 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   await act(async () => root.unmount());
+  mocks.search = { isPending: false, entries: [] };
+  host.remove();
   vi.unstubAllGlobals();
 });
 
@@ -141,16 +156,87 @@ it("leaves a marked folder alone", async () => {
   expect(model().getSelectedPaths()).toEqual(["src/"]);
 });
 
+const searchBox = () => host.querySelector("input")!;
+const type = (value: string) =>
+  act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+      searchBox(),
+      value,
+    );
+    searchBox().dispatchEvent(new Event("input", { bubbles: true }));
+  });
+
+it.each(["wait", "edit", "blur", "escape"] as const)(
+  "uses Enter on a file that is not in the local tree yet only while still searching (%s)",
+  async (action) => {
+    document.body.append(host);
+    searchBox().focus();
+    mocks.search.isPending = true;
+    await type("ticket-count.ts");
+    onOpenFile.mockClear();
+    const press = (key: string) =>
+      act(async () => {
+        searchBox().dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      });
+    await press("Enter");
+    expect(onOpenFile).not.toHaveBeenCalled();
+    if (action === "edit") await type("count.ts");
+    if (action === "blur") searchBox().blur();
+    if (action === "escape") await press("Escape");
+    mocks.search = {
+      isPending: false,
+      entries: [{ path: "src/ticket-count.ts", kind: "file" }],
+    };
+    await show(null);
+    await show(null);
+    if (action === "wait") {
+      expect(onOpenFile).toHaveBeenCalledExactlyOnceWith("src/ticket-count.ts");
+      await show("src/ticket-count.ts");
+      expect(searchBox().value).toBe("ticket-count.ts");
+    } else expect(onOpenFile).not.toHaveBeenCalled();
+    await type("");
+  },
+);
+
+it("keeps the filter and marked file after opening a result by mouse or Enter", async () => {
+  await type(".ts");
+  await click("b.ts");
+  await show("b.ts");
+  expect(searchBox().value).toBe(".ts");
+  expect(model().getFocusedPath()).toBe("b.ts");
+  expect(model().getSearchMatchingPaths()).toEqual(["a.ts", "b.ts"]);
+  onOpenFile.mockClear();
+  await act(async () => {
+    for (const key of ["ArrowUp", "Enter"]) {
+      searchBox().dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+    }
+  });
+  await show("a.ts");
+  expect(onOpenFile).toHaveBeenCalledExactlyOnceWith("a.ts");
+  expect(model().getSelectedPaths()).toEqual(["a.ts"]);
+  expect(searchBox().value).toBe(".ts");
+  await show("b.ts", 1);
+  expect(searchBox().value).toBe("");
+});
+
+it("asks for a name as the disk stores it again after a click on a match", async () => {
+  const stored = "회의록.md".normalize("NFD");
+  const listed = mocks.directory.entries;
+  try {
+    mocks.directory.entries = [{ path: stored, kind: "file" }, ...listed];
+    await show(null);
+    await type("회의");
+    expect(model().getSearchMatchingPaths()).toEqual([stored]);
+    await click(stored);
+    await show(stored);
+    expect(searchBox().value).toBe("회의");
+    expect(model().getSearchMatchingPaths()).toEqual([stored]);
+  } finally {
+    mocks.directory.entries = listed;
+  }
+});
+
 it("still has its search after a look at another tab, until another file is asked for", async () => {
-  const searchBox = () => host.querySelector("input")!;
-  const type = (value: string) =>
-    act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
-        searchBox(),
-        value,
-      );
-      searchBox().dispatchEvent(new Event("input", { bubbles: true }));
-    });
   const anotherTab = () => act(async () => root.render(null));
 
   await type("a.t");
@@ -180,4 +266,39 @@ it("still has its search after a look at another tab, until another file is aske
   await anotherTab();
   await show("b.ts", 1);
   expect(searchBox().value).toBe("");
+});
+
+it("keeps the focused match across directory loads and skips matching folders on arrows and Enter", async () => {
+  const listed = mocks.directory.entries;
+  try {
+    mocks.directory.entries = [
+      { path: "src", kind: "directory" },
+      { path: "src/alpha.ts", kind: "file" },
+      { path: "src/beta.ts", kind: "file" },
+    ];
+    await show(null);
+    await type("src");
+    expect(model().getFocusedPath()).toBe("src/alpha.ts");
+    // Stepping up must not land on the matching folder "src/", where Enter does nothing.
+    await act(async () => {
+      searchBox().dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+    });
+    expect(model().getFocusedPath()).toBe("src/alpha.ts");
+    await act(async () => {
+      searchBox().dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    expect(model().getFocusedPath()).toBe("src/beta.ts");
+    onOpenFile.mockClear();
+    await act(async () => {
+      searchBox().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(onOpenFile).toHaveBeenCalledExactlyOnceWith("src/beta.ts");
+
+    // A background directory load adds a sibling file while filtered; keep the focused match.
+    mocks.directory.entries = [...mocks.directory.entries, { path: "src/gamma.ts", kind: "file" }];
+    await show("src/beta.ts");
+    expect(model().getFocusedPath()).toBe("src/beta.ts");
+  } finally {
+    mocks.directory.entries = listed;
+  }
 });

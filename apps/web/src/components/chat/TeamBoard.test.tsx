@@ -276,9 +276,11 @@ it("keeps the keyboard in the message box while a message goes out", async () =>
 });
 
 it.each([
-  { failure: "interrupted", cause: Cause.interrupt() },
+  { failure: "interrupted", cause: Cause.interrupt(), reopen: false },
+  { failure: "interrupted and reopened", cause: Cause.interrupt(), reopen: true },
   {
     failure: "offline",
+    reopen: false,
     cause: Cause.fail(
       new EnvironmentRpcUnavailableError({
         environmentId: EnvironmentId.make("environment-1"),
@@ -288,9 +290,9 @@ it.each([
   },
 ])(
   "keeps an $failure post for retry under the same id and names its computer",
-  async ({ cause }) => {
+  async ({ cause, reopen }) => {
     await open({ kind: "live", taskId: null });
-    const box = find<HTMLTextAreaElement>('[aria-label="Message the team"]')!;
+    let box = find<HTMLTextAreaElement>('[aria-label="Message the team"]')!;
     const type = (text: string) =>
       act(() => {
         Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
@@ -310,6 +312,12 @@ it.each([
     expect(box.value).toBe("Ship it");
     expect(document.body.textContent).toContain("Orchard didn’t confirm this post. Try again.");
     expect(document.body.textContent).not.toContain("is not connected");
+    if (reopen) {
+      await act(() => root.render(null));
+      await open({ kind: "live", taskId: null });
+      box = find<HTMLTextAreaElement>('[aria-label="Message the team"]')!;
+      expect(box.value).toBe("Ship it");
+    }
     await send(AsyncResult.success(undefined));
     expect(box.value).toBe("");
     expect(document.body.textContent).not.toContain("Try again");

@@ -8,11 +8,27 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import type { FileDiffMetadata } from "@pierre/diffs";
 
 import { forgetChatPanels } from "../../lib/forgetChatPanels";
+import { FileSearchField } from "../files/FileSearchField";
+import { Menu, MenuItem } from "../ui/menu";
 import { DiffFileTree, type DiffFileTreeEntry } from "./DiffFileTree";
 import { diffFileTreeEntries } from "./diffFileTree.logic";
 import { useCodeViewFileReveal } from "./useCodeViewFileReveal";
 
 vi.mock("../../hooks/useTheme", () => ({ useResolvedTheme: () => "dark" }));
+const copy = vi.fn();
+
+vi.mock("../../hooks/useCopyToClipboard", () => ({
+  useCopyToClipboard: () => ({ copyToClipboard: copy, isCopied: false }),
+}));
+vi.mock("../ui/menu", () => {
+  const slot = ({ children }: { children: ReactNode }) => children;
+  return {
+    Menu: slot,
+    MenuPopup: ({ children }: { children: ReactNode }) => children,
+    MenuTrigger: () => null,
+    MenuItem: ({ children }: { children: ReactNode }) => children,
+  };
+});
 // Tooltip positioning is unrelated to the tree's actual model and activation path.
 vi.mock("../ui/tooltip", () => ({
   Tooltip: ({ children }: { children: ReactNode }) => children,
@@ -56,6 +72,7 @@ describe("diff tree file activation", () => {
     const reveal = useCodeViewFileReveal(viewer, "working-tree");
     return (
       <DiffFileTree
+        searchable
         entries={files}
         ariaLabel="Working tree files"
         foldersKey={foldersKey}
@@ -122,6 +139,8 @@ describe("diff tree file activation", () => {
       }
       item.focus();
       if ("toggle" in item && !event.ctrlKey && !event.metaKey && !event.shiftKey) item.toggle();
+      // Pierre's row click plan closes the built-in search after moving focus.
+      if (tree.isSearchOpen()) tree.closeSearch();
     });
   }
 
@@ -140,6 +159,74 @@ describe("diff tree file activation", () => {
     vi.unstubAllGlobals();
   });
 
+  it("copies repository paths in diff order, including selected folders only once", async () => {
+    const files = [
+      ...diffFileTreeEntries([
+        { type: "deleted", name: "old file.ts" } as FileDiffMetadata,
+        { type: "rename-pure", prevName: "old.ts", name: "src/new.ts" } as FileDiffMetadata,
+        { type: "change", name: "src/lib/main.ts" } as FileDiffMetadata,
+        { type: "new", name: "src2/main.ts" } as FileDiffMetadata,
+      ]),
+    ];
+    await mount({ files });
+    const choose = async (action: string) => {
+      const menu = renderer!.root.findByType(Menu);
+      await act(async () => menu.props.onOpenChange(true));
+      const item = menu
+        .findAllByType(MenuItem)
+        .find((entry) => entry.children.join("").includes(action));
+      await act(async () => item!.props.onClick());
+      await act(async () => menu.props.onOpenChange(false));
+    };
+    await activate("src/lib/main.ts");
+    await activate("src/", { metaKey: true });
+    await choose("selected");
+    expect(copy).toHaveBeenLastCalledWith("src/new.ts\nsrc/lib/main.ts", undefined);
+    await activate("old file.ts", { metaKey: true });
+    const preventDefault = vi.fn();
+    renderer!.root.findByType(FileTree).props.onKeyDownCapture({
+      key: "c",
+      metaKey: true,
+      preventDefault,
+      stopPropagation: vi.fn(),
+    });
+    expect(preventDefault).toHaveBeenCalledOnce();
+    expect(copy).toHaveBeenLastCalledWith("old file.ts\nsrc/new.ts\nsrc/lib/main.ts", undefined);
+    await choose("all");
+    expect(copy).toHaveBeenLastCalledWith(
+      "old file.ts\nsrc/new.ts\nsrc/lib/main.ts\nsrc2/main.ts",
+      undefined,
+    );
+    await update({ files: files.slice(0, 2) });
+    await choose("all");
+    expect(copy).toHaveBeenLastCalledWith("old file.ts\nsrc/new.ts", undefined);
+  });
+
+  it("copies only the files a search shows, and still all of them on request", async () => {
+    const files: DiffFileTreeEntry[] = [
+      { path: "test/checkout.ts", status: "added" },
+      { path: "docs/overview.md", status: "modified" },
+      { path: "app/checkout.ts", status: "modified" },
+    ];
+    await mount({ files });
+    const items = () => renderer!.root.findByType(Menu).findAllByType(MenuItem);
+    const labels = () => items().map((item) => item.children.join(""));
+    const search = (value: string) =>
+      act(async () => renderer!.root.findByType(FileSearchField).props.onValueChange(value));
+    expect(labels()).toEqual(["Copy all paths (3)", "Copy selected paths (0)"]);
+    await search("checkout");
+    expect(labels()).toEqual([
+      "Copy matching paths (2)",
+      "Copy all paths (3)",
+      "Copy selected paths (0)",
+    ]);
+    await act(async () => items()[0]!.props.onClick());
+    expect(copy).toHaveBeenLastCalledWith("test/checkout.ts\napp/checkout.ts", undefined);
+    await search("missing");
+    expect(labels()[0]).toBe("Copy matching paths (0)");
+    expect(items()[0]!.props.disabled).toBe(true);
+  });
+
   it("mounts a file-to-symlink type change as one tree row", async () => {
     // Git carries a type change as a deletion and an addition of the same path.
     const typeChange = diffFileTreeEntries([
@@ -154,6 +241,209 @@ describe("diff tree file activation", () => {
     expect(tree.getItem("CLAUDE.md")?.isDirectory()).toBe(false);
     await activate("AGENTS.md");
     expect(targets).toEqual([{ type: "item", id: "AGENTS.md\u0000AGENTS.md", align: "start" }]);
+  });
+
+  it("finds a changed file inside a closed folder and jumps to it without opening other files", async () => {
+    const files: DiffFileTreeEntry[] = [
+      { path: "app/checkout.ts", status: "modified" },
+      { path: "test/checkout.ts", status: "added" },
+      { path: "docs/overview.md", status: "modified" },
+    ];
+    await mount({ files });
+    await act(async () => folder("test/").collapse());
+    const field = () => renderer!.root.findByType(FileSearchField).props;
+    await act(async () => field().onValueChange("CHECKOUT"));
+    expect(model().getSearchMatchingPaths()).toEqual(["app/checkout.ts", "test/checkout.ts"]);
+    await act(async () => field().onStep(1));
+    expect(targets).toHaveLength(0);
+    await act(async () => field().onOpen());
+    expect(targets).toEqual([
+      { type: "item", id: "test/checkout.ts\0test/checkout.ts", align: "start" },
+    ]);
+    await act(async () => field().onValueChange("missing"));
+    await act(async () => field().onOpen());
+    expect(targets).toHaveLength(1);
+    await update({ files, selectedPath: "docs/overview.md" });
+    expect(model().isSearchOpen()).toBe(false);
+    expect(model().getSelectedPaths()).toEqual(["docs/overview.md"]);
+  });
+
+  it.each(["close", "unmount"])(
+    "retains closed folders after a refresh during search and %s",
+    async (action) => {
+      const files: DiffFileTreeEntry[] = [
+        { path: "src/lib/checkout.ts", status: "added" },
+        { path: "docs/help.md", status: "modified" },
+      ];
+      const foldersKey = "filtered";
+      await mount({ files, foldersKey });
+      await act(async () => folder("src/").collapse());
+      await act(async () =>
+        renderer!.root.findByType(FileSearchField).props.onValueChange("checkout"),
+      );
+      await update({
+        files: [{ path: "src/lib/checkout.test.ts", status: "added" }, ...files],
+        foldersKey,
+      });
+      expect(model().getSearchMatchingPaths()).toHaveLength(2);
+      if (action === "close") {
+        await act(async () => renderer!.root.findByType(FileSearchField).props.onClose());
+        expect(folder("src/").isExpanded()).toBe(false);
+        expect(folder("docs/").isExpanded()).toBe(true);
+      }
+      await unmount();
+      await mount({ files, foldersKey });
+      expect(folder("src/").isExpanded()).toBe(false);
+      expect(folder("docs/").isExpanded()).toBe(true);
+    },
+  );
+
+  it.each(["refreshed", "extended"])(
+    "opens a folder that arrives during a search once the search ends (%s diff)",
+    async (kind) => {
+      const files: DiffFileTreeEntry[] = [
+        { path: "docs/help.md", status: "modified" },
+        { path: "src/checkout.ts", status: "modified" },
+      ];
+      const added: DiffFileTreeEntry = { path: "tools/new/run.ts", status: "added" };
+      const foldersKey = `arrives-${kind}`;
+      const next = kind === "refreshed" ? [added, ...files] : [...files, added];
+      await mount({ files, foldersKey });
+      await act(async () => folder("docs/").collapse());
+      const field = () => renderer!.root.findByType(FileSearchField).props;
+      await act(async () => field().onValueChange("checkout"));
+      await update({ files: next, foldersKey });
+      expect(model().getSearchMatchingPaths()).toEqual(["src/checkout.ts"]);
+      await act(async () => field().onClose());
+      expect(folder("docs/").isExpanded()).toBe(false);
+      expect(folder("src/").isExpanded()).toBe(true);
+      expect(folder("tools/").isExpanded()).toBe(true);
+      expect(folder("tools/new/").isExpanded()).toBe(true);
+      await unmount();
+      await mount({ files: next, foldersKey });
+      expect(folder("tools/").isExpanded()).toBe(true);
+      expect(folder("docs/").isExpanded()).toBe(false);
+    },
+  );
+
+  it("finds a rename by either name, opening and copying only the current paths", async () => {
+    const files = [
+      ...diffFileTreeEntries([
+        {
+          type: "rename-changed",
+          prevName: "old/tag.ts",
+          name: "src/badge.ts",
+        } as FileDiffMetadata,
+        { type: "rename-pure", prevName: "old/help.md", name: "new/help.md" } as FileDiffMetadata,
+        { type: "change", name: "test/tag.ts" } as FileDiffMetadata,
+      ]),
+    ];
+    await mount({ files, foldersKey: "renamed" });
+    await act(async () => folder("src/").collapse());
+    const field = () => renderer!.root.findByType(FileSearchField).props;
+    const visible = () =>
+      model()
+        .getVisibleRows(0, model().getVisibleCount())
+        .filter((row) => row.kind === "file")
+        .map((row) => row.path);
+    await act(async () => field().onValueChange("TAG"));
+    expect(visible()).toEqual(["src/badge.ts", "test/tag.ts"]);
+    await act(async () => field().onOpen());
+    expect(targets.at(-1)).toMatchObject({ id: "src/badge.ts\0src/badge.ts" });
+    await act(async () => renderer!.root.findAllByType(MenuItem)[0]!.props.onClick());
+    expect(copy).toHaveBeenLastCalledWith("src/badge.ts\ntest/tag.ts", undefined);
+    await act(async () => field().onValueChange("old/"));
+    expect(visible()).toEqual(["src/badge.ts", "new/help.md"]);
+    await act(async () => field().onStep(1));
+    await update({ files: [...files], foldersKey: "renamed" });
+    await act(async () => field().onOpen());
+    expect(targets.at(-1)).toMatchObject({ id: "new/help.md\0new/help.md" });
+    await act(async () => field().onValueChange("badge"));
+    expect(visible()).toEqual(["src/badge.ts"]);
+    await act(async () => field().onClose());
+    expect(visible()).toEqual(["new/help.md", "test/tag.ts"]);
+  });
+
+  it("keeps the filter and focused match through row clicks until explicitly cleared", async () => {
+    await mount();
+    const field = () => renderer!.root.findByType(FileSearchField).props;
+    await act(async () => field().onValueChange("T."));
+    await activate("02-short.ts");
+    expect(field().value).toBe("T.");
+    expect(model().getSearchMatchingPaths()).toEqual(["02-short.ts"]);
+    await act(async () => field().onValueChange(".ts"));
+    await activate("03-medium.ts");
+    expect(model().getFocusedPath()).toBe("03-medium.ts");
+    await act(async () => field().onOpen());
+    expect(targets.at(-1)).toMatchObject({ id: "03-medium.ts\u000003-medium.ts" });
+    expect(targets).toHaveLength(3);
+    await act(async () => field().onClose());
+    expect(field().value).toBe("");
+    expect(model().isSearchOpen()).toBe(false);
+  });
+
+  it("keeps the match the reader stepped to when the diff refreshes", async () => {
+    const files: DiffFileTreeEntry[] = [
+      { path: "app/checkout.ts", status: "modified" },
+      { path: "lib/checkout.ts", status: "modified" },
+    ];
+    await mount({ files });
+    const field = () => renderer!.root.findByType(FileSearchField).props;
+    await act(async () => field().onValueChange("CHECKOUT"));
+    await act(async () => field().onStep(1));
+    expect(model().getFocusedPath()).toBe("lib/checkout.ts");
+    await update({ files: [{ path: "aaa/new.ts", status: "added" }, ...files] });
+    expect(field().value).toBe("CHECKOUT");
+    await act(async () => field().onOpen());
+    expect(targets).toEqual([
+      { type: "item", id: "lib/checkout.ts\0lib/checkout.ts", align: "start" },
+    ]);
+  });
+
+  it("steps between files when their folders also match", async () => {
+    await mount({
+      files: [
+        { path: "app/one/start.ts", status: "modified" },
+        { path: "app/two/end.ts", status: "added" },
+      ],
+    });
+    const field = () => renderer!.root.findByType(FileSearchField).props;
+    await act(async () => field().onValueChange("app/"));
+    await act(async () => field().onStep(1));
+    expect(model().getFocusedPath()).toBe("app/two/end.ts");
+    await act(async () => field().onStep(-1));
+    expect(model().getFocusedPath()).toBe("app/one/start.ts");
+  });
+
+  it("does not rebuild the tree or drop selection when a refresh keeps the same paths", async () => {
+    const files: DiffFileTreeEntry[] = [
+      ...diffFileTreeEntries([
+        {
+          type: "rename-changed",
+          prevName: "old/tag.ts",
+          name: "src/badge.ts",
+        } as FileDiffMetadata,
+        { type: "change", name: "test/tag.ts" } as FileDiffMetadata,
+      ]),
+    ];
+    await mount({ files, foldersKey: "same-paths" });
+    const field = () => renderer!.root.findByType(FileSearchField).props;
+    await act(async () => field().onValueChange("old/"));
+    await activate("src/badge.ts");
+    const resetSpy = vi.spyOn(model(), "resetPaths");
+    const closeSpy = vi.spyOn(model(), "closeSearch");
+    await update({ files: files.map((entry) => ({ ...entry })), foldersKey: "same-paths" });
+    expect(resetSpy).not.toHaveBeenCalled();
+    expect(closeSpy).not.toHaveBeenCalled();
+    expect(model().getSelectedPaths()).toEqual(["src/badge.ts"]);
+
+    await act(async () => field().onValueChange("tag"));
+    await act(async () => field().onValueChange("badge"));
+    resetSpy.mockClear();
+    closeSpy.mockClear();
+    await update({ files: files.map((entry) => ({ ...entry })), foldersKey: "same-paths" });
+    expect(resetSpy).not.toHaveBeenCalled();
+    expect(closeSpy).not.toHaveBeenCalled();
   });
 
   it("reissues the reveal when the sole selected file is activated again", async () => {

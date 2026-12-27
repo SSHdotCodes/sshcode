@@ -229,6 +229,36 @@ describe("createPageScrollController", () => {
     expect(container.scrollTop).toBe(stoppedAt);
   });
 
+  test("never moves back when a frame began before the key was handled", () => {
+    const clock = new TestClock();
+    const container = {
+      clientHeight: 600,
+      scrollHeight: 4_000,
+      scrollTop: 1_000,
+      getBoundingClientRect: () => ({ height: 600 }),
+    };
+    // A browser gives each frame the time it began, up to a frame before `now()`.
+    const controller = createPageScrollController({
+      getContainer: () => container,
+      getScrollPaddingBottomPx: () => 24,
+      env: {
+        ...clock.env,
+        requestAnimationFrame: (callback) =>
+          clock.env.requestAnimationFrame((time) => callback(time - 20)),
+      },
+    });
+    controller.handleKeyDown("PageDown");
+    let previous = container.scrollTop;
+    const steps: number[] = [];
+    for (let elapsed = 0; elapsed < PAGE_SCROLL_ANIMATION_MS + 300; elapsed += 4) {
+      clock.advanceBy(4, 4);
+      steps.push(container.scrollTop - previous);
+      previous = container.scrollTop;
+    }
+    expect(Math.min(...steps)).toBeGreaterThanOrEqual(0);
+    expect(container.scrollTop).toBeGreaterThan(1_576);
+  });
+
   test("notifies once when a page scroll starts", () => {
     const clock = new TestClock();
     const started: string[] = [];

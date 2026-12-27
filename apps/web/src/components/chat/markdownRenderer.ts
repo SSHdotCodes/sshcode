@@ -79,19 +79,15 @@ export function createMarkdownRenderer({
     });
   };
 
-  const render = (text: string): ReactElement => {
-    const key = keyPrefix + text;
-    const cached = rendered.get(key);
-    if (cached !== undefined) {
-      // Refresh its place in the eviction order.
-      rendered.delete(key);
-      rendered.set(key, cached);
-      return cached;
-    }
+  const parse = (text: string) => {
     const file = new VFile(text);
     const tree = processor.runSync(processor.parse(file), file) as Root;
     prepare(tree);
-    return toJsxRuntime(tree, {
+    return tree;
+  };
+
+  const element = (tree: Root) =>
+    toJsxRuntime(tree, {
       Fragment,
       components,
       ignoreInvalidStyle: true,
@@ -100,11 +96,39 @@ export function createMarkdownRenderer({
       passKeys: true,
       passNode: true,
     });
+
+  const lookup = (key: string) => {
+    const cached = rendered.get(key);
+    if (cached !== undefined) {
+      // Refresh its place in the eviction order.
+      rendered.delete(key);
+      rendered.set(key, cached);
+    }
+    return cached;
   };
+  const render = (text: string): ReactElement => lookup(keyPrefix + text) ?? element(parse(text));
+  const bodyKey = (text: string) => "body:" + keyPrefix + text;
 
   return Object.assign(render, {
-    remember(text: string, element: ReactElement) {
-      const key = keyPrefix + text;
+    tableSection(text: string, first: boolean, cacheHead = false) {
+      const key = first ? "head:" + keyPrefix + text : bodyKey(text);
+      const cached = lookup(key);
+      if (cached) return cached;
+      const tree = parse(text);
+      const nodes = tree.children.filter((child) => child.type !== "text" || child.value.trim());
+      const table = nodes[0];
+      if (nodes.length !== 1 || table?.type !== "element" || table.tagName !== "table") return null;
+      const children = table.children.filter(
+        (child) =>
+          child.type === "element" &&
+          (child.tagName === "tbody" || (first && child.tagName === "thead")),
+      );
+      const rows = element({ type: "root", children });
+      if (first && cacheHead) remember(key, rows);
+      return rows;
+    },
+    remember(text: string, element: ReactElement, body = false) {
+      const key = body ? bodyKey(text) : keyPrefix + text;
       if (!rendered.has(key)) remember(key, element);
     },
   });

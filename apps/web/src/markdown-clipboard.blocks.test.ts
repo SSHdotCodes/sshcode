@@ -4,7 +4,59 @@ import { expect, it } from "vite-plus/test";
 import {
   chatMarkdownClipboardPayload,
   serializeRenderedMarkdownFragment,
+  serializeTableElementToCsv,
+  serializeTableElementToHtml,
 } from "./markdown-clipboard";
+
+it.each([0, 3])("keeps a rowspan of %i from shifting the next group on rich paste", (span) => {
+  const table = document.createElement("table");
+  table.innerHTML =
+    "<thead><tr><th>Team</th><th>Count</th></tr></thead>" +
+    `<tbody><tr><td rowspan="${span}">North</td><td>1</td></tr><tr><td>2</td></tr></tbody>` +
+    "<tbody><tr><td>South</td><td>3</td></tr></tbody>";
+  const html = serializeTableElementToHtml(table);
+  const pasted = new DOMParser().parseFromString(html, "text/html").querySelector("table")!;
+  expect(serializeTableElementToCsv(pasted)).toBe("Team,Count\nNorth,1\n,2\nSouth,3");
+});
+
+it.each([
+  [0, 0, "| Sample | Mass | Count |\n| --- | --- | --- |", [["Sample", "Mass", "Count"]]],
+  [1, 1, "| 2 mg | 10 |\n| --- | --- |", [["2 mg", "10"]]],
+  [
+    1,
+    3,
+    "|  | 2 mg | 10 |\n| --- | --- | --- |\n| B | 3 mg | 20 |\n| C | 4 mg |  |",
+    [
+      ["", "2 mg", "10"],
+      ["B", "3 mg", "20"],
+      ["C", "4 mg", ""],
+    ],
+  ],
+] as const)(
+  "keeps the columns when dragging between cells in rows %i to %i",
+  (start, end, markdown, grid) => {
+    const table = document.createElement("table");
+    table.innerHTML =
+      "<thead><tr><th>Sample</th><th>Mass</th><th>Count</th></tr></thead>" +
+      "<tbody><tr><td>A</td><td>2 mg</td><td>10</td></tr></tbody>" +
+      "<tbody><tr><td>B</td><td>3 mg</td><td>20</td></tr><tr><td>C</td><td>4 mg</td><td>30</td></tr></tbody>";
+    document.body.append(table);
+    try {
+      const selection = document.getSelection()!;
+      const from = table.rows[start]!.cells[start === 0 ? 0 : 1]!.firstChild!;
+      const to = table.rows[end]!.cells[start === end ? 2 : 1]!.firstChild!;
+      selection.setBaseAndExtent(from, 0, to, to.textContent!.length);
+      const { text, html } = chatMarkdownClipboardPayload(selection)!;
+      expect(text).toBe(markdown);
+      const pasted = new DOMParser().parseFromString(html, "text/html").querySelector("table")!;
+      expect([...pasted.rows].map((row) => [...row.cells].map((cell) => cell.textContent))).toEqual(
+        grid,
+      );
+    } finally {
+      table.remove();
+    }
+  },
+);
 
 it.each([
   ["<ul><li>Parent<ul><li>Child</li></ul></li></ul>", "- Parent\n  - Child"],

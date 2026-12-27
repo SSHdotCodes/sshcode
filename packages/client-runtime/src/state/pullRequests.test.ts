@@ -1597,6 +1597,57 @@ it.effect("shares close, reopen, and merge with an untouched client's mounted PR
   ),
 );
 
+it.effect("stops checking for linked chats when the last pull request page closes", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      yield* Effect.addFinalizer(() => Effect.sync(() => vi.useRealTimers()));
+      let requests = 0;
+      const client = {
+        [WS_METHODS.pullRequestsSubscribeRefreshes]: () => Stream.never,
+        [WS_METHODS.pullRequestsLinkedThreads]: () =>
+          Effect.sync(() => {
+            requests++;
+            return { threads: [] };
+          }),
+      } as unknown as WsRpcProtocolClient;
+      const { atoms, registry } = yield* makeTestRuntime(client);
+      const query = atoms.linkedThreads({
+        environmentId: TARGET.environmentId,
+        input: { projectId: ProjectId.make("project-1"), repository: "acme/web", number: 1 },
+      });
+      const scheduled = Effect.callback<void>((resume) => {
+        registry.schedulerAsync.makeDispatcher().scheduleTask(() => resume(Effect.void), 0);
+      });
+      const read = scheduled.pipe(
+        Effect.andThen(AtomRegistry.getResult(registry, query, { suspendOnWaiting: true })),
+      );
+      const close = registry.mount(query);
+      const closeOther = registry.mount(query);
+      yield* read;
+      const initial = requests;
+      close();
+      yield* scheduled;
+      vi.advanceTimersByTime(10_000);
+      yield* read;
+      expect(requests).toBe(initial + 1);
+      closeOther();
+      // The refresh listener unsubscribes first, then the interval it was reading is released.
+      yield* scheduled;
+      yield* scheduled;
+      vi.advanceTimersByTime(30_000);
+      yield* scheduled;
+      expect(requests).toBe(initial + 1);
+
+      const closeAgain = registry.mount(query);
+      expect(Option.getOrNull(AsyncResult.value(registry.get(query)))).toEqual({ threads: [] });
+      yield* read;
+      expect(requests).toBe(initial + 2);
+      closeAgain();
+    }),
+  ),
+);
+
 it.effect("refreshes pull request activity after a comment is updated", () =>
   Effect.scoped(
     Effect.gen(function* () {

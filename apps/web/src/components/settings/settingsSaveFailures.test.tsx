@@ -41,7 +41,8 @@ vi.mock("../../state/server", () => ({
     providersValueAtom: () => "providers",
   },
 }));
-vi.mock("../../state/session", () => ({
+vi.mock("../../state/session", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../state/session")>()),
   readEnvironmentScope: () => true,
   useEnvironmentScope: () => true,
 }));

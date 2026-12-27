@@ -2,8 +2,8 @@
 
 ## First checkout
 
-Install `vp` using the [root README](../../README.md#install-vp). The checkout requires Node 24;
-Bun is optional. From the repository root:
+Follow the [source build requirements](../../README.md#build-from-source) and install `vp`.
+Bun is optional. From the repository root, run the following commands.
 
 ```sh
 vp i
@@ -106,31 +106,31 @@ vp lint <files>
 vp run --filter <package> typecheck
 ```
 
-The server's `BrowserObservations.test.ts` and `ServerBrowserPage.test.ts` exercise real
-Chromium DOM and ARIA behavior. Provision their browser with
-`bunx playwright-core install chromium --only-shell` from `apps/server` before running them.
-Playwright uses a browser cache under `HOME`; an empty test `HOME` needs its own provisioned
-cache. To share an explicit test cache, set the same absolute `PLAYWRIGHT_BROWSERS_PATH` for
-both the install command and the test run. Installing JavaScript dependencies alone does not
-provide this browser.
+The server’s browser tests need Chromium in addition to the JavaScript dependencies.
+From `apps/server`, install the full browser for the checkout’s Playwright version.
+
+```sh
+node node_modules/playwright-core/cli.js install chromium --no-shell
+```
+
+The headless shell alone can give different results for popup blocking. Playwright
+keeps its browser cache under `HOME`. If tests use a fresh home, install there too
+or set the same absolute `PLAYWRIGHT_BROWSERS_PATH` for the install and the tests.
 
 TypeScript workspaces typecheck with tsc-rs, which has Effect diagnostics built in.
 Keep `typescript`, `@effect/tsgo`, and the `effect-tsgo patch` prepare step: editors
 still use them for Effect quick fixes and refactors. Keep `@effect/tsgo` on the
 effect-tsgo version that tsc-rs ports (see the tsc-rs README), or the two disagree
 on rule names.
-Marketing keeps `astro check` for Astro files.
 
-Use `vp run lint:mobile` for native mobile changes. CI owns the full suite; see
-[ci.yml](../../.github/workflows/ci.yml) for its current jobs.
-The [manual Windows lane](../../.github/workflows/windows-tests.yml) is available for focused
-Windows investigation while that suite is not a required gate.
+Use `vp run lint:mobile` for native mobile changes. See
+[ci.yml](../../.github/workflows/ci.yml) for the checks that run on pull requests.
 
 ### Unused code
 
 `vp run knip:check` checks unused files and dependencies across the repo, then
 unused runtime exports in `apps/server`, `apps/desktop`, `apps/web`, and every internal package under
-`packages/`. CI enforces both checks.
+`packages/`.
 Exported types and Effect schemas are allowed without consumers. The schema preprocessor
 recognizes schema types, including aliases and schema classes; functions that create or decode
 schemas remain checked. Canonical Effect service construction APIs stay exported with an explicit

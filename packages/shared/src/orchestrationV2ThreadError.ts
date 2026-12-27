@@ -205,8 +205,8 @@ export function automaticProviderRetryPresentation(
     case "scheduled":
       if (retry.networkDeadline)
         return {
-          label: `Network problem. Retrying when the connection is back (${progress})`,
-          detail: `${item.failure.message} Send a message to try now, or Stop to cancel.`,
+          label: `Continuing when the connection is back (${progress})`,
+          detail: `${item.failure.message} The chat will keep waiting. Send a message to try now, or press Stop to cancel.`,
         };
       return {
         label: `Automatic provider retry (${progress})`,

@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import { WS_METHODS } from "@t3tools/contracts";
+import { ORCHESTRATION_V2_WS_METHODS, WS_METHODS } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
@@ -8,19 +8,29 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { Rpc, RpcGroup, RpcMessage, RpcSerialization, RpcServer } from "effect/rpc";
 
-import { withTerminalOutputWindow } from "./OutputProtocol.ts";
+import { withOutputWindow } from "./wsOutputWindow.ts";
 
-describe("terminal output window", () => {
+describe("RPC output window", () => {
   it.effect.each([
+    { tag: ORCHESTRATION_V2_WS_METHODS.searchThreadsStream, size: 1, limit: 8 },
+    { tag: ORCHESTRATION_V2_WS_METHODS.searchThreadStream, size: 1, limit: 8 },
+    { tag: ORCHESTRATION_V2_WS_METHODS.searchThreadsStream, size: 32 * 1024, limit: 2 },
+    { tag: ORCHESTRATION_V2_WS_METHODS.searchThreadStream, size: 64 * 1024, limit: 1 },
+    { tag: ORCHESTRATION_V2_WS_METHODS.searchThreadsStream, size: 1, limit: 1, roundTrip: 2 },
+    { tag: ORCHESTRATION_V2_WS_METHODS.searchThreadsStream, size: 1, limit: 8, roundTrip: 80 },
     { tag: WS_METHODS.terminalAttach, size: 1, limit: 8 },
     { tag: WS_METHODS.terminalObserve, size: 1, limit: 8 },
     { tag: WS_METHODS.subscribeTerminalEvents, size: 1, limit: 8 },
     { tag: WS_METHODS.terminalAttach, size: 64 * 1024, limit: 1 },
     { tag: WS_METHODS.terminalObserve, size: 64 * 1024, limit: 1 },
     { tag: WS_METHODS.subscribeTerminalMetadata, size: 1, limit: 1 },
-  ])("limits $tag with $size-byte values to $limit pending chunks", ({ tag, size, limit }) =>
+  ])("limits $tag with $size-byte values to $limit pending chunks", (example) =>
     Effect.gen(function* () {
-      const group = RpcGroup.make(Rpc.make(tag, { success: Schema.String, stream: true }));
+      const { tag, size, limit } = example;
+      const group = RpcGroup.make(
+        Rpc.make(tag, { success: Schema.String, stream: true }),
+        Rpc.make(WS_METHODS.subscribeServerConfig, { success: Schema.String, stream: true }),
+      );
       const output = yield* Queue.unbounded<string>();
       const responses = yield* Queue.unbounded<RpcMessage.FromServerEncoded>();
       const receive = yield* Deferred.make<Parameters<RpcServer.Protocol["Service"]["run"]>[0]>();
@@ -43,11 +53,27 @@ describe("terminal output window", () => {
         }),
       );
       yield* RpcServer.make(group).pipe(
-        Effect.provide(group.toLayerHandler(tag, () => Stream.fromQueue(output))),
-        Effect.provideService(RpcServer.Protocol, withTerminalOutputWindow(protocol)),
+        Effect.provide([
+          group.toLayerHandler(tag, () => Stream.fromQueue(output)),
+          group.toLayerHandler(WS_METHODS.subscribeServerConfig, () => Stream.make("ready")),
+        ]),
+        Effect.provideService(RpcServer.Protocol, withOutputWindow(protocol)),
         Effect.forkScoped,
       );
       const write = yield* Deferred.await(receive);
+      if ("roundTrip" in example) {
+        yield* write(0, {
+          _tag: "Request",
+          id: "0",
+          tag: WS_METHODS.subscribeServerConfig,
+          payload: null,
+          headers: [],
+        });
+        assert.equal((yield* Queue.take(responses))._tag, "Chunk");
+        yield* TestClock.adjust(example.roundTrip);
+        yield* write(0, { _tag: "Ack", requestId: "0" });
+        assert.equal((yield* Queue.take(responses))._tag, "Exit");
+      }
       yield* write(0, { _tag: "Request", id: "1", tag, payload: null, headers: [] });
 
       for (let index = 0; index < limit; index++) {

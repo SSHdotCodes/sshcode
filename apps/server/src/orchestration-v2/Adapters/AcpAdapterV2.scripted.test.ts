@@ -2,6 +2,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
+  ANTIGRAVITY_DEFAULT_MODEL,
   EnvironmentId,
   MessageId,
   type ModelSelection,
@@ -26,6 +27,9 @@ import {
   makeAcpAdapterV2,
 } from "@t3tools/provider-acp/server/adapter";
 import { ACP_SESSION_MODE_OPTION_ID } from "@t3tools/provider-acp/server/sessionConfig";
+import { AcpRegistryAdapterV2Driver } from "@t3tools/provider-acp-registry/server";
+import { AcpRegistryCatalog } from "@t3tools/provider-acp-registry/server/AcpRegistrySupport";
+import { makeAcpRegistryAdapterV2 } from "@t3tools/provider-acp-registry/testing";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -42,9 +46,13 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Sink from "effect/Sink";
+import { vi } from "vite-plus/test";
 import * as TestClock from "effect/testing/TestClock";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
+import { makeAntigravityAdapterV2 } from "./AntigravityAdapterV2.ts";
 
 type Runtime = AcpSessionRuntime.AcpSessionRuntime["Service"];
 
@@ -58,12 +66,16 @@ const firstInstanceId = ProviderInstanceId.make("acp-scripted");
 const threadId = ThreadId.make("thread-acp-scripted");
 const sessionId = "scripted-session";
 const grokSettings = Schema.decodeSync(GrokSettings)({});
+const registrySettings = Schema.decodeUnknownEffect(AcpRegistryAdapterV2Driver.configSchema);
 
 /** One opened session of an agent whose every message the test sends. */
 const openAgent = Effect.fnUntraced(function* (
   options: {
+    readonly program?: string;
     readonly flavor?: Partial<AcpAdapterV2Flavor>;
     readonly runtime?: Partial<Runtime>;
+    readonly protocolVersion?: number;
+    readonly clientTerminals?: boolean;
     readonly setup?: Partial<AcpSessionRuntime.AcpSessionRuntimeStartResult["sessionSetupResult"]>;
     readonly policy?: Partial<ProviderAdapter.ProviderAdapterV2RuntimePolicy>;
     readonly modelOptions?: NonNullable<ModelSelection["options"]>;
@@ -76,7 +88,7 @@ const openAgent = Effect.fnUntraced(function* (
   const instanceId = options.instanceId ?? firstInstanceId;
   const modelSelection: ModelSelection = {
     instanceId,
-    model: "default",
+    model: options.program === "antigravity" ? ANTIGRAVITY_DEFAULT_MODEL : "default",
     ...(options.modelOptions === undefined ? {} : { options: options.modelOptions }),
   };
   const handlers: { -readonly [K in keyof Runtime]?: unknown } = {};
@@ -85,11 +97,12 @@ const openAgent = Effect.fnUntraced(function* (
       handlers[name] = handler;
     });
   const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
+  const updates: Array<Parameters<Runtime["handleSessionUpdate"]>[0]> = [];
   let prompt = yield* Deferred.make<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>();
   const started: AcpSessionRuntime.AcpSessionRuntimeStartResult = {
     sessionId,
     initializeResult: {
-      protocolVersion: 1,
+      protocolVersion: options.protocolVersion ?? 1,
       agentCapabilities: { loadSession: true },
     },
     sessionSetupResult: { sessionId, ...options.setup },
@@ -103,6 +116,16 @@ const openAgent = Effect.fnUntraced(function* (
       drainEvents: Effect.void,
       getModeState: Effect.succeed(undefined),
       getConfigOptions: Effect.succeed([]),
+      handleRequestPermission: keep("handleRequestPermission"),
+      handleElicitation: keep("handleElicitation"),
+      handleReadTextFile: keep("handleReadTextFile"),
+      handleSessionUpdate: (handler) =>
+        Effect.sync(() => {
+          updates.push(handler);
+          handlers.handleSessionUpdate = (notification: EffectAcpSchema.SessionNotification) =>
+            Effect.forEach(updates, (update) => update(notification), { discard: true });
+        }),
+      isPromptActive: Effect.suspend(() => Effect.map(Deferred.isDone(prompt), (done) => !done)),
       cancel: Effect.suspend(() => Deferred.succeed(prompt, { stopReason: "cancelled" })).pipe(
         Effect.asVoid,
       ),
@@ -123,20 +146,48 @@ const openAgent = Effect.fnUntraced(function* (
     },
   );
   let runtimeInput: AcpAdapterV2RuntimeInput;
-  const adapter = yield* makeAcpAdapterV2({
+  const makeRuntime = (input: AcpAdapterV2RuntimeInput) => {
+    runtimeInput = input;
+    return Effect.succeed(fake);
+  };
+  const common = {
     instanceId,
     selfInvocation: yield* resolveSelfInvocation(),
-    continuationRequests: { offer: (request) => Effect.sync(() => void offers.push(request)) },
-    flavor: {
-      driver: ProviderDriverKind.make("acp-test"),
-      capabilities: AcpProviderCapabilitiesV2,
-      makeRuntime: (input) => {
-        runtimeInput = input;
-        return Effect.succeed(fake);
-      },
-      ...options.flavor,
+    continuationRequests: {
+      offer: (request: ProviderContinuationRequests.ProviderContinuationRequest) =>
+        Effect.sync(() => void offers.push(request)),
     },
-  });
+  };
+  const adapter = yield* options.program === undefined
+    ? makeAcpAdapterV2({
+        ...common,
+        ...(options.clientTerminals ? { clientTerminals: {} } : {}),
+        flavor: {
+          driver: ProviderDriverKind.make("acp-test"),
+          capabilities: AcpProviderCapabilitiesV2,
+          makeRuntime,
+          ...options.flavor,
+        },
+      })
+    : options.program === "antigravity"
+      ? makeAntigravityAdapterV2({
+          ...common,
+          makeRuntime: () => Effect.succeed(fake),
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.undefined,
+        })
+      : makeAcpRegistryAdapterV2({
+          ...common,
+          environment: {},
+          settings: yield* registrySettings({ agentId: options.program }),
+          makeRuntime,
+        }).pipe(
+          Effect.provide(
+            Layer.mock(AcpRegistryCatalog)({
+              resolve: () => Effect.die("the runtime is injected"),
+            }),
+          ),
+        );
   const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
     runtimeMode: "full-access",
     interactionMode: "default",
@@ -222,6 +273,26 @@ const openAgent = Effect.fnUntraced(function* (
     turn,
     settle,
     runtimeInput: () => runtimeInput,
+    steerFirstTurn: (messageId: MessageId) => {
+      const running = events.findLast((event) => event.type === "provider_turn.updated")!;
+      return session.steerTurn({
+        threadId,
+        runId: turn(1).runId,
+        providerThread,
+        providerTurnId: running.providerTurn.id,
+        message: turn(1, { messageId, text: "Also test." }).message,
+      });
+    },
+    dialogue: () =>
+      events.flatMap((event) =>
+        event.type === "steer.updated" && event.status === "completed" && event.atPromptStart
+          ? [event.messageId]
+          : event.type === "turn_item.updated" &&
+              event.turnItem.type === "assistant_message" &&
+              !event.turnItem.streaming
+            ? [event.turnItem.text]
+            : [],
+      ),
     handler: <K extends keyof Runtime>(name: K) =>
       handlers[name] as Runtime[K] extends (handler: infer H) => unknown ? H : never,
     send: (update: EffectAcpSchema.SessionUpdate, session = sessionId) =>
@@ -250,6 +321,34 @@ const openAgent = Effect.fnUntraced(function* (
 
 const messages = (items: ReadonlyArray<OrchestrationV2TurnItem>) =>
   items.flatMap((item) => (item.type === "assistant_message" ? [item.text] : []));
+
+it.effect("places a steer read before its acknowledgement between the two replies only once", () =>
+  Effect.gen(function* () {
+    let extension: AcpAdapterV2ExtensionContext;
+    const messageId = MessageId.make("also");
+    const delivered = Effect.suspend(() => extension.steerRead({ sessionId, messageId }));
+    const agent = yield* openAgent({
+      flavor: {
+        steerReportsRead: true,
+        registerExtensions: (context) =>
+          Effect.sync(() => {
+            extension = context;
+          }),
+        // Qwen can drain the queue before its midTurnSendNow request returns.
+        steer: () => delivered,
+      },
+    });
+    yield* agent.session.startTurn(agent.turn(1));
+    yield* agent.settle;
+    yield* agent.say("Working.");
+    yield* agent.steerFirstTurn(messageId);
+    yield* agent.say("Test ");
+    yield* delivered;
+    yield* agent.say("passed.");
+    yield* agent.endPrompt();
+    assert.deepEqual(agent.dialogue(), ["Working.", messageId, "Test passed."]);
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
 
 it.effect("prepares the eight command servers once for an ACP session, across prompts", () =>
   Effect.gen(function* () {
@@ -367,6 +466,772 @@ it.live("a question that comes as a permission request keeps its own card as wel
   }).pipe(Effect.provide(layerTest), Effect.scoped),
 );
 
+it.live("a tool id counted from the start again keeps the earlier turn's card", () =>
+  Effect.gen(function* () {
+    const read = Effect.fnUntraced(function* (
+      agent: Effect.Success<ReturnType<typeof openAgent>>,
+      ordinal: number,
+      title: string,
+    ) {
+      yield* agent.session.startTurn(agent.turn(ordinal));
+      yield* agent.settle;
+      yield* agent.send({ sessionUpdate: "tool_call", toolCallId: "call_1", title, kind: "read" });
+      yield* agent.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call_1",
+        status: "completed",
+      });
+      yield* agent.endPrompt();
+      return agent.items().filter((item) => item.nativeItemRef?.nativeId === "call_1");
+    });
+    const first = yield* openAgent();
+    const before = yield* read(first, 1, "Read alpha.txt");
+    // The program was started again and numbers its tools from 1, as it did the first time.
+    const again = yield* openAgent({ resume: first.providerThread });
+    const after = yield* read(again, 2, "Read beta.txt");
+    assert.lengthOf(before, 1);
+    assert.lengthOf(after, 1);
+    assert.notEqual(after[0]!.id, before[0]!.id);
+    assert.notEqual(after[0]!.nodeId, before[0]!.nodeId);
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect.each(["ordinary", "background", "timer", "monitor", "detached shell"] as const)(
+  "a late %s tool update stays on its original card",
+  (kind) =>
+    Effect.gen(function* () {
+      const grok = kind === "monitor" || kind === "detached shell";
+      const { makeRuntime: _, ...grokFlavor } = makeGrokAcpAdapterFlavor(
+        {
+          instanceId: firstInstanceId,
+          settings: grokSettings,
+          environment: {},
+          hostPlatform: "linux",
+          selfInvocation: yield* resolveSelfInvocation(),
+        },
+        "/workspace",
+      );
+      const agent = yield* openAgent({
+        flavor: grok
+          ? grokFlavor
+          : {
+              enablePostSettleContinuation: true,
+              steer: () => Effect.void,
+              ...(kind === "background"
+                ? {
+                    isBackgroundCommand: (tool) =>
+                      tool.kind === "execute" && tool.status === "inProgress",
+                  }
+                : {}),
+              ...(kind === "timer"
+                ? {
+                    promptHoldsBackgroundWork: () => false,
+                    extractBackgroundTaskId: (tool) => tool.toolCallId,
+                    isPersistentBackgroundTool: () => true,
+                  }
+                : {}),
+            },
+        runtime: { setSessionModel: () => Effect.succeed({}) },
+      });
+      const toolCallId = "build";
+      const taskId = "00000000-0000-4000-8000-000000000001";
+      yield* agent.session.startTurn(agent.turn(1));
+      yield* agent.settle;
+      yield* agent.send({
+        sessionUpdate: "tool_call",
+        toolCallId,
+        title: kind === "monitor" ? "monitor" : "build",
+        kind: "execute",
+        status: grok ? "completed" : "in_progress",
+        rawInput:
+          kind === "monitor"
+            ? { command: "build", variant: "Monitor", persistent: true }
+            : { command: "build" },
+        ...(kind === "monitor"
+          ? { rawOutput: { type: "Monitor", taskId, persistent: true } }
+          : kind === "detached shell"
+            ? { rawOutput: { type: "BackgroundTaskStarted", task_id: taskId } }
+            : {}),
+      });
+      if (kind === "ordinary") {
+        yield* agent.settle;
+        const running = agent.events.findLast((event) => event.type === "provider_turn.updated")!;
+        yield* agent.session.steerTurn({
+          threadId,
+          runId: agent.turn(1).runId,
+          providerThread: agent.providerThread,
+          providerTurnId: running.providerTurn.id,
+          message: agent.turn(1, { messageId: MessageId.make("also"), text: "Also test." }).message,
+        });
+      }
+      yield* agent.say("Started.");
+      yield* agent.endPrompt();
+      yield* TestClock.adjust("2 seconds");
+      const command = () =>
+        agent.items().filter((item) => item.nativeItemRef?.nativeId === toolCallId);
+      const original = command()[0]!;
+      assert.equal(original.runId, "run-1");
+      assert.isTrue(agent.events.some((event) => event.type === "turn.terminal"));
+      yield* agent.session.startTurn(agent.turn(2));
+      yield* agent.settle;
+      yield* agent.handler("handleSessionUpdate")({
+        sessionId,
+        _meta: { isReplay: true },
+        update: { sessionUpdate: "tool_call", toolCallId, title: "old", status: "failed" },
+      });
+      yield* agent.send({
+        sessionUpdate: "tool_call_content_chunk",
+        toolCallId,
+        content: { type: "content", content: { type: "text", text: "progress" } },
+      });
+      yield* agent.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId,
+        status: "in_progress",
+        rawOutput: "building",
+      });
+      yield* agent.settle;
+      assert.lengthOf(command(), 1);
+      if (kind === "ordinary") assert.equal(command()[0]?.status, "completed");
+      yield* agent.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId,
+        status: "completed",
+        rawOutput: { type: "Bash", exit_code: 0, output: "built" },
+      });
+      yield* agent.endPrompt();
+      yield* TestClock.adjust("2 seconds");
+      assert.deepEqual(
+        command().map((item) => [
+          item.id,
+          item.nodeId,
+          item.runId,
+          item.status,
+          item.type === "command_execution" ? item.output : null,
+        ]),
+        [[original.id, original.nodeId, original.runId, "completed", "built"]],
+      );
+      if (kind === "monitor") assert.isFalse(yield* agent.session.hasPendingBackgroundWork!);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect.each(["devin", "kimi", "mistral-vibe", "qwen-code", "hermes", "antigravity"])(
+  "%s sends a late tool result back to its first turn",
+  (program) =>
+    Effect.gen(function* () {
+      const agent = yield* openAgent({
+        program,
+        runtime: { setSessionModel: () => Effect.succeed({}), setMode: () => Effect.succeed({}) },
+      });
+      const toolCallId = "read1";
+      yield* agent.session.startTurn(agent.turn(1));
+      yield* agent.settle;
+      yield* agent.send({
+        sessionUpdate: "tool_call",
+        toolCallId,
+        title: "Read",
+        kind: "read",
+        status: "in_progress",
+      });
+      yield* agent.say("Checking.");
+      yield* agent.endPrompt();
+      yield* TestClock.adjust("2 seconds");
+      assert.isTrue(agent.events.some((event) => event.type === "turn.terminal"));
+      yield* agent.session.startTurn(agent.turn(2));
+      yield* agent.settle;
+      yield* agent.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId,
+        status: "failed",
+        rawOutput: "missing",
+      });
+      yield* agent.endPrompt();
+      yield* TestClock.adjust("2 seconds");
+      assert.deepEqual(
+        agent
+          .items()
+          .filter((item) => item.nativeItemRef?.nativeId === toolCallId)
+          .map((item) => [item.runId, item.status]),
+        [[RunId.make("run-1"), "failed"]],
+      );
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect("one busy turn cannot evict its own first call before its late result", () =>
+  Effect.gen(function* () {
+    const agent = yield* openAgent();
+    const busy = Effect.fnUntraced(function* (turn: number) {
+      yield* agent.session.startTurn(agent.turn(turn));
+      yield* agent.settle;
+      for (let index = 0; index < (turn === 1 ? 20 : 1); index++) {
+        yield* agent.send({
+          sessionUpdate: "tool_call",
+          toolCallId: `check-${turn}-${index}`,
+          title: "Check",
+          kind: "execute",
+          status: "in_progress",
+        });
+      }
+      yield* agent.endPrompt();
+    });
+    const received = Effect.fnUntraced(function* (turn: number) {
+      yield* agent.session.startTurn(agent.turn(turn));
+      yield* agent.settle;
+      yield* agent.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "check-1-0",
+        status: "completed",
+        rawOutput: "passed",
+      });
+      yield* agent.endPrompt();
+      assert.deepEqual(
+        agent
+          .items()
+          .filter((item) => item.nativeItemRef?.nativeId === "check-1-0")
+          .map((item) => [item.runId, item.type === "command_execution" ? item.output : null]),
+        [["run-1", "passed"]],
+      );
+    });
+    yield* busy(1);
+    yield* busy(2);
+    yield* received(3);
+    // A repeated end is still no new call once the earlier turn's outputs are gone.
+    for (let turn = 4; turn < 24; turn++) yield* busy(turn);
+    yield* received(24);
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect("a fresh tool_call in the same session can reuse a finished id", () =>
+  Effect.gen(function* () {
+    const agent = yield* openAgent();
+    for (const ordinal of [1, 2]) {
+      yield* agent.session.startTurn(agent.turn(ordinal));
+      yield* agent.settle;
+      yield* agent.send({
+        sessionUpdate: "tool_call",
+        toolCallId: "read",
+        title: "Read",
+        kind: "read",
+      });
+      yield* agent.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "read",
+        status: "completed",
+      });
+      yield* agent.endPrompt();
+    }
+    assert.deepEqual(
+      agent
+        .items()
+        .filter((item) => item.nativeItemRef?.nativeId === "read")
+        .map((item) => [item.runId, item.status]),
+      [
+        [RunId.make("run-1"), "completed"],
+        [RunId.make("run-2"), "completed"],
+      ],
+    );
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect.each([
+  {
+    case: "repeats a continued answer after reporting usage for each part",
+    chunks: ["Trying ", "again", null, "Done", null, "\n\nTrying again\nDone"],
+    expected: "Trying again\nDone",
+  },
+  {
+    case: "can repeat text inside a single completion",
+    chunks: ["one", "two", "\n\none\ntwo"],
+    expected: "onetwo\n\none\ntwo",
+  },
+  {
+    case: "can start another paragraph with similar text",
+    chunks: ["one", null, "two", null, "\n\none\ntwo more"],
+    expected: "onetwo\n\none\ntwo more",
+  },
+])("Hermes $case", ({ chunks, expected }) =>
+  Effect.gen(function* () {
+    const agent = yield* openAgent({ program: "hermes" });
+    yield* agent.session.startTurn(agent.turn(1));
+    yield* agent.settle;
+    for (const text of chunks) {
+      yield* agent.send(
+        text === null
+          ? { sessionUpdate: "usage_update", used: 1, size: 100 }
+          : {
+              sessionUpdate: "agent_message_chunk",
+              messageId: "reply",
+              content: { type: "text", text },
+            },
+      );
+    }
+    yield* agent.endPrompt();
+    assert.deepEqual(messages(agent.items()), [expected]);
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect("keeps output from a new terminal attached to a reused ACP call id", () =>
+  Effect.gen(function* () {
+    const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+    yield* Effect.addFinalizer(() => Effect.sync(() => kill.mockRestore()));
+    const output = yield* Deferred.make<Uint8Array>();
+    const spawner = ChildProcessSpawner.make(() =>
+      Effect.succeed(
+        ChildProcessSpawner.makeHandle({
+          pid: ChildProcessSpawner.ProcessId(4194300),
+          exitCode: Deferred.await(output).pipe(Effect.as(ChildProcessSpawner.ExitCode(0))),
+          isRunning: Deferred.isDone(output).pipe(Effect.map((done) => !done)),
+          kill: () => Effect.void,
+          stdin: Sink.drain,
+          stdout: Stream.fromEffect(Deferred.await(output)),
+          stderr: Stream.empty,
+          all: Stream.empty,
+          getInputFd: () => Sink.drain,
+          getOutputFd: () => Stream.empty,
+          unref: Effect.succeed(Effect.void),
+        }),
+      ),
+    );
+    const agent = yield* openAgent({ clientTerminals: true }).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
+    yield* agent.session.startTurn(agent.turn(1));
+    yield* agent.settle;
+    const call = {
+      sessionUpdate: "tool_call" as const,
+      toolCallId: "terminal",
+      kind: "execute" as const,
+      status: "in_progress" as const,
+      title: "Run command",
+    };
+    yield* agent.send({ ...call, rawInput: { command: "first" } });
+    yield* agent.send({
+      sessionUpdate: "tool_call_update",
+      toolCallId: call.toolCallId,
+      status: "completed",
+      rawOutput: "first output",
+    });
+    const terminal = yield* agent.handler("handleCreateTerminal")(
+      { sessionId, command: "second" },
+      { requestId: "create", method: "terminal/create" },
+    );
+    yield* agent.send({
+      ...call,
+      rawInput: { command: "second" },
+      content: [{ type: "terminal", terminalId: terminal.terminalId }],
+    });
+    yield* Deferred.succeed(output, new TextEncoder().encode("second output"));
+    yield* agent.handler("handleTerminalWaitForExit")(
+      { sessionId, ...terminal },
+      { requestId: "wait", method: "terminal/wait_for_exit" },
+    );
+    yield* agent.send({
+      sessionUpdate: "tool_call_update",
+      toolCallId: call.toolCallId,
+      status: "completed",
+    });
+    yield* agent.send({ ...call, rawInput: { command: "third" } });
+    yield* agent.send({
+      sessionUpdate: "tool_call_update",
+      toolCallId: call.toolCallId,
+      status: "completed",
+    });
+    yield* agent.endPrompt();
+    assert.deepEqual(
+      agent
+        .items()
+        .flatMap((item) => (item.type === "command_execution" ? [[item.input, item.output]] : [])),
+      [
+        ["first", "first output"],
+        ["second", "second output"],
+        ["third", undefined],
+      ],
+    );
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect("keeps a read when a later command starts with the same ACP id", () =>
+  Effect.gen(function* () {
+    const agent = yield* openAgent();
+    yield* agent.session.startTurn(agent.turn(1));
+    yield* agent.settle;
+    const toolCallId = "same";
+    yield* agent.send({
+      sessionUpdate: "tool_call",
+      toolCallId,
+      title: "Read notes",
+      kind: "read",
+    });
+    yield* agent.send({ sessionUpdate: "tool_call_update", toolCallId, status: "completed" });
+    yield* agent.send({ sessionUpdate: "tool_call", toolCallId, title: "Run" });
+    yield* agent.send({
+      sessionUpdate: "tool_call_update",
+      toolCallId,
+      kind: "execute",
+      rawInput: { command: "pwd" },
+      status: "completed",
+      rawOutput: "here",
+    });
+    yield* agent.endPrompt();
+    assert.deepEqual(
+      agent
+        .items()
+        .filter((item) => item.nativeItemRef?.nativeId === toolCallId)
+        .map((item) => [item.type, item.status]),
+      [
+        ["dynamic_tool", "completed"],
+        ["command_execution", "completed"],
+      ],
+    );
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect("MiniMax reads a follow-up at the start of its next named reply", () =>
+  Effect.gen(function* () {
+    const agent = yield* openAgent({
+      program: "minimax-code",
+      runtime: { request: () => Effect.succeed({ mode: "steered" }) },
+    });
+    const say = (messageId: string, text: string) =>
+      agent.send({
+        sessionUpdate: "agent_message_chunk",
+        messageId,
+        content: { type: "text", text },
+      });
+    yield* agent.session.startTurn(agent.turn(1));
+    yield* agent.settle;
+    yield* say("reply-1", "First ");
+    const messageId = MessageId.make("also");
+    yield* agent.steerFirstTurn(messageId);
+    yield* say("reply-1", "reply.");
+    yield* say("reply-2", "Second reply.");
+    yield* agent.endPrompt();
+    assert.deepEqual(agent.dialogue(), ["First reply.", messageId, "Second reply."]);
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect("Grok 2 separates the reply to a delivered steer without response_completed", () =>
+  Effect.gen(function* () {
+    const { makeRuntime: _, ...flavor } = makeGrokAcpAdapterFlavor(
+      {
+        instanceId: firstInstanceId,
+        settings: grokSettings,
+        environment: {},
+        hostPlatform: "linux",
+        selfInvocation: yield* resolveSelfInvocation(),
+      },
+      "/workspace",
+    );
+    const messageId = MessageId.make("also");
+    let settle: (state: string) => Effect.Effect<void, EffectAcpErrors.AcpError> = () =>
+      Effect.void;
+    const agent = yield* openAgent({
+      flavor,
+      runtime: {
+        setSessionModel: () => Effect.succeed({}),
+        request: () => Effect.succeed({ status: "queued" }),
+        handleExtNotification: (method, schema, handler) =>
+          Effect.sync(() => {
+            if (method === "_x.ai/session/steer_settled")
+              settle = (state) =>
+                handler(
+                  Schema.decodeUnknownSync(schema)({ sessionId, interjectionId: messageId, state }),
+                );
+          }),
+      },
+    });
+    yield* agent.session.startTurn(agent.turn(1));
+    yield* agent.settle;
+    yield* agent.say("First ");
+    yield* agent.steerFirstTurn(messageId);
+    yield* settle("queued");
+    yield* agent.say("reply.");
+    yield* settle("delivered");
+    yield* agent.say("Second reply.");
+    yield* agent.endPrompt();
+    assert.deepEqual(messages(agent.items()), ["First reply.", "Second reply."]);
+    assert.deepEqual(agent.dialogue(), ["First reply.", messageId, "Second reply."]);
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect("Grok can start another command with the same id in one answer", () =>
+  Effect.gen(function* () {
+    const agent = yield* openAgent();
+    yield* agent.session.startTurn(agent.turn(1));
+    yield* agent.settle;
+    for (const output of ["first", "second", "third"]) {
+      const toolCallId = "call_repeat";
+      const rawInput = { command: `printf ${output}` };
+      yield* agent.send({
+        sessionUpdate: "tool_call",
+        toolCallId,
+        title: "run_terminal_command",
+        rawInput,
+      });
+      yield* agent.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId,
+        kind: "execute",
+        title: `Execute ${rawInput.command}`,
+        rawInput,
+      });
+      for (const rawOutput of ["", output]) {
+        yield* agent.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId,
+          status: "completed",
+          rawOutput,
+        });
+      }
+    }
+    yield* agent.endPrompt();
+    assert.deepEqual(
+      agent
+        .items()
+        .flatMap((item) =>
+          item.type === "command_execution"
+            ? [[item.nativeItemRef?.nativeId, item.status, item.output]]
+            : [],
+        ),
+      ["first", "second", "third"].map((output) => ["call_repeat", "completed", output]),
+    );
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.live(
+  "Grok keeps a second command whose initial tool_call omits rawInput and does not leak the first command into its approval",
+  () =>
+    Effect.gen(function* () {
+      const agent = yield* openAgent({ policy: { runtimeMode: "approval-required" } });
+      yield* agent.session.startTurn(agent.turn(1, {}, { runtimeMode: "approval-required" }));
+      yield* agent.settle;
+      // First command completes under call_repeat.
+      yield* agent.send({
+        sessionUpdate: "tool_call",
+        toolCallId: "call_repeat",
+        title: "run_terminal_command",
+        rawInput: { command: "printf first" },
+      });
+      yield* agent.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call_repeat",
+        kind: "execute",
+        title: "Execute printf first",
+        rawInput: { command: "printf first" },
+      });
+      yield* agent.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call_repeat",
+        status: "completed",
+        rawOutput: "first",
+      });
+      // Second command asks for permission before its tool_call arrives, without rawInput;
+      // the completed first command must not leak into its approval prompt.
+      const permission = yield* agent
+        .handler("handleRequestPermission")(
+          {
+            sessionId,
+            toolCall: {
+              toolCallId: "call_repeat",
+              kind: "execute",
+              title: "Execute printf second",
+            },
+            options: [
+              { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+              { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+            ],
+          },
+          { requestId: "perm-second", method: "session/request_permission" },
+        )
+        .pipe(Effect.forkScoped);
+      yield* agent.settle;
+      const approval = agent.items().find((item) => item.type === "approval_request");
+      if (approval?.type !== "approval_request") return yield* Effect.die("Missing approval");
+      assert.notInclude(approval.prompt ?? "", "printf first");
+      const response = yield* agent.session
+        .respondToRuntimeRequest({
+          requestId: approval.requestId,
+          decision: "accept",
+        })
+        .pipe(Effect.forkScoped);
+      yield* Fiber.join(permission);
+      yield* agent.runtimeInput().onOutgoingResponse!("perm-second");
+      yield* Fiber.join(response);
+      // Second command opens with tool_call carrying no rawInput yet; rawInput arrives on update.
+      yield* agent.send({
+        sessionUpdate: "tool_call",
+        toolCallId: "call_repeat",
+        title: "run_terminal_command",
+      });
+      yield* agent.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call_repeat",
+        kind: "execute",
+        title: "Execute printf second",
+        rawInput: { command: "printf second" },
+      });
+      yield* agent.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call_repeat",
+        status: "completed",
+        rawOutput: "second",
+      });
+      yield* agent.endPrompt();
+      assert.deepEqual(
+        agent
+          .items()
+          .flatMap((item) =>
+            item.type === "command_execution" ? [[item.input, item.status, item.output]] : [],
+          ),
+        [
+          ["printf first", "completed", "first"],
+          ["printf second", "completed", "second"],
+        ],
+      );
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect("ACP v2 opens a new call with an update, also under an id that was used before", () =>
+  Effect.gen(function* () {
+    const agent = yield* openAgent({ protocolVersion: 2 });
+    const read = (output: string) =>
+      agent.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "read",
+        title: "Read",
+        kind: "read",
+        status: "completed",
+        rawOutput: output,
+      });
+    const cards = () =>
+      agent
+        .items()
+        .filter((item) => item.nativeItemRef?.nativeId === "read")
+        .map((item) => [item.runId, item.status]);
+    for (const ordinal of [1, 2]) {
+      yield* agent.session.startTurn(agent.turn(ordinal));
+      yield* agent.settle;
+      yield* read(`turn ${ordinal}`);
+      yield* agent.endPrompt();
+    }
+    assert.deepEqual(cards(), [
+      [RunId.make("run-1"), "completed"],
+      [RunId.make("run-2"), "completed"],
+    ]);
+    // Without a name it is still the earlier call's.
+    yield* agent.session.startTurn(agent.turn(3));
+    yield* agent.settle;
+    yield* agent.send({ sessionUpdate: "tool_call_update", toolCallId: "read", rawOutput: "more" });
+    yield* agent.endPrompt();
+    assert.lengthOf(cards(), 2);
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect.each(["completion", "steering restart"] as const)(
+  "a subagent's sparse result after %s finishes its original card",
+  (after) =>
+    Effect.gen(function* () {
+      const agent = yield* openAgent({
+        flavor: {
+          extractSubagentUpdate: (tool) =>
+            tool.title === "Agent"
+              ? {
+                  nativeTaskId: tool.toolCallId,
+                  prompt: "Check",
+                  title: "Check",
+                  model: null,
+                  status: tool.status === "completed" ? "completed" : "running",
+                  childSessionId: null,
+                  result: tool.status === "completed" ? "Done." : null,
+                }
+              : undefined,
+        },
+      });
+      yield* agent.session.startTurn(agent.turn(1));
+      yield* agent.settle;
+      yield* agent.send({
+        sessionUpdate: "tool_call",
+        toolCallId: "task",
+        title: "Agent",
+        status: "in_progress",
+      });
+      if (after === "steering restart") {
+        const running = agent.events.findLast((event) => event.type === "provider_turn.updated")!;
+        yield* agent.session.interruptTurn({
+          providerThread: agent.providerThread,
+          providerTurnId: running.providerTurn.id,
+          requestRuntimeRestart: false,
+        });
+        yield* agent.settle;
+      } else {
+        yield* agent.endPrompt();
+      }
+      yield* agent.session.startTurn(agent.turn(2));
+      yield* agent.settle;
+      yield* agent.say("Still waiting.");
+      yield* agent.endPrompt();
+      yield* agent.session.startTurn(agent.turn(3));
+      yield* agent.settle;
+      yield* agent.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "task",
+        status: "completed",
+      });
+      yield* agent.endPrompt();
+      assert.deepEqual(
+        agent
+          .items()
+          .filter(
+            (item) =>
+              item.threadId === threadId &&
+              (item.type === "subagent" || item.type === "dynamic_tool"),
+          )
+          .map((item) => [item.type, item.runId, item.status]),
+        [["subagent", RunId.make("run-1"), "completed"]],
+      );
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.live("a terminal that ends during a later turn finishes the card of the turn it began in", () =>
+  Effect.gen(function* () {
+    const agent = yield* openAgent();
+    const print = (text: string) =>
+      agent.send({
+        sessionUpdate: "terminal_output_chunk",
+        terminalId: "build",
+        data: Buffer.from(text).toString("base64"),
+      });
+    yield* agent.session.startTurn(agent.turn(1));
+    yield* agent.settle;
+    yield* agent.send({
+      sessionUpdate: "terminal_update",
+      terminalId: "build",
+      command: "npm run build",
+    });
+    yield* print("started\n");
+    yield* agent.endPrompt();
+    yield* agent.session.startTurn(agent.turn(2));
+    yield* agent.settle;
+    yield* print("finished in 9s");
+    yield* agent.send({
+      sessionUpdate: "terminal_update",
+      terminalId: "build",
+      exitStatus: { exitCode: 0 },
+    });
+    yield* agent.endPrompt();
+    const commands = agent
+      .items()
+      .flatMap((item) =>
+        item.type === "command_execution"
+          ? [{ run: item.runId, status: item.status, output: item.output }]
+          : [],
+      );
+    assert.deepEqual(commands, [
+      { run: RunId.make("run-1"), status: "completed", output: "started\nfinished in 9s" },
+    ]);
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
 it.live("a reply that goes on while its start is being taken over keeps its order", () =>
   Effect.gen(function* () {
     const agent = yield* openAgent({
@@ -425,28 +1290,53 @@ it.live("a background command's output does not cut the reply in two", () =>
   }).pipe(Effect.provide(layerTest), Effect.scoped),
 );
 
-it.effect("a run for a late reply ends, also when the agent never says that it is done", () =>
-  Effect.gen(function* () {
-    // As Copilot is set up. Versions without its event feed only send the text.
-    const agent = yield* openAgent({ flavor: { enablePostSettleContinuation: true } });
-    yield* agent.session.startTurn(agent.turn(1));
-    yield* agent.settle;
-    yield* agent.say("Started.");
-    yield* agent.endPrompt();
-    yield* agent.say("The build ");
-    assert.lengthOf(agent.offers, 1);
-    yield* agent.session.startTurn(
-      agent.turn(2, { createdBy: "agent", creationSource: "provider" }),
-    );
-    yield* TestClock.adjust("1 second");
-    yield* agent.say("is done.");
-    const ends = () => agent.events.filter((event) => event.type === "turn.terminal");
-    assert.lengthOf(ends(), 1);
-    yield* TestClock.adjust("1 minute");
-    yield* agent.settle;
-    assert.lengthOf(ends(), 2);
-    assert.deepEqual(messages(agent.items()), ["Started.", "The build is done."]);
-  }).pipe(Effect.provide(layerTest), Effect.scoped),
+it.effect.each([false, true])(
+  "a run for a late reply ends, also when the agent never says that it is done (late tool %s)",
+  (lateTool) =>
+    Effect.gen(function* () {
+      // As Copilot is set up. Versions without its event feed only send the text.
+      const agent = yield* openAgent({ flavor: { enablePostSettleContinuation: true } });
+      yield* agent.session.startTurn(agent.turn(1));
+      yield* agent.settle;
+      if (lateTool)
+        yield* agent.send({
+          sessionUpdate: "tool_call",
+          toolCallId: "build",
+          kind: "execute",
+          title: "Build",
+          status: "in_progress",
+        });
+      yield* agent.say("Started.");
+      yield* agent.endPrompt();
+      if (lateTool)
+        yield* agent.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "build",
+          status: "completed",
+          rawOutput: "done",
+        });
+      yield* agent.say("The build ");
+      assert.lengthOf(agent.offers, 1);
+      yield* agent.session.startTurn(
+        agent.turn(2, { createdBy: "agent", creationSource: "provider" }),
+      );
+      yield* TestClock.adjust("1 second");
+      yield* agent.say("is done.");
+      const ends = () => agent.events.filter((event) => event.type === "turn.terminal");
+      assert.lengthOf(ends(), 1);
+      yield* TestClock.adjust("1 minute");
+      yield* agent.settle;
+      assert.lengthOf(ends(), 2);
+      assert.deepEqual(messages(agent.items()), ["Started.", "The build is done."]);
+      assert.deepEqual(
+        agent
+          .items()
+          .flatMap((item) =>
+            item.type === "command_execution" ? [[item.runId, item.output]] : [],
+          ),
+        lateTool ? [["run-1", "done"]] : [],
+      );
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
 );
 
 /** An agent with a Code and a Plan mode that opens in Plan; reads the mode it ends up in. */
@@ -850,6 +1740,109 @@ it.live("restores the turn's approval mode after a live mode change moved the ag
     yield* agent.settle;
     yield* agent.endPrompt();
     assert.equal(mode, "default");
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect("Qwen keeps the command on the row for a declined shell call", () =>
+  Effect.gen(function* () {
+    const agent = yield* openAgent({
+      program: "qwen-code",
+      policy: { runtimeMode: "approval-required" },
+    });
+    yield* agent.session.startTurn(agent.turn(1));
+    yield* agent.settle;
+    const shell = { toolCallId: "call", kind: "execute", status: "pending" } as const;
+    yield* agent.send({
+      ...shell,
+      sessionUpdate: "tool_call",
+      title: "Shell",
+      rawInput: {},
+      _meta: { toolName: "run_shell_command", phase: "preparing" },
+    });
+    const permission = yield* agent
+      .handler("handleRequestPermission")(
+        {
+          sessionId,
+          toolCall: { ...shell, rawInput: { command: "pnpm build" } },
+          options: [
+            { optionId: "yes", name: "Allow", kind: "allow_once" },
+            { optionId: "no", name: "Deny", kind: "reject_once" },
+          ],
+        },
+        { requestId: "1", method: "session/request_permission" },
+      )
+      .pipe(Effect.forkScoped);
+    yield* agent.settle;
+    const approval = agent.items().find((item) => item.type === "approval_request")!;
+    const response = yield* agent.session
+      .respondToRuntimeRequest({ requestId: approval.requestId, decision: "decline" })
+      .pipe(Effect.forkScoped);
+    yield* Fiber.join(permission);
+    yield* agent.runtimeInput().onOutgoingResponse!("1");
+    yield* Fiber.join(response);
+    yield* agent.send({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call",
+      status: "failed",
+    });
+    yield* agent.endPrompt();
+    assert.deepEqual(
+      agent
+        .items()
+        .flatMap((item) => (item.type === "command_execution" ? [[item.status, item.input]] : [])),
+      [["failed", "pnpm build"]],
+    );
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect("Stop during an approval lets the replacement process finish its next turn", () =>
+  Effect.gen(function* () {
+    const agent = yield* openAgent({
+      policy: { runtimeMode: "approval-required" },
+      flavor: {
+        enablePostSettleContinuation: true,
+        wakeOnDetachedRequest: true,
+        deferFinalizeForBackgroundWork: true,
+        terminateRuntimeProcessGroupOnInterrupt: true,
+      },
+      runtime: { terminateProcessGroup: Effect.void },
+    });
+    yield* agent.session.startTurn(agent.turn(1));
+    yield* agent.settle;
+    const before = agent.runtimeInput();
+    yield* agent
+      .handler("handleRequestPermission")(
+        {
+          sessionId,
+          toolCall: { toolCallId: "build", title: "pnpm build", kind: "execute" },
+          options: [{ optionId: "yes", name: "Allow once", kind: "allow_once" }],
+        },
+        { requestId: "0", method: "session/request_permission" } as never,
+      )
+      .pipe(Effect.ignore, Effect.forkScoped);
+    yield* agent.settle;
+    const approval = agent.items().find((item) => item.type === "approval_request");
+    assert.equal(approval?.status, "waiting");
+    const running = agent.events.findLast((event) => event.type === "provider_turn.updated")!;
+    const stop = yield* agent.session
+      .interruptTurn({
+        providerThread: agent.providerThread,
+        providerTurnId: running.providerTurn.id,
+        requestRuntimeRestart: true,
+      })
+      .pipe(Effect.forkScoped);
+    // The unanswered request cannot acknowledge the outgoing response before teardown.
+    yield* TestClock.adjust("2 seconds");
+    yield* Fiber.join(stop);
+    yield* agent.session.startTurn(agent.turn(2));
+    yield* agent.settle;
+    assert.notEqual(agent.runtimeInput(), before);
+    yield* agent.say("Done.");
+    yield* agent.endPrompt();
+    assert.deepEqual(
+      agent.events.filter((event) => event.type === "turn.terminal").map((event) => event.status),
+      ["interrupted", "completed"],
+    );
   }).pipe(Effect.provide(layerTest), Effect.scoped),
 );
 
@@ -1427,6 +2420,61 @@ it.effect.each(["silent", "intervening prompt", "retried"] as const)(
     }).pipe(Effect.provide(layerTest), Effect.scoped),
 );
 
+it.effect("ACP v2 can start another background command with an ended id", () =>
+  Effect.gen(function* () {
+    const agent = yield* openAgent({
+      protocolVersion: 2,
+      flavor: {
+        enablePostSettleContinuation: true,
+        isBackgroundCommand: (tool) => tool.kind === "execute" && tool.status === "inProgress",
+      },
+    });
+    const patch = { sessionUpdate: "tool_call_update", toolCallId: "job" } as const;
+    for (const ordinal of [1, 2]) {
+      yield* agent.session.startTurn(agent.turn(ordinal));
+      yield* agent.settle;
+      if (ordinal === 2) {
+        yield* agent.send({
+          ...patch,
+          title: "Build",
+          status: "completed",
+          rawOutput: "late output",
+        });
+        yield* agent.settle;
+        const first = agent.items().find((item) => item.type === "command_execution");
+        assert.equal(first?.output, "late output");
+        yield* agent.send({ ...patch, status: "in_progress" });
+        yield* agent.send({ ...patch, title: "Build", rawOutput: "trailing" });
+        assert.isFalse(yield* agent.session.hasPendingBackgroundWork!);
+      }
+      yield* agent.send({
+        ...patch,
+        title: "Build",
+        kind: "execute",
+        status: "in_progress",
+        rawInput: { command: `build ${ordinal}` },
+      });
+      yield* agent.say("Building.");
+      yield* agent.endPrompt();
+      assert.isTrue(yield* agent.session.hasPendingBackgroundWork!, `turn ${ordinal}`);
+      yield* agent.send({ ...patch, status: "completed", rawOutput: `output ${ordinal}` });
+      yield* agent.settle;
+      assert.isFalse(yield* agent.session.hasPendingBackgroundWork!);
+    }
+    assert.deepEqual(
+      agent
+        .items()
+        .flatMap((item) =>
+          item.type === "command_execution" ? [[item.runId, item.status, item.output]] : [],
+        ),
+      [
+        ["run-1", "completed", "trailing"],
+        ["run-2", "completed", "output 2"],
+      ],
+    );
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
 it.effect.each(["before", "during", "late start", "pending", "duplicate"] as const)(
   "a background command keeps its output on the original run (%s follow-up)",
   (when) =>
@@ -1575,4 +2623,41 @@ it.effect.each(["end only", "usage only", "reply"] as const)(
         ...(hasReply ? ["Built."] : []),
       ]);
     }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.live("an approval the agent gave up on closes with its turn", () =>
+  Effect.gen(function* () {
+    const agent = yield* openAgent({ policy: { runtimeMode: "approval-required" } });
+    yield* agent.session.startTurn(agent.turn(1));
+    yield* agent.settle;
+    const call = { toolCallId: "call", title: "pnpm build", kind: "execute" as const };
+    yield* agent.send({ sessionUpdate: "tool_call", ...call, status: "pending" });
+    const permission = yield* agent
+      .handler("handleRequestPermission")(
+        {
+          sessionId,
+          toolCall: call,
+          options: [{ optionId: "yes", name: "Yes", kind: "allow_once" }],
+        },
+        { requestId: "0", method: "session/request_permission" } as never,
+      )
+      .pipe(Effect.forkScoped);
+    yield* agent.settle;
+    // As Hermes: nobody answered in time, so it refuses the call itself and goes on.
+    yield* agent.send({ sessionUpdate: "tool_call_update", toolCallId: "call", status: "failed" });
+    yield* agent.say("Nobody answered, so I left the build out.");
+    yield* agent.endPrompt();
+    const ends = agent.events.flatMap((event) =>
+      event.type === "turn.terminal" ? [event.status] : [],
+    );
+    const requests = agent.events.flatMap((event) =>
+      event.type === "runtime_request.updated" ? [event.runtimeRequest.status] : [],
+    );
+    const card = agent.items().find((item) => item.type === "approval_request");
+    assert.deepEqual(
+      { ends, requests, card: card?.status },
+      { ends: ["completed"], requests: ["pending", "cancelled"], card: "cancelled" },
+    );
+    assert.deepEqual((yield* Fiber.join(permission)).outcome, { outcome: "cancelled" });
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
 );

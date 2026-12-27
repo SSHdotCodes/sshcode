@@ -409,6 +409,8 @@ export function casualMessageRole(
     readonly id: string;
     readonly role: string;
     readonly runId?: string | null;
+    readonly text?: string;
+    readonly attachments?: ReadonlyArray<unknown>;
   }>,
   runs: ReadonlyArray<{ readonly id: string; readonly status: string }>,
   hint: CasualVoiceRole = "final",
@@ -418,7 +420,10 @@ export function casualMessageRole(
   if (!run || ["preparing", "queued", "starting", "running", "waiting"].includes(run.status))
     return "update";
   return messages.findLast(
-    (candidate) => candidate.role === "assistant" && candidate.runId === message.runId,
+    (candidate) =>
+      candidate.role === "assistant" &&
+      candidate.runId === message.runId &&
+      (candidate.text !== "" || candidate.attachments?.length),
   )?.id === message.id
     ? "final"
     : "update";
@@ -596,10 +601,12 @@ export function selectSteerReasoningReplies(
     const reply = replies[current.index]!;
     if (reply.closed || current.blocked) continue;
     if (item.type === "assistant_message") {
+      if (item.status === "cancelled" && !item.text && !item.attachments?.length) continue;
       reply.closed = true;
       continue;
     }
     if (item.type !== "reasoning") continue;
+    if (item.status === "cancelled" && !item.text) continue;
     // Never rewrite partial items or let later items jump ahead of a streaming one.
     if (item.streaming || item.status !== "completed") {
       current.blocked = true;

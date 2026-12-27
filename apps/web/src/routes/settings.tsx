@@ -100,8 +100,13 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
     );
   }
   // Device-local pages ignore the scope entirely; the project page follows
-  // remembered members while a grouping change replaces its URL key.
-  if (SETTINGS_DEVICE_ONLY_PATHS.has(pathname) || pathname === "/settings/projects") {
+  // remembered members while a grouping change replaces its URL key. The schedules page says
+  // itself that a computer is away, and keeps the schedule being edited.
+  if (
+    SETTINGS_DEVICE_ONLY_PATHS.has(pathname) ||
+    pathname === "/settings/projects" ||
+    pathname === "/settings/scheduled-tasks"
+  ) {
     return children;
   }
   // Computers and their projects arrive after the page: until then a missing one may still come,

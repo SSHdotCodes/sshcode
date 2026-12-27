@@ -189,7 +189,7 @@ describe("ServerUpdateAction", () => {
       }) as ActionElement;
       action.props.onClick?.();
       expect(testState.clipboard).toHaveBeenCalledWith(
-        "git fetch --tags && git checkout v0.0.45 && vp i && vp run build:desktop",
+        "git fetch --tags && git checkout v0.0.45 && vp i && vp run --filter ./apps/server build",
       );
       expect(testState.toast).toHaveBeenCalledWith(
         expect.objectContaining({

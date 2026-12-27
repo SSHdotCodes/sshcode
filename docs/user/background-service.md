@@ -1,14 +1,14 @@
 # Running SSHCode in the background
 
-On Linux and macOS, SSHCode can run as a service for your user so you do not need
-to keep a terminal open.
-
-Not available yet: SSHCode's releases don't include the server download this needs, so run the server from a source checkout instead.
+SSHCode releases don't include a standalone server download yet, so
+`sshcode service install` and `sshcode update` are unavailable. For now,
+[build the server from source](./install.md#server-only) and leave the
+terminal running. Closing an SSH session can stop a foreground server.
 
 ## Manage the service
 
-Install the `sshcode` CLI first ([Install SSHCode](./install.md#the-sshcode-command)), then
-run these commands on the machine that will host SSHCode:
+The instructions below apply only to builds with server downloads.
+Run the commands on the computer that hosts SSHCode.
 
 | Task                            | Command                     |
 | ------------------------------- | --------------------------- |
@@ -91,14 +91,14 @@ that session open.
 | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | `linger-unavailable`                    | Run `loginctl show-user "$(id -un)" --property=Linger` and check that systemd-logind is available.                             |
 | `user-manager-unavailable`              | Run `systemctl --user status` in a login session for the service user; check your distribution's systemd user-session support. |
-| `service-disabled` or `service-stopped` | Read the log, on Linux also `systemctl --user status t3code.service`, then use the repair command printed by SSHCode.          |
+| `service-disabled` or `service-stopped` | Read the service log. On Linux, also check `systemctl --user status sshcode-shared.service`. Then follow the repair advice.    |
 | `restart-pending`                       | A newer version is installed but the service still runs the previous one. Run `sshcode service restart`.                       |
 
 On macOS, check **System Settings → General → Login Items** if the service no
 longer starts at login. If agent work cannot access Desktop, Documents, or
 Downloads, it may need Full Disk Access for the `sshcode` executable listed in
 `ProgramArguments` in
-`~/Library/LaunchAgents/com.t3tools.t3code.service.plist`.
+`~/Library/LaunchAgents/io.github.sshdotcodes.sshcode.service.plist`.
 
 For failures after signing in to T3 Connect, see
 [connection troubleshooting](./remote-access.md#t3-connect-troubleshooting).

@@ -1,8 +1,4 @@
-import {
-  formatFilePathPosition,
-  parseFileUrlHref,
-  splitFilePathPosition,
-} from "@t3tools/shared/fileLinks";
+import { fixedShortcutKey } from "@t3tools/shared/keybindings";
 
 import { isMacPlatform } from "../../lib/utils";
 import { SELECTION_MULTI_CLICK_INTERVAL_MS } from "../../lib/selectionActions";
@@ -10,6 +6,7 @@ import {
   collectWrappedTerminalLinkLine,
   extractTerminalLinks,
   isTerminalUrl,
+  terminalFileUrlPath,
 } from "../../terminal-links";
 import {
   GHOSTTY_CELL_WIDE,
@@ -30,6 +27,7 @@ import {
 import symbolsFontUrl from "./fonts/SymbolsNerdFontMono-Regular.woff2?url";
 import { isMonospaceFamily } from "../../appearanceFonts";
 import { observeResize } from "../../lib/observeResize";
+import { loadGhosttyModules } from "./runtime";
 
 export const DEFAULT_TERMINAL_FONT_SIZE = 12;
 const MIN_TERMINAL_FONT_SIZE = 6;
@@ -89,6 +87,12 @@ function ensureTerminalSymbolsFont(): Promise<void> {
     symbolsFontLoad = null;
   });
   return symbolsFontLoad;
+}
+
+/** Fetches what the first terminal of a page needs besides its code. */
+export function prepareGhosttyTerminal(): void {
+  void ensureTerminalSymbolsFont();
+  void loadGhosttyModules().catch(() => undefined);
 }
 
 function quoteTerminalFontFamilies(list: string): string {
@@ -275,15 +279,7 @@ function isWideTail(row: GhosttySnapshot["rowData"][number], column: number): bo
  */
 function programLinkTarget(uri: string): string | null {
   if (isTerminalUrl(uri)) return uri;
-  const file = parseFileUrlHref(uri.replace(/^file:\/\/[^/]*/iu, "file://"));
-  if (file === null) return null;
-  let path = file.path;
-  try {
-    path = decodeURIComponent(path);
-  } catch {
-    // A name with a bare percent sign is meant as it stands.
-  }
-  return formatFilePathPosition(splitFilePathPosition(path, file.hash));
+  return terminalFileUrlPath(uri);
 }
 
 export interface TerminalLinkWithRange {
@@ -319,6 +315,7 @@ export function terminalLinkAtPositionWithRange(
   rows: GhosttySnapshot["rowData"],
   rowIndex: number,
   column: number,
+  folder?: string,
 ): TerminalLinkWithRange | null {
   const wrappedLine = collectWrappedTerminalLinkLine(rowIndex + 1, (index) => {
     const row = rows[index];
@@ -346,7 +343,7 @@ export function terminalLinkAtPositionWithRange(
   // trims punctuation. A final period might still be inside a hostname.
   if (startsAboveViewport && !LINK_BOUNDARY.test(wrappedLine.text.slice(0, offset))) return null;
   if (continuesBelowViewport && !LINK_BOUNDARY.test(wrappedLine.text.slice(offset))) return null;
-  for (const match of extractTerminalLinks(wrappedLine.text)) {
+  for (const match of extractTerminalLinks(wrappedLine.text, folder)) {
     if (offset >= match.start && offset < match.end) {
       const startSegment = wrappedLine.segments.find(
         (value) => match.start >= value.startIndex && match.start < value.endIndex,
@@ -377,10 +374,11 @@ export function terminalLinkAtPositionWithRange(
 }
 
 export function isTerminalCopyShortcut(
-  event: Pick<KeyboardEvent, "ctrlKey" | "key" | "metaKey" | "shiftKey">,
+  event: Pick<KeyboardEvent, "ctrlKey" | "key" | "metaKey" | "shiftKey"> &
+    Partial<Pick<KeyboardEvent, "altKey" | "code">>,
   platform = navigator.platform,
 ) {
-  const key = event.key.toLowerCase();
+  const key = fixedShortcutKey(event);
   if (key === "insert" && !isMacPlatform(platform)) {
     return event.ctrlKey && !event.shiftKey && !event.metaKey;
   }
@@ -430,10 +428,11 @@ export function applyTerminalCopyEvent(
 }
 
 export function isTerminalPasteShortcut(
-  event: Pick<KeyboardEvent, "ctrlKey" | "key" | "metaKey" | "shiftKey">,
+  event: Pick<KeyboardEvent, "ctrlKey" | "key" | "metaKey" | "shiftKey"> &
+    Partial<Pick<KeyboardEvent, "altKey" | "code">>,
   platform = navigator.platform,
 ) {
-  const key = event.key.toLowerCase();
+  const key = fixedShortcutKey(event);
   if (key === "insert" && !isMacPlatform(platform)) {
     return event.shiftKey && !event.ctrlKey && !event.metaKey;
   }
@@ -527,6 +526,33 @@ export function terminalWheelDeltaRows(
   return { rows, remainder: total - rows };
 }
 
+const WHEEL_NOTCH = 120;
+const MIN_BROWSER_ZOOM = 0.25;
+const MAX_BROWSER_ZOOM = 5;
+
+/**
+ * How many notches a mouse wheel turned, or 0 for a trackpad and anything else that scrolls by
+ * the pixel. Browsers count a notch as 120 in the legacy `wheelDeltaY`, whatever its pixels are;
+ * Chromium divides that by the page zoom and rounds it down.
+ */
+export function terminalWheelNotches(
+  { wheelDeltaY = 0, deltaX = 0 }: { readonly wheelDeltaY?: number; readonly deltaX?: number },
+  zoom: number,
+): number {
+  // Diagonal gestures come from a trackpad, never a vertical wheel notch.
+  if (wheelDeltaY === 0 || deltaX !== 0) return 0;
+  // `outerWidth / innerWidth` can be huge when DevTools is docked beside a narrow pane.
+  const notchesToCheck =
+    Number.isFinite(zoom) && zoom >= MIN_BROWSER_ZOOM && zoom <= MAX_BROWSER_ZOOM
+      ? [WHEEL_NOTCH, WHEEL_NOTCH / zoom]
+      : [WHEEL_NOTCH];
+  for (const notch of notchesToCheck) {
+    const notches = Math.round(wheelDeltaY / notch);
+    if (notches !== 0 && Math.abs(wheelDeltaY - notches * notch) < 1.5) return -notches;
+  }
+  return 0;
+}
+
 export function terminalWheelArrowData(rows: number, applicationCursorKeys: boolean): string {
   if (rows === 0) return "";
   const sequence =
@@ -602,6 +628,8 @@ export interface GhosttyTerminalSurfaceOptions {
   readonly beforeKey: (event: KeyboardEvent) => boolean;
   readonly onLinkActivate: (text: string, event: MouseEvent) => void;
   readonly canActivateLink?: (text: string) => boolean;
+  /** The folder the terminal was opened in; its paths are links even when its name has a space. */
+  readonly linkFolder?: string;
   /**
    * A right-click the running application did not claim through mouse
    * reporting. The host owns the menu, so it also owns preventing the browser
@@ -681,6 +709,7 @@ export class GhosttyTerminalSurface {
   private canvasConfigured = false;
   private theme: GhosttyTheme;
   private readonly encodedKeyCodes = new Set<string>();
+  private keyPressAwaited = false;
   private pasteShortcutToken = 0;
   private copyShortcutToken = 0;
   private clearSelectionAfterCopy = false;
@@ -743,6 +772,8 @@ export class GhosttyTerminalSurface {
     mount: HTMLElement,
     options: GhosttyTerminalSurfaceOptions,
   ): Promise<GhosttyTerminalSurface> {
+    // Beside the fonts awaited here; the core below waits for the engine and reports a failure.
+    prepareGhosttyTerminal();
     const canvas = document.createElement("canvas");
     canvas.className = "block size-full cursor-text";
     canvas.style.touchAction = "pan-x pinch-zoom";
@@ -1112,8 +1143,17 @@ export class GhosttyTerminalSurface {
     return this.core.selectionText().length > 0;
   }
 
+  historyText(): string {
+    return this.core.historyText();
+  }
+
   getSelection(): string {
     return this.core.selectionText();
+  }
+
+  getLineAt(clientX: number, clientY: number) {
+    const cell = this.visibleCellAt(clientX, clientY);
+    return cell ? this.core.lineAt(cell.x, cell.y) : null;
   }
 
   /** Select the active screen's entire history, including rows outside the viewport. */
@@ -1231,6 +1271,7 @@ export class GhosttyTerminalSurface {
   }
 
   private readonly onKeyDown = (event: KeyboardEvent) => {
+    this.keyPressAwaited = false;
     // A consumed repeat still owes the original encoded press a release.
     if (!event.repeat) this.encodedKeyCodes.delete(event.code);
     if (isTerminalAltGraphText(event) || !this.options.beforeKey(event)) return;
@@ -1242,7 +1283,7 @@ export class GhosttyTerminalSurface {
     const mac = isMacPlatform(navigator.platform);
     const primaryModifier = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
     const selectAllShortcut =
-      event.key.toLowerCase() === "a" &&
+      fixedShortcutKey(event) === "a" &&
       primaryModifier &&
       !event.altKey &&
       (mac ? !event.shiftKey : event.shiftKey);
@@ -1366,11 +1407,23 @@ export class GhosttyTerminalSurface {
     const data = this.core.encodeKey(event);
     if (data.length === 0) return;
     this.encodedKeyCodes.add(event.code);
-    event.preventDefault();
     event.stopPropagation();
+    if (data === event.key && !event.altKey && !/\p{L}/u.test(data)) {
+      // A Chinese input method makes `，` of this key, and on macOS and Linux only the keypress says so.
+      this.keyPressAwaited = true;
+      return;
+    }
+    event.preventDefault();
     // Kitty sessions report a bare modifier too, which may only start a paging or copy shortcut.
     if (["Shift", "Control", "Alt", "Meta"].includes(event.key)) this.options.onData(data);
     else this.sendUserInput(data);
+  };
+
+  private readonly onKeyPress = (event: KeyboardEvent) => {
+    if (!this.keyPressAwaited) return;
+    this.keyPressAwaited = false;
+    event.preventDefault();
+    this.sendUserInput(event.key);
   };
 
   private readonly onKeyUp = (event: KeyboardEvent) => {
@@ -1398,15 +1451,23 @@ export class GhosttyTerminalSurface {
     if (!event.repeat) this.encodedKeyCodes.delete(event.code);
   };
 
+  private setFocused(focused: boolean): void {
+    // The browser can repeat a focus event without a change.
+    if (this.focused === focused) return;
+    this.focused = focused;
+    if (this.core.isFocusReporting())
+      (this.options.onReply ?? this.options.onData)(focused ? "\x1b[I" : "\x1b[O");
+  }
+
   private readonly onFocus = () => {
-    this.focused = true;
+    this.setFocused(true);
     this.sendSize();
     this.cursorOn = true;
     this.requestRender();
   };
 
   private readonly onBlur = () => {
-    this.focused = false;
+    this.setFocused(false);
     this.refreshHoveredLink();
     // Suppressions survive blur deliberately: a shortcut that moves focus (for
     // example terminal-toggle) must still swallow its own keyup if focus comes
@@ -1853,6 +1914,19 @@ export class GhosttyTerminalSurface {
   private readonly onWheel = (event: WheelEvent) => {
     if (event.deltaY === 0) return;
     event.preventDefault();
+    // A program that follows the mouse scrolls a few rows of its own for every report, so a notch
+    // is one report and not one for each row it would move the terminal.
+    const notches = shouldReportTerminalMouse(this.core.isMouseTracking(), event)
+      ? terminalWheelNotches(
+          event as WheelEvent & { readonly wheelDeltaY?: number },
+          window.outerWidth / window.innerWidth,
+        )
+      : 0;
+    if (notches !== 0) {
+      this.wheelRemainder = 0;
+      this.scrollRows(notches, event);
+      return;
+    }
     const delta = terminalWheelDeltaRows(
       event,
       this.metrics.height,
@@ -1974,6 +2048,7 @@ export class GhosttyTerminalSurface {
 
   private installEvents(): void {
     this.input.addEventListener("keydown", this.onKeyDown);
+    this.input.addEventListener("keypress", this.onKeyPress);
     this.input.addEventListener("keyup", this.onKeyUp);
     // App shortcuts stop propagation at window, so observe the same capture target.
     window.addEventListener("keyup", this.onWindowKeyUp, { capture: true });
@@ -2006,6 +2081,7 @@ export class GhosttyTerminalSurface {
 
   private removeEvents(): void {
     this.input.removeEventListener("keydown", this.onKeyDown);
+    this.input.removeEventListener("keypress", this.onKeyPress);
     this.input.removeEventListener("keyup", this.onKeyUp);
     window.removeEventListener("keyup", this.onWindowKeyUp, { capture: true });
     window.removeEventListener("keydown", this.onWindowKeyDown, { capture: true });
@@ -2257,9 +2333,8 @@ export class GhosttyTerminalSurface {
     return link && this.options.canActivateLink?.(link.text) !== false ? link : null;
   }
 
-  private findLinkAt(clientX: number, clientY: number): TerminalLinkWithRange | null {
-    if (!this.snapshot) return null;
-    const cell = terminalGridCellAt({
+  private visibleCellAt(clientX: number, clientY: number) {
+    return terminalGridCellAt({
       bounds: this.canvas.getBoundingClientRect(),
       clientX,
       clientY,
@@ -2269,6 +2344,11 @@ export class GhosttyTerminalSurface {
       padding: this.originX,
       originY: this.originY,
     });
+  }
+
+  private findLinkAt(clientX: number, clientY: number): TerminalLinkWithRange | null {
+    if (!this.snapshot) return null;
+    const cell = this.visibleCellAt(clientX, clientY);
     if (!cell) return null;
     const explicitHyperlink = this.core.hyperlinkAt(cell.x, cell.y);
     if (explicitHyperlink) {
@@ -2303,7 +2383,12 @@ export class GhosttyTerminalSurface {
         range: { start, end },
       };
     }
-    return terminalLinkAtPositionWithRange(this.snapshot.rowData, cell.y, cell.x);
+    return terminalLinkAtPositionWithRange(
+      this.snapshot.rowData,
+      cell.y,
+      cell.x,
+      this.options.linkFolder,
+    );
   }
 
   private sendMouse(action: TerminalMouseAction, button: number | null, event: MouseEvent): void {

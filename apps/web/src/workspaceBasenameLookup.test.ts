@@ -4,7 +4,9 @@ import {
   claimWorkspaceBasenameLookup,
   needsWorkspaceBasenameLookup,
   pickWorkspaceBasenameMatch,
-} from "./workspaceBasenameLookup";
+  pickWorkspaceLinkMatch,
+  workspaceLinkLookupQuery,
+} from "@t3tools/client-runtime/workspace-basename-lookup";
 
 describe("needsWorkspaceBasenameLookup", () => {
   it("flags bare filenames", () => {
@@ -73,6 +75,41 @@ describe("pickWorkspaceBasenameMatch", () => {
         { path: "apps/web/src/components/ChatHeader.tsx", kind: "file" },
       ]),
     ).toBeNull();
+  });
+});
+
+describe("links an agent wrote from inside a package", () => {
+  const cwd = "/home/user/acme";
+  const entries = [
+    { path: "packages/server/src/cloud/http.ts", kind: "file" as const },
+    { path: "packages/server/src/cloud", kind: "directory" as const },
+    { path: "packages/web/src/api/http.ts", kind: "file" as const },
+    { path: "packages/server/src/index.ts", kind: "file" as const },
+    { path: "packages/web/src/index.ts", kind: "file" as const },
+  ];
+
+  it.each([
+    ["cloud/http.ts", "cloud/http.ts"],
+    ["acme/packages/web/src/index.ts", "packages/web/src/index.ts"],
+    ["./cloud/http.ts", null],
+    ["../cloud/http.ts", null],
+    ["~/acme/src/config.ts", null],
+    ["packages/server/", null],
+    ["/tmp/report.md", null],
+  ])("searches for %j as %j", (path, query) => {
+    expect(workspaceLinkLookupQuery(path, cwd)).toBe(query);
+  });
+
+  it.each([
+    ["cloud/http.ts", "packages/server/src/cloud/http.ts"],
+    ["cloud\\http.ts", "packages/server/src/cloud/http.ts"],
+    ["acme/packages/web/src/index.ts", "packages/web/src/index.ts"],
+    ["http.ts", "packages/server/src/cloud/http.ts"],
+    // Two files, or only a part of a folder's name, are no answer.
+    ["src/index.ts", null],
+    ["ud/http.ts", null],
+  ])("opens %j as %j", (path, file) => {
+    expect(pickWorkspaceLinkMatch(path, cwd, entries)).toBe(file);
   });
 });
 

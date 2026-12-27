@@ -28,11 +28,15 @@ export type ThreadActionMenuId =
   | "move-chat"
   | "rename"
   | "regenerate-title"
+  | "mark-read"
   | "mark-unread"
   | "copy"
   | "copy-path"
   | "copy-branch"
   | "copy-thread-id"
+  | "export"
+  | "export-markdown"
+  | "export-json"
   | "archive"
   | "delete";
 
@@ -77,6 +81,7 @@ export function buildDraftActionMenuItems(options: {
 
 export interface ThreadActionMenuState {
   readonly canOperate: boolean;
+  readonly canExport?: boolean;
   /** Why the actions that change the chat are off when `canOperate` is false. */
   readonly operateRefusal: string;
   readonly branch: string | null;
@@ -95,6 +100,7 @@ export interface ThreadActionMenuState {
   readonly isSettled: boolean;
   /** A settled chat that still works or needs an answer stays off the shelf, and can be unread. */
   readonly isOnSettledShelf?: boolean;
+  readonly isUnread?: boolean;
   /** False while the user has turned automatic settlement off for this thread. */
   readonly autoSettleEnabled: boolean;
   readonly isSnoozed: boolean;
@@ -107,6 +113,7 @@ export interface ThreadActionMenuState {
   readonly isRegeneratingTitle: boolean;
   /** Archive rejects a thread with an attached provider, so disable it here rather than let the action fail. */
   readonly isRunning: boolean;
+  readonly monitorCount?: number;
   readonly supports: {
     readonly settlement: boolean;
     /** Server understands thread.auto-settle.set. */
@@ -126,12 +133,31 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
     "new-thread-on-branch",
     "all-subagents",
     "project-settings",
+    "mark-read",
     "mark-unread",
     "copy",
     "copy-path",
     "copy-branch",
     "copy-thread-id",
   ].includes(action);
+}
+
+/** Undo can restore an archived chat, but it cannot restart its monitors. */
+export function archiveActionLabel(action: string, monitors = 0) {
+  return monitors > 0
+    ? `${action} and stop ${monitors} ${monitors === 1 ? "monitor" : "monitors"}`
+    : action;
+}
+
+export function markReadMenuItem(count?: number) {
+  return { id: "mark-read", label: count ? `Mark read (${count})` : "Mark read" } as const;
+}
+
+export function bulkReadMenuItems(unread: number, canMarkUnread: number) {
+  return [
+    ...(unread ? [markReadMenuItem(unread)] : []),
+    ...(canMarkUnread || !unread ? [markUnreadMenuItem(canMarkUnread === 0, canMarkUnread)] : []),
+  ];
 }
 
 export function markUnreadMenuItem(isSettled: boolean, count?: number) {
@@ -233,7 +259,12 @@ export function buildThreadActionMenuItems(
           },
         ]
       : []),
-    { ...markUnreadMenuItem(state.isOnSettledShelf ?? state.isSettled), icon: "mail-open" },
+    {
+      ...(state.isUnread
+        ? markReadMenuItem()
+        : markUnreadMenuItem(state.isOnSettledShelf ?? state.isSettled)),
+      icon: "mail-open",
+    },
     ...(state.projectFilter
       ? [
           {
@@ -283,6 +314,19 @@ export function buildThreadActionMenuItems(
         { id: "copy-thread-id", label: "Chat ID", icon: "hash" },
       ],
     },
+    ...(state.canExport && state.canOperate
+      ? [
+          {
+            id: "export" as const,
+            label: "Export chat",
+            icon: "square-arrow-out-up-right",
+            children: [
+              { id: "export-markdown" as const, label: "Markdown" },
+              { id: "export-json" as const, label: "JSON" },
+            ],
+          },
+        ]
+      : []),
     ...(state.hasProject
       ? [{ id: "project-settings" as const, label: "Project settings", icon: "settings" }]
       : []),
@@ -304,7 +348,7 @@ export function buildThreadActionMenuItems(
         ]),
     {
       id: "archive",
-      label: "Archive",
+      label: archiveActionLabel("Archive", state.monitorCount),
       icon: "archive",
       ...(state.isRunning ? { disabled: true, sublabel: "Stop the agent session first." } : {}),
       separatorBefore: state.move === undefined,

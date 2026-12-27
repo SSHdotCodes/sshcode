@@ -296,6 +296,123 @@ describe("readOpenCodeUsage", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect.each([
+    { version: 1, messages: "message", sessions: "session" },
+    { version: 2, messages: "session_message", sessions: "session_v2" },
+  ])(
+    "counts an OpenCode $version reply once however often its chat was forked",
+    ({ messages, sessions }) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "usage-reader-test-" });
+        const db = yield* openDatabase(path.join(dir, "opencode.db"));
+        yield* db.unsafe(
+          `CREATE TABLE ${sessions} (id TEXT PRIMARY KEY, time_created INTEGER NOT NULL)`,
+        );
+        yield* db.unsafe(
+          `CREATE TABLE ${messages} (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, data TEXT)`,
+        );
+        const start = 1780000000000;
+        const session = (id: string, at: number) =>
+          db.unsafe(`INSERT INTO ${sessions} VALUES (?, ?)`, [id, start + at]);
+        const reply = (id: string, sessionId: string, at: number, input: number) =>
+          db.unsafe(`INSERT INTO ${messages} VALUES (?, ?, 'assistant', ?, ?)`, [
+            id,
+            sessionId,
+            start + at,
+            JSON.stringify({
+              role: "assistant",
+              modelID: "big-pickle",
+              model: { id: "big-pickle" },
+              time: { created: start + at },
+              tokens: { input, output: 5, reasoning: 0, cache: { read: 0, write: 0 } },
+            }),
+          ]);
+        // The copy is listed before the reply it repeats, as after a cleanup of the database.
+        yield* session("fork", 100);
+        yield* reply("fork-1", "fork", 10, 100);
+        yield* session("source", 0);
+        yield* reply("source-1", "source", 10, 100);
+        yield* reply("source-2", "source", 20, 200);
+        yield* reply("fork-2", "fork", 20, 200);
+        // Both chats went on after the fork, by chance with the same numbers at the same moment.
+        yield* reply("source-3", "source", 300, 300);
+        yield* reply("fork-3", "fork", 300, 300);
+        // A fork of the fork, and two forks of a chat that was deleted since.
+        yield* session("fork-of-fork", 400);
+        yield* reply("fork-of-fork-1", "fork-of-fork", 10, 100);
+        yield* reply("fork-of-fork-3", "fork-of-fork", 300, 300);
+        yield* session("orphan-a", 600);
+        yield* reply("orphan-a-1", "orphan-a", 500, 7);
+        yield* session("orphan-b", 700);
+        yield* reply("orphan-b-1", "orphan-b", 500, 7);
+        // The files of the time before the database hold the copy as well.
+        const legacy = path.join(dir, "storage", "message", "fork");
+        yield* fileSystem.makeDirectory(legacy, { recursive: true });
+        yield* fileSystem.writeFileString(
+          path.join(legacy, "fork-1.json"),
+          JSON.stringify({
+            id: "fork-1",
+            sessionID: "fork",
+            role: "assistant",
+            modelID: "big-pickle",
+            time: { created: start + 10 },
+            tokens: { input: 100, output: 5 },
+          }),
+        );
+
+        const read = (sinceMs: number) =>
+          readOpenCodeUsage(dir, sinceMs).pipe(
+            Effect.map((result) => {
+              assert.isFalse(result.error);
+              return result.files
+                .flatMap((file) => file.records)
+                .map((record) => record.dedupeKey)
+                .sort();
+            }),
+          );
+        const all = [
+          "opencode:fork-3",
+          "opencode:orphan-a-1",
+          "opencode:source-1",
+          "opencode:source-2",
+          "opencode:source-3",
+        ];
+        assert.deepStrictEqual(yield* read(0), all);
+        // The second read comes from memory.
+        assert.deepStrictEqual(yield* read(0), all);
+        assert.deepStrictEqual(yield* read(start + 200), [
+          "opencode:fork-3",
+          "opencode:orphan-a-1",
+          "opencode:source-3",
+        ]);
+
+        const restored = ["opencode:fork-3", "opencode:original", "opencode:source-3"];
+        const original = JSON.stringify({
+          modelID: "big-pickle",
+          time: { created: start + 500 },
+          tokens: { input: 7, output: 5 },
+        });
+        const oldFile = path.join(legacy, "original.json");
+        yield* fileSystem.writeFileString(oldFile, original);
+        assert.deepStrictEqual(yield* read(start + 200), restored);
+        yield* fileSystem.remove(oldFile);
+
+        // An older database still has the orphaned reply. It is scanned after the forks.
+        const archive = yield* openDatabase(path.join(dir, "opencode-old.db"));
+        yield* archive.unsafe(
+          `CREATE TABLE ${messages} (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, data TEXT)`,
+        );
+        yield* archive.unsafe(
+          `INSERT INTO ${messages} VALUES ('original', 'old', 'assistant', ?, ?)`,
+          [start + 500, original],
+        );
+        assert.deepStrictEqual(yield* read(start + 200), restored);
+        assert.deepStrictEqual(yield* read(start + 200), restored);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("counts OpenCode 2 compaction requests alongside assistant replies", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;

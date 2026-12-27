@@ -59,6 +59,9 @@ export function createPaneRegistry(base: AtomRegistry.AtomRegistry) {
     release();
   };
   const subscribe: AtomRegistry.AtomRegistry["subscribe"] = (atom, f, options) => {
+    // A snapshot can expire between render and the effect that subscribes.
+    // Build it before listening, or the next render's read notifies React.
+    if (!options?.immediate) base.get(atom);
     let open = true;
     const release = hold(
       atom,

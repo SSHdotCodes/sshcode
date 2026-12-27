@@ -284,6 +284,37 @@ describe("atom command result helpers", () => {
     }
   });
 
+  it("logs command errors as text without handing the console the command's context", async () => {
+    using warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    using error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const failed = new TestQueryError({ message: "Could not save the file" });
+    const result = await executeAtomCommand(() => Promise.resolve(Exit.fail(failed)), {
+      label: "save",
+    });
+    await executeAtomCommand(() => Promise.reject(new Error("Broken view")), { label: "open" });
+
+    expect(warn).toHaveBeenCalledWith(
+      "[atom-command] save failed",
+      expect.stringContaining(failed.message),
+    );
+    expect(error).toHaveBeenCalledWith(
+      "[atom-command] open defected",
+      expect.stringContaining("Broken view"),
+    );
+    expect(result._tag === "Failure" && Cause.squash(result.cause)).toBe(failed);
+  });
+
+  it("still returns a defect whose stack cannot be formatted", async () => {
+    using _error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const defect = {
+      get stack() {
+        throw new Error("unavailable");
+      },
+    };
+    const result = await executeAtomCommand(() => Promise.reject(defect));
+    expect(result._tag === "Failure" && Cause.squash(result.cause)).toBe(defect);
+  });
+
   it("reports expected failures and defects through separate policies", async () => {
     const warnings: string[] = [];
     const errors: string[] = [];

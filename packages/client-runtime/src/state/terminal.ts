@@ -1,5 +1,6 @@
 import {
   DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
+  DEFAULT_TERMINAL_ID,
   TERMINAL_WRITE_MAX_LENGTH,
   type TerminalSummary,
   WS_METHODS,
@@ -15,6 +16,7 @@ import {
   createEnvironmentSubscriptionAtomFamily,
 } from "./runtime.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
+import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import { requestGuarded, subscribe, type EnvironmentRpcInput } from "../rpc/client.ts";
 import {
   applyTerminalAttachStreamEvent,
@@ -56,6 +58,37 @@ export function createTerminalEnvironmentAtoms<R, E>(
     readonly input: { readonly threadId: string; readonly terminalId?: string | undefined };
   }) => JSON.stringify([environmentId, input.threadId, input.terminalId ?? null]);
   const lifecycleConcurrency = { mode: "serial" as const, key: terminalThreadKey };
+  const openCommand = createEnvironmentRpcCommand(runtime, {
+    label: "environment-data:terminal:open",
+    tag: WS_METHODS.terminalOpen,
+    scheduler: lifecycleScheduler,
+    concurrency: lifecycleConcurrency,
+  });
+  // An attach that reaches the server ahead of a pending open is answered from the session that
+  // open replaces. If its shell has ended, the window would close the terminal it just opened.
+  const pendingOpens = new Map<string, Set<Promise<unknown>>>();
+  const openKey = (
+    environmentId: string,
+    input: {
+      readonly threadId: string;
+      readonly terminalId?: string | undefined;
+    },
+  ) => JSON.stringify([environmentId, input.threadId, input.terminalId ?? DEFAULT_TERMINAL_ID]);
+  const open: typeof openCommand = {
+    ...openCommand,
+    run: (registry, target) => {
+      const key = openKey(target.environmentId, target.input);
+      const opened = openCommand.run(registry, target);
+      const pending = pendingOpens.get(key) ?? new Set();
+      pendingOpens.set(key, pending.add(opened));
+      const done = () => {
+        pending.delete(opened);
+        if (pending.size === 0) pendingOpens.delete(key);
+      };
+      opened.then(done, done);
+      return opened;
+    },
+  };
   return {
     observe: createEnvironmentSubscriptionAtomFamily(runtime, {
       label: "environment-data:terminal:observe",
@@ -74,11 +107,24 @@ export function createTerminalEnvironmentAtoms<R, E>(
       // Never leave a closed window in charge of replies.
       idleTtlMs: options?.streamIdleTtlMs ?? 0,
       subscribe: (input: EnvironmentRpcInput<typeof WS_METHODS.terminalAttach>) =>
-        Stream.suspend(() =>
-          subscribe(WS_METHODS.terminalAttach, {
-            ...input,
-            maxHistoryBytes: input.maxHistoryBytes ?? DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
-          }).pipe(Stream.scan(nextTerminalAttachSeedState, applyTerminalAttachStreamEvent)),
+        Stream.unwrap(
+          Effect.gen(function* () {
+            const attach = subscribe(WS_METHODS.terminalAttach, {
+              ...input,
+              maxHistoryBytes: input.maxHistoryBytes ?? DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
+            }).pipe(Stream.scan(nextTerminalAttachSeedState, applyTerminalAttachStreamEvent));
+            const supervisor = yield* EnvironmentSupervisor;
+            const opens = pendingOpens.get(openKey(supervisor.target.environmentId, input));
+            if (opens !== undefined) {
+              // Interruptible wait so closing or switching chats cancels the attach immediately.
+              yield* Effect.callback<void>((resume) => {
+                void Promise.allSettled(opens).then(() => {
+                  resume(Effect.void);
+                });
+              });
+            }
+            return attach;
+          }),
         ),
     }),
     events: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
@@ -96,12 +142,7 @@ export function createTerminalEnvironmentAtoms<R, E>(
           Stream.drop(1),
         ),
     }),
-    open: createEnvironmentRpcCommand(runtime, {
-      label: "environment-data:terminal:open",
-      tag: WS_METHODS.terminalOpen,
-      scheduler: lifecycleScheduler,
-      concurrency: lifecycleConcurrency,
-    }),
+    open,
     write: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:terminal:write",
       tag: WS_METHODS.terminalWrite,

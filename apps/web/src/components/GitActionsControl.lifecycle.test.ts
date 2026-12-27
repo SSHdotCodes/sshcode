@@ -78,6 +78,18 @@ vi.mock("~/state/threads", () => ({
     },
   },
 }));
+/** As in the app, a status that did not change is the same list again. */
+const changedFiles = (() => {
+  let last: { from: string[]; insertions: number; files: unknown[] } | undefined;
+  return () => {
+    if (last?.from !== state.files || last.insertions !== state.insertions) {
+      const { insertions } = state;
+      const files = state.files.map((path) => ({ path, insertions, deletions: 0 }));
+      last = { from: state.files, insertions, files };
+    }
+    return last.files;
+  };
+})();
 vi.mock("~/state/query", () => ({
   useEnvironmentQuery: (atom: unknown) => ({
     isPending: atom === "hosts" && state.hosts === "checking",
@@ -108,11 +120,7 @@ vi.mock("~/state/query", () => ({
             behindCount: 0,
             refs: [{ name: "feature/update", isRemote: false }],
             workingTree: {
-              files: state.files.map((path) => ({
-                path,
-                insertions: state.insertions,
-                deletions: 0,
-              })),
+              files: changedFiles(),
               insertions: state.insertions * state.files.length,
               deletions: 0,
             },
@@ -456,6 +464,93 @@ describe("the commit dialog", () => {
     expect(field(renderer).props.value).toBe("");
   });
 
+  it("edits matching files without changing the selection outside the filter", async () => {
+    const rest = Array.from({ length: 12 }, (_, i) => `ui/page-${i}.ts`);
+    state.files = ["api/index.ts", "api/query.ts", ...rest];
+    const renderer = await renderActions("first", "/filter");
+    await openDialog(renderer);
+    await press(renderer, "Edit");
+    const filter = (value: string) =>
+      act(async () =>
+        renderer.root
+          .findByProps({ "aria-label": "Filter files" })
+          .props.onChange({ target: { value } }),
+      );
+    await filter("API/");
+    expect(words(renderer)).toContain("query.ts");
+    expect(words(renderer)).not.toContain("page-0.ts");
+    await act(async () =>
+      renderer.root.findByProps({ "aria-label": "Matching files" }).props.onCheckedChange(),
+    );
+    await filter("missing");
+    expect(words(renderer)).toContain("No matching files");
+    await filter("");
+    expect(words(renderer)).toContain("page-0.ts");
+    await press(renderer, "Commit");
+    expect(state.actions.at(-1)?.input).toMatchObject({ filePaths: rest });
+  });
+
+  it("names a new folder like a file, apart from where it is", async () => {
+    state.files = ["docs/", "packages/app/new/", "a.ts"];
+    const renderer = await renderActions("first", "/folders");
+    await openDialog(renderer);
+    const places = renderer.root
+      .findAll((node) => (node.type as unknown) === "bdi")
+      .map((node) => node.children.join(""));
+    expect(places).toEqual(["", "packages/app/", ""]);
+    expect(words(renderer)).toContain("docs/");
+    expect(words(renderer)).toContain("1 file · 2 folders");
+    await press(renderer, "Edit");
+    await act(async () =>
+      renderer.root.findByProps({ "aria-label": "docs/" }).props.onCheckedChange(),
+    );
+    expect(words(renderer)).toContain("2 of 3 selected");
+  });
+
+  it("does not count a whole new folder as one file", async () => {
+    state.files = ["docs/"];
+    const renderer = await renderActions("first", "/only-folder");
+    await openDialog(renderer);
+    expect(words(renderer)).toContain("1 folder");
+  });
+
+  it("leaves the list of files alone while the message is typed", async () => {
+    state.files = ["a.ts", "b.ts", "c.ts"];
+    const renderer = await renderActions("first", "/typing");
+    await openDialog(renderer);
+    const list = () => renderer.root.findAllByType("ScrollArea" as never)[0]!.props;
+    for (const chosen of [false, true]) {
+      if (chosen) {
+        await press(renderer, "Edit");
+        await act(async () =>
+          renderer.root.findByProps({ "aria-label": "b.ts" }).props.onCheckedChange(),
+        );
+      }
+      const before = list();
+      await type(renderer, `Fix ${chosen}`);
+      expect(field(renderer).props.value).toBe(`Fix ${chosen}`);
+      expect(list()).toBe(before);
+    }
+  });
+
+  it("commits with Cmd+Enter from the message, once", async () => {
+    const renderer = await renderActions("first", "/first");
+    await openDialog(renderer);
+    await type(renderer, "Fix the login");
+    const before = state.actions.length;
+    const enter = (held: object) =>
+      act(async () =>
+        field(renderer).props.onKeyDown({ key: "Enter", preventDefault() {}, ...held }),
+      );
+    await enter({});
+    await enter({ metaKey: true, repeat: true });
+    expect(state.actions).toHaveLength(before);
+    await enter({ metaKey: true });
+    expect(isOpen(renderer)).toBe(false);
+    expect(state.actions).toHaveLength(before + 1);
+    expect(state.actions.at(-1)?.input).toMatchObject({ commitMessage: "Fix the login" });
+  });
+
   it("does not commit a file that an agent makes after some were chosen", async () => {
     state.files = ["a.ts", "b.ts"];
     const renderer = await renderActions("first", "/first");
@@ -699,9 +794,7 @@ describe("commits already made on the default branch", () => {
     await clickQuickAction(renderer);
     const button = renderer.root
       .findAllByType("button")
-      .find((node) =>
-        words({ root: node } as never).includes("Check out feature branch & continue"),
-      );
+      .find((node) => words({ root: node } as never).includes("Use a new branch"));
     expect(button).toBeDefined();
     await act(async () => button!.props.onClick({}));
   };
@@ -719,7 +812,7 @@ describe("commits already made on the default branch", () => {
     await act(async () => {
       renderer.update(createElement(MemoGitActionsControl, props("thread", "/repo")));
     });
-    for (const label of ["Push to main", "Check out feature branch & continue"]) {
+    for (const label of ["Push to main", "Use a new branch"]) {
       const button = renderer.root
         .findAllByType("button")
         .find((node) => node.props.children === label)!;
@@ -796,7 +889,7 @@ describe("commits already made on the default branch", () => {
     expect(title()).toEqual(["Commit & push to default branch?"]);
     const abort = renderer.root
       .findAllByType("button")
-      .find((node) => words({ root: node } as never).includes("Abort"))!;
+      .find((node) => words({ root: node } as never).includes("Cancel"))!;
     await act(async () => abort.props.onClick());
     expect(title()).toEqual(["Commit & push to default branch?"]);
   });

@@ -1,4 +1,5 @@
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
 import { describe, expect, it } from "vite-plus/test";
 
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
@@ -30,6 +31,14 @@ function forward(position: ComposerPromptHistoryPosition | null, currentPrompt: 
 }
 
 describe("recallableComposerPrompt", () => {
+  it.each([
+    "    if ready:\n        return result\n",
+    "\tNorth\tSouth\nUnits\t13\t",
+    "read @./src/index.ts ",
+  ])("keeps the outer whitespace of %j for recall and editing", (text) => {
+    expect(recallableComposerPrompt(text)).toBe(text);
+  });
+
   it.each([
     "Render <preview_annotation>",
     "Render\n<preview_annotation>\nhere",
@@ -237,6 +246,21 @@ describe("stepComposerPromptHistory", () => {
 });
 
 describe("earlier prompts picker", () => {
+  it("searches the displayed chat name and keeps the reference for insertion", () => {
+    const chat = threadContextRecord(
+      { environmentId: EnvironmentId.make("local"), threadId: ThreadId.make("gates") },
+      "Transfer notes",
+    );
+    const prompt = `Read ${formatInlineContextReference(threadContextReference(chat))}`;
+    const history = [{ id: "1", prompt, mentions: [chat] }];
+    expect(matchEarlierPrompts(history, "transfer")[0]?.preview).toBe("Read Transfer notes");
+    const alias = privacyLabel(true, "Chat", chat.threadId, chat.title);
+    expect(matchEarlierPrompts(history, alias, true)).toEqual([
+      { id: "1", prompt, preview: `Read ${alias}` },
+    ]);
+    expect(matchEarlierPrompts(history, "transfer", true)).toEqual([]);
+  });
+
   const entries = [
     { id: "1", prompt: "Fix the login bug", mentions: [] },
     { id: "2", prompt: "Run the tests\nand   report", mentions: [] },

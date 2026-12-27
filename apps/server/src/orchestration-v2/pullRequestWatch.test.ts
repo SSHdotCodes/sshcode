@@ -4,6 +4,7 @@ import type {
   ThreadPullRequestWatch,
 } from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
+import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 
 import {
   PULL_REQUEST_WATCH_WAKE_LIMIT,
@@ -244,6 +245,29 @@ describe("evaluatePullRequestWatch", () => {
     ]);
   });
 
+  it("reports a conflict that a push did not resolve", () => {
+    const conflicting = detail({ mergeability: "conflicting" });
+    const told = evaluatePullRequestWatch(watch(), conflicting, noRemarks);
+    // Right after the push GitHub is still working it out.
+    const pushed = { headSha: "bbbbbbbbbb" };
+    const recomputing = evaluatePullRequestWatch(
+      told.next,
+      detail({ ...pushed, mergeability: "unknown" }),
+      noRemarks,
+    );
+    const stillThere = evaluatePullRequestWatch(
+      recomputing.next,
+      detail({ ...pushed, mergeability: "conflicting" }),
+      noRemarks,
+    );
+    assert.deepEqual(stillThere.changes, [{ kind: "conflicting" }]);
+    // A read without the head is no push.
+    const { headSha: _unread, ...headless } = conflicting;
+    const unread = evaluatePullRequestWatch(told.next, headless, noRemarks);
+    assert.deepEqual(unread.changes, []);
+    assert.deepEqual(evaluatePullRequestWatch(unread.next, conflicting, noRemarks).changes, []);
+  });
+
   it("does not spend the comment wake limit on check results", () => {
     const tired = watch({ headSha: "aaaaaaaaaa", wakes: PULL_REQUEST_WATCH_WAKE_LIMIT - 1 });
     const result = evaluatePullRequestWatch(
@@ -287,5 +311,54 @@ describe("pullRequestWatchMessage", () => {
       outcome: "failed",
       summary: "#12: checks failed, new comments",
     });
+  });
+
+  it("quotes a comment so that it runs no skill or command and attaches no file", () => {
+    const quoted = (body: string) => {
+      const report = evaluatePullRequestWatch(watch(), detail(), [
+        remark("reviewer", "2026-10-02T12:10:00Z", body),
+      ]);
+      const { text } = pullRequestWatchMessage({
+        number: 12,
+        url: "https://github.com/o/r/pull/12",
+        baseBranch: "main",
+        headSha: report.next.headSha,
+        report,
+      });
+      return /on src\/index\.ts: "(.*)"/.exec(text)?.[1];
+    };
+    assert.equal(
+      quoted("I tried $implement and /goal ship it"),
+      "I tried $\u2060implement and /\u2060goal ship it",
+    );
+    assert.equal(quoted("See @.env and (@src/a.ts)"), "See @\u2060.env and (@\u2060src/a.ts)");
+    // Nothing a program would act on.
+    assert.equal(quoted("Costs $5, see src/a.ts and 1/2"), "Costs $5, see src/a.ts and 1/2");
+  });
+
+  it("keeps skill names literal across comments, reviewed paths and check names", () => {
+    const report = evaluatePullRequestWatch(
+      watch(),
+      detail({ checks: [{ ...check("Run $review, then build", "failure"), url: null }] }),
+      [
+        {
+          ...remark("reviewer", "2026-10-02T12:10:00Z", "Use €tidy, then $3d. See @1.txt"),
+          path: "docs/@demo/using $render examples.md",
+        },
+      ],
+    );
+    const { text } = pullRequestWatchMessage({
+      number: 12,
+      url: "https://github.com/o/r/pull/12",
+      baseBranch: "main",
+      headSha: report.next.headSha,
+      report,
+    });
+    assert.deepEqual(
+      [...text.matchAll(SKILL_MENTION_PATTERN)].map((match) => match[2]),
+      [],
+    );
+    assert.include(text, "@\u20601.txt");
+    assert.include(text, "docs/@demo/");
   });
 });

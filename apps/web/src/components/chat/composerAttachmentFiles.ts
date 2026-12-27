@@ -39,6 +39,7 @@ export function inferImageMimeTypeFromName(name: string): string | null {
 
 function inferImageMimeTypeForUnknownFile(file: Pick<File, "name" | "type">): string | null {
   const mimeType = file.type.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  if (mimeType === "image/jpg") return "image/jpeg";
   if (mimeType !== "" && !GENERIC_MIME_TYPES.has(mimeType)) {
     return null;
   }
@@ -284,6 +285,23 @@ function onlyNamesFiles(fileNames: ReadonlyArray<string>, plainText: string): bo
     .split(/\r\n?|\n/)
     .map((line) => line.trim().normalize("NFC"))
     .every((line) => line === "" || names.has(line));
+}
+
+/**
+ * A photo copied on the phone comes to the Mac only when somebody pastes it. Until it is there the
+ * clipboard holds a picture without bytes: an item with no file, or an empty file.
+ */
+export function clipboardPictureNotReady(transfer: DataTransfer): boolean {
+  if (transfer.types.some((type) => type !== "Files")) return false;
+  const files = Array.from(transfer.files);
+  if (files.length > 0) {
+    return files.every(
+      (file) => file.size === 0 && classifyComposerAttachmentFile(file) === "image",
+    );
+  }
+  return Array.from(transfer.items ?? []).some(
+    (item) => item.kind === "file" && item.type.toLowerCase().startsWith("image/"),
+  );
 }
 
 export function shouldHandleComposerAttachmentPaste(input: {

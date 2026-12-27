@@ -6,6 +6,8 @@ import {
   resolveBrowserDeviceViewportLayout,
   resolveFittedBrowserViewport,
   resolveBrowserViewportLayout,
+  resolveBrowserViewportTransform,
+  resolveHiddenBrowserViewportFitScale,
   resolveResponsiveBrowserViewportSize,
 } from "./browserViewportLayout";
 
@@ -146,6 +148,30 @@ describe("resolveBrowserViewportLayout", () => {
       width: 590,
       height: 426,
     });
+  });
+
+  it("fits a hidden page into the window without changing its own size", () => {
+    const window = { width: 1500, height: 950 };
+    expect(resolveHiddenBrowserViewportFitScale({ width: 1280, height: 800 }, window)).toBe(1);
+    expect(resolveHiddenBrowserViewportFitScale({ width: 1920, height: 1080 }, window)).toBe(
+      1500 / 1920,
+    );
+    expect(resolveHiddenBrowserViewportFitScale({ width: 390, height: 1900 }, window)).toBe(0.5);
+    // A minimized window.
+    const minimized = { width: 0, height: 0 };
+    expect(resolveHiddenBrowserViewportFitScale({ width: 1280, height: 800 }, minimized)).toBe(1);
+  });
+
+  it("scales a captured page on the screen only, as Chromium counts all three axes", () => {
+    expect(resolveBrowserViewportTransform(1, true)).toBeUndefined();
+    expect(resolveBrowserViewportTransform(0.6, false)).toBe("scale(0.6)");
+    const [x, , z, , , y, yz] = resolveBrowserViewportTransform(0.6, true)!
+      .slice("matrix3d(".length, -1)
+      .split(", ")
+      .map(Number) as [number, number, number, number, number, number, number];
+    expect([x, y]).toEqual([0.6, 0.6]);
+    expect(Math.hypot(x, z)).toBeCloseTo(1);
+    expect(Math.hypot(y, yz)).toBeCloseTo(1);
   });
 
   it("keeps the grabbed rail under the pointer across centered layout boundaries", () => {

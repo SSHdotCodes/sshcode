@@ -89,10 +89,14 @@ export function installFaults() {
         const request = JSON.parse(data);
         if (request.payload?.type === "message.dispatch" && window.day.delayDispatch) {
           window.day.delayDispatch = false;
-          setTimeout(() => super.send(data), 600);
+          setTimeout(() => this.write(data), 600);
           return;
         }
-        if (request.payload?.type === "message.dispatch" && window.day.reply !== "normal") {
+        if (
+          (request.payload?.type === "message.dispatch" ||
+            request.tag === "scheduledTasks.upsert") &&
+          window.day.reply !== "normal"
+        ) {
           this.pending.set(String(request.id), window.day.reply);
           window.day.reply = "normal";
         }
@@ -123,7 +127,24 @@ export function installFaults() {
           return;
         }
       }
-      super.send(data);
+      this.write(data);
+    }
+    private write(data: Parameters<WebSocket["send"]>[0]) {
+      // Routing even one preview frame replaces every socket with Playwright's
+      // wrapper. Like Chrome, report a closing write to the console (watched by
+      // the player) instead of throwing it into the RPC client.
+      try {
+        super.send(data);
+      } catch (error) {
+        if (
+          !(error instanceof DOMException) ||
+          this.readyState < WebSocket.CLOSING ||
+          error.message !== "WebSocket is already in CLOSING or CLOSED state."
+        )
+          throw error;
+        // @effect-diagnostics-next-line globalConsole:off - Report the same browser error as native WebSocket.
+        console.error(error.message);
+      }
     }
   };
 }

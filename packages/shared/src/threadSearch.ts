@@ -212,6 +212,14 @@ export function splitThreadSearchExcerpt(
   return parts;
 }
 
+/** A heading's, bold text's and code's marks say nothing in one line of plain text. */
+function withoutMarks(snippet: string): string {
+  // Match a code span as a whole before interpreting its glob stars or shell comments as Markdown.
+  return snippet
+    .replace(/`([^`]*)`|(^|\s)#{1,6}\s+|\*\*(?=\S)([^*]+)\*\*/gu, "$1$2$3")
+    .replaceAll("`", "");
+}
+
 /** How much text may come before the match in a one-line result row. */
 const SNIPPET_LEAD_CHARS = 18;
 
@@ -219,14 +227,15 @@ const SNIPPET_LEAD_CHARS = 18;
  * A snippet for a one-line row. When the match sits further in than a row shows, the text
  * before it is cut at a word boundary and marked with "…", so the matched words are visible
  * instead of truncated away. Falls back to the query's longest word when the whole phrase is
- * not in the snippet, and leaves a snippet with no match (a meaning match) as it is. A narrow
- * row passes a smaller `leadChars`.
+ * not in the snippet, and does not cut a snippet with no match (a meaning match). Markdown's
+ * marks go, unless the query has them too. A narrow row passes a smaller `leadChars`.
  */
 export function focusThreadSearchSnippet(
-  snippet: string,
+  text: string,
   query: string,
   leadChars = SNIPPET_LEAD_CHARS,
 ): string {
+  const snippet = /[`*#]/u.test(query) ? text : withoutMarks(text);
   const phrase = foldExcerpt(query.trim());
   if (phrase.length === 0) return snippet;
   const { folded, starts } = excerptOffsets(snippet);

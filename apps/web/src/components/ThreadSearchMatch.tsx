@@ -90,12 +90,7 @@ export function ThreadSearchMatchExcerpt(props: {
       <HighlightedSearchText
         text={
           context ||
-          focusThreadSearchSnippet(
-            // A heading's marks say nothing in one line of plain text.
-            snippet.replace(/(^|\s)#{1,6}\s+/gu, "$1"),
-            titleCorrection ?? query,
-            props.compact ? 6 : undefined,
-          )
+          focusThreadSearchSnippet(snippet, titleCorrection ?? query, props.compact ? 6 : undefined)
         }
         query={query}
         correction={titleCorrection}

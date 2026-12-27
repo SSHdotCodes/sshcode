@@ -35,6 +35,8 @@ export const pickDelegatedAccount = Effect.fnUntraced(function* (
     readonly providers: ReadonlyArray<ServerProvider>;
     /** The user's `balanceAccounts` setting. */
     readonly balance: boolean;
+    /** The inherited account hides this model. Only an eligible sibling can take it. */
+    readonly excludeCurrent?: boolean;
     readonly acceptsModel: (provider: ServerProvider, model: string) => boolean;
     readonly rulesOut?: (model: string, instanceId: ProviderInstanceId) => boolean;
     readonly supportsOrchestrationV2: (instanceId: ProviderInstanceId) => boolean;
@@ -91,9 +93,13 @@ export const pickDelegatedAccount = Effect.fnUntraced(function* (
       ? Effect.succeed(false)
       : (input.enabledForProject?.(instanceId) ?? Effect.succeed(true));
   });
+  if (input.excludeCurrent && candidates.length === 0) return undefined;
   return yield* AccountLoadService.pickAccount(accountLoad, {
     current: provider,
     candidates,
+    ...(input.excludeCurrent && {
+      accepts: (candidate) => candidate.instanceId !== provider.instanceId,
+    }),
     model,
     options,
     limitReached: account !== undefined && refusal === "usage_limit",

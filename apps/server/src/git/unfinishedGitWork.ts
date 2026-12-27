@@ -5,6 +5,8 @@ import * as ProcessRunner from "../processRunner.ts";
 // A rebase that stopped at a conflict leaves the mark of a cherry-pick too, so it comes first.
 const MARKS = [
   ["rebase-merge", "rebase"],
+  // `git am` keeps its state where one kind of rebase does.
+  ["rebase-apply/applying", "patch"],
   ["rebase-apply", "rebase"],
   ["MERGE_HEAD", "merge"],
   ["CHERRY_PICK_HEAD", "cherry-pick"],

@@ -19,13 +19,17 @@ function Menu({ actionsRef, ...props }: MenuPrimitive.Root.Props) {
   const internalActionsRef = React.useRef<MenuPrimitive.Root.Actions | null>(null);
 
   React.useEffect(() => {
+    // Base UI calls onOpenChange(false) even for closed menus. Avoid queuing
+    // a state update on every sidebar row on each navigation. Uncontrolled
+    // menus (open === undefined) still rely on us to dismiss them.
+    if (props.open === false) return;
     const actions = internalActionsRef.current;
     if (!actions) return;
     mountedMenuActions.add(actions);
     return () => {
       mountedMenuActions.delete(actions);
     };
-  }, []);
+  }, [props.open]);
 
   React.useEffect(() => {
     if (actionsRef === undefined) return;

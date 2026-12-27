@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { autoModelAvailable } from "@t3tools/client-runtime/auto-model";
 import { AuthEnvironmentMaintainScope } from "@t3tools/contracts";
 
 import { usePrimaryCloudLinkState } from "~/cloud/primaryCloudLinkState";
@@ -50,6 +51,12 @@ export function useAvailableSettingsSearchItems(scopeSearch: SettingsScopeSearch
             connectionPhase: environment.connection.phase,
             hasServerConfig: environment.serverConfig !== null,
           }),
+        ),
+        hasAutoModelRouting: environments.some(
+          (environment) =>
+            (scopeSearch.machine === undefined ||
+              environment.environmentId === scopeSearch.machine) &&
+            autoModelAvailable(environment.serverConfig),
         ),
         hasMcpServerSettings: environments.some(
           (environment) =>

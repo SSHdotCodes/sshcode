@@ -35,6 +35,7 @@ import {
   type MarkupText,
   type MarkupTool,
 } from "@t3tools/client-runtime/image-markup";
+import { fixedShortcutKey } from "@t3tools/shared/keybindings";
 import { randomUUID } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { MediaActionButtons, useMediaActions, type MediaActionSource } from "../media/MediaActions";
@@ -245,7 +246,7 @@ export function ImageMarkupEditor(props: {
         if (event.key === "Enter" && event.target === stage.current) {
           event.preventDefault();
           void done();
-        } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
+        } else if ((event.metaKey || event.ctrlKey) && fixedShortcutKey(event) === "z") {
           event.preventDefault();
           if (event.shiftKey) redo();
           else undo();

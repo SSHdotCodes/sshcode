@@ -1,8 +1,17 @@
-import type {
-  OrchestrationV2AutomaticProviderRetry,
-  OrchestrationV2ProviderFailure,
+import {
+  type OrchestrationV2AutomaticProviderRetry,
+  type OrchestrationV2ProviderFailure,
+  ProviderInstanceId,
+  type ServerSettings as ServerSettingsValue,
 } from "@t3tools/contracts";
-import type { ServerSettingsService } from "../serverSettings.ts";
+import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
+import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import { isObject } from "effect/Predicate";
+import { parse as parseToml } from "smol-toml";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { ServerSettingsService } from "../serverSettings.ts";
 import { InternetReach, ProviderReach } from "../provider/internetReach.ts";
 import {
   isProviderAnswerCutOff,
@@ -29,7 +38,7 @@ export const rememberLimitPreference = (
       )
     : Effect.succeed({});
 
-export const NETWORK_RETRY_WINDOW = { hours: 2 } as const;
+const NETWORK_RETRY_WINDOW = { hours: 2 } as const;
 const RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000, 120_000] as const;
 const LONGEST_RETRY_DELAY_MS = 600_000;
 const ACCOUNT_CODE =
@@ -96,6 +105,50 @@ export function nextAutomaticProviderRetry(
   };
 }
 
+const CODEX_API_HOST = "api.openai.com";
+const GENERAL_HOST = "one.one.one.one";
+const PROXY_VARIABLES = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] as const;
+
+const isLocalHost = (hostname: string) => {
+  const host = hostname.replace(/^\[|\]$/gu, "").toLowerCase();
+  return (
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    host === "0.0.0.0" ||
+    host.endsWith(".local") ||
+    host.endsWith(".localhost")
+  );
+};
+
+const targetFromUrl = (raw: string, keepScheme: boolean): string | null => {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = URL.parse(trimmed.includes("://") ? trimmed : `http://${trimmed}`);
+  if (!parsed?.hostname || isLocalHost(parsed.hostname)) return null;
+  const host = parsed.hostname.replace(/^\[|\]$/gu, "");
+  if (!keepScheme && parsed.protocol === "https:" && (!parsed.port || parsed.port === "443")) {
+    return host;
+  }
+  const port = parsed.port ? `:${parsed.port}` : "";
+  return `${parsed.protocol}//${host.includes(":") ? `[${host}]` : host}${port}`;
+};
+
+const bypassesProxy = (gateway: string, noProxy: string | undefined) => {
+  const url = URL.parse(gateway);
+  if (!url || !noProxy) return false;
+  const port = url.port || (url.protocol === "http:" ? 80 : 443);
+  return noProxy
+    .toLowerCase()
+    .split(/[,\s]+/u)
+    .some((entry) => {
+      if (entry === "*") return true;
+      const suffix = entry.replace(/^\*?\./u, "");
+      const host = entry.includes(":") ? `${url.hostname}:${port}` : url.hostname;
+      return host === suffix || host.endsWith(`.${suffix}`);
+    });
+};
+
 // Instance ids carry an account suffix (claudeAgent_work, codex_work, antigravity_pro).
 export function providerHost(instanceId: string) {
   if (instanceId.startsWith("claude")) return "api.anthropic.com";
@@ -103,8 +156,122 @@ export function providerHost(instanceId: string) {
   if (instanceId.startsWith("antigravity")) return "cloudcode-pa.googleapis.com";
   if (instanceId.startsWith("grok")) return "cli-chat-proxy.grok.com";
   if (instanceId.includes("mistral")) return "api.mistral.ai";
-  return "one.one.one.one";
+  return GENERAL_HOST;
 }
+
+const text = (value: unknown) =>
+  typeof value === "string" ? value.trim() || undefined : undefined;
+
+// Only the selected provider matters. A configuration can list other gateways that
+// this account never contacts, and launch arguments can override a saved choice.
+function codexGateway(raw: string, launchArgs: string | undefined) {
+  const args = tokenizeCliArgs(launchArgs);
+  const overrides = new Map<string, string>();
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    const value =
+      arg === "-c" || arg === "--config" ? args[++i] : /^(?:-c|--config)=(.*)$/u.exec(arg)?.[1];
+    if (!value) continue;
+    const eq = value.indexOf("=");
+    if (eq > 0)
+      overrides.set(
+        value.slice(0, eq).trim(),
+        value
+          .slice(eq + 1)
+          .trim()
+          .replace(/^["']|["']$/gu, ""),
+      );
+  }
+  let config: Record<string, unknown> = {};
+  try {
+    config = parseToml(raw);
+  } catch {
+    // A partially written config should not prevent other chats from resuming.
+  }
+  const profile = text(overrides.get("profile") ?? config.profile);
+  const selected = profile && isObject(config.profiles) ? config.profiles[profile] : undefined;
+  const name =
+    overrides.get("model_provider") ??
+    (isObject(selected) ? text(selected.model_provider) : undefined) ??
+    text(config.model_provider) ??
+    "openai";
+  const provider = isObject(config.model_providers) ? config.model_providers[name] : undefined;
+  return (
+    overrides.get(`model_providers.${name}.base_url`) ??
+    (isObject(provider) ? text(provider.base_url) : undefined) ??
+    (name === "openai"
+      ? (overrides.get("openai_base_url") ?? text(config.openai_base_url))
+      : undefined)
+  );
+}
+
+const makeCodexGateway = Effect.gen(function* () {
+  const fs = Option.getOrUndefined(yield* Effect.serviceOption(FileSystem.FileSystem));
+  const path = Option.getOrUndefined(yield* Effect.serviceOption(Path.Path));
+  const home = yield* HostProcess.HomeDirectory;
+  return Effect.fnUntraced(function* (config: unknown, env: (key: string) => string | undefined) {
+    const settings = isObject(config) ? config : {};
+    if (settings.setupMode === "managed") return `https://${CODEX_API_HOST}`;
+    const explicit =
+      env("OPENAI_BASE_URL") ??
+      /\bbase_url\s*=\s*["']?([^"'\s]+)/u.exec(text(settings.customArgs) ?? "")?.[1];
+    if (explicit) return explicit;
+    const folder =
+      text(settings.shadowHomePath) ?? text(settings.homePath) ?? env("CODEX_HOME") ?? "~/.codex";
+    const raw =
+      fs && path
+        ? yield* fs
+            .readFileString(path.join(expandHomePath(folder, home), "config.toml"))
+            .pipe(Effect.orElseSucceed(() => ""))
+        : "";
+    return codexGateway(raw, env("T3CODE_CODEX_LAUNCH_ARGS") ?? text(settings.launchArgs));
+  });
+});
+
+/**
+ * Resolves the network endpoint this instance actually talks to when configured with a custom
+ * gateway, API key, or instance-scoped proxy. Returns `null` for local/loopback endpoints that
+ * should never be gated on public internet reachability.
+ */
+export const makeProviderReachTarget = Effect.gen(function* () {
+  const processEnv = yield* HostProcess.Environment;
+  const readCodexGateway = yield* makeCodexGateway;
+  return Effect.fnUntraced(function* (
+    instanceId: string,
+    settings: Pick<ServerSettingsValue, "providerInstances"> | undefined,
+  ) {
+    const instance = settings?.providerInstances?.[ProviderInstanceId.make(instanceId)];
+    const instanceVars = instance?.environment ?? [];
+    const instanceEnv = (name: string) =>
+      instanceVars.find((entry) => entry.name === name)?.value?.trim() || undefined;
+    const envValue = (name: string) => instanceEnv(name) ?? (processEnv[name]?.trim() || undefined);
+
+    const driver = instance?.driver ?? instanceId;
+    const gateway = driver.startsWith("claude")
+      ? envValue("ANTHROPIC_BASE_URL")
+      : driver.startsWith("codex")
+        ? yield* readCodexGateway(instance?.config, envValue)
+        : undefined;
+    const http = gateway?.startsWith("http:");
+    const names = http ? ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] : PROXY_VARIABLES;
+    const proxy = names.map(instanceEnv).find(Boolean);
+    if (gateway !== undefined) {
+      const target = targetFromUrl(gateway, false);
+      if (target === null) return null;
+      // The probe treats full URLs as already resolved (they may be instance proxies).
+      // Resolve the computer's proxy for custom ports here, preserving direct exceptions.
+      const via = proxy ?? names.map(envValue).find(Boolean);
+      if (!via) return target;
+      if (bypassesProxy(gateway, envValue("NO_PROXY") ?? envValue("no_proxy")))
+        return targetFromUrl(gateway, true);
+      return targetFromUrl(via, true);
+    }
+    if (proxy) return targetFromUrl(proxy, true);
+    if (instanceId.startsWith("codex") && instanceEnv("OPENAI_API_KEY") !== undefined)
+      return CODEX_API_HOST;
+    return providerHost(instanceId);
+  });
+});
 
 /**
  * Whether a run's provider can be reached, as far as this computer can tell. A network can block
@@ -113,16 +280,26 @@ export function providerHost(instanceId: string) {
 export const makeReachesProvider = Effect.gen(function* () {
   const internet = Option.getOrUndefined(yield* Effect.serviceOption(InternetReach));
   const provider = Option.getOrUndefined(yield* Effect.serviceOption(ProviderReach));
-  return (instanceId: string): Effect.Effect<boolean> | undefined =>
-    internet === undefined
-      ? undefined
-      : provider === undefined
-        ? internet
-        : internet.pipe(
-            Effect.flatMap((up) =>
-              up ? Effect.succeed(true) : provider(providerHost(instanceId)),
-            ),
-          );
+  const serverSettings = Option.getOrUndefined(yield* Effect.serviceOption(ServerSettingsService));
+  const resolveProviderReachTarget = yield* makeProviderReachTarget;
+  return (instanceId: string): Effect.Effect<boolean> | undefined => {
+    if (internet === undefined) return undefined;
+    if (provider === undefined) return internet;
+    return Effect.gen(function* () {
+      const settings =
+        serverSettings === undefined
+          ? undefined
+          : yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => undefined));
+      const target = yield* resolveProviderReachTarget(instanceId, settings);
+      if (target === null) return true;
+      // The rest of the internet can be up while this host is down, and vice versa.
+      // A cut stream must wait for it too, or the usual five retries can all be spent offline.
+      if (target !== GENERAL_HOST) return yield* provider(target);
+      return yield* internet.pipe(
+        Effect.flatMap((up) => (up ? Effect.succeed(true) : provider(target))),
+      );
+    });
+  };
 });
 
 /**
@@ -155,10 +332,24 @@ export const retryAfterProviderFailure = Effect.fnUntraced(function* (
     retryable: true,
   });
   if (nextAutomaticProviderRetry(checked, undefined, now) === undefined) return normal;
+  const ordinary = normal ?? nextAutomaticProviderRetry(checked, previous, now);
   if (yield* internetReachable) {
     // A short outage may be over by the time the harness gives up. Keep
     // the usual retry limits for streams that still end with internet access.
-    return normal ?? nextAutomaticProviderRetry(checked, previous, now);
+    return ordinary;
+  }
+  // A cut answer (`provider_error`) proved the program could reach its real server.
+  // If general internet is still up while our guessed host probe failed (VPN blocking
+  // chatgpt.com, renamed vendor host, custom config), keep the five ordinary retries
+  // running before falling back to an indefinite outage wait.
+  if (
+    failure.class === "provider_error" &&
+    ordinary !== undefined &&
+    ordinary.status === "scheduled" &&
+    ordinary.networkDeadline === undefined
+  ) {
+    const internet = Option.getOrUndefined(yield* Effect.serviceOption(InternetReach));
+    if (internet !== undefined && (yield* internet)) return ordinary;
   }
   return {
     attempt: 1,

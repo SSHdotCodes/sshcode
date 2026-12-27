@@ -177,6 +177,14 @@ describe("serializeRenderedMarkdownFragment", () => {
     vi.unstubAllGlobals();
   });
 
+  // A selection that starts right behind a code word takes its empty element along.
+  it("adds no backticks for code beside the selection", () => {
+    const container = new FakeElement("DIV").append(
+      new FakeElement("P").append(new FakeElement("CODE"), new FakeText(" runs the tests.")),
+    );
+    expect(serializeRenderedMarkdownFragment(asNode(container))).toBe("runs the tests.");
+  });
+
   it("wraps inline code in backticks", () => {
     const paragraph = new FakeElement("P").append(
       new FakeText("run "),

@@ -947,6 +947,112 @@ describe("OpenCodeAdapterV2", () => {
       Effect.scoped,
     ),
   );
+  it.effect.each([
+    "message.part.removed",
+    "message.removed",
+    "empty",
+    "reconnect",
+    "reconnect-removed",
+  ])("does not finish text OpenCode took back (%s)", (withdrawal) =>
+    Effect.gen(function* () {
+      const nativeEvents = asyncEventStream();
+      const push = (type: string, data: object) =>
+        Effect.promise(() =>
+          nativeEvents.push({ type, properties: { sessionID: "root", ...data } }),
+        );
+      let promptId = "";
+      const assistant = {
+        id: "draft",
+        role: "assistant",
+        sessionID: "root",
+        time: { created: 2 },
+      };
+      const part = { sessionID: "root", messageID: "draft", type: "text", time: { start: 2 } };
+      const answer = { ...part, id: "answer", text: "The answer.", time: { start: 3, end: 4 } };
+      const replacementId = withdrawal === "reconnect-removed" ? "new" : assistant.id;
+      const harness = yield* makeOpenCodeRuntimeHarness("withdrawal", "root", {
+        event: { subscribe: async () => ({ stream: nativeEvents.stream }) },
+        session: {
+          create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+          promptAsync: async (input: { messageID: string }) => {
+            promptId = input.messageID;
+            return { data: true };
+          },
+          messages: async () => ({
+            data: [
+              {
+                info: { id: promptId, sessionID: "root", role: "user", time: { created: 1 } },
+                parts: [],
+              },
+              {
+                info: {
+                  ...assistant,
+                  id: replacementId,
+                  parentID: promptId,
+                  time: { created: 2, completed: 4 },
+                },
+                parts: [{ ...answer, messageID: replacementId }],
+              },
+            ],
+          }),
+          status: async () => ({ data: {} }),
+          abort: async () => ({ data: true }),
+          children: async () => ({ data: [] }),
+        },
+        permission: { list: async () => ({ data: [] }) },
+        question: { list: async () => ({ data: [] }) },
+      });
+      const received = yield* harness.runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* push("server.connected", {});
+      yield* harness.startTurn();
+      yield* push("message.updated", {
+        info: { id: promptId, sessionID: "root", role: "user", time: { created: 1 } },
+      });
+      yield* push("session.status", { status: { type: "busy" } });
+      yield* push("message.updated", { info: { ...assistant, parentID: promptId } });
+      yield* push("message.part.updated", {
+        part: { ...part, id: "thinking", type: "reasoning", text: "Try" },
+      });
+      yield* push("message.part.updated", { part: { ...part, id: "partial", text: "The ans" } });
+      if (withdrawal === "reconnect" || withdrawal === "reconnect-removed")
+        yield* push("server.connected", {});
+      else {
+        if (withdrawal === "message.removed") yield* push(withdrawal, { messageID: "draft" });
+        else if (withdrawal === "empty") {
+          for (const [id, type] of [
+            ["partial", "text"],
+            ["thinking", "reasoning"],
+          ])
+            yield* push("message.part.updated", {
+              part: { ...part, id, type, text: "", time: { start: 2, end: 3 } },
+            });
+        } else
+          for (const partID of ["partial", "thinking"])
+            yield* push(withdrawal, { messageID: "draft", partID });
+        yield* push("message.part.updated", { part: { ...answer, messageID: "new" } });
+        yield* push("session.status", { status: { type: "idle" } });
+      }
+      const messages = new Map<string, string>();
+      const items = new Map<string, string>();
+      for (const event of yield* Fiber.join(received)) {
+        if (event.type === "message.updated") messages.set(event.message.id, event.message.text);
+        if (event.type !== "turn_item.updated") continue;
+        const item = event.turnItem;
+        if (item.type === "assistant_message" || item.type === "reasoning")
+          items.set(item.id, item.text);
+      }
+      assert.deepEqual([...messages.values()], ["", "The answer."]);
+      assert.deepEqual([...items.values()], ["", "", "The answer."]);
+    }).pipe(
+      Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
+      Effect.scoped,
+    ),
+  );
+
   // The status recorded from OpenCode 1.19.6 with an API that answers 503.
   it.effect.each(["recovered", "failed"] as const)(
     "shows OpenCode's API retries and how they ended (%s)",
@@ -2123,6 +2229,16 @@ describe("OpenCodeAdapterV2", () => {
                   metadata: {},
                   output: "saved",
                   error: "failed",
+                  attachments: [
+                    {
+                      id: "picture",
+                      sessionID: nativeSessionId,
+                      messageID: "mcp-assistant",
+                      type: "file",
+                      mime: "image/png",
+                      url: "data:image/png;base64,c2hvdA==",
+                    },
+                  ],
                   time: { start: 1, end: 2 },
                 },
               },
@@ -2214,6 +2330,13 @@ describe("OpenCodeAdapterV2", () => {
         });
         assert.deepEqual(item.input, { document: "remote-doc" });
       }
+      // A finished tool's picture is kept beside its text, where the chat shows it.
+      assert.deepEqual(items[1]?.output, {
+        content: [
+          { type: "text", text: "saved" },
+          { type: "image", mimeType: "image/png", data: "c2hvdA==" },
+        ],
+      });
       assert.equal(items[3]?.toolName, "ambiguous_server_edit_document");
       assert.isUndefined(items[3]?.toolSource);
       assert.equal(statusReads, 1);
@@ -3234,6 +3357,201 @@ describe("OpenCodeAdapterV2", () => {
       Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
       Effect.scoped,
     ),
+  );
+
+  it.effect.each(["pending", "timed out"] as const)(
+    "Stop reaches a %s compaction and the next prompt uses the same session",
+    (request) =>
+      Effect.gen(function* () {
+        const events = asyncEventStream();
+        const started = promiseGate<void>();
+        const reply = promiseGate<{ data: boolean }>();
+        const sessions: string[] = [];
+        const harness = yield* makeOpenCodeRuntimeHarness("stop-compact", "root", {
+          event: { subscribe: async () => ({ stream: events.stream }) },
+          session: {
+            create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+            summarize: async () => {
+              started.resolve();
+              if (request === "timed out")
+                throw new TypeError("fetch failed", {
+                  cause: Object.assign(new Error("Headers Timeout Error"), {
+                    code: "UND_ERR_HEADERS_TIMEOUT",
+                  }),
+                });
+              return reply.promise;
+            },
+            abort: async ({ sessionID }: { sessionID: string }) => {
+              sessions.push("abort " + sessionID);
+              return { data: true };
+            },
+            children: async () => ({ data: [] }),
+            promptAsync: async ({ sessionID }: { sessionID: string }) => {
+              sessions.push("prompt " + sessionID);
+              return { data: true };
+            },
+          },
+        });
+        const received = yield* harness.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        // Stop runs behind the start on the chat's effect lane.
+        const admitted = yield* Deferred.make<void>();
+        yield* harness
+          .startTurn("/compact")
+          .pipe(
+            Effect.andThen(Deferred.succeed(admitted, undefined)),
+            Effect.forkScoped({ startImmediately: true }),
+          );
+        yield* Effect.promise(() => started.promise);
+        const turn = yield* harness.firstTurn;
+        assert.isTrue(yield* Deferred.isDone(admitted), "Stop is still waiting behind /compact");
+        yield* harness.runtime.interruptTurn({
+          providerThread: harness.providerThread,
+          providerTurnId: turn.id,
+        });
+        yield* harness.startTurn("Continue");
+        reply.resolve({ data: true });
+        const stopped = yield* Fiber.join(received);
+        assert.deepInclude(stopped.at(-1), {
+          type: "turn.terminal",
+          status: "interrupted",
+          threadDisposition: "reusable",
+        });
+        assert.deepEqual(
+          stopped.flatMap((event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "compaction"
+              ? [event.turnItem.status]
+              : [],
+          ),
+          ["interrupted"],
+        );
+        assert.deepEqual(sessions, ["abort root", "prompt root"]);
+      }).pipe(
+        Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
+        Effect.scoped,
+      ),
+  );
+
+  it.effect(
+    "rejects steering during manual compaction so a second message queues and Stop still aborts the summary",
+    () =>
+      Effect.gen(function* () {
+        const events = asyncEventStream();
+        const started = promiseGate<void>();
+        const reply = promiseGate<{ data: boolean }>();
+        let summarizeAborted = false;
+        let promptCalls = 0;
+        const harness = yield* makeOpenCodeRuntimeHarness("steer-compact", "root", {
+          event: { subscribe: async () => ({ stream: events.stream }) },
+          session: {
+            create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+            summarize: async (_params: unknown, opts?: { signal?: AbortSignal }) =>
+              new Promise<{ data: boolean }>((resolve, reject) => {
+                opts?.signal?.addEventListener("abort", () => {
+                  summarizeAborted = true;
+                  reject(new DOMException("Aborted", "AbortError"));
+                });
+                started.resolve();
+                void reply.promise.then(resolve, reject);
+              }),
+            abort: async () => ({ data: true }),
+            children: async () => ({ data: [] }),
+            promptAsync: async () => {
+              promptCalls += 1;
+              return { data: true };
+            },
+          },
+        });
+        const received = yield* harness.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* harness.startTurn("/compact");
+        yield* Effect.promise(() => started.promise);
+        const turn = yield* harness.firstTurn;
+        const steerResult = yield* harness.runtime
+          .steerTurn({
+            threadId: harness.threadId,
+            runId: RunId.make("run:steer-compact"),
+            providerThread: harness.providerThread,
+            providerTurnId: turn.id,
+            message: {
+              messageId: MessageId.make("steer-during-compact"),
+              text: "Second message while compacting",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+          })
+          .pipe(Effect.result);
+        assert.isTrue(steerResult._tag === "Failure");
+        if (steerResult._tag === "Failure") {
+          assert.equal(steerResult.failure._tag, "ProviderAdapterSteerRunUnsupportedError");
+        }
+        assert.equal(promptCalls, 0);
+        // Stop must still abort the original summarize request cleanly.
+        yield* harness.runtime.interruptTurn({
+          providerThread: harness.providerThread,
+          providerTurnId: turn.id,
+        });
+        assert.isTrue(summarizeAborted);
+        // A second Stop rejects cleanly without mutating state.
+        const secondStop = yield* harness.runtime
+          .interruptTurn({
+            providerThread: harness.providerThread,
+            providerTurnId: turn.id,
+          })
+          .pipe(Effect.result);
+        assert.isTrue(secondStop._tag === "Failure");
+        reply.resolve({ data: true });
+        const stopped = yield* Fiber.join(received);
+        assert.deepInclude(stopped.at(-1), {
+          type: "turn.terminal",
+          status: "interrupted",
+          threadDisposition: "reusable",
+        });
+      }).pipe(
+        Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
+        Effect.scoped,
+      ),
+  );
+
+  it.effect(
+    "an immediate compaction failure emits one failed terminal and leaves the session reusable",
+    () =>
+      Effect.gen(function* () {
+        const events = asyncEventStream();
+        const harness = yield* makeOpenCodeRuntimeHarness("fail-compact", "root", {
+          event: { subscribe: async () => ({ stream: events.stream }) },
+          session: {
+            create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+            summarize: async () => {
+              throw new Error("compaction failed immediately");
+            },
+            children: async () => ({ data: [] }),
+            promptAsync: async () => ({ data: true }),
+          },
+        });
+        const received = yield* harness.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* harness.startTurn("/compact");
+        const items = yield* Fiber.join(received);
+        assert.deepInclude(items.at(-1), {
+          type: "turn.terminal",
+          status: "failed",
+          threadDisposition: "reusable",
+        });
+      }).pipe(
+        Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
+        Effect.scoped,
+      ),
   );
 
   it.effect("keeps a compaction running when its HTTP request times out", () =>
@@ -5602,6 +5920,20 @@ describe("OpenCodeAdapterV2", () => {
     assert.equal(openCodeToolProjectionKind("codesearch"), "web_search");
     assert.equal(openCodeToolProjectionKind("todowrite"), "dynamic_tool");
     assert.equal(openCodeToolProjectionKind("custom_tool"), "dynamic_tool");
+  });
+
+  it("does not take a tool of an MCP server for one of OpenCode's own", () => {
+    for (const name of [
+      "github_edit_issue",
+      "openviking_search",
+      "notes_write",
+      "remote_bash",
+      "web_page_reader",
+    ])
+      assert.equal(openCodeToolProjectionKind(name), "dynamic_tool", name);
+    assert.equal(openCodeToolProjectionKind("apply_patch"), "file_change");
+    assert.equal(openCodeToolProjectionKind("code_search"), "web_search");
+    assert.equal(openCodeToolProjectionKind("lsp_diagnostics"), "file_search");
   });
 
   it("maps runtime modes to safe OpenCode permission rules", () => {

@@ -1,7 +1,9 @@
 # Remote access
 
-Connect a phone, browser, or another desktop app to SSHCode running on a different
-machine. That machine must stay running and reachable while you work.
+Keep SSHCode running on the computer that will do the work. On the same network,
+[pair directly](#pair-over-a-lan-or-private-network). Away from home, use
+[Tailscale HTTPS](#tailscale-https) or T3 Connect if your build includes it.
+For terminal examples, see [Command line](./install.md#command-line).
 
 ## T3 Connect
 
@@ -9,9 +11,9 @@ T3 Connect is T3's hosted sign-in and relay service. Sign in with **email** (a c
 password); social sign-in redirects to the official app's `t3code://` callback, not SSHCode.
 You can instead [self-host a relay](../../infra/relay).
 
-T3 Connect makes an environment available to your other devices without setting
-up router forwarding. In the desktop app on the host, open **Settings →
-Connections**, sign in, and enable **T3 Connect** for that environment.
+Both devices need builds configured for T3 Connect. If `sshcode --help` omits
+`connect`, use direct pairing. In the desktop app on the host, open
+**Settings → Connections**, sign in and enable **T3 Connect**.
 
 For a command-line host, run:
 
@@ -19,13 +21,11 @@ For a command-line host, run:
 sshcode connect
 ```
 
-Follow the sign-in instructions, then start the server with `sshcode serve`.
-Saving your sign-in alone does not make the machine reachable. A
-[background service](./background-service.md) is not available yet:
-SSHCode's releases don't include the server download this needs, so run the server from a source checkout instead.
+Follow the sign-in instructions, then start the server with `sshcode serve` if
+it isn't running. Signing in alone doesn't start a server.
 
 On your other device, sign in to the same T3 Connect account and choose the
-environment. Over SSH, the CLI prints a browser link and a short code. Open the
+environment. For sign-in without a browser on the host, run `sshcode connect --headless`. The CLI prints a browser link and a short code. Open the
 link on any device, confirm the code matches, and approve. The CLI continues on
 its own, so you do not need to forward an OAuth callback port.
 
@@ -42,26 +42,13 @@ connection. Pull request diffs and provider settings keep working after the
 previous credential expires. A failed renewal affects that request; it does not
 disconnect an otherwise healthy conversation.
 
-## Link a chat to another computer
-
-On web and desktop, enable **Link chats with other computers** in **Settings →
-Connections**. On mobile, open the environment's settings to enable it. To host an invitation, sign in to **T3 Connect** on that computer. Open
-**Link chats** in the chat, choose **Create invite**, and send the invitation
-to the other computer. Paste it into **Link chats** there. Compare the match
-codes and approve the connection on the host before the chats exchange messages
-or use the shared folder.
-
-New links share folder read and write access by default. You can choose **Read**
-or **Off** in the link's settings at any time. Edits made by the other chat
-appear in the chat timeline, where you can review and undo them.
-
 ## Pair over a LAN or private network
 
 Use direct pairing when the other device can reach the host's network address.
 
 On a desktop host, open **Settings → Connections**, enable **Network access**,
-then create a pairing link using an address the other device can reach. Changing
-network access restarts the desktop app. You can turn it off in the same place.
+then choose **Create link**. Use an address the other device can reach.
+Changing network access restarts the app. Turn it off in the same place.
 
 For a command-line host, replace `<private-ip>` with the host's LAN or tailnet
 address:
@@ -70,19 +57,23 @@ address:
 sshcode serve --host <private-ip>
 ```
 
-If a server is already running, generate a fresh link without restarting it:
+With the server running, open another terminal on that computer and run this
+for a one-time link. It expires in five minutes by default.
 
 ```bash
 sshcode pair
 ```
 
-Scan the QR code on your phone or paste the pairing URL into **Add environment**
-in the receiving app. Connection settings are under **Settings → Connections**
-on web and desktop and **Settings → Environments** on mobile. A loopback address
-such as `127.0.0.1` reaches only the device opening the link.
+- In a browser, open the full pairing link.
+- In the web or desktop app, open **Settings → Connections → Add computer**.
+  On desktop choose **Remote link**. Paste the link into **Host** or **Pairing code** to fill both fields.
+- On mobile, open **Settings → Environments**, tap **Add environment** and
+  scan the QR code or use the link.
+
+A loopback address such as `127.0.0.1` reaches only the device opening the link.
 
 Pairing authorizes that device for future connections. Use a fresh one-time link
-for each new device; you do not need the original token to reconnect. Links
+for each device. You don't need the original token to reconnect. Links
 created in Settings can only be copied from the client that created them while
 its Connections page stays open. If you leave or reload that page, create
 another link to share.
@@ -95,8 +86,7 @@ other VPNs such as Cloudflare WARP, so an address in that range shows as VPN
 unless the machine confirms it is on Tailscale. To add a route, choose **Add
 route** in the machine's route list, or next to it in the T3 Connect list.
 Pairing the same machine again over another address also adds a route instead
-of a second machine. A new route is placed by speed, in that order, and you can
-reorder routes at any time.
+of a second machine. Drag routes to change which address SSHCode tries first.
 
 While connected through T3 Connect or a paired address, SSHCode also learns the
 machine's current LAN and Tailscale addresses and adds them as routes, so
@@ -126,11 +116,11 @@ shown there apply only to the route marked **In use**; other routes are not
 checked. Direct pairing and T3 Connect have separate sessions and may grant
 different permissions.
 
-### Balance new threads across machines
+### Balance new chats across computers
 
 Auto balance is off by default. On web and desktop, enable it in
 **Settings → Connections → Load balancing** to automatically choose a machine for
-new threads in projects grouped across connected environments. The section
+new chats in projects grouped across computers. The section
 appears once two or more machines are switched on.
 Each machine starts at **Normal**. Choose **Prefer** to favor it when it has CPU and
 memory available, **Less often** to reduce its share, or **Manual only** to exclude
@@ -140,7 +130,7 @@ Preferences are saved separately in each client.
 The composer checks eligible machines when choosing a draft's environment, then keeps
 that choice stable. Choose **Auto balance** again to check current resources, or choose
 a specific machine to override it. Choosing a branch or worktree also keeps the draft
-on that machine. Existing threads stay where they started. If resource checks are
+on that machine. Existing chats keep their computer. If resource checks are
 unavailable or all eligible machines are full, choose a machine manually to continue.
 Mobile keeps its manual environment selection.
 
@@ -184,27 +174,19 @@ scheme uses HTTP, so include `https://` when your server uses HTTPS.
 
 ## Desktop-managed SSH
 
-Not available yet: SSHCode's releases don't include the server download this needs, so run the server from a source checkout instead.
+**Settings → Connections → Add computer → SSH** needs a compatible server
+download. The public Mac release doesn't include a standalone server download.
+On a computer without one, [run a server from source](./install.md#server-only)
+and pair over a private network.
 
-In the desktop app, open **Settings → Connections → Add environment**, choose
-**SSH**, and enter a host or SSH alias such as `user@example.com`. SSHCode starts
-or reuses a server there and opens the port forward for you. Projects, provider
-credentials, and agent work stay on the remote machine.
+If your build offers SSH setup, enter an SSH host or alias. SSHCode starts or
+reuses the server and opens a port forward. The remote computer needs Linux or
+an Apple silicon Mac, `curl` or `wget`, `tar`, and `sha256sum` or `shasum`.
+Install the [agents](./install.md#providers) there. Check that a login shell can
+find them with a command like `ssh user@example.com 'sh -lc "command -v claude codex"'`.
 
-The remote host must be Linux or an Apple Silicon Mac with `curl` or `wget`,
-`tar`, `sha256sum` or `shasum`, and [provider setup](./install.md#providers).
-The first launch downloads SSHCode's server to `~/.sshcode/runtime` on the host, so
-it takes longer than later ones.
-Provider CLIs must be on the `PATH` of a non-interactive login shell there;
-check with:
-
-```bash
-ssh user@example.com 'sh -lc "command -v claude codex"'
-```
-
-If SSH reconnecting fails after an app update, retry the launch once. Removing
-the connection stops a server that SSHCode launched; a server that was already
-running is left alone.
+Removing the connection stops a server SSHCode started. A server that was
+running before you connected stays up.
 
 For Antigravity's Google callback on a remote host, see
 [remote sign-in](./providers-antigravity.md#sign-in-from-a-remote-device).
@@ -214,7 +196,7 @@ Providers** on desktop or **Settings → Provider accounts** on your phone. Choo
 **Sign in** on the Muse card, then open the link and enter the code shown. Keep
 the provider settings open until sign-in finishes.
 
-## Browser on a remote environment
+## Browser on a remote computer
 
 Browser tabs belong to the environment, so you and your agents see the same
 tabs from any device. The desktop app shows its own environment's tabs
@@ -222,13 +204,19 @@ directly. Every other device, and the desktop app for other environments,
 streams them from the host. Agents keep using them while no device is
 connected, and `localhost` addresses reach servers on the host.
 
-On Linux, install Google Chrome at `/usr/bin/google-chrome` to use browser tabs
-and [HTML renders](html-renders.md). On other supported hosts, the first tab
-downloads the shared headless Chrome into the SSHCode data folder.
+The first tab downloads a headless Chrome, about 120 MB, into the data folder. It
+is the same browser [HTML renders](html-renders.md) use, so a host downloads it
+only once. Some Linux hosts need [setup](#browser-host-setup) before it can
+start.
 
 Agent tabs have separate storage and share a Chromium process. Take control before
 typing into an agent's tab, then release control when you want the agent to
 continue. Read-only connections can watch without changing the page.
+
+To search a streamed page on web or desktop, take control and choose **Find in
+page**, or press **Command+F** or **Ctrl+F** with the page focused. Press
+**Enter** for the next match or **Shift+Enter** for the previous one. Search
+covers the main document. **Escape** closes Find, then leaves fullscreen.
 
 While you have control, the tab works with your device: text the page copies or
 cuts goes to your clipboard, a file picker on the page opens your device's
@@ -242,7 +230,8 @@ apps.
 
 ### Browser host setup
 
-Some Linux hosts need one-time setup after installing Chrome: Ubuntu 23.10 and later block the sandbox the browser runs in,
+macOS, Windows, and Linux desktops run the browser as is. Some Linux hosts need
+one-time setup: Ubuntu 23.10 and later block the sandbox the browser runs in,
 and minimal images and containers lack libraries it loads. When that happens,
 the server says so at startup, and browser tabs and HTML previews show the
 command to run on the host:
@@ -251,14 +240,9 @@ command to run on the host:
 sudo sshcode browser setup
 ```
 
-The server shows the exact line to run, and keeps your `PATH` when Node is installed only
-for your user. Where `sshcode` is not on your `PATH`, such as with only the
-desktop app installed, it names the full path of the app's own `sshcode` instead. It allows Chrome's sandbox with an AppArmor profile and installs
-any missing libraries with apt. It is safe to run again. Without `sudo`, it
-only reports what it would change.
-
-The browser always runs in Chrome's sandbox. Where you cannot change the host,
-set `T3CODE_SERVER_BROWSER_SANDBOX=0` for the environment to run without it.
+Use the exact command shown on the host. It can include a full path to the
+bundled command. The setup checks Chrome's sandbox and missing libraries.
+Without `sudo` it reports what it would change.
 
 ## Connect an outside agent
 
@@ -283,17 +267,16 @@ sshcode pair --scope orchestration:read --scope relay:read
 ```
 
 The selected scopes replace the default permissions. The same option works with
-`sshcode auth pairing create` and `sshcode auth session issue`; each command's
+`sshcode auth pairing create` and `sshcode auth session issue`. Each command's
 `--help` lists the available scopes. Without `--scope`, pairing tokens retain
 standard client permissions and issued bearer sessions retain administrative
 permissions.
 
 To change an existing client's permissions, create a fresh pairing link with the
 scopes it needs. In a browser opened directly on the environment, open that link
-to replace the browser's current grant. For mobile or a saved remote environment
-in web or desktop, use **Add Environment** with the fresh link or code; pairing
-the same environment replaces its saved grant. Reconnecting alone does not change
-permissions.
+to replace the browser's current grant. For a saved connection, use **Add computer** on web or desktop or **Add environment**
+on mobile with the fresh link. Pairing the same computer again replaces its
+saved permissions. Reconnecting alone leaves them unchanged.
 
 Grouping checkouts does not combine their permissions. Shared project settings
 require `orchestration:operate` on every member environment; actions on one
@@ -317,7 +300,7 @@ local changes. Add `filesystem:write` to allow editing files or saving plans to
 the workspace. These scopes control direct file access from the client.
 
 To remove an environment from T3 Connect, open your account menu's **T3 Connect**
-page, or **Settings → T3 Connect** on mobile, and choose **Deregister**. This
+page, or **Settings → T3 Account → T3 Connect** on mobile, and choose **Deregister**. This
 revokes its cloud access and frees its host space even when the environment is
 offline or has been wiped. When T3 Connect rejects a host's link, the host
 shows that it was removed from T3 Connect. To link it again, turn on
@@ -361,21 +344,17 @@ when SSH closes, see [background-service troubleshooting](./background-service.m
 | HTTP 403 without a recognized error                       | Check relay access, proxies, and firewall rules. Keep any Cloudflare Ray ID for a bug report.                                                              |
 | HTTP 408, 429, or 5xx                                     | Check network and relay availability. Startup retries temporary failures for up to ten minutes.                                                            |
 
-After fixing a permanent rejection, restart the host's server. On Linux, use
-`systemctl --user restart t3code.service` for the background service. For a
-foreground server, stop it and run `sshcode serve` again with your usual options.
+After fixing a permanent rejection, restart the server. For an installed service,
+run `sshcode service restart`. For a foreground server, stop it and run `sshcode serve` again with your usual options.
 Include the diagnostic message and trace ID when reporting a persistent failure.
 
 For a connection that still fails after linking, check the date and time on both
 devices. For server version warnings, follow [Updating SSHCode](./updating.md).
 
-## Using the Desktop App as a Remote Only
+## Use the desktop app as a remote control
 
-If a computer should only drive work running elsewhere, turn off its local environment. In the
-desktop app, open **Settings → Connections** and switch off **Local
-environment**. SSHCode restarts without a local server: no local agents or terminals run, WSL
-backends stay off, and other devices can no longer connect to this computer. Your projects,
-history, and saved connections are kept, and you keep working through pairing, T3 Connect, or SSH.
-
-Switch **Local environment** back on in the same place to restart with your previous local
-settings.
+To work only on other computers, turn off **Settings → Connections → Run agents here**.
+SSHCode restarts without a local server. Local agents, terminals and WSL servers
+stay off and other devices can't connect to this computer. Your projects,
+history and saved connections stay in place. Turn **Run agents here** back on
+to restart with your previous local settings.

@@ -55,8 +55,6 @@ import * as ProjectService from "./ProjectService.ts";
 const isNativeSessionError = Schema.is(NativeSessionError);
 const IMPORT_EVENT_PREFIX = "agent-session-import:v2";
 
-const CLAUDE_SESSION_ID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const decodeImportedTranscriptPayload = Schema.decodeUnknownOption(
   Schema.Struct({
     cwd: Schema.optional(Schema.String),
@@ -345,7 +343,7 @@ const make = Effect.gen(function* () {
     const thread = outcome.thread;
     if (
       thread.source === "claudeAgent" &&
-      !CLAUDE_SESSION_ID_PATTERN.test(thread.providerSessionId)
+      !AgentSessionScanner.CLAUDE_SESSION_ID_PATTERN.test(thread.providerSessionId)
     ) {
       return yield* new AgentSessionUnresumableSessionError({
         source: thread.source,

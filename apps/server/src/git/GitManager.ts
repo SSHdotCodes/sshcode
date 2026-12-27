@@ -86,6 +86,7 @@ import { detachStackFrame } from "./detachStackFrame.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import type { GitManagerServiceError } from "@t3tools/contracts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { trimCommitBody } from "../vcs/GitVcsDriverCore.ts";
 import * as SourceControlProvider from "@t3tools/source-control-core/server/SourceControlProvider";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import type { ChangeRequest } from "@t3tools/contracts";
@@ -635,11 +636,16 @@ function isCommitAction(
 }
 
 function formatCommitMessage(subject: string, body: string): string {
-  const trimmedBody = body.trim();
+  const trimmedBody = trimCommitBody(body);
   if (trimmedBody.length === 0) {
     return subject;
   }
   return `${subject}\n\n${trimmedBody}`;
+}
+
+/** A slash in a commit subject is prose, not a branch folder: "Fix A/B test" is `feature/fix-a-b-test`. */
+function featureBranchForSubject(subject: string): string {
+  return sanitizeFeatureBranchName(subject.replaceAll("/", "-"));
 }
 
 function parseCustomCommitMessage(raw: string): { subject: string; body: string } | null {
@@ -656,7 +662,7 @@ function parseCustomCommitMessage(raw: string): { subject: string; body: string 
 
   return {
     subject,
-    body: rest.join("\n").trim(),
+    body: trimCommitBody(rest.join("\n")),
   };
 }
 
@@ -748,7 +754,7 @@ function toPullRequestHeadRemoteInfo(pr: {
   };
 }
 
-export const make = Effect.gen(function* () {
+export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_CAPACITY) {
   const gitCore = yield* GitVcsDriver.GitVcsDriver;
   const iCloudFolders = yield* Effect.serviceOption(ICloudFolders.ICloudFolders);
   const sourceControlProviders = yield* SourceControlProviderRegistry.SourceControlProviderRegistry;
@@ -1205,12 +1211,6 @@ export const make = Effect.gen(function* () {
   // the epoch (invalidateStatus) to bypass the cache immediately.
   const prLookupEpochByCwd = new Map<string, number>();
   const prLookupEpoch = (cwd: string) => prLookupEpochByCwd.get(cwd) ?? 0;
-  const bumpPrLookupEpoch = (cwd: string) =>
-    normalizeStatusCacheKey(cwd).pipe(
-      Effect.map((cacheKey) => {
-        prLookupEpochByCwd.set(cacheKey, prLookupEpoch(cacheKey) + 1);
-      }),
-    );
   // Cache keys are NUL-joined. Automatic settlement validates repository URLs
   // against the cached value before it uses a pull request decision.
   const prLookupCacheKey = (
@@ -1309,7 +1309,7 @@ export const make = Effect.gen(function* () {
       });
     },
     {
-      capacity: PR_LOOKUP_CACHE_CAPACITY,
+      capacity: prCacheSize,
       timeToLive: (exit, key) => {
         if (Exit.isSuccess(exit)) {
           prLookupFailureStreakByKey.delete(key);
@@ -2205,9 +2205,7 @@ export const make = Effect.gen(function* () {
           joins: context.joins,
           subject: customCommit.subject,
           body: customCommit.body,
-          ...(input.includeBranch
-            ? { branch: sanitizeFeatureBranchName(customCommit.subject) }
-            : {}),
+          ...(input.includeBranch ? { branch: featureBranchForSubject(customCommit.subject) } : {}),
           commitMessage: formatCommitMessage(customCommit.subject, customCommit.body),
         };
       }
@@ -2660,15 +2658,23 @@ export const make = Effect.gen(function* () {
     string,
     { readonly url: string; readonly fingerprint: string; readonly confirmedAtMs: number }
   >();
-  const forgetPrLookupGitState = (cwd: string) =>
-    normalizeStatusCacheKey(cwd).pipe(
-      Effect.map((cacheCwd) => {
-        const prefix = `${cacheCwd}\u0000`;
-        for (const key of prLookupGitStateByKey.keys()) {
-          if (key.startsWith(prefix)) prLookupGitStateByKey.delete(key);
-        }
-      }),
+  const invalidatePrLookups = Effect.fnUntraced(function* (cwd: string) {
+    const cacheCwd = yield* normalizeStatusCacheKey(cwd);
+    const prefix = `${cacheCwd}\u0000`;
+    // An old epoch can never be read again, but still takes a slot until eviction.
+    // Snapshot its keys before yielding so a concurrent refresh keeps its new entries.
+    const stale = Array.from(yield* Cache.keys(prLookupCache)).filter((key) =>
+      key.startsWith(prefix),
     );
+    prLookupEpochByCwd.set(cacheCwd, prLookupEpoch(cacheCwd) + 1);
+    for (const key of prLookupGitStateByKey.keys()) {
+      if (key.startsWith(prefix)) prLookupGitStateByKey.delete(key);
+    }
+    for (const key of prLookupFailureStreakByKey.keys()) {
+      if (key.startsWith(prefix)) prLookupFailureStreakByKey.delete(key);
+    }
+    for (const key of stale) yield* Cache.invalidate(prLookupCache, key);
+  });
   const resolvePrLookupRepositoryIdentity = Effect.fn("resolvePrLookupRepositoryIdentity")(
     function* (
       cwd: string,
@@ -2979,8 +2985,7 @@ export const make = Effect.gen(function* () {
       // Full invalidation is the explicit-freshness path (git actions, user
       // refresh); it also bypasses the slow PR-lookup cache. The periodic
       // status poll only invalidates local/remote and keeps the PR cache warm.
-      yield* bumpPrLookupEpoch(cwd);
-      yield* forgetPrLookupGitState(cwd);
+      yield* invalidatePrLookups(cwd);
     },
   );
 
@@ -3279,6 +3284,7 @@ export const make = Effect.gen(function* () {
         return yield* new GitManagerError({
           operation: "preparePullRequestThread",
           cwd: input.cwd,
+          checkoutConflict: { path: rootWorktreePath, branch: localPullRequestBranch },
           detail:
             "The branch of this pull request is already open in the project folder. Use Local, or switch the project folder to another branch first.",
         });
@@ -3311,6 +3317,7 @@ export const make = Effect.gen(function* () {
         return yield* new GitManagerError({
           operation: "preparePullRequestThread",
           cwd: input.cwd,
+          checkoutConflict: { path: rootWorktreePath, branch: localPullRequestBranch },
           detail:
             "The branch of this pull request is already open in the project folder. Use Local, or switch the project folder to another branch first.",
         });
@@ -3368,7 +3375,7 @@ export const make = Effect.gen(function* () {
       });
     }
 
-    const preferredBranch = suggestion.branch ?? sanitizeFeatureBranchName(suggestion.subject);
+    const preferredBranch = suggestion.branch ?? featureBranchForSubject(suggestion.subject);
     const existingBranchNames = yield* gitCore.listLocalBranchNames(cwd);
     const resolvedBranch = resolveAutoFeatureBranchName(existingBranchNames, preferredBranch);
 
@@ -3670,4 +3677,4 @@ export const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(GitManager, make);
+export const layer = Layer.effect(GitManager, make());

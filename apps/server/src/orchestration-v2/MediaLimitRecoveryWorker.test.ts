@@ -20,11 +20,13 @@ import * as Fiber from "effect/Fiber";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 import { describe, expect, it } from "vite-plus/test";
 
 import * as ExecutionResources from "../execution/ExecutionResources.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { CLAUDE_CONTEXT_FULL_MESSAGE } from "./Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -200,6 +202,87 @@ effectIt.effect("a repeated fresh-session continuation starts one run", () =>
       1,
     );
   }).pipe(Effect.provide(layerOrchestrator)),
+);
+
+effectIt.effect("a chat too long for Claude is compacted and goes on, once", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("context-full");
+    const stop = {
+      threadId,
+      runId: RunId.make("context-full:failed"),
+      providerInstanceId: instanceId,
+      modelSelection: { instanceId, model: "claude-opus-5-6" },
+      completedAt: yield* DateTime.now,
+    };
+    const dispatched: Array<OrchestrationV2Command> = [];
+    let request = { id: "manual", text: "/compact" };
+    const sweep = yield* makeSweep.pipe(
+      Effect.provideService(ProjectionStore.ProjectionStoreV2, {
+        getSignedOutStops: (options: { readonly messageContains: string }) =>
+          Effect.succeed(options.messageContains === CLAUDE_CONTEXT_FULL_MESSAGE ? [stop] : []),
+        getThreadRecords: () =>
+          Effect.succeed({
+            runs: [{ id: stop.runId, userMessageId: request.id }],
+            messages: [{ ...request, attachments: [] }],
+            turnItems: [
+              {
+                type: "error",
+                status: "failed",
+                failure: { class: "provider_error", message: CLAUDE_CONTEXT_FULL_MESSAGE },
+              },
+            ],
+          }),
+        getThreadShell: () =>
+          Effect.succeed({
+            id: threadId,
+            lineage: { relationshipToParent: null },
+            providerInstanceId: instanceId,
+            modelSelection: stop.modelSelection,
+            latestRunId: stop.runId,
+            status: "failed",
+            pendingRuntimeRequest: null,
+            settledOverride: null,
+            archivedAt: null,
+            deletedAt: null,
+          }),
+      } as never),
+      Effect.provideService(ThreadManagementService.ThreadManagementService, {
+        dispatch: (command: OrchestrationV2Command) =>
+          Effect.sync(() => void dispatched.push(command)),
+      } as never),
+      Effect.provideService(ProviderRegistry.ProviderRegistry, {
+        getProviders: Effect.succeed([
+          { ...provider(["compact"]), instanceId, driver: "claudeAgent" },
+        ]),
+      } as never),
+    );
+    yield* sweep();
+    assert.isEmpty(dispatched);
+    request = { id: "request", text: "Go on." };
+    yield* TestClock.adjust("1 minute");
+    yield* sweep();
+    yield* TestClock.adjust("1 minute");
+    yield* sweep();
+    // The continuation itself fails a minute later. It is still a recent failure
+    // when the original recovery drops out of the worker's in-memory window.
+    const continuation = dispatched[1];
+    if (continuation?.type !== "message.dispatch") return assert.fail("Missing continuation");
+    request = { id: continuation.messageId, text: continuation.text };
+    stop.runId = RunId.make("context-full:continuation");
+    stop.completedAt = yield* DateTime.now;
+    yield* TestClock.adjust("29 minutes");
+    yield* sweep();
+    assert.deepEqual(
+      dispatched.map((command) => [
+        command.commandId,
+        command.type === "message.dispatch" ? command.text.slice(0, 22) : command.type,
+      ]),
+      [
+        ["context-full-compact:context-full:failed", "/compact"],
+        ["context-full-continue:context-full:failed", "The chat was compacted"],
+      ] as Array<[CommandId, string]>,
+    );
+  }),
 );
 
 effectIt.effect.each([

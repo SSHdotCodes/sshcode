@@ -111,6 +111,18 @@ describe("threadSelectionStore", () => {
       expect(useThreadSelectionStore.getState().anchorThreadKey).toBe(THREAD_B);
     });
 
+    it("leaves a chat taken out again unselected when Shift-click goes on elsewhere", () => {
+      const store = useThreadSelectionStore.getState();
+      store.toggleThread(THREAD_A);
+      store.toggleThread(THREAD_B);
+      store.toggleThread(THREAD_B);
+      store.rangeSelectTo(THREAD_D, ORDERED);
+      expect([...useThreadSelectionStore.getState().selectedThreadKeys]).toEqual([
+        THREAD_A,
+        THREAD_D,
+      ]);
+    });
+
     it("preserves anchor when deselecting a non-anchor thread", () => {
       const store = useThreadSelectionStore.getState();
       store.toggleThread(THREAD_A);

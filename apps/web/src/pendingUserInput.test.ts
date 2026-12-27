@@ -39,7 +39,24 @@ describe("projectPendingUserInputAnswer", () => {
     expect(projectPendingUserInputAnswer("Plain answer", [record])).toBe("Plain answer");
   });
 
+  it("sends a chat link in the words added to a multiple-choice answer", () => {
+    const link = formatInlineContextReference(threadContextReference(record));
+    const answer = resolvePendingUserInputAnswer(multiSelectQuestion, {
+      selectedOptionValues: ["Server", "Web"],
+      customAnswer: `Compare ${link}`,
+    });
+    expect(projectPendingUserInputAnswer(answer, [record], multiSelectQuestion.options)).toEqual([
+      "Server",
+      "Web",
+      "Compare [Reference work](t3-thread://v1/reference-thread)",
+    ]);
+  });
+
   it("preserves option values and exact answer text", () => {
+    const value = formatInlineContextReference(threadContextReference(record));
+    expect(
+      projectPendingUserInputAnswer([value], [record], [{ label: "Keep", description: "", value }]),
+    ).toEqual([value]);
     const options = [" first\t", "second"];
     expect(projectPendingUserInputAnswer(options, [record])).toBe(options);
     expect(projectPendingUserInputAnswer("  Edited answer\n", [record])).toBe("  Edited answer\n");
@@ -502,6 +519,29 @@ describe("composer text across question transitions", () => {
     expect(initializePendingUserInputDraft(questions, drafts, 1, "older draft")).toBe(drafts);
   });
 
+  it("adopts the words, leaving the chat's own attachments out of the answer", () => {
+    const chips = "![photo](t3-context://v1/image/image_1) [log](t3-context://v1/file/file_1)";
+    const drafts = initializePendingUserInputDraft(
+      [singleSelectQuestion],
+      undefined,
+      0,
+      `Use blue ${chips} `,
+    );
+    expect(buildPendingUserInputAnswers([singleSelectQuestion], drafts)).toEqual({
+      scope: "Use blue",
+    });
+    const justFiles = initializePendingUserInputDraft(
+      [singleSelectQuestion],
+      undefined,
+      0,
+      `${chips} `,
+    );
+    expect(derivePendingUserInputProgress([singleSelectQuestion], justFiles, 0).canAdvance).toBe(
+      false,
+    );
+    expect(justFiles).toEqual({});
+  });
+
   it("keeps the editor format when pretyped text replaces a seeded literal answer", () => {
     const questions = [{ ...singleSelectQuestion, initialAnswer: "Suggested answer" }];
     const drafts = initializePendingUserInputDraft(questions, undefined, 0, "Still typing");
@@ -568,6 +608,19 @@ describe("composer text across question transitions", () => {
     // A code comment added while the answer was on its way.
     const chip = "[a.ts L1](t3-context://v1/review-comment/review-comment_1)";
     expect(promptAfterPendingUserInputSubmit(`answer ${chip} `, "answer")).toBe(`${chip} `);
+  });
+
+  it("does not send a question's chat mention again with the next message", () => {
+    const record = threadContextRecord(
+      { environmentId: EnvironmentId.make("one"), threadId: ThreadId.make("other") },
+      "Other chat",
+    );
+    const chip = formatInlineContextReference(threadContextReference(record));
+    const answer = `Compare ${chip} `;
+    expect(promptAfterPendingUserInputSubmit(answer, answer, [])).toBe("");
+    // The same chat may also have been attached to the normal draft.
+    expect(promptAfterPendingUserInputSubmit(answer, answer, [record])).toBe(`${chip} `);
+    expect(promptAfterPendingUserInputSubmit("Fresh words", answer, [])).toBe("Fresh words");
   });
 
   it("knows a sent answer in the draft from words that were not sent", () => {

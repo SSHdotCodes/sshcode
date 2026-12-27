@@ -73,7 +73,7 @@ import { createKeeper, sameFlatEntries } from "../lib/keepValue";
 import { cn, normalizeSearchText } from "../lib/utils";
 import { arrayElementsEqual } from "@t3tools/client-runtime/state/entities";
 import { isLatestRunSettled } from "../session-logic";
-import { markUnreadMenuItem } from "./threadActionMenu.logic";
+import { archiveActionLabel, bulkReadMenuItems } from "./threadActionMenu.logic";
 import { threadMessagePreview } from "./threadMessagePreview";
 
 export { threadMessagePreview as sidebarMessagePreview };
@@ -756,16 +756,26 @@ export async function archiveSelectedThreadEntries<
   return { archivedThreadKeys, mutationFailure: null, followupFailures };
 }
 
+export function copyChatIdsMenuItem(count: number) {
+  return { id: "copy-chat-ids", label: `Copy chat names and IDs (${count})` } as const;
+}
+
 export function buildMultiSelectThreadContextMenuItems(input: {
   count: number;
+  copyCount?: number;
   markUnreadCount?: number;
+  markReadCount?: number;
   hasRunningThread: boolean;
-}): readonly ContextMenuItem<"mark-unread" | "archive" | "delete">[] {
+  monitorCount?: number;
+}): readonly ContextMenuItem<
+  "mark-read" | "mark-unread" | "copy-chat-ids" | "archive" | "delete"
+>[] {
   return [
-    markUnreadMenuItem(input.markUnreadCount === 0, input.markUnreadCount ?? input.count),
+    ...bulkReadMenuItems(input.markReadCount ?? 0, input.markUnreadCount ?? input.count),
+    ...(input.copyCount ? [copyChatIdsMenuItem(input.copyCount)] : []),
     {
       id: "archive",
-      label: `Archive (${input.count})`,
+      label: archiveActionLabel(`Archive (${input.count})`, input.monitorCount),
       disabled: input.hasRunningThread,
     },
     { id: "delete", label: `Delete (${input.count})`, destructive: true },
@@ -789,6 +799,21 @@ export function filterSidebarV2VisibleThreads<
       (scopedProjectKeys === null ||
         scopedProjectKeys.has(`${thread.environmentId}:${thread.projectId}`)),
   );
+}
+
+export function sidebarSearchComputers<
+  T extends { environmentId: EnvironmentId; connection: { phase: EnvironmentConnectionPhase } },
+>(computers: readonly T[], selectedMachine: string) {
+  const selected =
+    selectedMachine === "all"
+      ? computers
+      : computers.filter(({ environmentId }) => environmentId === selectedMachine);
+  return {
+    computers: selected,
+    connectedIds: selected
+      .filter(({ connection }) => connection.phase === "connected")
+      .map(({ environmentId }) => environmentId),
+  };
 }
 
 /** Archived chats are searchable from All Chats, within its machine filter. */

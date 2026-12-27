@@ -8,6 +8,8 @@ import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import { UnsentQueuedEdits } from "./UnsentQueuedEdits";
 import type { RecoveredQueuedEdit } from "./recoveredQueuedEdits";
 
+vi.mock("../../hooks/usePrivacyMode", () => ({ usePrivacyMode: () => true }));
+
 const draftId = DraftId.make("queued-edit:test");
 const entry: RecoveredQueuedEdit = {
   draftId,
@@ -73,6 +75,19 @@ it("reopens the edit of a still-queued message instead of copying it into a new 
   expect(button("Restore")).toBeUndefined();
   act(() => button("Resume")!.click());
   expect(onResume).toHaveBeenCalledWith(entry);
+});
+
+it("keeps a mentioned chat private in an unsent edit even without its record", () => {
+  type("Check [Project notes](t3-context://v1/thread/other)");
+  render("queued");
+  expect(container.textContent).toContain("Check Chat");
+  expect(container.textContent).not.toContain("Project notes");
+});
+
+it("offers to resume an edit that only added blank spreadsheet cells", () => {
+  type("\twhat I queued\t");
+  render("queued");
+  expect(button("Resume")).toBeDefined();
 });
 
 it("offers nothing back when the edit still says what was queued", () => {

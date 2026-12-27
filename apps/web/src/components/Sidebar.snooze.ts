@@ -24,10 +24,9 @@ export function resolveSnoozePresets(
     const time = timeOfDayLabel(wake, timestampFormat);
     return {
       ...preset,
-      whenLabel:
-        preset.id === "next-week"
-          ? `${wake.toLocaleDateString(undefined, { weekday: "short" })} ${time}`
-          : time,
+      whenLabel: preset.namesWeekday
+        ? `${wake.toLocaleDateString(undefined, { weekday: "short" })} ${time}`
+        : time,
     };
   });
 }

@@ -4,6 +4,7 @@ import { Link } from "@tanstack/react-router";
 import { MessagesSquareIcon } from "lucide-react";
 
 import { useLinkedThreadShell } from "~/state/entities";
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { ContextChip, ContextChipLabel } from "./ContextChip";
 import { Tooltip, TooltipTrigger } from "./ui/tooltip";
 import { ThreadChipPreview } from "./ThreadChipPreview";
@@ -18,7 +19,8 @@ export function ThreadContextChip(props: {
 }) {
   const { environmentId, threadId } = props.record;
   const shell = useLinkedThreadShell({ environmentId, threadId });
-  const title = shell?.title?.trim() || props.record.title;
+  const privateLabel = usePrivacyLabel();
+  const title = privateLabel("Chat", threadId, shell?.title?.trim() || props.record.title);
   return (
     <Tooltip>
       <TooltipTrigger

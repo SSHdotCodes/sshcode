@@ -11,7 +11,7 @@ import {
 import type { ThreadPendingUserInput } from "@t3tools/client-runtime/state/thread-requests";
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 import * as Option from "effect/Option";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 
 import { useEnvironmentThread, threadEnvironment } from "../../state/threads";
 import { useEnvironmentScope } from "../../state/session";
@@ -21,6 +21,7 @@ import { InlineButton } from "../ui/button";
 import { ComposerPendingApprovalPanel } from "./ComposerPendingApprovalPanel";
 import { ComposerPendingApprovalActions } from "./ComposerPendingApprovalActions";
 import { SecretRequestCard } from "./SecretRequestCard";
+import { notifyClosedAnswer } from "./closedAnswerNotice";
 
 export function ModelManagerBox(props: {
   environmentId: EnvironmentId;
@@ -31,6 +32,7 @@ export function ModelManagerBox(props: {
   leading?: ReactNode;
 }) {
   const state = useEnvironmentThread(props.environmentId, props.reply.threadId);
+  const approvalId = useId();
   const projection = Option.getOrNull(state.data);
   const view = modelManagerBoxView(projection, props.reply);
   const allowed = useEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope);
@@ -110,9 +112,15 @@ export function ModelManagerBox(props: {
         ) : null}
       </div>
       <div className="max-h-24 overflow-y-auto overscroll-contain [scrollbar-width:thin]">
-        {view.pending.approvals.map((approval) => (
-          <div key={approval.requestId} className="flex flex-wrap gap-2">
+        {view.pending.approvals.map((approval, index) => (
+          <div
+            key={approval.requestId}
+            role="group"
+            aria-labelledby={`${approvalId}-${index}`}
+            className="flex flex-wrap gap-2"
+          >
             <ComposerPendingApprovalPanel
+              detailId={`${approvalId}-${index}`}
               approval={approval}
               pendingCount={view.pending.approvals.length}
             />
@@ -133,7 +141,9 @@ export function ModelManagerBox(props: {
                 inFlight.current = false;
                 setBusy(false);
                 setError(
-                  result._tag === "Success" || isAtomCommandInterrupted(result)
+                  result._tag === "Success" ||
+                    isAtomCommandInterrupted(result) ||
+                    notifyClosedAnswer(result)
                     ? null
                     : "Could not send the answer. Try again.",
                 );
@@ -270,7 +280,9 @@ function ModelManagerQuestion(props: {
           inFlight.current = false;
           setBusy(false);
           setError(
-            result._tag === "Success" || isAtomCommandInterrupted(result)
+            result._tag === "Success" ||
+              isAtomCommandInterrupted(result) ||
+              notifyClosedAnswer(result)
               ? null
               : "Could not send the answer. Try again.",
           );

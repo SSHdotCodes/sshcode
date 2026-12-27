@@ -75,8 +75,13 @@ installing. Settings > Providers has the same setup for each agent.
 
 Updating
 --------
-Each update comes as a new disk image. Drag the new SSHCode onto
+SSHCode shows when a new version is out. Download it there and restart
+when it suits you. Or drag the SSHCode of a newer disk image onto
 Applications and choose Replace. Your chats and settings are kept.
+
+macOS treats each version as a new app. It may ask for your Mac login
+password so SSHCode can use its "sshcode-shared Safe Storage" keychain
+item. Choose Always Allow.
 
 
 Where SSHCode keeps things

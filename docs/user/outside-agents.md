@@ -8,7 +8,7 @@ in once, and you choose what it may do.
 
 ## Set up an app
 
-Press **⌘K**, search for **MCP**, and choose **Use SSHCode in another app (MCP)**.
+Press **Cmd/Ctrl+K**, search for **MCP**, and choose **Use SSHCode in another app (MCP)**.
 Or open **Settings → Connections → Outside agents → Connect an app**.
 
 1. Choose the app. Under **Something else…**, choose **Claude Code**, **Codex**,
@@ -35,8 +35,7 @@ Claude Code's, Codex's, or another app's configuration files.
 Cloud apps need a reachable T3 Connect address. Builds without T3 Connect still
 support local MCP clients. Turning on T3 Connect from the wizard requires a
 direct connection to the host and permission to manage its relay settings.
-The owner's T3 Connect account sign-in is still required if not already signed
-in; the wizard resumes afterward.
+If asked, sign in to T3 Connect. The wizard resumes afterward.
 
 SSHCode takes new sign-ins for 10 minutes. Choose **Try again** in the
 wizard if that window expires, then retry from the other app. Already approved

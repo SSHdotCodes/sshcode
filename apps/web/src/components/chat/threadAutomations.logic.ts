@@ -1,7 +1,7 @@
 import { isFinishedOnceTask } from "@t3tools/client-runtime/scheduled-message";
 import type { ScheduledTask } from "@t3tools/contracts";
 
-import { relativeLabel } from "../settings/scheduledTasksSettings.logic";
+import { nextRunLabel } from "../settings/scheduledTasksSettings.logic";
 
 const runsAt = (task: ScheduledTask) =>
   task.enabled && task.nextRunAt ? Date.parse(task.nextRunAt) : Number.POSITIVE_INFINITY;
@@ -47,9 +47,11 @@ export function threadAutomationStatus(
   nowMs: number,
 ): { readonly label: string; readonly tone: "attention" | "working" | "quiet" } {
   if (task.lastRunStatus === "failed") return { label: "Failed", tone: "attention" };
-  if (task.lastRunStatus === "running") return { label: "Running", tone: "working" };
-  if (isFinishedOnceTask(task, nowMs)) return { label: "Done", tone: "quiet" };
+  if (task.lastRunStatus === "running") return { label: "Sending", tone: "working" };
+  if (isFinishedOnceTask(task, nowMs))
+    return { label: task.lastRunStatus === "succeeded" ? "Done" : "Not sent", tone: "quiet" };
   if (!task.enabled) return { label: "Paused", tone: "quiet" };
-  if (task.nextRunAt) return { label: relativeLabel(task.nextRunAt, nowMs), tone: "quiet" };
+  if (task.nextRunAt)
+    return { label: nextRunLabel(task.nextRunAt, nowMs, "compact"), tone: "quiet" };
   return { label: task.schedule.type === "webhook" ? "Webhook" : "", tone: "quiet" };
 }

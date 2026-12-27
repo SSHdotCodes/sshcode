@@ -529,7 +529,30 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
     ),
   );
 
-  it.effect("keeps models across incomplete live updates until a catalog probe clears them", () =>
+  it.effect("keeps the saved catalog when the first probe after a start finds no connection", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const previous = yield* makeHarness();
+        yield* previous.initialize;
+        yield* previous.provider.onSessionStarted(started);
+        const saved = yield* previous.provider.snapshot.getSnapshot;
+        const h = yield* makeHarness();
+        yield* h.initialize;
+        yield* h.provider.onSessionStarted({
+          ...started,
+          sessionSetupResult: { sessionId: "offline-probe" },
+        });
+        const offline = mergeProviderSnapshot(saved, yield* h.provider.snapshot.getSnapshot);
+        expect(offline.models).toEqual(saved.models);
+        yield* h.provider.onSessionStarted(started);
+        const online = mergeProviderSnapshot(offline, yield* h.provider.snapshot.getSnapshot);
+        expect(online.models).toEqual(saved.models);
+        expect(online.modelsIncomplete).toBeUndefined();
+      }),
+    ),
+  );
+
+  it.effect("keeps models across updates without any, also from an offline catalog probe", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const harness = yield* makeHarness();
@@ -571,7 +594,13 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
         );
         expect((yield* harness.provider.snapshot.getSnapshot).models).toEqual(catalog);
         yield* harness.provider.onConfigOptionsUpdated([], { fromCatalogProbe: true });
-        expect((yield* harness.provider.snapshot.getSnapshot).models).toEqual([]);
+        yield* harness.provider.onSessionStarted({
+          ...started,
+          sessionSetupResult: { sessionId: "offline-probe" },
+        });
+        const offline = yield* harness.provider.snapshot.getSnapshot;
+        expect(offline.models).toEqual(catalog);
+        expect(offline.modelsIncomplete).toBeUndefined();
       }),
     ),
   );

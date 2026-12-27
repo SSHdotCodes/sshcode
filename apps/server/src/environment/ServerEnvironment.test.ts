@@ -123,6 +123,7 @@ it.layer(NodeServices.layer)("ServerEnvironmentLive", (it) => {
         );
         expect(descriptor.capabilities).toMatchObject({
           settledWorktreeCleanup: true,
+          worktreeKeptPaths: true,
           storageCleanupRun: true,
           storageMaintenance: true,
           projectWorktreeCleanup: true,
@@ -225,6 +226,9 @@ it.layer(NodeServices.layer)("ServerEnvironmentLive", (it) => {
       expect(second.capabilities.repositoryIdentity).toBe(true);
       expect(second.capabilities.connectionProbe).toBe(true);
       expect(second.capabilities.attachmentUploads).toBe(true);
+      expect(second.capabilities.autoModelFeedback).toBeUndefined();
+      expect(second.capabilities.autoModelSwitch).toBeUndefined();
+      expect(second.capabilities.autoModelRouting).toBeUndefined();
       expect(second.capabilities.fileAttachments).toEqual({ maxUploadBytes: 50 * 1024 * 1024 });
       expect(second.capabilities.pullRequests).toBe(true);
       expect(second.capabilities.requiredWorktreeBootstrap).toBe(true);

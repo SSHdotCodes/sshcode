@@ -250,6 +250,13 @@ export class GhosttyTerminalCore {
       if (delta) this.writeRaw(delta > 0 ? "\n".repeat(delta) : `\x1b[${-delta}A`);
       this.writeRaw(`\x1b[${up}A`);
     },
+    color: (query) => {
+      const [code] = /\d+/.exec(query)!;
+      if (code === "996") return this.reply(this.lightOrDark());
+      const { r, g, b } = this.color(Number(code) + 8);
+      const hex = [r, g, b].map((value) => value.toString(16).padStart(2, "0").repeat(2));
+      this.reply(query.replace("?", `rgb:${hex.join("/")}`));
+    },
   });
   private local = { cols: 0, rows: 0, cellWidth: 0, cellHeight: 0 };
   private marked: { cols: number; rows: number } | null = null;
@@ -619,8 +626,26 @@ export class GhosttyTerminalCore {
     this.runtime.free(blink, 1);
   }
 
+  /** What a program in the terminal hears back, never for output shown again. */
+  private reply(data: string): void {
+    if (this.ptyWriterId !== 0) this.ptyWriter?.(data);
+  }
+
+  /** The foreground (18), background (19) or cursor (20) in use, also when a program set it. */
+  private color(which: number): GhosttyColor {
+    const bytes = this.runtime.bytes(this.scratch, 3).fill(0);
+    this.runtime.call("ghostty_terminal_get", this.terminal, which, this.scratch);
+    return { r: bytes[0]!, g: bytes[1]!, b: bytes[2]! };
+  }
+
+  private lightOrDark(): string {
+    const { r, g, b } = this.color(19);
+    return `\x1b[?997;${r * 0.3 + g * 0.59 + b * 0.11 > 127 ? 2 : 1}n`;
+  }
+
   setTheme(theme: GhosttyTheme): void {
     this.ensureActive();
+    const before = this.lightOrDark();
     const color = this.runtime.alloc(3);
     for (const [option, value] of [
       [11, theme.foreground],
@@ -632,6 +657,8 @@ export class GhosttyTerminalCore {
     }
     this.runtime.free(color, 3);
     if (theme.palette) this.setPalette(theme.palette);
+    const after = this.lightOrDark();
+    if (after !== before && this.modeEnabled(2031)) this.reply(after);
   }
 
   private setPalette(colors: readonly GhosttyColor[]): void {
@@ -792,6 +819,12 @@ export class GhosttyTerminalCore {
     );
   }
 
+  /** Whether the program asked to hear about focus, as Vim does to read changed files again. */
+  isFocusReporting(): boolean {
+    this.ensureActive();
+    return this.modeEnabled(1004);
+  }
+
   private isBracketedPaste(): boolean {
     return this.modeEnabled(2004);
   }
@@ -844,18 +877,24 @@ export class GhosttyTerminalCore {
       this.terminal,
     );
 
+    // The encoder takes cells of whole pixels only, so the pointer moves onto such a grid. A
+    // program that asked for pixels (DEC 1016) gets the pixels it is at.
+    const inPixels = this.modeEnabled(1016);
+    const scale = (cell: number) => (inPixels ? 1 : Math.max(1, Math.round(cell)) / cell);
+    const scaleX = scale(input.cellWidth);
+    const scaleY = scale(input.cellHeight);
     const sizeLayout = this.runtime.layout("GhosttyMouseEncoderSize");
     const size = this.runtime.alloc(sizeLayout.size);
     for (const [field, value] of [
       ["size", sizeLayout.size],
-      ["screen_width", input.screenWidth],
-      ["screen_height", input.screenHeight],
-      ["cell_width", input.cellWidth],
-      ["cell_height", input.cellHeight],
-      ["padding_top", input.paddingTop],
-      ["padding_bottom", input.paddingBottom],
-      ["padding_right", input.paddingRight],
-      ["padding_left", input.paddingLeft],
+      ["screen_width", input.screenWidth * scaleX],
+      ["screen_height", input.screenHeight * scaleY],
+      ["cell_width", input.cellWidth * scaleX],
+      ["cell_height", input.cellHeight * scaleY],
+      ["padding_top", input.paddingTop * scaleY],
+      ["padding_bottom", input.paddingBottom * scaleY],
+      ["padding_right", input.paddingRight * scaleX],
+      ["padding_left", input.paddingLeft * scaleX],
     ] as const) {
       this.runtime.setField(size, "GhosttyMouseEncoderSize", field, Math.max(0, Math.round(value)));
     }
@@ -881,8 +920,8 @@ export class GhosttyTerminalCore {
     const positionLayout = this.runtime.layout("GhosttyMousePosition");
     const position = this.runtime.alloc(positionLayout.size);
     const positionView = this.runtime.view(position, positionLayout.size);
-    positionView.setFloat32(positionLayout.fields.x!.offset, input.x, true);
-    positionView.setFloat32(positionLayout.fields.y!.offset, input.y, true);
+    positionView.setFloat32(positionLayout.fields.x!.offset, input.x * scaleX, true);
+    positionView.setFloat32(positionLayout.fields.y!.offset, input.y * scaleY, true);
     this.runtime.call("ghostty_mouse_event_set_position", this.mouseEvent, position);
     this.runtime.free(position, positionLayout.size);
 
@@ -964,6 +1003,19 @@ export class GhosttyTerminalCore {
   }
 
   selectAll(): GhosttySelectionRange | null {
+    return this.withEntireScreen((selection) => {
+      const range = this.rangeFromSelection(selection);
+      if (range) this.runtime.call("ghostty_terminal_set", this.terminal, 21, selection);
+      return range;
+    });
+  }
+
+  /** Format the active screen and scrollback without changing the user's selection. */
+  historyText(): string {
+    return this.withEntireScreen((selection) => this.readSelectionText(selection)) ?? "";
+  }
+
+  private withEntireScreen<T>(read: (selection: number) => T): T | null {
     this.ensureActive();
     const layout = this.runtime.layout("GhosttySelection");
     const selection = this.runtime.alloc(layout.size);
@@ -975,9 +1027,7 @@ export class GhosttyTerminalCore {
       ) {
         return null;
       }
-      const range = this.rangeFromSelection(selection);
-      if (range) this.runtime.call("ghostty_terminal_set", this.terminal, 21, selection);
-      return range;
+      return read(selection);
     } finally {
       this.runtime.free(selection, layout.size);
     }
@@ -989,6 +1039,19 @@ export class GhosttyTerminalCore {
 
   selectLine(col: number, row: number): GhosttySelectionRange | null {
     return this.selectAt("line", col, row);
+  }
+
+  /** Read what a triple click would select without changing the user's selection. */
+  lineAt(col: number, row: number) {
+    const anchor = this.viewportPointToScreen(col, row);
+    const range = anchor && this.selectionBaseAt("line", anchor);
+    if (!range) return null;
+    const text = this.withSelection(
+      { ...range.start, tag: 2 },
+      { ...range.end, tag: 2 },
+      (selection) => this.readSelectionText(selection),
+    );
+    return { range, text };
   }
 
   /** Read the original word or line at a reflowed anchor without replacing the drag selection. */
@@ -1102,13 +1165,17 @@ export class GhosttyTerminalCore {
   }
 
   selectionText(): string {
+    return this.readSelectionText(0);
+  }
+
+  private readSelectionText(selection: number): string {
     this.ensureActive();
     // A prompt starting on a soft wrap belongs on a new line in a copy.
     // Format the two ranges separately without changing the live selection.
     const row = this.promptRow(0);
     if (row !== null && this.promptColumn === 0 && this.rowWraps(row, 2)) {
       const boundary = this.promptRow(2);
-      const range = this.selectionRange();
+      const range = selection ? this.rangeFromSelection(selection) : this.selectionRange();
       if (range && boundary !== null) {
         const [start, end] =
           range.start.y < range.end.y ? [range.start, range.end] : [range.end, range.start];
@@ -1127,7 +1194,7 @@ export class GhosttyTerminalCore {
         }
       }
     }
-    return this.formatSelection(0);
+    return this.formatSelection(selection);
   }
 
   private formatSelection(selection: number): string {

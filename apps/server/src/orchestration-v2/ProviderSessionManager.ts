@@ -19,6 +19,7 @@ import {
   type ProviderThreadId,
   type ResolvedMcpServer,
   type ProviderTurnId,
+  type RunId,
   type ServerSettings as ServerSettingsValue,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -1341,7 +1342,6 @@ export const layerWithOptions = (
             payload,
             onlyIfLatest: isLatest,
           });
-          if (isLatest()) latestOpen.delete(key);
         });
 
       // A detach removes its thread before releasing, but that thread's records still need releasing.
@@ -1477,6 +1477,8 @@ export const layerWithOptions = (
           readonly entry: LiveSessionEntry;
           readonly reason: ProviderSessionReleaseReason;
           readonly detachedThreadId?: ThreadId;
+          readonly rosterSequence: Effect.Effect<number | undefined, EventSink.EventSinkV2Error>;
+          readonly recoveryCutoff?: DateTime.Utc;
         }) {
           if (
             input.reason === "server_shutdown" ||
@@ -1485,6 +1487,8 @@ export const layerWithOptions = (
             return [];
           }
           const providerSessionId = input.entry.runtime.providerSessionId;
+          const reportLoss = input.reason === "runtime_error";
+          const rosterSequence = yield* input.rosterSequence;
           const released = [];
           for (const threadId of releasedThreadIds(input)) {
             const projection = yield* projectionStore.getThreadRecords(threadId, [
@@ -1495,37 +1499,72 @@ export const layerWithOptions = (
             );
             // An event consumer may settle these rows as soon as its stream fails.
             const open =
-              input.reason === "runtime_error" && owned.length > 0
+              reportLoss && owned.length > 0
                 ? (yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
                     turnItemTypes: releasedWorkItemTypes,
                     turnItemStatuses: activeTurnItemStatuses,
                   })).turnItems
                 : [];
-            const childRuns = open.flatMap((item) =>
-              item.type === "subagent" && item.origin === "provider_native" && item.runId !== null
-                ? [item.runId]
-                : [],
-            );
+            // A replacement may finish a turn while we drain the old process. Capture
+            // the owner with the work, before a new session can start.
+            const hasRoster = owned.some((thread) => thread.pendingBackgroundTasks?.length);
             const runs =
-              childRuns.length === 0
-                ? []
-                : (yield* projectionStore.getThreadRecords(threadId, ["runs"], {
-                    runIds: childRuns,
-                  })).runs;
+              reportLoss && (hasRoster || open.length > 0)
+                ? (yield* projectionStore.getThreadRecords(threadId, ["runs"])).runs
+                : [];
+            // A timed-out read can see a replacement's entire turn. Its start time
+            // can also predate the crash if the clock went back. Exclude turns
+            // created after the snapshot before picking the owner of the lost work.
+            const cutoff = input.recoveryCutoff;
+            const later = new Set<RunId>();
+            if (cutoff !== undefined && rosterSequence !== undefined && runs.length) {
+              const changes = yield* eventSink
+                .stream({
+                  threadId,
+                  afterSequence: rosterSequence,
+                  throughSequence: yield* eventSink.latestSequence({ threadId }),
+                  eventType: "run.created",
+                })
+                .pipe(Stream.runCollect);
+              for (const { event } of changes)
+                if (event.type === "run.created") later.add(event.payload.id);
+            }
+            const atRelease =
+              cutoff === undefined
+                ? runs
+                : runs.filter(
+                    (run) =>
+                      !later.has(run.id) &&
+                      DateTime.isLessThanOrEqualTo(run.startedAt ?? run.requestedAt, cutoff),
+                  );
             const nativeIds = new Map(
               owned.map((thread) => [thread.id, thread.nativeThreadRef?.nativeId]),
             );
             for (const providerThread of owned) {
-              const noteLoss =
-                input.reason === "runtime_error" && providerThread.ownerNodeId === null;
+              const noteLoss = reportLoss && providerThread.ownerNodeId === null;
+              const rosterPredatesCutoff =
+                input.recoveryCutoff === undefined ||
+                DateTime.isLessThanOrEqualTo(providerThread.updatedAt, input.recoveryCutoff);
               released.push({
-                lostTasks: noteLoss ? (providerThread.pendingBackgroundTasks ?? []) : [],
+                lostRunId: noteLoss
+                  ? (latestStartedRun(atRelease, providerThread.id)?.id ?? null)
+                  : null,
+                lostTasks:
+                  noteLoss && rosterPredatesCutoff
+                    ? (providerThread.pendingBackgroundTasks ?? [])
+                    : [],
                 lostItems: noteLoss
                   ? open.flatMap((item) => {
                       if (
                         item.providerThreadId == null ||
                         !nativeIds.has(item.providerThreadId) ||
+                        (item.runId !== null && later.has(item.runId)) ||
                         (item.type === "subagent" && item.origin !== "provider_native") ||
+                        (input.recoveryCutoff !== undefined &&
+                          DateTime.isGreaterThan(
+                            item.startedAt ?? item.updatedAt,
+                            input.recoveryCutoff,
+                          )) ||
                         awaitingProviderThreadId(item, runs) !== providerThread.id
                       )
                         return [];
@@ -1538,9 +1577,12 @@ export const layerWithOptions = (
                   : [],
                 threadId,
                 providerSessionId,
+                openGeneration: input.entry.openGeneration,
                 providerThreadId: providerThread.id,
                 driver: providerThread.driver,
                 providerInstanceId: providerThread.providerInstanceId,
+                recoveryCutoff: input.recoveryCutoff,
+                rosterSequence,
                 taskIds: new Set(
                   (providerThread.pendingBackgroundTasks ?? []).map((task) => task.taskId),
                 ),
@@ -1569,21 +1611,32 @@ export const layerWithOptions = (
       )(function* ({
         threadId,
         providerSessionId,
+        openGeneration,
         providerThreadId,
+        rosterSequence,
         taskIds,
+        recoveryCutoff,
       }: ReleasedProviderThread) {
-        if (taskIds.size === 0) return;
+        if (taskIds.size === 0 || rosterSequence === undefined) return;
+        const replaced = () => latestOpen.get(sessionKey(providerSessionId)) !== openGeneration;
         for (let attempt = 0; attempt < 3; attempt++) {
           const projection = yield* projectionStore.getThreadRecords(threadId, ["providerThreads"]);
           const providerThread = projection.providerThreads.find(
             (candidate) => candidate.id === providerThreadId,
           );
-          const tasks = providerThread?.pendingBackgroundTasks ?? [];
+          if (
+            providerThread?.providerSessionId !== providerSessionId ||
+            (recoveryCutoff !== undefined &&
+              DateTime.isGreaterThan(providerThread.updatedAt, recoveryCutoff))
+          )
+            return;
+          const tasks = providerThread.pendingBackgroundTasks ?? [];
           const remaining = tasks.filter((task) => !taskIds.has(task.taskId));
-          if (providerThread === undefined || remaining.length === tasks.length) return;
+          if (remaining.length === tasks.length) return;
           const now = yield* DateTime.now;
           const { committed } = yield* eventSink.writeIfProviderThreadUnchanged({
             expected: providerThread,
+            unchangedSince: () => (replaced() ? { threadId, sequence: rosterSequence } : undefined),
             events: [
               {
                 id: yield* idAllocator.allocate.event({ threadId, providerSessionId }),
@@ -1600,7 +1653,7 @@ export const layerWithOptions = (
               },
             ],
           });
-          if (committed) return;
+          if (committed || replaced()) return;
         }
         yield* Effect.logWarning("orchestration-v2.provider-session-release-roster-conflict", {
           providerSessionId,
@@ -1871,10 +1924,20 @@ export const layerWithOptions = (
             | "driver"
             | "lostTasks"
             | "lostItems"
-          >,
+          > & {
+            readonly recoveryCutoff?: DateTime.Utc | undefined;
+            readonly lostRunId?: RunId | null;
+          },
         ) {
-          const { threadId, providerSessionId, providerThreadId, driver, lostTasks, lostItems } =
-            input;
+          const {
+            threadId,
+            providerSessionId,
+            providerThreadId,
+            driver,
+            lostTasks,
+            lostItems,
+            recoveryCutoff,
+          } = input;
           if (lostTasks.length === 0 && lostItems.length === 0) return;
           const resumeIds = new Map(lostItems.map(({ id, resumeId }) => [id, resumeId]));
           const { runs, turnItems } = yield* projectionStore.getThreadRecords(
@@ -1885,8 +1948,20 @@ export const layerWithOptions = (
               turnItemStatuses: ["interrupted", "failed"],
             },
           );
-          const run = latestStartedRun(runs, providerThreadId);
-          if (run === null) return;
+          const latest = latestStartedRun(runs, providerThreadId);
+          // The live background_work.lost event has no release snapshot.
+          const run =
+            input.lostRunId === undefined
+              ? latest
+              : runs.find((candidate) => candidate.id === input.lostRunId);
+          // A late recovery read must never attach a lost-work note or wake to a replacement's run.
+          if (
+            run == null ||
+            run.status === "rolled_back" ||
+            (recoveryCutoff !== undefined &&
+              DateTime.isGreaterThan(run.startedAt ?? run.requestedAt, recoveryCutoff))
+          )
+            return;
           // Completions queued ahead of the exit win. A roster and a tool row
           // can refer to the same native command.
           const nativeChildren = new Set(
@@ -1915,8 +1990,16 @@ export const layerWithOptions = (
             }),
           ];
           if (lost.length === 0) return;
+          const existing = run.restartCancelledBackgroundWork ?? [];
+          const merged = mergeRestartCancelledBackgroundWork(
+            existing,
+            lost.map((work) => ({ ...work, providerExited: true })),
+          );
+          if (merged.length === existing.length) return;
           const wake =
-            (run.status === "completed" || run.status === "waiting") && lost.some(isAwaitedWork);
+            latest?.id === run.id &&
+            (run.status === "completed" || run.status === "waiting") &&
+            lost.some(isAwaitedWork);
           yield* eventSink.writeWithEffects({
             events: [
               {
@@ -1928,10 +2011,7 @@ export const layerWithOptions = (
                 occurredAt: yield* DateTime.now,
                 payload: {
                   runId: run.id,
-                  restartCancelledBackgroundWork: mergeRestartCancelledBackgroundWork(
-                    run.restartCancelledBackgroundWork ?? [],
-                    lost.map((work) => ({ ...work, providerExited: true })),
-                  ),
+                  restartCancelledBackgroundWork: merged,
                 },
               },
             ],
@@ -1981,6 +2061,7 @@ export const layerWithOptions = (
         readonly releasedProviderThreads: ReadonlyArray<ReleasedProviderThread>;
         readonly releasedAt: DateTime.Utc;
         readonly detachedThreadId?: ThreadId;
+        readonly onComplete?: Effect.Effect<void>;
       }) =>
         Effect.all(
           [
@@ -1995,7 +2076,18 @@ export const layerWithOptions = (
             ),
           ],
           { concurrency: 1 },
-        ).pipe(Effect.flatMap(Exit.asVoidAll));
+        ).pipe(
+          Effect.flatMap(Exit.asVoidAll),
+          Effect.tap(
+            () =>
+              input.onComplete ??
+              Effect.sync(() => {
+                // The generation guards both the session status and the roster, including retries.
+                const key = sessionKey(input.entry.runtime.providerSessionId);
+                if (latestOpen.get(key) === input.entry.openGeneration) latestOpen.delete(key);
+              }),
+          ),
+        );
 
       // The session already left the live map, so a later release finds
       // nothing to do. Without a retry the UI would keep a ready session and
@@ -2049,19 +2141,21 @@ export const layerWithOptions = (
         LiveSessionEntry,
         {
           fiber: Fiber.Fiber<void, ProviderSessionReleaseError>;
-          roster: Deferred.Deferred<ReadonlyArray<ReleasedProviderThread>>;
+          roster: Deferred.Deferred<ReadonlyArray<ReleasedProviderThread> | null>;
         }
       >();
-      // Once an open gives up on a snapshot, even a read that cannot be interrupted must
-      // never supply the replacement's tasks to either of the old session's cleanup passes.
-      const awaitRoster = (roster: Deferred.Deferred<ReadonlyArray<ReleasedProviderThread>>) =>
+      // Seal the snapshot on timeout, even if the original read cannot be interrupted.
+      // null means cleanup needs a fresh read with a cutoff. An empty array is definitive.
+      const awaitRoster = (
+        roster: Deferred.Deferred<ReadonlyArray<ReleasedProviderThread> | null>,
+      ) =>
         Deferred.isDoneUnsafe(roster)
           ? Deferred.await(roster)
           : Deferred.await(roster).pipe(
               Effect.timeoutOrElse({
                 duration: "10 seconds",
                 orElse: () =>
-                  Deferred.succeed(roster, []).pipe(Effect.andThen(Deferred.await(roster))),
+                  Deferred.succeed(roster, null).pipe(Effect.andThen(Deferred.await(roster))),
               }),
             );
       // Removes the live entry and reads the request cleanup cutoff while
@@ -2224,160 +2318,212 @@ export const layerWithOptions = (
         readonly confirmed?: boolean;
         readonly onlyProviderThreadIds?: ReadonlySet<ProviderThreadId>;
       }) =>
-        Effect.acquireUseRelease(
-          removeLiveEntry(input),
-          ([entry, releasedAt]) =>
-            Option.match(entry, {
-              onNone: () => Effect.void,
-              onSome: (entry) =>
-                Effect.gen(function* () {
-                  if (input.silentJobs) {
-                    yield* Effect.logWarning(
-                      "orchestration-v2.driver-session.silent-jobs-released",
-                      {
-                        providerSessionId: input.providerSessionId,
-                        jobCount: input.silentJobs.jobCount,
-                        oldestJobAgeMs: input.silentJobs.oldestJobAgeMs,
-                      },
+        Effect.gen(function* () {
+          let recordCleanupHandedOff = false;
+          return yield* Effect.acquireUseRelease(
+            removeLiveEntry(input),
+            ([entry, releasedAt]) =>
+              Option.match(entry, {
+                onNone: () => Effect.void,
+                onSome: (entry) =>
+                  Effect.gen(function* () {
+                    let pendingGenerationUsers = 1;
+                    const releaseLatestOpen = Effect.sync(() => {
+                      if (--pendingGenerationUsers === 0) {
+                        const key = sessionKey(entry.runtime.providerSessionId);
+                        if (latestOpen.get(key) === entry.openGeneration) latestOpen.delete(key);
+                      }
+                    });
+                    if (input.silentJobs) {
+                      yield* Effect.logWarning(
+                        "orchestration-v2.driver-session.silent-jobs-released",
+                        {
+                          providerSessionId: input.providerSessionId,
+                          jobCount: input.silentJobs.jobCount,
+                          oldestJobAgeMs: input.silentJobs.oldestJobAgeMs,
+                        },
+                      );
+                    }
+                    const detachedThread =
+                      input.detachedThreadId === undefined
+                        ? {}
+                        : { detachedThreadId: input.detachedThreadId };
+                    // Start the roster snapshot before subscribers settle their work. A slow
+                    // read must not keep the program alive or hold up account sign-out.
+                    const { roster } = releasing.get(entry)!;
+                    // A timed-out read is retried after a replacement may have reported its own
+                    // tasks. Keep the original boundary even if the clock moved backwards. A
+                    // sequence first obtained after timeout cannot safely identify the old tasks.
+                    const rosterSequence = yield* Effect.cached(
+                      eventSink
+                        .latestSequence()
+                        .pipe(
+                          Effect.map((sequence) =>
+                            Deferred.isDoneUnsafe(roster) ? undefined : sequence,
+                          ),
+                        ),
                     );
-                  }
-                  const detachedThread =
-                    input.detachedThreadId === undefined
-                      ? {}
-                      : { detachedThreadId: input.detachedThreadId };
-                  // Start the roster snapshot before subscribers settle their work. A slow
-                  // read must not keep the program alive or hold up account sign-out.
-                  const { roster } = releasing.get(entry)!;
-                  const read = yield* readReleasedProviderThreads({
-                    entry,
-                    reason: input.reason,
-                    ...detachedThread,
-                  }).pipe(
-                    Deferred.into(roster),
-                    Effect.forkIn(layerScope, { startImmediately: true }),
-                  );
-                  // Before anything is stopped, so a Stop finds them. A replacement waits for the
-                  // read above, not for this. The chat hears that `silentJobs` stopped: they do.
-                  const idle = input.reason === "idle_timeout" && !input.silentJobs;
-                  if ((idle || input.detail === SELECTION_CHANGED) && entry.busyTurns.size === 0)
-                    yield* handOverPrograms(entry, input.detachedThreadId);
-                  const snapshot = awaitRoster(roster).pipe(
-                    Effect.tap(() =>
+                    const release = {
+                      entry,
+                      reason: input.reason,
+                      rosterSequence,
+                      ...detachedThread,
+                    };
+                    const read = yield* readReleasedProviderThreads(release).pipe(
+                      Deferred.into(roster),
+                      Effect.forkIn(layerScope, { startImmediately: true }),
+                    );
+                    // Before anything is stopped, so a Stop finds them. A replacement waits for the
+                    // read above, not for this. The chat hears that `silentJobs` stopped: they do.
+                    const idle = input.reason === "idle_timeout" && !input.silentJobs;
+                    if ((idle || input.detail === SELECTION_CHANGED) && entry.busyTurns.size === 0)
+                      yield* handOverPrograms(entry, input.detachedThreadId);
+                    // On a crash the snapshot also needs the open items subscribers will close.
+                    if (input.reason === "runtime_error") yield* awaitRoster(roster);
+                    // A timeout frees the replacement to start. Only the cleanup passes wait
+                    // for a fresh read, and only work predating the release may be settled.
+                    const snapshot = yield* Effect.cached(
                       Effect.gen(function* () {
-                        if (read.pollUnsafe() !== undefined) return;
+                        const threads = yield* awaitRoster(roster);
+                        if (threads !== null) return threads;
                         yield* Fiber.interrupt(read).pipe(Effect.forkIn(layerScope));
                         yield* Effect.logWarning(
                           "orchestration-v2.provider-session-release-roster-read-timeout",
-                          {
-                            providerSessionId: input.providerSessionId,
-                          },
+                          { providerSessionId: input.providerSessionId },
                         );
+                        return yield* readReleasedProviderThreads({
+                          ...release,
+                          recoveryCutoff: releasedAt,
+                        });
                       }),
-                    ),
-                  );
-                  // On a crash the snapshot also needs the open items subscribers will close.
-                  if (input.reason === "runtime_error") yield* snapshot;
-                  if (input.cancelIdleFiber !== false) {
-                    yield* cancelIdleFiber(entry.idleFiber);
-                  }
-                  let drained: Effect.Effect<void> = Effect.void;
-                  if (input.reason === "server_shutdown") {
-                    yield* interruptSubscribers(entry);
-                  } else {
-                    const afterDrain = snapshot.pipe(
-                      Effect.flatMap((threads) =>
-                        Effect.forEach(
-                          threads,
-                          (thread) => settleReleasedWork(thread, releasedAt),
-                          { discard: true },
-                        ),
-                      ),
-                      logReleaseFailure(input.providerSessionId),
                     );
-                    // A provider-announced stop ends the queue after any terminal events.
-                    const cause = input.gracefulSubscribers
-                      ? undefined
-                      : (input.eventStreamCause ??
-                        Cause.fail(
-                          new ProviderAdapter.ProviderAdapterEventStreamError({
-                            raisedByT3: true,
-                            driver: entry.runtime.driver,
-                            providerSessionId: entry.runtime.providerSessionId,
-                            cause: input.detail ?? `Provider session released: ${input.reason}.`,
+                    if (input.cancelIdleFiber !== false) {
+                      yield* cancelIdleFiber(entry.idleFiber);
+                    }
+                    let drained: Effect.Effect<void> = Effect.void;
+                    if (input.reason === "server_shutdown") {
+                      yield* interruptSubscribers(entry);
+                    } else {
+                      const afterDrain = snapshot.pipe(
+                        Effect.flatMap((threads) =>
+                          Effect.forEach(
+                            threads,
+                            (thread) => settleReleasedWork(thread, releasedAt),
+                            { discard: true },
+                          ),
+                        ),
+                        logReleaseFailure(input.providerSessionId),
+                      );
+                      // A provider-announced stop ends the queue after any terminal events.
+                      const cause = input.gracefulSubscribers
+                        ? undefined
+                        : (input.eventStreamCause ??
+                          Cause.fail(
+                            new ProviderAdapter.ProviderAdapterEventStreamError({
+                              raisedByT3: true,
+                              driver: entry.runtime.driver,
+                              providerSessionId: entry.runtime.providerSessionId,
+                              cause: input.detail ?? `Provider session released: ${input.reason}.`,
+                            }),
+                          ));
+                      drained = yield* closeSubscribers(entry, afterDrain, cause);
+                    }
+                    const closeExit = yield* closeScopeWithin(
+                      entry.scope,
+                      {
+                        providerSessionId: input.providerSessionId,
+                        reason: input.reason,
+                      },
+                      input.confirmed ? 10_000 : RELEASE_SCOPE_CLOSE_TIMEOUT_MS,
+                    );
+                    // Not before the program had its time to close: an agent that a restart cuts
+                    // off would else resume a conversation in which its tools were refused.
+                    yield* revokeMcpCredentials(entry);
+                    yield* Deferred.done(
+                      entry.closed,
+                      Option.getOrElse(closeExit, () => Exit.void),
+                    );
+                    const threads = yield* awaitRoster(roster);
+                    const records = {
+                      ...release,
+                      ...(input.detail === undefined ? {} : { detail: input.detail }),
+                      releasedProviderThreads: threads ?? [],
+                      releasedAt,
+                      onComplete: releaseLatestOpen,
+                    };
+                    // The provider's last events are still being saved. Settling its work before them
+                    // would show a stopped subagent as running again.
+                    if (input.gracefulSubscribers) {
+                      yield* drained.pipe(Effect.timeoutOption("2 seconds"));
+                    }
+                    if (threads === null) {
+                      // Keep this generation in latestOpen until the forked recovery cleanup finishes,
+                      // so writeReleasedRosterEvents does not mistake our own completion for a replacement.
+                      pendingGenerationUsers += 1;
+                      // Some opens release the old program under the open lock. A second
+                      // stalled read must not keep that lock or delay the other saves.
+                      yield* snapshot.pipe(
+                        Effect.flatMap((recovered) =>
+                          writeReleasedBackgroundWorkEvents(recovered, releasedAt),
+                        ),
+                        logReleaseFailure(input.providerSessionId),
+                        Effect.ensuring(releaseLatestOpen),
+                        Effect.forkIn(layerScope),
+                      );
+                    }
+                    recordCleanupHandedOff = true;
+                    const recorded = yield* Effect.exit(writeReleaseRecords(records));
+                    if (Exit.isFailure(recorded)) {
+                      yield* retryReleaseRecords(records);
+                      return yield* recorded;
+                    }
+                    if (input.confirmed && Option.isNone(closeExit)) {
+                      return yield* new ProviderSessionReleaseError({
+                        providerSessionId: input.providerSessionId,
+                        reason: input.reason,
+                      });
+                    }
+                    if (Option.isSome(closeExit) && Exit.isFailure(closeExit.value)) {
+                      return yield* Effect.failCause(closeExit.value.cause);
+                    }
+                  }).pipe(
+                    withMetrics({
+                      counter: providerSessionsTotal,
+                      attributes: {
+                        provider: entry.runtime.driver,
+                        operation: "release",
+                        reason: input.reason,
+                      },
+                    }),
+                  ),
+              }),
+            ([entry]) =>
+              Option.match(entry, {
+                onNone: () => Effect.void,
+                onSome: (entry) =>
+                  // Again, for a release that did not come that far.
+                  revokeMcpCredentials(entry).pipe(
+                    Effect.tap(() =>
+                      recordCleanupHandedOff
+                        ? Effect.void
+                        : Effect.sync(() => {
+                            const key = sessionKey(entry.runtime.providerSessionId);
+                            if (latestOpen.get(key) === entry.openGeneration)
+                              latestOpen.delete(key);
                           }),
-                        ));
-                    drained = yield* closeSubscribers(entry, afterDrain, cause);
-                  }
-                  const closeExit = yield* closeScopeWithin(
-                    entry.scope,
-                    {
-                      providerSessionId: input.providerSessionId,
-                      reason: input.reason,
-                    },
-                    input.confirmed ? 10_000 : RELEASE_SCOPE_CLOSE_TIMEOUT_MS,
-                  );
-                  // Not before the program had its time to close: an agent that a restart cuts
-                  // off would else resume a conversation in which its tools were refused.
-                  yield* revokeMcpCredentials(entry);
-                  yield* Deferred.done(
-                    entry.closed,
-                    Option.getOrElse(closeExit, () => Exit.void),
-                  );
-                  const records = {
-                    entry,
-                    reason: input.reason,
-                    ...(input.detail === undefined ? {} : { detail: input.detail }),
-                    releasedProviderThreads: yield* snapshot,
-                    releasedAt,
-                    ...detachedThread,
-                  };
-                  // The provider's last events are still being saved. Settling its work before them
-                  // would show a stopped subagent as running again.
-                  if (input.gracefulSubscribers) {
-                    yield* drained.pipe(Effect.timeoutOption("2 seconds"));
-                  }
-                  const recorded = yield* Effect.exit(writeReleaseRecords(records));
-                  if (Exit.isFailure(recorded)) {
-                    yield* retryReleaseRecords(records);
-                    return yield* recorded;
-                  }
-                  if (input.confirmed && Option.isNone(closeExit)) {
-                    return yield* new ProviderSessionReleaseError({
-                      providerSessionId: input.providerSessionId,
-                      reason: input.reason,
-                    });
-                  }
-                  if (Option.isSome(closeExit) && Exit.isFailure(closeExit.value)) {
-                    return yield* Effect.failCause(closeExit.value.cause);
-                  }
-                }).pipe(
-                  withMetrics({
-                    counter: providerSessionsTotal,
-                    attributes: {
-                      provider: entry.runtime.driver,
-                      operation: "release",
-                      reason: input.reason,
-                    },
-                  }),
-                ),
-            }),
-          ([entry]) =>
-            Option.match(entry, {
-              onNone: () => Effect.void,
-              onSome: (entry) =>
-                // Again, for a release that did not come that far.
-                revokeMcpCredentials(entry).pipe(
-                  Effect.andThen(startScopeClose(entry.scope)),
-                  Effect.flatMap((closing) =>
-                    Fiber.join(closing).pipe(
-                      Effect.flatMap((exit) => Deferred.done(entry.closed, exit)),
-                      Effect.andThen(Effect.sync(() => releasing.delete(entry))),
-                      Effect.forkDetach({ startImmediately: true }),
+                    ),
+                    Effect.andThen(startScopeClose(entry.scope)),
+                    Effect.flatMap((closing) =>
+                      Fiber.join(closing).pipe(
+                        Effect.flatMap((exit) => Deferred.done(entry.closed, exit)),
+                        Effect.andThen(Effect.sync(() => releasing.delete(entry))),
+                        Effect.forkDetach({ startImmediately: true }),
+                      ),
                     ),
                   ),
-                ),
-            }),
-        ).pipe(
+              }),
+          );
+        }).pipe(
           Effect.catchCause((cause) =>
             Effect.fail(
               new ProviderSessionReleaseError({

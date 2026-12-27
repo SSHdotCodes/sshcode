@@ -47,5 +47,14 @@ export const DesktopBrowserCommand = Schema.Union([
     x: Schema.Finite,
     y: Schema.Finite,
   }),
+  /**
+   * An agent's work on the page starts or ends. The server reads the page as well while a
+   * person uses it, so its commands alone do not say who a download or file picker is for.
+   */
+  Schema.Struct({
+    type: Schema.Literal("acting"),
+    ...TabKey,
+    phase: Schema.Literals(["start", "end"]),
+  }),
 ]);
 export type DesktopBrowserCommand = typeof DesktopBrowserCommand.Type;

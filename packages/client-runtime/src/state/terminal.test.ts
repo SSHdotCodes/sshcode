@@ -8,6 +8,7 @@ import {
   WS_METHODS,
 } from "@t3tools/contracts";
 import { vi } from "vite-plus/test";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -163,5 +164,155 @@ it.effect("releases a writable attach as soon as the last surface closes", () =>
     second();
     yield* Effect.yieldNow;
     expect(viewers).toBe(0);
+  }),
+);
+
+it.effect("a terminal that is being opened is shown only once the open is answered", () =>
+  Effect.gen(function* () {
+    // Its old shell ended while the terminal was hidden. An attach ahead of the open would be
+    // answered with that one, and the window closes a terminal whose shell has just ended.
+    const order: Array<string> = [];
+    const answerOpen = yield* Deferred.make<void>();
+    const attached = yield* Queue.unbounded<string>();
+    const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+      target: { environmentId },
+      state: yield* SubscriptionRef.make({
+        ...AVAILABLE_CONNECTION_STATE,
+        phase: "connected" as const,
+      }),
+      session: yield* SubscriptionRef.make(
+        Option.some({
+          client: {
+            [WS_METHODS.terminalOpen]: () =>
+              Deferred.await(answerOpen).pipe(
+                Effect.tap(() => Effect.sync(() => order.push("opened"))),
+              ),
+            [WS_METHODS.terminalAttach]: ({ terminalId }: { readonly terminalId: string }) =>
+              Stream.fromEffect(
+                Effect.suspend(() => {
+                  order.push(`attached ${terminalId}`);
+                  return Queue.offer(attached, terminalId);
+                }),
+              ).pipe(Stream.flatMap(() => Stream.never)),
+          },
+        } as unknown as RpcSession),
+      ),
+    } as EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+    const terminal = createTerminalEnvironmentAtoms(
+      Atom.runtime(
+        Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
+          run: (_environmentId, effect) =>
+            Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          followStream: (_environmentId, stream) =>
+            Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        } as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+      ),
+    );
+    const registry = AtomRegistry.make();
+    yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+    const session = (terminalId: string) => ({
+      environmentId,
+      input: { threadId: "chat", terminalId, cwd: "/repo" },
+    });
+    const opened = terminal.open.run(registry, session("term-1"));
+    registry.mount(terminal.attach(session("term-1")));
+    // Another terminal of the chat does not wait.
+    registry.mount(terminal.attach(session("term-2")));
+    expect(yield* Queue.take(attached)).toBe("term-2");
+    yield* Deferred.succeed(answerOpen, undefined);
+    yield* Effect.promise(() => opened);
+    expect(yield* Queue.take(attached)).toBe("term-1");
+    expect(order).toEqual(["attached term-2", "opened", "attached term-1"]);
+  }),
+);
+
+it.effect("isolates pending opens by computer and drops unmounted waits cleanly", () =>
+  Effect.gen(function* () {
+    const order: Array<string> = [];
+    const answerOpen = yield* Deferred.make<void>();
+    const attached = yield* Queue.unbounded<string>();
+    const otherEnvironmentId = EnvironmentId.make("environment-2");
+    const makeSupervisor = (id: EnvironmentId) =>
+      Effect.gen(function* () {
+        return EnvironmentSupervisor.EnvironmentSupervisor.of({
+          target: { environmentId: id },
+          state: yield* SubscriptionRef.make({
+            ...AVAILABLE_CONNECTION_STATE,
+            phase: "connected" as const,
+          }),
+          session: yield* SubscriptionRef.make(
+            Option.some({
+              client: {
+                [WS_METHODS.terminalOpen]: () =>
+                  Deferred.await(answerOpen).pipe(
+                    Effect.tap(() => Effect.sync(() => order.push(`opened ${id}`))),
+                  ),
+                [WS_METHODS.terminalAttach]: ({ terminalId }: { readonly terminalId: string }) =>
+                  Stream.fromEffect(
+                    Effect.suspend(() => {
+                      order.push(`attached ${id}:${terminalId}`);
+                      return Queue.offer(attached, `${id}:${terminalId}`);
+                    }),
+                  ).pipe(Stream.flatMap(() => Stream.never)),
+              },
+            } as unknown as RpcSession),
+          ),
+        } as EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+      });
+    const supervisors = new Map<
+      EnvironmentId,
+      EnvironmentSupervisor.EnvironmentSupervisor["Service"]
+    >([
+      [environmentId, yield* makeSupervisor(environmentId)],
+      [otherEnvironmentId, yield* makeSupervisor(otherEnvironmentId)],
+    ]);
+    const terminal = createTerminalEnvironmentAtoms(
+      Atom.runtime(
+        Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
+          run: (id, effect) =>
+            Effect.provideService(
+              effect,
+              EnvironmentSupervisor.EnvironmentSupervisor,
+              supervisors.get(id)!,
+            ),
+          followStream: (id, stream) =>
+            Stream.provideService(
+              stream,
+              EnvironmentSupervisor.EnvironmentSupervisor,
+              supervisors.get(id)!,
+            ),
+        } as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+      ),
+    );
+    const registry = AtomRegistry.make();
+    yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+
+    const opened = terminal.open.run(registry, {
+      environmentId,
+      input: { threadId: "chat", terminalId: "term-1", cwd: "/repo" },
+    });
+    // Another computer's same threadId/terminalId does not wait on this open.
+    registry.mount(
+      terminal.attach({
+        environmentId: otherEnvironmentId,
+        input: { threadId: "chat", terminalId: "term-1" },
+      }),
+    );
+    expect(yield* Queue.take(attached)).toBe(`${otherEnvironmentId}:term-1`);
+
+    // Unmounting while open is still pending cancels the attach cleanly.
+    const unmount = registry.mount(
+      terminal.attach({
+        environmentId,
+        input: { threadId: "chat", terminalId: "term-1" },
+      }),
+    );
+    unmount();
+    yield* Effect.yieldNow;
+
+    yield* Deferred.succeed(answerOpen, undefined);
+    yield* Effect.promise(() => opened);
+    yield* Effect.yieldNow;
+    expect(order).toEqual([`attached ${otherEnvironmentId}:term-1`, `opened ${environmentId}`]);
   }),
 );

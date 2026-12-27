@@ -87,3 +87,16 @@ it("keeps what was typed with its own subagent when another one is shown in its 
   await show("mac:one");
   expect(field().value).toBe("only for one");
 });
+
+it("keeps a lost send with the draft when its bar is reopened", async () => {
+  await show("mac:reopen");
+  await type("check both");
+  answerArrives = false;
+  await press();
+  await act(async () => root.render(null));
+  await show("mac:reopen");
+  expect(field().value).toBe("check both");
+  answerArrives = true;
+  await press();
+  expect(sent[1]).toEqual(sent[0]);
+});

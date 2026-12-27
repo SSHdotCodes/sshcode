@@ -17,9 +17,20 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 const h = vi.hoisted(() => ({
   tasks: [] as ReadonlyArray<unknown>,
+  providers: null as ReadonlyArray<unknown> | null,
+  pickModel: null as
+    | ((
+        instanceId: ProviderInstanceId,
+        model: string,
+        options?: unknown,
+        accountPick?: boolean,
+      ) => void)
+    | null,
+  sameName: false,
   readers: new Set<() => void>(),
   save: vi.fn(),
   rotate: vi.fn(),
+  confirm: vi.fn<() => Promise<boolean>>(),
   computer: {
     environmentId: "local",
     label: "Mac",
@@ -38,7 +49,7 @@ vi.mock("@tanstack/react-router", async (importOriginal) => ({
 }));
 vi.mock("@effect/atom-react", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@effect/atom-react")>()),
-  useAtomValue: (atom: unknown) => (atom === "providers" ? [provider] : true),
+  useAtomValue: (atom: unknown) => (atom === "providers" ? (h.providers ?? [provider]) : true),
 }));
 vi.mock("../../state/server", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../state/server")>();
@@ -70,7 +81,10 @@ vi.mock("../../state/use-atom-command", () => ({
 vi.mock("../../state/entities", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../state/entities")>()),
   useProjects: () => [
-    { id: "project", environmentId: "local", title: "App" },
+    { id: "project", environmentId: "local", title: "App", workspaceRoot: "/work/release" },
+    ...(h.sameName
+      ? [{ id: "copy", environmentId: "local", title: "App", workspaceRoot: "/work/preview" }]
+      : []),
     { id: "other", environmentId: "local", title: "Other" },
   ],
   useThreadShell: (ref: { threadId: string } | null) =>
@@ -86,7 +100,24 @@ vi.mock("../../state/environments", async (importOriginal) => ({
 }));
 vi.mock("../../hooks/useSettings", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../hooks/useSettings")>()),
-  useEnvironmentSettings: () => DEFAULT_UNIFIED_SETTINGS,
+  useEnvironmentSettings: () => ({
+    ...DEFAULT_UNIFIED_SETTINGS,
+    providerInstances: {
+      ...DEFAULT_UNIFIED_SETTINGS.providerInstances,
+      pi: {
+        driver: "pi",
+        label: "Pi",
+        enabled: true,
+        config: {},
+      },
+      "acp-limited": {
+        driver: "acpRegistry",
+        label: "ACP Limited",
+        enabled: true,
+        config: {},
+      },
+    },
+  }),
   usePrimarySettings: () => "locale",
   usePrimarySettingsAvailable: () => true,
 }));
@@ -96,10 +127,22 @@ vi.mock("~/state/session", async (importOriginal) => ({
 }));
 vi.mock("../../confirmDialog", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../confirmDialog")>()),
-  requestConfirmDialog: async () => true,
+  requestConfirmDialog: h.confirm,
 }));
 vi.mock("../WorktreeBaseBranchPicker", () => ({ WorktreeBaseBranchPicker: () => null }));
-vi.mock("../chat/ProviderModelPicker", () => ({ ProviderModelPicker: () => null }));
+vi.mock("../chat/ProviderModelPicker", () => ({
+  ProviderModelPicker: (props: {
+    onInstanceModelChange: (
+      instanceId: ProviderInstanceId,
+      model: string,
+      options?: unknown,
+      accountPick?: boolean,
+    ) => void;
+  }) => {
+    h.pickModel = props.onInstanceModelChange;
+    return null;
+  },
+}));
 vi.mock("./SettingsScopeContext", () => ({
   useOptionalSettingsScope: () => null,
   useSettingsScope: () => ({
@@ -171,6 +214,7 @@ beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   Element.prototype.getAnimations = () => [];
   h.save.mockReset().mockResolvedValue(AsyncResult.success(undefined));
+  h.confirm.mockReset().mockResolvedValue(true);
   h.tasks = [task];
   root = createRoot(document.body.appendChild(document.createElement("div")));
   await act(async () =>
@@ -180,9 +224,42 @@ beforeEach(async () => {
   );
 });
 afterEach(async () => {
+  h.sameName = false;
+  h.providers = null;
+  h.pickModel = null;
   await act(async () => root.unmount());
   document.body.replaceChildren();
   vi.unstubAllGlobals();
+});
+
+it("identifies the selected folder for a task when project names repeat", async () => {
+  h.sameName = true;
+  await serverHas([{ ...task }]);
+  expect(document.getElementById("scheduled-task-project")?.textContent).toBe("App · release");
+  await saveTask();
+  expect(h.save.mock.lastCall?.[0].input.projectId).toBe("project");
+});
+
+const dismiss = () =>
+  act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Close"]')!.click());
+
+it("keeps unsaved edits when a dismissal is cancelled", async () => {
+  await write("scheduled-task-prompt", "Check incoming orders");
+  h.confirm.mockResolvedValueOnce(false);
+  await dismiss();
+  expect(document.querySelector<HTMLTextAreaElement>("#scheduled-task-prompt")?.value).toBe(
+    "Check incoming orders",
+  );
+  await dismiss();
+  expect(document.querySelector("#scheduled-task-prompt")).toBeNull();
+  expect(h.save).not.toHaveBeenCalled();
+});
+
+it("closes without a discard question after only another window made changes", async () => {
+  await serverHas([{ ...task, title: "Updated elsewhere", enabled: false }]);
+  await dismiss();
+  expect(document.querySelector("#scheduled-task-prompt")).toBeNull();
+  expect(h.confirm).not.toHaveBeenCalled();
 });
 
 it("does not start a task again that was paused elsewhere while it was edited", async () => {
@@ -203,6 +280,81 @@ it("keeps the choice made in the dialog", async () => {
   expect(enabled().getAttribute("aria-checked")).toBe("false");
   await saveTask();
   expect(h.save.mock.lastCall?.[0].input).toMatchObject({ id: "task", enabled: false });
+});
+
+it("says which permissions a task runs with and lets you change them", async () => {
+  const permissions = () => document.getElementById("scheduled-task-permissions")!;
+  expect(permissions().textContent).toBe("Full access");
+  await act(async () => permissions().click());
+  await act(async () =>
+    [...document.querySelectorAll<HTMLElement>('[role="option"]')]
+      .find((option) => option.textContent?.startsWith("Supervised"))!
+      .click(),
+  );
+  expect(permissions().textContent).toBe("Supervised");
+  await saveTask();
+  expect(h.save.mock.lastCall?.[0].input).toMatchObject({ runtimeMode: "approval-required" });
+});
+
+it("updates permissions to a mode the selected program supports and saves what is shown", async () => {
+  const restricted = {
+    ...provider,
+    instanceId: ProviderInstanceId.make("pi"),
+    driver: ProviderDriverKind.make("pi"),
+    supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"] as const,
+    models: [{ slug: "pi-1", name: "Pi 1", isCustom: false, capabilities: null }],
+  };
+  const acpRestricted = {
+    ...provider,
+    instanceId: ProviderInstanceId.make("acp-limited"),
+    driver: ProviderDriverKind.make("acpRegistry"),
+    models: [
+      {
+        slug: "acp-model",
+        name: "ACP Model",
+        isCustom: false,
+        capabilities: {
+          optionDescriptors: [
+            {
+              id: "mode",
+              label: "Mode",
+              type: "select",
+              acpCategory: "mode",
+              options: [
+                { id: "default", label: "Default" },
+                { id: "bypassPermissions", label: "Full access" },
+              ],
+            },
+          ],
+        },
+      },
+    ],
+  };
+  h.providers = [provider, restricted, acpRestricted];
+  await serverHas([{ ...task, runtimeMode: "auto" }]);
+  const permissions = () => document.getElementById("scheduled-task-permissions")!;
+  expect(permissions().textContent).toBe("Auto");
+
+  // Switching to a program that does not offer Auto falls back to Supervised (never escalating).
+  await act(async () => h.pickModel!(restricted.instanceId, "pi-1"));
+  expect(permissions().textContent).toBe("Supervised");
+  await act(async () => permissions().click());
+  const optionLabels = [...document.querySelectorAll<HTMLElement>('[role="option"]')].map((node) =>
+    node.textContent?.trim(),
+  );
+  expect(
+    optionLabels.some((label) => label?.startsWith("Auto") && !label.startsWith("Auto-accept")),
+  ).toBe(false);
+  await act(async () => permissions().click());
+
+  // Switching to an ACP model whose approval modes omit Auto also shows and saves Supervised.
+  await act(async () => h.pickModel!(acpRestricted.instanceId, "acp-model"));
+  expect(permissions().textContent).toBe("Supervised");
+  await saveTask();
+  expect(h.save.mock.lastCall?.[0].input).toMatchObject({
+    modelSelection: { instanceId: "acp-limited", model: "acp-model" },
+    runtimeMode: "approval-required",
+  });
 });
 
 it("keeps a new prompt and schedule from another window while renaming a task", async () => {
@@ -249,6 +401,41 @@ it("keeps the local time after a run updates the task in the background", async 
   });
 });
 
+it("keeps the webhook template out of timed tasks, including after reopening a draft", async () => {
+  const prompt = () => document.querySelector<HTMLTextAreaElement>("#scheduled-task-prompt")!.value;
+  await dismiss();
+  await press("New task");
+  await write("scheduled-task-title", "Daily check");
+  await press("On webhook");
+  expect(prompt()).toContain("{{body}}");
+  await press("At a time");
+  expect(prompt()).toBe("");
+  await press("On webhook");
+  await dismiss();
+  await press("New task");
+  expect(document.querySelector<HTMLInputElement>("#scheduled-task-title")!.value).toBe(
+    "Daily check",
+  );
+  expect(prompt()).toBe("");
+  await press("On webhook");
+  await write("scheduled-task-prompt", "Check the delivery");
+  await press("Every interval");
+  expect(prompt()).toBe("Check the delivery");
+  await press("Cancel");
+});
+
+it("saves the suggested webhook prompt unless the user clears it", async () => {
+  await write("scheduled-task-prompt", "");
+  await press("On webhook");
+  await write("scheduled-task-prompt", "");
+  await saveTask();
+  expect(h.save).not.toHaveBeenCalled();
+  await press("At a time");
+  await press("On webhook");
+  await saveTask();
+  expect(h.save.mock.lastCall?.[0].input.prompt).toContain("{{body}}");
+});
+
 it("creates one task when Create task is pressed again after a lost answer", async () => {
   const environmentId = EnvironmentId.make("local");
   await act(async () => root.render(null));
@@ -273,6 +460,19 @@ it("creates one task when Create task is pressed again after a lost answer", asy
   expect(ids).toHaveLength(2);
   expect(ids[0]).toBeTruthy();
   expect(ids[1]).toBe(ids[0]);
+});
+
+it("previews the unsaved schedule on the selected computer's clock and follows a pause", async () => {
+  const preview = () => document.querySelector('[data-slot="dialog-description"]')?.textContent;
+  expect(preview()).toContain("Daily at");
+  expect(preview()).toContain("Local time on Mac");
+  await write("scheduled-task-time", "");
+  expect(preview()).not.toContain("Daily at");
+  await write("scheduled-task-time", "12:37");
+  expect(preview()).toContain("12:37");
+  await act(async () => enabled().click());
+  expect(preview()).toContain("Paused");
+  expect(h.save).not.toHaveBeenCalled();
 });
 
 it("offers one late run for fixed times, off until chosen", async () => {
@@ -437,6 +637,8 @@ it("names the target chat and hides ignored workspace and model fields for chat-
   expect(document.body.textContent).toContain("Release prep");
   expect(document.getElementById("scheduled-task-workspace")).toBeNull();
   expect(document.getElementById("scheduled-task-checkout")).toBeNull();
+  // The chat has its own.
+  expect(document.getElementById("scheduled-task-permissions")).toBeNull();
   expect(
     [...document.querySelectorAll("label")].some((label) => label.textContent === "Model"),
   ).toBe(false);
@@ -473,6 +675,79 @@ const press = (text: string) =>
   );
 const toggleSignature = () =>
   act(async () => document.getElementById("scheduled-task-signature")!.click());
+
+async function duplicate() {
+  await act(async () =>
+    document.querySelector<HTMLElement>('[aria-label="Actions for Nightly check"]')!.click(),
+  );
+  await act(async () =>
+    [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+      .find((item) => item.textContent === "Duplicate")!
+      .click(),
+  );
+}
+
+it("duplicates into an independent paused draft for the same chat", async () => {
+  await serverHas([{ ...task, threadId: ThreadId.make("bound") }]);
+  await dismiss();
+  await duplicate();
+  expect(h.save).not.toHaveBeenCalled();
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Release prep");
+  expect(enabled().getAttribute("aria-checked")).toBe("false");
+  await serverHas([{ ...task, prompt: "Edited elsewhere" }]);
+  await write("scheduled-task-title", "Weekly check");
+  await press("Create task");
+  expect(h.save).toHaveBeenCalledOnce();
+  const { environmentId, input } = h.save.mock.lastCall![0];
+  expect(environmentId).toBe("local");
+  expect(input).toMatchObject({
+    title: "Weekly check",
+    prompt: task.prompt,
+    enabled: false,
+    projectId: "project",
+    threadId: "bound",
+    schedule: task.schedule,
+  });
+  expect(input).not.toHaveProperty("id");
+  expect(input).not.toHaveProperty("expectedEditMark");
+});
+
+it("requires a fresh secret for a duplicate without showing or reusing the original URL", async () => {
+  await editSignedWebhook();
+  await dismiss();
+  await duplicate();
+  expect(document.querySelector('[aria-label="Webhook URL"]')).toBeNull();
+  expect(document.getElementById("scheduled-task-project")?.textContent).toBe("App");
+  await press("Create task");
+  expect(h.save).not.toHaveBeenCalled();
+  await write("scheduled-task-signature-secret", "new-example");
+  await press("Create task");
+  const { input } = h.save.mock.lastCall![0];
+  expect(input).toMatchObject({
+    title: "Copy of Nightly check",
+    enabled: false,
+    schedule: { type: "webhook", signature: { secret: "new-example", encoding: "hex" } },
+  });
+  expect(input).not.toHaveProperty("id");
+  expect(JSON.stringify(input)).not.toContain("token-1");
+});
+
+it("keeps a separate unfinished new task when a duplicate is dismissed", async () => {
+  await dismiss();
+  await press("New task");
+  await write("scheduled-task-title", "Unfinished");
+  await dismiss();
+  await duplicate();
+  await write("scheduled-task-title", "Unsaved copy");
+  await dismiss();
+  expect(h.confirm).toHaveBeenCalledOnce();
+  await press("New task");
+  expect(document.querySelector<HTMLInputElement>("#scheduled-task-title")?.value).toBe(
+    "Unfinished",
+  );
+  await press("Cancel");
+  expect(h.save).not.toHaveBeenCalled();
+});
 
 it.each([task.title, "Renamed elsewhere"])(
   "flags a conflict when another window changes the webhook signing secret and saves as %s",

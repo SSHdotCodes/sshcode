@@ -125,7 +125,7 @@ describe("running tool status line", () => {
   it("keeps a plain live row below a card without repeating the tool its own row names", () => {
     const row = statusLine([search("ssh", true), card]);
     expect(row).toMatchObject({ kind: "thinking" });
-    expect(row).not.toHaveProperty("runningToolLabel");
+    expect(row).not.toHaveProperty("runningTool");
   });
 });
 

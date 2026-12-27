@@ -4,6 +4,7 @@ import type {
   WorkflowDefinition,
   WorkflowMarkColor,
   WorkflowNode,
+  WorkflowRun,
   WorkflowRunStatus,
 } from "@t3tools/contracts";
 import { memo } from "react";
@@ -24,7 +25,13 @@ import {
   SKETCH_SMALL_SCALE,
   wrapPreviewText,
 } from "@t3tools/shared/workflowSketch";
-import { agentTitle, countCapacity, firstLine, RUN_STATUS_LABEL } from "./workflowGraph";
+import {
+  agentTitle,
+  countCapacity,
+  firstLine,
+  isWorkflowIncomplete,
+  RUN_STATUS_LABEL,
+} from "./workflowGraph";
 import type { ModelDescription } from "./workflowModels";
 import styles from "./workflows.module.css";
 
@@ -40,10 +47,11 @@ const RUN_BADGE: Record<WorkflowRunStatus, "info" | "warning" | "success" | "err
     cancelled: "secondary",
   };
 
-export function RunStatusBadge({ status }: { readonly status: WorkflowRunStatus }) {
+export function RunStatusBadge({ run }: { readonly run: WorkflowRun }) {
+  const incomplete = isWorkflowIncomplete(run);
   return (
-    <Badge variant={RUN_BADGE[status]} size="sm">
-      {RUN_STATUS_LABEL[status]}
+    <Badge variant={incomplete ? "warning" : RUN_BADGE[run.status]} size="sm">
+      {incomplete ? "Incomplete" : RUN_STATUS_LABEL[run.status]}
     </Badge>
   );
 }

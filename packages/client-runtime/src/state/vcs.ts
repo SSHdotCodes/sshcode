@@ -454,10 +454,11 @@ export function createVcsEnvironmentAtoms<R, E>(
       concurrency: vcsCommandConcurrency,
       onSettled: invalidateRefsAndFiles,
     }),
+    // Waits for the remote and starts by itself on every return to the window, so it has a queue
+    // of its own: a commit or a branch switch never waits behind it.
     refreshStatus: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:vcs:refresh-status",
       tag: WS_METHODS.vcsRefreshStatus,
-      scheduler: vcsCommandScheduler,
       concurrency: vcsCommandConcurrency,
       onSettled: invalidateRefs,
     }),

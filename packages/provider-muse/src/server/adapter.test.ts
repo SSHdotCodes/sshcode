@@ -914,6 +914,107 @@ describe("MuseAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.effect.each(["turn/modelRetryScheduled", "turn/retryScheduled"])(
+    "withdraws unfinished Muse items once the replacement arrives after %s",
+    (method) =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeMuse();
+        const harness = yield* makeHarness(fake);
+        const { nativeId: turnId } = yield* startConversation(harness, fake);
+        const start = (itemId: string, kind: string, text: string) =>
+          fake.emit("item/started", {
+            item: { itemId, turnId, status: "inProgress", revision: 1, kind, text },
+          });
+        yield* start("draft", "agentMessage", "The ans");
+        yield* fake.emit("item/delta", { itemId: "draft", delta: "w" });
+        yield* start("thought", "reasoning", "Trying");
+        yield* fake.emit(method, {
+          turnId,
+          attempt: 1,
+          nextAttempt: 2,
+          maxAttempts: 3,
+          retryDelayMs: 500,
+          errorKind: "transport",
+          reason: "Connection reset.",
+        });
+        yield* start("answer", "agentMessage", "The answer.");
+        yield* fake.emit("turn/completed", { turnId, terminal: "completed" });
+        yield* harness.takeEvent("turn.terminal");
+        const messages = new Map<string, string>();
+        const items = new Map<string, [string, string]>();
+        for (const event of harness.allEvents) {
+          if (event.type === "message.updated" && event.message.role === "assistant")
+            messages.set(event.message.id, event.message.text);
+          if (event.type !== "turn_item.updated") continue;
+          const item = event.turnItem;
+          if (item.type === "assistant_message" || item.type === "reasoning")
+            items.set(item.id, [item.text, item.status]);
+        }
+        assert.deepEqual([...messages.values()], ["", "The answer."]);
+        assert.deepEqual(
+          [...items.values()],
+          [
+            ["", "cancelled"],
+            ["", "cancelled"],
+            ["The answer.", "completed"],
+          ],
+        );
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect.each(["immediately", "after backoff"])(
+    "withdraws a failed Muse draft when the replacement arrives %s",
+    (when) =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeMuse();
+        const harness = yield* makeHarness(fake);
+        const { nativeId: turnId } = yield* startConversation(harness, fake);
+        const draft = { itemId: "draft", turnId, kind: "agentMessage" };
+        yield* fake.emit("item/started", {
+          item: { ...draft, status: "inProgress", revision: 1, text: "" },
+        });
+        yield* fake.emit("turn/retryScheduled", {
+          turnId,
+          attempt: 1,
+          nextAttempt: 2,
+          maxAttempts: 10,
+          retryDelayMs: 1_000,
+          reason: "Response body ended before completion.",
+        });
+        yield* fake.emit("item/completed", {
+          item: { ...draft, status: "failed", revision: 2, text: "Half an ans" },
+        });
+        if (when === "after backoff") {
+          yield* fake.emit("turn/modelRetryScheduled", {
+            turnId,
+            attempt: 1,
+            nextAttempt: 2,
+            maxAttempts: 3,
+            retryDelayMs: 500,
+            httpStatus: 503,
+          });
+        }
+        yield* fake.emit("item/completed", {
+          item: {
+            itemId: "reply",
+            turnId,
+            kind: "agentMessage",
+            status: "completed",
+            revision: 1,
+            text: "Whole answer.",
+          },
+        });
+        yield* fake.emit("turn/completed", { turnId, terminal: "completed" });
+        yield* harness.takeEvent("turn.terminal");
+        const messages = new Map<string, string>();
+        for (const event of harness.allEvents) {
+          if (event.type === "message.updated" && event.message.role === "assistant")
+            messages.set(event.message.id, event.message.text);
+        }
+        assert.deepEqual([...messages.values()].filter(Boolean), ["Whole answer."]);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   // Muse 1.5 reports the backoff of one model request apart from a retry of the whole turn.
   it.effect.each([
     {
@@ -1996,14 +2097,16 @@ describe("MuseAdapterV2", () => {
     return { fake, harness, offers, turn, steerId: commandId!, stop, read };
   });
 
-  it.effect("shows a message sent into a run as waiting until Muse reads it", () =>
+  it.effect("shows a message as waiting and places it where Muse reads it", () =>
     Effect.gen(function* () {
       const { fake, harness, turn, read } = yield* steered();
+      yield* fake.emit("item/completed", agentMessage(turn.nativeId, "Working."));
+      assert.strictEqual((yield* harness.takeEvent("message.updated")).message.text, "Working.");
       yield* read(turn.nativeId);
       const event = yield* harness.takeEvent("steer.updated");
       assert.deepStrictEqual(
-        [event.messageId, event.status, event.unconfirmed],
-        ["steer-1", "completed", undefined],
+        [event.messageId, event.status, event.unconfirmed, event.atPromptStart],
+        ["steer-1", "completed", undefined, true],
       );
       yield* fake.emit("turn/completed", { turnId: turn.nativeId, terminal: "completed" });
       assert.strictEqual((yield* harness.takeEvent("turn.terminal")).status, "completed");
@@ -2087,6 +2190,7 @@ describe("MuseAdapterV2", () => {
         assert.deepStrictEqual(yield* Fiber.join(stopping), requested);
         const receipt = yield* harness.takeEvent("steer.updated");
         assert.deepStrictEqual([receipt.status, receipt.unconfirmed], ["completed", true]);
+        assert.isNotTrue(receipt.atPromptStart);
         assert.strictEqual((yield* harness.takeEvent("turn.terminal")).status, "interrupted");
         if (fate === "has not started") {
           // A delayed start after Stop returns must still be caught.

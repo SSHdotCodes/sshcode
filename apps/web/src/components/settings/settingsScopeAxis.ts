@@ -1,3 +1,5 @@
+import { buildFileLinkParentSuffixByPath } from "@t3tools/shared/fileLinks";
+import type { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import type { EnvironmentPresentation } from "../../state/environments";
 import type { ResolvedSettingsScope, SettingsScopeSearch } from "./settingsScope";
 
@@ -14,6 +16,57 @@ export function settingsScopeEnvironmentLabel(
   return duplicate
     ? `${environment.label} · ${environment.displayUrl ?? environment.environmentId}`
     : environment.label;
+}
+
+/** Keep unique project names short. Two checkouts can share both a name and a folder name. */
+export function settingsProjectLabels<
+  T extends {
+    readonly id: string;
+    readonly title: string;
+    readonly projectKey?: string;
+    readonly displayName?: string;
+    readonly workspaceRoot: string;
+    readonly environmentId: ScopeEnvironment["environmentId"];
+  },
+>(
+  projects: readonly T[],
+  environments: readonly ScopeEnvironment[],
+  privateLabel: ReturnType<typeof usePrivacyLabel>,
+) {
+  const pathOf = (project: T) => project.workspaceRoot.replaceAll("\\", "/").replace(/\/$/, "");
+  const byName = new Map<string, T[]>();
+  for (const project of projects) {
+    const name = project.displayName ?? project.title;
+    const matches = byName.get(name);
+    if (matches) matches.push(project);
+    else byName.set(name, [project]);
+  }
+  const labels = new Map<T, string>();
+  for (const [name, matches] of byName) {
+    const parents =
+      matches.length > 1 ? buildFileLinkParentSuffixByPath(matches.map(pathOf)) : null;
+    for (const project of matches) {
+      let label = name;
+      if (parents) {
+        const path = pathOf(project);
+        const folder = path.split("/").at(-1) || "/";
+        const parent = parents.get(path);
+        label += " · " + (parent ? parent + "/" + folder : folder);
+        if (matches.some((other) => other !== project && pathOf(other) === path)) {
+          const computer = environments.find(
+            (entry) => entry.environmentId === project.environmentId,
+          );
+          label +=
+            " · " +
+            (computer
+              ? settingsScopeEnvironmentLabel(computer, environments)
+              : project.environmentId);
+        }
+      }
+      labels.set(project, privateLabel("Project", project.projectKey ?? project.id, label));
+    }
+  }
+  return labels;
 }
 
 /**

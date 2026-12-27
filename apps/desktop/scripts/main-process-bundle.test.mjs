@@ -1,5 +1,6 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeVM from "node:vm";
@@ -110,31 +111,36 @@ void import("./linux.ts").then(({ result }) => process.emit("ready", result));`,
   }
 });
 
+/** Builds boot.cjs and compileCache.cjs as the packaged app has them; returns their folder. */
+async function buildBoot(directory) {
+  const entries = ["src/boot.ts", "src/compileCache.ts"];
+  await NodeFSP.mkdir(NodePath.join(directory, "src"));
+  await Promise.all(
+    [...entries, "src/wholeFolderDeletes.ts"].map((file) =>
+      NodeFSP.copyFile(new URL(`../${file}`, import.meta.url), NodePath.join(directory, file)),
+    ),
+  );
+  assert.ok(Array.isArray(desktopConfig.pack));
+  for (const packConfig of desktopConfig.pack) {
+    if (!Array.isArray(packConfig.entry)) continue;
+    if (!packConfig.entry.some((entry) => entries.includes(entry))) continue;
+    await build({
+      ...packConfig,
+      config: false,
+      cwd: directory,
+      tsconfig: false,
+      sourcemap: false,
+      onSuccess: undefined,
+      logLevel: "silent",
+    });
+  }
+  return NodePath.join(directory, "dist-electron");
+}
+
 it("loads the emitted packaged boot entry and backend cache preload", async () => {
   const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-desktop-boot-"));
   try {
-    const entries = ["src/boot.ts", "src/compileCache.ts"];
-    await NodeFSP.mkdir(NodePath.join(directory, "src"));
-    await Promise.all(
-      entries.map((entry) =>
-        NodeFSP.copyFile(new URL(`../${entry}`, import.meta.url), NodePath.join(directory, entry)),
-      ),
-    );
-    assert.ok(Array.isArray(desktopConfig.pack));
-    for (const packConfig of desktopConfig.pack) {
-      if (!Array.isArray(packConfig.entry)) continue;
-      if (!packConfig.entry.some((entry) => entries.includes(entry))) continue;
-      await build({
-        ...packConfig,
-        config: false,
-        cwd: directory,
-        tsconfig: false,
-        sourcemap: false,
-        onSuccess: undefined,
-        logLevel: "silent",
-      });
-    }
-    const outputDirectory = NodePath.join(directory, "dist-electron");
+    const outputDirectory = await buildBoot(directory);
     const fixture = `console.log(require('node:module').getCompileCacheDir() ? 'cached' : 'uncached');`;
     await NodeFSP.writeFile(NodePath.join(outputDirectory, "main.cjs"), fixture);
     await NodeFSP.writeFile(
@@ -165,6 +171,74 @@ it("loads the emitted packaged boot entry and backend cache preload", async () =
         });
         assert.equal(child.status, 0, child.stderr);
         assert.equal(child.stdout.trim(), disabled ? "uncached" : "cached");
+      }
+    }
+  } finally {
+    await NodeFSP.rm(directory, { recursive: true, force: true });
+  }
+});
+
+/** The smallest archive Electron accepts: a header naming one file, then that file. */
+function asarArchive() {
+  const header = Buffer.from(JSON.stringify({ files: { "a.txt": { size: 1, offset: "0" } } }));
+  const padded = Buffer.concat([header, Buffer.alloc((4 - (header.length % 4)) % 4)]);
+  const sizes = Buffer.alloc(16);
+  [4, padded.length + 8, padded.length + 4, header.length].forEach((size, index) =>
+    sizes.writeUInt32LE(size, index * 4),
+  );
+  return Buffer.concat([sizes, padded, Buffer.from("x")]);
+}
+
+it("deletes a folder that holds an Electron app, in the app and in its server", async () => {
+  const electron = NodeModule.createRequire(import.meta.url)("electron");
+  const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-desktop-rm-"));
+  try {
+    const outputDirectory = await buildBoot(directory);
+    const archive = NodePath.join(directory, "app.asar");
+    await NodeFSP.writeFile(archive, asarArchive());
+    const deletes = {
+      callback: `await new Promise((done) => fs.rm(folder, options, (error) => done(error)))`,
+      promise: `await fsp.rm(folder, options)`,
+    };
+    const script = (kind, imports) => `${imports}
+(async () => {
+  const folder = process.argv.at(-1);
+  const options = { recursive: true, force: true };
+  console.log("archive", fs.readFileSync(process.env.ARCHIVE + "/a.txt", "utf8"));
+  const error = await (async () => { return ${deletes[kind]}; })().catch((cause) => cause);
+  console.log(error ? error.code : "deleted", fs.existsSync(folder));
+})();
+`;
+    for (const kind of Object.keys(deletes)) {
+      await NodeFSP.writeFile(
+        NodePath.join(outputDirectory, "main.cjs"),
+        script(kind, `const fs = require("node:fs"); const fsp = require("node:fs/promises");`),
+      );
+      await NodeFSP.writeFile(
+        NodePath.join(outputDirectory, "backend.mjs"),
+        script(kind, `import * as fs from "node:fs"; import * as fsp from "node:fs/promises";`),
+      );
+      for (const args of [
+        [NodePath.join(outputDirectory, "boot.cjs")],
+        [
+          "--require",
+          NodePath.join(outputDirectory, "compileCache.cjs"),
+          NodePath.join(outputDirectory, "backend.mjs"),
+        ],
+      ]) {
+        const resources = NodePath.join(directory, "project", "Some.app", "Resources");
+        await NodeFSP.mkdir(resources, { recursive: true });
+        await NodeFSP.copyFile(archive, NodePath.join(resources, "app.asar"));
+        const child = NodeChildProcess.spawnSync(
+          electron,
+          [...args, NodePath.join(directory, "project")],
+          {
+            encoding: "utf8",
+            env: { ...process.env, ARCHIVE: archive, ELECTRON_RUN_AS_NODE: "1", TMPDIR: directory },
+          },
+        );
+        assert.equal(child.status, 0, child.stderr);
+        assert.equal(child.stdout.trim(), "archive x\ndeleted false", `${kind} ${args[0]}`);
       }
     }
   } finally {

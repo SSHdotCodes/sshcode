@@ -1,67 +1,41 @@
-# Updating SSHCode
+# Update SSHCode
 
-The app you use and the server running your agents can be on different machines.
-When a server is behind your web or desktop app, an update notice appears in the
-conversation and **Settings → Connections**. Update the machine named in that
-notice.
+Check **Settings → General → About** for the app version. **Settings → Connections**
+shows the version on each connected computer. If you see an update notice,
+check which computer it names.
 
-## Update everything at once
-
-The update button at the bottom of the sidebar updates every connected machine
-in one step. It updates outdated providers, then servers that are behind, then
-the desktop app you are using. Servers move to the
-version your desktop app is installing, or to your web app's version. A
-background service stays on its current release channel. A remote desktop app
-installs the latest release from its own channel. Hover the button to see what
-it will update.
-
-While it runs, the button widens to show progress. It names a machine that is
-taking longer than usual, and offers **Try again** for a server that failed. Click
-it to see every machine. The desktop app restarts once each server has started
-its own restart, after a short countdown. Choose **Later** to keep working and
-restart from the update button when you are ready. A server still restarting
-finishes on its own, and the button keeps showing it after the desktop app
-restarts.
-
-Servers that download their update appear only once that version's server
-downloads are on its GitHub release. Remote desktop apps do not wait for them.
-Updating a server that downloads its update is not available yet: SSHCode's releases don't include the server download this needs, so run the server from a source checkout instead. The confirmation lists each machine it skips
-and why, such as a machine that is offline or needs a manual update. Use the
-notice or **Settings → Connections** for those.
-
-If a desktop app restarts on its old version, SSHCode tells you the update did
-not apply. It does not install that version again on its own, even when another
-device asks. Use the update button on that machine to try again.
-
-The confirmation counts the running threads that the restarts will interrupt,
-and how many can resume afterwards. See **Continue chats after restarts**
-below.
+- **Mac app.** Check the [SSHCode releases](https://github.com/SSHdotCodes/sshcode/releases).
+  If your app offers an update, let working chats finish before restarting.
+  To update by hand, quit the app and replace it in Applications.
+- **Server built from source.** Stop the server, [rebuild](./install.md#server-only)
+  from the matching release and start it with the same options, including
+  any `--base-dir` and network settings.
+- **Browser.** Reload after the server restarts.
 
 ## Before you update
 
 Server updates restart the connection and can interrupt active agents and
-terminal commands. Saved threads, settings, and project files remain.
+terminal commands. Saved chats, settings, and project files remain.
 
 **Settings → General → Continue chats after restarts** is on by default.
-It resumes supported active threads after an update, crash, or machine
-restart. Changes are saved to connected environments that support this setting;
-update older servers first. If a supported environment was offline or has a
-different value, use **Apply to all** in Settings after it connects.
-SSHCode must start again on that machine;
-the setting does not enable automatic startup. Terminal commands may still be
-interrupted, and threads without saved provider resume state need a new message.
-A thread that finished its turn to wait on a monitor, subagent, or background task
+At the top of General, choose the computers to change. All selected computers
+must support the setting. Check the switch again when an offline computer reconnects.
+
+SSHCode must start again on that computer to resume active chats. The setting
+doesn't turn on automatic startup. Chats without saved session state need a
+message to continue.
+
+A chat that finished its turn to wait on a monitor, subagent, or background task
 is woken and told that this work stopped. A background shell, such as a dev server,
-does not wake it; the thread learns about it with your next message.
-A thread is not resumed while it waits for your approval, answer, or secret, or
-while it is archived, snoozed, or settled. To prevent a crash loop, T3 Code pauses a
-thread if three automatic resumes in a row each end within ten minutes. A longer run
-resets that count. After 20 automatic resumes, the thread pauses regardless of how
+does not wake it. The chat learns about it with your next message.
+A chat is not resumed while it waits for your approval, answer, or secret, or
+while it is archived, snoozed, or settled. To prevent a crash loop, SSHCode pauses a
+chat if three automatic resumes in a row each end within ten minutes. A longer run
+resets that count. After 20 automatic resumes, the chat pauses regardless of how
 long each run lasted. Choose **Continue** in **Needs you** to resume it.
 
-Updates from the previous orchestration system preserve conversation transcripts but cannot carry
-every kind of runtime history forward. Read [Threads from older SSHCode versions](./thread-migration.md)
-before continuing an important older thread.
+Before a major update, consider [keeping a recovery copy](./thread-migration.md#keeping-a-recovery-copy).
+Migrated chats retain messages but can lose checkpoints, diffs and tool history.
 
 ## When versions don't match
 
@@ -76,72 +50,42 @@ Update the side the notice names, then reconnect.
 
 ## Update a connected server
 
-The offered action depends on how the server runs:
+When **Update server** is available, keep the client open until the server
+reconnects or reports a failure. On a desktop host this can close and restart
+the app. If the server comes back on its old version, check for a failed update
+on that computer before retrying.
 
-| Action                     | What to do                                                                                                                                                                                      |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Update server**          | Keep the client open while it installs and reconnects. Supported background services update remotely. For a desktop-hosted server, this also closes and relaunches the desktop app on the host. |
-| **Update the desktop app** | Update the desktop app on the machine running the server, then reopen it if needed.                                                                                                             |
-| **Copy update command**    | Run the command in the SSHCode source checkout on the named host. It checks out that release and rebuilds; then restart the server with your usual options.                                     |
+The sidebar update button can cover several computers. Review the list for
+skipped computers and chats that a restart will interrupt. Update any skipped
+computer separately.
 
-`sshcode update` is not available yet: SSHCode's releases don't include the server download this needs, so run the server from a source checkout instead.
+## Update a source checkout
 
-On the host, run:
+SSHCode releases do not yet include a standalone server download for `sshcode update`.
+Wait for running chats to finish and stop the server with **Ctrl+C**. From a
+checkout that tracks the latest code, run these commands in order.
 
 ```sh
-sshcode update <client-version>
+git pull --ff-only
+vp i
+vp run --filter ./apps/server build
+node apps/server/dist/bin.mjs serve
 ```
 
-Replace `<client-version>` with the version shown in the notice. The command
-asks before restarting the background service; if you decline, run
-`sshcode service restart` when you are ready. For a server you started by hand,
-stop it and start it again afterwards with your usual options such as `--host`
-or `--tailscale-serve`.
-
-If the server runs from a source checkout, update it there instead: check out the
-release tag (`git fetch --tags && git checkout v<client-version>`), run
-`vp i && vp run build:desktop`, then restart the server.
-
-## If an update fails
-
-Keep the client open until it reconnects or reports a failure. A failed service
-update can roll back to the previous version. If the update still fails:
-
-1. Retry the offered action once.
-2. Check that you updated the server's machine, not only the device you are using.
-3. For a command-line server, stop it and relaunch the exact version shown in the notice.
-
-Only one server can use a SSHCode home directory at a time. If startup reports that
-another server owns it, stop that server before retrying, or use a separate home
-directory and pair with the running server.
+If you need the exact version in an update notice, use **Copy update command**
+in place of the first three commands. It selects a release tag, so use another
+tag to update that checkout next time. Restart with the same options as before,
+including any `--base-dir`, `--port` or `--host`. Your chats and settings stay
+in the server’s data folder.
 
 ## Update providers
 
-**Settings → Providers** shows provider updates for the selected environment.
+**Settings → Providers** shows provider updates for the selected computer.
 Hover over **Update all** to see which connected environments and providers
 it covers. Providers that only offer a manual update command are excluded.
 
-On paired computers enrolled in automatic harness updates, each computer checks
-at startup and about every 30 minutes. It updates one managed harness at a time.
-Running sessions keep their current version. New sessions use the checked
-release. Pinned and separate installations stay on their own paths.
-
-If a version or startup check fails, SSHCode keeps or restores the previous
-release and reports the failure. **Undo** in Providers restores the last
-version on that computer and skips that release on future automatic checks.
-
-The model picker refreshes after an update and about every 30 minutes.
-The harness can offer a model before its published details arrive.
-
-## Compare computers
-
-In **Settings → General → Compare computers**, hover over **Mac only** to see
-which Mac app or framework a tool needs. A missing portable skill counts as a
-difference. Each computer uses its own native runtime.
-
-For paired accounts, the last model you chose in a new chat or model switch
-becomes the default on both computers. The Mac supplies the other shared
-preferences and instructions. A paired remote host keeps its own machine instructions.
+For one provider, choose **Update now** on its card. If the installer fails,
+open its output there. Use **Refresh provider status** after a manual install.
 
 ## Mobile updates
 
@@ -153,14 +97,12 @@ the machine instead.
 
 The same page lets you refresh provider status and update supported providers.
 These controls require a connected environment and permission to operate it.
-Provider update checks and restart continuation preferences are in
-**Settings → Maintenance**. If provider update checks are disabled, enable them
+On mobile, **Settings → Maintenance** controls provider update checks and
+whether chats continue after restarts. If provider update checks are disabled, enable them
 there before refreshing to find newer versions. The same setting controls whether
 SSHCode downloads model catalog updates, so with it off new models may not appear
 until you enable it and refresh provider status.
 
-Install App Store or Google Play releases as usual. The mobile app can also
-download updates in the background and apply them when you next leave the app.
-It saves drafts and queued messages before restarting. If you keep the app open
-for a long time, it may ask to install immediately; choosing **Later** leaves the
-update queued for the next suitable moment.
+For a mobile app built from source, install a matching build. If the build
+supports background updates, choosing **Later** leaves a downloaded update
+queued until the app can restart.

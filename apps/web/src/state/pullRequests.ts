@@ -18,7 +18,9 @@ import type {
   ThreadPullRequestLink,
 } from "@t3tools/contracts";
 import {
+  legacyThreadPullRequestKey,
   threadPullRequestKeyOf,
+  threadPullRequestKeysEqual,
   visibleThreadPullRequests,
 } from "@t3tools/shared/threadPullRequests";
 import * as Option from "effect/Option";
@@ -29,6 +31,7 @@ import { useCallback, useLayoutEffect, useMemo } from "react";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { usePrivacyMode } from "../hooks/usePrivacyMode";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import type { SidebarThreadSummary } from "../types";
 import {
   mergePullRequestLists,
   type EnvironmentPullRequestStat,
@@ -214,6 +217,33 @@ const savedPullRequestSummaryAtom = Atom.family((key: string) =>
     Atom.setIdleTTL(5 * 60_000),
   ),
 );
+
+/** The palette can reuse list and sidebar observations without starting a summary request per chat. */
+export function useCachedBranchPullRequests(threads: readonly SidebarThreadSummary[] | null) {
+  const summaries = useMemo(
+    () =>
+      Atom.make((get) => {
+        const result = new Map<SidebarThreadSummary, PullRequestSummary>();
+        if (!threads) return result;
+        for (const thread of threads) {
+          const { branchPullRequest: branch, environmentId } = thread;
+          if (!branch) continue;
+          const key = legacyThreadPullRequestKey(branch);
+          // A link owns its own snapshot, including a dismissed member of a stack.
+          if (thread.pullRequests.some((link) => threadPullRequestKeysEqual(link, key))) continue;
+          const observed = get(
+            observedPullRequestSummaryAtom(pullRequestSummaryKey(environmentId, branch)),
+          );
+          const saved = get(savedPullRequestSummaryAtom(savedPullRequestKey(environmentId, key)));
+          const summary = newestPullRequestSummary(observed?.summary ?? null, saved);
+          if (summary) result.set(thread, summary);
+        }
+        return result;
+      }),
+    [threads],
+  );
+  return useAtomValue(summaries);
+}
 
 export function useSharedPullRequestSummary(
   environmentId: EnvironmentId | null,

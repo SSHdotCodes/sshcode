@@ -92,7 +92,7 @@ import {
   makeSubagentChildThread,
   subagentThreadTitle,
 } from "@t3tools/provider-core/server/subagentProjection";
-import { openCodeToolTurnItem } from "./toolItems.ts";
+import { openCodeToolOutput, openCodeToolTurnItem } from "./toolItems.ts";
 
 export { openCodeToolProjectionKind } from "./toolItems.ts";
 
@@ -480,6 +480,7 @@ const openCodeTokenEstimate = (text: string) => Math.round(text.length / 4);
 const OPENCODE_BACKGROUND_COMPACTION_TIMEOUT = "20 minutes";
 
 interface ActiveOpenCodeTurn {
+  readonly manualCompaction?: boolean;
   contextOverflow: OrchestrationV2ProviderFailure | null;
   /** The API retry OpenCode is on, until the model answers or the turn ends. */
   retry: {
@@ -1720,10 +1721,10 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           state: OpenCodeThreadState,
           turn: ActiveOpenCodeTurn,
           part: Extract<OpenCodePart, { type: "text" | "reasoning" }>,
-          forceCompleted = false,
+          end?: "completed" | "cancelled",
         ) {
           if (part.type === "text" && (part.ignored === true || part.synthetic === true)) return;
-          if (part.text.length === 0) return;
+          if (part.text.length === 0 && end !== "cancelled") return;
           // Some models send a "\n\n" text part before tool calls; publishing it leaves an empty message.
           if (
             part.type === "text" &&
@@ -1732,7 +1733,8 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           )
             return;
           const emittedAt = yield* DateTime.now;
-          const isCompleted = forceCompleted || part.time?.end !== undefined;
+          const status = end ?? (part.time?.end !== undefined ? "completed" : "running");
+          const isCompleted = status !== "running";
           const startedAt = dateTimeFromEpoch(part.time?.start, emittedAt);
           const completedAt = isCompleted ? dateTimeFromEpoch(part.time?.end, emittedAt) : null;
           const nativeItemRef = providerRef(part.id);
@@ -1755,7 +1757,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               parentNodeId: turn.rootNodeId,
               rootNodeId: turn.rootNodeId,
               kind: part.type === "text" ? "assistant_message" : "reasoning",
-              status: isCompleted ? "completed" : "running",
+              status,
               countsForRun: false,
               providerThreadId: state.providerThread.id,
               providerTurnId: turn.providerTurnId,
@@ -1803,7 +1805,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 nativeItemRef,
                 parentItemId: null,
                 ordinal,
-                status: isCompleted ? "completed" : "running",
+                status,
                 title: null,
                 startedAt,
                 completedAt,
@@ -1829,7 +1831,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               nativeItemRef,
               parentItemId: null,
               ordinal,
-              status: isCompleted ? "completed" : "running",
+              status,
               title: null,
               startedAt,
               completedAt,
@@ -2242,6 +2244,11 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   toolName: part.tool.slice(serverName.replace(/[^a-zA-Z0-9_-]/g, "_").length + 1),
                   title: toolTitle(part) === part.tool ? undefined : toolTitle(part),
                 });
+          const files =
+            part.state.status === "completed"
+              ? part.state.attachments?.map(({ url, mime }) => ({ uri: url, mime }))
+              : undefined;
+          const shown = openCodeToolOutput(output, files);
           const turnItem: OrchestrationV2TurnItem = matchingServers?.length
             ? {
                 ...base,
@@ -2249,12 +2256,13 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 ...presentation,
                 toolName: part.tool,
                 input,
-                ...(output === undefined ? {} : { output }),
+                ...(shown === undefined ? {} : { output: shown }),
               }
             : openCodeToolTurnItem(base, {
                 name: part.tool,
                 input,
                 output,
+                files,
                 completedMetadata:
                   part.state.status === "completed" ? part.state.metadata : undefined,
               });
@@ -2720,10 +2728,12 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             lastError = turn.contextOverflow.message;
           }
           turn.finalized = true;
+          if (turn.manualCompaction && status === "interrupted")
+            yield* emitCompactionItem(state, turn, "interrupted");
           const completedAt = yield* DateTime.now;
           for (const part of turn.parts.values()) {
             if (part.type === "text" || part.type === "reasoning") {
-              yield* emitTextPart(state, turn, part, true);
+              yield* emitTextPart(state, turn, part, "completed");
             }
           }
           // OpenCode marks the tools it stopped only after it reported the end, too late for the turn.
@@ -3080,6 +3090,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
         const emitCompactionItem = Effect.fn("OpenCodeAdapterV2.emitCompactionItem")(function* (
           state: OpenCodeThreadState,
           turn: ActiveOpenCodeTurn,
+          status: "completed" | "interrupted" = "completed",
         ) {
           const nativeItemId = `${turn.providerTurnId}:compaction`;
           if (turn.itemOrdinals.has(nativeItemId)) return;
@@ -3102,8 +3113,8 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               ordinal: itemOrdinal(turn, nativeItemId),
               type: "compaction",
               driver: OPENCODE_PROVIDER,
-              status: "completed",
-              title: "Context compacted",
+              status,
+              title: status === "completed" ? "Context compacted" : "Context compaction stopped",
               startedAt: turn.startedAt,
               completedAt: now,
               updatedAt: now,
@@ -3203,6 +3214,22 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           }
         });
 
+        // Forget withdrawn blocks before any late delta, message end or turn end can restore them.
+        const removeTextPart = Effect.fnUntraced(function* (
+          state: OpenCodeThreadState,
+          turn: ActiveOpenCodeTurn,
+          messageId: string,
+          partId: string,
+        ) {
+          const part = turn.parts.get(partId);
+          if (part?.messageID !== messageId || (part.type !== "text" && part.type !== "reasoning"))
+            return;
+          turn.parts.delete(partId);
+          turn.partIdsByMessage.get(messageId)?.delete(partId);
+          if (turn.itemOrdinals.has(partId))
+            yield* emitTextPart(state, turn, { ...part, text: "" }, "cancelled");
+        });
+
         const handlePartUpdated = Effect.fnUntraced(function* (
           event: Extract<OpenCodeEvent, { type: "message.part.updated" }>,
         ) {
@@ -3214,6 +3241,12 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             if (!turn.isRoot) yield* projectChildUserPart(state, turn, part);
             return;
           }
+          if (
+            (part.type === "text" || part.type === "reasoning") &&
+            part.text === "" &&
+            part.time?.end !== undefined
+          )
+            return yield* removeTextPart(state, turn, part.messageID, part.id);
           if (part.type === "step-finish") {
             const usage = turn.usage;
             const ownership = usage.assistantOwnershipByMessageId.get(part.messageID);
@@ -3295,7 +3328,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           for (const partId of turn.partIdsByMessage.get(message.id) ?? []) {
             const part = turn.parts.get(partId);
             if (part?.type === "text" || part?.type === "reasoning") {
-              yield* emitTextPart(state, turn, part, true);
+              yield* emitTextPart(state, turn, part, "completed");
             }
           }
         });
@@ -3305,6 +3338,8 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           // a switch before any logging or processing can yield to the writer.
           if (
             event.type === "message.updated" ||
+            event.type === "message.removed" ||
+            event.type === "message.part.removed" ||
             event.type === "message.part.updated" ||
             event.type === "message.part.delta" ||
             event.type === "session.compacted"
@@ -3338,6 +3373,19 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 state.activeTurn.contextOverflow = null;
                 yield* emitCompactionItem(state, state.activeTurn);
               }
+              return;
+            }
+            case "message.removed":
+            case "message.part.removed": {
+              const { sessionID, messageID } = event.properties;
+              const state = threads.get(sessionID);
+              const turn = state?.activeTurn;
+              if (!state || !turn || turn.finalized) return;
+              const ids =
+                event.type === "message.part.removed"
+                  ? [event.properties.partID]
+                  : (turn.partIdsByMessage.get(messageID) ?? []);
+              for (const id of ids) yield* removeTextPart(state, turn, messageID, id);
               return;
             }
             case "message.part.updated": {
@@ -3567,8 +3615,26 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               turn.usage.promptMessageIds.has(info.id),
             );
             const missed = first < 0 ? [] : messages.slice(first);
+            if (first >= 0) {
+              // If an entire assistant message was removed during the disconnect, it is absent
+              // from `missed`; withdraw its streamed parts before replaying the surviving ones.
+              const presentAssistantIds = new Set(
+                missed.flatMap(({ info }) => (info.role === "assistant" ? [info.id] : [])),
+              );
+              for (const [messageId, partIds] of turn.partIdsByMessage) {
+                if (presentAssistantIds.has(messageId)) continue;
+                for (const id of partIds) yield* removeTextPart(state, turn, messageId, id);
+              }
+            }
             for (const { info, parts } of missed) {
               if (info.role === "assistant") {
+                // A finished message is authoritative even if a removal fell in the gap.
+                if (info.time.completed !== undefined) {
+                  const kept = new Set(parts.map((part) => part.id));
+                  for (const id of turn.partIdsByMessage.get(info.id) ?? []) {
+                    if (!kept.has(id)) yield* removeTextPart(state, turn, info.id, id);
+                  }
+                }
                 for (const part of parts) {
                   // Text still being written goes on with the events after this one.
                   if (
@@ -4867,6 +4933,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 providerTurn,
                 nextItemOrdinal: turnInput.providerTurnOrdinal * 100 + 1,
                 nativeUserMessageId: null,
+                manualCompaction: isCompaction,
                 unsentRootPrompt: !isCompaction,
                 admissionMessageId,
                 interrupted: false,
@@ -4900,6 +4967,8 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               });
               yield* updateProviderSession("running", null);
               if (isCompaction) {
+                // OpenCode replies only after summarizing. Stop shares the start's effect
+                // lane, so let the session own the request once the turn is visible.
                 yield* sdkCall(
                   "session.summarize",
                   { sessionID: sessionId, ...parsedModel, auto: false },
@@ -4922,12 +4991,15 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   ),
                   // OpenCode answers once it has compacted. Until then its events own the turn.
                   Effect.catchIf(isOpenCodeRequestTimeout, () => Effect.void),
-                  Effect.tapError((cause) =>
-                    finalizeTurn(state, turn, turn.interrupted ? "interrupted" : "failed", {
-                      failure: makeProviderFailure({ cause, class: "provider_error" }),
-                    }),
+                  Effect.catch((cause) =>
+                    turn.interrupted
+                      ? finalizeTurn(state, turn, "interrupted")
+                      : finalizeTurn(state, turn, "failed", {
+                          failure: makeProviderFailure({ cause, class: "provider_error" }),
+                        }),
                   ),
                   Effect.ensuring(Deferred.succeed(admissionSettled, undefined)),
+                  Effect.forkIn(scope, { startImmediately: true }),
                 );
                 return;
               }
@@ -4992,7 +5064,8 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 turn === undefined ||
                 turn === null ||
                 turn.providerTurnId !== steerInput.providerTurnId ||
-                turn.interrupted
+                turn.interrupted ||
+                turn.manualCompaction
               ) {
                 return yield* new ProviderAdapter.ProviderAdapterSteerRunUnsupportedError({
                   driver: OPENCODE_PROVIDER,
@@ -5118,7 +5191,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               for (const controller of commandControllers.get(sessionId) ?? []) controller.abort();
               const admissionWasPending = turn.admissionPending;
               cancelOpenCodePromptAdmission(turn, state!.nextAdmissionGeneration++);
-              turn.admissionAbortController?.abort();
+              if (!turn.manualCompaction) turn.admissionAbortController?.abort();
               if (admissionWasPending) {
                 // Settle the cancelled request before sending the session abort.
                 // A timed-out local request must not prevent the definitive
@@ -5145,6 +5218,12 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                       }),
                 ),
               );
+              // A stopped summary need not send an idle event, and the original
+              // HTTP request may have already timed out.
+              if (turn.manualCompaction) {
+                yield* finalizeTurn(state!, turn, "interrupted");
+                turn.admissionAbortController?.abort();
+              }
               // Root abort does not stop child sessions. Report incomplete cleanup
               // even if the root has already emitted its terminal event.
               yield* abortDescendants(sessionId);

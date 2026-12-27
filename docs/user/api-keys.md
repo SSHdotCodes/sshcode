@@ -1,10 +1,14 @@
 # API keys
 
-Open **Settings → Providers → API keys** on Mac or **Settings → Provider accounts → API keys** on your phone. Connect directly as the owner. Choose **Add API key**, enter the public name your tool uses and paste the value into the private field. A key added here is available to all private chats and defaults to **Never**.
+In the Mac app, open **Settings → Providers → API keys**. On a phone, open
+**Settings → Provider accounts → API keys**. Connect directly to the computer
+that will use the key. A web browser can't manage saved keys.
 
-Keys are stored in the server host's credential vault (Keychain on macOS), including when you enter one from your iPhone. All sessions means all chats on that server. A chat key does not carry over to a fork or a delegated child thread. Metadata is kept separately from settings and the conversation. Expired keys are checked on access and deleted by a periodic sweep while the server is running; startup also sweeps keys that expired while it was stopped.
+Choose **Add API key**, enter the name your tool expects, paste the value into
+the private field and choose **Save key**. This makes the key available to all
+private chats on that computer. Its expiry defaults to **Never**.
 
-To rotate a key, open its row and choose **Replace key**. The replacement keeps its expiry and approved tools. Use the same row to change an expiry, disconnect a tool or delete the key.
+To rotate a key, open its row and choose **Replace key**. The replacement keeps its expiry, location policy and approved tools. Use the same row to change an expiry, disconnect a tool or delete the key.
 
 An agent can also request a private key card. Choose **This chat only** for a local key, or **All chats** for the shared one. When the card names a provider, such as OpenRouter, SSHCode sends the key only to that provider, and agents can use it right away under the name they asked for. Check that the provider matches the key you paste. The conversation shows a short receipt when you save. You can decline the card and keep working.
 
@@ -18,13 +22,15 @@ An agent that asks for the same secret twice in one chat gets your first answer.
 
 ## Default keys for projects
 
+In **API keys**, find **Default keys** and select **Choose** beside a provider.
+
 Your chosen providers appear first. Open **More providers** to choose one you haven’t set up, or use **Add provider** for a service outside the list. A matching key name alone never selects a default. Your agents run on your subscriptions. Set a default when you want an agent working on an app or script to use a particular API account for that project’s requests.
 
-Pick a saved all-chat key or paste a new one. Set the expiry in the same step. Changing a saved key’s expiry changes it everywhere you use that key. **1 year** means 365 days. Settings warns you during the last week. A key’s expiry in SSHCode controls when SSHCode deletes its copy. The provider can expire or revoke a key sooner.
+Pick a saved all-chat key or paste a new one. Set the expiry in the same step. Changing a saved key’s expiry changes it everywhere you use that key. **1 year** means 365 days. Settings and the daily report warn you during the last week. A key’s expiry in SSHCode controls when SSHCode deletes its copy. The provider can expire or revoke a key sooner.
 
 For **Modal**, select two saved keys or paste the token ID and secret together. Set the expiry once for both fields. When saved keys have different dates, SSHCode shows the earlier one and leaves both dates alone until you change the expiry. A project can use the pair only when both parts are present and current. A single Modal approval covers `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` together.
 
-An agent can request the standard name, such as `OPENAI_API_KEY`, without asking you for the value again. A key granted just to that chat takes precedence. Use **Add account** for a second account that agents can request by its saved name. SSHCode never promotes it automatically. **Clear default** keeps the saved key under **Other keys**.
+An agent can request the standard name, such as `OPENAI_API_KEY`, without asking you for the value again. A key granted just to that chat takes precedence. Use the plus button beside a provider for a second account that agents can request by its saved name. SSHCode never promotes it automatically. **Clear default** keeps the saved key under **Other keys**.
 
 Check the destination before saving. SSHCode does not add instructions to keys. Give the agent any project-specific directions in your chat. For a custom provider, enter its trusted HTTPS origin.
 
@@ -32,31 +38,37 @@ Check the destination before saving. SSHCode does not add instructions to keys. 
 
 For direct requests, SSHCode includes the project name in OpenRouter’s title or a shortened name in OpenAI’s request ID. It uses an application website or billing project ID only when your client supplies one. Choose a project name you are comfortable sharing with these providers.
 
+## Keys for one chat
+
+A chat-only key stays on its computer and belongs to that chat. Forks and
+delegated agents don't inherit it.
+
 ## Approve commands in a chat
 
-Ask the agent to prepare the defaults it needs together. In **Allow key access?**, review the providers and where each key will go. **This chat** is selected initially. The approval covers any command in that private chat and its subagents on this computer, including after restarts, compaction and continuations. A fork starts a separate chat.
+Ask the agent to prepare the defaults it needs together. In **Allow key access?**, review the providers and where each key will go. **This chat** is selected initially. The approval covers commands in that chat and its subagents, including after
+restarts and compaction. A fork starts a separate chat.
 
 In a Git checkout you can instead choose **All chats in this repo**. Check the roots shown on the card. This includes registered worktrees. An unrelated clone or folder with a similar name does not qualify. A non-default key needs approval for one command.
 
-Open **Settings → API keys → Key approvals** to review the scope, providers and date. **Revoke** stops future use and closes active SSHCode command connections. To invalidate a previously delivered copy, revoke the credential with its provider too.
+Open **Settings → Providers → API keys** and find **Key approvals** to review the scope, providers and date. **Revoke** stops future use and closes active SSHCode command connections. To invalidate a previously delivered copy, revoke the credential with its provider too.
 
 ## Agent use
 
-Agents use `list_api_keys` to find keys, `request_api_key` for a missing key and `prepare_api_key` to run a command. The agent starts the returned launcher within 60 seconds, once per command. The launcher sets SDK base addresses and temporary placeholders for the selected providers. Clients can make multiple requests during that command. Only the local computer accepts the placeholders. The listener adds the key for the approved destination and refuses redirects, relayed requests and linked chats.
+Agents use `list_api_keys` to find keys, `request_api_key` for a missing key and `prepare_api_key` to run a command. The agent starts the returned launcher within 60 seconds, once per command. The launcher sets SDK base addresses and temporary placeholders for the selected providers. Clients can make multiple requests during that command. Only the local computer accepts the placeholders. The listener adds the key for the approved destination and refuses redirects and relayed requests.
 
 The OpenAI and Anthropic clients use their normal base URL variables. Gemini uses the API key header. For SDKs with an explicit endpoint option, use the supplied address, for example `server_url=os.environ["MISTRAL_SERVER_URL"]` in Python. `SSHCODE_API_BASE` points to the local listener.
 
 **Modal is different.** Its client requires the actual pair in the child process environment. Only approve code you trust. The launcher filters the output, but a program could copy a credential elsewhere. SSHCode records native command launches separately from HTTP requests. It cannot see the individual calls or charges inside a native client.
 
-SSHCode knows the origins for common provider key names. For a custom API or proxy, review the proposed HTTPS base in Settings before use. An approved proxy receives the actual key on requests from the selected computer. Disconnecting that route restores the default provider. The connection uses `api` for both the tool and kind, `API_KEY` for the variable, and `env` for delivery. You can choose Gemini Ultra for Google Gemini project requests. That choice leaves Auto’s separate Decision 2 setting unchanged.
+SSHCode knows the origins for common provider key names. For a custom API or proxy, review the proposed HTTPS base in Settings before use. An approved proxy receives the actual key on requests from the selected computer. Disconnecting that route restores the default provider. The connection uses `api` for both the tool and kind, `API_KEY` for the variable, and `env` for delivery. You can choose Gemini Ultra for Google Gemini project requests.
 
 For a lasting connection, ask the agent to propose a tool and a destination. In **API keys**, open the key marked **Connection requested**, check the machine, tool and destination, and choose **Connect** or **Dismiss**. The suggestion expires after a day or a server restart. Ordinary one-use commands can run in the meantime.
 
 - For commands, jobs and services, the connection fixes the absolute executable and arguments. SSHCode stores a digest of the arguments. Use absolute paths for scripts and data. Connected programs start in your home folder with a fixed search path and a clean environment. The launcher passes the key only to the approved program through its environment, standard input or a helper. **Use private file during run** is an explicit option for programs that need a file. The file is unlinked before launch and accessed through an inherited descriptor.
 - MCP servers use a private stream to a registered executable or an exact HTTPS endpoint. Use `publicOptions` for public settings such as a region, project ID or API version. Keep other public command flags in the approved arguments. SSHCode compares their digest at launch. Changing the destination or these options requires a new connection. OAuth servers retain their own sign-in.
-- For harnesses with a configurable API base, SSHCode gives the harness a local handle for the approved HTTPS service. The credential stays out of the agent shell. The handle expires with the session. Sharing or linking a chat closes its credential streams. Claude Code and Codex keep their plan sign-ins.
+- For harnesses with a configurable API base, SSHCode gives the harness a local handle for the approved HTTPS service. The credential stays out of the agent shell. The handle expires with the session. Claude Code and Codex keep their plan sign-ins.
 
-For a program that reads a config file, use `delivery=file` and the path variable the tool expects, such as `EXAMPLE_CONFIG`. A public `fileTemplate` can contain one `{{KEY}}` marker. For example, `{"token":"{{KEY}}"}` creates a private JSON config at launch. SSHCode supplies a path through that variable or in place of an entire `{{EXAMPLE_CONFIG}}` argument. The owner sees the template before connecting. SSHCode keeps the file open for the run and closes it at exit. Only approve tools you trust with the credential and their configured destinations.
+For a program that reads a config file, use `delivery=file` and the path variable the tool expects, such as `EXAMPLE_CONFIG`. A public `fileTemplate` can contain one `{{KEY}}` marker. For example, `{"token":"{{KEY}}"}` creates a private JSON config at launch. SSHCode supplies a path through that variable or in place of an entire `{{EXAMPLE_CONFIG}}` argument. You can review the template before connecting. SSHCode keeps the file open for the run and closes it at exit. Only approve tools you trust with the credential and their configured destinations.
 
 ## Connected programs
 
@@ -64,4 +76,4 @@ Only connect programs and services you trust. A program that receives a credenti
 
 ## Replace a provider key
 
-When a provider rejects a key, choose **Replace API key** on the error card. Enter the new key and choose **Save and retry** to continue on the same model. The card shows where to get the key and the provider instances affected.
+When a provider rejects a key, choose **Replace API key** on the error card. Enter the new key and choose **Save and try again** to continue on the same model. When available, **Get API key** opens the provider's site. **Also used by** lists other affected accounts. If the key saves but sending fails, choose **Try again**.

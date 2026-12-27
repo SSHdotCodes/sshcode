@@ -1,4 +1,4 @@
-import { PROVIDER_DISPLAY_NAMES, PROVIDER_WAIT_CODE } from "@t3tools/contracts";
+import { PROVIDER_DISPLAY_NAMES, PROVIDER_WAIT_CODE, TURN_STOPPED_CODE } from "@t3tools/contracts";
 import type {
   NodeId,
   OrchestrationV2ProviderFailure,
@@ -82,6 +82,8 @@ export const UNREADABLE_OUTPUT =
 
 /** Why a session was closed: its chat got another permission mode. */
 export const RUNTIME_MODE_CHANGED = "Runtime mode changed.";
+/** A person restarted or disconnected the agent. Apps send this reason with the command. */
+export const CLIENT_REQUESTED = "client-requested";
 /** Its chat goes on with another program, account or model. */
 export const SELECTION_CHANGED = "Provider or model selection changed.";
 
@@ -190,6 +192,7 @@ function causeDetails(
   readonly message: string | undefined;
   readonly statusCode?: number;
   readonly invalidSelection?: boolean;
+  readonly code?: string;
 } {
   const seen = new Set<unknown>();
   let message: string | undefined;
@@ -416,6 +419,12 @@ function causeDetails(
             return {
               message:
                 "The agent's permissions changed, so its turn was stopped. Send a message to go on.",
+              code: TURN_STOPPED_CODE,
+            };
+          if (record.cause === CLIENT_REQUESTED)
+            return {
+              message: "The agent was stopped, and its turn with it. Send a message to go on.",
+              code: TURN_STOPPED_CODE,
             };
           message =
             "The connection to the agent ended unexpectedly. Try again; if it keeps failing, check the agent in Settings › Providers.";
@@ -623,7 +632,7 @@ export function isProviderConnectionFailure(message: string, code: string | null
  * network.
  */
 const ANSWER_CUT_OFF =
-  /\bstream (?:closed|ended) (?:before|without)\b|\bidle timeout waiting for (?:SSE|websocket)\b|\bwebsocket closed by server before\b|\bstream idle timeout\b|\bUND_ERR_(?:BODY_TIMEOUT|HEADERS_TIMEOUT|SOCKET)\b|^(?:API Error: )?Request timed out\b|(?:^|upstream error: )terminated\b|\brequest timed out: (?:no response from the provider|the provider stream was idle)\b|\bsocket connection was closed unexpectedly\b|\bserver disconnected without sending a response\b|\bpeer closed connection without\b|\bnetwork connection (?:was )?lost\b|\berror decoding response body\b/iu;
+  /\bstream (?:closed|ended) (?:before|without)\b|\bidle timeout waiting for (?:SSE|websocket)\b|\bwebsocket closed by server before\b|\bstream idle timeout\b|\bUND_ERR_(?:BODY_TIMEOUT|HEADERS_TIMEOUT|SOCKET)\b|^(?:API Error: )?Request timed out\b|(?:^|upstream error: )terminated\b|\brequest timed out: (?:no response from the provider|the provider stream was idle)\b|\bsocket connection was closed unexpectedly\b|\bserver disconnected without sending a response\b|\bpeer closed connection without\b|\bnetwork connection (?:was )?lost\b|\berror decoding response body\b|\btransport error: timeout\b/iu;
 
 /** A stream can end because either the provider or this computer went offline. */
 export const isProviderAnswerCutOff = (message: string, code: string | null) =>
@@ -673,6 +682,7 @@ export function isProviderBusyMessage(message: string): boolean {
 
 /** The title of a failed provider request. */
 function providerFailureTitle(failure: OrchestrationV2ProviderFailure): string {
+  if (failure.code === TURN_STOPPED_CODE) return "Turn stopped";
   return (
     providerAccountFailureReason(failure.class, failure) ??
     (failure.class === "usage_limit"
@@ -1003,7 +1013,7 @@ export function makeProviderFailure(input: {
   const message =
     boundedText(rawMessage, MAX_PROVIDER_FAILURE_MESSAGE_LENGTH) ||
     DEFAULT_PROVIDER_FAILURE_MESSAGE;
-  const rawCode = input.code ?? stringField(input.cause, "code") ?? null;
+  const rawCode = input.code ?? details?.code ?? stringField(input.cause, "code") ?? null;
   const code =
     rawCode === null ? null : boundedText(rawCode, MAX_PROVIDER_FAILURE_CODE_LENGTH) || null;
   // Only API failures are inferred. Validation, transport and local startup
@@ -1136,7 +1146,7 @@ export function makeProviderFailureTurnItem(input: {
  */
 export const PROVIDER_RETRY_BUDGET_MS = 10 * 60 * 1000;
 
-const AWAKE_TICK_MS = 30_000;
+export const AWAKE_TICK_MS = 30_000;
 const ASLEEP_TICK_OVERRUN_MS = 15_000;
 
 /**
@@ -1155,6 +1165,22 @@ export const sleepWhileAwake = Effect.fn("ProviderFailure.sleepWhileAwake")(func
     if ((yield* Clock.currentTimeMillis) - before <= tick + ASLEEP_TICK_OVERRUN_MS) awake += tick;
   }
 });
+
+/**
+ * Counts the milliseconds the host was awake since `start`, for a deadline that new events move.
+ * Call `tick` at least every `AWAKE_TICK_MS`; `at` is right in between too, also right after a wake.
+ */
+export const makeAwakeTime = (start: number) => {
+  let counted = 0;
+  let since = start;
+  const at = (now: number) =>
+    now - since <= AWAKE_TICK_MS + ASLEEP_TICK_OVERRUN_MS ? counted + now - since : counted;
+  const tick = (now: number) => {
+    counted = at(now);
+    since = now;
+  };
+  return { at, tick };
+};
 
 /** A program that waits on its model this long without a word or a running tool gets a row. */
 export const PROVIDER_QUIET_MS = 60_000;

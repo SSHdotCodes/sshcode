@@ -65,6 +65,8 @@ export interface PreviewAutomationInvokeInput {
   readonly restrictedCaller?: boolean;
   /** Background metadata reads must not change the agent's current tab. */
   readonly updateCurrentTab?: boolean;
+  /** Separate from the result so even a primitive JavaScript value stays intact. */
+  readonly onReload?: () => void;
   /** Capture the routed tab before another request changes the current assignment. */
   readonly onTargetTab?: (tabId: PreviewTabId | undefined) => void;
 }
@@ -87,7 +89,7 @@ export class PreviewAutomationBroker extends Context.Service<
     ) => Effect.Effect<Stream.Stream<PreviewAutomationStreamEvent>>;
     readonly focusHost: (host: PreviewAutomationHostFocus) => Effect.Effect<void>;
     readonly respond: (
-      response: PreviewAutomationResponse,
+      response: PreviewAutomationResponse & { readonly reloaded?: true },
     ) => Effect.Effect<void, PreviewAutomationError>;
     /** Whether a caller still waits for this request; false once it timed out or was stopped. */
     readonly awaits: (requestId: PreviewAutomationResponse["requestId"]) => Effect.Effect<boolean>;
@@ -110,6 +112,7 @@ interface ClientConnection {
 }
 
 interface PendingRequest {
+  readonly onReload: (() => void) | undefined;
   readonly queue: ClientConnection["queue"];
   readonly deferred: Deferred.Deferred<unknown, PreviewAutomationError>;
   readonly context: PreviewAutomationRequestErrorContext;
@@ -548,6 +551,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     });
     if (!pending) return;
     if (response.ok) {
+      if (response.reloaded) pending.onReload?.();
       yield* Deferred.succeed(pending.deferred, response.result);
     } else {
       yield* Deferred.fail(
@@ -663,7 +667,12 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         ...selectorDiagnostics,
       };
       const pending = new Map(current.pending);
-      pending.set(requestId, { queue: connection.queue, deferred, context });
+      pending.set(requestId, {
+        queue: connection.queue,
+        deferred,
+        context,
+        onReload: input.onReload,
+      });
       return [
         { connection, requestId, requestContext: context, requestSequence },
         { ...current, assignments, pending, requestSequence: current.requestSequence + 1 },
@@ -732,7 +741,12 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
             // actions: the client may have applied them before becoming unreachable.
             // A background metadata read has a short budget and changes nothing,
             // so a slow one must not cut the host off from the agent's next call.
-            if (input.updateCurrentTab !== false) {
+            // The server's own browser serves every chat over one connection that cannot
+            // hang; closing it would fail the other chats' running calls.
+            if (
+              input.updateCurrentTab !== false &&
+              connection.clientId !== SERVER_BROWSER_AUTOMATION_CLIENT_ID
+            ) {
               yield* disconnect(connection.clientId, connection.queue, true);
             }
             return yield* new PreviewAutomationTimeoutError(requestContext);

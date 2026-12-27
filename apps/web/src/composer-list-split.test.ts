@@ -113,6 +113,7 @@ describe("Shift+Enter twice on an item", () => {
     ["- a\n  - x\n- c", "- a\n  - x\n- b\n- c"],
     ["- a\n  - x\n  - y", "- a\n  - x\n- b\n  - y"],
     ["- [ ] a\n  - [ ] x", "- [ ] a\n  - [ ] x\n- [ ] b"],
+    ["* [X] a\n  * [ ] x", "* [X] a\n  * [ ] x\n* [ ] b"],
     ["- [x] a\n  - [ ] x\n- [ ] c", "- [x] a\n  - [ ] x\n- [ ] b\n- [ ] c"],
   ])("after x in %j writes %j", (value, expected) => {
     const editor = makeEditor(value);
@@ -228,9 +229,9 @@ describe("blocks that a list item or quote cannot hold", () => {
 describe("[ ] typed at the start of a bullet item", () => {
   // The value holds `[ ]` already; the rule fires on the space after it.
   it.each([
-    ["* [ ]x", "- [ ] x"],
-    ["* a\n* [ ]x\n* c", "* a\n- [ ] x\n* c"],
-    ["- a\n  * [ ]x", "- a\n  - [ ] x"],
+    ["* [ ]x", "* [ ] x"],
+    ["* a\n* [ ]x\n* c", "* a\n* [ ] x\n* c"],
+    ["- a\n  * [ ]x", "- a\n  * [ ] x"],
     ["- a\n  - [ ]x\n  - y", "- a\n  - [ ] x\n  - y"],
     ["- [ ]x\n  - y", "- [ ] x\n  - y"],
     ["-   [ ]x", "-   [ ] x"],
@@ -242,8 +243,9 @@ describe("[ ] typed at the start of a bullet item", () => {
       editor.state.tr.setSelection(TextSelection.create(editor.state.doc, from + 3)),
     );
     const { tr } = editor.state;
-    convertBulletItemToTask(tr, from, from + 3, false);
+    convertBulletItemToTask(tr, from, from + 3, " ");
     editor.view.dispatch(tr);
+    expect(editor.state.selection.$from.node(-1).type.name).toBe("taskItem");
     expect(editor.state.selection.$from.parent.textContent).toBe("x");
     expect(editor.state.selection.$from.parentOffset).toBe(0);
     expect(storedDraft(editor)).toBe(expected);

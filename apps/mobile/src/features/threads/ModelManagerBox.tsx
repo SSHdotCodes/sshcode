@@ -11,6 +11,7 @@ import {
 } from "@t3tools/client-runtime/model-manager-box";
 import type { ThreadPendingUserInput } from "@t3tools/client-runtime/state/thread-requests";
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
+import { notifyClosedRequest } from "../../state/closed-request-notice";
 import * as Option from "effect/Option";
 import { useRef, useState } from "react";
 import { Pressable, ScrollView, TextInput, View, type ScrollViewInstance } from "react-native";
@@ -121,7 +122,9 @@ export function ModelManagerBox(props: {
                     inFlight.current = false;
                     setBusy(false);
                     setError(
-                      result._tag === "Success" || isAtomCommandInterrupted(result)
+                      result._tag === "Success" ||
+                        isAtomCommandInterrupted(result) ||
+                        notifyClosedRequest(result)
                         ? null
                         : "Could not send the answer. Try again.",
                     );
@@ -277,7 +280,9 @@ function ModelManagerQuestion(props: {
           inFlight.current = false;
           setBusy(false);
           setError(
-            result._tag === "Success" || isAtomCommandInterrupted(result)
+            result._tag === "Success" ||
+              isAtomCommandInterrupted(result) ||
+              notifyClosedRequest(result)
               ? null
               : "Could not send the answer. Try again.",
           );

@@ -44,6 +44,7 @@ describe("normalizeGitRemoteUrl", () => {
     ["ssh://git@ssh.github.com:443/Acme/Web.git", "github.com/acme/web"],
     ["ssh://git@altssh.bitbucket.org:443/acme/web.git", "bitbucket.org/acme/web"],
     ["git@github.com-work:Acme/Web.git", "github.com/acme/web"],
+    ["github.com:Acme/Web.git", "github.com/acme/web"],
     ["ssh://git@github.com_work/acme/web.git", "github.com/acme/web"],
     ["git@github.com-evil.test:acme/web.git", "github.com-evil.test/acme/web"],
     ["https://github.com-work/acme/web.git", "github.com-work/acme/web"],

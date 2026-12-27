@@ -147,6 +147,32 @@ describe("ElectronMenu", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("keeps an & in names, which Electron would read as a shortcut mark", () =>
+    Effect.gen(function* () {
+      buildFromTemplateMock.mockImplementation(() => ({
+        popup: (options: Electron.PopupOptions) => options.callback?.(),
+      }));
+
+      const electronMenu = yield* ElectronMenu.ElectronMenu;
+      yield* electronMenu.showContextMenu({
+        window: makeWindow(),
+        items: [
+          {
+            id: "move",
+            label: "Move to Q&A",
+            sublabel: "R&D",
+            children: [{ id: "a", label: "A&B" }],
+          },
+        ],
+        position: Option.none(),
+      });
+
+      const item = buildFromTemplateMock.mock.calls.at(-1)?.[0][0];
+      assert.equal(item.label, "Move to Q&&A · R&&D");
+      assert.equal(item.submenu[0].label, "A&&B");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("defers popupTemplate side effects until the returned Effect runs", () =>
     Effect.gen(function* () {
       const popupMock = vi.fn();

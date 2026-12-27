@@ -70,6 +70,8 @@ import {
 } from "./lib/terminalContext";
 import {
   appendInlineContextReference,
+  attachmentContextIds,
+  type ComposerAttachmentIds,
   collectInlineContextIds,
   type ComposerContextReference,
   ensureInlineContextReferences,
@@ -208,7 +210,39 @@ function removeComposerEntry(key: string): void {
 }
 let lastLocalComposerEntries = new Map<string, unknown>();
 let lastCapturedDrafts: ComposerDraftStoreState["draftsByThreadKey"] = {};
-const pendingDraftClears = new Set<string>();
+const pendingDraftClears = new Map<string, string | null>();
+
+function persistedDraftUserContent(draft: PersistedComposerThreadDraftState) {
+  return {
+    prompt: draft.prompt,
+    attachments: draft.attachments,
+    files: draft.files ?? [],
+    terminalContexts: draft.terminalContexts ?? [],
+    previewAnnotations: draft.previewAnnotations ?? [],
+    reviewComments: draft.reviewComments ?? [],
+    threadContexts: draft.threadContexts ?? [],
+  };
+}
+
+// A clear owns only the copy this window saw or wrote. Another window may
+// already have saved its next draft (text or attachments) before we receive the storage event.
+function draftToClear(key: string, draft: PersistedComposerThreadDraftState | undefined) {
+  const raw = composerStorage.getItem(key);
+  const saved = parseComposerEntry<PersistedComposerThread>(raw)?.draft;
+  const last = lastLocalComposerEntries.get(key) as PersistedComposerThread | undefined;
+  if (
+    saved &&
+    persistedComposerDraftHasUserContent(saved) &&
+    !(draft && Equal.equals(persistedDraftUserContent(saved), persistedDraftUserContent(draft))) &&
+    !(
+      last?.draft &&
+      Equal.equals(persistedDraftUserContent(saved), persistedDraftUserContent(last.draft))
+    )
+  )
+    return undefined;
+  return raw;
+}
+
 const composerDebouncedStorage = new Debouncer(
   (name: string, value: StorageValue<ComposerPersistState>) => {
     if (!("capturedState" in value.state)) {
@@ -218,6 +252,19 @@ const composerDebouncedStorage = new Debouncer(
     const next = composerStorageEntries(
       partializeComposerDraftStoreState(value.state.capturedState),
     );
+    for (const [key, clearing] of pendingDraftClears) {
+      const entry = next.get(key) as PersistedComposerThread | undefined;
+      if (entry?.draft && persistedComposerDraftHasUserContent(entry.draft)) continue;
+      // Send already removed its copy. Even the same words, saved again
+      // between that removal and this flush, belong to the next message.
+      const saved = composerStorage.getItem(key);
+      if (saved === null || saved === clearing) continue;
+      // This tab's empty composer (possibly with a model choice) is its new
+      // baseline. An unrelated save must not overwrite the other window either.
+      if (entry) lastLocalComposerEntries.set(key, entry);
+      else lastLocalComposerEntries.delete(key);
+      pendingDraftClears.delete(key);
+    }
     const saveEntry = (key: string, entry: unknown): boolean => {
       try {
         composerStorage.setItem(key, JSON.stringify(entry));
@@ -243,7 +290,7 @@ const composerDebouncedStorage = new Debouncer(
       if (!saveEntry(key, entry)) refused.push([key, entry]);
     }
     // Save the destination of a draft move before deleting its source.
-    for (const key of new Set([...lastLocalComposerEntries.keys(), ...pendingDraftClears])) {
+    for (const key of new Set([...lastLocalComposerEntries.keys(), ...pendingDraftClears.keys()])) {
       if (next.has(key)) continue;
       removeComposerEntry(key);
       if (key.startsWith(draftEntryPrefix))
@@ -259,7 +306,10 @@ const composerDebouncedStorage = new Debouncer(
 );
 
 function readComposerEntry<T>(key: string): T | null | undefined {
-  const raw = composerStorage.getItem(key);
+  return parseComposerEntry<T>(composerStorage.getItem(key));
+}
+
+function parseComposerEntry<T>(raw: string | null): T | null | undefined {
   if (raw === null) return undefined;
   try {
     return JSON.parse(raw) as T | null;
@@ -355,7 +405,14 @@ const composerPersistStorage: PersistStorage<ComposerPersistState> = {
             composerDraftHasUserContent(previousDraft) &&
             !composerDraftHasUserContent(draft)
           ) {
-            pendingDraftClears.add(`${draftEntryPrefix}${key}`);
+            const entryKey = `${draftEntryPrefix}${key}`;
+            const session = value.state.capturedState.draftThreadsByThreadKey[key];
+            const persistedPrevious = partializeComposerDraftStoreState({
+              ...value.state.capturedState,
+              draftsByThreadKey: { [key]: previousDraft },
+              draftThreadsByThreadKey: session ? { [key]: session } : {},
+            }).draftsByThreadKey[key];
+            pendingDraftClears.set(entryKey, draftToClear(entryKey, persistedPrevious) ?? null);
           }
         }
         lastCapturedDrafts = drafts;
@@ -937,6 +994,7 @@ interface ComposerDraftStoreState {
     image: ComposerImageAttachment,
   ) => boolean;
   removeImage: (threadRef: ComposerThreadTarget, imageId: string) => void;
+  removeAttachments: (threadRef: ComposerThreadTarget, batch: ComposerAttachmentIds) => void;
   /** Returns the ids of files appended; a re-pick that replaces a marker is not listed. */
   addFiles: (
     threadRef: ComposerThreadTarget,
@@ -4086,35 +4144,38 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
           if (original.previewUrl !== image.previewUrl) revokeObjectPreviewUrl(original.previewUrl);
           return true;
         },
-        removeImage: (threadRef, imageId) => {
-          const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
-          if (threadKey.length === 0) {
-            return;
-          }
-          const existing = get().draftsByThreadKey[threadKey];
-          if (!existing) {
-            return;
-          }
-          const removedImage = existing.images.find((image) => image.id === imageId);
-          if (removedImage) {
-            revokeObjectPreviewUrl(removedImage.previewUrl);
-          }
+        removeImage: (threadRef, imageId) =>
+          get().removeAttachments(threadRef, { imageIds: [imageId], fileIds: [] }),
+        removeAttachments: (threadRef, batch) => {
+          const threadKey = resolveComposerDraftKey(get(), threadRef);
+          if (!threadKey) return;
+          const images = new Set(batch.imageIds);
+          const files = new Set(batch.fileIds);
           set((state) => {
             const current = state.draftsByThreadKey[threadKey];
-            if (!current) {
+            if (!current || (!images.size && !current.files.some((file) => files.has(file.id))))
               return state;
+            for (const image of current.images) {
+              if (images.has(image.id)) revokeObjectPreviewUrl(image.previewUrl);
             }
             const nextDraft: ComposerThreadDraftState = {
               ...current,
-              prompt: removeInlineContextReference(
-                current.prompt,
-                toKindScopedComposerContextId("image", imageId),
-              ).prompt,
-              images: current.images.filter((image) => image.id !== imageId),
-              nonPersistedImageIds: current.nonPersistedImageIds.filter((id) => id !== imageId),
-              persistedAttachments: current.persistedAttachments.filter(
-                (attachment) => attachment.id !== imageId,
-              ),
+              prompt: removeInlineContextReference(current.prompt, attachmentContextIds(batch))
+                .prompt,
+              files: files.size
+                ? current.files.filter((file) => !files.has(file.id))
+                : current.files,
+              ...(images.size
+                ? {
+                    images: current.images.filter((image) => !images.has(image.id)),
+                    nonPersistedImageIds: current.nonPersistedImageIds.filter(
+                      (id) => !images.has(id),
+                    ),
+                    persistedAttachments: current.persistedAttachments.filter(
+                      (attachment) => !images.has(attachment.id),
+                    ),
+                  }
+                : {}),
             };
             const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
             if (shouldRemoveDraft(nextDraft)) {
@@ -4217,33 +4278,8 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
           capacityRejections.forEach((file) => options?.onCapacityExceeded?.(file));
           return acceptedIds;
         },
-        removeFile: (threadRef, fileId) => {
-          const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
-          if (threadKey.length === 0) {
-            return;
-          }
-          set((state) => {
-            const current = state.draftsByThreadKey[threadKey];
-            if (!current?.files.some((file) => file.id === fileId)) {
-              return state;
-            }
-            const nextDraft = {
-              ...current,
-              prompt: removeInlineContextReference(
-                current.prompt,
-                toKindScopedComposerContextId("file", fileId),
-              ).prompt,
-              files: current.files.filter((file) => file.id !== fileId),
-            } satisfies ComposerThreadDraftState;
-            const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
-            if (shouldRemoveDraft(nextDraft)) {
-              delete nextDraftsByThreadKey[threadKey];
-            } else {
-              nextDraftsByThreadKey[threadKey] = nextDraft;
-            }
-            return { draftsByThreadKey: nextDraftsByThreadKey };
-          });
-        },
+        removeFile: (threadRef, fileId) =>
+          get().removeAttachments(threadRef, { imageIds: [], fileIds: [fileId] }),
         setFileUpload: (threadRef, fileId, environmentId, attachmentId) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
           if (threadKey.length === 0) {
@@ -5179,10 +5215,10 @@ export function holdSentDraft(target: ComposerThreadTarget, ids: SentDraftIds): 
   const persistedDraft = persisted.draftsByThreadKey[key];
   if (!persistedDraft) return;
   const draftEntryKey = `${draftEntryPrefix}${key}`;
-  const saved = composerStorage.getItem(draftEntryKey);
+  const saved = draftToClear(draftEntryKey, persistedDraft);
   try {
     // Its saved draft goes first: storage may not have room for the same pictures twice.
-    removeComposerEntry(draftEntryKey);
+    if (saved !== undefined) removeComposerEntry(draftEntryKey);
     sentDrafts.hold({
       commandId: ids.commandId,
       messageId: ids.messageId,
@@ -5200,7 +5236,7 @@ export function holdSentDraft(target: ComposerThreadTarget, ids: SentDraftIds): 
     heldSentDrafts.set(ids.messageId, { ...ids, target });
   } catch (error) {
     console.error("[composer-draft] could not save a message being sent", error);
-    if (saved !== null) composerStorage.setItem(draftEntryKey, saved);
+    if (saved != null) composerStorage.setItem(draftEntryKey, saved);
   }
 }
 

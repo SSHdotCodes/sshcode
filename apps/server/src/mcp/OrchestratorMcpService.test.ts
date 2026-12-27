@@ -4534,6 +4534,98 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
     );
 
+    it.effect(
+      "a subagent can use a hidden model on a named account only by exact user request",
+      () =>
+        Effect.gen(function* () {
+          const { layer, commands } = harness({
+            balanceAccounts: false,
+            settings: {
+              providerModelPreferences: {
+                [codexInstanceId]: { hiddenModels: [model], modelOrder: [] },
+              },
+            },
+          });
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+            Effect.provide(layer),
+          );
+          const start = (clientRequestId: string, target: OrchestratorMcpTarget) =>
+            service.delegateTask(scope, {
+              task: "Review this diff.",
+              mode: "async",
+              clientRequestId,
+              target,
+            });
+          for (const target of [
+            { providerInstanceId: codexInstanceId, model },
+            { providerInstanceId: codexInstanceId, userNamedModel: true },
+            { providerInstanceId: codexInstanceId, model: "default", userNamedModel: true },
+            { model },
+          ]) {
+            const refused = yield* start(JSON.stringify(target), target).pipe(Effect.flip);
+            assert.equal(refused.code, "model_unavailable");
+            assert.include(refused.message, `${model} is hidden`);
+          }
+          assert.isEmpty(commands);
+          for (const target of [{ providerInstanceId: codexInstanceId }, { driverKind: driver }]) {
+            const result = yield* start(JSON.stringify(target), {
+              ...target,
+              model,
+              userNamedModel: true,
+            });
+            assert.equal(result.providerInstanceId, codexInstanceId);
+            assert.equal(result.model, model);
+          }
+        }),
+    );
+
+    it.effect("with balancing on, an unnamed account must allow the subagent's model", () => {
+      const { layer } = harness({
+        from: account(codexInstanceId, 10),
+        sibling: account(peerId, 90),
+        settings: {
+          providerModelPreferences: {
+            [codexInstanceId]: { hiddenModels: [model], modelOrder: [] },
+          },
+        },
+      });
+      return Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const result = yield* service.delegateTask(scope, {
+          task: "Review this diff.",
+          mode: "async",
+          clientRequestId: "hidden-on-parent",
+          target: { model },
+        });
+        assert.equal(result.providerInstanceId, peerId);
+        assert.equal(result.model, model);
+      }).pipe(Effect.provide(layer));
+    });
+
+    it.effect("a hidden model never falls back to an account disabled for the project", () => {
+      const { layer, commands } = harness({
+        siblingEnabledForProject: false,
+        settings: {
+          providerModelPreferences: {
+            [codexInstanceId]: { hiddenModels: [model], modelOrder: [] },
+          },
+        },
+      });
+      return Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const refused = yield* service
+          .delegateTask(scope, {
+            task: "Review this diff.",
+            mode: "async",
+            clientRequestId: "hidden-no-sibling",
+            target: { model },
+          })
+          .pipe(Effect.flip);
+        assert.equal(refused.code, "model_unavailable");
+        assert.isEmpty(commands);
+      }).pipe(Effect.provide(layer));
+    });
+
     it.effect.each(["omitted", "default"] as const)(
       "checks the resolved model when a driver-only %s target starts from a hidden model",
       (kind) => {

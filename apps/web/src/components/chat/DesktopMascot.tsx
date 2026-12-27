@@ -1,5 +1,11 @@
 import { useSyncExternalStore } from "react";
-import type { HarnessMascotState } from "@t3tools/shared/harnessMascots";
+import {
+  HARNESS_MASCOT_IDS,
+  type HarnessMascotId,
+  type HarnessMascotState,
+} from "@t3tools/shared/harnessMascots";
+import * as Schema from "effect/Schema";
+import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { HarnessMascot } from "../HarnessMascot";
 import { MascotCompanion } from "../MascotCompanion";
 import type { MascotMoment } from "@t3tools/client-runtime/mascot-moments";
@@ -38,6 +44,16 @@ export function useDesktopMascotPreference() {
   };
 }
 
+const petPreference = Schema.NullOr(Schema.String);
+
+/** The pet beside every chat, or null for the one of each chat's harness. Saved on this device. */
+export function useChosenPet() {
+  const [stored, setStored] = useLocalStorage("sshcode.desktop-pet", null, petPreference);
+  // A pet this version does not have leaves the chat its own.
+  const pet = HARNESS_MASCOT_IDS.find((id) => id === stored) ?? null;
+  return [pet, setStored as (pet: HarnessMascotId | null) => void] as const;
+}
+
 export function DesktopMascot({
   state,
   moment,
@@ -46,6 +62,7 @@ export function DesktopMascot({
   readonly moment?: MascotMoment | null;
 }) {
   const { enabled } = useDesktopMascotPreference();
+  const [pet] = useChosenPet();
   const covered = useChatCanvas()?.mascotCovered ?? false;
   return enabled && !covered ? (
     // Global hook for the existing gutter and Discord skin styles.
@@ -56,7 +73,7 @@ export function DesktopMascot({
         </span>
       ) : null}
       <MascotCompanion state={state} size={64}>
-        {(pose) => <HarnessMascot state={pose} size={64} />}
+        {(pose) => <HarnessMascot id={pet ?? undefined} state={pose} size={64} />}
       </MascotCompanion>
     </div>
   ) : null;

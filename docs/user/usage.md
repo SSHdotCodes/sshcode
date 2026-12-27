@@ -6,8 +6,10 @@ desktop when the terminal is not focused. Customize `usage.open` in
 
 ## Understand your usage
 
-**Usage** combines Codex, Claude Code, Grok Build, OpenCode, Antigravity, Pi, and Cursor history
-from your connected environments. It shows token use, cache savings, model breakdowns, and estimated API-equivalent
+**Usage** combines history from the selected computers. It can read Codex,
+Claude, Grok, OpenCode, Antigravity, Pi, Cursor and Muse Code. It also reads
+Mistral Vibe, Qwen Code, Kimi Code, Hermes and Devin sessions from the ACP Registry.
+It shows token use, cache savings, model breakdowns, and estimated API-equivalent
 cost, split by token type and by speed. These estimates are not your subscription bill.
 **Premium** is what Fast and Ultrafast requests cost above standard rates. Cost that cannot be
 split, such as a provider-reported cost for a model without public rates, shows as **Other**.
@@ -16,13 +18,16 @@ Select a model under **Breakdown** to see its trend, cache hit rate, and cost pe
 Totals depend on the history available on each server. Grok turns without a saved completed-turn
 record are missing from the totals.
 
+Hermes reads `state.db` under `HERMES_HOME` or `~/.hermes`. Hermes saves cumulative counts, so
+Usage groups each model’s tokens under its last use in that session. Costs come only from Hermes.
+
 OpenCode reads its SQLite database and older JSON history. Antigravity reads local conversation
 databases, including SSHCode-managed profiles. Set `OPENCODE_DATA_DIR` or `ANTIGRAVITY_DATA_DIR` on the
 server to read a different data directory; comma-separated paths read multiple directories.
 
 Cursor reads account usage from Cursor's dashboard API using the CLI login saved on the server.
 This includes headless SSHCode sessions and desktop usage across machines; the same account counts
-once across connected environments. Without an accessible CLI login, SSHCode shows a
+once across connected computers. Without an accessible CLI login, SSHCode shows a
 notice instead of incomplete local totals. SSHCode does not estimate missing tokens from conversation text.
 On macOS, choose **Enable Cursor usage** on Usage to allow SSHCode to read your existing CLI login
 from Keychain. You can turn it off in **Settings → Providers → Usage providers**. macOS may ask
@@ -42,22 +47,20 @@ sharing a history directory count once.
 When your app and server support different providers, usage totals may cover only the providers
 your app understands. Update the app to include newly supported providers.
 
-On web and desktop, use the environment dropdown to filter costs, tokens, and limits. All
-environments are selected by default. The dropdown shows which environments are still scanning;
-results appear as each one responds, and figures still updating are dimmed. Until every
-environment has answered, the total is marked partial and names the environment it is waiting for.
-Cursor shows its last
-saved totals first, then updates them when Cursor's API responds.
+Use **All computers** and **All providers** at the top of Usage to narrow
+the results. A partial total means a computer hasn't answered yet. Cursor shows
+saved totals first and updates them when its account responds.
 
 If recent work is missing or a new model shows no cost, refresh to rescan session history and
 update model pricing.
 
 ## Look back on your year
 
-From December 1 to January 31, search for **Your 2026 in SSHCode** in the command palette or pick
-`/wrapped` in the message box to see your year: messages, turns, subagents, tokens and the models
-you used most, over all your connected computers. It counts the chats still stored on each computer
-and reads no text, and only your own devices can open it.
+From December 1 through January 31, open **Settings → Fun → Your year**,
+search the command palette for `wrapped` or choose `/wrapped` in the message
+box. January shows the previous year. The report counts messages, turns,
+subagents, tokens and models in saved chats across connected computers
+without reading message text.
 
 ## Compare model recommendations
 
@@ -73,18 +76,18 @@ details on a card to see the pricing basis. The plan panel shows capacity separa
 
 ## Set custom model prices
 
-On web or desktop, open the environment dropdown on **Usage**, then choose **Model prices** to add,
+On web or desktop, open the computer menu on **Usage**, then choose **Model prices** to add,
 edit, or reset a model's estimated price. **Apply to** starts with your current Usage filter;
-choose all environments or select individual destinations. Enter the exact model ID and USD
+choose all computers or select individual destinations. Enter the exact model ID and USD
 rates per million input and output tokens. You can enter any model ID, including models
 without public pricing. When a model on **Usage** has no known price, select it under
 **Breakdown** and choose **Set price** to open this table with that model added.
 
 Cache read and cache write rates are optional and use the input rate when blank. Enter `0` for
-tokens that are free. Saved prices replace automatic pricing for all of that environment's
-history and are shared with clients connected to it. When environments have different prices,
+tokens that are free. Saved prices replace automatic pricing for that computer’s history except Hermes
+records and are shared with clients connected to it. When computers have different prices,
 cells show **Mixed**. Edit rates directly in the table, then choose **Save changes** to apply all
-edited rows. Untouched cells keep each environment's rate. Select one environment to inspect its
+edited rows. Untouched cells keep each computer's rate. Select one computer to inspect its
 prices. **Reset to automatic** marks a model's override for removal when you save; you can undo
 it before saving.
 
@@ -93,16 +96,15 @@ model ID under **Map to**. The mapped model no longer appears on **Usage**: its 
 move to the target model and use the target's price. Clear **Map to** or reset the row to show
 the model on its own again.
 
-Each destination reports whether the change saved. Offline or unavailable environments are
+Each destination reports whether the change saved. Offline or unavailable computers are
 marked **Not saved**. Reconnect them and choose **Try again** to finish the same change
-without writing again to environments that already saved. Changes are not queued after you close
+without writing again to computers that already saved. Changes are not queued after you close
 the dialog.
 
 ## Track subscription limits
 
-**Usage → Limits** pools every subscription account it can see per provider, so with several Codex
-or Claude accounts across your environments and hubs you read one number per window rather than a
-list. Each window card shows how much of the pool is left and a bar with one segment per account,
+**Usage → Limits** combines accounts from your computers and hubs into one total
+per provider and time window. Each window card shows how much of the pool is left and a bar with one segment per account,
 kept in the same column across windows. Accounts are ordered by their 5-hour reset, soonest
 first, or by the first available window when no account reports a 5-hour limit. A gap means the
 account does not report that window. When the provider reports reset times, the card also says
@@ -114,16 +116,20 @@ Claude resets are not available when the server runs on macOS, where Claude keep
 Keychain. On narrow screens, numbered rows below
 the bar show each account's quota, countdown, and credits. Tap a row to open its details.
 
-The same account signed in on more than one environment, or reported by a hub as well, counts once.
-Filter with the environment dropdown to see what a single machine has.
+**Last week by now** shows what was left of the same account at this point of its last week, from a reading
+seven days earlier. It uses the most recent reading at or before that point, up to 30 minutes
+earlier. The line stays hidden if the readings or weekly resets cannot be matched.
+
+The same account signed in on more than one computer, or reported by a hub as well, counts once.
+Use the computer menu to see one computer's limits.
 
 When a machine has an rclone remote named `gdrive:`, a **Storage** card after the plan cards shows
 how much of that Google Drive is used, how much is in its trash, and when it was last checked.
 The machine checks at startup, every 30 minutes, and when you open or refresh Limits. Machines
 that share one Drive show one card.
 
-Opening Limits checks the selected connected environments automatically. Each client waits at
-least five minutes between automatic checks of an environment, including after a failed check.
+Opening Limits checks the selected connected computers automatically. Each client waits at
+least five minutes between automatic checks of a computer, including after a failed check.
 If a window still looks stale, refresh Limits to re-check every provider and hub.
 
 When a provider cannot read its limits, Limits keeps its last reading, marked with the time it was
@@ -169,7 +175,7 @@ using a proxy through `ANTHROPIC_AUTH_TOKEN`.
 ## Connect a CLIProxyAPI hub
 
 To see pooled accounts, open **Settings → Providers → Usage providers → Add hub**. Choose the
-environment that will connect to the hub and enter its URL and management key. No hub is enabled by default. Only connect accounts you own and are allowed to use under the provider's terms.
+computer that will connect to the hub and enter its URL and management key.
 
 The hub's Codex, Claude, xAI (shown as Grok), and Antigravity accounts appear under **Usage → Limits**. Accounts for other providers are not read. Codex accounts show banked reset credits; select an
 account and choose **Use reset** to redeem one. No hub plugin is required.
@@ -196,8 +202,11 @@ Press `Escape` to return to the previous page. Customize these shortcuts in
 
 ## Temporary provider failures
 
-When a provider reports temporary capacity or connection trouble, SSHCode retries the same selected
-model up to five times, waiting 5, 15, 30, 60, then 120 seconds. The conversation shows the next retry
+When the connection drops, SSHCode waits until it can reach the provider again, even across a
+restart. Press Stop to cancel the wait or send a new message to try now.
+
+For temporary capacity trouble, SSHCode retries the same selected model up to five times,
+waiting 5, 15, 30, 60, then 120 seconds. The conversation shows the next retry
 and remaining attempts, including when you reconnect from another device or restart the server.
 Completed work stays in the existing provider conversation. Stop cancels a pending retry, and sending
 a new message takes over immediately. After the attempts run out, send a message to retry manually.

@@ -90,7 +90,7 @@ const capturedOnly = Layer.mergeAll(
   }),
   Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({}),
   Layer.mock(OutsideAgents.OutsideAgents)({}),
-  Layer.mock(PreviewManager.PreviewManager)({}),
+  Layer.mock(PreviewManager.PreviewManager)({ serverSessions: Effect.succeed([]) }),
   Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({}),
   Layer.mock(ProjectService.ProjectService)({}),
   Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({}),

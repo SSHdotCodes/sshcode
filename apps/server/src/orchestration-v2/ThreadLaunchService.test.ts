@@ -3375,6 +3375,148 @@ it.effect("removes a worktree that failed before the thread recorded it", () => 
   }).pipe(Effect.provide(harness.layer));
 });
 
+it.effect("a generated name that already exists is never ours to delete", () => {
+  const deleteLocalBranch = vi.fn(() => Effect.void);
+  const harness = makeHarness({
+    createWorktree: () =>
+      Effect.fail(
+        new GitCommandError({
+          operation: "GitVcsDriver.createWorktree",
+          command: "git worktree add",
+          cwd: "/repo",
+          detail: "A branch with this name already exists.",
+        }),
+      ),
+    git: {
+      deleteLocalBranch,
+      resolveCommit: () => Effect.succeed({ commitSha: "main-tip" }),
+    },
+  });
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const { threadId } = yield* launches.launch(
+      launchInput({
+        command: "command:launch:collision",
+        thread: "thread:launch:collision",
+        message: "Start",
+        workspace: { type: "worktree", baseRef: "main" },
+      }),
+    );
+    yield* waitUntil(() =>
+      threads
+        .getThreadProjection(threadId)
+        .pipe(Effect.map((projection) => projection.runs[0]?.status === "failed")),
+    );
+    assert.deepEqual(deleteLocalBranch.mock.calls, []);
+  }).pipe(Effect.provide(harness.layer));
+});
+
+it.effect.each(["ours", "already existed", "committed", "committed at tag"] as const)(
+  "cancelling a named checkout before the folder appears removes only our unused branch (%s)",
+  (state) =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const deleteLocalBranch = vi.fn(() => Effect.void);
+      const harness = makeHarness({
+        createWorktree: (_input, options) =>
+          Effect.gen(function* () {
+            if (state !== "already existed")
+              yield* options?.progress?.onBranchCreated?.("main-tip") ?? Effect.void;
+            yield* Deferred.succeed(entered, undefined);
+            return yield* Effect.never;
+          }),
+        git: {
+          deleteLocalBranch,
+          resolveCommit: ({ revision }) =>
+            Effect.succeed({
+              // A bare base name can resolve to a tag, even though checkout used the branch.
+              commitSha:
+                state === "committed at tag" || (revision !== "main" && state === "committed")
+                  ? "later"
+                  : "main-tip",
+            }),
+        },
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+        const { threadId } = yield* launches.launch(
+          launchInput({
+            command: "command:launch:named",
+            thread: "thread:launch:named",
+            message: "Start",
+            workspace: { type: "worktree", baseRef: "main", branch: "feature/named" },
+          }),
+        );
+        yield* Deferred.await(entered);
+        assert.isTrue(yield* tracker.cancel(threadId));
+        yield* waitUntil(() =>
+          threads
+            .getThreadProjection(threadId)
+            .pipe(Effect.map((projection) => projection.runs[0]?.status === "failed")),
+        );
+        assert.deepEqual(
+          deleteLocalBranch.mock.calls,
+          state === "ours"
+            ? [[{ cwd: "/repo", refName: "feature/named", expectedTip: "main-tip", force: true }]]
+            : [],
+        );
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
+
+it.effect(
+  "cancelling a named checkout still removes our unused branch after the base branch advances",
+  () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const deleteLocalBranch = vi.fn(() => Effect.void);
+      let mainTip = "main-v1";
+      const harness = makeHarness({
+        createWorktree: (_input, options) =>
+          Effect.gen(function* () {
+            yield* options?.progress?.onBranchCreated?.(mainTip) ?? Effect.void;
+            // Base branch advances before cancel.
+            mainTip = "main-v2";
+            yield* Deferred.succeed(entered, undefined);
+            return yield* Effect.never;
+          }),
+        git: {
+          deleteLocalBranch,
+          resolveCommit: ({ revision }) =>
+            Effect.succeed({
+              commitSha: revision === "main" ? mainTip : "main-v1",
+            }),
+        },
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+        const { threadId } = yield* launches.launch(
+          launchInput({
+            command: "command:launch:moved-base",
+            thread: "thread:launch:moved-base",
+            message: "Start",
+            workspace: { type: "worktree", baseRef: "main", branch: "feature/moved-base" },
+          }),
+        );
+        yield* Deferred.await(entered);
+        assert.isTrue(yield* tracker.cancel(threadId));
+        yield* waitUntil(() =>
+          threads
+            .getThreadProjection(threadId)
+            .pipe(Effect.map((projection) => projection.runs[0]?.status === "failed")),
+        );
+        assert.deepEqual(deleteLocalBranch.mock.calls, [
+          [{ cwd: "/repo", refName: "feature/moved-base", expectedTip: "main-v1", force: true }],
+        ]);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
+
 it.effect.each([
   ["the checkout hook fails", "main-tip", 1],
   ["Git was stopped before it made the folder", "main-tip", 1],
@@ -3391,14 +3533,18 @@ it.effect.each([
       );
       const harness = makeHarness({
         createWorktree: (input, options) =>
-          how === "its setup is cancelled"
-            ? Effect.succeed({
-                worktree: { path: "/repo-worktrees/new", refName: input.newRefName! },
-              } as never)
-            : (how === "the checkout hook fails"
-                ? (options?.progress?.onWorktreeClaimed?.("/repo-worktrees/new") ?? Effect.void)
-                : Effect.void
-              ).pipe(Effect.andThen(Effect.fail(new Error("checkout failed") as never))),
+          (options?.progress?.onBranchCreated?.("main-tip") ?? Effect.void).pipe(
+            Effect.andThen(
+              how === "its setup is cancelled"
+                ? Effect.succeed({
+                    worktree: { path: "/repo-worktrees/new", refName: input.newRefName! },
+                  } as never)
+                : (how === "the checkout hook fails"
+                    ? (options?.progress?.onWorktreeClaimed?.("/repo-worktrees/new") ?? Effect.void)
+                    : Effect.void
+                  ).pipe(Effect.andThen(Effect.fail(new Error("checkout failed") as never))),
+            ),
+          ),
         runSetup: () => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never)),
         // The name is still being thought up.
         generateBranchName: () => Effect.never,
@@ -3434,6 +3580,7 @@ it.effect.each([
           Array.from({ length: deleted }, () => ({
             cwd: "/repo",
             refName: harness.createWorktree.mock.calls[0]![0].newRefName!,
+            expectedTip: "main-tip",
             force: true,
           })),
         );

@@ -1,5 +1,5 @@
 import { isSlashCommand } from "@t3tools/provider-core/server/orchestrationInstructions";
-import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
+import { SKILL_END, SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 
 /**
  * Skill names an ACP agent lists beside its commands. Qwen Code sends them as
@@ -19,7 +19,10 @@ export function acpAdvertisedSkillNames(meta: unknown): ReadonlySet<string> {
 }
 
 /** `/name` typed by hand mid-prompt, as in Claude Code. */
-const SLASH_MENTION_PATTERN = /(^|\s)\/([a-zA-Z0-9][a-zA-Z0-9:_-]*)(?=\s|$)/gu;
+const SLASH_MENTION_PATTERN = new RegExp(
+  String.raw`(^|\s)\/([a-zA-Z0-9][a-zA-Z0-9_-]*(?::[a-zA-Z0-9_-]+)*)${SKILL_END}`,
+  "gu",
+);
 
 /**
  * Such agents run a skill only as a slash command opening the prompt. The
@@ -50,6 +53,11 @@ export function dispatchAcpSkillMention(prompt: string, skills: ReadonlySet<stri
     let after = rest.slice(mention.end);
     if (mention !== first) {
       rest = `${before}/${mention.name}${after}`;
+      continue;
+    }
+    // In "use $name, then stop" the name stays, so no comma stands alone.
+    if (/^\S/u.test(after)) {
+      rest = `${before}${mention.name}${after}`;
       continue;
     }
     // Drop the one space the mention leaves behind; the rest of the text stays as written.

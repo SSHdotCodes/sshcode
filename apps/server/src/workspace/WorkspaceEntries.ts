@@ -119,6 +119,38 @@ export class WorkspaceEntries extends Context.Service<
 const IGNORE_CHECK_CHUNK_SIZE = 1000;
 const IGNORE_OUTPUT_BYTES = 16 * 1024 * 1024;
 
+/**
+ * The library compares names byte by byte. A Mac stores some with "é" or "회" in parts (NFD), which
+ * a keyboard types whole (NFC), so such a query is asked in both. It also answers with names that
+ * hardly fit, so those of the two answers that hold every word go first.
+ */
+const searchSpellings = Effect.fnUntraced(function* <E>(
+  query: string,
+  limit: number,
+  search: (query: string) => Effect.Effect<ProjectSearchEntriesResult, E>,
+) {
+  const whole = query.normalize("NFC");
+  const parts = query.normalize("NFD");
+  if (whole === parts) return yield* search(query);
+  const found = yield* Effect.all([search(whole), search(parts)]);
+  const byPath = new Map(
+    found.flatMap(({ entries }) => entries.map((entry) => [entry.path, entry] as const)),
+  );
+  const words = whole.toLowerCase().split(/\s+/);
+  const holdsWords = (entry: ProjectEntry) => {
+    const name = entry.path.normalize("NFC").toLowerCase();
+    return words.every((word) => name.includes(word));
+  };
+  const entries = [...byPath.values()];
+  return {
+    entries: [
+      ...entries.filter(holdsWords),
+      ...entries.filter((entry) => !holdsWords(entry)),
+    ].slice(0, limit),
+    truncated: entries.length > limit || found.some(({ truncated }) => truncated),
+  };
+});
+
 const resolveBrowseTarget = Effect.fn("WorkspaceEntries.resolveBrowseTarget")(function* (
   input: FilesystemBrowseInput,
   path: Path.Path,
@@ -389,12 +421,12 @@ export const make = Effect.gen(function* () {
       );
 
       const showHidden = endsWithSeparator || prefix.startsWith(".");
-      const lowerPrefix = prefix.toLowerCase();
+      const lowerPrefix = prefix.normalize("NFC").toLowerCase();
       const candidates = dirents.filter(
         (dirent) =>
           (dirent.isDirectory() || (dirent.isSymbolicLink() && resolvedParentPath === undefined)) &&
           dirent.name.trim() !== "" &&
-          dirent.name.toLowerCase().startsWith(lowerPrefix) &&
+          dirent.name.normalize("NFC").toLowerCase().startsWith(lowerPrefix) &&
           (showHidden || !dirent.name.startsWith(".")),
       );
       const folders = yield* Effect.filter(
@@ -432,11 +464,8 @@ export const make = Effect.gen(function* () {
         );
       return yield* Effect.gen(function* () {
         const searchIndex = yield* WorkspaceSearchIndex.WorkspaceSearchIndex;
-        const found = yield* searchIndex.search(
-          normalizedQuery,
-          input.limit,
-          input.kind,
-          input.imageOnly,
+        const found = yield* searchSpellings(normalizedQuery, input.limit, (query) =>
+          searchIndex.search(query, input.limit, input.kind, input.imageOnly),
         );
         return input.kind === "directory" || input.imageOnly
           ? found

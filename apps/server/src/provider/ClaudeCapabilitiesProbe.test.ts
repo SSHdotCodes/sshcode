@@ -231,6 +231,8 @@ it.layer(NodeServices.layer)("Claude capability probe SDK boundary", (it) => {
                 { name: "nested:review", description: "Review changes", argumentHint: "" },
                 { name: "NESTED:review", description: "", argumentHint: "[path]" },
                 { name: "compact", description: "Provider compact", argumentHint: "" },
+                // A plugin's unquoted `argument-hint: [a|b]` arrives as a list from older programs.
+                { name: "plugin", description: "", argumentHint: ["a|b"] as unknown as string },
                 { name: "user-command", description: "Existing user command", argumentHint: "" },
               ],
             }),
@@ -259,6 +261,7 @@ it.layer(NodeServices.layer)("Claude capability probe SDK boundary", (it) => {
                 input: { hint: "[topic]" },
               },
               { name: "nested:review", description: "Review changes", input: { hint: "[path]" } },
+              { name: "plugin" },
               { name: "user-command", description: "Existing user command" },
             ],
             skills: [

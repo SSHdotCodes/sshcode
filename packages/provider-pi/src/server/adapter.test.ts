@@ -3542,6 +3542,129 @@ describe("PiAdapterV2", () => {
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect("keeps each command when the model reuses a call id within and across turns", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const thread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      const commands = new Map<string, string>();
+      const nodes = new Set<string>();
+      for (const round of [1, 2]) {
+        yield* startTurn(runtime, thread, "default", [], "Run", undefined, round);
+        yield* fake.takeRequest("prompt");
+        yield* fake.emit({ type: "agent_start" });
+        for (const name of round === 1 ? ["first", "second"] : ["third"]) {
+          const call = { toolName: "bash", toolCallId: "same" };
+          yield* fake.emit({ type: "tool_execution_start", ...call, args: { command: name } });
+          yield* fake.emit({
+            type: "tool_execution_end",
+            ...call,
+            result: { content: [{ type: "text", text: name }] },
+          });
+          for (const status of ["running", "completed"]) {
+            const event = yield* takeEvent(
+              (e) => e.type === "turn_item.updated" && e.turnItem.type === "command_execution",
+            );
+            if (event.type !== "turn_item.updated" || event.turnItem.type !== "command_execution")
+              return yield* Effect.die("Missing command");
+            const item = event.turnItem;
+            assert.equal(item.status, status);
+            assert.equal(item.nativeItemRef?.nativeId, "same");
+            if (item.nodeId === null) return yield* Effect.die("Missing command node");
+            nodes.add(item.nodeId);
+            commands.set(item.id, `${item.input}:${item.output}`);
+          }
+        }
+        yield* fake.emit({ type: "agent_settled" });
+        yield* takeEvent((e) => e.type === "turn.terminal");
+      }
+      assert.deepEqual([...commands.values()], ["first:first", "second:second", "third:third"]);
+      assert.equal(nodes.size, 3);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("clears previous tool args and isolates subagent cards when Pi reuses a call id", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const thread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, thread, "default", [], "Run", undefined, 1);
+      yield* fake.takeRequest("prompt");
+      yield* fake.emit({ type: "agent_start" });
+      // First call: bash with args.command = "first"
+      yield* fake.emit({
+        type: "tool_execution_start",
+        toolName: "bash",
+        toolCallId: "same",
+        args: { command: "first" },
+      });
+      yield* fake.emit({
+        type: "tool_execution_end",
+        toolName: "bash",
+        toolCallId: "same",
+        result: { content: [{ type: "text", text: "one" }] },
+      });
+      // Second call: bash reusing toolCallId "same" without args on start/end must NOT inherit "first".
+      yield* fake.emit({
+        type: "tool_execution_start",
+        toolName: "bash",
+        toolCallId: "same",
+      });
+      yield* fake.emit({
+        type: "tool_execution_end",
+        toolName: "bash",
+        toolCallId: "same",
+        result: { content: [{ type: "text", text: "two" }] },
+      });
+      // Two subagent calls reusing toolCallId "sub_same" must produce two distinct subagent rows.
+      for (const label of ["alpha", "beta"]) {
+        yield* fake.emit({
+          type: "tool_execution_start",
+          toolName: "subagent",
+          toolCallId: "sub_same",
+          args: { task: label },
+        });
+        yield* fake.emit({
+          type: "tool_execution_end",
+          toolName: "subagent",
+          toolCallId: "sub_same",
+          result: {
+            content: [{ type: "text", text: label }],
+            details: {
+              results: [{ agent: "worker", task: label, finished: true, exitCode: 0 }],
+            },
+          },
+        });
+      }
+      yield* fake.emit({ type: "agent_settled" });
+      const commands = new Map<string, string>();
+      const subagents = new Map<string, string>();
+      while (true) {
+        const event = yield* takeEvent(
+          (e) => e.type === "turn_item.updated" || e.type === "turn.terminal",
+        );
+        if (event.type === "turn.terminal") break;
+        if (event.type !== "turn_item.updated") continue;
+        const item = event.turnItem;
+        if (item.type === "command_execution") {
+          commands.set(item.id, `${item.input}:${item.output ?? ""}`);
+        } else if (item.type === "subagent") {
+          subagents.set(item.id, item.prompt);
+        }
+      }
+      assert.deepEqual([...commands.values()], ["first:one", ":two"]);
+      assert.deepEqual([...subagents.values()], ["alpha", "beta"]);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("nests tools called through another tool under their caller", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
@@ -3661,6 +3784,18 @@ describe("PiAdapterV2", () => {
       });
       yield* takeToolEvents("call_code");
 
+      // The model reuses the caller id before its background child has ended.
+      const repeated = { toolCallId: "call_code", toolName: "codemode" };
+      yield* fake.emit({ ...repeated, type: "tool_execution_start", args: { code: "check()" } });
+      const next = yield* takeToolEvents("call_code");
+      assert.notEqual(next.item.id, caller.item.id);
+      yield* fake.emit({
+        ...repeated,
+        type: "tool_execution_end",
+        result: { content: [{ type: "text", text: "Checked" }] },
+      });
+      yield* takeToolEvents("call_code");
+
       yield* fake.emit({ type: "agent_settled" });
       const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
       assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
@@ -3681,6 +3816,8 @@ describe("PiAdapterV2", () => {
         partialResult: { content: [{ type: "text", text: "halfway" }] },
       });
       const updated = yield* takeToolEvents("call_code/1");
+      assert.equal(updated.item.parentItemId, caller.item.id);
+      assert.equal(updated.node.parentNodeId, caller.node.id);
       assert.equal(updated.item.status, "running");
       assert.equal(updated.item.runId, started.item.runId);
       assert.equal(updated.item.providerTurnId, started.item.providerTurnId);
@@ -8194,6 +8331,87 @@ describe("PiAdapterV2", () => {
         { attempt: 2, maxAttempts: null, retryDelayMs: 4_670 },
       );
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each(["pi", "stepCode", "pi after compaction", "pi without message_end"])(
+    "withdraws only the failed reply when %s retries a model request",
+    (driver) =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakePi;
+        const { runtime, takeEvent } = yield* openRuntime(
+          fake,
+          "default",
+          THREAD_ID,
+          SESSION_ID,
+          undefined,
+          undefined,
+          driver === "stepCode" ? { policy: runtimePolicy } : undefined,
+        );
+        const selection = { instanceId: runtime.instanceId, model: "default" };
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: selection,
+          runtimePolicy,
+        });
+        yield* startTurn(runtime, providerThread, "default", [], "Look", selection);
+        yield* fake.takeRequest("prompt");
+        const start = () => fake.emit({ type: "message_start", message: { role: "assistant" } });
+        const block = (type: string, delta: string, contentIndex = 0) =>
+          fake.emit({
+            type: "message_update",
+            assistantMessageEvent: { type, delta, content: delta, contentIndex },
+          });
+        const end = (stopReason: string) =>
+          fake.emit({ type: "message_end", message: { role: "assistant", stopReason } });
+        yield* fake.emit({ type: "agent_start" });
+        yield* start();
+        yield* block("text_end", "Looking.");
+        yield* end("toolUse");
+        yield* start();
+        yield* block("thinking_end", "Try this.");
+        yield* block("text_delta", "The ans", 1);
+        if (driver !== "pi without message_end") yield* end("error");
+        yield* fake.emit({ type: "agent_end", willRetry: true });
+        if (driver === "pi after compaction") {
+          yield* fake.emit({ type: "compaction_start" });
+          yield* fake.emit({
+            type: "compaction_end",
+            result: { summary: "Shorter" },
+            willRetry: true,
+          });
+        } else yield* fake.emit({ type: "auto_retry_start", attempt: 1, maxAttempts: 3 });
+        yield* fake.emit({ type: "agent_start" });
+        yield* start();
+        yield* block("text_end", "The answer.");
+        yield* end("stop");
+        if (driver !== "pi after compaction")
+          yield* fake.emit({ type: "auto_retry_end", success: true, attempt: 1 });
+        yield* fake.emit({ type: "agent_settled" });
+        const messages = new Map<string, string>();
+        const items = new Map<string, [string, string]>();
+        while (true) {
+          const event = yield* takeEvent(() => true);
+          if (event.type === "turn.terminal") {
+            assert.equal(event.status, "completed");
+            break;
+          }
+          if (event.type === "message.updated") messages.set(event.message.id, event.message.text);
+          if (event.type !== "turn_item.updated") continue;
+          const item = event.turnItem;
+          if (item.type === "assistant_message" || item.type === "reasoning")
+            items.set(item.id, [item.text, item.status]);
+        }
+        assert.deepEqual([...messages.values()], ["Looking.", "", "The answer."]);
+        assert.deepEqual(
+          [...items.values()],
+          [
+            ["Looking.", "completed"],
+            ["", "cancelled"],
+            ["", "cancelled"],
+            ["The answer.", "completed"],
+          ],
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect("marks retry progress recovered when Pi succeeds", () =>

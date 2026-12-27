@@ -199,6 +199,78 @@ it.effect("gives Kimi Code, and no other program, longer to connect its tools", 
 );
 
 describe("retries an ACP agent makes on its own", () => {
+  it.effect.each([
+    [
+      "kimi",
+      {
+        method: "session/update",
+        params: {
+          sessionId: SESSION,
+          update: {
+            sessionUpdate: "notice",
+            severity: "warning",
+            title: "Model request failed; retrying (attempt 2)",
+            description: "in 1s · overloaded · 503 · The server is overloaded",
+          },
+        },
+      },
+    ],
+    [
+      "qwen-code",
+      {
+        method: "qwen/notify/session/retry-status",
+        params: {
+          v: 1,
+          sessionId: SESSION,
+          active: true,
+          attempt: 2,
+          maxRetries: 7,
+          delayMs: 1000,
+          statusCode: 503,
+          phase: "http",
+          errorMessage: "Overloaded.",
+        },
+      },
+    ],
+    [
+      "mistral-vibe",
+      {
+        method: "_session/retrying",
+        params: { sessionId: SESSION, category: "connection", detail: "ConnectError" },
+      },
+    ],
+  ] as const)("withdraws a partial answer on %s's retry notification", ([agentId, retry]) =>
+    Effect.gen(function* () {
+      const chunk = (text: string) => ({
+        method: "session/update",
+        params: {
+          sessionId: SESSION,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+        },
+      });
+      const turn = yield* openTurn({ agentId, sends: [chunk("Here i"), chunk("t"), retry] });
+      yield* turn.answer;
+      const messages = new Map<string, string>();
+      const items = new Map<string, [string, string]>();
+      while (true) {
+        const event = yield* turn.next(() => true);
+        if (event.type === "turn.terminal") {
+          expect(event.status).toBe("completed");
+          break;
+        }
+        if (event.type === "message.updated" && event.message.role === "assistant")
+          messages.set(event.message.id, event.message.text);
+        if (event.type === "turn_item.updated" && event.turnItem.type === "assistant_message")
+          items.set(event.turnItem.id, [event.turnItem.text, event.turnItem.status]);
+      }
+      expect([...messages.values()]).toEqual(["", "Here it is."]);
+      expect([...items.values()]).toEqual([
+        ["", "cancelled"],
+        ["Here it is.", "completed"],
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("shows Qwen Code's retries with their reason, and ends the row with the answer", () =>
     Effect.gen(function* () {
       // As Qwen Code 0.31.1 sends them for a used-up quota.

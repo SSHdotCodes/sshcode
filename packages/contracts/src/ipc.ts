@@ -597,6 +597,8 @@ export const ClipboardFileSchema = Schema.Struct({
  * answers false.
  */
 export interface DesktopCopyFileBridge {
+  /** Prepare a temporary copy for a native drag, leaving the clipboard alone. */
+  prepareDrag?: (name: string, bytes: Uint8Array) => Promise<string>;
   /** False when the path is no plain file on this Mac. */
   original: (path: string) => Promise<boolean>;
   start: () => Promise<string>;
@@ -1416,6 +1418,12 @@ export interface DesktopBridge {
     get: () => boolean | undefined;
     subscribe: (listener: () => void) => () => void;
   };
+  /**
+   * Says that Chromium is about to call this page visible although nobody can see its window: an
+   * agent captures a browser tab. False once the window is back in view. Optional: older desktop
+   * builds never say so.
+   */
+  onPageUnseen?: (listener: (unseen: boolean) => void) => () => void;
   getWindowFullscreenState: () => boolean;
   onWindowFullscreenStateChange: (listener: (fullscreen: boolean) => void) => () => void;
   getUpdateState: () => Promise<DesktopUpdateState>;
@@ -1470,6 +1478,7 @@ export interface DesktopPreviewBridge {
   goBack: (tabId: string) => Promise<void>;
   goForward: (tabId: string) => Promise<void>;
   refresh: (tabId: string) => Promise<void>;
+  stopLoading: (tabId: string) => Promise<void>;
   zoomIn: (tabId: string) => Promise<void>;
   zoomOut: (tabId: string) => Promise<void>;
   resetZoom: (tabId: string) => Promise<void>;

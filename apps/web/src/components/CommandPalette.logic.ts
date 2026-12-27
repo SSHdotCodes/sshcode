@@ -1,4 +1,6 @@
 import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
+import { resolveChatStatus } from "@t3tools/client-runtime/state/chat-order";
+import { turnWait } from "@t3tools/shared/chatControls";
 import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
 import type { CommandPaletteLinkedThreads } from "../commandPaletteBus";
 import {
@@ -7,7 +9,10 @@ import {
   type KeybindingCommand,
   THREAD_JUMP_KEYBINDING_COMMANDS,
 } from "@t3tools/contracts";
-import { filterFilesystemBrowseEntries } from "@t3tools/client-runtime/state/filesystem";
+import {
+  filterFilesystemBrowseEntries,
+  findBrowseEntryNamed,
+} from "@t3tools/client-runtime/state/filesystem";
 import {
   makeChatTitleStrength,
   resolveThreadSearchActivityAt,
@@ -32,6 +37,32 @@ export const RECENT_THREAD_LIMIT = 12;
 export const THREAD_SEARCH_RESULT_LIMIT = 100;
 export const ITEM_ICON_CLASS = "size-4 text-icon-muted";
 export const ADDON_ICON_CLASS = "size-4";
+
+/** Only leading filters change the search. The words after them search chat metadata locally. */
+export function parsePaletteChatFilter(query: string) {
+  const text = query.trimStart();
+  const subagents = /^is:subagent(?:\s+|$)/i.exec(text);
+  const rest = subagents ? text.slice(subagents[0].length) : text;
+  const status =
+    /^(?:is:(working|waiting|failed|limited|approval|input|ready|muted)|has:(draft|pins)|pr:(open|merged|failing))(?:\s+|$)/i.exec(
+      rest,
+    );
+  if (!subagents && !status) return null;
+  return {
+    subagents: subagents !== null,
+    prefix: [subagents && "is:subagent", status?.[0].trim().toLowerCase()]
+      .filter(Boolean)
+      .join(" "),
+    status: (status?.[1] ?? status?.[2])?.toLowerCase(),
+    pr: status?.[3]?.toLowerCase(),
+    query: status ? rest.slice(status[0].length) : rest,
+  };
+}
+
+export function paletteChatStatus(thread: SidebarThreadSummary) {
+  const status = resolveChatStatus(thread);
+  return status === "working" && turnWait(thread.source) !== null ? "waiting" : status;
+}
 
 /** A PR's relations include archived threads that normal palette search omits. */
 export function buildLinkedThreadActionItems(
@@ -162,7 +193,7 @@ export interface CommandPaletteItem {
   readonly activityAt?: string;
   readonly presentation?: () => Pick<
     CommandPaletteItem,
-    "description" | "activityAt" | "titleLeadingContent" | "titleTrailingContent"
+    "icon" | "description" | "activityAt" | "titleLeadingContent" | "titleTrailingContent"
   >;
   readonly searchRecency?: number;
   readonly searchAboutTerms?: ReadonlyArray<string>;
@@ -223,6 +254,11 @@ export type CommandPaletteRow =
       readonly itemIndex: number | null;
     };
 
+/** Chat IDs can repeat on another computer. Keep the bare ID for search and privacy labels. */
+export function paletteItemKey(item: CommandPaletteItem) {
+  return item.threadSearchKey ?? item.value;
+}
+
 /**
  * Flattens groups into the rows a virtualized list renders. `itemValues` is the
  * highlightable item order Base UI navigates; `rowIndexByItemIndex` maps a
@@ -242,12 +278,13 @@ export function buildCommandPaletteRows(groups: ReadonlyArray<CommandPaletteGrou
       });
     }
     for (const item of group.items) {
+      const key = paletteItemKey(item);
       const itemIndex = item.disabled ? null : itemValues.length;
       if (itemIndex !== null) {
-        itemValues.push(item.value);
+        itemValues.push(key);
         rowIndexByItemIndex.push(rows.length);
       }
-      rows.push({ kind: "item", key: `${group.value}:${item.value}`, item, itemIndex });
+      rows.push({ kind: "item", key: `${group.value}:${key}`, item, itemIndex });
     }
   }
   return { rows, itemValues, rowIndexByItemIndex };
@@ -261,7 +298,7 @@ export function findHighlightedCommandPaletteItem(
   if (highlightedItemValue === null) return null;
   for (const group of groups) {
     for (const item of group.items) {
-      if (item.value === highlightedItemValue && !item.disabled) return item;
+      if (paletteItemKey(item) === highlightedItemValue && !item.disabled) return item;
     }
   }
   return null;
@@ -385,6 +422,7 @@ export function buildThreadActionItems<TThread extends BuildThreadActionItemsThr
   projectTitleById: ReadonlyMap<Project["id"], string>;
   sortOrder: SidebarThreadSortOrder;
   icon: ReactNode;
+  renderIcon?: (thread: TThread) => ReactNode;
   /** Optional content rendered inline before the title text per-thread. */
   renderLeadingContent?: (thread: TThread) => ReactNode;
   /** Optional content rendered inline after the title text per-thread. */
@@ -427,6 +465,7 @@ export function buildThreadActionItems<TThread extends BuildThreadActionItemsThr
       const leadingContent = input.renderLeadingContent?.(thread);
       const trailingContent = input.renderTrailingContent?.(thread);
       return {
+        icon: input.renderIcon?.(thread) ?? input.icon,
         description: input.renderDescription
           ? input.renderDescription(thread, { projectTitle })
           : descriptionParts.join(` · `),
@@ -577,15 +616,18 @@ export function filterCommandPaletteGroups(input: {
   activeGroups: ReadonlyArray<CommandPaletteGroup>;
   query: string;
   isInSubmenu: boolean;
+  onlyChats?: boolean;
   projectSearchItems: ReadonlyArray<CommandPaletteActionItem>;
   settingsSearchItems?: ReadonlyArray<CommandPaletteActionItem>;
   threadSearchItems: ReadonlyArray<CommandPaletteActionItem>;
 }): CommandPaletteGroup[] {
-  const isActionsFilter = input.query.startsWith(">");
+  const isActionsFilter = !input.onlyChats && input.query.startsWith(">");
   const searchQuery = isActionsFilter ? input.query.slice(1) : input.query;
   const normalizedQuery = normalizeSearchText(searchQuery);
+  const chatGroup = { value: "threads-search", label: "Chats", items: input.threadSearchItems };
 
   if (normalizedQuery.length === 0) {
+    if (input.onlyChats) return chatGroup.items.length ? [chatGroup] : [];
     if (isActionsFilter) {
       return input.activeGroups.filter((group) => group.value === "actions");
     }
@@ -605,7 +647,7 @@ export function filterCommandPaletteGroups(input: {
   const queryTokens = normalizedQuery.split(" ");
   const fuzzyQuery = normalizedQuery.replaceAll(" ", "");
 
-  let baseGroups = [...input.activeGroups];
+  let baseGroups = input.onlyChats ? [] : [...input.activeGroups];
   if (isActionsFilter) {
     baseGroups = baseGroups.filter((group) => group.value === "actions");
   } else if (!input.isInSubmenu) {
@@ -628,14 +670,14 @@ export function filterCommandPaletteGroups(input: {
     }
   }
   if (!input.isInSubmenu && !isActionsFilter) {
-    if (input.projectSearchItems.length > 0) {
+    if (!input.onlyChats && input.projectSearchItems.length > 0) {
       searchableGroups.push({
         value: "projects-search",
         label: "Projects",
         items: input.projectSearchItems,
       });
     }
-    if (input.settingsSearchItems && input.settingsSearchItems.length > 0) {
+    if (!input.onlyChats && input.settingsSearchItems && input.settingsSearchItems.length > 0) {
       searchableGroups.push({
         value: "settings-search",
         label: "Settings",
@@ -643,15 +685,11 @@ export function filterCommandPaletteGroups(input: {
       });
     }
     if (input.threadSearchItems.length > 0) {
-      searchableGroups.push({
-        value: "threads-search",
-        label: "Chats",
-        items: input.threadSearchItems,
-      });
+      searchableGroups.push(chatGroup);
     }
   }
 
-  return searchableGroups.flatMap((group) => {
+  const results = searchableGroups.flatMap((group) => {
     const cached = groupSearchCache.get(group.items);
     let items: Array<CommandPaletteActionItem | CommandPaletteSubmenuItem>;
     if (cached?.query === normalizedQuery) {
@@ -778,6 +816,27 @@ export function filterCommandPaletteGroups(input: {
     }
     return [{ value: group.value, label: group.label, items }];
   });
+
+  // Settings list their title and section first, then aliases the row never shows.
+  // Keep visible settings matches in place, but let a matching chat lead aliases. Any title
+  // counts: a message match that arrives later can become the first chat.
+  const chats = results.at(-1);
+  const settings = results.at(-2);
+  if (
+    chats?.value === "threads-search" &&
+    settings?.value === "settings-search" &&
+    chats.items.some((chat) => {
+      const { title } = itemSearchData(chat);
+      return queryTokens.every((word) => title.includes(word));
+    }) &&
+    !settings.items.some((item) => {
+      const visible = itemSearchData(item).fields.slice(0, 2);
+      return queryTokens.every((word) => visible.some((field) => field.includes(word)));
+    })
+  ) {
+    results.splice(-2, 2, chats, settings);
+  }
+  return results;
 }
 
 export function buildBrowseGroups(input: {
@@ -836,7 +895,7 @@ export function filterPinnedBrowseEntries(input: {
   const { visibleEntries } = filterFilesystemBrowseEntries(input.browseEntries, visibleFilterQuery);
   const exactEntry =
     input.filterQuery.length > 0
-      ? (input.browseEntries.find((entry) => namesMatch(entry.name, input.filterQuery)) ?? null)
+      ? findBrowseEntryNamed(input.browseEntries, input.filterQuery, namesMatch)
       : null;
   return { visibleEntries, exactEntry };
 }

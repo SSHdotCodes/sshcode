@@ -6,6 +6,7 @@ import {
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
 import { copySorted } from "@t3tools/shared/Array";
+import { projectedUserActions } from "./orchestrationV2Projection.ts";
 
 type Projection = OrchestrationV2ThreadProjection;
 type Run = Projection["runs"][number];
@@ -200,7 +201,12 @@ export function deriveThreadQueueWorkflowState(projection: Projection): ThreadQu
             turn.status === "running",
         )
       : undefined;
-  const stopping = isActiveThreadRunStopping(projection, activeRun);
+  const stopping =
+    activeRun !== null &&
+    isActiveThreadRunStopping(
+      { runs: projection.runs, turnItems: projectedUserActions(projection.turnItems ?? []) },
+      activeRun,
+    );
   const steering = providerSteeringExecution(session);
   const steeringUnavailableReason =
     runningTurn?.steeringUnavailable === true ||
@@ -231,7 +237,8 @@ export function deriveThreadQueueWorkflowState(projection: Projection): ThreadQu
     activeRun,
     queuedRuns,
     isHeld,
-    canReorder: capabilities?.supportsQueuedMessages === true,
+    // Restart agent drops the session, but the server still owns the held queue.
+    canReorder: capabilities?.supportsQueuedMessages ?? (isHeld && queuedRuns.length > 1),
     canPromoteToSteer:
       !stopping &&
       !isHeld &&

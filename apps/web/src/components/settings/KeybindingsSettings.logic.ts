@@ -117,6 +117,36 @@ export function whenAstToExpression(node: KeybindingWhenNode | undefined): strin
   }
 }
 
+// Only describe complete, known conditions. The editor and saved binding keep the expression.
+const WHEN_LABELS = new Map([
+  ["", "Always"],
+  ["true", "Always"],
+  ["false", "Never"],
+  ["!terminalFocus", "Outside the terminal"],
+  ["terminalFocus", "In the terminal"],
+  ["rightPanelOpen && !terminalFocus", "Right panel open, outside the terminal"],
+  ["previewFocus", "In the browser panel"],
+  ["previewFocus && isDesktop", "Desktop · in the browser panel"],
+  ["!terminalFocus && !previewFocus", "Outside the terminal and browser panel"],
+  [
+    "(!terminalFocus && !previewFocus) && !modelPickerOpen",
+    "Model picker closed, outside the terminal and browser panel",
+  ],
+  ["!terminalFocus && !editableFocus", "Outside the terminal and text fields"],
+  ["composerFocus", "In the message box"],
+  ["composerFocus && turnRunning", "In the message box while working"],
+  ["composerFocus && draftThreadRoute", "In a new chat’s message box"],
+  ["composerFocus && !draftThreadRoute", "In an existing chat’s message box"],
+  ["!modelPickerOpen && isDesktop", "Desktop · model picker closed"],
+  ["modelPickerOpen && isDesktop", "Desktop · model picker open"],
+  ["modelPickerOpen", "Model picker open"],
+  ["usagePageOpen", "On the Usage page"],
+]);
+
+export function whenLabel(expression: string) {
+  return WHEN_LABELS.get(expression) ?? expression;
+}
+
 export function whenNodeRemoveLabel(node: KeybindingWhenNode, depth: number): string {
   if (depth === 0) return "Clear all conditions";
   if (node.type === "identifier" || (node.type === "not" && node.node.type === "identifier")) {
@@ -394,6 +424,7 @@ export function buildKeybindingRows(
       row.key.toLowerCase().includes(normalizedQuery) ||
       shortcutHasKeys(row.binding.shortcut, normalizedQuery, platform) ||
       row.when.toLowerCase().includes(normalizedQuery) ||
+      whenLabel(row.when).toLowerCase().includes(normalizedQuery) ||
       row.source.toLowerCase().includes(normalizedQuery)
     );
   });

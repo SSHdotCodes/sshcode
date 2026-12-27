@@ -296,6 +296,7 @@ function serializeNode(node: Node): string {
       return serializeCodeBlock(element);
     case "CODE": {
       const content = element.textContent ?? "";
+      if (content === "") return "";
       return isBlockCodeElement(element, content) ? content : wrapInlineCode(content);
     }
     case "STRONG":
@@ -796,23 +797,29 @@ export function serializeTableElementToHtml(table: Element): string {
     direction === "rtl" ||
     (direction !== "ltr" &&
       table.ownerDocument?.defaultView?.getComputedStyle(table).direction === "rtl");
+  // A rowspan ends at its row group. Only merge sections when that boundary is immaterial.
+  const hasRowSpans = table.querySelector("[rowspan]") !== null;
   const lines: string[] = [];
-  let looseRows: Element[] = [];
-  const flushLooseRows = () => {
-    lines.push(...htmlTableSection("tbody", looseRows, rtl));
-    looseRows = [];
+  let bodyRows: Element[] = [];
+  const flushBodyRows = () => {
+    lines.push(...htmlTableSection("tbody", bodyRows, rtl));
+    bodyRows = [];
   };
   for (const child of table.children) {
     if (child.tagName === "TR") {
-      looseRows.push(child);
+      bodyRows.push(child);
       continue;
     }
     if (!TABLE_SECTION_TAGS.has(child.tagName)) continue;
-    flushLooseRows();
     const rows = [...child.children].filter((row) => row.tagName === "TR");
+    if (child.tagName === "TBODY" && !hasRowSpans) {
+      bodyRows.push(...rows);
+      continue;
+    }
+    flushBodyRows();
     lines.push(...htmlTableSection(child.tagName.toLowerCase(), rows, rtl));
   }
-  flushLooseRows();
+  flushBodyRows();
   const open = `<table dir="${rtl ? "rtl" : "ltr"}" style="${HTML_TABLE_STYLE}">`;
   return lines.length > 0 ? [open, ...lines, "</table>"].join("\n") : "";
 }
@@ -898,6 +905,46 @@ function keepStartListNumbers(range: Range, container: Element): void {
   }
 }
 
+/** A range clones only the descendants of its common ancestor. Rebuild the missing table
+ * around selected sections, rows or cells, leaving a selection inside one cell as text. */
+function restoreSelectedTable(container: Element, ancestor: Element, range: Range) {
+  if (!ancestor.matches("table, thead, tbody, tfoot, tr")) return;
+  const source = ancestor.closest("table");
+  if (!source) return;
+  const table = document.createElement("table");
+  if (source.dir) table.dir = source.dir;
+  if (ancestor.tagName === "TR") {
+    const section =
+      ancestor.parentElement?.tagName === "THEAD" ? table.createTHead() : table.createTBody();
+    section.insertRow().append(...container.childNodes);
+  } else {
+    table.append(...container.childNodes);
+  }
+
+  // Markdown takes its width from row one. Pad a partial first or last row
+  // to keep every value under its own column without copying unselected text.
+  const padRow = (node: Node, copy: HTMLTableRowElement, side: "start" | "end") => {
+    const row = (node instanceof Element ? node : node.parentElement)?.closest("tr");
+    if (!row || row.closest("table") !== source || !copy.cells.length) return;
+    const cells = [...row.cells];
+    const omitted =
+      side === "start" ? cells.slice(0, -copy.cells.length) : cells.slice(copy.cells.length);
+    const blanks = omitted.map((cell) => {
+      const blank = document.createElement(cell.localName);
+      blank.style.textAlign = cell.style.textAlign;
+      if (cell.colSpan > 1) blank.setAttribute("colspan", String(cell.colSpan));
+      return blank;
+    });
+    if (side === "start") copy.prepend(...blanks);
+    else copy.append(...blanks);
+  };
+  if (table.rows.length > 1) {
+    padRow(range.startContainer, table.rows[0]!, "start");
+    padRow(range.endContainer, table.rows[table.rows.length - 1]!, "end");
+  }
+  container.replaceChildren(table);
+}
+
 /**
  * What a selection copies as. An element with `data-markdown-copy` copies as that text, so an empty
  * one marks what stands around a message (its time, its buttons) and is never part of a copy.
@@ -926,6 +973,8 @@ export function chatMarkdownClipboardPayload(
     const ancestor = range.commonAncestorContainer;
     const ancestorElement =
       ancestor.nodeType === Node.ELEMENT_NODE ? (ancestor as Element) : ancestor.parentElement;
+    if (ancestorElement && rows.length === 0)
+      restoreSelectedTable(container, ancestorElement, expanded);
     if (!startMath && !endMath && ancestorElement?.closest("pre")) {
       const text = range.toString();
       if (text) {

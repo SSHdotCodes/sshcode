@@ -10,7 +10,7 @@ import { onOpenCommandPalette } from "../commandPaletteBus";
 import { ComposerHandleContext } from "../composerHandleContext";
 import { readConfirmDialogState } from "../confirmDialog";
 import { useTheme } from "../hooks/useTheme";
-import { resolveShortcutCommand } from "../keybindings";
+import { isKeyboardShortcutsHelpEvent, resolveShortcutCommand } from "../keybindings";
 import { whenIdle } from "../lib/idleWork";
 import { lazyWithPreload } from "../lib/lazyWithPreload";
 import { isPreviewFocused } from "../lib/previewFocus";
@@ -21,7 +21,6 @@ import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../termina
 import { resolveThreadRouteTarget } from "../threadRoutes";
 import type { ChatComposerHandle } from "./chat/ChatComposer";
 import { reduceCommandPaletteUiState, type SearchOverlayMode } from "./CommandPalette.logic";
-import { isKeyboardShortcutsHelpEvent } from "./KeyboardShortcuts.logic";
 import { toggleThemeEditorForTheme } from "./settings/themeEditorStore";
 import { CommandDialog } from "./ui/command";
 import { stackedThreadToast, toastManager } from "./ui/toast";

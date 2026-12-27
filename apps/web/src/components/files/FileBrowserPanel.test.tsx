@@ -12,13 +12,17 @@ const state = vi.hoisted(() => ({
     resetPaths: vi.fn(),
     batch: vi.fn(),
     setGitStatus: vi.fn(),
+    getItem: () => null,
     isSearchOpen: () => false,
     subscribe: () => () => {},
     getFocusedPath: (): string | null => state.marked,
+    setSearch: vi.fn(),
   },
   marked: null as string | null,
   matches: [] as string[],
+  answer: { entries: [] as Array<{ path: string; kind: "file" }> },
   step: vi.fn(),
+  searched: vi.fn(),
   directory: {
     entries: [{ path: "README.md", kind: "file" }],
     ready: true,
@@ -39,7 +43,11 @@ vi.mock("@pierre/trees/react", async () => {
       const [value, setValue] = useState("");
       return {
         value,
-        setValue,
+        setValue: (next: string) => {
+          state.searched(next);
+          // The library keeps what it compares with, not what was typed.
+          setValue(next.trim().toLowerCase());
+        },
         close: () => setValue(""),
         matchingPaths: state.matches,
         focusNextMatch: () => state.step(1),
@@ -55,7 +63,7 @@ vi.mock("~/state/filesystem", () => ({
 vi.mock("~/state/projects", () => ({ projectEnvironment: { searchEntries: () => "search" } }));
 vi.mock("~/state/query", () => ({
   useEnvironmentQuery: (atom: unknown) => ({
-    data: atom && state.settled ? { entries: [] } : null,
+    data: atom && state.settled ? state.answer : null,
     isSuccess: Boolean(atom) && state.settled,
     isPending: Boolean(atom) && state.checking,
     error: null,
@@ -133,6 +141,116 @@ it("waits through debounce and initial fetch before showing no results for the c
     vi.unstubAllGlobals();
     state.checking = false;
     vi.useRealTimers();
+  }
+});
+
+it("searches the tree for a name as it is stored, and leaves the typed one alone", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const listed = state.directory;
+  state.directory = {
+    ...listed,
+    entries: ["회의록.md".normalize("NFD"), "메모.md"].map((path) => ({ path, kind: "file" })),
+  };
+  const type = async (value: string) =>
+    act(async () => {
+      const input = host.querySelector("input")!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  try {
+    await act(async () =>
+      root.render(
+        <FileBrowserPanel
+          environmentId={EnvironmentId.make("local")}
+          threadId={ThreadId.make("thread")}
+          cwd="/korean-repo"
+          projectName="Project"
+          selectedPath={null}
+          selectedPathRevealId={0}
+          onOpenFile={() => {}}
+          workspaceMutationId={null}
+        />,
+      ),
+    );
+    await type("회의");
+    expect(state.searched).toHaveBeenLastCalledWith("회의".normalize("NFD"));
+    expect(host.querySelector("input")!.value).toBe("회의");
+    // A pasted name can also have the decomposed spelling on a computer using NFC.
+    await type("메모".normalize("NFD"));
+    expect(state.searched).toHaveBeenLastCalledWith("메모");
+    expect(host.querySelector("input")!.value).toBe("메모".normalize("NFD"));
+    await type("메모");
+    expect(state.searched).toHaveBeenLastCalledWith("메모");
+    // A space at the end is on its way to the next word.
+    await type("My ");
+    expect(host.querySelector("input")!.value).toBe("My ");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+    state.directory = listed;
+  }
+});
+
+it("shows the best find when no name has the words as they were typed", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  state.settled = true;
+  state.answer = {
+    entries: ["src/app/main.go", "src/main_go.ts"].map((path) => ({ path, kind: "file" })),
+  };
+  state.model.setSearch.mockClear();
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const type = async (value: string) => {
+    await act(async () => {
+      const input = host.querySelector("input")!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+    });
+  };
+  try {
+    await act(async () =>
+      root.render(
+        <FileBrowserPanel
+          environmentId={EnvironmentId.make("local")}
+          threadId={ThreadId.make("thread")}
+          cwd="/loose-repo"
+          projectName="Project"
+          selectedPath={null}
+          selectedPathRevealId={0}
+          onOpenFile={() => {}}
+          workspaceMutationId={null}
+        />,
+      ),
+    );
+    await type("main go");
+    expect(state.model.setSearch).toHaveBeenLastCalledWith("src/app/main.go");
+    expect(host.textContent).toContain("More matches available");
+    expect(host.querySelector("input")!.value).toBe("main go");
+    // These words are in a name, so the tree itself shows every one that has them.
+    state.model.setSearch.mockClear();
+    await type("main");
+    expect(state.model.setSearch).not.toHaveBeenCalled();
+    expect(host.textContent).not.toContain("More matches available");
+    // Pierre reads a Windows separator as a slash. Keep both matching paths visible.
+    await type("src\\");
+    expect(host.textContent).not.toContain("More matches available");
+    expect(host.querySelector("input")!.value).toBe("src\\");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    state.settled = false;
+    state.answer = { entries: [] };
   }
 });
 

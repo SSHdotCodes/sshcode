@@ -21,6 +21,8 @@ import {
 } from "../provider/acp/AntigravityProtocol.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
+import { CLAUDE_CONTEXT_FULL_MESSAGE, CLAUDE_PROVIDER } from "./Adapters/ClaudeAdapterV2.ts";
+import { isCompactionCommand } from "./CommandPolicy.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 
@@ -38,6 +40,10 @@ import * as ThreadManagement from "./ThreadManagementService.ts";
  * fails too. Its adapter retires the session instead, and the next turn starts a
  * fresh native session with this chat's history. The worker sends that turn only
  * when it cannot repeat anything: see `mediaLimitPromptRecoveryIsSafe`.
+ *
+ * Claude refuses every further message the same way once a chat has grown past its model's
+ * context window, which happens when its own compaction is off or gave up. `/compact` still
+ * works then, and what it refused is in the history, so the same two commands get it going.
  */
 
 /** The provider wording, kept loose enough for other gateways' versions of it. */
@@ -90,11 +96,14 @@ type SessionRunInput = {
   readonly attempts: OrchestrationV2ThreadProjection["attempts"];
 };
 
-/** The last run before `run` that went to the session its Antigravity provider thread holds now. */
-function previousSessionRun(input: SessionRunInput): OrchestrationV2Run | undefined {
+/** The last run before `run` that went to the session its provider thread holds now. */
+export function previousSessionRun(
+  input: SessionRunInput,
+  driver: string,
+): OrchestrationV2Run | undefined {
   const { run, providerThread } = input;
   const nativeId = providerThread.nativeThreadRef?.nativeId;
-  if (providerThread.driver !== ANTIGRAVITY_DRIVER || nativeId == null) return undefined;
+  if (providerThread.driver !== driver || nativeId == null) return undefined;
   const previous = input.runs.findLast(
     (source) =>
       source.ordinal < run.ordinal &&
@@ -126,7 +135,7 @@ export function mediaLimitedSessionCandidate(
     !isExplicitUserRequest(input.message)
   )
     return undefined;
-  const previous = previousSessionRun(input);
+  const previous = previousSessionRun(input, ANTIGRAVITY_DRIVER);
   return previous?.status === "completed" || previous?.status === "failed" ? previous : undefined;
 }
 
@@ -154,7 +163,7 @@ export function strandedMediaLimitWorkCandidate(
     )
   )
     return undefined;
-  const previous = previousSessionRun(input);
+  const previous = previousSessionRun(input, ANTIGRAVITY_DRIVER);
   return previous?.status === "failed" ? previous : undefined;
 }
 
@@ -240,13 +249,28 @@ export function freshSessionRecoveryCommand(stop: {
   };
 }
 
+const RECOVERY_WORDS = {
+  "media-limit": {
+    summary: "Compacting: the chat's images passed the provider's size limit",
+    prompt:
+      "Continue where you left off. The chat was compacted because its images passed the provider's size limit; from now on, view images at a smaller size (downscale renders and screenshots first) and only when you need to.",
+  },
+  "context-full": {
+    summary: "Compacting: the chat got too long for the model",
+    prompt:
+      "The chat was compacted because it got too long for the model, which refused the last message. Handle that message now, or go on where you left off.",
+  },
+} as const;
+
 export function mediaLimitRecoveryCommands(
   stop: { readonly threadId: ThreadId; readonly runId: string },
   command: string,
+  cause: keyof typeof RECOVERY_WORDS = "media-limit",
 ): ReadonlyArray<OrchestrationV2Command> {
   // One recovery per failed run, even if a sweep repeats or the server restarts.
-  const compactId = `media-limit-compact:${stop.runId}`;
-  const continueId = `media-limit-continue:${stop.runId}`;
+  const compactId = `${cause}-compact:${stop.runId}`;
+  const continueId = `${cause}-continue:${stop.runId}`;
+  const { summary, prompt } = RECOVERY_WORDS[cause];
   return [
     {
       type: "message.dispatch",
@@ -257,7 +281,7 @@ export function mediaLimitRecoveryCommands(
       notification: {
         source: { kind: "system" },
         outcome: "updated",
-        summary: "Compacting: the chat's images passed the provider's size limit",
+        summary,
       },
       attachments: [],
       // Server notices must queue; the chat is idle, so this starts at once
@@ -271,7 +295,7 @@ export function mediaLimitRecoveryCommands(
       commandId: CommandId.make(continueId),
       messageId: MessageId.make(continueId),
       threadId: stop.threadId,
-      text: "Continue where you left off. The chat was compacted because its images passed the provider's size limit; from now on, view images at a smaller size (downscale renders and screenshots first) and only when you need to.",
+      text: prompt,
       notification: {
         source: { kind: "system" },
         outcome: "updated",
@@ -299,17 +323,59 @@ export const makeSweep = Effect.gen(function* () {
     for (const [threadId, atMs] of recovered) {
       if (nowMs - atMs >= RECOVERY_WINDOW_MS) recovered.delete(threadId);
     }
-    const stops = yield* projections.getSignedOutStops({
-      since: DateTime.makeUnsafe(nowMs - FAILURE_WINDOW_MS),
-      messageContains: MEDIA_LIMIT_MESSAGE,
-    });
+    const stopsBy = (messageContains: string) =>
+      projections.getSignedOutStops({
+        since: DateTime.makeUnsafe(nowMs - FAILURE_WINDOW_MS),
+        messageContains,
+      });
+    const stops = [
+      ...(yield* stopsBy(MEDIA_LIMIT_MESSAGE)).map((stop) => ({
+        stop,
+        cause: "media-limit" as const,
+      })),
+      ...(yield* stopsBy(CLAUDE_CONTEXT_FULL_MESSAGE)).map((stop) => ({
+        stop,
+        cause: "context-full" as const,
+      })),
+    ];
     if (stops.length === 0) return;
     const snapshots = yield* providers.getProviders;
-    for (const stop of stops) {
+    for (const { stop, cause } of stops) {
       if (recovered.has(stop.threadId)) continue;
       const provider = snapshots.find(
         (candidate) => candidate.instanceId === stop.providerInstanceId,
       );
+      if (cause === "context-full") {
+        if (provider?.driver !== CLAUDE_PROVIDER) continue;
+        // A failed /compact or continuation can still be the latest failure after
+        // a restart or when the in-memory recovery window expires. Leave it stopped.
+        const { runs, messages, turnItems } = yield* projections.getThreadRecords(
+          stop.threadId,
+          ["runs", "messages", "turnItems"],
+          {
+            runIds: [stop.runId],
+            messageRunIds: [stop.runId],
+            messageRoles: ["user"],
+            turnItemRunIds: [stop.runId],
+            turnItemTypes: ["error", "run_interrupt_request"],
+          },
+        );
+        const request = messages.find((message) => message.id === runs[0]?.userMessageId);
+        if (
+          !request ||
+          isCompactionCommand(request) ||
+          request.id.startsWith("context-full-continue:") ||
+          ProjectionStore.stopWasRequested(turnItems) ||
+          !turnItems.some(
+            (item) =>
+              item.type === "error" &&
+              item.status === "failed" &&
+              item.failure.class === "provider_error" &&
+              item.failure.message === CLAUDE_CONTEXT_FULL_MESSAGE,
+          )
+        )
+          continue;
+      }
       let commands: ReadonlyArray<OrchestrationV2Command>;
       if (provider?.driver === ANTIGRAVITY_DRIVER) {
         // Its /compact resends the same images. A run that did any work waits for the user.
@@ -323,7 +389,7 @@ export const makeSweep = Effect.gen(function* () {
         const command = compactionCommand(provider);
         if (command === null) continue;
         // A continue without its compaction would hit the same limit at once.
-        commands = mediaLimitRecoveryCommands(stop, command);
+        commands = mediaLimitRecoveryCommands(stop, command, cause);
       }
       if (
         !ProjectionStore.isCurrentRecoveryStop(

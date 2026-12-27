@@ -252,6 +252,7 @@ describe("live display timing and role", () => {
     const messages = [
       { id: "one", runId: "run", role: "assistant" },
       { id: "two", runId: "run", role: "assistant" },
+      { id: "withdrawn", runId: "run", role: "assistant", text: "" },
     ];
     expect(casualMessageRole(messages[0]!, messages, [{ id: "run", status: "completed" }])).toBe(
       "update",

@@ -19,9 +19,12 @@ import {
 } from "@t3tools/client-runtime/preview/server-browser-stream";
 import type {
   EnvironmentId,
+  PreviewNavStatus,
   PreviewStreamHostSetup,
   PreviewViewportSetting,
 } from "@t3tools/contracts";
+import { fixedShortcutKey } from "@t3tools/shared/keybindings";
+import { ChevronDownIcon, ChevronUpIcon, SearchIcon, XIcon } from "lucide-react";
 import {
   type FormEvent,
   type KeyboardEvent,
@@ -31,6 +34,7 @@ import {
   useEffect,
   useEffectEvent,
   useImperativeHandle,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -54,6 +58,7 @@ export interface ServerBrowserHandle {
   readonly navigate: (url: string) => void;
   readonly history: (delta: -1 | 1) => void;
   readonly reload: (options?: { readonly ignoreCache?: boolean }) => void;
+  readonly stopLoading: () => void;
   readonly viewport: (setting: PreviewViewportSetting) => void;
   readonly canvas: () => HTMLCanvasElement | null;
 }
@@ -77,6 +82,7 @@ const WHEEL_LINE_PX = 16;
 
 type MouseInput = Extract<PreviewStreamInput, { type: "mouse" }>;
 type WheelInput = Extract<PreviewStreamInput, { type: "wheel" }>;
+type KeyInput = Extract<PreviewStreamInput, { type: "key" }>;
 
 interface PagePoint {
   readonly x: number;
@@ -162,6 +168,8 @@ export function ServerBrowserSurface(props: {
   readonly threadId: string;
   readonly tabId: string;
   readonly visible: boolean;
+  readonly navStatus?: PreviewNavStatus;
+  readonly agentRecording?: boolean;
   /** Sends the surface size so fill-mode tabs follow it. The floating player scales the page instead. */
   readonly followSize?: boolean;
   /** Floating previews reserve the top edge for their existing hover controls. */
@@ -179,6 +187,8 @@ export function ServerBrowserSurface(props: {
     threadId,
     tabId,
     visible,
+    navStatus,
+    agentRecording,
     followSize = true,
     controlPosition = "top",
     onFirstFrame,
@@ -191,7 +201,10 @@ export function ServerBrowserSurface(props: {
   const access = usePreviewStreamAccess(environmentId);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const statusRef = useRef<HTMLSpanElement | null>(null);
   const keySentRef = useRef(false);
+  /** A sign's keydown, held back for the moment until its keypress says what was typed. */
+  const signKeyRef = useRef<KeyInput | null>(null);
   /** Keys the page was told are down and not yet that they are up. */
   const heldKeysRef = useRef(new Map<string, { key: string; code: string; keyCode: number }>());
   const clientRef = useRef<PreviewStreamClient | null>(null);
@@ -200,6 +213,13 @@ export function ServerBrowserSurface(props: {
   const hasFrameRef = useRef(false);
   const controlRef = useRef<PreviewStreamControl | null>(null);
   const [control, setControl] = useState<PreviewStreamControl | null>(null);
+  const findInput = useRef<HTMLInputElement | null>(null);
+  const findSequence = useRef(0);
+  const [find, setFind] = useState<{
+    text: string;
+    pending?: number;
+    result?: string;
+  } | null>(null);
   const [promptText, setPromptText] = useState("");
   const [fileChooser, setFileChooser] = useState<PreviewStreamFileChooser | null>(null);
   const [agentCursor, setAgentCursor] = useState<AgentCursorPlacement | null>(null);
@@ -257,6 +277,7 @@ export function ServerBrowserSurface(props: {
   }, []);
 
   const clearInput = useCallback(() => {
+    setFind(null);
     if (inputFrameRef.current !== null) cancelAnimationFrame(inputFrameRef.current);
     inputFrameRef.current = null;
     pendingMoveRef.current = pendingWheelRef.current = null;
@@ -265,8 +286,12 @@ export function ServerBrowserSurface(props: {
     lastClickRef.current = null;
     touchRef.current = probeRef.current = lastProbeRef.current = null;
     keySentRef.current = false;
-    if (inputRef.current) inputRef.current.value = INPUT_SENTINEL;
-    inputRef.current?.blur();
+    const input = inputRef.current;
+    if (input) {
+      input.value = INPUT_SENTINEL;
+      if (input.ownerDocument?.activeElement === input)
+        canvasRef.current?.focus({ preventScroll: true });
+    }
   }, []);
 
   const flushInput = useCallback(() => {
@@ -341,14 +366,70 @@ export function ServerBrowserSurface(props: {
   };
 
   const focusInput = () => inputRef.current?.focus({ preventScroll: true });
+  const openFind = () => {
+    if (!find) setFind({ text: "" });
+    else {
+      findInput.current?.focus();
+      findInput.current?.select();
+    }
+  };
+  const closeFind = () => {
+    setFind(null);
+    focusInput();
+  };
+  const search = (backwards: boolean) => {
+    if (
+      !find?.text ||
+      controlRef.current?.controller !== "you" ||
+      controlRef.current.dialog ||
+      fileChooser
+    )
+      return;
+    const sequence = ++findSequence.current;
+    setFind({ text: find.text, pending: sequence });
+    send({ type: "find", text: find.text, sequence, backwards });
+  };
+  const finding = find !== null;
+  useLayoutEffect(() => {
+    if (finding) findInput.current?.focus({ preventScroll: true });
+  }, [finding]);
+  // Older servers ignore this request. A reply for a previous query can also arrive late.
+  const pendingFind = find?.pending;
+  useEffect(() => {
+    if (pendingFind === undefined) return;
+    const timer = setTimeout(() => {
+      setFind((current) =>
+        current?.pending === pendingFind ? { text: current.text, result: "No response" } : current,
+      );
+    }, 5_000);
+    return () => clearTimeout(timer);
+  }, [pendingFind]);
+
+  // Keep typing out of chat and the previous page while an address loads.
+  // If the user focused something else in the meantime, leave it there.
+  useLayoutEffect(() => {
+    const status = statusRef.current;
+    if (
+      visible &&
+      navStatus?._tag === "Success" &&
+      controlRef.current?.controller === "you" &&
+      status &&
+      status.ownerDocument.activeElement === status
+    )
+      inputRef.current?.focus({ preventScroll: true });
+  }, [navStatus, visible]);
 
   useImperativeHandle(
     ref,
     () => ({
-      navigate: (url) => send({ type: "navigate", url }),
+      navigate: (url) => {
+        if (clientRef.current?.send({ type: "navigate", url }))
+          statusRef.current?.focus({ preventScroll: true });
+      },
       history: (delta) => send({ type: "history", delta }),
       reload: (options) =>
         send({ type: "reload", ...(options?.ignoreCache ? { ignoreCache: true } : {}) }),
+      stopLoading: () => send({ type: "stopLoading" }),
       viewport: (setting) => send({ type: "viewport", setting }),
       canvas: () => (hasFrameRef.current ? canvasRef.current : null),
     }),
@@ -438,9 +519,22 @@ export function ServerBrowserSurface(props: {
           if (placed) setAgentCursor(placed);
         },
         onClipboard: (text) => void copyPageText(text),
+        onFind: (sequence, found) => {
+          setFind((current) =>
+            current?.pending === sequence
+              ? {
+                  text: current.text,
+                  result: found === null ? "Unavailable" : found ? "Found" : "No match",
+                }
+              : current,
+          );
+        },
         onDownload: (download) => offerDownload(environmentId, download),
         onPopup: popupOpened,
-        onFileChooser: setFileChooser,
+        onFileChooser: (chooser) => {
+          setFileChooser(chooser);
+          if (chooser) setFind(null);
+        },
         onViewport: (viewport) => {
           viewportRef.current = viewport;
           viewportChanged(viewport);
@@ -455,6 +549,7 @@ export function ServerBrowserSurface(props: {
             next.dialog?.defaultValue !== previous?.dialog?.defaultValue
           )
             setPromptText(next.dialog?.defaultValue ?? "");
+          if (next.dialog !== null) setFind(null);
           if (next.controller !== "you") {
             clearInput();
           } else if (previous?.controller !== "you") {
@@ -549,6 +644,9 @@ export function ServerBrowserSurface(props: {
   );
 
   const handlePointer = (event: PointerEvent<HTMLCanvasElement>) => {
+    // A click on a watched page must take focus off the chat draft too.
+    if (event.type === "pointerdown" && document.activeElement !== inputRef.current)
+      event.currentTarget.focus({ preventScroll: true });
     if (controlRef.current?.controller !== "you") return;
     const { type, pointerId, clientX, clientY } = event;
     const cancelled = type === "pointercancel";
@@ -707,6 +805,7 @@ export function ServerBrowserSurface(props: {
   const handleKey = (action: "down" | "up", event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (controlRef.current?.controller !== "you") return;
     keySentRef.current = false;
+    signKeyRef.current = null;
     // IME and soft keyboards deliver text through composition and input events.
     if (
       event.nativeEvent.isComposing ||
@@ -726,7 +825,7 @@ export function ServerBrowserSurface(props: {
     const shortcut = event.ctrlKey || event.metaKey;
     // Paste arrives as a paste event carrying this device's clipboard. Copy and cut run
     // in the page, which sends the copied text back. Shift+Insert is the same paste.
-    if (shortcut && event.key.toLowerCase() === "v") return;
+    if (shortcut && fixedShortcutKey(event) === "v") return;
     if (event.shiftKey && event.key === "Insert") return;
     // Enter carries "\r" like Puppeteer's key table, so forms submit and textareas break lines.
     const text = shortcut
@@ -743,14 +842,21 @@ export function ServerBrowserSurface(props: {
       // macOS never says that a key pressed together with Cmd was let go of.
       if (event.key === "Meta") releaseHeldKeys();
     }
-    send({
+    const message: KeyInput = {
       type: "key",
       action,
       ...key,
       ...(action === "down" && text !== undefined ? { text } : {}),
       ...(event.repeat ? { repeat: true } : {}),
       modifiers: previewStreamModifiers(event),
-    });
+    };
+    // A Chinese input method makes `，` of a comma, and on macOS and Linux only the keypress says so.
+    if (message.text && !event.altKey && /^[^\p{L}\s]$/u.test(message.text)) {
+      signKeyRef.current = message;
+      event.stopPropagation();
+      return;
+    }
+    send(message);
     // Some Android keyboards edit the textarea even when keydown is prevented.
     keySentRef.current =
       action === "down" &&
@@ -760,6 +866,15 @@ export function ServerBrowserSurface(props: {
     if (shortcut) return;
     event.preventDefault();
     event.stopPropagation();
+  };
+
+  const handleKeyPress = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    const sign = signKeyRef.current;
+    if (!sign) return;
+    signKeyRef.current = null;
+    send({ ...sign, text: event.key });
+    keySentRef.current = true;
+    event.preventDefault();
   };
 
   const handleInput = (event: FormEvent<HTMLTextAreaElement>) => {
@@ -781,6 +896,29 @@ export function ServerBrowserSurface(props: {
     <div
       className={cn("relative flex flex-col overflow-hidden", className)}
       data-server-browser-surface={tabId}
+      onKeyDownCapture={(event) => {
+        if (
+          control?.controller !== "you" ||
+          control.dialog ||
+          fileChooser ||
+          event.nativeEvent.isComposing
+        )
+          return;
+        if (
+          (event.metaKey || event.ctrlKey) &&
+          !event.altKey &&
+          !event.shiftKey &&
+          fixedShortcutKey(event) === "f"
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+          openFind();
+        } else if (find && event.key === "Escape" && !event.shiftKey) {
+          event.preventDefault();
+          event.stopPropagation();
+          closeFind();
+        }
+      }}
     >
       <div
         className={cn(
@@ -788,26 +926,100 @@ export function ServerBrowserSurface(props: {
           controlPosition === "bottom" ? "order-last border-t" : "border-b",
         )}
       >
-        <span role="status" className="text-xs text-muted-foreground">
+        <span ref={statusRef} tabIndex={-1} role="status" className="text-xs text-muted-foreground">
+          {agentRecording ? (
+            <span className="font-medium text-destructive">Recording · </span>
+          ) : null}
           {previewStreamControlLabel(control)}
         </span>
-        {control?.canOperate ? (
-          <Button
-            variant="outline"
-            size="xs"
-            disabled={control.controller === "another-viewer"}
-            onClick={() =>
-              send({ type: control.controller === "you" ? "releaseControl" : "takeControl" })
-            }
-          >
-            {control.controller === "you" ? "Release control" : "Take control"}
-          </Button>
-        ) : null}
+        <div className="flex shrink-0 items-center gap-1">
+          {control?.controller === "you" && !control.dialog && !fileChooser ? (
+            <Button
+              size="icon-xs"
+              variant="ghost"
+              aria-label="Find in page"
+              title="Find in page"
+              onClick={openFind}
+            >
+              <SearchIcon />
+            </Button>
+          ) : null}
+          {control?.canOperate ? (
+            <Button
+              variant="outline"
+              size="xs"
+              disabled={control.controller === "another-viewer"}
+              onClick={() =>
+                send({ type: control.controller === "you" ? "releaseControl" : "takeControl" })
+              }
+            >
+              {control.controller === "you" ? "Release control" : "Take control"}
+            </Button>
+          ) : null}
+        </div>
       </div>
+      {find && control?.controller === "you" && !control.dialog && !fileChooser ? (
+        <div
+          role="search"
+          aria-label="Find in page"
+          className="flex shrink-0 items-center gap-1 border-b bg-background px-2 py-1"
+        >
+          <div className="min-w-0 flex-1">
+            <Input
+              nativeInput
+              ref={findInput}
+              type="search"
+              size="compact"
+              aria-label="Find in page"
+              placeholder="Find in page"
+              autoComplete="off"
+              spellCheck={false}
+              value={find.text}
+              onChange={(event) => setFind({ text: event.target.value })}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  search(event.shiftKey);
+                }
+              }}
+            />
+          </div>
+          <span role="status" className="text-xs text-muted-foreground">
+            {find.pending ? "Searching…" : find.result}
+          </span>
+          <Button
+            size="icon-xs"
+            variant="ghost"
+            aria-label="Previous match"
+            disabled={!find.text}
+            onClick={() => search(true)}
+          >
+            <ChevronUpIcon />
+          </Button>
+          <Button
+            size="icon-xs"
+            variant="ghost"
+            aria-label="Next match"
+            disabled={!find.text}
+            onClick={() => search(false)}
+          >
+            <ChevronDownIcon />
+          </Button>
+          <Button size="icon-xs" variant="ghost" aria-label="Close find" onClick={closeFind}>
+            <XIcon />
+          </Button>
+        </div>
+      ) : null}
       <div className="relative min-h-0 flex-1">
         <canvas
           ref={canvasRef}
-          className="block size-full touch-none object-contain"
+          tabIndex={-1}
+          aria-label={previewStreamControlLabel(control)}
+          className={cn(
+            "block size-full touch-none object-contain",
+            control?.controller !== "you" && "cursor-not-allowed",
+          )}
           onPointerDown={handlePointer}
           onPointerMove={handlePointer}
           onPointerUp={handlePointer}
@@ -839,6 +1051,7 @@ export function ServerBrowserSurface(props: {
           onBlur={releaseHeldKeys}
           className="sr-only top-0 left-0 text-base"
           onKeyDown={(event) => handleKey("down", event)}
+          onKeyPress={handleKeyPress}
           onKeyUp={(event) => handleKey("up", event)}
           onInput={handleInput}
           onCompositionEnd={(event) => {

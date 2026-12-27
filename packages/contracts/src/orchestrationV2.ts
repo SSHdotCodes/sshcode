@@ -486,6 +486,13 @@ const TitleRegenerationFailure = Schema.Struct({
   message: TrimmedNonEmptyString,
 });
 
+const LinkedEditNote = Schema.Struct({
+  editId: Schema.String,
+  peer: Schema.String,
+  paths: Schema.Array(Schema.String),
+  more: Schema.optional(Schema.Boolean),
+});
+
 export const OrchestrationV2AppThread = Schema.Struct({
   appearance: Schema.optional(ThreadAppearance),
   detectedPicture: Schema.optional(Schema.NullOr(DetectedThreadPicture)),
@@ -493,13 +500,17 @@ export const OrchestrationV2AppThread = Schema.Struct({
   threadLink: Schema.optional(ThreadLink),
   threadLinks: Schema.optional(ThreadLinks),
   threadLinkGuard: Schema.optional(ThreadLinkGuard),
-  linkedEditNote: Schema.optional(
-    Schema.Struct({
-      editId: Schema.String,
-      peer: Schema.String,
-      paths: Schema.Array(Schema.String),
-      more: Schema.optional(Schema.Boolean),
-    }),
+  linkedEditNote: Schema.optional(LinkedEditNote),
+  /** Link notes awaiting confirmation that the agent read the steer carrying them. */
+  linkedSteerNotes: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        runId: RunId,
+        steerId: MessageId,
+        receipts: Schema.Array(Schema.Struct({ linkId: CommandId, key: Schema.String })),
+        linkedEditNote: Schema.optional(LinkedEditNote),
+      }),
+    ),
   ),
   ...OrchestrationV2CreationFields,
   /** Creation receipt only; independent chats have no parent lineage. */
@@ -2068,6 +2079,8 @@ export const GoogleAccountVerificationUrl = TrimmedNonEmptyString.check(
 
 /** The code of a row that only says a program is waited for. Nothing has failed. */
 export const PROVIDER_WAIT_CODE = "provider_wait";
+/** The code of a turn that a person's own act ended, such as restarting its agent. */
+export const TURN_STOPPED_CODE = "turn_stopped";
 
 /**
  * Transport-safe failure information suitable for persistence and display.
@@ -4191,6 +4204,8 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     runId: RunId,
     beforeRunId: Schema.NullOr(RunId),
+    /** Resolve the front at dispatch. Older computers still receive the first visible run as an anchor. */
+    toFront: Schema.optionalKey(Schema.Literal(true)),
   }),
   Schema.Struct({
     type: Schema.Literal("queued-run.cancel"),
@@ -4240,6 +4255,8 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     scopeId: CheckpointScopeId,
     checkpointId: CheckpointId,
+    /** The newest turn the person saw. The undo is refused if a later one is in the chat. */
+    throughRunOrdinal: Schema.optional(NonNegativeInt),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.fork"),
@@ -4525,6 +4542,7 @@ export type OrchestrationV2ServerCommand =
         readonly type:
           | "delegated_task.request"
           | "message.dispatch"
+          | "queued-run.cancel"
           | "runtime-request.respond"
           | "thread.archive"
           | "thread.create"
@@ -4532,6 +4550,10 @@ export type OrchestrationV2ServerCommand =
           | "thread.title.regeneration.complete";
       }
     >
+  | (Extract<OrchestrationV2Command, { readonly type: "queued-run.cancel" }> & {
+      /** Schedule withdrawal keeps a person's saved changes in the chat. */
+      readonly retainEditedMessage?: true;
+    })
   | (Extract<OrchestrationV2Command, { readonly type: "thread.title.regeneration.complete" }> & {
       readonly failure?: string;
     })
@@ -4877,6 +4899,9 @@ export const OrchestrationV2WorktreeThreadIds = Schema.Struct({
   subagentParents: Schema.optionalKey(Schema.Record(Schema.String, ThreadId)),
   /** Commits checked out there that are on no branch, tag or remote: they go with the worktree. */
   looseCommits: Schema.optionalKey(NonNegativeInt),
+  ignoredEntries: Schema.optionalKey(Schema.Array(Schema.String)),
+  moreIgnored: Schema.optionalKey(Schema.Boolean),
+  keptPath: Schema.optionalKey(Schema.String),
 });
 export type OrchestrationV2WorktreeThreadIds = typeof OrchestrationV2WorktreeThreadIds.Type;
 
@@ -4966,6 +4991,8 @@ export type OrchestrationV2ThreadBoundedSnapshot = typeof OrchestrationV2ThreadB
 export const OrchestrationV2ThreadHistoryPage = withRecordIdTable(
   Schema.Struct({
     snapshotSequence: NonNegativeInt,
+    /** A conversation request that opted into receiving a full intermediate page. */
+    includesActivity: Schema.optionalKey(Schema.Literal(true)),
     items: projectedTurnItemArray(
       OrchestrationV2ProjectedTurnItem,
       OrchestrationV2ProjectedTurnItem.mapFields((fields) => ({

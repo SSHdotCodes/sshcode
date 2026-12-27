@@ -343,3 +343,22 @@ export function composerStateAtPromptEnd(
       : detectComposerTrigger(text, expandCollapsedComposerCursor(text, cursor)),
   };
 }
+
+/**
+ * What a written prompt is sent as. Nobody sees the blank lines and spaces around their words, so
+ * those stay behind. The indentation of a first line of several, and empty spreadsheet cells at
+ * either end, are part of what was written.
+ */
+export function sentPromptText(text: string): string {
+  if (!text.trim()) return "";
+  let end = text.length;
+  while (" \r\n".includes(text[end - 1]!)) end -= 1;
+  let start = 0;
+  let at = 0;
+  while (" \r\n".includes(text[at]!)) {
+    at += 1;
+    if (text[at - 1] === "\n") start = at;
+  }
+  const body = text.slice(start, end);
+  return body.includes("\n") ? body : text.slice(at, end);
+}

@@ -307,16 +307,27 @@ it.effect("counts what a chat did since the last visit on the reader", () =>
         occurredAt: thread.updatedAt,
         payload: thread,
       });
+      yield* sql`INSERT INTO orchestration_v2_projection_messages
+        (message_id, thread_id, role, streaming, created_at, updated_at, payload_json)
+        VALUES ('answer', ${threadId}, 'assistant', 0, '2026-08-01T00:00:00.000Z',
+          '2026-08-01T00:00:00.000Z', '{"text":"Done"}')`;
       const connections: Array<unknown> = [];
+      const messageReads: string[] = [];
       const tracer = Tracer.make({
         span: (options) =>
           Object.assign(new Tracer.NativeSpan(options), {
             attribute: (key: string, value: unknown) => {
               if (key === "db.connection") connections.push(value);
+              if (
+                key === "db.query.text" &&
+                typeof value === "string" &&
+                value.includes("orchestration_v2_projection_messages")
+              )
+                messageReads.push(value);
             },
           }),
       });
-      yield* readThreadCatchUp(sql, {
+      const activity = yield* readThreadCatchUp(sql, {
         threadId,
         since: "2026-01-01T00:00:00.000Z",
         through: "2026-12-01T00:00:00.000Z",
@@ -326,6 +337,9 @@ it.effect("counts what a chat did since the last visit on the reader", () =>
       );
       // One transaction, so all its reads run where it began.
       assert.deepEqual(connections, ["reader"]);
+      assert.equal(activity.replies, 1);
+      assert.deepEqual(activity.updates, [{ at: "2026-08-01T00:00:00.000Z", text: "Done" }]);
+      assert.lengthOf(messageReads, 1, "the excerpts already include every reply");
     }).pipe(Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(database))));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
@@ -1053,6 +1067,38 @@ it.effect(
         }
       }),
     ),
+);
+
+it.effect("keeps the latest visible reply on a created chat card after two withdrawals", () =>
+  withMcpChatPreview(({ store, threadId, reply, shellPreview, threadPreview }) =>
+    Effect.gen(function* () {
+      const draft = reply("");
+      if (draft.type !== "message.updated") throw new Error("Expected a message");
+      for (const i of [1, 2]) {
+        const at = DateTime.add(draft.occurredAt, { seconds: i });
+        yield* store.apply({
+          ...draft,
+          id: EventId.make(`withdrawn:${i}`),
+          occurredAt: at,
+          payload: {
+            ...draft.payload,
+            id: MessageId.make(`draft:${i}`),
+            createdAt: at,
+            updatedAt: at,
+          },
+        });
+      }
+      const projection = yield* store.getThreadProjection(threadId);
+      assert.deepEqual(
+        [
+          yield* shellPreview,
+          yield* threadPreview,
+          ProjectionStore.threadShellFromProjection(projection).createdChatPreview,
+        ],
+        ["First draft", "First draft", "First draft"],
+      );
+    }),
+  ),
 );
 
 it.effect(

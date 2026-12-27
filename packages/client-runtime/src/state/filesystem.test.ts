@@ -156,6 +156,16 @@ describe("filesystem browse model", () => {
     expect(filterFilesystemBrowseEntries(entries, ".").visibleEntries).toEqual(entries.slice(0, 1));
     expect(filterFilesystemBrowseEntries(entries, "Code").exactEntry).toEqual(entries[1]);
   });
+
+  it("finds a folder whose accents a Mac stored apart from their letters", () => {
+    const stored = { name: "U\u0308bung", fullPath: "/work/U\u0308bung" };
+    expect(filterFilesystemBrowseEntries([stored], "\u00fcb").visibleEntries).toEqual([stored]);
+    expect(filterFilesystemBrowseEntries([stored], "\u00dcbung").exactEntry).toEqual(stored);
+    // Both can exist side by side on other computers; the one written the same way wins.
+    const typed = { name: "\u00dcbung", fullPath: "/work/\u00dcbung" };
+    expect(filterFilesystemBrowseEntries([stored, typed], "\u00dcbung").exactEntry).toEqual(typed);
+    expect(filterFilesystemBrowseEntries([typed, stored], stored.name).exactEntry).toEqual(stored);
+  });
 });
 
 describe("browse navigation", () => {

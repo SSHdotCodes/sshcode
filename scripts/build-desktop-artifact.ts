@@ -3397,11 +3397,17 @@ export const packWindowsServerAsar = Effect.fn("packWindowsServerAsar")(function
     }
     unpackGlobs.push(`**/${posixPath}`);
   }
+  // ASAR's dot option only applies to discovery. Its separate unpack match
+  // uses the full filename, where ** cannot cross a dot-prefixed directory.
+  const hiddenParents = path
+    .normalize(input.sourceDir)
+    .split(path.sep)
+    .filter((part) => part.startsWith(".") && part !== "." && part !== "..").length;
   yield* Effect.tryPromise({
     try: () =>
       createPackageWithOptions(input.sourceDir, input.asarPath, {
         dot: true,
-        unpack: `{${unpackGlobs.join(",")}}`,
+        unpack: `${"**/.*/".repeat(hiddenParents)}{${unpackGlobs.join(",")}}`,
         // glob 13 (via @electron/asar 4) matches `ignore` relative to `cwd`,
         // not against the absolute paths it crawls, so anchor it at the source.
         globOptions: {

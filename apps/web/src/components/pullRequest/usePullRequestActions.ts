@@ -1,3 +1,4 @@
+import { useRouter } from "@tanstack/react-router";
 import { useAtomCommand } from "~/state/use-atom-command";
 /**
  * The actions a pull request offers, extracted from the detail panel so smaller surfaces — the
@@ -40,6 +41,7 @@ import {
 } from "./pullRequestCheckoutToast";
 import { handoffPrompt, handoffReviewComments, readableFailure } from "./pullRequestDetail.logic";
 import { pullRequestEntryKey, type EnvironmentPullRequestEntry } from "./pullRequestList.logic";
+import { playShowIfOn } from "../fun/shows";
 
 /** Resolve on demand so hidden quick actions do not rebuild the legacy project grouping. */
 export function usePullRequestDefaultMergeMethodResolver(
@@ -182,6 +184,7 @@ export function usePullRequestActionRunner({
       });
       if (result._tag === "Failure") throw squashAtomCommandFailure(result);
       toastManager.add({ type: "success", title: ACTION_SUCCESS_LABELS[action] });
+      if (action === "merge") playShowIfOn("merge-confetti");
       onSuccess?.(action);
     } catch (failure) {
       toastManager.add({
@@ -287,6 +290,7 @@ export function usePullRequestHandoffs({
   environmentId: EnvironmentId;
   detail: PullRequestHandoffDetail | null;
 }) {
+  const router = useRouter();
   const newThread = useNewThreadHandler();
   const project = useProjects().find(
     (item) => item.id === detail?.projectId && item.environmentId === environmentId,
@@ -425,7 +429,10 @@ export function usePullRequestHandoffs({
     });
     if (prepared._tag === "Failure") {
       setHandoff(null);
-      toastManager.update(toastId, pullRequestCheckoutFailedToast(prepared));
+      toastManager.update(
+        toastId,
+        pullRequestCheckoutFailedToast(prepared, environmentId, opened.threadId, router),
+      );
       return;
     }
     // The same thread again, now that there is somewhere to point it at. A local checkout has

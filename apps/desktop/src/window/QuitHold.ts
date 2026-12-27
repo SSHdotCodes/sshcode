@@ -1,6 +1,7 @@
 // @effect-diagnostics globalDate:off globalTimers:off -- Synchronous before-input-event handler; key events must be timed and the watchdog scheduled outside any Effect runtime.
 
 import type { QuitConfirmationMode, QuitShortcutHintEvent } from "@t3tools/contracts";
+import { fixedShortcutKey } from "@t3tools/shared/keybindings";
 
 // The quit accelerator is intercepted in before-input-event, which runs
 // before the native menu accelerator. Quitting from the application menu is
@@ -22,6 +23,7 @@ const QUIT_HOLD_REPEAT_CADENCE_MULTIPLIER = 2;
 export interface QuitHoldKeyInput {
   readonly type: string;
   readonly key: string;
+  readonly code?: string;
   readonly meta: boolean;
   readonly control: boolean;
   readonly alt: boolean;
@@ -100,7 +102,7 @@ export function makeQuitShortcutHandler(
   };
 
   return (event, input) => {
-    const key = input.key.toLowerCase();
+    const key = fixedShortcutKey(input);
     if (input.type === "keyUp") {
       if (key === "q") {
         const shouldQuit = quitOnRelease;

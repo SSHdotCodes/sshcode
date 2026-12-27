@@ -3905,6 +3905,37 @@ it.effect("reloads the cloud provider overlay and emits additions, changes and r
   ),
 );
 
+it.effect("reads MCP servers as other programs write them: httpUrl and disabled", () =>
+  Effect.gen(function* () {
+    const service = yield* ServerSettingsModule.ServerSettingsService;
+    const fs = yield* FileSystem.FileSystem;
+    const { settingsPath, stateDir } = yield* ServerConfig.ServerConfig;
+    yield* fs.makeDirectory(stateDir, { recursive: true });
+    yield* fs.writeFileString(
+      settingsPath,
+      JSON.stringify({
+        mcpServers: {
+          docs: { httpUrl: "https://fixture.invalid/mcp" },
+          // Claude, Cursor and others switch a server off with this word.
+          off: { command: "fixture-server", disabled: true },
+        },
+      }),
+    );
+    yield* service.start;
+    const settings = yield* service.getSettings;
+    assert.equal(settings.mcpServerIssues, undefined);
+    assert.equal(settings.mcpServers.docs?.enabled, true);
+    assert.equal(settings.mcpServers.off?.enabled, false);
+    assert.deepInclude(settings.mcpServers.docs?.transport, {
+      type: "http",
+      url: "https://fixture.invalid/mcp",
+    });
+  }).pipe(
+    Effect.provide(layerServerSettings().pipe(Layer.provideMerge(NodeServices.layer))),
+    Effect.scoped,
+  ),
+);
+
 it.effect("loads MCP snippets and persists reference names through a settings patch", () => {
   const warnings: string[] = [];
   const logger = Logger.make(({ message }) => warnings.push(JSON.stringify(message)));
@@ -4064,3 +4095,13 @@ it.effect(
       Effect.scoped,
     ),
 );
+
+it("keeps chat invitations out of client settings even with a saved opt-in", () => {
+  for (const remoteLinks of [true, false, undefined]) {
+    const settings = ServerSettingsModule.redactServerSettingsForClient({
+      ...DEFAULT_SERVER_SETTINGS,
+      ...(remoteLinks === undefined ? {} : { remoteLinks }),
+    });
+    assert.notProperty(settings, "remoteLinks");
+  }
+});

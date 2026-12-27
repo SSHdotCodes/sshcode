@@ -189,6 +189,38 @@ it.effect(
     }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
 );
 
+it.effect("keeps one pending message when a reopened dialog retries with a new id", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2027-01-15T12:00:00.000Z"));
+    const h = yield* makeHarness();
+    yield* Effect.gen(function* () {
+      const tasks = yield* ScheduledTasks.ScheduledTaskService;
+      const retry = decodeInput({ ...input, commandId: "retry-from-reopened-dialog" });
+      const replies = yield* Effect.all([tasks.upsert(input), tasks.upsert(retry)], {
+        concurrency: 2,
+      });
+      expect(replies[0].task.id).toBe(replies[1].task.id);
+      expect((yield* tasks.list()).tasks).toHaveLength(1);
+
+      // The same words at a different time and other messages at this time are new.
+      yield* tasks.upsert(
+        decodeInput({
+          ...input,
+          commandId: "later",
+          schedule: { type: "once", runAt: "2027-01-15T16:30:00.000Z" },
+        }),
+      );
+      yield* tasks.upsert(
+        decodeInput({ ...input, commandId: "other", prompt: "Another message." }),
+      );
+      expect((yield* tasks.list()).tasks).toHaveLength(3);
+      yield* TestClock.setTime(Date.parse("2027-01-15T15:00:00.000Z"));
+      yield* h.tick;
+      expect(h.sends.filter((send) => send.text === input.prompt)).toHaveLength(1);
+    }).pipe(Effect.provide(h.layer));
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
+);
+
 it.effect("a save already in progress cannot move the next run back", () =>
   Effect.gen(function* () {
     const reading = yield* Deferred.make<void>();
@@ -333,6 +365,12 @@ it.effect.each(["edit", "toggle"] as const)(
         yield* tasks.runNow({ id: task.id });
         const schedule = { type: "once", runAt: "2027-01-16T14:30:00.000Z" } as const;
         yield* tasks.upsert({ ...input, id: task.id, schedule, enabled: false });
+        expect((yield* tasks.list()).tasks[0]).toMatchObject({
+          enabled: false,
+          lastRunStatus: "never",
+          lastRunAt: null,
+          runCount: 1,
+        });
         yield* TestClock.setTime(Date.parse(schedule.runAt) + 5_000);
         yield* h.tick;
         expect(h.sends).toHaveLength(1);

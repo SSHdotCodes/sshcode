@@ -1,4 +1,4 @@
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId, OrchestrationV2WorktreeThreadIds } from "@t3tools/contracts";
 
 import type { ThreadShell } from "./types";
 
@@ -93,20 +93,38 @@ export function worktreeDeletionQuestion(
   worktreePath: string,
   uncommitted: number | null,
   looseCommits = 0,
+  files?: Pick<OrchestrationV2WorktreeThreadIds, "ignoredEntries" | "moreIgnored" | "keptPath">,
 ): string {
+  const folder = formatWorktreePathForDisplay(worktreePath);
+  if (files?.keptPath) {
+    return [
+      files.keptPath === "invalid rule"
+        ? "The worktree stays, because Settings → Storage has an invalid kept-paths rule:"
+        : `The worktree stays, because it contains ${JSON.stringify(files.keptPath)}:`,
+      folder,
+      "",
+      "Delete this chat?",
+    ].join("\n");
+  }
+  const ignored = files?.ignoredEntries?.map((entry) => JSON.stringify(entry)).join(", ");
   const losses = [
     uncommitted === null
       ? "SSHCode could not check it for uncommitted changes."
       : uncommitted === 0
         ? null
         : `${uncommitted} ${uncommitted === 1 ? "file with uncommitted changes is" : "files with uncommitted changes are"} deleted with it.`,
+    ignored
+      ? `This also deletes ${ignored}${files?.moreIgnored ? " and more" : ""} (ignored by Git).`
+      : files?.moreIgnored || (files && !files.ignoredEntries)
+        ? "Ignored files are deleted too. SSHCode could not list them."
+        : null,
     looseCommits === 0
       ? null
       : `${looseCommits} ${looseCommits === 1 ? "commit that is on no branch is" : "commits that are on no branch are"} lost with it.`,
   ].filter((loss) => loss !== null);
   return [
     "This chat is the only one linked to this worktree:",
-    formatWorktreePathForDisplay(worktreePath),
+    folder,
     "",
     ...losses,
     "Delete the worktree too?",

@@ -7,11 +7,7 @@ import type {
   RuntimeRequestId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
-import {
-  isSingleRowReplacement,
-  replaceVisibleTurnItem,
-  visibleTurnItemsRevision,
-} from "./orchestrationV2Projection.ts";
+import { visibleTurnItemChangeIndex, replaceVisibleTurnItem } from "./orchestrationV2Projection.ts";
 
 export interface ThreadPendingApproval {
   readonly requestId: RuntimeRequestId;
@@ -142,7 +138,6 @@ export function createQuestionHistoryProjector() {
   type Rows = OrchestrationV2ThreadProjection["visibleTurnItems"];
   type Requests = OrchestrationV2ThreadProjection["runtimeRequests"];
   let previousRows: Rows | undefined;
-  let previousRevision: ReturnType<typeof visibleTurnItemsRevision> | undefined;
   let previousRequests: Requests | undefined;
   let previousResult: Rows | undefined;
   let byId = new Map<Requests[number]["id"], Requests[number]>();
@@ -186,21 +181,18 @@ export function createQuestionHistoryProjector() {
     const { visibleTurnItems: rows, runtimeRequests: requests } = projection;
     if (rows === previousRows && requests === previousRequests && previousResult)
       return previousResult;
-    const update = visibleTurnItemsRevision(rows);
+    const changed =
+      previousRows && requests === previousRequests
+        ? visibleTurnItemChangeIndex(previousRows, rows)
+        : null;
     let result: Rows;
-    if (
-      previousResult &&
-      previousRevision &&
-      requests === previousRequests &&
-      isSingleRowReplacement(previousRevision, update) &&
-      update.index !== null
-    ) {
-      const row = rows[update.index]!;
+    if (previousResult && changed !== null) {
+      const row = rows[changed]!;
       const next = projectRow(row);
       result =
         previousResult === previousRows && next === row
           ? rows
-          : replaceVisibleTurnItem(previousResult, update.index, next);
+          : replaceVisibleTurnItem(previousResult, changed, next);
     } else {
       byId = new Map(requests.map((request) => [request.id, request]));
       let projected: Rows[number][] | undefined;
@@ -212,7 +204,6 @@ export function createQuestionHistoryProjector() {
       result = projected ?? rows;
     }
     previousRows = rows;
-    previousRevision = update;
     previousRequests = requests;
     previousResult = result;
     return result;

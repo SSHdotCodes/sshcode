@@ -1,3 +1,4 @@
+import { PREVIEW_FORM_RELOAD_CODE } from "@t3tools/contracts";
 import { useState } from "react";
 
 import { Button } from "~/components/ui/button";
@@ -11,6 +12,7 @@ interface Props {
   /** Stringified Chromium error, e.g. "ERR_NAME_NOT_RESOLVED". */
   description: string;
   onReload: () => void;
+  reloadDisabled: boolean;
   /** Reopens the page in a browser that may reach it, such as the environment's. */
   move?: { readonly label: string; readonly onMove: () => void };
 }
@@ -60,9 +62,17 @@ export function PreviewFileNotShown({
 }
 
 /** Theme-aware tailwind port of Chromium's "This site can't be reached" page. */
-export function PreviewUnreachable({ url, code, description, onReload, move }: Props) {
+export function PreviewUnreachable({
+  url,
+  code,
+  description,
+  onReload,
+  reloadDisabled,
+  move,
+}: Props) {
   const [showDetails, setShowDetails] = useState(false);
   const host = safeHost(url) ?? url;
+  const manualReload = code === PREVIEW_FORM_RELOAD_CODE;
   const friendly = describePreviewError(description);
   const errorLabel = description.length > 0 ? description : `ERR_${Math.abs(code) || "FAILED"}`;
 
@@ -71,13 +81,22 @@ export function PreviewUnreachable({ url, code, description, onReload, move }: P
       <div className="mx-auto flex w-full max-w-xl flex-1 flex-col px-8 py-12 sm:py-16">
         <ErrorIcon className="mb-6 size-12 text-muted-foreground/70" />
         <h1 className="mb-3 text-2xl font-semibold leading-tight text-foreground">
-          This site can&rsquo;t be reached
+          {manualReload ? "Reload this page" : "This site can’t be reached"}
         </h1>
         <p className="text-sm leading-relaxed text-muted-foreground">
-          <span className="font-semibold text-foreground">{host}</span>: {friendly}.
+          {manualReload ? (
+            <>
+              This page showed a form result before the restart. Reload to open {host} without
+              sending the form again.
+            </>
+          ) : (
+            <>
+              <span className="font-semibold text-foreground">{host}</span>: {friendly}.
+            </>
+          )}
         </p>
 
-        {showDetails ? (
+        {showDetails && !manualReload ? (
           <div className="mt-6 rounded-lg border border-border bg-muted/40 p-4 text-sm">
             <p className="mb-2 font-medium text-foreground">Try:</p>
             <ul className="list-disc space-y-1 pl-5 text-muted-foreground">
@@ -91,24 +110,26 @@ export function PreviewUnreachable({ url, code, description, onReload, move }: P
           </div>
         ) : null}
 
-        <div className="mt-8 text-xs text-muted-foreground">{errorLabel}</div>
+        {!manualReload && <div className="mt-8 text-xs text-muted-foreground">{errorLabel}</div>}
 
         <div className="mt-auto flex items-center gap-2 pt-8">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => setShowDetails((value) => !value)}
-          >
-            {showDetails ? "Hide details" : "Details"}
-          </Button>
+          {!manualReload && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setShowDetails((value) => !value)}
+            >
+              {showDetails ? "Hide details" : "Details"}
+            </Button>
+          )}
           <div className="flex-1" />
           {move ? (
             <Button type="button" variant="outline" size="sm" onClick={move.onMove}>
               {move.label}
             </Button>
           ) : null}
-          <Button type="button" size="sm" onClick={onReload}>
+          <Button type="button" size="sm" onClick={onReload} disabled={reloadDisabled}>
             Reload
           </Button>
         </div>

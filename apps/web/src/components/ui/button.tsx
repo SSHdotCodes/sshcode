@@ -44,6 +44,9 @@ const buttonVariants = cva(
       variant: {
         "composer-send":
           "not-disabled:inset-shadow-[0_1px_--theme(--color-white/16%)] rounded-full border-primary bg-primary text-primary-foreground shadow-primary/24 shadow-xs [:active,[data-pressed]]:inset-shadow-[0_1px_--theme(--color-black/8%)] [:disabled,:active,[data-pressed]]:shadow-none [:hover,[data-pressed]]:bg-primary/90 disabled:border-transparent disabled:bg-foreground/12 disabled:text-muted-foreground disabled:opacity-100",
+        // Neutral, like the chat's own: stopping is routine, not an alarm.
+        "composer-stop":
+          "rounded-full border-transparent bg-foreground text-background shadow-xs [:disabled,:active,[data-pressed]]:shadow-none [:hover,[data-pressed]]:bg-foreground/85",
         default:
           "not-disabled:inset-shadow-[0_1px_--theme(--color-white/16%)] border-primary bg-primary text-primary-foreground shadow-primary/24 shadow-xs [:active,[data-pressed]]:inset-shadow-[0_1px_--theme(--color-black/8%)] [:disabled,:active,[data-pressed]]:shadow-none [:hover,[data-pressed]]:bg-primary/90",
         destructive:

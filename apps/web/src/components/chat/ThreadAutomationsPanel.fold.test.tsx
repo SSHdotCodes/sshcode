@@ -28,7 +28,7 @@ vi.mock("../ui/tooltip", () => ({
   Tooltip: ({ children }: { children: React.ReactNode }) => children,
   TooltipTrigger: ({ render, children }: { render: React.ReactNode; children?: React.ReactNode }) =>
     children ?? render,
-  TooltipPopup: () => null,
+  TooltipPopup: ({ children }: { children: React.ReactNode }) => children,
 }));
 vi.mock("../ui/toast", () => ({
   toastManager: { add: vi.fn() },
@@ -156,6 +156,34 @@ it("marks a failed run for the owner and never folds it", async () => {
   expect(text()).toContain("Nightly export");
   expect(text()).toContain("Failed");
   expect(text()).not.toContain("Morning summary");
+});
+
+it("reports a scheduled message as sent even when the agent can still fail", async () => {
+  tasks = [
+    {
+      ...once("Recount the fleet", -1, "succeeded"),
+      schedule: { type: "interval", everyMs: 60_000 },
+      enabled: false,
+    },
+  ];
+  await render();
+  expect(text()).toContain("Last sent 1h ago");
+  expect(text()).not.toContain("succeeded");
+});
+
+it("never calls an overdue time the next run in the chat tooltip", async () => {
+  tasks = [
+    {
+      ...once("Recount the fleet", -2, "succeeded"),
+      schedule: { type: "interval", everyMs: 3_600_000 },
+      nextRunAt: at(-1),
+    },
+  ];
+  await render();
+  const labels = renderer.root.findAllByType("span").map((label) => label.children.join(""));
+  expect(labels).not.toContain("Next 1h ago");
+  expect(labels).toContain("Due 1h ago");
+  expect(labels).toContain("Last sent 2h ago");
 });
 
 it("does not offer pause or active run controls on a finished one-time message", async () => {

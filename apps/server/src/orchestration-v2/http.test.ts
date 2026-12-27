@@ -317,12 +317,65 @@ it.effect("exports full history with size, scope, and missing-thread checks", ()
           occurredAt: now,
           payload: notice,
         },
+        {
+          id: EventId.make("create-withdrawn-reply"),
+          type: "turn-item.updated",
+          threadId: movedThread.id,
+          occurredAt: now,
+          payload: {
+            ...noticeBase,
+            id: TurnItemId.make("withdrawn-reply"),
+            threadId: movedThread.id,
+            ordinal: 2,
+            type: "assistant_message",
+            messageId: MessageId.make("withdrawn-reply"),
+            status: "cancelled",
+            text: "",
+            streaming: false,
+          },
+        },
+        {
+          id: EventId.make("create-withdrawn-thought"),
+          type: "turn-item.updated",
+          threadId: movedThread.id,
+          occurredAt: now,
+          payload: {
+            ...noticeBase,
+            id: TurnItemId.make("withdrawn-thought"),
+            threadId: movedThread.id,
+            ordinal: 3,
+            type: "reasoning",
+            status: "cancelled",
+            text: "",
+            streaming: false,
+          },
+        },
+        {
+          id: EventId.make("create-kept-reply"),
+          type: "turn-item.updated",
+          threadId: movedThread.id,
+          occurredAt: now,
+          payload: {
+            ...noticeBase,
+            id: TurnItemId.make("kept-reply"),
+            threadId: movedThread.id,
+            ordinal: 4,
+            type: "assistant_message",
+            messageId: MessageId.make("kept-reply"),
+            status: "completed",
+            text: "Visible answer.",
+            streaming: false,
+          },
+        },
       ],
     });
     const movedResponse = yield* read(movedThread.id);
     const movedTranscript = yield* Effect.promise(() => movedResponse.text());
     expect(movedTranscript).toContain("Build: output");
     expect(movedTranscript).not.toContain("PRIVATE_PROMPT");
+    expect(movedTranscript).toContain("Visible answer.");
+    expect(movedTranscript).not.toContain("withdrawn-reply");
+    expect(movedTranscript).not.toContain("withdrawn-thought");
 
     // Separate thread with 12 complete user turns, including folded tool rows.
     const pagedThread = { ...thread, id: ThreadId.make("paged-thread") };

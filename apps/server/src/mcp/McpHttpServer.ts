@@ -55,7 +55,6 @@ import {
   DeviceToolError,
   OrchestratorMcpFailure,
   OrchestratorMcpSubagentTarget,
-  OrchestratorMcpTarget,
   PreviewAutomationError,
   type PreviewAutomationSnapshot,
   type ThreadId,
@@ -908,6 +907,7 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                 Effect.gen(function* () {
                   const snapshot = encodedResult as PreviewAutomationSnapshot;
                   const { screenshot } = snapshot;
+                  const reload = snapshot.notice ? { notice: snapshot.notice } : {};
                   const png =
                     screenshot.data.length > 0
                       ? new Uint8Array(Buffer.from(screenshot.data, "base64"))
@@ -922,6 +922,7 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                   if (screenshotPath !== undefined && !includeImage) {
                     // The agent only wants a file to show the user. The url keeps the site icon on the tool row.
                     const saved = {
+                      ...reload,
                       url: cutText(snapshot.url, MAX_SNAPSHOT_IDENTIFIER_CHARS),
                       screenshotPath,
                     };
@@ -938,6 +939,7 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                   );
                   const metadata = {
                     ...observation,
+                    ...reload,
                     ...(screenshotPath === undefined ? {} : { screenshotPath }),
                     ...(png === undefined && (payload?.includeImage || payload?.save)
                       ? { noScreenshot: "It might show a password. Take another snapshot." }
@@ -1216,7 +1218,7 @@ const registerHtmlPreview = Effect.fn("McpHttpServer.registerHtmlPreview")(funct
 
 const TARGET_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
   delegate_task: new Set(Object.keys(OrchestratorMcpSubagentTarget.fields)),
-  create_threads: new Set(Object.keys(OrchestratorMcpTarget.fields)),
+  create_threads: new Set(Object.keys(OrchestratorMcpSubagentTarget.fields)),
 };
 
 /**

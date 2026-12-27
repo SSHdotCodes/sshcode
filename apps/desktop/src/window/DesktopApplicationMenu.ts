@@ -66,6 +66,13 @@ const runMainContentsCommand = Effect.fn("desktop.menu.runMainContentsCommand")(
   yield* desktopWindow.runMainContentsCommand(command);
 });
 
+const runHistoryCommand = Effect.fn("desktop.menu.runHistoryCommand")(function* (
+  command: DesktopWindow.HistoryCommand,
+): Effect.fn.Return<void, never, DesktopWindow.DesktopWindow> {
+  const desktopWindow = yield* DesktopWindow.DesktopWindow;
+  yield* desktopWindow.runHistoryCommand(command);
+});
+
 const checkForUpdatesFromMenu = Effect.fn("desktop.menu.checkForUpdates")(function* (
   checkLock: Semaphore.Semaphore,
 ) {
@@ -179,6 +186,16 @@ export const make = Effect.gen(function* () {
     const mainContentsClick = (command: DesktopWindow.MainWindowContentsCommand) => () => {
       runMenuEffect(command, runMainContentsCommand(command));
     };
+    const historyClick = (command: DesktopWindow.HistoryCommand) => () => {
+      runMenuEffect(command, runHistoryCommand(command));
+    };
+    const historyItems: Electron.MenuItemConstructorOptions[] =
+      environment.platform === "darwin"
+        ? [
+            { label: "Undo", accelerator: "Cmd+Z", click: historyClick("undo") },
+            { label: "Redo", accelerator: "Shift+Cmd+Z", click: historyClick("redo") },
+          ]
+        : [{ role: "undo" }, { role: "redo" }];
     const template: Electron.MenuItemConstructorOptions[] = [];
 
     if (environment.platform === "darwin") {
@@ -228,8 +245,7 @@ export const make = Effect.gen(function* () {
       {
         label: "Edit",
         submenu: [
-          { role: "undo" },
-          { role: "redo" },
+          ...historyItems,
           { type: "separator" },
           { role: "cut" },
           { role: "copy" },

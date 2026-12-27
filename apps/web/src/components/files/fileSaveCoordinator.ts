@@ -104,9 +104,11 @@ export class FileSaveCoordinator<A = unknown, E = unknown> {
     }
 
     this.saving = false;
-    const retry = this.retryFailedWrite && !succeeded;
-    this.retryFailedWrite = false;
-    if (revision === this.latestRevision && !retry) {
+    const wroteLatest = revision === this.latestRevision;
+    const retry = this.retryFailedWrite && !succeeded && wroteLatest;
+    // An older write that ends first leaves the retry to the last edit.
+    if (wroteLatest) this.retryFailedWrite = false;
+    if (wroteLatest && !retry) {
       if (confirmed) this.options.onPendingChange(false);
       return;
     }

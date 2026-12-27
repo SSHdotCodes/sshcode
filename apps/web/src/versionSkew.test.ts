@@ -28,7 +28,7 @@ const MISMATCH_HINT =
 describe("versionSkew", () => {
   it("rebuilds a manual server from its release tag, never from npm", () => {
     expect(manualServerUpdateCommand("0.2.0")).toBe(
-      "git fetch --tags && git checkout v0.2.0 && vp i && vp run build:desktop",
+      "git fetch --tags && git checkout v0.2.0 && vp i && vp run --filter ./apps/server build",
     );
   });
   beforeEach(() => {

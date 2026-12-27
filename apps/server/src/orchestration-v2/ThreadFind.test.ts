@@ -1066,6 +1066,54 @@ describe("V2 thread find", () => {
 });
 
 describe("V2 history materialization", () => {
+  it.effect(
+    "sends activity once on the way to a distant result and previews the result itself",
+    () =>
+      Effect.gen(function* () {
+        const projection = yield* setup;
+        const items = [
+          item("wanted", 0, "start", "user_message"),
+          ...Array.from({ length: 810 }, (_, index) => ({
+            ...item(`command:${index}`, index + 1, ""),
+            type: "command_execution" as const,
+            input: "pwd",
+            output: "output",
+            exitCode: 0,
+          })),
+          item("anchor", 811, "last"),
+        ];
+        yield* putItems(items);
+        const cursor = encodeThreadHistoryCursor({
+          snapshotSequence: 0,
+          sourceThreadId: threadId,
+          sourceItemId: "anchor",
+          position: 811,
+        });
+        const preview = yield* projection.getThreadHistoryPage(threadId, cursor, "wanted", true);
+        assert.equal(preview.items.length, 0);
+        const first = yield* projection.getThreadHistoryPage(
+          threadId,
+          cursor,
+          "wanted",
+          "if-target",
+        );
+        const full = yield* projection.getThreadHistoryPage(threadId, cursor, "wanted");
+        assert.deepEqual(first, { ...full, includesActivity: true });
+        assert.equal(full.items.length, 800);
+        const next = yield* projection.getThreadHistoryPage(
+          threadId,
+          first.nextCursor!,
+          "wanted",
+          "if-target",
+        );
+        assert.deepEqual(
+          next.items.map((row) => row.sourceItemId),
+          ["wanted"],
+        );
+        assert.notProperty(next, "includesActivity");
+      }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("does not decode distant items once a targeted page reaches its byte limit", () =>
     Effect.gen(function* () {
       const projection = yield* setup;

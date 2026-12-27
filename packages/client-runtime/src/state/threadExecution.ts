@@ -68,7 +68,10 @@ function summarizeThreadRun(
     completedAt: run.completedAt === null ? null : DateTime.formatIso(run.completedAt),
     assistantMessageId:
       projection.messages.findLast(
-        (message) => message.runId === run.id && message.role === "assistant",
+        (message) =>
+          message.runId === run.id &&
+          message.role === "assistant" &&
+          (message.text !== "" || message.attachments.length > 0),
       )?.id ?? null,
     ...(run.sourcePlanRef === undefined ? {} : { sourcePlanRef: run.sourcePlanRef }),
   };

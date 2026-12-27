@@ -86,6 +86,32 @@ const chips = () => {
   return found;
 };
 
+it.each(["- [X] done", "* [X] done", "+ [x] done"])(
+  "sends %j as typed, including after a checkbox toggle",
+  async (text) => {
+    await show("here");
+    const editor = editorOf();
+    for (const char of text) {
+      await act(async () => {
+        const { from, to } = editor.state.selection;
+        const insert = () => editor.state.tr.insertText(char, from, to);
+        const handled = editor.view.someProp("handleTextInput", (handle) =>
+          handle(editor.view, from, to, char, insert),
+        );
+        if (!handled) editor.view.dispatch(insert());
+      });
+    }
+    const sent = () => serializeEditorDoc(editor.state.doc).value;
+    expect(sent()).toBe(text);
+    const toggle = () =>
+      act(async () => container.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    await toggle();
+    expect(sent()).toBe(text.replace(/\[[xX]\]/, "[ ]"));
+    await toggle();
+    expect(sent()).toBe(text);
+  },
+);
+
 it("shows the models of the computer a new chat moved to", async () => {
   await show("here");
   await act(async () => setDraft({ value: "ask model:claude/opus now", cursor: 0 }));

@@ -10,6 +10,7 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -356,6 +357,57 @@ describe("cached VCS refs", () => {
         expect(gitChanges("/repo")).toBe(1);
       }),
     ),
+  );
+
+  it.effect("starts a Git action while a slow status refresh of the same folder still runs", () =>
+    Effect.gen(function* () {
+      const started = yield* Queue.unbounded<string>();
+      const remoteAnswers = yield* Deferred.make<void>();
+      const client = {
+        [WS_METHODS.vcsRefreshStatus]: () =>
+          Queue.offer(started, "refresh").pipe(Effect.andThen(Deferred.await(remoteAnswers))),
+        [WS_METHODS.vcsPull]: () => Queue.offer(started, "pull"),
+      } as unknown as WsRpcProtocolClient;
+      const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+        target: TARGET,
+        state: yield* SubscriptionRef.make(CONNECTED_CONNECTION_STATE),
+        session: yield* SubscriptionRef.make(Option.some(session(client))),
+        prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+        connect: Effect.void,
+        disconnect: Effect.void,
+        retryNow: Effect.void,
+      } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+      const atoms = createVcsEnvironmentAtoms(
+        Atom.runtime(
+          Layer.merge(
+            Layer.succeed(
+              EnvironmentRegistry.EnvironmentRegistry,
+              EnvironmentRegistry.EnvironmentRegistry.of({
+                run: (_environmentId: EnvironmentId, effect: Effect.Effect<unknown>) =>
+                  Effect.provideService(
+                    effect,
+                    EnvironmentSupervisor.EnvironmentSupervisor,
+                    supervisor,
+                  ),
+              } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+            ),
+            Layer.succeed(Persistence.EnvironmentCacheStore, cacheWithRefs(Option.none())),
+          ),
+        ),
+      );
+      const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (registry) =>
+        Effect.sync(() => registry.dispose()),
+      );
+      const target = { environmentId: TARGET.environmentId, input: { cwd: "/repo" } };
+
+      const refresh = atoms.refreshStatus.run(registry, target);
+      expect(yield* Queue.take(started)).toBe("refresh");
+      const pull = atoms.pull.run(registry, target);
+      expect(yield* Queue.take(started)).toBe("pull");
+      expect(AsyncResult.isSuccess(yield* Effect.promise(() => pull))).toBe(true);
+      yield* Deferred.succeed(remoteAnswers, undefined);
+      expect(AsyncResult.isSuccess(yield* Effect.promise(() => refresh))).toBe(true);
+    }).pipe(Effect.scoped),
   );
 
   it.effect("suppresses persisted snapshots after an environment-wide clear fails", () =>

@@ -28,6 +28,7 @@ const Request = Schema.Struct({
     cachedContentTokenCount: Schema.optional(Schema.Unknown),
     candidatesTokenCount: Schema.optional(Schema.Unknown),
     thoughtsTokenCount: Schema.optional(Schema.Unknown),
+    totalTokenCount: Schema.optional(Schema.Unknown),
   }),
 });
 const decodeRequest = Schema.decodeUnknownOption(Request);
@@ -42,12 +43,19 @@ function parseRecord(parsed: unknown): readonly UsageRecord[] {
   const input = tokenCount(usage.promptTokenCount);
   const cachedInputTokens = Math.min(input, tokenCount(usage.cachedContentTokenCount));
   const reasoningTokens = tokenCount(usage.thoughtsTokenCount);
+  const candidates = tokenCount(usage.candidatesTokenCount);
+  // Qwen's OpenAI backend includes thinking in the completion count. Other
+  // transcripts report it separately, so only subtract overlap the total confirms.
+  const outputTokens =
+    candidates > 0 && tokenCount(usage.totalTokenCount) === input + candidates
+      ? candidates
+      : candidates + reasoningTokens;
   const totals = {
     uncachedInputTokens: input - cachedInputTokens,
     cachedInputTokens,
     cacheCreationTokens: 0,
-    outputTokens: tokenCount(usage.candidatesTokenCount) + reasoningTokens,
-    reasoningTokens,
+    outputTokens,
+    reasoningTokens: Math.min(reasoningTokens, outputTokens),
   };
   if (totalTokens(totals) === 0) return [];
   return [
@@ -104,12 +112,11 @@ export const qwenUsageReader: ProviderUsageReader<
     const qwenHome = isModelScopeQwenInstanceId(instanceId)
       ? path.join((yield* ServerConfig.ServerConfig).stateDir, MODELSCOPE_QWEN_HOME_DIR_NAME)
       : environment.QWEN_HOME?.trim();
+    const resolvedHome = qwenHome ? expandHomePath(qwenHome, home) : path.join(home, ".qwen");
+    if (!path.isAbsolute(resolvedHome) || resolvedHome.includes("\0")) return [];
     return [
       {
-        dir: path.resolve(
-          qwenHome ? expandHomePath(qwenHome, home) : path.join(home, ".qwen"),
-          "projects",
-        ),
+        dir: path.join(path.normalize(resolvedHome), "projects"),
       },
     ];
   }),

@@ -18,6 +18,19 @@ describe("dispatchAcpSkillMention", () => {
     expect(dispatchAcpSkillMention("$nova", skills)).toBe("/nova");
   });
 
+  it("runs a skill that punctuation follows", () => {
+    for (const mention of ["$nova", "/nova"])
+      expect(dispatchAcpSkillMention(`Use ${mention}, then report.`, skills)).toBe(
+        "/nova Use nova, then report.",
+      );
+    expect(dispatchAcpSkillMention("Start with $nova and $run-on-server.", skills)).toBe(
+      "/nova Start with and /run-on-server.",
+    );
+    expect(dispatchAcpSkillMention("Open $nova.md or /nova/notes", skills)).toBe(
+      "Open $nova.md or /nova/notes",
+    );
+  });
+
   it("runs a skill after a leading file path and preserves real commands on retry", () => {
     for (const mention of ["$nova", "/nova"]) {
       const prompt = dispatchAcpSkillMention(

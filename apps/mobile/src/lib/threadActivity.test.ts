@@ -249,16 +249,23 @@ function userMessage(updatedAt = "2026-06-20T00:00:01.000Z") {
   };
 }
 
-it.each(["completed", "pending"] as const)(
-  "keeps %s queued messages out of the feed only while they await delivery",
-  (status) => {
-    const item = { ...userMessage(), inputIntent: "queued_turn" as const, status };
-    const feed = buildThreadFeed([projected(item, 0)]);
-    expect(feed.filter((entry) => entry.type === "message")).toHaveLength(
-      status === "pending" ? 0 : 1,
-    );
-  },
-);
+it("keeps a queued message out of the feed only while the queue shows it", async () => {
+  const { createThreadFeedProjector } = await import("./threadFeedProjection");
+  const item = {
+    ...userMessage(),
+    inputIntent: "queued_turn" as const,
+    status: "pending" as const,
+  };
+  const rows = [projected(item, 0)];
+  const project = createThreadFeedProjector();
+  const waiting = project(rows, { queuedMessageIds: [item.messageId] });
+  expect(waiting.filter((entry) => entry.type === "message")).toHaveLength(0);
+  // Gone from the queue without a new status of its own, as an old or kept message: stays visible.
+  const kept = project(rows);
+  expect(kept.filter((entry) => entry.type === "message")).toHaveLength(1);
+  const completed = buildThreadFeed([projected({ ...item, status: "completed" }, 0)]);
+  expect(completed.filter((entry) => entry.type === "message")).toHaveLength(1);
+});
 
 it("keeps a pending native steer visible in the feed", () => {
   const item = { ...userMessage(), inputIntent: "steer" as const, status: "pending" as const };
@@ -4110,3 +4117,41 @@ it("draws team board notes as compact rows, never as the person's message", () =
   // Same glyph as the team board pill.
   expect(activities.map((activity) => activity.icon)).toEqual(["board", "board"]);
 });
+
+it.each(["failed", "interrupted"] as const)(
+  "keeps a Turn stopped (%s) notice prominent outside collapsed tool groups",
+  (status) => {
+    const at = "2026-06-20T00:00:03.000Z";
+    const stopped: OrchestrationV2TurnItem = {
+      ...base("stopped", at, 2),
+      type: "error",
+      status,
+      title: "Turn stopped",
+      failure: {
+        class: "provider_error",
+        message: "The agent was stopped, and its turn with it. Send a message to go on.",
+        code: "turn_stopped",
+        retryable: false,
+      },
+    };
+    const feed = buildThreadFeed(
+      [userMessage(), command(), stopped].map((item, index) => projected(item, index)),
+    );
+    const presentation = deriveThreadFeedPresentation(
+      feed,
+      { runId, status: "interrupted", startedAt: "2026-06-20T00:00:00.000Z", completedAt: at },
+      new Set(),
+      new Set(),
+      at,
+    );
+    const visibleItems = presentation.flatMap((row) =>
+      row.type === "activity-group" ? row.activities : [],
+    );
+    const notice = visibleItems.find((item) => item.projectedItem.item.type === "error");
+    expect(notice).toMatchObject({
+      prominent: true,
+      canExpand: false,
+      summary: "Turn stopped",
+    });
+  },
+);

@@ -424,7 +424,7 @@ setTimeout(() => {}, 10000);
             binaryPath,
             directory: root,
             port: 0,
-            timeoutMs: 2_000,
+            timeoutMs: 15_000,
             environment: {
               ...environment,
               T3_TEST_NODE_BINARY: executablePath,

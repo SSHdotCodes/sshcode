@@ -490,6 +490,17 @@ export function createRuntimeCommand<R, ER, W, A, E>(
   };
 }
 
+// DevTools keeps logged objects alive. A cause's lazy stack frames can reach the
+// command's registry and all the subscriptions of a chat that has since closed.
+function commandErrorText(cause: Cause.Cause<unknown>) {
+  try {
+    return Cause.pretty(cause);
+  } catch {
+    // Even a defect with a broken stack getter must reach the caller.
+    return "Could not format the error.";
+  }
+}
+
 export function reportAtomCommandResult(
   result: AtomCommandResult<unknown, unknown>,
   options: AtomCommandOptions = {},
@@ -499,14 +510,13 @@ export function reportAtomCommandResult(
     return;
   }
 
-  const label = options.label ?? "atom command";
-  if (Cause.hasDies(result.cause)) {
-    if (options.reportDefect ?? true) {
-      reporter.error(`[atom-command] ${label} defected`, result.cause);
-    }
-  } else if (options.reportFailure ?? true) {
-    reporter.warn(`[atom-command] ${label} failed`, result.cause);
-  }
+  const defect = Cause.hasDies(result.cause);
+  if (defect ? options.reportDefect === false : options.reportFailure === false) return;
+
+  const level = defect ? "error" : "warn";
+  const message = `[atom-command] ${options.label ?? "atom command"} ${defect ? "defected" : "failed"}`;
+  if (reporter === console) console[level](message, commandErrorText(result.cause));
+  else reporter[level](message, result.cause);
 }
 
 export async function settlePromise<A>(
@@ -727,7 +737,7 @@ export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
     const deferredExpiryAtAtom = needsDeferredExpiry
       ? Atom.make<bigint | undefined>(undefined).pipe(Atom.setIdleTTL(idleTtlMs))
       : undefined;
-    const queryAtom = runtime
+    const responseAtom = runtime
       .atom<
         A,
         | E
@@ -913,14 +923,16 @@ export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
           );
         }).pipe(keepEmitted);
       })
-      .pipe(
-        (source) => (options.revalidateOnRemount ? Atom.setIdleTTL(source, idleTtlMs) : source),
-        Atom.swr({
-          staleTime: staleTimeMs,
-          revalidateOnMount: options.revalidateOnMount ?? true,
-        }),
-        Atom.setIdleTTL(viewIdleTtlMs),
+      .pipe((source) =>
+        options.revalidateOnRemount ? Atom.setIdleTTL(source, idleTtlMs) : source,
       );
+    const queryAtom = responseAtom.pipe(
+      Atom.swr({
+        staleTime: staleTimeMs,
+        revalidateOnMount: options.revalidateOnMount ?? true,
+      }),
+      Atom.setIdleTTL(viewIdleTtlMs),
+    );
     const isFinal = (result: AsyncResult.AsyncResult<A, unknown>) =>
       options.isFinal !== undefined && Option.exists(AsyncResult.value(result), options.isFinal);
     const intervalQuery =
@@ -939,8 +951,18 @@ export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
         ? intervalQuery
         : intervalQuery.pipe(refreshOnSignalWhileRead(refreshTrigger, isFinal))
     ).pipe(Atom.setIdleTTL(viewIdleTtlMs));
+    const forView = (atom: typeof triggeredQuery) => {
+      const view = atom.pipe(Atom.withLabel(`${options.label}:${key}`));
+      // Keep the last answer for a hidden pane. Its timer can rest when showing the
+      // pane again checks the answer's age. Expiring media links still refresh.
+      return options.revalidateOnRemount &&
+        options.refreshIntervalMs !== undefined &&
+        !options.refreshWhileHidden
+        ? setAtomWhileHidden(view, responseAtom)
+        : view;
+    };
     if (deferredExpiryAtAtom === undefined) {
-      return triggeredQuery.pipe(Atom.withLabel(`${options.label}:${key}`));
+      return forView(triggeredQuery);
     }
     // View-lifetime watcher (idleTTL 0) schedules a single refresh when a reconnect-reused
     // stale-window response expires, and cancels immediately when the last view unmounts while
@@ -974,7 +996,7 @@ export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
         return get(triggeredQuery);
       },
       { initialValueTarget: triggeredQuery },
-    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`${options.label}:${key}`));
+    ).pipe(Atom.setIdleTTL(0), forView);
   });
   return (target) => family(environmentRpcKey(target));
 }

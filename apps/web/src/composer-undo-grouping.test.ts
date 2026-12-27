@@ -49,6 +49,14 @@ function composer(text = "") {
       dispatch(state.tr.setSelection(TextSelection.create(state.doc, from + 1, to + 1)));
       return api;
     },
+    /** Typing a bracket or quote over a selection puts the pair around it. */
+    wrap: (open: string, close: string) => {
+      clock += 80;
+      const { from, to } = state.selection;
+      const tr = state.tr.insertText(close, to).insertText(open, from);
+      dispatch(tr.setSelection(TextSelection.create(tr.doc, from + 1, to + 1)));
+      return api;
+    },
     selectAll: () => (dispatch(state.tr.setSelection(new AllSelection(state.doc))), api),
     backspace: (n: number) => {
       for (let i = 0; i < n; i += 1) {
@@ -150,6 +158,14 @@ describe("composer undo grouping", () => {
     const editor = composer().type("see ").paste("pasted text").type(" ok");
     expect(editor.undo().text()).toBe("see pasted text");
     expect(editor.undo().text()).toBe("see ");
+  });
+
+  it("takes only the brackets away again when undoing them around selected words", () => {
+    const editor = composer().type("call it now").select(8, 11).wrap("(", ")").type("later");
+    expect(editor.text()).toBe("call it (later)");
+    expect(editor.undo().text()).toBe("call it (now)");
+    expect(editor.undo().text()).toBe("call it now");
+    expect(editor.undo().text()).toBe("");
   });
 
   it("gives a cut its own step between deletions", () => {

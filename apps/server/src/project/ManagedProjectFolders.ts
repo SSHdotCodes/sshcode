@@ -399,7 +399,10 @@ const make = Effect.gen(function* () {
       );
       if (isCheckout) return Option.none();
     }
-    const date = DateTime.formatIso(yield* DateTime.now).slice(0, 10);
+    // Name the folder for the local calendar day, which can differ from UTC.
+    const date = DateTime.formatIsoDate(
+      DateTime.setZone(yield* DateTime.now, DateTime.zoneMakeLocal()),
+    );
     const words = folderWords(input.text);
     const id = input.threadId.toLowerCase().replace(/[^a-z0-9]/g, "");
     const folderFor = (idPart: string) =>

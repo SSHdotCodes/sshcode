@@ -46,6 +46,9 @@ export const fetchEnvironmentThreadHistoryPage = Effect.fn(
       cursor: input.cursor,
       compactIds: "1",
       ...(input.view === undefined ? {} : { view: input.view }),
+      ...(input.view === "conversation" && input.throughEntryId !== undefined
+        ? { includeActivityOnMiss: "1" }
+        : {}),
       ...(input.throughEntryId === undefined ? {} : { throughEntryId: input.throughEntryId }),
     },
   };

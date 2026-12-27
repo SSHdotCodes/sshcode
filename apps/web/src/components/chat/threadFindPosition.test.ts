@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { readThreadFindPosition } from "./threadFindPosition";
+import { readThreadFindPosition, readThreadFindSelection } from "./threadFindPosition";
 
 afterEach(() => vi.restoreAllMocks());
 beforeEach(() => {
@@ -77,5 +77,38 @@ describe("reading position for find", () => {
       new DOMRect(0, 420, 500, 300),
     );
     expect(readThreadFindPosition(container, "COD4", (id) => id, 100)).toBeUndefined();
+  });
+});
+
+describe("finding a selection", () => {
+  function select(container: HTMLElement, offset = 0) {
+    document.body.replaceChildren(container);
+    const text = container.lastElementChild!.firstElementChild!.firstChild!;
+    const selection = document.getSelection()!;
+    selection.setBaseAndExtent(text, text.textContent!.length, text, offset);
+  }
+
+  afterEach(() => document.body.replaceChildren());
+
+  it("starts on the selected occurrence, including a backward selection and trailing space", () => {
+    const container = viewport("COD4 COD4 ");
+    select(container, 5);
+    expect(readThreadFindSelection(container)).toEqual({
+      query: "COD4",
+      start: { entryId: "reading", occurrence: 1 },
+    });
+    expect(readThreadFindSelection(viewport())).toBeUndefined();
+  });
+
+  it("ignores drafts, multiple lines and queries beyond the server limit", () => {
+    for (const text of ["one\ntwo", "x".repeat(201), "   "]) {
+      const container = viewport(text);
+      select(container);
+      expect(readThreadFindSelection(container)).toBeUndefined();
+    }
+    const container = viewport();
+    container.lastElementChild!.firstElementChild!.removeAttribute("data-thread-find-text");
+    select(container);
+    expect(readThreadFindSelection(container)).toBeUndefined();
   });
 });

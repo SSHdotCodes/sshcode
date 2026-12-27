@@ -71,9 +71,9 @@ const message = {
 } as unknown as Parameters<typeof sentMessageDraft>[0]["message"];
 
 beforeEach(() => {
-  vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: () => "blob:picture" }));
+  vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:picture");
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => vi.restoreAllMocks());
 
 it("keeps every chip in its place, with what it stands for", () => {
   const draft = sentMessageDraft({

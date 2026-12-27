@@ -129,6 +129,33 @@ describe("vibe usage", () => {
     ]);
   });
 
+  it("looks up a session alias in Vibe's model tables", async () => {
+    writeFile(
+      "config.toml",
+      [
+        "[[providers]]",
+        'name = "custom"',
+        "[[models]]",
+        'name = "first-model"',
+        'provider = "custom"',
+        'alias = "first"',
+        "[[models]]",
+        'name = "second-model"',
+        'alias = "second"',
+      ].join("\n"),
+    );
+    snapshot("example", 1, { active_model: "first" });
+    const journal = writeFile("logs/session/unified/example/journal/0000000000000002.jsonl", "");
+    expect(await vibeJournalState(journal)).toMatchObject({
+      model: "first",
+      rateModel: "custom/first-model",
+    });
+  });
+
+  it("tolerates a config being rewritten during a scan", () => {
+    expect(parseVibeConfig("[[models")).toEqual({ activeModel: undefined, models: new Map() });
+  });
+
   it("resumes a growing journal from its saved model without loading the snapshot again", async () => {
     snapshot("busy", 1, { active_model: "glm-5-3" });
     const journal = writeFile(
@@ -250,5 +277,94 @@ describe("vibe usage", () => {
       ["devstral", { name: "devstral-2512", provider: "mistral" }],
       ["local", { name: "qwen", provider: "llamacpp" }],
     ]);
+  });
+
+  it("reads a symlinked config.toml (dotfiles) and skips oversized metadata files", async () => {
+    const dotfilesDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "vibe-dotfiles-"));
+    try {
+      const targetConfig = NodePath.join(dotfilesDir, "vibe-config.toml");
+      NodeFS.writeFileSync(
+        targetConfig,
+        [
+          'active_model = "linked-alias"',
+          "models = [",
+          '  { provider = "mistral", alias = "linked-alias", name = "mistral-large-linked" },',
+          "]",
+        ].join("\n"),
+      );
+      const configPath = NodePath.join(home, "config.toml");
+      NodeFS.rmSync(configPath, { force: true });
+      NodeFS.symlinkSync(targetConfig, configPath);
+
+      snapshot("linked-session", 1, { active_model: "" });
+      const journal = writeFile(
+        "logs/session/unified/linked-session/journal/0000000000000002.jsonl",
+        "",
+      );
+      expect(await vibeJournalState(journal)).toEqual({
+        sessionId: "linked-session",
+        model: "linked-alias",
+        rateModel: "mistral/mistral-large-linked",
+      });
+
+      // Oversized config (>1 MiB) is still ignored cleanly.
+      NodeFS.writeFileSync(targetConfig, `${'active_model = "huge"\n'}# ${"x".repeat(1_200_000)}`);
+      expect(await vibeJournalState(journal)).toEqual({
+        sessionId: "linked-session",
+        model: VIBE_DEFAULT_MODEL,
+        rateModel: `mistral/${VIBE_DEFAULT_MODEL}`,
+      });
+    } finally {
+      NodeFS.rmSync(dotfilesDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects foreign-owned Vibe metadata files and symlinked runtime snapshots", async () => {
+    const configPath = NodePath.join(home, "config.toml");
+    NodeFS.writeFileSync(
+      configPath,
+      [
+        'active_model = "foreign-alias"',
+        "models = [",
+        '  { provider = "mistral", alias = "foreign-alias", name = "mistral-large-foreign" },',
+        "]",
+      ].join("\n"),
+    );
+    const externalDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "vibe-external-"));
+    try {
+      const externalSnapshot = NodePath.join(externalDir, "runtime-state.json");
+      NodeFS.writeFileSync(
+        externalSnapshot,
+        JSON.stringify({ session_metadata: { active_model: "leaked-model" } }),
+      );
+      const genDir = NodePath.join(
+        home,
+        "logs/session/unified/symlinked-session/generations/0000000000000001",
+      );
+      NodeFS.mkdirSync(genDir, { recursive: true });
+      NodeFS.symlinkSync(externalSnapshot, NodePath.join(genDir, "runtime-state.json"));
+      const journal = writeFile(
+        "logs/session/unified/symlinked-session/journal/0000000000000002.jsonl",
+        "",
+      );
+
+      // Symlinked runtime-state.json is refused; current-user config.toml still applies.
+      expect(await vibeJournalState(journal)).toEqual({
+        sessionId: "symlinked-session",
+        model: "foreign-alias",
+        rateModel: "mistral/mistral-large-foreign",
+      });
+
+      // When the running uid differs from the file owner, config.toml is refused too.
+      const foreignUid =
+        (typeof process.getuid === "function" ? BigInt(process.getuid()) : 1000n) + 1n;
+      expect(await vibeJournalState(journal, { currentUid: () => foreignUid })).toEqual({
+        sessionId: "symlinked-session",
+        model: VIBE_DEFAULT_MODEL,
+        rateModel: `mistral/${VIBE_DEFAULT_MODEL}`,
+      });
+    } finally {
+      NodeFS.rmSync(externalDir, { recursive: true, force: true });
+    }
   });
 });

@@ -2,11 +2,11 @@
 
 Permission modes control when an agent needs your approval to act. New chats use the mode in
 **Settings → General → New chats → Permissions** or the project's own default when configured.
-Fresh installations start in **Auto**.
 
-On installations that remember chat permission changes, choosing **Full access** in a chat
-also makes it the default for later chats on the same server. Choose **Auto** in a chat to make
-it the default again.
+Check the mode under the message box before you send. The public build starts in **Auto**.
+In builds that remember your choice, changing it in a chat also changes the computer's default
+and any permissions override for that project. Check **New chats** again after switching to
+**Full access**. In builds that start in **Full access**, the picker changes only this chat.
 
 | Mode                  | Behavior                                                                              |
 | --------------------- | ------------------------------------------------------------------------------------- |
@@ -29,10 +29,10 @@ Providers enforce permissions differently. Some read-only actions can proceed in
 including OpenCode and Antigravity, fall back to asking. On Grok, commands its review blocks come
 to you for approval.
 
-Muse Code offers only **Supervised** and **Full access**. A Muse thread already set to another mode
+Muse Code offers only **Supervised** and **Full access**. A Muse chat already set to another mode
 runs in **Supervised**.
 
-Grok offers no **Auto-accept edits**. A Grok thread already set to it runs in **Supervised**. Grok
+Grok offers no **Auto-accept edits**. A Grok chat already set to it runs in **Supervised**. Grok
 file-change approvals offer **Allow all edits this session**. Its command approvals have no
 session-wide choice, because Grok would remember that command for the whole project.
 

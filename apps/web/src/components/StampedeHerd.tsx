@@ -4,6 +4,7 @@ import {
   type HarnessMascotId,
 } from "@t3tools/shared/harnessMascots";
 import { useEffect, type CSSProperties } from "react";
+import { scatter } from "./fun/shows";
 import { MascotRunner, mascotSheetUrl } from "./HarnessMascotSprite";
 import styles from "./StampedeHerd.module.css";
 
@@ -22,12 +23,6 @@ export async function loadHerd(herd: ReadonlyArray<HarnessMascotId>, dark: boole
       await sheet.decode();
     }),
   );
-}
-
-/** A number from 0 to 1 that looks random, and is the same every time a runner is drawn. */
-function scatter(index: number, salt: number) {
-  const noise = Math.sin(index * 12.9898 + salt * 78.233) * 43758.5453;
-  return noise - Math.floor(noise);
 }
 
 /** Those further down the window are closer: larger, faster and in front. */

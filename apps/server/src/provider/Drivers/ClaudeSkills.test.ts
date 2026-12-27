@@ -264,7 +264,7 @@ it.layer(NodeServices.layer)("discoverClaudeSkills", (it) => {
     }),
   );
 
-  it.effect("falls back to the directory name and skips malformed frontmatter", () =>
+  it.effect("lists a skill whose frontmatter cannot be read under its directory name", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -273,31 +273,58 @@ it.layer(NodeServices.layer)("discoverClaudeSkills", (it) => {
       const skillsDir = path.join(configDir, "skills");
 
       yield* writeSkill(skillsDir, "no-frontmatter", "# Just a heading\n");
-      for (const [directoryName, field] of [
-        ["broken-yaml", "name: [unclosed"],
-        ["broken-tools", "allowed-tools: [Read, Write"],
-        ["broken-quoted", 'name: "unclosed: text'],
-      ] as const) {
-        yield* writeSkill(
-          skillsDir,
-          directoryName,
-          ["---", "description: Run: browser objectives.", field, "---"].join("\n"),
-        );
-      }
+      yield* writeSkill(skillsDir, "empty", "---\n\n---\n");
+      yield* writeSkill(skillsDir, "list", "---\n- one\n  two: [\n---\n");
       // A stray file (not a directory with SKILL.md) must be skipped.
-      yield* fs.makeDirectory(skillsDir, { recursive: true });
       yield* fs.writeFileString(path.join(skillsDir, "README.md"), "not a skill");
 
       const skills = yield* discoverClaudeSkills({ homePath: configDir }, undefined);
 
-      // A skill with no frontmatter falls back to its directory name; a skill
-      // whose frontmatter fails to parse is skipped entirely (Claude Code
-      // won't load it either).
       assert.deepEqual(
-        skills.map((skill) => skill.name),
-        ["no-frontmatter"],
+        skills.map((skill) => [skill.name, skill.description]),
+        [
+          ["empty", undefined],
+          ["list", undefined],
+          ["no-frontmatter", undefined],
+        ],
       );
-      assert.equal(skills[0]?.description, undefined);
+    }),
+  );
+
+  // Checked against Claude Code 2.1.358: it offers each of these as a command, so the picker must
+  // too. It also keeps `user-invocable: false` when another line needs the repair.
+  it.effect("lists skills with a slip in their frontmatter, as Claude does", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-skills-" });
+      const configDir = path.join(tempDir, "claude-home");
+      const samples: ReadonlyArray<readonly [string, ReadonlyArray<string>, string]> = [
+        ["apostrophe", ["description: 'Don't merge yet'"], "'Don't merge yet'"],
+        ["at-sign", ["description: @someone reviews"], "@someone reviews"],
+        ["backtick", ["description: `code` first"], "`code` first"],
+        ["brackets", ["description: Fix it", "argument-hint: [issue] [branch]"], "Fix it"],
+        ["comment", ["description: @someone reviews  # note"], "@someone reviews"],
+        ["star", ["description: Types", "globs: *.ts"], "Types"],
+        ["tabs", ["description: Tabbed", "metadata:", "\tauthor: me"], "Tabbed"],
+        ["twice", ["description: First", "description: Second"], "Second"],
+        ["unclosed", ["description: Broken", "allowed-tools: [Read, Bash"], "Broken"],
+        ["unclosed-quote", ["description: Run: it", 'name: "unclosed: text'], "Run: it"],
+      ];
+      for (const [name, lines] of samples) {
+        yield* writeSkill(
+          path.join(configDir, "skills"),
+          name,
+          ["---", ...lines, "user-invocable: false", "---"].join("\n"),
+        );
+      }
+
+      const skills = yield* discoverClaudeSkills({ homePath: configDir }, undefined);
+
+      assert.deepEqual(
+        skills.map((skill) => [skill.name, skill.description, skill.userInvocable]),
+        samples.map(([name, , description]) => [name, description, false]),
+      );
     }),
   );
 

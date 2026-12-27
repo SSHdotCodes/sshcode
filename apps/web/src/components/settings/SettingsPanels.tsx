@@ -17,9 +17,6 @@ import { chatListTabsEnabledAtom } from "../../state/server";
 import { WholeNumberInput } from "./WholeNumberInput";
 import { useNowMinuteMs } from "../../hooks/useNowMinute";
 import { IntervalSecondsField } from "./IntervalSecondsField";
-import { DiscordProfileSetting } from "../discord/DiscordProfile";
-import { useDesktopMascotPreference } from "../chat/DesktopMascot";
-import { useSwarmStampedePreference } from "../SwarmStampede";
 import { SettingsGroup } from "./SettingsGroup";
 import { SettingsAdvanced } from "./SettingsAdvanced";
 import { useScopedSettingsWriteAllowed } from "./useScopedSettings";
@@ -119,7 +116,6 @@ import {
   readThemeHalves,
   readThemePreference,
   useTheme,
-  useUiMode,
 } from "../../hooks/useTheme";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { useOverviewEnabled } from "../../hooks/useOverview";
@@ -1050,8 +1046,6 @@ function BackgroundActivityAdvancedDialog({
 }
 
 export function AppearanceSettingsPanel() {
-  const desktopMascot = useDesktopMascotPreference();
-  const [swarmStampede, setSwarmStampede] = useSwarmStampedePreference();
   const {
     appearanceMode,
     refreshTheme,
@@ -1446,50 +1440,6 @@ export function AppearanceSettingsPanel() {
       <TypographySection />
 
       <HarnessThemeSettings />
-
-      <SettingsSection id="appearance-extras" title="Extras">
-        <SettingsRow
-          {...searchableSetting("desktop-mascot")}
-          description="A little companion in the chat gutter that follows the focused harness."
-          control={
-            <Switch
-              checked={desktopMascot.enabled}
-              onCheckedChange={desktopMascot.setEnabled}
-              aria-label="Desktop pet"
-            />
-          }
-        />
-        <SettingsRow
-          {...searchableSetting("swarm-stampede")}
-          description="When an agent starts three or more subagents at once, the window shakes and their mascots run across it."
-          control={
-            <Switch
-              checked={swarmStampede}
-              onCheckedChange={setSwarmStampede}
-              aria-label="Swarm stampede"
-            />
-          }
-        />
-        <SettingsAdvanced
-          label="Advanced appearance settings"
-          summary="Experimental layouts and reply styling"
-          targetIds={["discord-mode", "casual-voice"]}
-        >
-          <DiscordModeSettingRow />
-          <DiscordProfileSetting />
-          <SettingsRow
-            {...searchableSetting("casual-voice")}
-            description="Rewrite replies in either layout, including steer replies."
-            control={
-              <Switch
-                checked={settings.casualVoice}
-                onCheckedChange={(checked) => updateSettings({ casualVoice: Boolean(checked) })}
-                aria-label="Casual voice"
-              />
-            }
-          />
-        </SettingsAdvanced>
-      </SettingsSection>
     </SettingsPageContainer>
   );
 }
@@ -4119,24 +4069,6 @@ export function ArchivedThreadsPanel() {
         ))
       )}
     </SettingsPageContainer>
-  );
-}
-
-/** Discord's layout and look for the whole app. This device only. */
-function DiscordModeSettingRow() {
-  const [uiMode, setUiMode] = useUiMode();
-  return (
-    <SettingsRow
-      {...searchableSetting("discord-mode")}
-      description="Lay SSHCode out like Discord."
-      control={
-        <Switch
-          checked={uiMode === "discord"}
-          onCheckedChange={(checked) => setUiMode(checked ? "discord" : "default")}
-          aria-label="Discord mode"
-        />
-      }
-    />
   );
 }
 

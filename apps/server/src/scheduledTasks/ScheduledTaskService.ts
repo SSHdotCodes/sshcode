@@ -4,6 +4,7 @@ import {
   MAX_WEBHOOK_DELIVERY_AGE_MINUTES,
   MessageId,
   ProjectId,
+  type RunId,
   ThreadId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   SCHEDULE_PAUSED_CHAT_DELETED,
@@ -215,13 +216,14 @@ export type WebhookTriggerResult =
 const encodeTaskColumn = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodeTask = Schema.decodeUnknownEffect(ScheduledTask);
 const decodeTaskId = Schema.decodeUnknownOption(ScheduledTaskId);
-const decodeScheduleJson = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(ScheduledTask.fields.schedule),
+const decodeTaskColumn = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeSchedule = Schema.decodeUnknownEffect(ScheduledTask.fields.schedule);
+const hasOnceReceipts = Schema.is(
+  Schema.Struct({ countedOnceRuns: Schema.Record(Schema.String, Schema.Unknown) }),
 );
 const decodeWorkspaceStrategyJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(ScheduledTask.fields.workspaceStrategy),
 );
-const decodeModelSelectionJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeModelSelection = Schema.decodeUnknownEffect(ScheduledTask.fields.modelSelection);
 /** How the model was chosen, saved beside the selection it belongs to. */
 const decodeModelChoice = Schema.decodeUnknownEffect(
@@ -526,10 +528,22 @@ function webhookEndpoint(
 
 const decodeRow = (row: ScheduledTaskRow, origin: WebhookOrigin | null = null) =>
   Effect.gen(function* () {
-    const schedule = yield* decodeScheduleJson(row.schedule_json);
+    const storedSchedule = yield* decodeTaskColumn(row.schedule_json);
+    const schedule = yield* decodeSchedule(storedSchedule);
+    // Pausing clears the next time. An earlier send only finishes this message if it
+    // has a receipt for the selected time. Leave older schedules without receipts alone,
+    // and keep a crash error from an interrupted run of the current occurrence.
+    const previousSend =
+      schedule.type === "once" &&
+      (row.last_run_status === "succeeded" ||
+        (row.last_run_status === "failed" &&
+          row.run_count > 0 &&
+          row.last_run_error !== INTERRUPTED_RUN)) &&
+      hasOnceReceipts(storedSchedule) &&
+      !Object.hasOwn(storedSchedule.countedOnceRuns, iso(DateTime.makeUnsafe(schedule.runAt)));
     const webhook = schedule.type === "webhook" ? webhookEndpoint(row, origin) : undefined;
     const workspaceStrategy = yield* decodeWorkspaceStrategyJson(row.workspace_strategy_json);
-    const storedSelection = yield* decodeModelSelectionJson(row.model_selection_json);
+    const storedSelection = yield* decodeTaskColumn(row.model_selection_json);
     const modelSelection = yield* decodeModelSelection(storedSelection);
     const choice = yield* decodeModelChoice(storedSelection);
     const pauseQuestion = pauseQuestionOf(row.quiet_runs_json);
@@ -553,9 +567,9 @@ const decodeRow = (row: ScheduledTaskRow, origin: WebhookOrigin | null = null) =
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       nextRunAt: row.next_run_at,
-      lastRunAt: row.last_run_at,
-      lastRunStatus: row.last_run_status,
-      lastRunError: row.last_run_error,
+      lastRunAt: previousSend ? null : row.last_run_at,
+      lastRunStatus: previousSend ? "never" : row.last_run_status,
+      lastRunError: previousSend ? null : row.last_run_error,
       runCount: row.run_count,
       ...(webhook === undefined ? {} : { webhook }),
       ...(pauseQuestion === undefined ? {} : { pauseQuestion }),
@@ -1208,6 +1222,25 @@ export const layer = Layer.effect(
       });
     });
 
+    const withdrawRun = (taskId: ScheduledTaskId, threadId: ThreadId, runId: RunId) =>
+      threadManagement
+        .dispatch({
+          type: "queued-run.cancel",
+          commandId: CommandId.make(`scheduled-task-withdraw:${runId}`),
+          retainEditedMessage: true,
+          threadId,
+          runId,
+        })
+        .pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Could not take back a queued schedule run", {
+              taskId,
+              runId,
+              cause,
+            }),
+          ),
+        );
+
     /** Takes back what a repeating task still has in its chat's queue once it is paused or deleted. */
     const withdrawQueued = (task: ScheduledTask) =>
       Effect.gen(function* () {
@@ -1217,22 +1250,7 @@ export const layer = Layer.effect(
         for (const run of (yield* queuedRuns(task, threadId)).queued) {
           // "Run now" was asked for by hand and stays.
           if (!run.userMessageId.endsWith(SCHEDULED_SUFFIX)) continue;
-          yield* threadManagement
-            .dispatch({
-              type: "queued-run.cancel",
-              commandId: CommandId.make(`scheduled-task-withdraw:${run.id}`),
-              threadId,
-              runId: run.id,
-            })
-            .pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning("Could not take back a queued schedule run", {
-                  taskId: task.id,
-                  runId: run.id,
-                  cause,
-                }),
-              ),
-            );
+          yield* withdrawRun(task.id, threadId, run.id);
         }
       }).pipe(
         Effect.catchCause((cause) =>
@@ -2134,7 +2152,7 @@ export const layer = Layer.effect(
         const newOnceOccurrence =
           schedule.type === "once" &&
           (existingTask === null || !isSameSchedule(existingTask.schedule, schedule));
-        const saved = yield* saveTask(
+        const write = saveTask(
           task,
           input.requireExisting === true,
           newOnceOccurrence,
@@ -2147,6 +2165,47 @@ export const layer = Layer.effect(
                 keepNextRun: scheduleUnchanged,
               },
         );
+        // An older window forgets its command id when the dialog closes.
+        // Only the very same pending one-shot message in this chat is a retry.
+        // Check and insert together so two windows cannot both miss each other.
+        const checkPending =
+          input.id === undefined &&
+          input.commandId !== undefined &&
+          task.enabled &&
+          task.schedule.type === "once" &&
+          task.threadId !== null &&
+          task.creationSource === "web" &&
+          task.createdBy === "user";
+        const saved = checkPending
+          ? yield* sql
+              .withTransaction(
+                Effect.gen(function* () {
+                  const rows = yield* sql<{ task_id: ScheduledTaskId }>`
+                SELECT task_id FROM scheduled_tasks
+                WHERE thread_id = ${task.threadId} AND next_run_at = ${task.nextRunAt}
+                  AND enabled = 1 AND created_by = 'user' AND creation_source = 'web'
+                  AND prompt = ${task.prompt} AND json_extract(schedule_json, '$.type') = 'once'
+              `;
+                  for (const row of rows) {
+                    const pending = yield* findTask(row.task_id);
+                    if (pending && pending.editMark === taskEditMark(task, null, null))
+                      return pending;
+                  }
+                  return yield* write;
+                }),
+              )
+              .pipe(
+                Effect.mapError((cause) =>
+                  isScheduledTaskError(cause)
+                    ? cause
+                    : taskError("This schedule could not be saved. Try again.", {
+                        cause,
+                        taskId: id,
+                      }),
+                ),
+              )
+          : yield* write;
+        if (typeof saved !== "boolean") return { task: saved };
         if (saved) {
           yield* notifyChanged;
           if (existingTask?.enabled && !task.enabled) yield* withdrawQueued(existingTask);
@@ -3225,7 +3284,22 @@ export const layer = Layer.effect(
             .pipe(Effect.ignore({ log: "Warn" }));
         }
         return {
-          runs: refreshed,
+          // Keep the stored chat identity for history, but only offer a link while it opens.
+          runs: refreshed.map((run) => {
+            if (run.threadId === null) return run;
+            const projection = projections.get(run.threadId);
+            if (projection == null || projection.thread?.deletedAt != null)
+              return { ...run, threadId: null };
+            if (
+              run.runStatus === "cancelled" &&
+              projection.runs.some(
+                (candidate) =>
+                  candidate.userMessageId === run.messageId && candidate.retainQueuedMessage,
+              )
+            )
+              return { ...run, retainQueuedMessage: true as const };
+            return run;
+          }),
           nextCursor: start + page.length < history.length ? (page.at(-1)?.id ?? null) : null,
         };
       });
@@ -3308,6 +3382,36 @@ export const layer = Layer.effect(
         RETURNING task_id
       `;
       if (paused.length > 0) yield* notifyChanged;
+    }).pipe(Effect.ignore({ log: "Warn" }));
+    // Pause and delete commit before their background withdrawal. Finish any that a
+    // crash cut, before the server resumes queues. Only clock-fired repeats qualify.
+    yield* Effect.gen(function* () {
+      const missed = yield* sql<{ task_id: ScheduledTaskId; thread_id: ThreadId; run_id: RunId }>`
+        SELECT json_extract(message.payload_json, '$.scheduledTaskId') AS task_id,
+               run.thread_id, run.run_id
+        FROM orchestration_v2_projection_runs AS run
+          INDEXED BY orchestration_v2_projection_runs_recovery_idx
+        CROSS JOIN orchestration_v2_projection_threads AS thread
+          ON thread.thread_id = run.thread_id
+        CROSS JOIN orchestration_v2_projection_messages AS message
+          ON message.message_id = CASE WHEN json_valid(run.payload_json)
+            THEN json_extract(run.payload_json, '$.userMessageId') END
+          AND message.thread_id = run.thread_id
+        WHERE run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+          AND run.status = 'queued'
+          AND thread.archived_at IS NULL
+          AND thread.deleted_at IS NULL
+          AND message.message_id GLOB ${`${SCHEDULE_MESSAGE_PREFIX}*${SCHEDULED_SUFFIX}`}
+          AND CASE WHEN json_valid(message.payload_json) THEN
+            json_extract(message.payload_json, '$.scheduledTaskId') IS NOT NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM scheduled_tasks AS task
+              WHERE task.task_id = json_extract(message.payload_json, '$.scheduledTaskId')
+                AND task.enabled = 1
+            )
+          END
+      `;
+      for (const row of missed) yield* withdrawRun(row.task_id, row.thread_id, row.run_id);
     }).pipe(Effect.ignore({ log: "Warn" }));
     // Older versions could leave a task on without its next run, which never comes due.
     yield* Effect.gen(function* () {

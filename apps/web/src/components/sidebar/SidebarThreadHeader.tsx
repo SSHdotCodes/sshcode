@@ -1,6 +1,6 @@
 /**
- * The sidebar header: one row holding a filled search field, then recent searches (once
- * there are any) and new chat beside it.
+ * Keep room for the search text even with the clear button present. At large
+ * text sizes, recent searches and new chat wrap together below the field.
  */
 import { HistoryIcon, SearchIcon, SquarePenIcon, XIcon } from "lucide-react";
 import {
@@ -16,6 +16,7 @@ import { Button } from "../ui/button";
 import { SidebarInput, SidebarMenuButton } from "../ui/sidebar";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { Menu, MenuItem, MenuItemLabel, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
+import { focusFieldOnPress } from "../../lib/focusFieldOnPress";
 import { useSearchQueryHistoryStore } from "../../searchQueryHistoryStore";
 
 export interface SidebarThreadHeaderProps {
@@ -59,8 +60,11 @@ export function SidebarThreadHeader({
     : "New chat";
 
   return (
-    <div className="flex items-center gap-1.5">
-      <div className="flex h-7.5 min-w-0 flex-1 items-center gap-1.75 rounded-lg bg-sidebar-foreground/5 px-2.25 text-sm text-muted-foreground transition-colors hover:bg-sidebar-row-hover focus-within:bg-sidebar-row-hover focus-within:text-sidebar-foreground focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring/60">
+    <div className="@container flex flex-wrap items-center justify-end gap-1.5">
+      <div
+        className="flex h-7.5 min-w-[min(100%,7.25rem)] flex-1 cursor-text items-center gap-1.75 rounded-lg bg-sidebar-foreground/5 px-2.25 @max-[10rem]:px-1.5 text-sm text-muted-foreground transition-colors hover:bg-sidebar-row-hover focus-within:bg-sidebar-row-hover focus-within:text-sidebar-foreground focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring/60"
+        onMouseDown={focusFieldOnPress}
+      >
         <SearchIcon className="size-3.5 shrink-0 text-(--sidebar-icon-color)" />
         <SidebarInput
           ref={searchInputRef}

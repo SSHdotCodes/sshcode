@@ -1,6 +1,10 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
+import {
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProviderUsageLimits,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
 import * as FileSystem from "effect/FileSystem";
@@ -208,6 +212,346 @@ it.layer(NodeServices.layer)("usage limit recorder", (it) => {
       });
       const changed = readUsageLimitRecordings(yield* fs.readFileString(filePath));
       assert.notStrictEqual(changed.at(-1)?.instanceId, rows.at(-1)?.instanceId);
+    }),
+  );
+});
+
+it.layer(NodeServices.layer)("weekly comparisons", (it) => {
+  it.effect(
+    "uses only a nearby earlier reading for the same account and reset, also after restart",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped();
+        const filePath = `${dir}/readings.ndjson`;
+        const week = 168;
+        yield* TestClock.setTime(41 * HOUR);
+        const first = yield* makeUsageLimitRecorder({ filePath });
+        yield* first.append(instanceId, driver, reading(41));
+        yield* first.append(instanceId, driver, reading(41.3));
+        yield* TestClock.setTime((week + 41.2) * HOUR);
+        const restarted = yield* makeUsageLimitRecorder({ filePath });
+        const now = (at: number, reset = 2 * week) => ({
+          ...reading(week + at),
+          windows: [
+            {
+              ...reading(0).windows[0]!,
+              usedPercent: 54,
+              resetsAt: DateTime.formatIso(DateTime.makeUnsafe(reset * HOUR)),
+            },
+          ],
+        });
+        for (const recorder of [first, restarted]) {
+          const compare = (limits: ServerProviderUsageLimits = now(41.2), id = instanceId) =>
+            recorder.compareWeek(id, driver, limits).windows[0]?.lastWeekUsedPercent;
+          assert.equal(compare(), 41);
+          assert.equal(compare(now(40.9)), undefined);
+          assert.equal(compare(now(41.9)), undefined);
+          assert.equal(compare(now(41.2, 2 * week - 1)), undefined);
+          assert.equal(compare({ ...now(41.2), credentialFingerprint: "different" }), undefined);
+          assert.equal(compare(now(41.2), ProviderInstanceId.make("other")), undefined);
+          assert.equal(compare({ ...now(41.2), refreshing: true }), undefined);
+          assert.equal(
+            compare({
+              ...now(41.2),
+              windows: [{ ...now(41.2).windows[0]!, restartedAt: reading(200).checkedAt }],
+            }),
+            undefined,
+          );
+          assert.equal(
+            compare({
+              ...now(41.2),
+              windows: [{ ...now(41.2).windows[0]!, windowDurationMins: 300 }],
+            }),
+            undefined,
+          );
+        }
+      }),
+  );
+
+  it.effect("keeps sign-ins separate when the plan has no credential fingerprint", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const filePath = `${yield* fs.makeTempDirectoryScoped()}/readings.ndjson`;
+      yield* TestClock.setTime(0);
+      const recorder = yield* makeUsageLimitRecorder({ filePath });
+      const limits = { ...reading(0), credentialFingerprint: undefined };
+      const next = {
+        ...limits,
+        checkedAt: DateTime.formatIso(DateTime.makeUnsafe(168 * HOUR)),
+        windows: [
+          { ...limits.windows[0]!, resetsAt: DateTime.formatIso(DateTime.makeUnsafe(336 * HOUR)) },
+        ],
+      };
+      const auth = { status: "authenticated" as const, email: "atlas@example.test" };
+      yield* recorder.append(instanceId, driver, limits, auth);
+      assert.equal(
+        recorder.compareWeek(instanceId, driver, next, auth).windows[0]?.lastWeekUsedPercent,
+        0,
+      );
+      assert.equal(
+        recorder.compareWeek(instanceId, driver, next, { ...auth, workspaceId: "another" })
+          .windows[0]?.lastWeekUsedPercent,
+        undefined,
+      );
+      assert.equal(
+        recorder.compareWeek(instanceId, driver, next).windows[0]?.lastWeekUsedPercent,
+        undefined,
+      );
+      assert.notInclude(yield* fs.readFileString(filePath), "atlas@example.test");
+    }),
+  );
+
+  it.effect("compares every weekly window on an account, not only the first", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const filePath = `${yield* fs.makeTempDirectoryScoped()}/readings.ndjson`;
+      const week = 168;
+      yield* TestClock.setTime(40 * HOUR);
+      const recorder = yield* makeUsageLimitRecorder({ filePath });
+      const lastWeek: ServerProviderUsageLimits = {
+        checkedAt: DateTime.formatIso(DateTime.makeUnsafe(40 * HOUR)),
+        credentialFingerprint: "claude-account",
+        windows: [
+          {
+            id: "seven_day",
+            label: "All models",
+            kind: "weekly",
+            usedPercent: 32,
+            resetsAt: DateTime.formatIso(DateTime.makeUnsafe(week * HOUR)),
+          },
+          {
+            id: "seven_day_sonnet",
+            label: "Sonnet",
+            kind: "weekly",
+            usedPercent: 18,
+            resetsAt: DateTime.formatIso(DateTime.makeUnsafe(week * HOUR)),
+          },
+        ],
+      };
+      yield* recorder.append(instanceId, driver, lastWeek);
+      yield* TestClock.setTime((week + 40.1) * HOUR);
+      const thisWeek: ServerProviderUsageLimits = {
+        checkedAt: DateTime.formatIso(DateTime.makeUnsafe((week + 40.1) * HOUR)),
+        credentialFingerprint: "claude-account",
+        windows: [
+          {
+            ...lastWeek.windows[0]!,
+            usedPercent: 45,
+            resetsAt: DateTime.formatIso(DateTime.makeUnsafe(2 * week * HOUR)),
+          },
+          {
+            ...lastWeek.windows[1]!,
+            usedPercent: 25,
+            resetsAt: DateTime.formatIso(DateTime.makeUnsafe(2 * week * HOUR)),
+          },
+        ],
+      };
+      const compared = recorder.compareWeek(instanceId, driver, thisWeek);
+      assert.strictEqual(compared.windows[0]?.lastWeekUsedPercent, 32);
+      assert.strictEqual(compared.windows[1]?.lastWeekUsedPercent, 18);
+    }),
+  );
+
+  it.effect("still compares with readings saved before the plan was part of the series", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const filePath = `${yield* fs.makeTempDirectoryScoped()}/readings.ndjson`;
+      const week = 168;
+      const auth = { status: "authenticated" as const, type: "chatgpt", label: "Plan" };
+      const at = (hour: number, usedPercent: number, resetHour: number) => ({
+        checkedAt: DateTime.formatIso(DateTime.makeUnsafe(hour * HOUR)),
+        credentialFingerprint: "same-token-fingerprint",
+        windows: [
+          {
+            ...reading(0).windows[0]!,
+            usedPercent,
+            resetsAt: DateTime.formatIso(DateTime.makeUnsafe(resetHour * HOUR)),
+          },
+        ],
+      });
+      yield* TestClock.setTime(10 * HOUR);
+      const older = yield* makeUsageLimitRecorder({ filePath });
+      // The build before this one named a series by its credential alone.
+      yield* older.append(instanceId, driver, at(10, 25, week));
+      yield* TestClock.setTime((week + 10.1) * HOUR);
+      const recorder = yield* makeUsageLimitRecorder({ filePath });
+      const lastWeek = (now: ServerProviderUsageLimits) =>
+        recorder.compareWeek(instanceId, driver, now, auth).windows[0]?.lastWeekUsedPercent;
+      assert.strictEqual(lastWeek(at(week + 10.1, 5, 2 * week)), 25);
+      yield* recorder.append(instanceId, driver, at(week + 10.1, 5, 2 * week), auth);
+      yield* TestClock.setTime((week + 10.2) * HOUR);
+      assert.strictEqual(lastWeek(at(week + 10.2, 6, 2 * week)), 25);
+    }),
+  );
+  it.effect("does not compare across a plan size change, workspace switch, or budget change", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const filePath = `${yield* fs.makeTempDirectoryScoped()}/readings.ndjson`;
+      const week = 168;
+      yield* TestClock.setTime(10 * HOUR);
+      const recorder = yield* makeUsageLimitRecorder({ filePath });
+      const plusAuth = {
+        status: "authenticated" as const,
+        email: "atlas@example.test",
+        type: "chatgpt",
+        workspaceId: "ws-1",
+        label: "ChatGPT Plus Subscription",
+      };
+      const base = (hour: number, resetHour: number, amount = 20): ServerProviderUsageLimits => ({
+        checkedAt: DateTime.formatIso(DateTime.makeUnsafe(hour * HOUR)),
+        credentialFingerprint: "same-token-fingerprint",
+        windows: [
+          {
+            ...reading(0).windows[0]!,
+            usedPercent: 25,
+            resetsAt: DateTime.formatIso(DateTime.makeUnsafe(resetHour * HOUR)),
+            includedBudget: { amount, currency: "USD" },
+          },
+        ],
+      });
+      yield* recorder.append(instanceId, driver, base(10, week, 20), plusAuth);
+      yield* TestClock.setTime((week + 10.1) * HOUR);
+      const next = base(week + 10.1, 2 * week, 20);
+      assert.strictEqual(
+        recorder.compareWeek(instanceId, driver, next, plusAuth).windows[0]?.lastWeekUsedPercent,
+        25,
+      );
+      // Upgraded plan on the same login/fingerprint must not compare against the smaller plan.
+      assert.strictEqual(
+        recorder.compareWeek(instanceId, driver, next, {
+          ...plusAuth,
+          label: "ChatGPT Pro 20x Subscription",
+        }).windows[0]?.lastWeekUsedPercent,
+        undefined,
+      );
+      // Switched workspace on the same fingerprint must not compare.
+      assert.strictEqual(
+        recorder.compareWeek(instanceId, driver, next, {
+          ...plusAuth,
+          workspaceId: "ws-2",
+        }).windows[0]?.lastWeekUsedPercent,
+        undefined,
+      );
+      // Changed included budget on the same plan must not compare.
+      assert.strictEqual(
+        recorder.compareWeek(instanceId, driver, base(week + 10.1, 2 * week, 200), plusAuth)
+          .windows[0]?.lastWeekUsedPercent,
+        undefined,
+      );
+      // Plan label change without credentialFingerprint also starts a separate series.
+      const noFp = { ...base(10, week, 20), credentialFingerprint: undefined };
+      const noFpNext = { ...next, credentialFingerprint: undefined };
+      yield* recorder.append(instanceId, driver, noFp, plusAuth);
+      assert.strictEqual(
+        recorder.compareWeek(instanceId, driver, noFpNext, {
+          ...plusAuth,
+          label: "ChatGPT Pro 20x Subscription",
+        }).windows[0]?.lastWeekUsedPercent,
+        undefined,
+      );
+    }),
+  );
+
+  it.effect(
+    "refuses comparison when either week dropped mid-period (early reset or plan resize), even without restartedAt",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped();
+        const week = 168;
+        const snap = (hour: number, usedPercent: number, resetHour: number) => ({
+          checkedAt: DateTime.formatIso(DateTime.makeUnsafe(hour * HOUR)),
+          credentialFingerprint: "account-reset-check",
+          windows: [
+            {
+              ...reading(0).windows[0]!,
+              usedPercent,
+              resetsAt: DateTime.formatIso(DateTime.makeUnsafe(resetHour * HOUR)),
+            },
+          ],
+        });
+
+        // Case 1: Last week had a mid-week drop (e.g. banked reset or plan grew) without restartedAt.
+        const file1 = `${dir}/last-week-drop.ndjson`;
+        yield* TestClock.setTime(20 * HOUR);
+        const rec1 = yield* makeUsageLimitRecorder({ filePath: file1 });
+        yield* rec1.append(instanceId, driver, snap(20, 60, week));
+        yield* TestClock.setTime(21 * HOUR);
+        yield* rec1.append(instanceId, driver, snap(21, 10, week));
+        yield* TestClock.setTime(40 * HOUR);
+        yield* rec1.append(instanceId, driver, snap(40, 70, week));
+        yield* TestClock.setTime((week + 40.1) * HOUR);
+        assert.strictEqual(
+          rec1.compareWeek(instanceId, driver, snap(week + 40.1, 50, 2 * week)).windows[0]
+            ?.lastWeekUsedPercent,
+          undefined,
+        );
+
+        // Case 2: This week had a mid-week drop (e.g. plan grew so restartedAt was not set).
+        const file2 = `${dir}/this-week-drop.ndjson`;
+        yield* TestClock.setTime(40 * HOUR);
+        const rec2 = yield* makeUsageLimitRecorder({ filePath: file2 });
+        yield* rec2.append(instanceId, driver, snap(40, 35, week));
+        yield* TestClock.setTime((week + 20) * HOUR);
+        yield* rec2.append(instanceId, driver, snap(week + 20, 60, 2 * week));
+        yield* TestClock.setTime((week + 21) * HOUR);
+        yield* rec2.append(instanceId, driver, snap(week + 21, 15, 2 * week));
+        yield* TestClock.setTime((week + 40.1) * HOUR);
+        assert.strictEqual(
+          rec2.compareWeek(instanceId, driver, snap(week + 40.1, 40, 2 * week)).windows[0]
+            ?.lastWeekUsedPercent,
+          undefined,
+        );
+
+        // Case 3: A transient zero bounce that reverted within 15 minutes does NOT hide comparison.
+        const file3 = `${dir}/transient-bounce.ndjson`;
+        yield* TestClock.setTime(20 * HOUR);
+        const rec3 = yield* makeUsageLimitRecorder({ filePath: file3 });
+        yield* rec3.append(instanceId, driver, snap(20, 50, week));
+        yield* TestClock.setTime(20 * HOUR + 5 * 60_000);
+        yield* rec3.append(instanceId, driver, snap(20 + 5 / 60, 0, week));
+        yield* TestClock.setTime(20 * HOUR + 10 * 60_000);
+        yield* rec3.append(instanceId, driver, snap(20 + 10 / 60, 51, week));
+        yield* TestClock.setTime(40 * HOUR);
+        yield* rec3.append(instanceId, driver, snap(40, 62, week));
+        yield* TestClock.setTime((week + 40.1) * HOUR);
+        assert.strictEqual(
+          rec3.compareWeek(instanceId, driver, snap(week + 40.1, 55, 2 * week)).windows[0]
+            ?.lastWeekUsedPercent,
+          62,
+        );
+      }),
+  );
+
+  it.effect("picks the latest reading at or before target even when disk rows are unsorted", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const filePath = `${yield* fs.makeTempDirectoryScoped()}/unsorted.ndjson`;
+      const week = 168;
+      yield* TestClock.setTime(40 * HOUR);
+      const first = yield* makeUsageLimitRecorder({ filePath });
+      yield* first.append(instanceId, driver, reading(39));
+      yield* first.append(instanceId, driver, reading(40));
+      // Swap the two lines on disk to simulate out-of-order archive rows.
+      const lines = (yield* fs.readFileString(filePath)).trim().split("\n");
+      yield* fs.writeFileString(filePath, `${lines[1]}\n${lines[0]}\n`);
+      yield* TestClock.setTime((week + 40.1) * HOUR);
+      const restarted = yield* makeUsageLimitRecorder({ filePath });
+      const now = {
+        ...reading(week + 40.1),
+        windows: [
+          {
+            ...reading(0).windows[0]!,
+            usedPercent: 55,
+            resetsAt: DateTime.formatIso(DateTime.makeUnsafe(2 * week * HOUR)),
+          },
+        ],
+      };
+      assert.strictEqual(
+        restarted.compareWeek(instanceId, driver, now).windows[0]?.lastWeekUsedPercent,
+        40,
+      );
     }),
   );
 });

@@ -503,3 +503,128 @@ it.effect("an interruption at the task reservation leaves the next run available
     Effect.provide(Layer.mergeAll(SqlitePersistence.layerMemory, ScheduledTaskStateTest.layer)),
   ),
 );
+
+it.effect("startup cancels only paused or deleted repeats in active chats", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const now = "2026-09-09T12:00:00.000Z";
+    const queuedAt = "2026-09-09T11:00:00.000Z";
+
+    const insertThread = (id: string, archivedAt: string | null = null) =>
+      sql`
+          INSERT INTO orchestration_v2_projection_threads (
+            thread_id, project_id, title, default_provider, runtime_mode,
+            interaction_mode, created_at, updated_at, archived_at, deleted_at, payload_json
+          ) VALUES (
+            ${id}, 'project:test', ${id}, 'codex', 'full-access',
+            'default', ${queuedAt}, ${now}, ${archivedAt}, NULL,
+            ${JSON.stringify({ id })}
+          )
+        `;
+
+    const insertQueued = (input: {
+      threadId: string;
+      runId: string;
+      ordinal: number;
+      messageId: string;
+      taskId: string;
+      createdAt: string;
+    }) =>
+      Effect.all([
+        sql`
+            INSERT INTO orchestration_v2_projection_messages (
+              message_id, thread_id, run_id, node_id, role, streaming,
+              created_at, updated_at, payload_json
+            ) VALUES (
+              ${input.messageId}, ${input.threadId}, ${input.runId}, NULL, 'user', 0,
+              ${input.createdAt}, ${input.createdAt},
+              ${JSON.stringify({ id: input.messageId, scheduledTaskId: input.taskId })}
+            )
+          `,
+        sql`
+            INSERT INTO orchestration_v2_projection_runs (
+              run_id, thread_id, ordinal, provider, provider_thread_id, status,
+              requested_at, completed_at, payload_json
+            ) VALUES (
+              ${input.runId}, ${input.threadId}, ${input.ordinal}, 'codex', NULL, 'queued',
+              ${input.createdAt}, NULL,
+              ${JSON.stringify({ id: input.runId, userMessageId: input.messageId })}
+            )
+          `,
+      ]);
+
+    yield* insertThread("thread:local");
+    yield* insertRow(sql, { id: "task:paused", enabled: 0, next: null, status: "never" }, now);
+    yield* insertQueued({
+      threadId: "thread:local",
+      runId: "run:deleted-repeat",
+      ordinal: 1,
+      messageId: "scheduled-task-message:task:deleted:2026-09-09T11:00:00.000Z:scheduled",
+      taskId: "task:deleted",
+      createdAt: queuedAt,
+    });
+    yield* insertQueued({
+      threadId: "thread:local",
+      runId: "run:paused-repeat",
+      ordinal: 2,
+      messageId: "scheduled-task-message:task:paused:2026-09-09T11:00:00.000Z:scheduled",
+      taskId: "task:paused",
+      createdAt: queuedAt,
+    });
+    yield* insertQueued({
+      threadId: "thread:local",
+      runId: "run:once",
+      ordinal: 3,
+      messageId: "scheduled-task-message:task:paused:once:2026-09-09T11:00:00.000Z",
+      taskId: "task:paused",
+      createdAt: queuedAt,
+    });
+    yield* insertQueued({
+      threadId: "thread:local",
+      runId: "run:manual",
+      ordinal: 4,
+      messageId: "scheduled-task-message:task:paused:manual:cmd-1",
+      taskId: "task:paused",
+      createdAt: queuedAt,
+    });
+    yield* insertQueued({
+      threadId: "thread:local",
+      runId: "run:webhook",
+      ordinal: 5,
+      messageId: "scheduled-task-message:task:paused:webhook:deliv-1",
+      taskId: "task:paused",
+      createdAt: queuedAt,
+    });
+
+    yield* insertThread("thread:archived-source", now);
+    yield* insertQueued({
+      threadId: "thread:archived-source",
+      runId: "run:archived-source",
+      ordinal: 1,
+      messageId: "scheduled-task-message:task:paused:2026-09-09T10:00:00.000Z:scheduled",
+      taskId: "task:paused",
+      createdAt: queuedAt,
+    });
+
+    const withdrawn: Array<string> = [];
+    const dependencies = Layer.mergeAll(
+      NodeCrypto.layer,
+      Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void }),
+      Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+      Layer.mock(ThreadManagementService.ThreadManagementService)({
+        dispatch: (command) =>
+          Effect.sync(() => {
+            if (command.type === "queued-run.cancel") withdrawn.push(String(command.runId));
+            return { sequence: 1 } as never;
+          }),
+      }),
+      Layer.mock(SecretRequests.SecretRequests)({}),
+      Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
+    );
+    yield* Effect.scoped(Layer.build(ScheduledTaskService.layer.pipe(Layer.provide(dependencies))));
+
+    assert.deepEqual(withdrawn.toSorted(), ["run:deleted-repeat", "run:paused-repeat"]);
+  }).pipe(
+    Effect.provide(Layer.mergeAll(SqlitePersistence.layerMemory, ScheduledTaskStateTest.layer)),
+  ),
+);

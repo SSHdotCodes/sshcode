@@ -228,7 +228,7 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
 
   if (inline) {
     return (
-      <SidebarMenu className="w-auto shrink-0 flex-row items-center">
+      <SidebarMenu className="w-auto max-w-full shrink-0 flex-row flex-wrap items-center justify-end">
         {isOnUtilityPage ? (
           <SidebarUtilityItem icon={<ArrowLeftIcon />} label="Back" onClick={handleBackClick} />
         ) : (

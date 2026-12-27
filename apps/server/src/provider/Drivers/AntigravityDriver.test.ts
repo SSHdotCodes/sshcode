@@ -1118,7 +1118,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
   );
 
   it.effect.skipIf(windowsHost)(
-    "keeps the shared catalog when an offline resume returns no model options",
+    "keeps the shared catalog when an offline resume or refresh returns no model options",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -1145,6 +1145,8 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           h.controls.selected = yield* h.makeExecutable("offline", { omitModelOptions: true });
           yield* resume(selected).pipe(Effect.flip, Effect.scoped);
           expect((yield* h.instance.snapshot.refresh).models).toEqual(before.models);
+          yield* h.refresh();
+          expect((yield* h.instance.snapshot.getSnapshot).models).toEqual(before.models);
 
           h.controls.selected = h.first;
           yield* resume(selected).pipe(Effect.scoped);

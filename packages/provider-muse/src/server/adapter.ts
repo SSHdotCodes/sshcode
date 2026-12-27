@@ -305,6 +305,8 @@ interface ActiveTurn {
   readonly ordinals: Map<string, number>;
   readonly started: Map<string, DateTime.Utc>;
   readonly dirty: Set<string>;
+  /** The unfinished blocks at the instant Muse scheduled a retry of this native turn. */
+  retried?: { readonly turnId: string; readonly blocks: ReadonlyArray<MuseItem> };
   readonly settledRequests: Set<string>;
   readonly done: Deferred.Deferred<void>;
   todoPlanId?: PlanId;
@@ -1339,6 +1341,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               runId: turn.input.runId,
               messageId,
               status,
+              ...(status === "completed" && !unconfirmed ? { atPromptStart: true as const } : {}),
               ...(unconfirmed ? { unconfirmed: true as const } : {}),
             });
       const endHold = (turn: ActiveTurn) => {
@@ -1895,7 +1898,22 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             turn.dirty.delete(item.itemId);
             // Only new model output shows that the retried request got through. A model may
             // answer with a tool call and nothing before it.
-            if (!previous && MUSE_MODEL_OUTPUT.has(item.kind)) yield* emitRetry(turn, "completed");
+            if (!previous && MUSE_MODEL_OUTPUT.has(item.kind)) {
+              if (turn.retried !== undefined && item.turnId === turn.retried.turnId) {
+                for (const draft of turn.retried.blocks) {
+                  // Muse can close the cut stream as failed *after* scheduling its retry.
+                  // A successful revision or continued delta still belongs in the chat.
+                  const latest = turn.items.get(draft.itemId);
+                  if (!latest || (latest !== draft && latest.status !== "failed")) continue;
+                  const cancelled = { ...latest, text: "", status: "cancelled" };
+                  turn.items.set(draft.itemId, cancelled);
+                  turn.dirty.delete(draft.itemId);
+                  yield* publishItem(turn, cancelled);
+                }
+                delete turn.retried;
+              }
+              yield* emitRetry(turn, "completed");
+            }
             yield* publishItem(turn, item);
             if (turn.compact && item.kind === "compaction" && item.status !== "inProgress") {
               yield* finish(
@@ -2142,6 +2160,15 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           case "turn/retryScheduled":
           case "turn/modelRetryScheduled": {
             const scheduled = yield* decode(MuseRetryScheduled, params);
+            turn.retried = {
+              turnId: scheduled.turnId,
+              blocks: [...turn.items.values()].filter(
+                (item) =>
+                  item.turnId === scheduled.turnId &&
+                  (item.status === "inProgress" || item.status === "failed") &&
+                  (item.kind === "agentMessage" || item.kind === "reasoning"),
+              ),
+            };
             const status =
               scheduled.httpStatus === undefined ? "" : ` (HTTP ${scheduled.httpStatus})`;
             turn.retry = {

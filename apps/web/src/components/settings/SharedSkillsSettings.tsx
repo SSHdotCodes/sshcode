@@ -106,8 +106,7 @@ export function SharedSkillsSettings(props: {
           description="Reading the shared library."
         />
       ) : catalog.skills.length === 0 ? (
-        <ListState
-          size="compact"
+        <SettingsRow
           title="No skills yet"
           description="Add a folder that contains SKILL.md, or a Git URL."
         />

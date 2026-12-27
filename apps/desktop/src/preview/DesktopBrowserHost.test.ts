@@ -3,10 +3,12 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import { DesktopBrowserEvent } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as NodeEvents from "node:events";
@@ -51,9 +53,15 @@ const makeDebuggee = () => {
   const pending: Array<() => void> = [];
   const sent: Array<unknown> = [];
   const sendWaiters: Array<() => void> = [];
+  const pickers: Array<unknown> = [];
   const debuggee = Object.assign(emitter, {
-    sendCommand: (method: string, params?: { id?: number }) =>
+    sendCommand: (method: string, params?: { id?: number; enabled?: boolean }) =>
       new Promise((resolve) => {
+        if (method === "Page.setInterceptFileChooserDialog") {
+          pickers.push(params?.enabled);
+          resolve({});
+          return;
+        }
         if (method === "Target.getTargetInfo") {
           resolve({ targetInfo: { targetId: "GUEST" } });
           return;
@@ -77,6 +85,8 @@ const makeDebuggee = () => {
     navigate: () => webContents.emit("did-navigate"),
     /** Ids of the commands the debugger received, in order. */
     sent,
+    /** Each time the page's file pickers were taken from the Mac (true) or given back. */
+    pickers,
     nextSend: () => new Promise<void>((resolve) => sendWaiters.push(resolve)),
     release: () => pending.splice(0).forEach((resolve) => resolve()),
     releaseFirst: () => pending.shift()?.(),
@@ -450,6 +460,127 @@ describe("DesktopBrowserHost", () => {
         }),
       );
       expect(host.humanStartedDownload(debuggee.tab.webContents)).toBe(false);
+    }),
+  );
+
+  it.effect("a download is the agent's only while the agent acts, not while the server looks", () =>
+    Effect.gen(function* () {
+      const host = yield* DesktopBrowserHost.make;
+      const debuggee = makeDebuggee();
+      host.attach(key, debuggee.tab);
+      const acting = (phase: "start" | "end") =>
+        host.handleCommandLine(encodeJson({ type: "acting", ...key, phase }));
+      // The server reads every page as it loads, and a file field as the person opens its picker.
+      yield* command(host, 1, "Runtime.callFunctionOn");
+      yield* command(host, 2, "Runtime.evaluate");
+      expect(host.humanStartedDownload(debuggee.tab.webContents)).toBe(true);
+      // An agent's script can start one as well, also a moment after it ended.
+      yield* acting("start");
+      expect(host.humanStartedDownload(debuggee.tab.webContents)).toBe(false);
+      yield* acting("end");
+      expect(host.humanStartedDownload(debuggee.tab.webContents)).toBe(false);
+    }),
+  );
+
+  it.effect("the Mac's own file picker opens for the person, and the agent answers its own", () =>
+    Effect.gen(function* () {
+      const host = yield* DesktopBrowserHost.make;
+      const debuggee = makeDebuggee();
+      host.attach(key, debuggee.tab);
+      const replies = yield* watchReplies(host);
+      yield* host.handleCommandLine(
+        encodeJson({
+          type: "cdp",
+          ...key,
+          message: encodeJson({
+            id: 7,
+            method: "Page.setInterceptFileChooserDialog",
+            params: { enabled: true },
+            sessionId: "t3-preview-page",
+          }),
+        }),
+      );
+      // The server hears that pickers are its to answer, but the page keeps the Mac's.
+      expect(yield* Queue.take(replies)).toBe(7);
+      expect(debuggee.pickers).toEqual([]);
+      yield* host.handleCommandLine(encodeJson({ type: "acting", ...key, phase: "start" }));
+      expect(debuggee.pickers).toEqual([true]);
+      yield* host.handleCommandLine(encodeJson({ type: "acting", ...key, phase: "end" }));
+      yield* TestClock.adjust("4 seconds");
+      expect(debuggee.pickers).toEqual([true]);
+      yield* TestClock.adjust("2 seconds");
+      expect(debuggee.pickers).toEqual([true, false]);
+      // Someone who drives the page from another device answers there as well.
+      yield* command(host, 8, "Input.dispatchMouseEvent");
+      expect(debuggee.pickers).toEqual([true, false, true]);
+    }),
+  );
+
+  it.effect(
+    "gives pickers and downloads back when the server disconnects while an agent acts",
+    () =>
+      Effect.gen(function* () {
+        const host = yield* DesktopBrowserHost.make;
+        const debuggee = makeDebuggee();
+        host.attach(key, debuggee.tab);
+        const serverScope = yield* Scope.make();
+        yield* Stream.runDrain(host.events).pipe(Effect.forkIn(serverScope));
+        yield* Effect.yieldNow;
+        yield* host.handleCommandLine(
+          encodeJson({
+            type: "cdp",
+            ...key,
+            message: encodeJson({
+              id: 1,
+              method: "Page.setInterceptFileChooserDialog",
+              params: { enabled: true },
+              sessionId: "t3-preview-page",
+            }),
+          }),
+        );
+        yield* host.handleCommandLine(encodeJson({ type: "acting", ...key, phase: "start" }));
+        expect(debuggee.pickers).toEqual([true]);
+        expect(host.humanStartedDownload(debuggee.tab.webContents)).toBe(false);
+
+        // The server goes away before sending phase: "end".
+        yield* Scope.close(serverScope, Exit.void);
+        expect(debuggee.pickers).toEqual([true, false]);
+        expect(host.humanStartedDownload(debuggee.tab.webContents)).toBe(true);
+
+        // A stray end after disconnect must not turn picker interception back on.
+        yield* host.handleCommandLine(encodeJson({ type: "acting", ...key, phase: "end" }));
+        expect(debuggee.pickers).toEqual([true, false]);
+        expect(host.humanStartedDownload(debuggee.tab.webContents)).toBe(true);
+      }),
+  );
+
+  it.effect("keeps acting through overlapping agent calls until the last one ends", () =>
+    Effect.gen(function* () {
+      const host = yield* DesktopBrowserHost.make;
+      const debuggee = makeDebuggee();
+      host.attach(key, debuggee.tab);
+      yield* host.handleCommandLine(
+        encodeJson({
+          type: "cdp",
+          ...key,
+          message: encodeJson({
+            id: 1,
+            method: "Page.setInterceptFileChooserDialog",
+            params: { enabled: true },
+            sessionId: "t3-preview-page",
+          }),
+        }),
+      );
+      yield* host.handleCommandLine(encodeJson({ type: "acting", ...key, phase: "start" }));
+      yield* host.handleCommandLine(encodeJson({ type: "acting", ...key, phase: "start" }));
+      yield* host.handleCommandLine(encodeJson({ type: "acting", ...key, phase: "end" }));
+      yield* TestClock.adjust("10 seconds");
+      expect(debuggee.pickers).toEqual([true]);
+      expect(host.humanStartedDownload(debuggee.tab.webContents)).toBe(false);
+
+      yield* host.handleCommandLine(encodeJson({ type: "acting", ...key, phase: "end" }));
+      yield* TestClock.adjust("6 seconds");
+      expect(debuggee.pickers).toEqual([true, false]);
     }),
   );
 

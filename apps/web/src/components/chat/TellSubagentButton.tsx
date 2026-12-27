@@ -11,9 +11,9 @@ import {
 import { MessageSquareIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 
-import { useKeptText } from "~/hooks/useKeptText";
+import { useKeptMessage } from "~/hooks/useKeptMessage";
 import { threadEnvironment } from "../../state/threads";
-import { sentMessageIds, useSendOnce } from "../../state/sendOnce";
+import { sentMessageIds } from "../../state/sendOnce";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
@@ -41,10 +41,14 @@ export function TellSubagentButton(props: {
   }, [onOpenChange, open]);
   // Closing the box does not lose what was typed, nor does its row being redrawn elsewhere when
   // the subagent finishes.
-  const [draft, setDraft] = useKeptText(
+  const {
+    text: draft,
+    setText: setDraft,
+    sendOnce,
+    clearSent,
+  } = useKeptMessage(
     `tell-subagent:${threadKey({ environmentId: child.environmentId, threadId: child.id })}`,
   );
-  const { sendOnce, edited } = useSendOnce();
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const startTurn = useOrchestrationCommand(threadEnvironment.startTurn, { reportFailure: false });
@@ -77,7 +81,7 @@ export function TellSubagentButton(props: {
       );
       return;
     }
-    setDraft("");
+    clearSent();
     setOpen(false);
   };
   return (
@@ -113,7 +117,6 @@ export function TellSubagentButton(props: {
             placeholder={words.placeholder}
             aria-label={`Message to ${title}`}
             onChange={(event) => {
-              edited();
               setDraft(event.currentTarget.value);
               if (error !== null) setError(null);
             }}

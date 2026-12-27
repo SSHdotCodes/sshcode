@@ -27,6 +27,16 @@ describe("highlightSourceFile", () => {
     );
   });
 
+  it("colors a lock file, which only its whole name tells from others", async () => {
+    const [line] = await highlightSourceFile({
+      path: "crates/api/Cargo.lock",
+      contents: 'name = "serde"',
+      theme: "light",
+    });
+
+    expect(new Set(line?.map((token) => token.color)).size).toBeGreaterThan(1);
+  });
+
   it("keeps colors for a block comment that spans highlight batches", async () => {
     // Long enough that the comment body crosses at least one batch boundary.
     const body = Array.from({ length: 400 }, (_, index) => `const insideComment${index} = 1;`);

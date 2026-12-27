@@ -1,8 +1,11 @@
 import {
   EnvironmentId,
+  MessageId,
   ProjectId,
   ThreadId,
+  TurnItemId,
   type OrchestrationSearchThreadsResult,
+  type OrchestrationV2ProjectedTurnItem,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Cause from "effect/Cause";
@@ -12,7 +15,9 @@ import { expect, it } from "vite-plus/test";
 import {
   createThreadSearchResultsAtomFamily,
   makeThreadSearchKey,
+  matchesTimelineJump,
   mergeThreadSearchResults,
+  searchJumpTarget,
   threadSearchContextTerms,
   threadSearchMatchKey,
   threadSearchNotice,
@@ -410,6 +415,38 @@ it("appends another page without replacing earlier results or duplicating chats"
   }
 });
 
+it("shows the same matches on when the last answer only says that the search is complete", () => {
+  const answer = (...ids: string[]) => ({
+    matches: ids.map((id) => ({
+      threadId: ThreadId.make(id),
+      projectId: ProjectId.make("project"),
+      source: "user" as const,
+      snippet: "needle",
+      messageCreatedAt: null,
+    })),
+  });
+  const request = Atom.make<AsyncResult.AsyncResult<OrchestrationSearchThreadsResult, never>>(
+    AsyncResult.success(answer("one", "two"), { waiting: true }),
+  );
+  const result = createThreadSearchResultsAtomFamily({
+    getSearchAtom: () => request,
+    labelPrefix: "test:search-complete",
+  })(makeThreadSearchKey([envA], "needle"));
+  const registry = AtomRegistry.make();
+  try {
+    const unmount = registry.mount(result);
+    const shown = registry.get(result);
+    registry.set(request, AsyncResult.success(answer("one", "two")));
+    expect(registry.get(result).isLoading).toBe(false);
+    expect(registry.get(result).matches).toBe(shown.matches);
+    registry.set(request, AsyncResult.success(answer("one", "two", "three")));
+    expect(registry.get(result).matches).toHaveLength(3);
+    unmount();
+  } finally {
+    registry.dispose();
+  }
+});
+
 it("orders about matches and passing mentions across environments and later pages", () => {
   const hit = (id: string, about: boolean, activityAt: string) => ({
     threadId: ThreadId.make(id),
@@ -530,4 +567,25 @@ it("keeps an exact title first as other computers supply longer title matches", 
     });
     expect(merged[0]).toBe(exact);
   }
+});
+
+it("finds a message a forked chat took over from its source", () => {
+  const messageId = MessageId.make("message-1");
+  const target = searchJumpTarget({
+    environmentId: envA,
+    threadId: ThreadId.make("fork"),
+    projectId: ProjectId.make("project"),
+    source: "assistant",
+    snippet: "",
+    messageCreatedAt: null,
+    messageId,
+  });
+  const row = (sourceThreadId: string, id: string) =>
+    ({
+      sourceThreadId: ThreadId.make(sourceThreadId),
+      sourceItemId: TurnItemId.make("item:" + id),
+      item: { type: "assistant_message", id: TurnItemId.make("item:" + id), messageId: id },
+    }) as unknown as OrchestrationV2ProjectedTurnItem;
+  expect(matchesTimelineJump(row("source", "message-1"), target!)).toBe(true);
+  expect(matchesTimelineJump(row("fork", "message-2"), target!)).toBe(false);
 });

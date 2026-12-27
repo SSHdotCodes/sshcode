@@ -27,6 +27,7 @@ import {
   agentToolListForScope,
   unsupportedHostToolMessage,
 } from "./AgentToolCatalog.ts";
+import { agentToolsInPlainWords } from "./agentToolWords.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { McpSessionRegistry, ToolDiscoveryCatalog } from "./McpSessionRegistry.ts";
 import * as TeamBoard from "../teamBoard/TeamBoard.ts";
@@ -54,7 +55,9 @@ const make = Effect.gen(function* () {
   const state = settings.getSettings.pipe(
     Effect.map((value): AgentToolsState => ({
       policy: value.agentToolPolicy ?? DEFAULT_AGENT_TOOL_POLICY,
-      tools: agentToolCatalog.filter(({ name }) => !unsupportedHostToolMessage(name, hostPlatform)),
+      tools: agentToolsInPlainWords(
+        agentToolCatalog.filter(({ name }) => !unsupportedHostToolMessage(name, hostPlatform)),
+      ),
     })),
   );
   return AgentToolPolicy.of({ state });

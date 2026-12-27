@@ -36,13 +36,14 @@ vi.mock("~/hooks/useTheme", () => ({
   useResolvedTheme: () => "dark",
 }));
 
+const search = vi.hoisted(() => ({
+  entries: [] as Array<{ path: string; kind: "file" }>,
+  error: null,
+  isPending: false,
+  matchedQuery: "",
+}));
 vi.mock("../files/projectFilesQueryState", () => ({
-  useProjectFilePickerQuery: () => ({
-    entries: [],
-    error: null,
-    isPending: false,
-    matchedQuery: "",
-  }),
+  useProjectFilePickerQuery: () => search,
 }));
 
 vi.mock("../ui/toast", () => ({
@@ -58,6 +59,7 @@ import {
 describe("ProjectFaviconPickerDialog", () => {
   beforeEach(() => {
     hooks.reset();
+    Object.assign(search, { entries: [], isPending: false, matchedQuery: "" });
     vi.stubGlobal("navigator", { platform: "MacIntel" });
   });
 
@@ -88,6 +90,40 @@ describe("ProjectFaviconPickerDialog", () => {
     expect(onPickExternal).toHaveBeenCalledTimes(1);
     expect(onOpenChange).toHaveBeenCalledWith(false);
     expect(onSelect).toHaveBeenCalledWith("/Users/me/Pictures/icon.png");
+  });
+
+  it("shows the found images while a longer search runs, but picks none of them", () => {
+    const onSelect = vi.fn();
+    const results = () => {
+      hooks.beginRender();
+      const picker = ProjectFaviconPickerDialog({
+        cwd: "/Users/me/project",
+        environmentId: EnvironmentId.make("local"),
+        onOpenChange: vi.fn(),
+        onSelect,
+        open: true,
+        projectName: "Project",
+      }) as ReactElement<Record<string, unknown>>;
+      return visitElements(picker, (element) => "onExecuteItem" in element.props)!.props as {
+        groups: Array<{ items: Array<{ kind: "action"; value: string }> }>;
+        highlightedItemValue: string | null;
+        onExecuteItem: (item: unknown) => void;
+      };
+    };
+    Object.assign(search, {
+      entries: [{ path: "assets/icon.png", kind: "file" }],
+      isPending: true,
+      matchedQuery: "ico",
+    });
+    const kept = results();
+    const [item] = kept.groups[0]!.items;
+    expect(kept.highlightedItemValue).toBe(item!.value);
+    kept.onExecuteItem(item);
+    expect(onSelect).not.toHaveBeenCalled();
+
+    search.isPending = false;
+    results().onExecuteItem(item);
+    expect(onSelect).toHaveBeenCalledWith("assets/icon.png");
   });
 
   it("hides the native picker for WSL project paths", () => {

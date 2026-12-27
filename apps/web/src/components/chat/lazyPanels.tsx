@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 
+import { preloadChunk } from "../../lib/chunkReloadGuard";
 import { whenIdle } from "../../lib/idleWork";
 import { lazyWithPreload } from "../../lib/lazyWithPreload";
 import type { DiffPanelProps } from "../DiffPanel";
@@ -30,6 +31,14 @@ export const FilePreviewPanel = lazyWithPreload<FilePreviewPanelProps>(
       <PanelLoading label="Loading file…" variant="code" />
     ),
 );
+
+/** Has the code viewer and its workers there before a click opens the changes. */
+export function prepareDiffPanel() {
+  DiffPanel.preload();
+  preloadChunk(() =>
+    import("../DiffWorkerPoolProvider").then((module) => module.warmDiffWorkerPool()),
+  );
+}
 
 /** Fetches the panels people open all day, so the first opening is as quick as the next. */
 export function usePreloadedPanels() {

@@ -1,0 +1,109 @@
+// @vitest-environment jsdom
+import {
+  EnvironmentId,
+  ProjectWriteFileError,
+  type ProjectWriteFileInput,
+} from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
+import { act, type ReactNode } from "react";
+import { createRoot } from "react-dom/client";
+import { expect, it, vi } from "vite-plus/test";
+
+/** The project's folder. */
+const files = vi.hoisted(() => new Map<string, string>());
+
+vi.mock("../ChatMarkdown", () => ({ default: () => null }));
+vi.mock("../ui/menu", () => ({
+  Menu: (props: { children: ReactNode }) => props.children,
+  MenuTrigger: () => null,
+  MenuPopup: (props: { children: ReactNode }) => props.children,
+  MenuItem: (props: { children: ReactNode; onClick: () => void }) => (
+    <button onClick={props.onClick}>{props.children}</button>
+  ),
+}));
+vi.mock("../ui/toast", () => ({
+  stackedThreadToast: (toast: unknown) => toast,
+  toastManager: { add: () => "", close: () => {} },
+}));
+vi.mock("~/state/projects", () => ({ projectEnvironment: { writeFile: {} } }));
+vi.mock("~/state/session", () => ({
+  readEnvironmentScope: () => true,
+  useEnvironmentScope: () => true,
+}));
+vi.mock("~/state/use-atom-command", () => ({
+  useAtomCommand:
+    () =>
+    async ({ input }: { input: ProjectWriteFileInput }) => {
+      if (input.createOnly && files.has(input.relativePath))
+        return AsyncResult.failure(
+          Cause.fail(new ProjectWriteFileError({ ...input, failure: "file_changed" })),
+        );
+      files.set(input.relativePath, input.contents);
+      return AsyncResult.success({ relativePath: input.relativePath });
+    },
+}));
+
+import { ProposedPlanCard } from "./ProposedPlanCard";
+
+const press = async (name: string) => {
+  const button = [...document.querySelectorAll("button")].find(
+    (candidate) => candidate.textContent === name,
+  );
+  if (!button) throw new Error(`No button "${name}".`);
+  await act(async () => button.click());
+};
+
+it("asks before a saved plan replaces a file in the project", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  const show = (planMarkdown: string) =>
+    act(async () =>
+      root.render(
+        <ProposedPlanCard
+          planMarkdown={planMarkdown}
+          environmentId={EnvironmentId.make("computer")}
+          cwd="/repo"
+          workspaceRoot="/repo"
+          entryId="plan"
+          expandedEntries={new Set()}
+          onToggle={() => {}}
+        />,
+      ),
+    );
+  await show("# Release\n\nFirst idea");
+  await press("Save to workspace");
+  await press("Save");
+  const [name] = [...files.keys()];
+  expect(files.size).toBe(1);
+  files.set(name!, "# Release\n\nFirst idea, with my own notes");
+
+  await show("# Release\n\nSecond idea");
+  await press("Save to workspace");
+  const path = () => document.querySelector<HTMLInputElement>('[role="dialog"] input')!;
+  const enter = (options: KeyboardEventInit = {}) =>
+    act(async () => {
+      path().dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true, ...options }),
+      );
+    });
+  await press("Save");
+  expect(files.get(name!)).toContain("my own notes");
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("already a file");
+  expect(document.activeElement).toBe(path());
+  await enter();
+  expect(files.get(name!)).toContain("my own notes");
+
+  await press("Replace");
+  expect(files.get(name!)).toContain("Second idea");
+  await show("# Release\n\nThird idea");
+  await press("Save to workspace");
+  await enter({ isComposing: true });
+  await enter({ keyCode: 229 });
+  expect(document.querySelector('[role="alert"]')).toBeNull();
+  await enter();
+  expect(files.get(name!)).toContain("Second idea");
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("already a file");
+  await act(async () => root.unmount());
+});

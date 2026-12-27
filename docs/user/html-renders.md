@@ -6,11 +6,14 @@ Pages use your current theme, including custom themes, and follow light and dark
 
 Agents can place local images in a page by file path. SSHCode embeds them when the page is published, so the page keeps working after the original files move or are deleted. Deleting the thread deletes its pages.
 
-Before publishing, agents check their work with screenshots. On Linux, both HTML previews and remote browser tabs use Google Chrome installed on the server. Some hosts need [one-time setup](remote-access.md#browser-host-setup). On macOS and Windows, the first preview or remote tab downloads the shared headless browser into SSHCode's data folder. Pages can still publish without preview.
+Agents can check a page with a screenshot before publishing. The first preview
+may download a headless browser into the computer's data folder. Remote browser
+tabs use the same download. Some Linux hosts need [setup](./remote-access.md#browser-host-setup).
+An agent can still publish a page if the browser can't start.
 
 ## MCP apps
 
-Some MCP servers return an interactive app with their tool results, following the [MCP Apps](https://github.com/modelcontextprotocol/ext-apps) standard. When an agent calls one of those tools, the app appears in the thread in place of the tool call, on web, desktop, and mobile. Codex supports this today, for any MCP server you have configured for it; other providers show these calls as ordinary tool calls.
+Some MCP servers return an interactive app with their tool results, following the [MCP Apps](https://github.com/modelcontextprotocol/ext-apps) standard. When an agent calls one of those tools, the app appears in the thread in place of the tool call, on web, desktop, and mobile. Use Codex for interactive MCP apps. Other providers may show an ordinary tool call.
 
 Apps follow your theme. An app can call tools on its own server and post a message to the thread; SSHCode asks first unless the server marks the tool as read-only, and it asks before every message. On mobile, an app also asks before opening a link, and SSHCode asks before saving a file an app offers. An app stays viewable after its agent stops, but using it needs the agent of the thread that created it running, so send a message in that thread first if the app says it is unavailable. An app that navigates away from its own page is stopped.
 

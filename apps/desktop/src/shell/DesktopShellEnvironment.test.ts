@@ -1,7 +1,9 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
@@ -11,6 +13,7 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as TestClock from "effect/testing/TestClock";
 import * as NodeOS from "node:os";
 import { vi } from "vite-plus/test";
 
@@ -35,8 +38,15 @@ function envOutput(values: Readonly<Record<string, string>>): string {
     .join("\n");
 }
 
-function makeProcess(output: string, exitCode = 0): ChildProcessSpawner.ChildProcessHandle {
-  const stdout = output.length === 0 ? Stream.empty : Stream.make(textEncoder.encode(output));
+function makeProcess(
+  output: string,
+  exitCode = 0,
+  after: Duration.Input = 0,
+): ChildProcessSpawner.ChildProcessHandle {
+  const stdout =
+    output.length === 0
+      ? Stream.empty
+      : Stream.fromEffect(Effect.as(Effect.sleep(after), textEncoder.encode(output)));
   return ChildProcessSpawner.makeHandle({
     pid: ChildProcessSpawner.ProcessId(4194300),
     stdout,
@@ -77,7 +87,7 @@ function runShellEnvironment(input: {
   readonly userShell?: string;
   readonly handler: (
     command: ChildProcess.Command,
-  ) => string | { output: string; exitCode: number };
+  ) => string | { output: string; exitCode: number; after?: Duration.Input };
   readonly failure?: PlatformError.PlatformError;
 }) {
   const layerEnvironment = Layer.succeed(
@@ -94,7 +104,7 @@ function runShellEnvironment(input: {
       return Effect.succeed(
         typeof result === "string"
           ? makeProcess(result)
-          : makeProcess(result.output, result.exitCode),
+          : makeProcess(result.output, result.exitCode, result.after),
       );
     }),
   );
@@ -398,6 +408,26 @@ describe("DesktopShellEnvironment", () => {
     }),
   );
 
+  it.effect("ignores a login shell locale that crashes macOS", () =>
+    Effect.gen(function* () {
+      const env: NodeJS.ProcessEnv = { SHELL: "/bin/zsh", PATH: "/usr/bin" };
+
+      yield* runShellEnvironment({
+        env,
+        platform: "darwin",
+        handler: () =>
+          envOutput({
+            PATH: "/opt/homebrew/bin:/usr/bin",
+            LANG: "SimplifiedChinese.UTF-8",
+            LC_ALL: "zh_CN.UTF-8",
+          }),
+      });
+
+      assert.equal(env.LANG, undefined);
+      assert.equal(env.LC_ALL, "zh_CN.UTF-8");
+    }),
+  );
+
   it.effect("does not apply the locale fallback on linux", () =>
     Effect.gen(function* () {
       const env: NodeJS.ProcessEnv = {
@@ -610,6 +640,24 @@ describe("DesktopShellEnvironment", () => {
       });
 
       assert.equal(env.DBUS_SESSION_BUS_ADDRESS, "unix:path=/run/user/1000/bus");
+    }),
+  );
+
+  it.effect("waits for a login shell that is slow, as after the computer started", () =>
+    Effect.gen(function* () {
+      const env: NodeJS.ProcessEnv = { SHELL: "/bin/zsh", PATH: "/usr/bin" };
+      const install = yield* runShellEnvironment({
+        env,
+        platform: "darwin",
+        handler: (command) =>
+          command._tag === "StandardCommand" && command.command === "/bin/zsh"
+            ? { output: envOutput({ PATH: "/tools:/usr/bin" }), exitCode: 0, after: "8 seconds" }
+            : "",
+      }).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("8 seconds");
+      yield* Fiber.join(install);
+
+      assert.equal(env.PATH, "/tools:/usr/bin");
     }),
   );
 

@@ -361,7 +361,7 @@ export function withLinkStateOf(
   previous:
     | Pick<
         OrchestrationV2AppThread,
-        "threadLink" | "threadLinks" | "threadLinkGuard" | "linkedEditNote"
+        "threadLink" | "threadLinks" | "threadLinkGuard" | "linkedEditNote" | "linkedSteerNotes"
       >
     | undefined,
 ): OrchestrationV2AppThread {
@@ -369,7 +369,8 @@ export function withLinkStateOf(
     payload.threadLink === previous?.threadLink &&
     payload.threadLinks === previous?.threadLinks &&
     payload.threadLinkGuard === previous?.threadLinkGuard &&
-    payload.linkedEditNote === previous?.linkedEditNote
+    payload.linkedEditNote === previous?.linkedEditNote &&
+    payload.linkedSteerNotes === previous?.linkedSteerNotes
   )
     return payload;
   const {
@@ -377,6 +378,7 @@ export function withLinkStateOf(
     threadLinks: _links,
     threadLinkGuard: _guard,
     linkedEditNote: _editNote,
+    linkedSteerNotes: _steerNotes,
     ...rest
   } = payload;
   return {
@@ -387,6 +389,9 @@ export function withLinkStateOf(
       ? {}
       : { threadLinkGuard: previous.threadLinkGuard }),
     ...(previous?.linkedEditNote === undefined ? {} : { linkedEditNote: previous.linkedEditNote }),
+    ...(previous?.linkedSteerNotes === undefined
+      ? {}
+      : { linkedSteerNotes: previous.linkedSteerNotes }),
   };
 }
 

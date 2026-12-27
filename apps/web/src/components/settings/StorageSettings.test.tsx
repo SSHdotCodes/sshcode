@@ -58,6 +58,7 @@ vi.mock("./SettingsScopeContext", () => ({
           capabilities: {
             storageCleanup: true,
             storageCleanupRun: true,
+            worktreeKeptPaths: true,
             ...(state.maintenanceSupported ? { storageMaintenance: true } : {}),
             settledWorktreeCleanup: true,
             ...(state.worktreesDirectory ? { worktreesDirectory: true } : {}),
@@ -641,3 +642,43 @@ it.each([true, false])(
     expect(state.update).not.toHaveBeenCalled();
   },
 );
+
+it("accepts exact paths in the worktree and leaves invalid paths for correction", async () => {
+  await render();
+  const input = container.querySelector<HTMLInputElement>(
+    "[aria-label='Keep worktrees containing']",
+  )!;
+  const type = (value: string) =>
+    act(async () => {
+      input.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.blur();
+    });
+  for (const wrong of ["../db", "/db", "*.db", "one/../other", "C:\\file", ".env,,db", "a\0b"]) {
+    await type(wrong);
+    expect(input.value).toBe(wrong);
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+  }
+  expect(state.update).not.toHaveBeenCalled();
+  await type(".env, data/local.db");
+  expect(state.update).toHaveBeenCalledWith({
+    storageCleanup: { keptPaths: ".env, data/local.db" },
+  });
+  state.settings = {
+    ...state.settings,
+    storageCleanup: { ...state.settings.storageCleanup, keptPaths: "*.env" },
+  };
+  await render();
+  expect(input.getAttribute("aria-invalid")).toBe("true");
+  expect(container.querySelector("[role=alert]")?.textContent).toContain(
+    "Use paths from the worktree root",
+  );
+  state.settings = {
+    ...state.settings,
+    storageCleanup: { ...state.settings.storageCleanup, keptPaths: ".env, data/local.db" },
+  };
+  await render();
+  await type("");
+  expect(state.update).toHaveBeenLastCalledWith({ storageCleanup: { keptPaths: "" } });
+});

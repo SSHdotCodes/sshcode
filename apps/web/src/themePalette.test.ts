@@ -4,6 +4,7 @@ import { BUILT_IN_THEMES } from "@t3tools/shared/themePalettes";
 
 import {
   applyThemeColorPreview,
+  applyThemeDefinition,
   applyThemePalette,
   getThemeColorsForMode,
   getThemeDefinition,
@@ -427,6 +428,95 @@ describe("theme files", () => {
       invalidateCustomThemes();
     }
   });
+
+  function stubPaletteStyle() {
+    const style = new Map<string, string>();
+    vi.stubGlobal("document", {
+      documentElement: {
+        classList: { toggle: vi.fn() },
+        dataset: {},
+        style: {
+          setProperty: (key: string, value: string) => style.set(key, value),
+          removeProperty: (key: string) => style.delete(key),
+        },
+      },
+    });
+    return style;
+  }
+
+  it("boosts contrast away from the surface color, even in the opposite appearance slot", () => {
+    const style = stubPaletteStyle();
+    const light = createVividThemeColors("dark", "#eeffaa", "#350097");
+    const dark = createVividThemeColors("light", "#720048", "#ccff00");
+    try {
+      applyThemeColorPreview(
+        { ...light, sidebar: dark.sidebar, messageSurface: dark.messageSurface },
+        "dark",
+      );
+      expect(style.get("--app-theme-canvas-contrast")).toBe("black");
+      expect(style.get("--app-theme-sidebar-contrast")).toBe("white");
+      expect(style.get("--app-theme-message-surface-contrast")).toBe("white");
+      for (const status of ["attention", "info", "success"]) {
+        const label = style.get(`--app-theme-canvas-${status}`)!;
+        expect(contrastRatio(label, light.canvas)).toBeGreaterThanOrEqual(4.5);
+      }
+      applyThemeDefinition(
+        {
+          ...T3_CHAT_THEME,
+          appearance: "light",
+          colors: { ...dark, toolbar: light.toolbar, surface: "#ffffff0a" },
+        },
+        "light",
+      );
+      expect(style.get("--app-theme-canvas-contrast")).toBe("white");
+      expect(style.get("--app-theme-surface-contrast")).toBe("white");
+      expect(style.get("--app-theme-toolbar-contrast")).toBe("black");
+      applyThemePalette("system");
+      expect([...style.keys()].filter((key) => key.endsWith("-contrast"))).toEqual([]);
+    } finally {
+      applyThemePalette("system");
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(["light", "dark"] as const)(
+    "keeps status colors legible in %s themed sidebars",
+    (appearance) => {
+      const style = stubPaletteStyle();
+      try {
+        const odd =
+          appearance === "light"
+            ? createVividThemeColors("light", "#720048", "#ccff00")
+            : createVividThemeColors("dark", "#eeffaa", "#350097");
+        for (const colors of [
+          odd,
+          ...[GROVE_THEME, IRIS_THEME, OCEAN_THEME, EMBER_THEME, T3_CHAT_THEME].map((t) =>
+            getThemeColorsForMode(t, appearance)!,
+          ),
+        ]) {
+          applyThemeColorPreview(colors, appearance);
+          for (const status of ["attention", "info", "success", "secondary-label", "muted-label"]) {
+            const color = style.get(`--app-theme-sidebar-${status}`)!;
+            for (const surface of [
+              colors.sidebar,
+              colors.sidebarRowActive,
+              colors.sidebarRowSelected,
+            ]) {
+              expect(
+                contrastRatio(color, surface),
+                `${status} on ${surface}`,
+              ).toBeGreaterThanOrEqual(4.5);
+            }
+          }
+        }
+        applyThemePalette("system");
+        expect(style.size).toBe(0);
+      } finally {
+        applyThemePalette("system");
+        vi.unstubAllGlobals();
+      }
+    },
+  );
 
   it("suppresses sidebar artwork during a live custom-theme preview", () => {
     const listener = vi.fn();

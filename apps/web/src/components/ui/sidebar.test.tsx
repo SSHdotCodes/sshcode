@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, useLayoutEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { Sidebar, SidebarContent, SidebarProvider } from "./sidebar";
+import { Sidebar, SidebarContent, SidebarProvider, useSidebar } from "./sidebar";
 
 describe("Sidebar offcanvas inertness", () => {
   let host: HTMLDivElement;
@@ -64,6 +64,47 @@ describe("Sidebar offcanvas inertness", () => {
     renderSidebar(true, false);
     expect(container?.hasAttribute("inert")).toBe(false);
     expect(container?.getAttribute("aria-hidden")).toBeNull();
+  });
+
+  it("does not reopen the narrow sidebar over the page after the window was widened", () => {
+    let narrow = true;
+    const listeners = new Set<() => void>();
+    vi.stubGlobal("matchMedia", (media: string) => ({
+      get matches() {
+        return narrow;
+      },
+      media,
+      addEventListener: (_type: string, listener: () => void) => listeners.add(listener),
+      removeEventListener: (_type: string, listener: () => void) => listeners.delete(listener),
+    }));
+    let sidebar!: ReturnType<typeof useSidebar>;
+    const Probe = () => {
+      const value = useSidebar();
+      useLayoutEffect(() => {
+        sidebar = value;
+      }, [value]);
+      return null;
+    };
+    const resize = (next: boolean) =>
+      act(() => {
+        narrow = next;
+        for (const listener of listeners) listener();
+      });
+    act(() =>
+      root.render(
+        <SidebarProvider>
+          <Probe />
+        </SidebarProvider>,
+      ),
+    );
+    act(() => sidebar.setOpenMobile(true));
+    expect(sidebar.openMobile).toBe(true);
+
+    resize(false);
+    expect(sidebar.isMobile).toBe(false);
+    resize(true);
+    expect(sidebar.isMobile).toBe(true);
+    expect(sidebar.openMobile).toBe(false);
   });
 
   it("keeps icon-collapsible sidebars interactive when collapsed", () => {

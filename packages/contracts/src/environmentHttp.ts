@@ -649,6 +649,8 @@ const EnvironmentOrchestrationThreadBoundedSnapshotQuery = Schema.Struct({
 const EnvironmentOrchestrationThreadHistoryQuery = Schema.Struct({
   cursor: TrimmedNonEmptyString,
   throughEntryId: Schema.optional(TrimmedNonEmptyString),
+  /** A preview without the requested message can return the full page instead. */
+  includeActivityOnMiss: Schema.optionalKey(Schema.String),
   view: Schema.optional(Schema.Literals(["conversation", "activity"])),
   compactIds: Schema.optionalKey(Schema.String),
 });

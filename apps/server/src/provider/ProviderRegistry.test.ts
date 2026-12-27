@@ -655,6 +655,13 @@ it.layer(
           status.message?.includes("the ChatGPT app alone is not enough"),
           binaryPath === "codex",
         );
+        // The button is in that dialog. The Codex page itself has none.
+        assert.strictEqual(
+          status.message?.includes(
+            "Choose Continue with ChatGPT in Settings › Providers › Add provider",
+          ),
+          binaryPath === "codex",
+        );
         assert.strictEqual(settings.binaryPath, binaryPath);
       }),
     );

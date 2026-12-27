@@ -1,4 +1,4 @@
-import { composerFileLinkPath } from "./composerTrigger.ts";
+import { composerFileLinkPath, UNSPACED_SCRIPT } from "./composerTrigger.ts";
 
 export type ComposerInlineToken =
   | {
@@ -28,17 +28,25 @@ export interface CollectComposerInlineTokensOptions {
  * contain at least one letter. Any currency symbol is accepted as the sigil.
  */
 const SKILL_MENTION_SOURCE =
-  /(^|\s)\p{Sc}(?![0-9][0-9_]*(?:[kKmMbBtT]|[eE][0-9]+)?(?:\s|$))(?=[a-zA-Z0-9:_-]*[a-zA-Z])([a-zA-Z0-9][a-zA-Z0-9:_-]*)/u
+  /(^|\s)\p{Sc}(?![0-9][0-9_]*(?:[kKmMbBtT]|[eE][0-9]+)?(?![a-zA-Z0-9_-]|:[a-zA-Z0-9_-]))(?=[a-zA-Z0-9:_-]*[a-zA-Z])([a-zA-Z0-9][a-zA-Z0-9_-]*(?::[a-zA-Z0-9_-]+)*)/u
     .source;
-// While typing, a token only becomes a chip once a delimiter follows it, so a
-// half-typed name at the end of the text stays plain.
-const SKILL_TOKEN_REGEX = new RegExp(`${SKILL_MENTION_SOURCE}(?=\\s)`, "gu");
+/**
+ * Ends a skill name: a space or the end of the text, with or without punctuation before it, as in
+ * "run $review, then stop." Chinese and Japanese punctuation has no space behind it.
+ */
+export const SKILL_END = String.raw`(?=[.,;:!?…)\]}"'’”»]*(?:\s|$|[、。，；：！？）】」』]))`;
+// While typing, a token only becomes a chip once whitespace or CJK punctuation follows it, so a
+// half-typed name or path at the end of the text stays plain (as in "$pdf:", "$review.md", "$review's").
+const SKILL_TOKEN_REGEX = new RegExp(
+  `${SKILL_MENTION_SOURCE}(?=[.,;:!?…)\\]}"'’”»]*(?:\\s|[、。，；：！？）】」』]))`,
+  "gu",
+);
 /**
  * Skill mentions in a sent prompt, which may also end at the end of the text.
  * Group 1 is the leading delimiter and group 2 the skill name. The pattern is
  * global, so use it with `matchAll` or `replace`, not `test` or `exec`.
  */
-export const SKILL_MENTION_PATTERN = new RegExp(`${SKILL_MENTION_SOURCE}(?=\\s|$)`, "gu");
+export const SKILL_MENTION_PATTERN = new RegExp(`${SKILL_MENTION_SOURCE}${SKILL_END}`, "gu");
 // A bare path never starts with `[`: `@[words with spaces]` describes a chat, and its first
 // word must not become a file chip the moment a space follows it.
 const MENTION_TOKEN_REGEX = /(^|\s)@(?:"((?:\\.|[^"\\])*)"|([^\s@"[][^\s@"]*))(?=\s)/g;
@@ -54,14 +62,40 @@ const MENTION_TOKEN_REGEX = /(^|\s)@(?:"((?:\\.|[^"\\])*)"|([^\s@"[][^\s@"]*))(?
  */
 const MAX_FILE_LINK_LABEL_LENGTH = 512;
 const FILE_LINK_TOKEN_REGEX = new RegExp(
-  `(^|\\s)\\[((?:\\\\.|[^[\\]\\\\]){0,${MAX_FILE_LINK_LABEL_LENGTH}})\\]\\(([^)\\s]+)\\)(?=\\s)`,
-  "g",
+  `(^|\\s|(?<=${UNSPACED_SCRIPT}))\\[((?:\\\\.|[^[\\]\\\\]){0,${MAX_FILE_LINK_LABEL_LENGTH}})\\]\\(([^)\\s]+)\\)(?=\\s)`,
+  "gu",
 );
 const URI_SCHEME_REGEX = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 const WINDOWS_DRIVE_PATH_REGEX = /^[A-Za-z]:[\\/]/;
 // Autocomplete emits canonical file links, so ambiguous bare @scope/package text stays a package.
 const SCOPED_PACKAGE_REFERENCE_REGEX =
   /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*(?:\/[^\s@"]+)*$/;
+
+/** A typed path without the punctuation of the sentence around it, as in "(see @src/a.ts)." */
+function withoutSentencePunctuation(path: string): string {
+  let end = path.length;
+  while (end > 0) {
+    const char = path[end - 1]!;
+    if (char === ")") {
+      // Strip a trailing `)` only when no earlier `(` in the remaining path matches it.
+      let depth = 0;
+      let matched = true;
+      for (let index = 0; index < end; index += 1) {
+        const current = path[index];
+        if (current === "(") depth += 1;
+        else if (current === ")") {
+          if (depth > 0) depth -= 1;
+          else if (index === end - 1) matched = false;
+        }
+      }
+      if (matched) break;
+    } else if (!".,;:!?…、。，；：！？".includes(char)) {
+      break;
+    }
+    end -= 1;
+  }
+  return path.slice(0, end);
+}
 
 function collectMentionTokens(text: string): ComposerInlineToken[] {
   const matches: ComposerInlineToken[] = [];
@@ -102,13 +136,17 @@ function collectMentionTokens(text: string): ComposerInlineToken[] {
     const fullMatch = match[0];
     const prefix = match[1] ?? "";
     const quotedPath = match[2];
+    const typedPath = match[3] ?? "";
     const path =
-      quotedPath !== undefined ? quotedPath.replace(/\\(["\\])/g, "$1") : (match[3] ?? "");
+      quotedPath !== undefined
+        ? quotedPath.replace(/\\(["\\])/g, "$1")
+        : withoutSentencePunctuation(typedPath);
     if (!path || (quotedPath === undefined && SCOPED_PACKAGE_REFERENCE_REGEX.test(path))) {
       continue;
     }
     const start = (match.index ?? 0) + prefix.length;
-    const end = start + fullMatch.length - prefix.length;
+    const punctuation = quotedPath === undefined ? typedPath.length - path.length : 0;
+    const end = start + fullMatch.length - prefix.length - punctuation;
     matches.push({
       type: "mention",
       value: path,

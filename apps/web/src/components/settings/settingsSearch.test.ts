@@ -99,9 +99,12 @@ describe("searchSettings", () => {
     ["Third-party notices", "open-source-licenses"],
     ["OS permissions", "computer-use"],
     ["Use SSHCode in another app (MCP)", "outside-agents"],
-    ["Link chats with other computers", "connections-environment"],
   ])("finds the row titled %s, which has no entry of its own", (title, id) => {
     expect(searchSettings(title).map((item) => item.id)).toContain(id);
+  });
+
+  it("does not suggest unavailable chat invitations", () => {
+    expect(searchSettings("Link chats with other computers")).toEqual([]);
   });
 
   it.each([
@@ -253,6 +256,24 @@ describe("searchSettings", () => {
       "days-before-auto-settle",
     ]);
     expect(available.map((item) => item.id).filter((id) => gatedIds.has(id))).toEqual([]);
+  });
+
+  it("offers suggestion settings only on computers that can pick a model", () => {
+    const suggestions = (hasAutoModelRouting: boolean) =>
+      filterAvailableSettingsSearchItems({
+        hasCloudPublicConfig: false,
+        hasEnvironment: true,
+        hasProviderSettingsEnvironment: true,
+        hasMacProviderSettingsEnvironment: false,
+        canManageLocalBackend: false,
+        isWslSettingsRowVisible: false,
+        hasThreadAutoSettlement: false,
+        hasAutoModelRouting,
+      })
+        .map((item) => item.id)
+        .filter((id) => id.startsWith("auto-model"));
+    expect(suggestions(false)).toEqual([]);
+    expect(suggestions(true)).toEqual(["auto-model", "auto-model-decision"]);
   });
 
   it("offers Cursor Keychain settings only when a macOS provider environment is available", () => {

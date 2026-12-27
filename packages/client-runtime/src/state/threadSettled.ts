@@ -133,7 +133,13 @@ const HOUR_MS = 60 * 60 * 1_000;
 const EVENING_HOUR = 18;
 const MORNING_HOUR = 9;
 
-export type SnoozePresetId = "hour" | "three-hours" | "evening" | "tomorrow" | "next-week";
+export type SnoozePresetId =
+  | "hour"
+  | "three-hours"
+  | "morning"
+  | "evening"
+  | "tomorrow"
+  | "next-week";
 
 export interface SnoozePreset {
   readonly id: SnoozePresetId;
@@ -141,12 +147,18 @@ export interface SnoozePreset {
   /** Menu-row time column. Complements the label instead of repeating it:
       "Tomorrow" pairs with "9:00 AM", not "tomorrow 9:00 AM". */
   readonly whenLabel: string;
+  /** The time column needs the weekday to say which day is meant. */
+  readonly namesWeekday?: boolean;
   /** ISO wake time. */
   readonly snoozedUntil: string;
 }
 
 function snoozeTimeOfDayLabel(date: Date): string {
   return date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+}
+
+function snoozeWeekdayTimeLabel(date: Date): string {
+  return `${date.toLocaleDateString(undefined, { weekday: "short" })} ${snoozeTimeOfDayLabel(date)}`;
 }
 
 function snoozeAtHour(base: Date, hour: number): Date {
@@ -165,9 +177,9 @@ function addSnoozeDays(base: Date, days: number): Date {
 }
 
 /**
- * Shared "snooze until" choices for every client. "This evening" only
- * appears while it is meaningfully before evening; after that the calendar
- * choices start at "Tomorrow". Calendar presets that land on the same
+ * Shared "snooze until" choices for every client. "This morning" and "This
+ * evening" only appear while that is meaningfully ahead; after that the
+ * calendar choices start at "Tomorrow". Calendar presets that land on the same
  * instant collapse: on Sundays "Tomorrow" and "Next week" are both Monday
  * morning, so only "Tomorrow" is offered.
  */
@@ -189,6 +201,17 @@ export function resolveSnoozePresets(now: Date): ReadonlyArray<SnoozePreset> {
     },
   ];
 
+  // Late at night the morning about to come is still today.
+  const morning = snoozeAtHour(now, MORNING_HOUR);
+  if (morning.getTime() - now.getTime() > HOUR_MS) {
+    presets.push({
+      id: "morning",
+      label: "This morning",
+      whenLabel: snoozeTimeOfDayLabel(morning),
+      snoozedUntil: morning.toISOString(),
+    });
+  }
+
   const evening = snoozeAtHour(now, EVENING_HOUR);
   if (evening.getTime() - now.getTime() > HOUR_MS) {
     presets.push({
@@ -200,10 +223,13 @@ export function resolveSnoozePresets(now: Date): ReadonlyArray<SnoozePreset> {
   }
 
   const tomorrow = snoozeAtHour(addSnoozeDays(now, 1), MORNING_HOUR);
+  // After midnight, "Tomorrow 9:00 AM" reads as the morning about to come.
+  const beforeMorning = now.getHours() < MORNING_HOUR;
   presets.push({
     id: "tomorrow",
     label: "Tomorrow",
-    whenLabel: snoozeTimeOfDayLabel(tomorrow),
+    whenLabel: beforeMorning ? snoozeWeekdayTimeLabel(tomorrow) : snoozeTimeOfDayLabel(tomorrow),
+    namesWeekday: beforeMorning,
     snoozedUntil: tomorrow.toISOString(),
   });
 
@@ -213,7 +239,8 @@ export function resolveSnoozePresets(now: Date): ReadonlyArray<SnoozePreset> {
     presets.push({
       id: "next-week",
       label: "Next week",
-      whenLabel: `${nextWeek.toLocaleDateString(undefined, { weekday: "short" })} ${snoozeTimeOfDayLabel(nextWeek)}`,
+      whenLabel: snoozeWeekdayTimeLabel(nextWeek),
+      namesWeekday: true,
       snoozedUntil: nextWeek.toISOString(),
     });
   }

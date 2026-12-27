@@ -21,6 +21,14 @@ but needs its own tab or your released control before interacting with it. Brows
 you choose which saved logins a new tab uses.
 
 Agents inspect pages as compact text by default and request images when they need visual detail.
-Ask for a screenshot when you want a saved image to keep or share. Browser access can be changed
-alongside other built-in tools in **Settings → Tools**, for every provider or an individual provider.
-Existing project browser-access restrictions still apply.
+Ask for a screenshot to keep a copy. Under **Settings → Browser & devices**,
+**Agent browser access** controls access to the browser and can be set per project.
+Use **Settings → Skills & tools** to change individual browser tools for all
+providers or just one.
+
+## Open a link outside SSHCode
+
+On web or desktop, hold Command on Mac or Ctrl on Windows and Linux while
+clicking a chat or terminal link to use your system browser. Under **Settings →
+Browser & devices**, use **Open links in** to choose the usual destination.
+**Open pull requests in SSHCode** controls pull request links separately.

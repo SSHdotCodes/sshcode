@@ -138,6 +138,21 @@ const TERMINAL_ENV_BLOCKLIST = new Set([
   "ZELLIJ",
   "ZELLIJ_SESSION_NAME",
   "ZELLIJ_PANE_ID",
+  // Name the terminal app the server was started from. Prompts and programs then use what only
+  // that app understands: under Warp's name, Oh My Posh breaks each line it draws.
+  "TERM_PROGRAM",
+  "TERM_PROGRAM_VERSION",
+  "TERM_SESSION_ID",
+  "ITERM_SESSION_ID",
+  "ITERM_PROFILE",
+  "LC_TERMINAL",
+  "LC_TERMINAL_VERSION",
+  "WT_SESSION",
+  "WT_PROFILE_ID",
+  "VTE_VERSION",
+  "KITTY_WINDOW_ID",
+  "WEZTERM_PANE",
+  "KONSOLE_VERSION",
 ]);
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 const MAX_TERMINAL_LABEL_LENGTH = 128;
@@ -1243,7 +1258,7 @@ export class BoundedTerminalHistory {
 // flags. A 1049 round trip preserves the main cursor, text, and scrollback.
 const INHERITED_INPUT_RESET =
   "\u001b[?1049h\u001b[<100u\u001b[=0;1u\u001b[?1049l" +
-  "\u001b[?1;9;66;67;1000;1002;1003;1004;1005;1006;1015;2004l" +
+  "\u001b[?1;9;66;67;1000;1002;1003;1004;1005;1006;1015;2004;2031l" +
   "\u001b[?25;1035;1036h\u001b[<100u\u001b[=0;1u\u001b[>4m";
 
 function neutralizeInheritedHistory(history: string, maxLines: number, maxBytes: number): string {
@@ -1494,6 +1509,7 @@ function terminalOutputChunk(
     const start = index + (esc ? 2 : 1);
     let end: number | null;
     let strip = false;
+    let answered = false;
     if (kind === 0x5b) {
       let cursor = start;
       while (cursor < input.length && !endsCsi(input.charCodeAt(cursor))) cursor++;
@@ -1502,16 +1518,8 @@ function terminalOutputChunk(
         end = cursor + 1;
         const final = input[cursor]!;
         strip = shouldStripCsiSequence(input.slice(start, cursor), final);
-        if (strip && "ncpqu".includes(final)) {
-          // Both Ghostty builds answer these CSI queries (status, device,
-          // mode, version and keyboard). Only the phone answers OSC colors.
-          const shift = data.length - event.data.length - offset;
-          fallback ??= [];
-          pushFallbackRange(copied, Math.max(0, index + shift));
-          // Cancel a prefix already delivered in the previous packet.
-          if (index < offset) pushFallback("\x18");
-          copied = end + shift;
-        }
+        // Status, device, mode, version and keyboard.
+        answered = strip && "ncpqu".includes(final);
       } else end = cursor;
     } else if (kind === 0x5d || kind === 0x50 || kind === 0x5e || kind === 0x5f) {
       end = findStringTerminatorIndex(input, start, kind === 0x5d);
@@ -1520,12 +1528,23 @@ function terminalOutputChunk(
         strip =
           (kind === 0x5d && shouldStripOscSequence(content)) ||
           (kind === 0x50 && shouldStripDcsSequence(content));
+        answered = kind === 0x5d && /^1[0-2];\?$/.test(content);
       }
     } else if (esc) {
       end = findEscapeSequenceEndIndex(input, index + 1);
     } else {
       rawHistory += input[index++];
       continue;
+    }
+
+    if (end !== null && answered) {
+      // The window answers these, so the phone beside it must not.
+      const shift = data.length - event.data.length - offset;
+      fallback ??= [];
+      pushFallbackRange(copied, Math.max(0, index + shift));
+      // Cancel a prefix already delivered in the previous packet.
+      if (index < offset) pushFallback("\x18");
+      copied = end + shift;
     }
 
     if (end === null) {
@@ -1578,7 +1597,7 @@ function shouldExcludeTerminalEnvKey(key: string): boolean {
   if (normalizedKey.startsWith("T3CODE_")) {
     return true;
   }
-  if (normalizedKey.startsWith("VITE_")) {
+  if (normalizedKey.startsWith("VITE_") || normalizedKey.startsWith("VSCODE_GIT_")) {
     return true;
   }
   return TERMINAL_ENV_BLOCKLIST.has(normalizedKey);
@@ -1665,6 +1684,8 @@ function createTerminalSpawnEnv(
     if (value === undefined) continue;
     if (shouldExcludeTerminalEnvKey(key)) continue;
     if (key === "npm_config_prefix" && value === npmPrefix) continue;
+    // VS Code's own helper asks its window for the password, and fails once that is closed.
+    if (key === "GIT_ASKPASS" && baseEnv.VSCODE_GIT_ASKPASS_MAIN) continue;
     spawnEnv[key] = value;
   }
   if (runtimeEnv) {

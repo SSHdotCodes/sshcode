@@ -16,6 +16,7 @@ const THREAD_ROUTE_ID = "/_chat/$environmentId/$threadId";
 const INPUT_WINDOW_MS = 1_000;
 // A switch whose chat never shows (an empty or deleted chat) is dropped.
 const ABANDON_AFTER_MS = 30_000;
+const MAX_SWITCH_MEASURES = 128;
 
 interface PendingSwitch {
   readonly threadKey: string;
@@ -24,6 +25,7 @@ interface PendingSwitch {
 
 let lastInputAt = Number.NEGATIVE_INFINITY;
 let pending: PendingSwitch | null = null;
+let switchMeasures = 0;
 
 interface ChatSwitchRouter {
   getMatchedRoutes: (pathname: string) => {
@@ -87,11 +89,18 @@ export function reportChatShown(threadKey: string, kept: boolean): void {
       const end = performance.now();
       const durationMs = end - shown.startedAt;
       if (durationMs > ABANDON_AFTER_MS) return;
+      // User Timing keeps each entry and its chat key for the life of the window.
+      // Clear just our batch. Observers and the trace still see every switch.
+      if (switchMeasures >= MAX_SWITCH_MEASURES) {
+        performance.clearMeasures(CHAT_SWITCH_MEASURE);
+        switchMeasures = 0;
+      }
       performance.measure(CHAT_SWITCH_MEASURE, {
         start: shown.startedAt,
         end,
         detail: { threadKey, kept },
       });
+      switchMeasures++;
       recordSpan("web.chat.switch", shown.startedAt, end, {
         "chat.switch.kept": kept,
         "chat.switch.duration_ms": Math.round(durationMs * 10) / 10,

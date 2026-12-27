@@ -35,6 +35,8 @@ it("draws only when the day changed, not on every change of a chat", async () =>
     ({
       ...makeThreadFixture({ id: ThreadId.make(id) }),
       createdAt: new Date(NOW).toISOString(),
+      // The strip leaves out a chat nobody wrote in.
+      latestUserMessageAt: new Date(NOW).toISOString(),
       ...patch,
     }) as EnvironmentThreadShell;
   let registry!: AtomRegistry.AtomRegistry;

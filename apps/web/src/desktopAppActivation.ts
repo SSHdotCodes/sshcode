@@ -1,3 +1,5 @@
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import type {
   DesktopAppActivationFailure,
   DesktopAppActivationRequest,
@@ -6,6 +8,7 @@ import type {
   ExecutionEnvironmentPlatformOs,
   ProjectId,
   ScopedProjectRef,
+  ScopedThreadRef,
   ThreadId,
 } from "@t3tools/contracts";
 
@@ -20,7 +23,14 @@ export interface DesktopAppActivationTarget {
   readonly platform: ExecutionEnvironmentPlatformOs;
 }
 
+type Chat = Pick<
+  EnvironmentThreadShell,
+  "id" | "projectId" | "environmentId" | "worktreePath" | "createdAt" | "deletedAt" | "archivedAt"
+>;
+
 export interface DesktopAppActivationDependencies {
+  readonly chats: () => readonly Chat[];
+  readonly showChat: (ref: ScopedThreadRef) => Promise<void>;
   readonly getTarget: () => DesktopAppActivationTarget | null;
   readonly findProject: (
     environmentId: EnvironmentId,
@@ -64,12 +74,60 @@ export async function handleDesktopAppActivationRequest(
   }
 
   const requestPlatform = desktopPlatformToEnvironmentOs(request.platform);
-  if (requestPlatform !== target.platform) {
+  if (
+    requestPlatform !== target.platform &&
+    (request.type === "open-workspace" || request.threadId === null)
+  ) {
     return failure(
       request.requestId,
       "platform-mismatch",
       `The command path is for ${requestPlatform}, but the desktop app's main computer uses ${target.platform}. Cross-platform path mapping is not supported.`,
     );
+  }
+
+  if (request.type === "open-chat") {
+    let selected: Chat | undefined;
+    const folder = normalizeProjectPathForComparison(request.workspaceRoot);
+    const project =
+      request.threadId === null ? dependencies.findProject(target.environmentId, folder) : null;
+    for (const chat of dependencies.chats()) {
+      if (chat.deletedAt || (request.environmentId && request.environmentId !== chat.environmentId))
+        continue;
+      if (request.threadId !== null) {
+        if (request.threadId !== chat.id) continue;
+        if (selected)
+          return failure(
+            request.requestId,
+            "ambiguous-chat",
+            "Select a computer for this chat ID.",
+          );
+      } else {
+        if (
+          chat.environmentId !== target.environmentId ||
+          chat.archivedAt ||
+          (chat.worktreePath
+            ? normalizeProjectPathForComparison(chat.worktreePath) !== folder
+            : chat.projectId !== project?.id) ||
+          (selected && selected.createdAt >= chat.createdAt)
+        )
+          continue;
+      }
+      selected = chat;
+    }
+    if (!selected)
+      return failure(request.requestId, "chat-not-found", "No matching chat was found.");
+    try {
+      await dependencies.showChat({ environmentId: selected.environmentId, threadId: selected.id });
+      return {
+        version: 1,
+        requestId: request.requestId,
+        ok: true,
+        projectId: selected.projectId,
+        threadId: selected.id,
+      };
+    } catch {
+      return failure(request.requestId, "thread-open-failed", "SSHCode could not open this chat.");
+    }
   }
 
   let projectId = dependencies.findProject(target.environmentId, request.workspaceRoot)?.id ?? null;

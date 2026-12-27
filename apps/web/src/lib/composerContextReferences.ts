@@ -4,6 +4,7 @@ import {
   formatComposerContextReference,
   removeComposerContextReferences,
   replaceComposerContextReferences,
+  toKindScopedComposerContextId,
 } from "@t3tools/shared/composerContextReferences";
 
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
@@ -19,6 +20,18 @@ export interface ComposerContextReference {
   kind: ComposerContextKind;
   contextId: string;
   label: string;
+}
+
+export interface ComposerAttachmentIds {
+  imageIds: readonly string[];
+  fileIds: readonly string[];
+}
+
+export function attachmentContextIds({ imageIds, fileIds }: ComposerAttachmentIds) {
+  return new Set<string>([
+    ...imageIds.map((id) => toKindScopedComposerContextId("image", id)),
+    ...fileIds.map((id) => toKindScopedComposerContextId("file", id)),
+  ]);
 }
 
 /** Local files too large to upload are mentions, with no attachment record. */
@@ -61,7 +74,7 @@ function isBoundaryWhitespace(char: string | undefined): boolean {
 const FENCE_LINE = /^ {0,3}(?:`{3,}|~{3,})[ \t]*\r?$/;
 
 /** What goes before a chip at `start`. A divider or the end of a code block needs its own line. */
-function leadingBoundary(prompt: string, start: number): "" | " " | "\n" {
+export function leadingBoundary(prompt: string, start: number): "" | " " | "\n" {
   if (isBoundaryWhitespace(prompt[start - 1])) return "";
   const line = prompt.slice(prompt.lastIndexOf("\n", start - 1) + 1, start);
   const endsLine = start === prompt.length || prompt[start] === "\n";

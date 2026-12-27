@@ -94,6 +94,8 @@ const DESKTOP_BACKEND_ENV_NAMES = [
   "T3CODE_DESKTOP_HTTPS_ENDPOINTS",
   "T3CODE_TAILSCALE_SERVE",
   "T3CODE_TAILSCALE_SERVE_PORT",
+  // Names this app's windows on Linux. A browser an agent starts would show up as this app.
+  "CHROME_DESKTOP",
 ] as const;
 
 // Env vars that the WSL backend needs but Windows process.env won't forward

@@ -3,6 +3,7 @@ import { MessageSquareTextIcon } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import { primaryServerKeybindingsAtom } from "~/state/server";
+import { usePrivacyMode } from "~/hooks/usePrivacyMode";
 import type { CommandPaletteActionItem } from "../CommandPalette.logic";
 import { CommandPaletteContent } from "../CommandPaletteContent";
 import { CommandPaletteResults } from "../CommandPaletteResults";
@@ -25,17 +26,18 @@ export function ComposerPromptHistoryDialog(props: {
   const finalFocus = useComposerDialogFinalFocus();
   const [highlightedItemValue, setHighlightedItemValue] = useState<string | null>(null);
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
+  const privacy = usePrivacyMode();
   const items = useMemo<CommandPaletteActionItem[]>(
     () =>
-      matchEarlierPrompts(entries, query).map((entry) => ({
+      matchEarlierPrompts(entries, query, privacy).map((entry) => ({
         kind: "action",
         value: `earlier-prompt:${entry.id}`,
-        searchTerms: [entry.prompt],
+        searchTerms: [entry.preview],
         title: entry.preview,
         icon: <MessageSquareTextIcon className="size-4 text-icon-muted" />,
         run: async () => onSelect(entry.prompt),
       })),
-    [entries, onSelect, query],
+    [entries, onSelect, query, privacy],
   );
 
   return (

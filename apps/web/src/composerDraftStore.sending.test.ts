@@ -1,3 +1,4 @@
+import "./test/keepContracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   CommandId,
@@ -188,6 +189,82 @@ it("empties the sending window too when the second one's copy came back into it"
   expect(first.drafts().getComposerDraft(chat)).toBeNull();
   expect((await openWindow()).drafts().getComposerDraft(chat)).toBeNull();
 });
+
+it.each(["before", "after"])(
+  "keeps a different window's new draft saved just %s Send clears the old one",
+  async (order) => {
+    const first = await openWindow();
+    first.drafts().setPrompt(chat, "Send me");
+    await save();
+    const second = await openWindow();
+    second.drafts().setPrompt(chat, "Still writing");
+    // The two windows flush independently. The storage event can arrive
+    // in the sending window only after its own save has run.
+    const flushSecond = () => windows[1]!.dispatchEvent(new Event("t3code:flush-pending-storage"));
+    if (order === "before") flushSecond();
+    first.holdSentDraft(chat, ids("one"));
+    first.drafts().clearComposerContent(chat);
+    if (order === "after") flushSecond();
+    first.settleSentDraft(ids("one").messageId, "confirmed");
+    await save();
+    const reopened = await openWindow();
+    expect(reopened.drafts().getComposerDraft(chat)?.prompt).toBe("Still writing");
+    expect(reopened.readRestoredSentDraft(chat)).toBeNull();
+  },
+);
+
+it("keeps the same words typed again in the other window after Send", async () => {
+  const first = await openWindow();
+  const second = await openWindow();
+  first.drafts().setPrompt(chat, "continue");
+  await save();
+  first.holdSentDraft(chat, ids("one"));
+  first.drafts().clearComposerContent(chat);
+  second.drafts().setPrompt(chat, "continue");
+  windows[1]!.dispatchEvent(new Event("t3code:flush-pending-storage"));
+  first.settleSentDraft(ids("one").messageId, "confirmed");
+  await save();
+  expect((await openWindow()).drafts().getComposerDraft(chat)?.prompt).toBe("continue");
+});
+
+it.each(["attachment-only", "same-prompt-with-attachment"] as const)(
+  "keeps another window's %s draft saved just before Send clears the old one",
+  async (kind) => {
+    const first = await openWindow();
+    first.drafts().setPrompt(chat, "Send me");
+    await save();
+    const second = await openWindow();
+    second.drafts().setPrompt(chat, kind === "attachment-only" ? "" : "Send me");
+    second.drafts().addImage(chat, {
+      type: "image",
+      id: "img-1",
+      name: "shot.png",
+      mimeType: "image/png",
+      sizeBytes: 4,
+      previewUrl: "data:image/png;base64,AAAA",
+      file: new File(["test"], "shot.png", { type: "image/png" }),
+    });
+    await second.drafts().syncPersistedAttachments(chat, [
+      {
+        id: "img-1",
+        name: "shot.png",
+        mimeType: "image/png",
+        sizeBytes: 4,
+        dataUrl: "data:image/png;base64,AAAA",
+      },
+    ]);
+    windows[1]!.dispatchEvent(new Event("t3code:flush-pending-storage"));
+    first.holdSentDraft(chat, ids("one"));
+    first.drafts().clearComposerContent(chat);
+    first.settleSentDraft(ids("one").messageId, "confirmed");
+    await save();
+    const reopened = await openWindow();
+    expect(reopened.drafts().getComposerDraft(chat)?.persistedAttachments).toHaveLength(1);
+    expect(reopened.drafts().getComposerDraft(chat)?.prompt).toBe(
+      kind === "attachment-only" ? "" : "Send me",
+    );
+  },
+);
 
 it("keeps the same words typed again while the first message is still on its way", async () => {
   const app = await openWindow();

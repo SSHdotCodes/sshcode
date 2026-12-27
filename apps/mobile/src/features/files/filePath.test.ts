@@ -2,7 +2,9 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   fileRoutePathSegments,
+  hrefInMarkdownFile,
   isMarkdownPreviewFile,
+  linkedFileInMarkdownFile,
   isSvgImagePreviewFile,
   resolveWorkspaceRelativeFilePath,
   fileHeaderSubtitle,
@@ -14,6 +16,30 @@ describe("fileRoutePathSegments", () => {
     expect(fileRoutePathSegments("/tmp/t3-cleanup/report.md").join("/")).toBe(
       "/tmp/t3-cleanup/report.md",
     );
+  });
+});
+
+describe("links in a Markdown file", () => {
+  const guide = { cwd: "/home/me/app", relativePath: "docs/guide.md" };
+  const report = { cwd: "/home/me/app", relativePath: "/tmp/report/index.md" };
+
+  it.each([
+    [guide, "setup.md", { path: "docs/setup.md" }],
+    [guide, "../src/a.ts#L12-L20", { path: "src/a.ts", line: 12 }],
+    [guide, "package.json:3", { path: "docs/package.json", line: 3 }],
+    [guide, "/CONTRIBUTING.md", { path: "CONTRIBUTING.md" }],
+    [guide, "/tmp/report/index.md", { path: "/tmp/report/index.md" }],
+    [report, "page%202.md", { path: "/tmp/report/page 2.md" }],
+    [report, "/home/me/app/src/a.ts", { path: "src/a.ts" }],
+    [guide, "https://example.com/a.md", null],
+    [guide, "#install", null],
+  ])("in %j, %s names the file %j", (file, href, linked) => {
+    expect(linkedFileInMarkdownFile(file, href)).toEqual(linked);
+  });
+
+  it("reads a leading slash as the project only in the project's own files", () => {
+    expect(hrefInMarkdownFile(guide, "/assets/logo.svg")).toBe("/home/me/app/assets/logo.svg");
+    expect(hrefInMarkdownFile(report, "/assets/logo.svg")).toBe("/assets/logo.svg");
   });
 });
 

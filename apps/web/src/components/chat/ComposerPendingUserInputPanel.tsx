@@ -9,7 +9,10 @@ import {
 } from "@t3tools/contracts";
 import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useAssetUrls } from "../../assets/assetUrls";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { type PendingUserInput } from "../../session-logic";
+import { environmentThreadDetails } from "../../state/threads";
+import { notifyClosedAnswer } from "./closedAnswerNotice";
 import {
   derivePendingUserInputProgress,
   type PendingUserInputDraftAnswer,
@@ -81,6 +84,7 @@ function numberIsForOtherColumn(card: Element | null, target: EventTarget | null
 }
 
 interface PendingUserInputPanelProps {
+  questionTextId?: string | undefined;
   pendingUserInputs: PendingUserInput[];
   /** Resolves file links in the question text. */
   cwd: string | undefined;
@@ -99,6 +103,7 @@ interface PendingUserInputPanelProps {
 }
 
 export const ComposerPendingUserInputPanel = memo(function ComposerPendingUserInputPanel({
+  questionTextId,
   pendingUserInputs,
   cwd,
   threadRef,
@@ -119,6 +124,7 @@ export const ComposerPendingUserInputPanel = memo(function ComposerPendingUserIn
   return (
     <ComposerPendingUserInputCard
       key={activePrompt.requestId}
+      questionTextId={questionTextId}
       prompt={activePrompt}
       cwd={cwd}
       threadRef={threadRef}
@@ -136,6 +142,7 @@ export const ComposerPendingUserInputPanel = memo(function ComposerPendingUserIn
 });
 
 const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard({
+  questionTextId,
   prompt,
   cwd,
   threadRef,
@@ -149,6 +156,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
   menuOpen,
   onExpandImage,
 }: {
+  questionTextId: string | undefined;
   prompt: PendingUserInput;
   cwd: string | undefined;
   threadRef: ScopedThreadRef;
@@ -247,10 +255,31 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
   ]);
 
   // A delayed answer only advances its own question, while permission remains granted.
+  const { environmentId, threadId } = threadRef;
   useEffect(() => {
     if (responseDisabled || activeQuestion?.id === undefined) clearAutoAdvance();
-    return clearAutoAdvance;
-  }, [activeQuestion?.id, clearAutoAdvance, responseDisabled]);
+    return () => {
+      // A competing answer can close the card before we send anything. Leaving
+      // the chat also unmounts it, so check that the request actually closed.
+      if (autoAdvanceTimerRef.current !== null && progress.isLastQuestion) {
+        const pending = appAtomRegistry.get(
+          environmentThreadDetails.pendingRequestsAtom({ environmentId, threadId }),
+        );
+        if (pending && !pending.userInputs.some((input) => input.requestId === prompt.requestId)) {
+          notifyClosedAnswer("resolved");
+        }
+      }
+      clearAutoAdvance();
+    };
+  }, [
+    activeQuestion?.id,
+    clearAutoAdvance,
+    environmentId,
+    progress.isLastQuestion,
+    prompt.requestId,
+    responseDisabled,
+    threadId,
+  ]);
 
   const handleOptionSelection = useCallback(
     (questionId: string, optionValue: string) => {
@@ -366,7 +395,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
               <TooltipPopup>{activeQuestion.header}</TooltipPopup>
             </Tooltip>
             {isCollapsed ? (
-              <span className="min-w-0 flex-1 truncate text-secondary-label">
+              <span id={questionTextId} className="min-w-0 flex-1 truncate text-secondary-label">
                 {activeQuestion.question}
               </span>
             ) : null}
@@ -398,28 +427,38 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
         ) : null}
       </div>
       <CollapsiblePanel>
-        {/* Pictures are the question: give them room before the card starts to scroll, but
-            leave the card's header and the composer inside the canvas so it never covers
-            the chat's title bar. */}
+        {/* Pictures are the question: give them room before the card starts to scroll. Either
+            way leave the card's header and the composer inside the canvas, which an open
+            terminal makes much lower than the window, so it never covers the title bar. */}
         <ComposerBanner.Scroll
           className={
             questionImages.length > 0
               ? "max-h-[min(56rem,calc(var(--chat-canvas-height,100dvh)-13.5rem))]"
-              : undefined
+              : "max-h-[min(24rem,46dvh,calc(var(--chat-canvas-height,100dvh)-13.5rem))]"
           }
         >
           <ComposerBanner.Body className="@container ps-9 pe-3 pt-0.5 pb-2.5 wrap-anywhere sm:ps-8.5">
-            <ChatMarkdown
-              text={activeQuestion.question}
-              cwd={cwd}
-              threadRef={threadRef}
-              className="text-foreground/90"
-            />
+            <div id={isCollapsed ? undefined : questionTextId}>
+              <ChatMarkdown
+                text={activeQuestion.question}
+                cwd={cwd}
+                threadRef={threadRef}
+                className="text-foreground/90"
+              />
+            </div>
             {activeQuestion.multiSelect ? (
-              <p className="mt-1 text-secondary-label text-xs">
-                {activeQuestion.allowCustomAnswer === false
-                  ? "Select one or more options."
-                  : "Select one or more options. You can add your own words below too."}
+              <p className="mt-0.5 flex flex-wrap justify-between gap-x-2 text-xs text-secondary-label">
+                <span>
+                  {activeQuestion.allowCustomAnswer === false
+                    ? "Choose one or more."
+                    : "Choose one or more. You can add your own answer."}
+                </span>
+                {activeQuestion.options.length > 0 ? (
+                  <span role="status" className="tabular-nums">
+                    {progress.selectedOptionValues.length} of {activeQuestion.options.length}{" "}
+                    selected
+                  </span>
+                ) : null}
               </p>
             ) : null}
             {activeQuestion.image ? (
@@ -431,6 +470,8 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
               />
             ) : null}
             <div
+              role="group"
+              aria-labelledby={questionTextId}
               onClickCapture={(event) => {
                 const target = event.target;
                 if (!(target instanceof Element) || !target.closest("[data-question-option]"))
@@ -451,7 +492,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
                       QUESTION_TILE_GRID_CLASS_NAME,
                       activeQuestion.options.length === 3 && QUESTION_TILE_GRID_THREE_CLASS_NAME,
                     )
-                  : "mt-2.5 space-y-1.5"
+                  : "-ms-7 mt-1.5 divide-y divide-border/50"
               }
             >
               {activeQuestion.options.map((option, index) => {
@@ -501,16 +542,18 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
                   );
                 }
                 const className = cn(
-                  "group flex w-full items-center gap-3 rounded-xl border px-3 py-2 text-left outline-none transition-[background-color,border-color,box-shadow,scale] duration-120 ease-out motion-reduce:transition-none active:scale-[0.992] motion-reduce:active:scale-100 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                  "group flex min-h-8 w-full items-center gap-2 px-1 py-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring pointer-coarse:min-h-11",
                   isSelected
-                    ? "border-primary/45 bg-primary/[0.08] text-foreground shadow-2xs/10"
-                    : "border-border/55 bg-background/45 text-foreground/90 hover:border-border/90 hover:bg-accent/35",
-                  responseDisabled && "cursor-not-allowed opacity-50 active:scale-100",
-                  !responseDisabled && "cursor-pointer",
+                    ? "bg-primary/[0.08] text-foreground"
+                    : "text-foreground/90 enabled:hover:bg-accent/50",
+                  responseDisabled ? "cursor-not-allowed opacity-50" : "cursor-pointer",
                 );
                 const content = (
                   <>
-                    <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+                    <span className="w-4 shrink-0 text-center text-xs text-muted-foreground tabular-nums group-hover:text-foreground">
+                      {shortcutKey !== null ? <kbd aria-hidden>{shortcutKey}</kbd> : null}
+                    </span>
+                    <div className="flex min-w-0 flex-1 flex-col">
                       <span className="flex flex-wrap items-center gap-1.5 text-sm font-medium leading-snug">
                         {labelContent}
                       </span>
@@ -520,17 +563,10 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
                         </span>
                       ) : null}
                     </div>
-                    {isSelected ? (
-                      <CheckIcon className="size-3.5 shrink-0 text-primary" />
-                    ) : shortcutKey !== null ? (
-                      <kbd
-                        className={cn(
-                          "flex size-5 shrink-0 items-center justify-center rounded-md border border-border/60 bg-muted/45 text-3xs font-medium text-muted-foreground tabular-nums transition-colors duration-100 motion-reduce:transition-none group-hover:border-border/90 group-hover:text-foreground",
-                        )}
-                      >
-                        {shortcutKey}
-                      </kbd>
-                    ) : null}
+                    <CheckIcon
+                      aria-hidden
+                      className={cn("size-3.5 shrink-0 text-primary", !isSelected && "invisible")}
+                    />
                   </>
                 );
                 return (
@@ -538,6 +574,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
                     key={`${activeQuestion.id}:${optionValue}`}
                     type="button"
                     aria-pressed={isSelected}
+                    aria-keyshortcuts={shortcutKey?.toString()}
                     data-question-option
                     disabled={responseDisabled}
                     onClick={() => {

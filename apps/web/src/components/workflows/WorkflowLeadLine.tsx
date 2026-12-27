@@ -43,20 +43,23 @@ export function workflowLeadCounts(agents: ReadonlyArray<WorkflowLineAgentStatus
   };
 }
 
-/** What a run with no agents yet is doing, or how it ended before handing out work. */
-function emptyRunLabel(status: WorkflowLeadSummary["status"]): string {
-  return status === "completed" || status === "failed" || status === "cancelled"
-    ? WORKFLOW_AGENT_STATUS_LABEL[status]
-    : "Planning";
+/** An unfinished progress bar alone would make a stopped run look live. */
+function runLabel({ status, agents }: WorkflowLeadSummary): string | null {
+  if (status === "failed" || status === "cancelled") return WORKFLOW_AGENT_STATUS_LABEL[status];
+  if (agents.length > 0) return null;
+  return status === "completed" ? WORKFLOW_AGENT_STATUS_LABEL[status] : "Planning";
 }
 
 /** The screen-reader sentence for a lead's workflow line. */
 export function workflowLeadLabel(summary: WorkflowLeadSummary): string {
+  if (summary.incomplete)
+    return `Workflow ${summary.name}, incomplete. Required agents did not start.`;
   const { total, done, needs, running, failed } = workflowLeadCounts(summary.agents);
-  if (total === 0)
-    return `Workflow ${summary.name}, ${emptyRunLabel(summary.status).toLowerCase()}`;
+  const label = runLabel(summary);
+  const name = `Workflow ${summary.name}${label ? `, ${label.toLowerCase()}` : ""}`;
+  if (total === 0) return name;
   return [
-    `Workflow ${summary.name}: ${done} of ${total} agents done`,
+    `${name}: ${done} of ${total} ${total === 1 ? "agent" : "agents"} done`,
     needs > 0 ? `${needs} need you` : null,
     running > 0 ? `${running} working` : null,
     failed > 0 ? `${failed} failed` : null,
@@ -71,6 +74,7 @@ export function workflowLeadLabel(summary: WorkflowLeadSummary): string {
  */
 export function WorkflowLeadLine({ summary }: { readonly summary: WorkflowLeadSummary }) {
   const { total, done } = workflowLeadCounts(summary.agents);
+  const label = runLabel(summary);
   // Segments carry no identity of their own: the nth segment of a status keeps its key.
   const segments = ORDER.flatMap((status) =>
     summary.agents
@@ -85,19 +89,30 @@ export function WorkflowLeadLine({ summary }: { readonly summary: WorkflowLeadSu
     <span
       role="img"
       aria-label={workflowLeadLabel(summary)}
-      className="flex min-w-0 flex-1 items-center gap-1.5"
+      className="@container/lead flex min-w-0 flex-1 items-center gap-1.5"
     >
-      <WorkflowIcon aria-hidden className="size-3 shrink-0 text-muted-foreground/70" />
-      <span aria-hidden className="min-w-0 truncate text-muted-foreground">
+      <WorkflowIcon
+        aria-hidden
+        className="hidden size-3 shrink-0 text-muted-foreground/70 @min-[7rem]/lead:block"
+      />
+      <span
+        aria-hidden
+        className="hidden min-w-0 truncate text-muted-foreground @min-[7rem]/lead:block"
+      >
         {summary.name}
       </span>
-      {total === 0 ? (
-        <span aria-hidden className="shrink-0 text-muted-foreground/60">
-          {emptyRunLabel(summary.status)}
+      {summary.incomplete ? (
+        <span aria-hidden className="max-w-full shrink-0 truncate text-warning-foreground">
+          Incomplete
+        </span>
+      ) : label !== null ? (
+        <span aria-hidden className="max-w-full shrink-0 truncate text-muted-foreground">
+          {label}
+          {total > 0 ? ` ${done}/${total}` : null}
         </span>
       ) : (
         <>
-          <span aria-hidden className="ms-auto flex h-1 w-12 shrink-0 gap-px">
+          <span aria-hidden className="ms-auto flex h-1 w-12 min-w-0 gap-px">
             {total <= MAX_SEGMENTS
               ? segments.map((segment) => (
                   <span

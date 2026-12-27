@@ -2,10 +2,13 @@ import { ThreadId, type WorktreeSetupSnapshot } from "@t3tools/contracts";
 import {
   AGENT_MODEL_NOTICE_PREFIX,
   CheckpointRef,
+  ContextHandoffId,
   NodeId,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderTurnId,
+  ProviderThreadId,
+  type OrchestrationV2RunAttempt,
   RunAttemptId,
   TurnItemId,
   RuntimeRequestId,
@@ -24,14 +27,17 @@ import type { TurnDiffSummary } from "../../types";
 import { describe, expect, it } from "vite-plus/test";
 import { EnvironmentId, MessageId, RunId } from "@t3tools/contracts";
 import { serializeAssistantCitation } from "@t3tools/shared/assistantCitations";
+import { replaceVisibleTurnItem } from "@t3tools/client-runtime/state/orchestration-v2-projection";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import {
   computeStableMessagesTimelineRows,
+  decorateMessagesTimelineRows,
   completedTimelineRunDuration,
   stableTimelineRuns,
   computeMessageDurationStart,
   deriveMessagesTimelineRows,
   timelineEntryTurnFoldRunId,
+  timelineFindTarget,
   timelineJumpStep,
   timelineTurnFoldRunIdsByEntryId,
   timelineSelectionSpanRowIds,
@@ -54,6 +60,7 @@ import {
   type MessagesTimelineRow,
   resolveTimelineToolPresentation,
   workEntryDisplayLabel,
+  workEntryFileLabel,
   workEntryReadOutput,
   workEntryIsVisibleInGroup,
   workGroupOutputImages,
@@ -442,6 +449,36 @@ describe("work entry labels", () => {
     );
   });
 
+  it("separates a file's name from its folder and the count without parsing the name", () => {
+    const changed = {
+      ...entry,
+      itemType: "file_change" as const,
+      changedFiles: ["src/دفعات +2 more", "src/other.ts"],
+    };
+    const label = workEntryDisplayLabel(changed, "/shop");
+    expect(workEntryFileLabel(changed, label, "/shop")).toEqual({
+      prefix: "",
+      folder: "shop/src/",
+      name: "دفعات +2 more",
+      suffix: " +1 more",
+    });
+    // Beside "+2 more" the folder is read as the place of all of them.
+    const spread = { ...changed, changedFiles: ["src/ui/cart.ts", "src/ui.ts", "src/api/pay.ts"] };
+    expect(workEntryFileLabel(spread, workEntryDisplayLabel(spread, "/shop"), "/shop")).toEqual({
+      prefix: "",
+      folder: "shop/src/",
+      name: "cart.ts",
+      suffix: " +2 more",
+    });
+    const apart = { ...changed, changedFiles: ["/etc/hosts", "src/api/pay.ts"] };
+    expect(workEntryFileLabel(apart, "/etc/hosts +1 more", "/shop")).toBeNull();
+    expect(workEntryFileLabel(changed, "Missing shop/src/other.ts", "/shop")).toBeNull();
+    expect(workEntryFileLabel({ ...changed, command: label }, label, "/shop")).toBeNull();
+    expect(
+      workEntryFileLabel({ ...changed, changedFiles: ["src/"] }, "src/", undefined),
+    ).toBeNull();
+  });
+
   it("labels file reads with the path and never the file body", () => {
     const readEntry = {
       ...entry,
@@ -457,6 +494,13 @@ describe("work entry labels", () => {
       } as NonNullable<WorkLogEntry["structuredPayload"]>,
     };
     expect(workEntryDisplayLabel(readEntry, undefined)).toBe("Read src/env.ts");
+    expect(workEntryFileLabel(readEntry, "Read shop/src/env.ts", "/shop")).toEqual({
+      prefix: "Read ",
+      folder: "shop/src/",
+      name: "env.ts",
+      suffix: "",
+    });
+    expect(workEntryFileLabel(readEntry, "Read failed for src/env.ts", "/shop")).toBeNull();
     expect(workEntryReadOutput(readEntry, undefined)).toBe("src/env.ts");
     expect(workEntryReadOutput(readEntry, "/workspace/ohseearr")).toBe(
       "/workspace/ohseearr/src/env.ts",
@@ -1358,7 +1402,12 @@ describe("deriveMessagesTimelineRows", () => {
           ...fixture.visibleTurnItems.slice(0, -1),
           {
             ...compact,
-            item: { ...compact.item, status: "completed", afterTokenCount: 19_000 },
+            item: {
+              ...compact.item,
+              status: "completed",
+              afterTokenCount: 19_000,
+              summary: "Keep the station maps.",
+            },
           },
         ],
         optimisticMessages: [],
@@ -1367,7 +1416,13 @@ describe("deriveMessagesTimelineRows", () => {
     expect(completedRows.find((row) => row.kind === "context-compaction")).toMatchObject({
       active: false,
       label: "Context compacted 899K → 19K tokens",
+      summary: "Keep the station maps.",
     });
+    const first = computeStableMessagesTimelineRows(completedRows, { result: [], byId: new Map() });
+    const updated = completedRows.map((row) =>
+      row.kind === "context-compaction" ? { ...row, summary: "Keep both station maps." } : row,
+    );
+    expect(computeStableMessagesTimelineRows(updated, first).result).toEqual(updated);
     expect(completedRows.at(-1)?.kind).toBe("thinking");
 
     const settledRows = deriveMessagesTimelineRows({
@@ -1566,7 +1621,7 @@ describe("deriveMessagesTimelineRows", () => {
       files: [{ path: "src/index.ts", kind: "modified", additions: 3, deletions: 1 }],
     };
 
-    const rows = deriveMessagesTimelineRows({
+    const input = {
       timelineEntries: [
         {
           id: "user-entry",
@@ -1602,7 +1657,8 @@ describe("deriveMessagesTimelineRows", () => {
       activeTurnStartedAt: null,
       turnDiffSummaries: [assistantTurnDiffSummary],
       supportsConversationRollback: true,
-    });
+    } satisfies Parameters<typeof deriveMessagesTimelineRows>[0];
+    const rows = deriveMessagesTimelineRows(input);
 
     const userRow = rows.find(
       (row): row is Extract<(typeof rows)[number], { kind: "message" }> =>
@@ -1615,6 +1671,18 @@ describe("deriveMessagesTimelineRows", () => {
 
     expect(userRow?.revertTurnCount).toBe(1);
     expect(assistantRow?.assistantTurnDiffSummary).toBe(assistantTurnDiffSummary);
+
+    // The message index can end in a withdrawn draft that has no timeline row.
+    const afterRetry = {
+      ...assistantTurnDiffSummary,
+      assistantMessageId: MessageId.make("withdrawn"),
+    };
+    const recovered = deriveMessagesTimelineRows({ ...input, turnDiffSummaries: [afterRetry] });
+    expect(
+      recovered.flatMap((row) =>
+        row.kind === "message" && row.assistantTurnDiffSummary ? [row.message.id] : [],
+      ),
+    ).toEqual(["assistant-1"]);
   });
 
   it.each([true, false])(
@@ -5046,6 +5114,38 @@ describe("v2 run and attempt history", () => {
     // A Stop asked for this marker: it carries the stop's own reason ("Stopping" here).
     expect(rows.at(-1)).toMatchObject({ kind: "event", stopReason: "Stopping" });
     expect(rows.at(-1)).not.toHaveProperty("stopForAccountMove");
+    // Nothing follows yet. Above the next message it keeps the gap every turn has.
+    expect(rows.at(-1)).not.toHaveProperty("beforeUserBubble");
+    const stopThen = (role: "user" | "assistant") =>
+      deriveMessagesTimelineRows({
+        timelineEntries: [
+          {
+            id: "interrupt-result",
+            kind: "event",
+            createdAt: "2026-01-01T00:00:03Z",
+            projectedItem: interruptEvent("run_interrupt_result") as never,
+          },
+          {
+            id: "next",
+            kind: "message",
+            createdAt: "2026-01-01T00:00:04Z",
+            message: {
+              id: "next" as never,
+              role,
+              text: "Go on",
+              runId: "turn-2" as never,
+              createdAt: "2026-01-01T00:00:04Z",
+              streaming: false,
+            },
+          } as never,
+        ],
+        latestRun: null,
+        isWorking: false,
+        turnDiffSummaries: [],
+        supportsConversationRollback: false,
+      })[0];
+    expect(stopThen("user")).toMatchObject({ kind: "event", beforeUserBubble: true });
+    expect(stopThen("assistant")).not.toHaveProperty("beforeUserBubble");
 
     // An account move's interrupt carries the work on to another account: its marker says so.
     const moveRequest = interruptEvent("run_interrupt_request");
@@ -5130,6 +5230,394 @@ describe("v2 run and attempt history", () => {
 });
 
 describe("streaming v2 row projection", () => {
+  it("retains settled rows when a running turn adds work, even across a branched update", () => {
+    const { input } = fixture("Checking");
+    const previous = deriveMessagesTimelineRowsWithState(input);
+    const work = input.timelineEntries.find((entry) => entry.id === "live-work");
+    if (work?.kind !== "work") throw new Error("Expected a live tool");
+    for (const id of ["added", "another"]) {
+      const nextInput = {
+        ...input,
+        timelineEntries: [...input.timelineEntries, { ...work, id, entry: { ...work.entry, id } }],
+      };
+      const next = deriveMessagesTimelineRowsWithState(nextInput, previous);
+      expect(next.rows).toEqual(deriveMessagesTimelineRows(nextInput));
+      const history = previous.rows.filter((row) => row.id.startsWith("history-"));
+      expect(history.length).toBeGreaterThan(0);
+      for (const row of history) expect(next.rows.find((r) => r.id === row.id)).toBe(row);
+    }
+  });
+
+  it("keeps Find on the same folded work as a reply grows, and refreshes after a late update", () => {
+    const { input, historyRunId } = fixture("Reading");
+    const first = deriveMessagesTimelineRowsWithState(input);
+    const target = timelineFindTarget(first, "history-work");
+    expect(target?.runId).toBe(historyRunId);
+    expect(timelineFindTarget(first, "history-assistant")?.runId).toBeNull();
+    const prior = timelineFindTarget(first, "history-work");
+    const edited = deriveMessagesTimelineRowsWithState(
+      {
+        ...input,
+        timelineEntries: input.timelineEntries.slice(0, -1),
+      },
+      first,
+    );
+    expect(timelineFindTarget(edited, "history-work")).toBe(prior);
+    const late = deriveMessagesTimelineRowsWithState(
+      {
+        ...input,
+        runs: [{ id: historyRunId, status: "failed" }],
+      },
+      edited,
+    );
+    expect(timelineFindTarget(late, "history-work")?.runId).toBeNull();
+    expect(timelineFindTarget(late, "missing")).toBeUndefined();
+  });
+
+  it("keeps history when the provider handoff arrives before its prompt", () => {
+    const { input, visibleTurnItems } = fixture("Checking");
+    const earlier = visibleTurnItems[0]!;
+    const live = visibleTurnItems[3]!;
+    if (earlier.item.type !== "user_message" || live.item.type !== "user_message")
+      throw new Error("Expected two prompts");
+    const handoff = TurnItemId.make("handoff");
+    const timelineEntries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [
+        {
+          ...earlier,
+          sourceItemId: TurnItemId.make("earlier"),
+          item: {
+            ...earlier.item,
+            id: TurnItemId.make("earlier"),
+            messageId: MessageId.make("earlier"),
+            runId: RunId.make("earlier"),
+          },
+        },
+        ...visibleTurnItems.slice(0, 3),
+        {
+          ...live,
+          sourceItemId: handoff,
+          item: {
+            ...live.item,
+            id: handoff,
+            type: "handoff",
+            contextHandoffId: ContextHandoffId.make("handoff"),
+            fromProviderThreadIds: [],
+            toProviderThreadId: ProviderThreadId.make("thread"),
+            fromProviderInstanceIds: [],
+            toProviderInstanceId: ProviderInstanceId.make("test"),
+            strategy: "full_thread_summary",
+            summary: "Changed agent",
+          },
+        },
+        ...visibleTurnItems.slice(3),
+      ],
+      optimisticMessages: [],
+    });
+    const first = deriveMessagesTimelineRowsWithState({
+      ...input,
+      timelineEntries: timelineEntries.slice(0, -1),
+    });
+    const next = deriveMessagesTimelineRowsWithState({ ...input, timelineEntries }, first);
+    expect(next.rows).toEqual(deriveMessagesTimelineRows({ ...input, timelineEntries }));
+    expect(next.rows[0]).toBe(first.rows[0]);
+  });
+
+  it("keeps older turns when the live prompt picks up its attempt", () => {
+    const { input, runId } = fixture("Reading");
+    const first = deriveMessagesTimelineRowsWithState(input);
+    const timelineEntries = input.timelineEntries.map((entry) =>
+      entry.id !== "live-user"
+        ? entry
+        : {
+            ...entry,
+            attempt: {
+              id: RunAttemptId.make("attempt"),
+              runId,
+              rootNodeId: NodeId.make("root"),
+              attemptOrdinal: 1,
+              status: "running" as const,
+              completedAt: null,
+            },
+          },
+    );
+    const next = deriveMessagesTimelineRowsWithState({ ...input, timelineEntries }, first);
+    expect(next.rows).toEqual(deriveMessagesTimelineRows({ ...input, timelineEntries }));
+    expect(next.rows[0]).toBe(first.rows[0]);
+  });
+
+  it("keeps history through completion and the next send, and updates a changed older fold", () => {
+    const { input, time, historyRunId, runId } = fixture("Checking");
+    const historyRun = { id: historyRunId, status: "completed" as const };
+    const live = { id: runId, status: "running" as const };
+    const first = deriveMessagesTimelineRowsWithState({ ...input, runs: [historyRun, live] });
+    const settled = {
+      ...input,
+      isWorking: false,
+      runningRunId: null,
+      latestRun: { ...input.latestRun, status: "completed" as const, completedAt: time(9) },
+      runs: [historyRun, { ...live, status: "completed" as const }],
+      turnDiffSummaries: [
+        ...input.turnDiffSummaries,
+        {
+          ...input.turnDiffSummaries[0]!,
+          runId,
+          checkpointTurnCount: 2,
+          assistantMessageId: MessageId.make("live-assistant"),
+        },
+      ],
+    };
+    const ended = deriveMessagesTimelineRowsWithState(settled, first);
+    const ask = input.timelineEntries.find((row) => row.id === "live-user");
+    if (ask?.kind !== "message") throw new Error("Expected prompt");
+    const id = MessageId.make("new-prompt");
+    const nextRun = RunId.make("next-run");
+    const sending = {
+      ...settled,
+      isWorking: true,
+      runningRunId: nextRun,
+      latestRun: { ...input.latestRun, runId: nextRun, startedAt: time(10) },
+      runs: [...settled.runs, { id: nextRun, status: "running" as const }],
+      timelineEntries: [
+        ...input.timelineEntries,
+        { ...ask, id, message: { ...ask.message, id, runId: nextRun } },
+      ],
+    };
+    const sent = deriveMessagesTimelineRowsWithState(sending, ended);
+    const changed = deriveMessagesTimelineRowsWithState(
+      { ...sending, runs: [{ ...historyRun, status: "failed" }, ...sending.runs.slice(1)] },
+      sent,
+    );
+    for (const projection of [ended, sent, changed]) {
+      expect(projection.rows).toEqual(deriveMessagesTimelineRows(projection.input));
+    }
+    expect(ended.rows[0]).toBe(first.rows[0]);
+    expect(sent.rows[0]).toBe(first.rows[0]);
+  });
+
+  it("retains the decorated prefix as the reply grows and refreshes the unread and day dividers", () => {
+    const { input, time } = fixture("Checking");
+    const previous = deriveMessagesTimelineRowsWithState(input);
+    const options = {
+      now: new Date(time(12)),
+      discord: true,
+      lastVisitedAt: time(2),
+      openedAt: time(6),
+      timelineEntries: input.timelineEntries,
+    };
+    const before = decorateMessagesTimelineRows(previous.rows, options, previous);
+    const timelineEntries = input.timelineEntries.slice(0, -1);
+    const next = deriveMessagesTimelineRowsWithState({ ...input, timelineEntries }, previous);
+    for (const changes of [
+      {},
+      { lastVisitedAt: time(4) },
+      { now: new Date(time(86412)) },
+      { discord: false },
+    ]) {
+      const updated = { ...options, timelineEntries, ...changes };
+      const after = decorateMessagesTimelineRows(next.rows, updated, next);
+      expect(after).toEqual(decorateMessagesTimelineRows(next.rows, updated));
+      if (!Object.keys(changes).length) expect(after[0]).toBe(before[0]);
+    }
+  });
+
+  it("restores the unread line when an out-of-order timestamp reaches the visit", () => {
+    const { input, time } = fixture("Checking");
+    const previous = deriveMessagesTimelineRowsWithState(input);
+    const options = {
+      now: new Date(time(12)),
+      discord: false,
+      lastVisitedAt: time(-1),
+      openedAt: time(6),
+      hasMoreHistory: true,
+      timelineEntries: input.timelineEntries,
+    };
+    const before = decorateMessagesTimelineRows(previous.rows, options, previous);
+    expect(before.some((row) => row.unreadDivider)).toBe(false);
+    const timelineEntries = input.timelineEntries.with(input.timelineEntries.length - 1, {
+      ...input.timelineEntries.at(-1)!,
+      createdAt: time(-2),
+    });
+    const next = deriveMessagesTimelineRowsWithState({ ...input, timelineEntries }, previous);
+    const updated = { ...options, timelineEntries };
+    const after = decorateMessagesTimelineRows(next.rows, updated, next);
+    expect(after).toEqual(decorateMessagesTimelineRows(next.rows, updated));
+    expect(after.some((row) => row.unreadDivider)).toBe(true);
+  });
+
+  it("matches a fresh chat after each change to a streaming or restarted run", () => {
+    for (let seed = 1; seed <= 16; seed++) {
+      let state = seed;
+      const pick = (n: number) => {
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        return Math.floor((state / 2 ** 32) * n);
+      };
+      const source = fixture("Checking");
+      const { runId, time, visibleTurnItems } = source;
+      const prompt = visibleTurnItems[3]!.item;
+      const reply = visibleTurnItems[5]!.item;
+      if (prompt.type !== "user_message" || reply.type !== "assistant_message")
+        throw new Error("Expected messages");
+      let items: readonly OrchestrationV2ProjectedTurnItem[] = visibleTurnItems;
+      // Exercise both revision-aware live updates and replacement snapshots.
+      const update = (index: number, row: OrchestrationV2ProjectedTurnItem) => {
+        items =
+          seed % 2 === 0
+            ? replaceVisibleTurnItem(items, index, row)
+            : index === items.length
+              ? items.concat(row)
+              : items.with(index, row);
+      };
+      let history = source.timeline;
+      let projection = deriveMessagesTimelineRowsWithState(source.input);
+      let attempts: OrchestrationV2RunAttempt[] = [];
+      for (let step = 0; step < 24; step++) {
+        const at = DateTime.makeUnsafe(time(step + 8));
+        const id = TurnItemId.make(`activity-${step}`);
+        const base = {
+          ...reply,
+          id,
+          ordinal: step + 8,
+          updatedAt: at,
+          startedAt: at,
+          nodeId: attempts.at(-1)?.rootNodeId ?? null,
+        };
+        const append = (item: OrchestrationV2TurnItem) => {
+          update(items.length, {
+            position: items.length,
+            visibility: "local",
+            sourceThreadId: item.threadId,
+            sourceItemId: item.id,
+            item,
+          });
+        };
+        const action = pick(14);
+        if (action < 3) {
+          const index = action === 0 ? pick(items.length) : items.length - 1;
+          const row = items[index]!;
+          const item = row.item;
+          update(index, {
+            ...row,
+            item:
+              item.type === "assistant_message" || item.type === "user_message"
+                ? { ...item, text: pick(4) ? `Edited ${step}` : "", updatedAt: at }
+                : { ...item, updatedAt: at, status: pick(2) ? "completed" : "failed" },
+          });
+        } else if (action === 3) {
+          items = items.slice(0, Math.max(4, items.length - 1 - pick(3)));
+        } else if (action === 4) {
+          const index = pick(3);
+          items = items.with(index, {
+            ...items[index]!,
+            visibility: "inherited",
+            sourceThreadId: ThreadId.make("parent"),
+          });
+        } else if (action === 5) {
+          append({
+            ...prompt,
+            id,
+            ordinal: base.ordinal,
+            messageId: MessageId.make(id),
+            inputIntent: "steer",
+            ...(pick(2) ? { agentWasWaiting: true as const } : {}),
+          });
+        } else if (action === 6) {
+          append({ ...base, type: "compaction", driver: null, summary: "Kept a summary" });
+        } else if (action === 7) {
+          attempts = [
+            ...attempts.map((a) => ({ ...a, status: "superseded" as const, completedAt: at })),
+            {
+              id: RunAttemptId.make(id),
+              runId,
+              attemptOrdinal: attempts.length + 1,
+              rootNodeId: NodeId.make(id),
+              providerInstanceId: ProviderInstanceId.make("test"),
+              providerThreadId: ProviderThreadId.make("provider"),
+              providerTurnId: null,
+              reason: "retry",
+              status: "running",
+              startedAt: at,
+              completedAt: null,
+            },
+          ];
+        } else if (action === 8) {
+          append({
+            ...base,
+            type: "system_notice",
+            id: TurnItemId.make(`${id}:signal:server-restart`),
+            message: "Turn interrupted",
+          });
+        } else if (action === 9 && !items.some((row) => row.item.type === "notification")) {
+          append({
+            ...base,
+            type: "notification",
+            id: TurnItemId.make(
+              `turn-item:message:${encodeURIComponent("message:restart-continuation:" + runId)}`,
+            ),
+            source: { kind: "system" },
+            outcome: "updated",
+            summary: "Resuming",
+            runId: RunId.make(id),
+          });
+        } else if (action === 10) {
+          append({
+            ...base,
+            type: "subagent",
+            origin: "app_owned",
+            childThreadId: ThreadId.make(id),
+            subagentId: NodeId.make(id),
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: ProviderInstanceId.make("test"),
+            prompt: "Check",
+            result: null,
+          });
+        } else if (action === 11) {
+          const index = pick(items.length);
+          items = items.toSpliced(index, 0, {
+            ...items[index]!,
+            sourceItemId: id,
+            item: {
+              ...base,
+              type: "command_execution",
+              input: "inspect",
+              output: "ok",
+              runId: source.historyRunId,
+            },
+          });
+        } else if (action === 12) {
+          append({ ...base, type: "command_execution", input: "check", output: "ok" });
+        } else {
+          append({ ...base, messageId: MessageId.make(id), text: "More" });
+        }
+        const input = { visibleTurnItems: items, optimisticMessages: [], attempts };
+        history = deriveTimelineEntriesFromVisibleTurnItemsWithState(input, history);
+        const context = { ...source.input, isWorking: pick(8) !== 0 };
+        projection = deriveMessagesTimelineRowsWithState(
+          { ...context, timelineEntries: history.entries },
+          projection,
+        );
+        const timelineEntries = deriveTimelineEntriesFromVisibleTurnItems(input);
+        const rebuilt = deriveMessagesTimelineRows({ ...context, timelineEntries });
+        expect(projection.rows, `seed ${seed}, step ${step}`).toEqual(rebuilt);
+        const options = {
+          now: new Date(time(50)),
+          discord: seed % 2 === 0,
+          lastVisitedAt: time(seed % 9),
+          openedAt: time(15),
+          hasMoreHistory: seed % 3 === 0,
+        };
+        expect(
+          decorateMessagesTimelineRows(
+            projection.rows,
+            { ...options, timelineEntries: history.entries },
+            projection,
+          ),
+          `decorations seed ${seed}, step ${step}`,
+        ).toEqual(decorateMessagesTimelineRows(rebuilt, { ...options, timelineEntries }));
+      }
+    }
+  });
+
   it.each([
     ["First thought", "More thought", true, false],
     ["First thought", "More thought", false, false],

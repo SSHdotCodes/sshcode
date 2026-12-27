@@ -631,7 +631,30 @@ function PoolWindowCard({
           </span>
         ) : null}
       </div>
-      <PoolBar pool={pool} color={color} now={now} />
+      <div className="min-w-0">
+        <PoolBar pool={pool} color={color} now={now} />
+        {pool.kind === "weekly" &&
+          pool.members.map(({ account, window }) => {
+            if (
+              window.lastWeekUsedPercent === undefined ||
+              window.restartedAt !== undefined ||
+              account.asOf !== undefined ||
+              account.limits.refreshing ||
+              account.limits.unavailable
+            )
+              return null;
+            return (
+              <p key={account.key} className="mt-1 text-xs text-muted-foreground tabular-nums">
+                {pool.columns.length > 1 ? (
+                  <>
+                    <AccountName account={account} className="font-medium" /> ·{" "}
+                  </>
+                ) : null}
+                Last week by now: {Math.round(100 - window.lastWeekUsedPercent)}% left
+              </p>
+            );
+          })}
+      </div>
       {description ? (
         <p className="text-xs text-muted-foreground col-span-full">{description}</p>
       ) : null}

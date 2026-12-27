@@ -14,6 +14,7 @@ import {
   T3_CODE_ORCHESTRATION_INSTRUCTIONS_SOLO,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS_SUBAGENT,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
+import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 
 export const PI_T3_MCP_EXTENSION_FILENAME = "pi-t3-mcp-extension.ts";
 
@@ -120,6 +121,7 @@ const COMPACTION_POINT_STATUS = ${JSON.stringify(PI_T3_COMPACTION_POINT_STATUS)}
 const COMPACTION_POINT_COMMAND = ${JSON.stringify(PI_T3_COMPACTION_POINT_COMMAND)};
 const DEFAULT_COMPACTION_RESERVE_TOKENS = ${PI_DEFAULT_COMPACTION_RESERVE_TOKENS};
 const TOOL_PREVIEW_LENGTH = ${TOOL_PREVIEW_LENGTH};
+const SKILL_MENTION = new RegExp(${JSON.stringify(SKILL_MENTION_PATTERN.source)}, "u");
 const PROTOCOL = "2025-06-18";
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const FILE_CHANGE_TOOLS = new Set(${JSON.stringify(PI_FILE_CHANGE_TOOLS)});
@@ -469,15 +471,18 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // Keep skill chips in the request. Pi expands only one leading /skill:
   // command, so use its own frontmatter loader for every selected chip here.
   pi.on("input", async (event, ctx) => {
-    if (!event.text.includes("$")) return;
+    if (!/\\p{Sc}/u.test(event.text)) return;
     const commands = pi.getCommands().filter((command) => command.source === "skill");
     const nativeSkill = /^\\/skill:([^ ]+)(?: |$)/.exec(event.text)?.[1];
     const seen = new Set<string>(nativeSkill === undefined ? [] : [nativeSkill]);
     const blocks: string[] = [];
-    for (const match of event.text.matchAll(/(^|\\s)\\$([^\\s]+)(?=\\s|$)/g)) {
-      const name = match[2];
+    // Keep prompt order. A literal Pi name wins if punctuation could name a second skill.
+    const findSkill = (name: string) => commands.find((candidate) => candidate.name === "skill:" + name);
+    for (const [token, sigil, raw] of event.text.matchAll(/(?:^|\\s)(\\p{Sc})(\\S+)/gu)) {
+      const literal = sigil === "$" ? findSkill(raw) : undefined;
+      const name = literal ? raw : SKILL_MENTION.exec(token)?.[2];
       if (name === undefined || seen.has(name)) continue;
-      const command = commands.find((candidate) => candidate.name === "skill:" + name);
+      const command = literal ?? findSkill(name);
       if (command === undefined) continue;
       seen.add(name);
       const path = command.sourceInfo.path;

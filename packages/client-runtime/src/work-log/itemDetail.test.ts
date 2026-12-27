@@ -141,6 +141,15 @@ describe("tool text output formatting", () => {
     output: { content: [{ type: "text", text }] },
   });
 
+  it("shows an MCP result's text when its server adds metadata", () => {
+    const output = {
+      content: "2 projects",
+      structuredContent: { projects: ["a", "b"] },
+      _meta: { "io.modelcontextprotocol/serverInfo": { name: "Example", version: "1.0.0" } },
+    };
+    expect(turnItemOutputText({ ...screenshot, output })).toBe("2 projects");
+  });
+
   it("displays Codex dynamic tool text blocks as plain output", () => {
     const item = {
       ...screenshot,

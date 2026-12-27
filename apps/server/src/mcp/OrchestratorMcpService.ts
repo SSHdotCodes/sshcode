@@ -155,7 +155,11 @@ import {
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { isAbsolutePath, normalizeProjectPathForComparison } from "@t3tools/shared/path";
-import { replaceHiddenModel, selectionMayBeHidden } from "@t3tools/shared/listedModels";
+import {
+  isModelHidden,
+  replaceHiddenModel,
+  selectionMayBeHidden,
+} from "@t3tools/shared/listedModels";
 import {
   nativeHarnessModelSelection,
   resolveProjectSettings,
@@ -1324,7 +1328,7 @@ function threadListPage(
   threads: ReadonlyArray<OrchestrationV2ThreadShell>,
   input: OrchestratorMcpThreadListInput,
   nowMs: number,
-  defaultDetails: boolean,
+  includeDetails: boolean,
 ) {
   const statuses = input.statuses === undefined ? null : new Set(input.statuses);
   const titleContains = input.titleContains?.toLocaleLowerCase();
@@ -1339,9 +1343,7 @@ function threadListPage(
   const limit = input.limit ?? DEFAULT_THREAD_LIST_LIMIT;
   const page = filtered.slice(cursor, cursor + limit);
   return {
-    threads: page.map((shell) =>
-      listItemFromShell(shell, nowMs, input.includeDetails ?? defaultDetails),
-    ),
+    threads: page.map((shell) => listItemFromShell(shell, nowMs, includeDetails)),
     nextCursor: cursor + page.length < filtered.length ? cursor + page.length : null,
     total: filtered.length,
   };
@@ -2725,6 +2727,7 @@ const make = Effect.gen(function* () {
           if (
             input.skipProjectEnablementFilter !== true &&
             modelId !== undefined &&
+            !(input.target?.userNamedModel && requestedModelOn(candidate) !== undefined) &&
             !acceptsModel(candidate, modelId)
           )
             return false;
@@ -3022,9 +3025,27 @@ const make = Effect.gen(function* () {
       let planNotice: string | undefined;
       // A recorded retry does no new work.
       if (input.skipProjectEnablementFilter !== true) {
+        const hidden =
+          selectionMayBeHidden(settings, modelSelection) &&
+          !(input.target?.userNamedModel && requestedModel !== undefined) &&
+          isModelHidden(settings, provider, model);
+        const hiddenRefusal = hidden
+          ? rejectTarget(
+              "model_unavailable",
+              `${model} is hidden or switched off for ${instanceId}.`,
+            )
+          : undefined;
+        if (
+          hiddenRefusal &&
+          (requestedInstanceId !== undefined ||
+            !settings.balanceAccounts ||
+            input.target?.userNamedAccount)
+        )
+          return yield* hiddenRefusal;
         const moved = yield* pickDelegatedAccount(accountLoad, {
           provider,
           modelSelection,
+          excludeCurrent: hidden,
           target: input.target,
           routed: input.routed === true,
           providers: input.providers,
@@ -3045,6 +3066,8 @@ const make = Effect.gen(function* () {
           account = undefined;
           deferredFailure = undefined;
           modelSelection = { ...modelSelection, instanceId };
+        } else if (hiddenRefusal) {
+          return yield* hiddenRefusal;
         }
       }
       if (deferredFailure) return yield* deferredFailure;
@@ -4267,13 +4290,16 @@ const make = Effect.gen(function* () {
           interactionMode: limits.interactionMode,
           createdBy: "agent",
           creationSource: "mcp",
-          // Scope the idempotency key by provider session so two callers
-          // reusing the same clientRequestId cannot collide on one task row.
+          // Provider sessions change on restart. The calling chat survives, even for
+          // a schedule that will run in another chat. External clients keep their own scope.
           ...(input.clientRequestId === undefined
             ? {}
             : {
                 commandId: stableCommandId({
-                  scope,
+                  scope:
+                    parent === undefined
+                      ? scope
+                      : { ...scope, requestNamespace: `thread:${parent.thread.id}` },
                   requestKey: input.clientRequestId,
                   operation: "schedule-task",
                 }),
@@ -6454,10 +6480,12 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const { parent } = yield* loadCaller(scope);
         const projectId = yield* resolveProjectTarget(parent, input.projectId);
+        const includeDetails = input.includeDetails ?? scope.thread === undefined;
         const projectThreads = yield* threadManagement
           .listProjectThreads({
             projectId,
             includeSubagents: input.includeSubagents !== false,
+            skipItemCounts: !includeDetails,
           })
           .pipe(
             Effect.mapError((error) =>
@@ -6492,7 +6520,7 @@ const make = Effect.gen(function* () {
             "Unknown project. Omit projectId for this chat's project, or call t3_project_list.",
           );
         const nowMs = yield* Clock.currentTimeMillis;
-        const page = threadListPage(visibleThreads, input, nowMs, scope.thread === undefined);
+        const page = threadListPage(visibleThreads, input, nowMs, includeDetails);
         // Every tool takes the task handle where a thread id goes, and it is the name its lead has.
         const caller = parent?.thread.id;
         const own =
@@ -7140,6 +7168,7 @@ const make = Effect.gen(function* () {
               .getProjectThreadRecords(
                 { projectId: target.thread.projectId, threadId: target.thread.id },
                 ["runs"],
+                { runsFrom: "latest" },
               )
               .pipe(Effect.mapError(threadManagementFailure)),
           )?.id;

@@ -5,6 +5,7 @@ import {
   ContextHandoffId,
   MessageId,
   NodeId,
+  PlanId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -147,6 +148,19 @@ describe("handoff budget", () => {
       output: "Failure near the end: " + "界".repeat(300),
       exitCode: 1,
     });
+    const draft = {
+      ...base,
+      status: "cancelled" as const,
+      type: "assistant_message" as const,
+      messageId: MessageId.make("withdrawn"),
+      streaming: false,
+      text: "",
+    };
+    assert.isNull(handoffMessage(draft));
+    assert.isNull(
+      handoffMessage({ ...draft, type: "proposed_plan", planId: PlanId.make("old"), markdown: "" }),
+    );
+    assert.equal(handoffMessage({ ...draft, status: "interrupted", text: "Kept." })?.text, "Kept.");
     const debug = expandDebugCommand("/debug stale phone");
     const user = historicalMessage({
       ...base,
@@ -553,6 +567,35 @@ describe("handoff budget", () => {
       });
       assert.isAtMost(historyCost(selected.messages, selected.context), budget);
     }
+  });
+
+  it("stops formatting a long trail when the remaining bytes cannot hold even its labels", () => {
+    let reads = 0;
+    const commands = Array.from({ length: 2_000 }, (_, index) => ({
+      ...message(`item:${index}`, "assistant", ""),
+      kind: "command_execution",
+      get text() {
+        reads++;
+        return "Command: pwd\nExit code: 0\n/work";
+      },
+    }));
+    const selected = selectHistory({ messages: commands, coverage: "History", budget: 980 });
+    assert.equal(selected.messages.at(-1)?.itemId, "item:1999");
+    assert.equal(selected.omittedItems + selected.messages.length, commands.length);
+    assert.isAtMost(historyCost(selected.messages, selected.context), 980);
+    assert.isBelow(reads, commands.length);
+
+    // With 44 more bytes, even a one-character item at the very start can still fit.
+    const wider = selectHistory({
+      messages: [{ ...commands[0]!, text: "x" }, ...commands.slice(1)],
+      coverage: "History",
+      budget: 1_024,
+    });
+    assert.deepEqual(
+      wider.messages.map((item) => item.itemId),
+      ["item:0", "item:1999"],
+    );
+    assert.isAtMost(historyCost(wider.messages, wider.context), 1_024);
   });
 
   it("selects a lone item at the exact budget its delivered form costs", () => {

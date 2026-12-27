@@ -302,10 +302,18 @@ export function createThreadFeedProjector() {
     options?: Parameters<typeof buildThreadFeed>[1],
   ): ThreadFeedEntry[] => {
     const update = visibleTurnItemsRevision(rows);
+    const sameQueuedIds =
+      previous?.options?.queuedMessageIds === options?.queuedMessageIds ||
+      ((previous?.options?.queuedMessageIds?.length ?? 0) ===
+        (options?.queuedMessageIds?.length ?? 0) &&
+        (previous?.options?.queuedMessageIds ?? []).every(
+          (id, index) => id === options?.queuedMessageIds?.[index],
+        ));
     const sameSettings =
       previous &&
       previous.options?.attempts === options?.attempts &&
       previous.options?.liveThoughts === options?.liveThoughts &&
+      sameQueuedIds &&
       (previous.options?.anchoredMessages === options?.anchoredMessages ||
         (!previous.options?.anchoredMessages?.length && !options?.anchoredMessages?.length));
     const sameOptions = sameSettings && previous?.options?.nodes === options?.nodes;

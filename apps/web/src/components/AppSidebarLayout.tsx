@@ -278,6 +278,9 @@ export function AppSidebarLayout({ children }: { children: ReactNode }) {
   const [brandWidth, setBrandWidth] = useState(0);
   const sidebarMinimumWidth = discordMode ? 280 : resolveThreadSidebarMinimumWidth(brandWidth);
   const sidebarMaximumWidth = resolveThreadSidebarMaximumWidth(viewportWidth, sidebarMinimumWidth);
+  const sidebarWidthKey = discordMode
+    ? "t3code:discord:sidebar-width:v1"
+    : THREAD_SIDEBAR_WIDTH_STORAGE_KEY;
   // The sidebar passes these down through context, above a chat list that can be hidden:
   // a new object on every navigation would make React search the whole list for readers.
   const sidebarResizable = useMemo<NonNullable<ComponentProps<typeof Sidebar>["resizable"]>>(
@@ -287,18 +290,14 @@ export function AppSidebarLayout({ children }: { children: ReactNode }) {
       shouldAcceptWidth: ({ currentWidth, nextWidth, wrapper }) =>
         nextWidth <= currentWidth ||
         wrapper.clientWidth - nextWidth >= THREAD_MAIN_CONTENT_MIN_WIDTH,
-      storageKey: discordMode
-        ? "t3code:discord:sidebar-width:v1"
-        : THREAD_SIDEBAR_WIDTH_STORAGE_KEY,
+      storageKey: sidebarWidthKey,
       onResize: discordMode ? setDiscordSidebarWidth : setSidebarWidth,
     }),
-    [discordMode, sidebarMaximumWidth, sidebarMinimumWidth],
+    [discordMode, sidebarMaximumWidth, sidebarMinimumWidth, sidebarWidthKey],
   );
   const resetSidebarWidth = () => {
     try {
-      removeLocalStorageItem(
-        discordMode ? "t3code:discord:sidebar-width:v1" : THREAD_SIDEBAR_WIDTH_STORAGE_KEY,
-      );
+      removeLocalStorageItem(sidebarWidthKey);
     } catch (error) {
       console.error("Could not clear persisted thread sidebar width.", error);
     }

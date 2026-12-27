@@ -1,5 +1,7 @@
 "use client";
 
+import type { KeybindingCommand } from "@t3tools/contracts";
+
 /**
  * Typed window-event bus for preview-panel actions. Lets the global
  * keybinding handler in `routes/_chat.tsx` reach `ChatView`'s URL-aware
@@ -9,9 +11,20 @@ export type PreviewAction =
   | "toggle-panel"
   | "refresh"
   | "focus-url"
+  | "find"
   | "zoom-in"
   | "zoom-out"
   | "reset-zoom";
+
+/** What each command asks of the panel that has the keyboard. */
+export const PREVIEW_FOCUS_ACTIONS: Partial<Record<KeybindingCommand, PreviewAction>> = {
+  "preview.refresh": "refresh",
+  "preview.focusUrl": "focus-url",
+  "preview.find": "find",
+  "preview.zoomIn": "zoom-in",
+  "preview.zoomOut": "zoom-out",
+  "preview.resetZoom": "reset-zoom",
+};
 
 const EVENT_NAME = "t3code:preview-action";
 

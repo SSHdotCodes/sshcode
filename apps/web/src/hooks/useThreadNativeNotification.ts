@@ -1,4 +1,5 @@
 import { answeredRequestsAtom } from "../components/chat/answeredRequests";
+import { notifyClosedAnswer } from "../components/chat/closedAnswerNotice";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { derivePendingThreadRequests } from "@t3tools/client-runtime/state/thread-requests";
@@ -166,6 +167,7 @@ export function useThreadNativeNotification() {
             return;
           }
           const current = await fetchRequest();
+          if (current === "resolved") notifyClosedAnswer(current);
           if (
             !current ||
             current === "resolved" ||
@@ -190,7 +192,10 @@ export function useThreadNativeNotification() {
               environmentId,
               input: { threadId, requestId, decision },
             });
-            if (result._tag !== "Success") open();
+            if (result._tag !== "Success") {
+              notifyClosedAnswer(result);
+              open();
+            }
             return;
           }
           if (
@@ -231,7 +236,10 @@ export function useThreadNativeNotification() {
                 answeredRequestsAtom(scopedThreadKey(scopeThreadRef(environmentId, threadId))),
                 (current) => new Set([...current, requestId]),
               );
-            } else open();
+            } else {
+              notifyClosedAnswer(result);
+              open();
+            }
             return;
           }
           open();

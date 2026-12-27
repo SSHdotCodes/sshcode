@@ -1,3 +1,4 @@
+import { EnvironmentId, ScheduledTaskId } from "@t3tools/contracts";
 import type { SearchMiddleware } from "@tanstack/react-router";
 
 import { validateSettingsScopeSearch, type SettingsScopeSearch } from "./settingsScope";
@@ -9,6 +10,17 @@ export function validateSettingsRouteSearch(raw: Record<string, unknown>) {
       ? { ...raw, machine: raw.environmentId }
       : raw,
   );
+}
+
+export function validateScheduledTasksSearch(raw: Record<string, unknown>) {
+  return {
+    ...(typeof raw.environmentId === "string" && raw.environmentId.trim()
+      ? { environmentId: EnvironmentId.make(raw.environmentId) }
+      : {}),
+    ...(typeof raw.taskId === "string" && raw.taskId.trim()
+      ? { taskId: ScheduledTaskId.make(raw.taskId) }
+      : {}),
+  };
 }
 
 const SCOPE_KEYS = [

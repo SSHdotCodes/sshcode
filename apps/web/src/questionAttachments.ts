@@ -45,13 +45,15 @@ export function changeQuestionAttachmentPreparation(key: DraftId, delta: number)
   );
 }
 
-export function clearQuestionAttachmentDraft(key: DraftId): void {
+export function clearQuestionAttachmentDraft(key: DraftId, moved?: ReadonlySet<string>): void {
   const store = useComposerDraftStore.getState();
   const draft = store.getComposerDraft(key);
   if (draft) {
-    releaseDraftAttachments([...draft.images, ...draft.files]);
-    for (const image of draft.images) {
-      if (image.previewUrl.startsWith("blob:")) URL.revokeObjectURL(image.previewUrl);
+    const discarded = [...draft.images, ...draft.files].filter((file) => !moved?.has(file.id));
+    if (discarded.length) releaseDraftAttachments(discarded);
+    for (const file of discarded) {
+      if (file.type === "image" && file.previewUrl.startsWith("blob:"))
+        URL.revokeObjectURL(file.previewUrl);
     }
   }
   store.clearComposerContent(key);

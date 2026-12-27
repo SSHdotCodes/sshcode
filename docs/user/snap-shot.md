@@ -10,8 +10,8 @@ Wayland. X11 sessions are not supported.
 
 ## Turning it on
 
-Open **Settings** > **SnapShots** and turn the feature on. Setup has two steps: allow capture, then
-choose a shortcut. Each step shows only what your desktop needs. **Finish later** turns capture back
+In the desktop app, open **Settings → SnapShots** and turn on capture.
+If setup opens, allow capture and choose a shortcut. Each step shows only what your desktop needs. **Finish later** turns capture back
 off but keeps anything you already installed, so you can resume where you left off.
 
 - **macOS** asks for Screen Recording during setup. It asks for Accessibility only when **Include
@@ -69,14 +69,14 @@ SnapShots work on Wayland sessions. Each desktop provides capture differently, a
 current desktop and shows only what it needs. Preferences carry across desktops, but each desktop's
 helper and shortcut approval are separate.
 
-**GNOME.** Install the bundled **SSHCode SnapShots** extension during setup. It is installed
+**GNOME.** Install the bundled **SnapShots** extension during setup. It is installed
 per-user, offline, and needs no administrator password. Sign out and back in after the first
 install so GNOME discovers it, then enable it from setup or from GNOME's Extensions app. If GNOME
 has disabled all user extensions, turn them on there first. Disable or remove the extension in
 GNOME's Extensions app to revoke access.
 
 **KDE Plasma 6.** Install the bundled capture helper during setup; no sign-out is needed. If the
-shortcut does not fire, check SSHCode under **System Settings** > **Keyboard** > **Shortcuts**. If a
+shortcut does not fire, look for SnapShots under **System Settings → Keyboard → Shortcuts**. If a
 shortcut using Shift and a number does not work on your keyboard layout, use a letter chord instead.
 Remove the helper from **Manage capture** > **Access** > **Advanced**.
 

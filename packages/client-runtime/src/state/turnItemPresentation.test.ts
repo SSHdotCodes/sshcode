@@ -1,5 +1,6 @@
 import {
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+  PlanId,
   RunId,
   ThreadId,
   TurnItemId,
@@ -10,11 +11,12 @@ import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  turnItemIsWithdrawnReply,
   turnItemIsWorkspacePreparation,
   workspacePreparationRetryRunIds,
 } from "./turnItemPresentation.ts";
 
-function command(input: string): OrchestrationV2TurnItem {
+function command(input: string): Extract<OrchestrationV2TurnItem, { type: "command_execution" }> {
   const now = DateTime.makeUnsafe("2026-08-03T00:00:00.000Z");
   return {
     id: TurnItemId.make("item-command"),
@@ -42,12 +44,7 @@ function preparationFailure(
   status: OrchestrationV2TurnItem["status"],
   code: string | null = ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
 ): OrchestrationV2TurnItem {
-  const {
-    input: _input,
-    output: _output,
-    exitCode: _exitCode,
-    ...base
-  } = command("") as Extract<OrchestrationV2TurnItem, { type: "command_execution" }>;
+  const { input: _input, output: _output, exitCode: _exitCode, ...base } = command("");
   return {
     ...base,
     id: TurnItemId.make("item-error"),
@@ -69,6 +66,23 @@ function run(
     ...(workspacePreparation === undefined ? {} : { workspacePreparation }),
   };
 }
+
+it("omits empty replaced plans and thoughts but retains work interrupted by Stop", () => {
+  const base = { ...command(""), status: "cancelled" as const, streaming: false };
+  const plan = {
+    ...base,
+    type: "proposed_plan" as const,
+    planId: PlanId.make("plan"),
+    markdown: "",
+  };
+  const thought = { ...base, type: "reasoning" as const, text: "" };
+  expect(turnItemIsWithdrawnReply(plan)).toBe(true);
+  expect(turnItemIsWithdrawnReply(thought)).toBe(true);
+  expect(turnItemIsWithdrawnReply({ ...plan, status: "interrupted", markdown: "Step 1" })).toBe(
+    false,
+  );
+  expect(turnItemIsWithdrawnReply({ ...thought, text: "Thinking" })).toBe(false);
+});
 
 describe("turnItemIsWorkspacePreparation", () => {
   it("identifies the synthetic workspace preparation command", () => {

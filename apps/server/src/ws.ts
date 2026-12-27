@@ -9,11 +9,9 @@ import {
 import * as EventSink from "./orchestration-v2/EventSink.ts";
 import * as RemoteLinkService from "./orchestration-v2/RemoteLinkService.ts";
 import * as LinkServices from "./link/LinkServices.ts";
-import { decideAutoModelTask } from "./autoModel/AutoModelDecision.ts";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
-import * as AutoModelFeedback from "./autoModel/AutoModelFeedback.ts";
 import * as AutoModel from "./modelRouting/AutoModel.ts";
 import * as AutoModelReport from "./modelRouting/AutoModelReport.ts";
 import * as ModelRoutingHook from "./modelRouting/ModelRoutingHook.ts";
@@ -116,7 +114,6 @@ import {
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   ORCHESTRATION_PROTOCOL_VERSION,
   PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
-  OrchestrationV2DispatchCommandError,
   OrchestrationV2GetShellSnapshotError,
   OrchestrationV2GetThreadProjectionError,
   OrchestrationV2ThreadLaunchError,
@@ -318,7 +315,7 @@ import * as StorageCleanup from "./storageCleanup.ts";
 import { makePrepareTerminalLaunch } from "./terminal/prepareTerminalLaunch.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { terminalFeed } from "./terminal/terminalFeed.ts";
-import { withTerminalOutputWindow } from "./terminal/OutputProtocol.ts";
+import { withOutputWindow } from "./wsOutputWindow.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
 import * as AgentToolPolicy from "./mcp/AgentToolPolicy.ts";
 import * as AgentTokenCost from "./provider/AgentTokenCost.ts";
@@ -2738,7 +2735,6 @@ export const layerWsRpc = (
               ),
           }),
       );
-      const autoModelFeedback = yield* AutoModelFeedback.AutoModelFeedback;
       const modelRouting = yield* Effect.serviceOption(ModelRoutingHook.ModelRoutingHook);
       const autoModel = yield* Effect.serviceOption(AutoModel.AutoModel);
       const autoModelReport = yield* Effect.serviceOption(AutoModelReport.AutoModelReport);
@@ -3452,23 +3448,7 @@ export const layerWsRpc = (
                       : Effect.void,
                   ),
                   Effect.map((result) => ({ sequence: result.sequence })),
-                  Effect.mapError((cause) => {
-                    const message = plainDispatchFailure(
-                      cause,
-                      "SSHCode could not do this. Look at the chat, then try again.",
-                    );
-                    return new OrchestrationV2DispatchCommandError({
-                      commandId: command.commandId,
-                      commandType: command.type,
-                      message,
-                      detail: message,
-                      ...(command.type === "message.dispatch" &&
-                      ThreadMessageIntake.commandWasNotAccepted(cause)
-                        ? { notAccepted: true as const }
-                        : {}),
-                      cause,
-                    });
-                  }),
+                  Effect.mapError((cause) => ThreadMessageIntake.dispatchError(command, cause)),
                 ),
             ),
           ),
@@ -3629,8 +3609,8 @@ export const layerWsRpc = (
               input.countLooseCommits === true &&
               occupants.threadIds.length > 0 &&
               currentSession.scopes.includes(AuthFilesystemReadScope)
-                ? gitWorkflow.countLooseCommits({ cwd: input.worktreePath }).pipe(
-                    Effect.map((looseCommits) => ({ ...occupants, looseCommits })),
+                ? gitWorkflow.worktreeLosses({ cwd: input.worktreePath }).pipe(
+                    Effect.map((losses) => ({ ...occupants, ...losses })),
                     // The chats are the answer; the question then says less.
                     Effect.orElseSucceed(() => occupants),
                   )
@@ -4438,45 +4418,16 @@ export const layerWsRpc = (
         [WS_METHODS.serverReplaceProviderCredential]: (input) => providerCredentials.replace(input),
         [WS_METHODS.serverGetXPostPreview]: (input) => getXPostPreview(input.url),
         [WS_METHODS.serverGetBenchmarkFeed]: () => getBenchmarkFeed,
-        [WS_METHODS.serverRecordAutoModelFeedback]: (input) =>
-          autoModelFeedback.record(currentSession, input),
+        // Older clients can still send these calls. This build never stores their choices
+        // or sends a draft to a decision model.
+        [WS_METHODS.serverRecordAutoModelFeedback]: () => Effect.void,
+        [WS_METHODS.serverDecideAutoModelTask]: () => Effect.succeed(null),
         [WS_METHODS.serverPrepareAutoModel]: () =>
           Option.isSome(autoModel) ? autoModel.value.prepare : Effect.void,
         [WS_METHODS.serverGetAutoModelReport]: ({ since }) =>
           Option.isSome(autoModelReport)
             ? autoModelReport.value.since(since)
             : Effect.succeed(null),
-        [WS_METHODS.serverDecideAutoModelTask]: (input) =>
-          Effect.gen(function* () {
-            // Unreadable settings keep decisions local; the owner's switch off answers nothing.
-            const settings = yield* serverSettings.getSettings.pipe(
-              Effect.orElseSucceed(() => null),
-            );
-            return {
-              settings,
-              answer: yield* decideAutoModelTask(currentSession, input, settings),
-            };
-          }).pipe(
-            (effect) =>
-              Option.isSome(modelRouting)
-                ? effect.pipe(
-                    Effect.provideService(ModelRoutingHook.ModelRoutingHook, modelRouting.value),
-                  )
-                : effect,
-            Effect.flatMap(({ settings, answer }) =>
-              input.personalize && settings?.autoModelEnabled !== false
-                ? autoModelFeedback
-                    .preferences(currentSession)
-                    .pipe(
-                      Effect.map((preferences) =>
-                        preferences.length
-                          ? { ...(answer ?? { quick: null, model: null }), preferences }
-                          : answer,
-                      ),
-                    )
-                : Effect.succeed(answer),
-            ),
-          ),
         [WS_METHODS.toolsAgentMcpServers]: () =>
           AgentMcpServers.AgentMcpServers.use((service) => service.list).pipe(
             Effect.provide(AgentMcpServers.layer),
@@ -5349,7 +5300,7 @@ export const layer = Layer.unwrap(
               ),
             ),
             OwnerSession.withAuthenticatedSession(session, "plaintext"),
-            Effect.provideService(RpcServer.Protocol, withTerminalOutputWindow(protocol)),
+            Effect.provideService(RpcServer.Protocol, withOutputWindow(protocol)),
             Effect.forkScoped,
           );
           // @effect-diagnostics-next-line returnEffectInGen:off

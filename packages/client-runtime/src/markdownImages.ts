@@ -1,4 +1,8 @@
-import { isWindowsAbsolutePath, stripSlashPrefixedWindowsDrive } from "@t3tools/shared/path";
+import {
+  isWindowsAbsolutePath,
+  stripSlashPrefixedWindowsDrive,
+  workspaceRelativeFilePath,
+} from "@t3tools/shared/path";
 
 import {
   normalizeMarkdownLinkDestination,
@@ -16,7 +20,7 @@ export type MarkdownImageSource =
   | {
       readonly _tag: "WorkspaceFile";
       readonly path: string;
-      /** Resolved against the workspace root, so it names a file on that host only. */
+      /** Resolved against the chat's folder, so it names a file on that host only. */
       readonly relative?: true;
     }
   | { readonly _tag: "Blocked" };
@@ -52,6 +56,7 @@ function joinWorkspacePath(workspaceRoot: string, relativePath: string): string 
 export function classifyMarkdownImageSource(
   value: string | null | undefined,
   workspaceRoot?: string | null,
+  threadRoot: string | null | undefined = workspaceRoot,
 ): MarkdownImageSource {
   if (value === null || value === undefined) return { _tag: "Blocked" };
 
@@ -64,7 +69,7 @@ export function classifyMarkdownImageSource(
   // segment is the host's own filesystem root.
   const doubledRoot = /^\/\/([A-Za-z0-9_-]+)\//.exec(source);
   if (doubledRoot !== null && doubledRoot[1] !== "localhost") {
-    return classifyMarkdownImageSource(source.slice(1), workspaceRoot);
+    return classifyMarkdownImageSource(source.slice(1), workspaceRoot, threadRoot);
   }
   if (DIRECT_IMAGE_SOURCE_PATTERN.test(source)) {
     return { _tag: "Direct", uri: source };
@@ -90,5 +95,9 @@ export function classifyMarkdownImageSource(
   }
   if (!workspaceRoot) return { _tag: "Blocked" };
 
-  return { _tag: "WorkspaceFile", path: joinWorkspacePath(workspaceRoot, path), relative: true };
+  return {
+    _tag: "WorkspaceFile",
+    path: joinWorkspacePath(workspaceRoot, path),
+    ...(workspaceRelativeFilePath(workspaceRoot, threadRoot) === null ? {} : { relative: true }),
+  };
 }

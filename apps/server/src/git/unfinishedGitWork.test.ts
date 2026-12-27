@@ -63,6 +63,10 @@ it.effect.each(["files", "reftable"])(
           assert.isUndefined(yield* unfinishedGitWork(other));
           assert.equal(yield* git(cwd, name, "--abort"), 0, name);
         }
+      yield* git(repo, "format-patch", "-1", "side", "--output", `${root}/side.patch`);
+      assert.notEqual(yield* git(repo, "am", "--3way", `${root}/side.patch`), 0);
+      assert.equal(yield* unfinishedGitWork(repo), "patch");
+      assert.equal(yield* git(repo, "am", "--abort"), 0);
       yield* git(repo, "bisect", "start");
       assert.equal(yield* unfinishedGitWork(`${repo}`), "bisect");
       yield* git(repo, "bisect", "reset");

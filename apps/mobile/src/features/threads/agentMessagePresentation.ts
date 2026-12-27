@@ -56,14 +56,9 @@ export function resolveAnsweredQuestionPresentation(props: {
       ? blocks.length
       : Object.keys(props.answer.questionTextById ?? props.answer.answers).length;
   const label = questionCount > 1 ? `Answered ${questionCount} questions` : "Answered question";
-  const preview =
-    props.answer !== undefined && hasQuestionAnswer(props.answer)
-      ? getQuestionAnswerPreview(props.answer)
-      : blocks
-          .map((block) => block.split("\n").slice(1).join(" ").trim())
-          .filter(Boolean)
-          .join(" · ")
-          .replace(/\s+/g, " ");
+  const preview = getQuestionAnswerPreview(
+    props.answer !== undefined && hasQuestionAnswer(props.answer) ? props.answer : props.text,
+  );
   return {
     label,
     preview,

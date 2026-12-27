@@ -839,6 +839,7 @@ describe("AcpRegistryAdapterV2", () => {
       readonly args?: ReadonlyArray<string>;
       readonly interactionMode?: "default" | "plan";
       readonly environment?: ProviderInstanceEnvironment;
+      readonly model?: string;
     } = {},
   ) {
     const script = yield* (yield* Path.Path).fromFileUrl(
@@ -866,17 +867,18 @@ describe("AcpRegistryAdapterV2", () => {
         }),
       ),
     );
-    return yield* openScriptedSession(adapter, fixture, options.interactionMode);
+    return yield* openScriptedSession(adapter, fixture, options.interactionMode, options.model);
   });
 
   const openScriptedSession = Effect.fnUntraced(function* (
     adapter: ProviderAdapter.ProviderAdapterV2["Service"],
     fixture: string,
     interactionMode?: "default" | "plan",
+    model = "default",
   ) {
     const { instanceId } = adapter;
     const threadId = ThreadId.make(fixture);
-    const modelSelection = { instanceId, model: "default" };
+    const modelSelection = { instanceId, model };
     const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
       runtimeMode: "full-access",
       interactionMode: interactionMode ?? "default",
@@ -889,7 +891,7 @@ describe("AcpRegistryAdapterV2", () => {
       runtimePolicy,
     });
     const providerThread = yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy });
-    const turn = { threadId, providerThread, instanceId, runtimePolicy };
+    const turn = { threadId, providerThread, instanceId, runtimePolicy, modelSelection };
     yield* runtime.startTurn(makeTurnInput({ ...turn, now: yield* DateTime.now }));
     const story: Array<string> = [];
     const usage: {
@@ -1078,7 +1080,7 @@ describe("AcpRegistryAdapterV2", () => {
         "completed Read a.txt: hello",
         "completed exit 3: (no output)",
         "completed Searched *.txt: *.txt\na.txt",
-        "completed b.txt: --- /dev/null\n+++ b.txt\n@@ -0,0 +1,1 @@\n+one\n",
+        'completed b.txt: diff --git "a/b.txt" "b/b.txt"\nnew file mode 100644\n--- /dev/null\n+++ b.txt\n@@ -0,0 +1,1 @@\n+one\n',
         "failed b.txt: Validation failed for tool edit",
         "To-do: Look completed, Write running",
         "completed Checked on background work: No tasks.",
@@ -1567,6 +1569,15 @@ describe("AcpRegistryAdapterV2", () => {
         yield* agent.startNext();
         assert.include(yield* agent.finishTurn, "dynamic_tool failed");
       }).pipe(Effect.provide(scriptedAgentLayer), Effect.scoped),
+  );
+
+  it.effect("Copilot answers with the chosen model, also when it already reports that one", () =>
+    Effect.gen(function* () {
+      const agent = yield* startScriptedAgent("github-copilot-cli", "copilot_startup_model", {
+        model: "claude-sonnet-5.5",
+      });
+      assert.deepEqual(yield* agent.finishTurn, ["says This is claude-sonnet-5.5."]);
+    }).pipe(Effect.provide(scriptedAgentLayer), Effect.scoped),
   );
 
   it.effect("shows the plan MiniMax Code asks about before it is approved", () =>
@@ -2567,6 +2578,42 @@ describe("AcpRegistryAdapterV2", () => {
       outbound("session/set_model", { sessionId: "agent-session", modelId }),
       answer("session/set_model", {}),
     ];
+
+    it.effect("keeps a new model's own high default after a high override on another model", () => {
+      const options = (model: string, currentValue: string) => [
+        modelOption("model", model),
+        {
+          id: "effort",
+          name: "Effort",
+          category: "thought_level",
+          type: "select",
+          currentValue,
+          options: (model === "default"
+            ? ["low", "medium", "high"]
+            : ["medium", "high", "max"]
+          ).map((value) => ({ value, name: value })),
+        },
+      ];
+      const set = (configId: string, value: string, model: string, effort: string) => [
+        outbound("session/set_config_option", { sessionId: "agent-session", configId, value }),
+        answer("session/set_config_option", { configOptions: options(model, effort) }),
+      ];
+      return openWithStoredPicks({
+        setup: { configOptions: options("default", "medium") },
+        turnModels: ["default", "auto", "auto", "auto"],
+        turnEfforts: ["high", "", "max"],
+        pickFrames: [
+          ...set("effort", "high", "default", "high"),
+          ...prompt(),
+          ...set("model", "auto", "auto", "high"),
+          ...prompt(),
+          ...set("effort", "max", "auto", "max"),
+          ...prompt(),
+          ...set("effort", "high", "auto", "high"),
+          ...prompt(),
+        ],
+      }).pipe(Effect.provide(layerTest), Effect.scoped);
+    });
 
     it.effect.each(["same model", "another model", "agent changed its level"])(
       "returns to default after a high-effort turn (%s)",

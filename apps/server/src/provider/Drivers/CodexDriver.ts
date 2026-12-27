@@ -403,30 +403,35 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv, Path.Pat
       const probeSkills = yield* makeCodexSkillsProbe().pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       );
-      const snapshotForCwd = (cwd: string) =>
-        !effectiveConfig.enabled
-          ? snapshot.getSnapshot
-          : Effect.all([
-              snapshot.getSnapshot,
-              probeSkills({
-                binaryPath: effectiveConfig.binaryPath,
-                homePath: effectiveConfig.homePath,
-                launchArgs: launchArgsFor(effectiveConfig.launchArgs, processEnv),
-                cwd,
-                environment: processEnv,
-              }).pipe(Effect.timeout("20 seconds")),
-            ]).pipe(
-              Effect.map(([machineSnapshot, skills]) => ({ ...machineSnapshot, skills })),
-              Effect.mapError(
-                (cause) =>
-                  new ProviderDriverError({
-                    driver: DRIVER_KIND,
-                    instanceId,
-                    detail: "The Codex skills of this project could not be read. Try again.",
-                    cause,
-                  }),
-              ),
-            );
+      const snapshotForCwd = Effect.fnUntraced(function* (cwd: string) {
+        const machineSnapshot = yield* snapshot.getSnapshot;
+        // A pending health check also reports installed: false. Let that first scan run.
+        if (
+          !effectiveConfig.enabled ||
+          (!machineSnapshot.installed && machineSnapshot.status === "error")
+        ) {
+          return machineSnapshot;
+        }
+        const skills = yield* probeSkills({
+          binaryPath: effectiveConfig.binaryPath,
+          homePath: effectiveConfig.homePath,
+          launchArgs: launchArgsFor(effectiveConfig.launchArgs, processEnv),
+          cwd,
+          environment: processEnv,
+        }).pipe(
+          Effect.timeout("20 seconds"),
+          Effect.mapError(
+            (cause) =>
+              new ProviderDriverError({
+                driver: DRIVER_KIND,
+                instanceId,
+                detail: "The Codex skills of this project could not be read. Try again.",
+                cause,
+              }),
+          ),
+        );
+        return { ...machineSnapshot, skills };
+      });
 
       // Redemption spends something on the user's account. It serialises on
       // the account (instances sharing a Codex home share the credit), keeps

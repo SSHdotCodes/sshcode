@@ -19,7 +19,7 @@ import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import * as DesktopUpdates from "./DesktopUpdates.ts";
-import { createReleaseDmgUpdater } from "./ReleaseDmgUpdater.ts";
+import { createReleaseDmgUpdater, ReleaseUpdateError } from "./ReleaseDmgUpdater.ts";
 import { flushCallbacks, makeHarness } from "./updatesTestHarness.ts";
 
 describe("DesktopUpdates", () => {
@@ -1098,6 +1098,72 @@ describe("DesktopUpdates", () => {
           assert.equal(state.channel, "nightly");
           assert.equal(state.status, "available");
           assert.equal(state.availableVersion, "1.2.4");
+        }),
+      ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+    },
+  );
+
+  it.effect(
+    "returns to available so the update can be downloaded again when the staged bundle is gone",
+    () => {
+      let emitAvailable: (() => void) | null = null;
+      let emitDownloaded: (() => void) | null = null;
+      let missing = true;
+      let downloads = 0;
+      const fakeReleaseUpdater: ReturnType<typeof createReleaseDmgUpdater> = {
+        checkForUpdates: async () => {
+          emitAvailable?.();
+        },
+        downloadUpdate: async () => {
+          downloads += 1;
+          missing = false;
+          emitDownloaded?.();
+        },
+        quitAndInstall: () => {
+          if (missing) {
+            throw new ReleaseUpdateError(
+              "The downloaded update is no longer on disk. Download it again.",
+              { redownload: true },
+            );
+          }
+        },
+        on: (event, listener) => {
+          if (event === "update-available") {
+            emitAvailable = () => listener({ version: "1.2.4" });
+          }
+          if (event === "update-downloaded") {
+            emitDownloaded = () => listener({ version: "1.2.4" });
+          }
+          return () => true;
+        },
+      };
+      const harness = makeHarness({
+        updaterLayer: Layer.succeed(
+          ElectronUpdater.ElectronUpdater,
+          ElectronReleaseUpdater.makeWith(fakeReleaseUpdater),
+        ),
+      });
+
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const updates = yield* DesktopUpdates.DesktopUpdates;
+          yield* updates.configure;
+          yield* updates.check("manual");
+          yield* updates.download;
+          assert.equal((yield* updates.getState).status, "downloaded");
+
+          missing = true;
+          const failed = yield* updates.install;
+          assert.isTrue(failed.accepted);
+          assert.isFalse(failed.completed);
+          assert.equal(failed.state.status, "available");
+          assert.equal(failed.state.downloadedVersion, null);
+          assert.equal(failed.state.availableVersion, "1.2.4");
+
+          const redownloaded = yield* updates.download;
+          assert.isTrue(redownloaded.completed);
+          assert.equal(downloads, 2);
+          assert.equal(redownloaded.state.status, "downloaded");
         }),
       ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
     },

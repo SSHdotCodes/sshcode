@@ -25,11 +25,15 @@ const readSetupChat = Schema.decodeUnknownSync(
 
 // Mount once in the app shell. Records the latest main app URL so Back can
 // return there no matter how many utility pages were visited since. The
-// welcome wizard can also open from a chat that needs an agent.
+// welcome wizard can also open from a chat that needs an agent. The year story
+// closes to the page it was opened from, often Settings, so it is no place to
+// leave Settings for.
 export function MainAppLocationTracker() {
   const href = useLocation({
     select: (location) =>
-      location.pathname === "/welcome" || isSidebarUtilityPage(location.pathname)
+      location.pathname === "/welcome" ||
+      location.pathname === "/wrapped" ||
+      isSidebarUtilityPage(location.pathname)
         ? null
         : location.href,
   });

@@ -367,7 +367,9 @@ export const layer = HttpApiBuilder.group(
               args.params.threadId,
               args.query.cursor,
               args.query.throughEntryId,
-              args.query.view === "conversation",
+              args.query.view === "conversation" && args.query.includeActivityOnMiss === "1"
+                ? "if-target"
+                : args.query.view === "conversation",
             )
             .pipe(
               Effect.map((page) =>

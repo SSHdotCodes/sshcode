@@ -60,6 +60,8 @@ export type RightPanelSurface =
       /** Workspace-relative, or absolute for a host file outside the workspace. */
       relativePath: string;
       revealLine: number | null;
+      /** The heading a link to a Markdown file named. */
+      revealHeading?: string;
       revealRequestId: number;
       /** Present when the file lives in the thread's attachment store rather
           than at a workspace or host path. */
@@ -156,7 +158,8 @@ interface RightPanelStoreState {
   openDevice: (ref: ScopedThreadRef, target: DeviceTabTarget, automatic?: boolean) => void;
   renameDevice: (ref: ScopedThreadRef, surfaceId: string, title: string) => void;
   openBrowser: (ref: ScopedThreadRef, tabId: string | null) => void;
-  openFile: (ref: ScopedThreadRef, relativePath: string, line?: number) => void;
+  /** Opens a file, at a line or at a heading of a Markdown file. */
+  openFile: (ref: ScopedThreadRef, relativePath: string, place?: number | string) => void;
   openAttachment: (ref: ScopedThreadRef, attachment: ChatFileAttachment) => void;
   openPullRequest: (
     ref: ScopedThreadRef,
@@ -241,13 +244,14 @@ const browserSurface = (tabId: string | null): RightPanelSurface =>
 
 const fileSurface = (
   relativePath: string,
-  revealLine: number | null,
+  place: number | string | null,
   revealRequestId: number,
 ): RightPanelSurface => ({
   id: `file:${relativePath}`,
   kind: "file",
   relativePath,
-  revealLine,
+  revealLine: typeof place === "number" ? place : null,
+  ...(typeof place === "string" ? { revealHeading: place } : {}),
   revealRequestId,
 });
 
@@ -768,7 +772,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
               : next;
           }),
         ),
-      openFile: (ref, requestedPath, line) =>
+      openFile: (ref, requestedPath, requestedPlace) =>
         set((state) =>
           userAction(state, scopedThreadKey(ref), (current) => {
             if (requestedPath === ".") {
@@ -786,14 +790,17 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
               (surface): surface is Extract<RightPanelSurface, { kind: "file" }> =>
                 surface.id === surfaceId && surface.kind === "file",
             );
-            const revealLine = normalizeRevealLine(line);
+            const place =
+              typeof requestedPlace === "string"
+                ? requestedPlace
+                : normalizeRevealLine(requestedPlace);
             // The reader's place survives closing a tab. A new link must have a fresh
             // request even when the tab that counted the previous requests is gone.
             const previous = Math.max(
               existing?.revealRequestId ?? 0,
-              revealLine === null ? 0 : state.getUserActionRevision(ref),
+              place === null ? 0 : state.getUserActionRevision(ref),
             );
-            const surface = fileSurface(relativePath, revealLine, previous + 1);
+            const surface = fileSurface(relativePath, place, previous + 1);
             return {
               ...current,
               isOpen: true,

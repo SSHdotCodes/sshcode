@@ -34,7 +34,10 @@ vi.mock("../hooks/useSettings", () => ({
   useClientSettings: (select: (settings: typeof DEFAULT_CLIENT_SETTINGS) => unknown) =>
     select(DEFAULT_CLIENT_SETTINGS),
 }));
-vi.mock("../editorPreferences", () => ({ useOpenInPreferredEditor: () => state.otherCommand }));
+vi.mock("../editorPreferences", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../editorPreferences")>()),
+  useOpenInPreferredEditor: () => state.otherCommand,
+}));
 vi.mock("../localApi", () => ({ readLocalApi: () => null }));
 vi.mock("../state/server", () => ({
   serverEnvironment: { configValueAtom: () => "config" },

@@ -1,8 +1,11 @@
 import { usePrivacyLabel, usePrivateComputers } from "../../hooks/usePrivacyMode";
+import { findAcpApprovalModes } from "@t3tools/shared/acpComposer";
 import { useNowMinuteMs } from "../../hooks/useNowMinute";
 import { accountPinAfterPick } from "@t3tools/client-runtime/account-routes";
 import { autoModelAvailable } from "@t3tools/client-runtime/auto-model";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { pendingThreadSearchJumpAtom } from "@t3tools/client-runtime/state/thread-search";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
 import {
   openPauseQuestion,
   scheduledMessageUnavailableReason,
@@ -54,6 +57,7 @@ import {
   SCHEDULED_TASK_WEEKDAY_LABELS as WEEKDAY_LABELS,
   SCHEDULED_TASK_WORKSPACE_LABELS,
   scheduledTaskFormProblem,
+  scheduledTaskScheduleProblem,
   scheduledTaskHasWebhookSecret,
 } from "@t3tools/client-runtime/scheduled-task-form";
 import { DEFAULT_WEBHOOK_PROMPT } from "@t3tools/client-runtime/scheduled-task-webhook";
@@ -99,11 +103,16 @@ import { WorktreeBaseBranchPicker } from "../WorktreeBaseBranchPicker";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import { readEnvironmentScope } from "~/state/session";
+import { settingsProjectLabels } from "./settingsScopeAxis";
 import { useSettingsScope } from "./SettingsScopeContext";
 import {
   createNewTaskDraft,
+  duplicateTaskDraft,
+  comparableTaskDraft,
   onceLabel,
   pastLabel,
+  runHistoryLabel,
+  scheduledRunJump,
   nextRunLabel,
   scheduleLabel,
   matchesScheduledTaskScope,
@@ -123,6 +132,7 @@ import { ListState } from "../ui/list-state";
 import { Menu, MenuTrigger, MenuPopup, MenuItem, MenuSeparator } from "../ui/menu";
 import { ToggleGroup, Toggle } from "../ui/toggle-group";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
+import { runtimeModeConfig, runtimeModeOptions } from "../chat/runtimeModeConfig";
 import { Badge } from "../ui/badge";
 import { Button, InlineButton } from "../ui/button";
 import {
@@ -161,7 +171,7 @@ function Field({
   children: ReactNode;
 }) {
   return (
-    <div className="space-y-1.5">
+    <div className="min-w-0 space-y-1.5">
       <Label className="flex items-baseline justify-between" htmlFor={htmlFor}>
         <span>{label}</span>
         {hint ? <span className="font-normal text-2xs text-muted-foreground">{hint}</span> : null}
@@ -199,10 +209,18 @@ export function ScheduledTasksSettings(target: {
   const [editor, setEditor] = useState<{
     environmentId: EnvironmentId;
     task: ScheduledTask | null;
+    duplicate?: DraftState;
   } | null>(null);
-  const openForEdit = useCallback((environmentId: EnvironmentId, task: ScheduledTask) => {
-    setEditor({ environmentId, task });
-  }, []);
+  const openForEdit = useCallback(
+    (environmentId: EnvironmentId, task: ScheduledTask, action?: "duplicate") => {
+      setEditor(
+        action === "duplicate"
+          ? { environmentId, task: null, duplicate: duplicateTaskDraft(task) }
+          : { environmentId, task },
+      );
+    },
+    [],
+  );
   const defaultEnvironment = environment ?? connectedEnvironments[0];
   const canCreate = useAtomValue(
     serverEnvironment.upsertScheduledTask.permissionAtom(defaultEnvironment?.environmentId ?? null),
@@ -273,6 +291,7 @@ export function ScheduledTasksSettings(target: {
           key={`${editor.environmentId}:${editor.task?.id ?? "new"}`}
           initialEnvironmentId={editor.environmentId}
           task={editor.task}
+          duplicate={editor.duplicate}
           onClose={() => setEditor(null)}
         />
       ) : null}
@@ -289,7 +308,11 @@ function ScheduledTaskEnvironmentSection({
   readonly environment: EnvironmentPresentation;
   readonly showEnvironmentHeading: boolean;
   readonly taskId?: ScheduledTaskId | undefined;
-  readonly onEdit: (environmentId: EnvironmentId, task: ScheduledTask) => void;
+  readonly onEdit: (
+    environmentId: EnvironmentId,
+    task: ScheduledTask,
+    action?: "duplicate",
+  ) => void;
 }) {
   const { scope } = useSettingsScope();
   const name = usePrivacyLabel()("Computer", environment.environmentId, environment.label);
@@ -371,7 +394,7 @@ function ScheduledTaskEnvironmentSection({
                   key={task.id}
                   environmentId={environment.environmentId}
                   task={task}
-                  onEdit={() => onEdit(environment.environmentId, task)}
+                  onEdit={(action) => onEdit(environment.environmentId, task, action)}
                 />
               ))}
               {finished.length > 0 ? (
@@ -396,7 +419,7 @@ function ScheduledTaskEnvironmentSection({
                       environmentId={environment.environmentId}
                       task={task}
                       finished
-                      onEdit={() => onEdit(environment.environmentId, task)}
+                      onEdit={(action) => onEdit(environment.environmentId, task, action)}
                     />
                   ))
                 : null}
@@ -418,7 +441,7 @@ export function ScheduledTaskRow({
   readonly task: ScheduledTask;
   /** A one-time task that is over: there is nothing left to switch on or off. */
   readonly finished?: boolean;
-  readonly onEdit: () => void;
+  readonly onEdit: (action?: "duplicate") => void;
 }) {
   const nowMs = useNowMinuteMs();
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
@@ -522,9 +545,13 @@ export function ScheduledTaskRow({
               <MoreHorizontalIcon className="size-4" />
             </MenuTrigger>
             <MenuPopup align="end">
-              <MenuItem disabled={!canOperate} onClick={onEdit}>
+              <MenuItem disabled={!canOperate} onClick={() => onEdit()}>
                 <PencilIcon />
                 Edit
+              </MenuItem>
+              <MenuItem disabled={!canOperate} onClick={() => onEdit("duplicate")}>
+                <CopyIcon />
+                Duplicate
               </MenuItem>
               {runAction === null ? (
                 <MenuItem disabled={!canOperate} onClick={() => setDeliveriesOpen(true)}>
@@ -588,7 +615,7 @@ export function ScheduledTaskRow({
               ? ` · In ${targetChatName ? `${targetChatName}${targetChat?.archivedAt != null ? " (archived)" : ""}` : "existing chat"}`
               : ""}
             {task.lastRunStatus === "succeeded" && task.lastRunAt
-              ? ` · Last ran ${pastLabel(task.lastRunAt, nowMs)}`
+              ? ` · Last sent ${pastLabel(task.lastRunAt, nowMs)}`
               : ""}
           </span>
         )}
@@ -627,6 +654,7 @@ function ScheduledTaskHistoryDialog({
   readonly onClose: () => void;
 }) {
   const nowMs = useNowMinuteMs();
+  const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
   const [before, setBefore] = useState<CommandId | undefined>();
   const history = useEnvironmentQuery(
     serverEnvironment.scheduledTaskRuns({ environmentId, input: { id: task.id, before } }),
@@ -642,7 +670,7 @@ function ScheduledTaskHistoryDialog({
         <DialogHeader>
           <DialogTitle>Run history · {task.title}</DialogTitle>
           <DialogDescription>
-            Dispatches and agent outcomes for recent occurrences.
+            When each message went out and how the agent finished.
           </DialogDescription>
         </DialogHeader>
         <DialogPanel>
@@ -654,7 +682,7 @@ function ScheduledTaskHistoryDialog({
             <ListState
               size="compact"
               title="No runs yet"
-              description="Dispatches will appear here once this task runs."
+              description="The first run will appear here."
             />
           ) : null}
           {history.data && history.data.runs.length > 0 ? (
@@ -666,7 +694,7 @@ function ScheduledTaskHistoryDialog({
                 >
                   <div>
                     <p className="font-medium text-foreground">
-                      {pastLabel(run.scheduledAt, nowMs)} · {run.trigger}
+                      {runHistoryLabel(run, timestampFormat, nowMs)}
                     </p>
                     <p className="text-xs text-muted-foreground">{scheduledTaskRunResult(run)}</p>
                     {run.error ? <p className="text-xs text-destructive">{run.error}</p> : null}
@@ -679,6 +707,14 @@ function ScheduledTaskHistoryDialog({
                         <Link
                           to="/$environmentId/$threadId"
                           params={{ environmentId, threadId: run.threadId }}
+                          onClick={(event) => {
+                            if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
+                              return;
+                            appAtomRegistry.set(
+                              pendingThreadSearchJumpAtom,
+                              scheduledRunJump(environmentId, run),
+                            );
+                          }}
                         />
                       }
                     >
@@ -976,12 +1012,30 @@ function ScheduleDays({
   );
 }
 
+/** Recurring times follow the selected computer. A one-time message is entered in this device's time. */
+function SchedulePreview({ draft, computer }: { draft: DraftState; computer: string }) {
+  const format = usePrimarySettings((settings) => settings.timestampFormat);
+  if (draft.scheduleMode === "webhook") return "On webhook";
+  const schedule = scheduleFromDraft(draft);
+  if (schedule === null || schedule.type === "webhook") return "Choose a valid schedule.";
+  if (schedule.type === "interval") {
+    const problem = scheduledTaskScheduleProblem({ type: "interval", schedule, hasSecret: false });
+    if (problem) return problem.message;
+  }
+  const label = scheduleLabel(schedule, format);
+  if (schedule.type === "once") return label + " here";
+  if (schedule.type === "interval" && !schedule.weekdays?.length && !schedule.hours) return label;
+  return label + " · Local time on " + computer;
+}
+
 function ScheduledTaskEditorDialog({
   initialEnvironmentId,
   task,
+  duplicate,
   onClose,
 }: {
   readonly initialEnvironmentId: EnvironmentId;
+  readonly duplicate: DraftState | undefined;
   readonly task: ScheduledTask | null;
   readonly onClose: () => void;
 }) {
@@ -1006,6 +1060,7 @@ function ScheduledTaskEditorDialog({
       ),
     [allProjects, environmentId, scope],
   );
+  const projectLabels = settingsProjectLabels(projects, connectedEnvironments, privateLabel);
   const settings = useEnvironmentSettings(environmentId);
   const providers =
     useAtomValue(serverEnvironment.providersValueAtom(environmentId)) ?? EMPTY_SERVER_PROVIDERS;
@@ -1015,9 +1070,16 @@ function ScheduledTaskEditorDialog({
   const upsertTask = useAtomCommand(serverEnvironment.upsertScheduledTask, {
     label: "scheduled task upsert",
   });
+  const blankTask = task === null && !duplicate;
   const [draft, setDraft] = useState<DraftState>(() =>
-    task ? taskToDraft(task) : createNewTaskDraft(projects[0]?.id ?? ""),
+    task ? taskToDraft(task) : (duplicate ?? createNewTaskDraft(projects[0]?.id ?? "")),
   );
+  // Only words the user wrote should follow them to a timed task or a reopened draft.
+  const [suggestWebhookPrompt, setSuggestWebhookPrompt] = useState(false);
+  const prompt =
+    suggestWebhookPrompt && draft.scheduleMode === "webhook" && !draft.prompt.trim()
+      ? DEFAULT_WEBHOOK_PROMPT
+      : draft.prompt;
   const [enabledChoice, setEnabledChoice] = useState<boolean | null>(null);
   const [saving, setSaving] = useState(false);
   const submissionPending = useRef(false);
@@ -1146,6 +1208,23 @@ function ScheduledTaskEditorDialog({
     autoModelAvailable(environment?.serverConfig) &&
     (draft.threadId === "" || draft.prepareWorkspace);
   const onAuto = autoOffered && draft.autoModel;
+  const activeEntry = instanceEntries.find((entry) => entry.instanceId === activeInstanceId);
+  const supportedModes = activeEntry?.snapshot.supportedRuntimeModes;
+  const approvalModes = findAcpApprovalModes(
+    activeEntry?.models.find((model) => model.slug === activeModel)?.capabilities
+      ?.optionDescriptors ?? [],
+  );
+  const offeredPermissionModes = runtimeModeOptions.filter(
+    (mode) =>
+      (!supportedModes?.length || supportedModes.includes(mode)) &&
+      (!approvalModes || approvalModes.approvals[mode] !== undefined),
+  );
+  const permissionModes =
+    offeredPermissionModes.length > 0 ? offeredPermissionModes : runtimeModeOptions;
+  const effectiveRuntimeMode = permissionModes.includes(draft.runtimeMode)
+    ? draft.runtimeMode
+    : (permissionModes[0] ?? draft.runtimeMode);
+  const PermissionIcon = runtimeModeConfig[effectiveRuntimeMode].icon;
   const reportFailure = (title: string, error: unknown) => {
     toastManager.add(
       stackedThreadToast({
@@ -1191,7 +1270,7 @@ function ScheduledTaskEditorDialog({
     }
     const problem = scheduledTaskFormProblem({
       name: draft.title,
-      prompt: draft.prompt,
+      prompt,
       project: projects.some((project) => project.id === selectedProjectId),
       model: modelSelection !== null,
       type: draft.scheduleMode === "fixed" ? "fixed_time" : draft.scheduleMode,
@@ -1224,7 +1303,7 @@ function ScheduledTaskEditorDialog({
           }
         : {}),
       title: draft.title.trim(),
-      prompt: draft.prompt.trim(),
+      prompt: prompt.trim(),
       enabled,
       schedule: omitUnsupportedScheduleClears(schedule, environment?.serverConfig),
       projectId: selectedProjectId as ProjectId,
@@ -1233,7 +1312,7 @@ function ScheduledTaskEditorDialog({
       modelSelection,
       accountPinned,
       autoModel: onAuto,
-      runtimeMode: draft.runtimeMode,
+      runtimeMode: sendsToExistingChat ? draft.runtimeMode : effectiveRuntimeMode,
       interactionMode: draft.interactionMode,
       creationSource: "web",
     };
@@ -1254,76 +1333,52 @@ function ScheduledTaskEditorDialog({
       }
       return;
     }
-    if (task === null) keepUnfinishedTask(null);
+    if (blankTask) keepUnfinishedTask(null);
     onClose();
   };
 
   return (
     <Dialog
       open
-      onOpenChange={(open) => {
-        if (open || saving) return;
-        if (task === null) keepUnfinishedTask(draft);
+      onOpenChange={async (open) => {
+        if (open || submissionPending.current) return;
+        if (
+          !blankTask &&
+          !Equal.equals(comparableTaskDraft(base), comparableTaskDraft({ ...draft, enabled }))
+        ) {
+          const message = "Discard changes to this scheduled task?";
+          const discard =
+            (await requestConfirmDialog(message, { variant: "destructive" })) ??
+            window.confirm(message);
+          if (!discard) return;
+        }
+        if (blankTask) keepUnfinishedTask(draft);
         onClose();
       }}
     >
       <DialogPopup className="max-w-xl">
         <DialogHeader>
-          <DialogTitle>{draft.editingId ? "Edit task" : "New task"}</DialogTitle>
+          <DialogTitle>
+            {draft.editingId ? "Edit task" : duplicate ? "Duplicate task" : "New task"}
+          </DialogTitle>
           <DialogDescription>
-            Run a prompt once, on an interval, at a fixed time, or when a webhook is called.
+            <span className="line-clamp-2">
+              {enabled ? null : "Paused · "}
+              <SchedulePreview
+                draft={draft}
+                computer={
+                  environment
+                    ? privateLabel("Computer", environmentId, environment.label)
+                    : "the selected computer"
+                }
+              />
+            </span>
           </DialogDescription>
         </DialogHeader>
 
         <DialogPanel>
-          <fieldset disabled={saving} className="space-y-5">
+          <fieldset disabled={saving} className="min-w-0 space-y-3">
             {!connected ? <p className="text-sm text-destructive">{SCHEDULED_TASK_AWAY}</p> : null}
-            <Field label="Runs on" htmlFor="scheduled-task-environment">
-              <Select
-                value={environmentId}
-                disabled={task !== null || saving}
-                onValueChange={(id) => {
-                  const next = connectedEnvironments.find((entry) => entry.environmentId === id);
-                  if (!next) return;
-                  setEnvironmentId(next.environmentId);
-                  setDraft((current) => ({
-                    ...current,
-                    projectId: "",
-                    modelKey: "",
-                    accountPinned: false,
-                    baseModelSelection: null,
-                    baseRef: "main",
-                    startFromOrigin: true,
-                    existingWorktreePath: "",
-                  }));
-                }}
-              >
-                <SelectTrigger id="scheduled-task-environment" size="sm">
-                  <SelectValue>
-                    <span className="flex items-center gap-2">
-                      <EnvironmentMachineIcon
-                        kind={resolveEnvironmentMachineKind(environment?.serverConfig ?? null)}
-                        className="size-4"
-                      />
-                      {environment
-                        ? privateLabel("Computer", environment.environmentId, environment.label)
-                        : "Unavailable computer"}
-                    </span>
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectPopup>
-                  {connectedEnvironments.map((entry) => (
-                    <SelectItem key={entry.environmentId} value={entry.environmentId}>
-                      <EnvironmentMachineIcon
-                        kind={resolveEnvironmentMachineKind(entry.serverConfig)}
-                        className="size-4"
-                      />
-                      {entry.label}
-                    </SelectItem>
-                  ))}
-                </SelectPopup>
-              </Select>
-            </Field>
             {tasksQuery.error ? (
               <p className="text-sm text-destructive" role="status">
                 {tasksQuery.error}
@@ -1334,19 +1389,79 @@ function ScheduledTaskEditorDialog({
                 {SCHEDULED_TASK_GONE}
               </p>
             ) : null}
-            <Field label="Name" htmlFor="scheduled-task-title">
-              <Input
-                autoFocus={task === null}
-                id="scheduled-task-title"
-                placeholder="e.g. Check for Sentry issues"
-                value={draft.title}
-                onChange={(event) =>
-                  setDraft((current) => ({ ...current, title: event.target.value }))
-                }
-              />
-            </Field>
+            <div className="space-y-3">
+              <Field label="Name" htmlFor="scheduled-task-title">
+                <Input
+                  autoFocus={task === null}
+                  id="scheduled-task-title"
+                  placeholder="e.g. Check for Sentry issues"
+                  value={draft.title}
+                  onChange={(event) =>
+                    setDraft((current) => ({ ...current, title: event.target.value }))
+                  }
+                />
+              </Field>
 
-            <div className={cn("grid gap-3", !sendsToExistingChat && "sm:grid-cols-2")}>
+              <Field label="Prompt" htmlFor="scheduled-task-prompt">
+                <Textarea
+                  id="scheduled-task-prompt"
+                  className="max-h-64 overflow-y-auto"
+                  placeholder="What should the agent do each time this runs?"
+                  value={prompt}
+                  onChange={(event) => {
+                    setSuggestWebhookPrompt(false);
+                    setDraft((current) => ({ ...current, prompt: event.target.value }));
+                  }}
+                />
+              </Field>
+            </div>
+            <div className="grid min-w-0 gap-3 border-t border-border/60 pt-3 sm:grid-cols-2">
+              <Field label="Runs on" htmlFor="scheduled-task-environment">
+                <Select
+                  value={environmentId}
+                  disabled={task !== null || draft.threadId !== "" || saving}
+                  onValueChange={(id) => {
+                    const next = connectedEnvironments.find((entry) => entry.environmentId === id);
+                    if (!next) return;
+                    setEnvironmentId(next.environmentId);
+                    setDraft((current) => ({
+                      ...current,
+                      projectId: "",
+                      modelKey: "",
+                      accountPinned: false,
+                      baseModelSelection: null,
+                      baseRef: "main",
+                      startFromOrigin: true,
+                      existingWorktreePath: "",
+                    }));
+                  }}
+                >
+                  <SelectTrigger id="scheduled-task-environment" size="sm">
+                    <SelectValue>
+                      <span className="flex items-center gap-2">
+                        <EnvironmentMachineIcon
+                          kind={resolveEnvironmentMachineKind(environment?.serverConfig ?? null)}
+                          className="size-4"
+                        />
+                        {environment
+                          ? privateLabel("Computer", environment.environmentId, environment.label)
+                          : "Unavailable computer"}
+                      </span>
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup>
+                    {connectedEnvironments.map((entry) => (
+                      <SelectItem key={entry.environmentId} value={entry.environmentId}>
+                        <EnvironmentMachineIcon
+                          kind={resolveEnvironmentMachineKind(entry.serverConfig)}
+                          className="size-4"
+                        />
+                        {entry.label}
+                      </SelectItem>
+                    ))}
+                  </SelectPopup>
+                </Select>
+              </Field>
               <Field label="Project" htmlFor="scheduled-task-project">
                 <Select
                   value={selectedProjectId}
@@ -1357,18 +1472,24 @@ function ScheduledTaskEditorDialog({
                 >
                   <SelectTrigger size="sm" id="scheduled-task-project">
                     <SelectValue placeholder="Select a project">
-                      {selectedProject &&
-                        privateLabel("Project", selectedProject.id, selectedProject.title)}
+                      {selectedProject && projectLabels.get(selectedProject)}
                     </SelectValue>
                   </SelectTrigger>
                   <SelectPopup>
                     {projects.map((project) => (
                       <SelectItem key={project.id} value={project.id}>
-                        {privateLabel("Project", project.id, project.title)}
+                        {projectLabels.get(project)}
                       </SelectItem>
                     ))}
                   </SelectPopup>
                 </Select>
+                {duplicate && !sendsToExistingChat && draft.threadId ? (
+                  <p className="text-xs text-muted-foreground">
+                    {targetChatName
+                      ? `Sends to ${targetChatName}.`
+                      : "Sends to an existing draft chat."}
+                  </p>
+                ) : null}
                 {sendsToExistingChat ? (
                   <p className="text-xs text-muted-foreground">
                     {targetChatName
@@ -1403,96 +1524,116 @@ function ScheduledTaskEditorDialog({
                   </Select>
                 </Field>
               )}
-            </div>
-
-            {!sendsToExistingChat && draft.workspaceMode === "worktree" ? (
-              <Field label="Base branch" htmlFor="scheduled-task-base-ref">
-                <WorktreeBaseBranchPicker
-                  key={`${environmentId}:${selectedProjectId}`}
-                  id="scheduled-task-base-ref"
-                  environmentId={environmentId}
-                  cwd={selectedProject?.workspaceRoot ?? null}
-                  value={draft.baseRef}
-                  onValueChange={(baseRef) => setDraft((current) => ({ ...current, baseRef }))}
-                  startFromOrigin={draft.startFromOrigin}
-                  onStartFromOriginChange={(startFromOrigin) =>
-                    setDraft((current) => ({ ...current, startFromOrigin }))
-                  }
-                  disabled={saving || !connected}
-                />
-              </Field>
-            ) : null}
-            {!sendsToExistingChat && draft.workspaceMode === "existing_worktree" ? (
-              <Field label="Checkout path" htmlFor="scheduled-task-checkout">
-                <Input
-                  id="scheduled-task-checkout"
-                  value={draft.existingWorktreePath}
-                  placeholder="/path/to/checkout"
-                  onChange={(event) =>
-                    setDraft((current) => ({
-                      ...current,
-                      existingWorktreePath: event.target.value,
-                    }))
-                  }
-                />
-              </Field>
-            ) : null}
-
-            <Field label="Prompt" htmlFor="scheduled-task-prompt">
-              <Textarea
-                id="scheduled-task-prompt"
-                className="max-h-64 overflow-y-auto"
-                placeholder="What should the agent do each time this runs?"
-                value={draft.prompt}
-                onChange={(event) =>
-                  setDraft((current) => ({ ...current, prompt: event.target.value }))
-                }
-              />
-            </Field>
-
-            {sendsToExistingChat ? null : (
-              <Field label="Model">
-                <div>
-                  <ProviderModelPicker
+              {!sendsToExistingChat && draft.workspaceMode === "worktree" ? (
+                <Field label="Base branch" htmlFor="scheduled-task-base-ref">
+                  <WorktreeBaseBranchPicker
+                    key={`${environmentId}:${selectedProjectId}`}
+                    id="scheduled-task-base-ref"
                     environmentId={environmentId}
+                    cwd={selectedProject?.workspaceRoot ?? null}
+                    value={draft.baseRef}
+                    onValueChange={(baseRef) => setDraft((current) => ({ ...current, baseRef }))}
+                    startFromOrigin={draft.startFromOrigin}
+                    onStartFromOriginChange={(startFromOrigin) =>
+                      setDraft((current) => ({ ...current, startFromOrigin }))
+                    }
                     disabled={saving || !connected}
-                    activeInstanceId={activeInstanceId}
-                    model={activeModel}
-                    activeModelOptions={activeSelection?.options}
-                    lockedProvider={null}
-                    instanceEntries={instanceEntries}
-                    modelOptionsByInstance={modelOptionsByInstance}
-                    isComposerOwned={false}
-                    accountSession="new"
-                    balanceAccounts={settings.balanceAccounts}
-                    accountPinned={accountPinned}
-                    triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
-                    {...(autoOffered
-                      ? {
-                          autoSelected: onAuto,
-                          onSelectAuto: () =>
-                            setDraft((current) => ({ ...current, autoModel: true })),
-                        }
-                      : {})}
-                    onInstanceModelChange={(instanceId, model, _options, accountPick) =>
+                  />
+                </Field>
+              ) : null}
+              {!sendsToExistingChat && draft.workspaceMode === "existing_worktree" ? (
+                <Field label="Checkout path" htmlFor="scheduled-task-checkout">
+                  <Input
+                    id="scheduled-task-checkout"
+                    value={draft.existingWorktreePath}
+                    placeholder="/path/to/checkout"
+                    onChange={(event) =>
                       setDraft((current) => ({
                         ...current,
-                        autoModel: false,
-                        modelKey: `${instanceId}:${model}`,
-                        accountPinned: accountPinAfterPick({
-                          pinned: accountPinned,
-                          previousInstanceId: activeInstanceId,
-                          nextInstanceId: instanceId,
-                          accountPick: accountPick === true,
-                        }),
+                        existingWorktreePath: event.target.value,
                       }))
                     }
                   />
-                </div>
-              </Field>
-            )}
+                </Field>
+              ) : null}
 
-            <div className="space-y-3">
+              {sendsToExistingChat ? null : (
+                <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 sm:col-span-2">
+                  <Label>Model</Label>
+                  <div className="me-auto min-w-0 max-w-full">
+                    <ProviderModelPicker
+                      environmentId={environmentId}
+                      disabled={saving || !connected}
+                      activeInstanceId={activeInstanceId}
+                      model={activeModel}
+                      activeModelOptions={activeSelection?.options}
+                      lockedProvider={null}
+                      instanceEntries={instanceEntries}
+                      modelOptionsByInstance={modelOptionsByInstance}
+                      isComposerOwned={false}
+                      accountSession="new"
+                      balanceAccounts={settings.balanceAccounts}
+                      accountPinned={accountPinned}
+                      triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                      {...(autoOffered
+                        ? {
+                            autoSelected: onAuto,
+                            onSelectAuto: () =>
+                              setDraft((current) => ({ ...current, autoModel: true })),
+                          }
+                        : {})}
+                      onInstanceModelChange={(instanceId, model, _options, accountPick) =>
+                        setDraft((current) => ({
+                          ...current,
+                          autoModel: false,
+                          modelKey: `${instanceId}:${model}`,
+                          accountPinned: accountPinAfterPick({
+                            pinned: accountPinned,
+                            previousInstanceId: activeInstanceId,
+                            nextInstanceId: instanceId,
+                            accountPick: accountPick === true,
+                          }),
+                        }))
+                      }
+                    />
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <Label htmlFor="scheduled-task-permissions">Permissions</Label>
+                    <Select
+                      value={effectiveRuntimeMode}
+                      disabled={saving || !connected}
+                      onValueChange={(runtimeMode) => {
+                        if (runtimeMode) setDraft((current) => ({ ...current, runtimeMode }));
+                      }}
+                    >
+                      <SelectTrigger size="sm" id="scheduled-task-permissions" className="w-auto">
+                        <PermissionIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                        <SelectValue>{runtimeModeConfig[effectiveRuntimeMode].label}</SelectValue>
+                      </SelectTrigger>
+                      <SelectPopup align="end" alignItemWithTrigger={false}>
+                        {permissionModes.map((mode) => {
+                          const { icon: Icon, label, description } = runtimeModeConfig[mode];
+                          return (
+                            <SelectItem key={mode} value={mode} className="min-w-64">
+                              <div className="grid gap-0.5">
+                                <span className="inline-flex items-center gap-1.5 font-medium">
+                                  <Icon className="size-3.5 shrink-0 text-muted-foreground" />
+                                  {label}
+                                </span>
+                                <span className="text-xs leading-4 text-muted-foreground">
+                                  {description}
+                                </span>
+                              </div>
+                            </SelectItem>
+                          );
+                        })}
+                      </SelectPopup>
+                    </Select>
+                  </div>
+                </div>
+              )}
+            </div>
+            <div className="space-y-3 border-t border-border/60 pt-3">
               {task?.schedule.type === "interval" &&
               task.schedule.everyMs < MIN_SCHEDULED_TASK_INTERVAL_MS ? (
                 <p className="text-sm text-muted-foreground" role="status">
@@ -1504,6 +1645,7 @@ function ScheduledTaskEditorDialog({
                 <Label>Schedule</Label>
                 <ToggleGroup
                   aria-label="Schedule type"
+                  className="max-w-full flex-wrap"
                   value={[draft.scheduleMode]}
                   onValueChange={(values) => {
                     const mode = values[0] as ScheduleMode | undefined;
@@ -1512,15 +1654,10 @@ function ScheduledTaskEditorDialog({
                       mode === "interval" ||
                       mode === "webhook" ||
                       mode === "once"
-                    )
-                      setDraft((current) => ({
-                        ...current,
-                        scheduleMode: mode,
-                        prompt:
-                          mode === "webhook" && !current.prompt.trim()
-                            ? DEFAULT_WEBHOOK_PROMPT
-                            : current.prompt,
-                      }));
+                    ) {
+                      setSuggestWebhookPrompt(mode === "webhook");
+                      setDraft((current) => ({ ...current, scheduleMode: mode }));
+                    }
                   }}
                 >
                   <Toggle
@@ -1711,7 +1848,7 @@ function ScheduledTaskEditorDialog({
                         nativeInput
                         min={1}
                         step="any"
-                        className="w-24"
+                        className="w-20"
                         value={draft.intervalMinutes}
                         onChange={(event) =>
                           setDraft((current) => ({
@@ -1720,9 +1857,7 @@ function ScheduledTaskEditorDialog({
                           }))
                         }
                       />
-                      <span className="text-xs text-muted-foreground">
-                        {supportsIntervalLimits || limitsUnavailable ? "minutes, on" : "minutes"}
-                      </span>
+                      <span className="text-xs text-muted-foreground">minutes</span>
                     </div>
                     {supportsIntervalLimits || limitsUnavailable ? (
                       <ScheduleDays
@@ -1782,7 +1917,7 @@ function ScheduledTaskEditorDialog({
                     <Label htmlFor="scheduled-task-run-missed">{SCHEDULED_TASK_RUN_MISSED}</Label>
                     <p
                       id="scheduled-task-run-missed-description"
-                      className="text-sm text-muted-foreground"
+                      className="text-xs text-muted-foreground"
                     >
                       {supportsCatchUp
                         ? "If it was off or asleep at the set time."
@@ -1800,28 +1935,25 @@ function ScheduledTaskEditorDialog({
                 </div>
               ) : null}
             </div>
-
-            <div className="flex items-center justify-between gap-4">
-              <div className="min-w-0 space-y-1">
-                <Label htmlFor="scheduled-task-enabled">Enabled</Label>
-                <p
-                  id="scheduled-task-enabled-description"
-                  className="text-sm text-muted-foreground"
-                >
-                  Disabled tasks stay saved but do not run.
-                </p>
-              </div>
-              <Switch
-                id="scheduled-task-enabled"
-                aria-describedby="scheduled-task-enabled-description"
-                checked={enabled}
-                onCheckedChange={setEnabledChoice}
-              />
-            </div>
           </fieldset>
         </DialogPanel>
 
         <DialogFooter>
+          <div className="flex items-center gap-2 sm:mr-auto">
+            <div className="min-w-0">
+              <Label htmlFor="scheduled-task-enabled">Enabled</Label>
+              <p id="scheduled-task-enabled-description" className="sr-only">
+                Disabled tasks stay saved but do not run.
+              </p>
+            </div>
+            <Switch
+              id="scheduled-task-enabled"
+              aria-describedby="scheduled-task-enabled-description"
+              disabled={saving}
+              checked={enabled}
+              onCheckedChange={setEnabledChoice}
+            />
+          </div>
           {conflict ? (
             <p role="alert" className="text-xs text-destructive">
               This task changed elsewhere. Copy your edits, then reopen the task.
@@ -1832,7 +1964,7 @@ function ScheduledTaskEditorDialog({
             size="sm"
             disabled={saving}
             onClick={() => {
-              if (task === null) keepUnfinishedTask(null);
+              if (blankTask) keepUnfinishedTask(null);
               onClose();
             }}
           >

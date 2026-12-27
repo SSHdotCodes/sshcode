@@ -26,6 +26,10 @@ export const ServerProviderUsageWindow = Schema.Struct({
   /** When present, only models from these provider IDs share this limit. Empty means none. */
   providerIds: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   usedPercent: Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
+  /** Recorded use at the same point in the preceding seven-day window. */
+  lastWeekUsedPercent: Schema.optional(
+    Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
+  ),
   /** Recent measured rise, in percentage points per hour, when enough history exists. */
   recentPercentPerHour: Schema.optional(Schema.Finite.check(Schema.isGreaterThan(0))),
   /** Live readings show no rise for at least 30 minutes. Omitted with insufficient history. */

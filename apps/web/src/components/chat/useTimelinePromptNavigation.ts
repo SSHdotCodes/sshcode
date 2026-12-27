@@ -35,12 +35,18 @@ export function useTimelinePromptNavigation({
   const requestedBefore = useRef<string | null>(null);
   const [announcement, setAnnouncement] = useState<{
     threadKey: string;
+    id: string;
+    index: number;
     text: string;
     sequence: number;
   } | null>(null);
   if (announcement !== null && announcement.threadKey !== threadKey) {
     setAnnouncement(null);
   }
+  const selectedIndex =
+    announcement?.threadKey === threadKey && items[announcement.index]?.id === announcement.id
+      ? announcement.index
+      : null;
   const select = useCallback(
     (item: TimelineMinimapItem) => {
       onManualNavigation();
@@ -58,6 +64,8 @@ export function useTimelinePromptNavigation({
       const preview = item.userText?.replace(/\s+/g, " ").trim() || "User message";
       setAnnouncement((previous) => ({
         threadKey,
+        id: item.id,
+        index,
         text: `Prompt ${index + 1} of ${items.length}: ${preview.slice(0, 80).trimEnd()}${preview.length > 80 ? "…" : ""}`,
         sequence: (previous?.sequence ?? 0) + 1,
       }));
@@ -73,20 +81,30 @@ export function useTimelinePromptNavigation({
       if (!state) return;
       const viewport = listRef.current?.getScrollableNode();
       const viewportTop = viewport?.getBoundingClientRect().top;
+      const position = (index: number) => {
+        const element = state.elementAtIndex?.(index);
+        return element && viewportTop !== undefined
+          ? element.getBoundingClientRect().top - viewportTop + state.scroll
+          : state.positionAtIndex(index);
+      };
+      const anchor = state.scroll + CHAT_TIMELINE_ANCHOR_OFFSET;
+      // Several final prompts can share one scroll position. Once the list
+      // hits its limit, step from the chosen prompt until the reader scrolls.
+      if (
+        selectedIndex !== null &&
+        viewport &&
+        viewport.clientHeight > 0 &&
+        viewport.scrollHeight - viewport.clientHeight - state.scroll <= 1 &&
+        (position(items[selectedIndex]!.rowIndex) ?? -Infinity) > anchor + 2
+      ) {
+        const adjacent = items[selectedIndex + direction];
+        if (adjacent) return select(adjacent);
+        if (direction === 1) return;
+      }
       const item =
         direction === -1 && state.scroll <= 1
           ? null
-          : resolveTimelinePromptJump(
-              items,
-              (index) => {
-                const element = state.elementAtIndex?.(index);
-                return element && viewportTop !== undefined
-                  ? element.getBoundingClientRect().top - viewportTop + state.scroll
-                  : state.positionAtIndex(index);
-              },
-              state.scroll + CHAT_TIMELINE_ANCHOR_OFFSET,
-              direction,
-            );
+          : resolveTimelinePromptJump(items, position, anchor, direction);
       if (item) {
         select(item);
       } else if (direction === -1 && historyControls?.hasMoreHistory) {
@@ -97,7 +115,16 @@ export function useTimelinePromptNavigation({
         historyControls.onLoadEarlier();
       }
     },
-    [historyControls, items, listRef, onManualNavigation, pageKey, select, threadKey],
+    [
+      historyControls,
+      items,
+      listRef,
+      onManualNavigation,
+      pageKey,
+      select,
+      selectedIndex,
+      threadKey,
+    ],
   );
   useLayoutEffect(() => {
     if (!navigationRef) return;
@@ -105,6 +132,7 @@ export function useTimelinePromptNavigation({
     const viewport = listRef.current?.getScrollableNode();
     const cancelPending = () => {
       pending.current = null;
+      if (selectedIndex !== null) setAnnouncement(null);
     };
     viewport?.addEventListener("wheel", cancelPending, { passive: true });
     viewport?.addEventListener("pointerdown", cancelPending, { passive: true });
@@ -113,7 +141,7 @@ export function useTimelinePromptNavigation({
       viewport?.removeEventListener("wheel", cancelPending);
       viewport?.removeEventListener("pointerdown", cancelPending);
     };
-  }, [listRef, navigate, navigationRef]);
+  }, [listRef, navigate, navigationRef, selectedIndex]);
 
   useEffect(() => {
     const request = pending.current;
@@ -140,5 +168,9 @@ export function useTimelinePromptNavigation({
     }
   }, [historyControls, items, pageKey, select, threadKey]);
 
-  return announcement?.threadKey === threadKey ? announcement : null;
+  return {
+    announcement: announcement?.threadKey === threadKey ? announcement : null,
+    select,
+    selectedIndex,
+  };
 }

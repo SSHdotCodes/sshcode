@@ -18,14 +18,20 @@ SSHCode also watches what each subagent really changes. If two of them edit the 
 
 ## Reading and posting
 
-Once the team has posted, open the lead chat’s title menu and choose **Team board**. On iPhone, open it from the working pill.
+Open the lead chat's title menu and choose **Team board**. On a live board,
+choose the repository if more than one team is working. Select a team member
+to see their posts. On iPhone, open the board from the working indicator.
 
 - **Posts** lists everything, newest first, each with its author, model and provider; clicking an author opens that chat. Filter by **Editing** (what each subagent is working on), **Questions**, **Overlaps** or **Direct**.
 - **Files** lists every file two or more subagents claimed or changed, who touched which lines, and whether their work will conflict when merged.
-- **Message the team** sends your note to the working subagents on the board. Earlier notices can arrive first.
+- **Message the team** sends a note to the working subagents. To answer a particular post, choose **Reply** beside it.
 
-The three newest directed or person notes can follow a subagent into its next turn for up to 24 hours while the board stays open. The board shows what each subagent holds right now. After the team finishes, you can reread the board from the chat menu.
+Up to three recent notes addressed to a subagent or written by you can carry
+into its next turn for up to 24 hours while the board is open. Finished boards
+are read-only. Open **Team board** and pick a past run to read its posts.
 
-## What it costs
+## Repeat a team setup
 
-An active board adds a tool and coordination instructions for its members. In our test, three agents on overlapping bug hunts made 33 duplicate fixes and 6 conflicted merges without a board, and none of either with it, for about 4% more token cost.
+On web or desktop, turn on **Workflows** in **Settings → General**. Open
+**Workflows** and choose **New workflow** to define a team you can run again
+from a chat or the Workflows page.

@@ -1,6 +1,6 @@
 import type { Editor, EditorEvents } from "@tiptap/core";
 import type { Node } from "@tiptap/pm/model";
-import type { Transaction } from "@tiptap/pm/state";
+import { Selection, type Transaction } from "@tiptap/pm/state";
 import { Step, StepResult } from "@tiptap/pm/transform";
 import {
   flatToMarkdown,
@@ -11,6 +11,7 @@ import {
 } from "../composer-rich-text-doc";
 import {
   type ComposerInlineReference,
+  type ComposerAttachmentIds,
   formatInlineContextReference,
   inlineContextReferenceReplacement,
 } from "../lib/composerContextReferences";
@@ -19,11 +20,11 @@ import { markAsClipboardEdit } from "../composer-undo-grouping";
 const INSERTION_ORDER_META = "composerAttachmentInsertionOrder";
 let nextInsertionOrder = 0;
 
-/** A paste into an empty box has thumbnails but no text. Keep its place among the
- * editor's undo steps without adding invisible characters or retaining image bytes. */
-export class ShelfImageStep extends Step {
+/** File chips and thumbnails move together, even in a draft with no text.
+ * Keep only their ids in editor history. The composer owns the uploads. */
+export class AttachmentStep extends Step {
   constructor(
-    readonly ids: readonly string[],
+    readonly batch: ComposerAttachmentIds,
     readonly remove = false,
   ) {
     super();
@@ -32,13 +33,13 @@ export class ShelfImageStep extends Step {
     return StepResult.ok(doc);
   }
   invert() {
-    return new ShelfImageStep(this.ids, !this.remove);
+    return new AttachmentStep(this.batch, !this.remove);
   }
   map() {
     return this;
   }
   toJSON() {
-    return { stepType: "shelfImages", ids: this.ids, remove: this.remove };
+    return { stepType: "attachments", ...this.batch, remove: this.remove };
   }
 }
 
@@ -78,7 +79,10 @@ export function captureComposerAttachmentInsertion(editor: Editor) {
     recordShelfImages: (ids: readonly string[]) => {
       if (editor.isDestroyed || lost || !ids.length) return;
       editor.view.dispatch(
-        markAsClipboardEdit(editor.state.tr.step(new ShelfImageStep(ids)), "paste"),
+        markAsClipboardEdit(
+          editor.state.tr.step(new AttachmentStep({ imageIds: ids, fileIds: [] })),
+          "paste",
+        ),
       );
     },
     /** Hands the place over to a paste of its own, or null when it is gone. */
@@ -120,12 +124,13 @@ export function captureComposerAttachmentInsertion(editor: Editor) {
       // Below a divider or a code block the caret is on its own line already.
       if (acceptsReference && parentOffset > 0 && edit.text.startsWith("\n")) tr.split(from);
       tr.replaceWith(tr.mapping.map(from), tr.mapping.map(replaceEnd), content);
+      const end = tr.mapping.map(replaceEnd, 1);
+      // Replaced words leave what came in their place selected, and the next key would delete it.
+      const { selection } = editor.state;
+      if (!selection.empty && selection.from === from && selection.to === to)
+        tr.setSelection(Selection.near(tr.doc.resolve(end), -1));
       editor.view.dispatch(
-        markAsClipboardEdit(tr, "paste").setMeta(INSERTION_ORDER_META, {
-          order,
-          from,
-          end: tr.mapping.map(replaceEnd, 1),
-        }),
+        markAsClipboardEdit(tr, "paste").setMeta(INSERTION_ORDER_META, { order, from, end }),
       );
       return true;
     },

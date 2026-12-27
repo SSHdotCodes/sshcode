@@ -72,17 +72,33 @@ export function filterFilesystemBrowseEntries(
   entries: ReadonlyArray<FilesystemBrowseEntry>,
   query: string,
 ) {
-  const lowerQuery = query.toLowerCase();
+  // A Mac can store "ü" as "u" and its dots; typing gives one letter.
+  const lowerQuery = query.normalize("NFC").toLowerCase();
   const showHidden = query.startsWith(".");
   const visibleEntries = entries.filter(
     (entry) =>
-      entry.name.toLowerCase().startsWith(lowerQuery) &&
+      entry.name.normalize("NFC").toLowerCase().startsWith(lowerQuery) &&
       (showHidden || !entry.name.startsWith(".")),
   );
   const exactEntry =
-    query.length > 0 ? (visibleEntries.find((entry) => entry.name === query) ?? null) : null;
+    query.length > 0
+      ? findBrowseEntryNamed(visibleEntries, query, (left, right) => left === right)
+      : null;
 
   return { visibleEntries, exactEntry };
+}
+
+/** The folder with this name, however its accents are stored; one written the same way wins. */
+export function findBrowseEntryNamed(
+  entries: ReadonlyArray<FilesystemBrowseEntry>,
+  name: string,
+  namesMatch: (left: string, right: string) => boolean,
+): FilesystemBrowseEntry | null {
+  return (
+    entries.find((entry) => namesMatch(entry.name, name)) ??
+    entries.find((entry) => namesMatch(entry.name.normalize("NFC"), name.normalize("NFC"))) ??
+    null
+  );
 }
 
 export function createBrowseNavigationCoordinator() {

@@ -205,13 +205,14 @@ unset in the build environment. Read the [security guide](SECURITY.md).
 
 ## Build from source
 
-Use Node.js 24, pnpm through Corepack, and a Rust toolchain. For the Mac app, use an Apple
-silicon Mac with the Xcode command-line tools.
+Use Git, Node.js 24 (24.13.1 or newer in the 24.x series) and pnpm through Corepack.
+For the Mac app, use an Apple silicon Mac with the Xcode command-line tools and Rust.
 
 ### Install vp
 
 Install [Vite+](https://viteplus.dev/guide/) on macOS or Linux with
-`curl -fsSL https://vite.plus | bash`. Open a new terminal, then get the source and dependencies.
+`curl -fsSL https://vite.plus | bash`. Follow the installer’s shell setup instructions,
+then get the source and dependencies.
 
 ```bash
 git clone https://github.com/SSHdotCodes/sshcode sshcode
@@ -221,8 +222,10 @@ vp i
 
 ### Development
 
-Run `vp run dev` for the server and web app, then open the printed pairing
-link. Use `vp run dev:desktop` for the desktop app.
+Run `vp run dev` for the server and web app, then open the full pairing link.
+The first page can take a minute while Vite prepares dependencies. Development
+opens the server folder as a project. To try first-time setup, follow
+[Server only](#server-only) below. Use `vp run dev:desktop` for the desktop app.
 
 ### Mac disk image
 
@@ -235,16 +238,19 @@ Open the disk image in `release/` and drag SSHCode to Applications.
 
 ### Server only
 
-For a Linux host or another computer you want to reach from a browser or phone, run these
-commands from the checkout.
+After `vp i`, build the server and its web app, then start it from the checkout.
 
 ```bash
-vp run build:desktop
-node apps/server/dist/bin.mjs
+vp run --filter ./apps/server build
+node apps/server/dist/bin.mjs serve
 ```
 
+Leave the terminal open. On the same computer, open the **Pairing URL** it prints to
+start setup. Keep the link private. For a phone or a different computer, follow
+[remote access](docs/user/remote-access.md#pair-over-a-lan-or-private-network).
+
 Where a guide says `sshcode pair`, run `node apps/server/dist/bin.mjs pair` in a second terminal.
-Use the same substitution for other commands.
+See [server setup](docs/user/install.md#server-only) for the first chat and updates.
 
 ### iOS and Android
 

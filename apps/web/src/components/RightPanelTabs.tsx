@@ -47,6 +47,7 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -56,7 +57,10 @@ import { isChatWindow } from "~/chatWindow/chatWindowRole";
 import { isElectron } from "~/env";
 import type { DesktopPreviewOverlay } from "~/previewStateStore";
 import type { RightPanelSurface } from "~/rightPanelStore";
+import { prepareOnHover } from "~/lib/prepareOnHover";
 import { cn } from "~/lib/utils";
+import { prepareDiffPanel } from "./chat/lazyPanels";
+import { prepareTerminal } from "./LazyThreadTerminalDrawer";
 import { WebsiteLetterTile } from "./WebsiteLetterTile";
 import { useClientSettings } from "~/hooks/useSettings";
 import { resolveShortcutCommand, type ShortcutMatchContext } from "~/keybindings";
@@ -355,6 +359,12 @@ function SurfaceMenuItem(props: {
   return <DisabledReasonTooltip side="left" reason={props.disabledReason} trigger={item} />;
 }
 
+/** What the launcher's rows fetch while the pointer rests on them. */
+const PREPARE_SURFACE: Partial<Record<string, ReturnType<typeof prepareOnHover>>> = {
+  Terminal: prepareOnHover(() => prepareTerminal()),
+  Diff: prepareOnHover(() => prepareDiffPanel()),
+};
+
 /**
  * List launcher shown when the right panel has no surfaces. Keyboard-first
  * without palette chrome: a surface's letter opens it directly from anywhere
@@ -363,6 +373,7 @@ function SurfaceMenuItem(props: {
  * surfaces stay visible with a one-line reason.
  */
 function RightPanelEmptyState(props: {
+  open: boolean;
   onAddBrowser: () => void;
   onAddBrowserInProfile: (profileId: string) => void;
   browserProfiles: ReadonlyArray<{ readonly id: string; readonly name: string }>;
@@ -380,9 +391,6 @@ function RightPanelEmptyState(props: {
   pullRequestsAvailable: boolean;
   deviceAvailable: boolean;
 }) {
-  // -1 means no highlight: it only appears on hover or arrow use.
-  const [highlight, setHighlight] = useState(-1);
-
   const actions = [
     {
       label: "Browser",
@@ -445,9 +453,7 @@ function RightPanelEmptyState(props: {
 
   type SurfaceAction = (typeof actions)[number];
 
-  const availableActions = actions.filter((action) => action.available);
-  const highlightIndex =
-    availableActions.length === 0 ? -1 : Math.min(highlight, availableActions.length - 1);
+  const availableActions = actions.filter((action) => action.available && isOfferedHere(action));
 
   // Letter shortcuts work while the launcher is visible, not only while it
   // is focused; focus moves around too easily (stray clicks) to carry them.
@@ -458,6 +464,7 @@ function RightPanelEmptyState(props: {
     shortcutActionsRef.current = availableActions;
   });
   useEffect(() => {
+    if (!props.open) return;
     const handler = (event: KeyboardEvent) => {
       const action = surfaceShortcutActionForKey(shortcutActionsRef.current, event);
       if (!action) return;
@@ -471,32 +478,40 @@ function RightPanelEmptyState(props: {
     };
     window.addEventListener("keydown", handler, true);
     return () => window.removeEventListener("keydown", handler, true);
-  }, []);
+  }, [props.open]);
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
-    if (availableActions.length === 0) return;
-    if (event.key === "ArrowDown" || event.key === "ArrowRight") {
-      event.preventDefault();
-      setHighlight((highlightIndex + 1) % availableActions.length);
+    const launcher = event.currentTarget;
+    if (
+      !(event.target instanceof Node) ||
+      !launcher.contains(event.target) ||
+      availableActions.length === 0
+    )
       return;
-    }
-    if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
-      event.preventDefault();
-      setHighlight(
-        highlightIndex === -1
-          ? availableActions.length - 1
-          : (highlightIndex - 1 + availableActions.length) % availableActions.length,
+    if (event.key === "Enter" && event.target === launcher) {
+      const hovered = launcher.querySelector<HTMLButtonElement>(
+        "[data-panel-choice]:hover > button",
       );
+      if (!hovered) return;
+      event.preventDefault();
+      hovered.click();
       return;
     }
-    if (event.key === "Enter") {
-      // Only activate the highlight when the launcher itself has focus.
-      if (event.target !== event.currentTarget) return;
-      const action = availableActions[highlightIndex];
-      if (!action) return;
-      event.preventDefault();
-      action.onClick();
+    const backwards = event.key === "ArrowUp" || event.key === "ArrowLeft";
+    if (!backwards && event.key !== "ArrowDown" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    // Enter acts on the focused button. Start from the row Tab reached, including a
+    // disabled row visited for its tooltip, and skip unavailable choices on the way.
+    const rows = Array.from(launcher.querySelectorAll<HTMLElement>("[data-panel-choice]"));
+    if (backwards) rows.reverse();
+    const start = rows.findIndex((row) => row.contains(document.activeElement));
+    for (let step = 1; step <= rows.length; step++) {
+      const button = rows[(start + step) % rows.length]?.querySelector("button");
+      if (button) {
+        button.focus();
+        break;
+      }
     }
   };
 
@@ -512,9 +527,6 @@ function RightPanelEmptyState(props: {
     };
   }, []);
 
-  const isHighlighted = (action: SurfaceAction) =>
-    highlightIndex !== -1 && availableActions[highlightIndex] === action;
-
   const actionIcon = (action: SurfaceAction, iconClassName = "size-4") => {
     const Icon = action.icon;
     return (
@@ -526,14 +538,14 @@ function RightPanelEmptyState(props: {
 
   return (
     <div
-      ref={focusOnMount}
+      ref={props.open ? focusOnMount : undefined}
       role="group"
       tabIndex={0}
       onKeyDown={handleKeyDown}
       aria-label="Open in this panel"
       data-surface-launcher-keys={availableActions.map((action) => action.shortcut).join("")}
       className={cn(
-        "scrollbar-gutter-both flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-6 outline-none",
+        "scrollbar-gutter-both flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-6 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
         // The panel topbar sits above this container; matching bottom padding
         // keeps the list centered against the full panel, not the leftover.
         "pb-(--workspace-topbar-height)",
@@ -548,23 +560,13 @@ function RightPanelEmptyState(props: {
               // it in a wrapper rather than inside it. Hover lives on the
               // wrapper: the chooser overlays the row, and a pointer moving
               // onto it must not read as leaving the row.
-              <div
-                key={action.label}
-                className="group relative"
-                onMouseEnter={() => setHighlight(availableActions.indexOf(action))}
-                onMouseLeave={() =>
-                  setHighlight((current) =>
-                    current === availableActions.indexOf(action) ? -1 : current,
-                  )
-                }
-              >
+              <div key={action.label} data-panel-choice className="group relative">
                 <button
                   type="button"
                   onClick={action.onClick}
-                  className={cn(
-                    "flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-2.5 text-left text-sm transition-colors group-hover:bg-accent/60",
-                    isHighlighted(action) && "bg-accent/60",
-                  )}
+                  {...PREPARE_SURFACE[action.label]}
+                  aria-keyshortcuts={action.shortcut}
+                  className="flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-2.5 text-left text-sm outline-none transition-colors group-hover:bg-accent/60 focus-visible:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 >
                   {actionIcon(action, "size-4")}
                   <span
@@ -615,6 +617,7 @@ function RightPanelEmptyState(props: {
                 reason={action.disabledReason}
                 trigger={
                   <div
+                    data-panel-choice
                     role="button"
                     tabIndex={0}
                     aria-disabled="true"
@@ -936,6 +939,7 @@ function SortableTab({
 }
 
 export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
+  const activeTabId = useId();
   const ownsDesktopTitleBar = isElectron && props.mode === "inline";
   const browserProfiles = useBrowserDefaults().profiles;
   const resolvedTheme = useResolvedTheme();
@@ -1197,28 +1201,38 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
   );
 
   useEffect(() => {
-    if (!props.activeSurfaceId || !tabScrollState.hasOverflow) return;
-    const activeTab = tabListRef.current?.querySelector<HTMLElement>("[data-active-tab='true']");
-    activeTab?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [props.activeSurfaceId, tabScrollState.hasOverflow]);
-
-  useEffect(() => {
     const viewport = tabScrollViewport(tabListRef.current);
-    if (!viewport) return;
+    if (!viewport || props.open === false) return;
 
+    // Titles arrive after the saved tabs. Keep the selected tab in view through
+    // those width changes, unless the user has scrolled to look at another tab.
+    const activeTab = props.activeSurfaceId
+      ? viewport.querySelector<HTMLElement>("[data-active-tab='true']")
+      : null;
+    let followActive = true;
+    const onResize = () => {
+      if (followActive && viewport.clientWidth > 0 && viewport.scrollWidth > viewport.clientWidth)
+        activeTab?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      updateTabScrollState();
+    };
+    const onScroll = () => {
+      if (activeTab && viewport.clientWidth > 0) {
+        const tab = activeTab.getBoundingClientRect();
+        const view = viewport.getBoundingClientRect();
+        followActive = tab.right > view.left && tab.left < view.right;
+      }
+      updateTabScrollState();
+    };
     const content = viewport.firstElementChild;
-    const stopObserving = observeResize(
-      content ? [viewport, content] : viewport,
-      updateTabScrollState,
-    );
-    viewport.addEventListener("scroll", updateTabScrollState, { passive: true });
-    updateTabScrollState();
+    const stopObserving = observeResize(content ? [viewport, content] : viewport, onResize);
+    viewport.addEventListener("scroll", onScroll, { passive: true });
+    onResize();
 
     return () => {
       stopObserving();
-      viewport.removeEventListener("scroll", updateTabScrollState);
+      viewport.removeEventListener("scroll", onScroll);
     };
-  }, [updateTabScrollState]);
+  }, [props.activeSurfaceId, props.open, updateTabScrollState]);
 
   useEffect(() => {
     const viewport = tabScrollViewport(tabListRef.current);
@@ -1283,13 +1297,17 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
               {props.surfaces.map((surface) => {
                 const active = surface.id === props.activeSurfaceId;
                 const pending = props.pendingSurfaceIds.has(surface.id);
-                const title = surfaceTitle(
+                const pageTitle = surfaceTitle(
                   surface,
                   props.previewSessions,
                   props.terminalLabelsById,
                 );
                 const folder = fileFolders.get(surface.id);
                 const previewTabId = previewTabIdOf(surface, props.previewSessions);
+                const title =
+                  previewTabId && props.previewSessions[previewTabId]?.agentRecording
+                    ? `Recording · ${pageTitle}`
+                    : pageTitle;
                 // Desktop state is keyed by the session id, but desktop actions
                 // must be addressed with the runtime id.
                 const audio = tabAudioState(
@@ -1391,6 +1409,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                           render={
                             <button
                               type="button"
+                              id={active ? activeTabId : undefined}
                               data-right-panel-activate-tab
                               onDoubleClick={() => {
                                 if (surface.kind === "device" && props.onRenameDevice)
@@ -1436,6 +1455,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                   render={
                     <Button
                       aria-label="Open another tab"
+                      data-right-panel-new-tab
                       className="shrink-0"
                       size="icon-xs"
                       variant="ghost-muted"
@@ -1582,12 +1602,15 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
         ) : null}
       </div>
       <div
-        className="flex min-h-0 flex-1 flex-col outline-none"
+        className="flex min-h-0 flex-1 flex-col outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring"
+        role={props.activeSurfaceId === null ? undefined : "group"}
+        aria-labelledby={props.activeSurfaceId === null ? undefined : activeTabId}
         tabIndex={-1}
         data-right-panel-surface-content
       >
         {props.activeSurfaceId === null ? (
           <RightPanelEmptyState
+            open={props.open !== false}
             onAddBrowser={props.onAddBrowser}
             onAddBrowserInProfile={props.onAddBrowserInProfile}
             browserProfiles={browserProfiles}

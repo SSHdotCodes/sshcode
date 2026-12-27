@@ -27,8 +27,8 @@ import {
 import { cn } from "../../lib/utils";
 import {
   missedRunLabel,
+  nextRunLabel,
   pastLabel,
-  relativeLabel,
   scheduleLabel,
 } from "../settings/scheduledTasksSettings.logic";
 import { CollapsibleSectionHeader } from "../ui/collapsible-section-header";
@@ -53,6 +53,14 @@ import {
 // A finished chat can keep hundreds of one-time tasks; the fold pages through them.
 const FOLDED_INITIAL_COUNT = 6;
 const FOLDED_PAGE_COUNT = 12;
+
+// The scheduler knows whether it sent the message. The agent's outcome is in run history.
+function deliveryLabel(task: ScheduledTask, nowMs: number) {
+  if (task.lastRunStatus === "never") return null;
+  if (task.lastRunStatus === "running") return "Sending";
+  const sent = task.lastRunStatus === "succeeded" ? "Last sent" : "Couldn't send";
+  return task.lastRunAt ? `${sent} ${pastLabel(task.lastRunAt, nowMs)}` : sent;
+}
 
 // Shown on hover or keyboard focus, and always where there is no hover. Zero width
 // rather than hidden, so the controls stay in the tab order.
@@ -151,6 +159,7 @@ export function ThreadAutomationsPanel(props: {
   const row = (task: ScheduledTask) => {
     const status = threadAutomationStatus(task, nowMs);
     const schedule = scheduleLabel(task.schedule, timestampFormat, task.nextRunAt);
+    const delivery = deliveryLabel(task, nowMs);
     const missed = missedRunLabel(task, timestampFormat, nowMs);
     const finished = isFinishedOnceTask(task, nowMs);
     const runAction = scheduledTaskRunAction(task);
@@ -191,18 +200,10 @@ export function ThreadAutomationsPanel(props: {
                 {schedule}
                 {task.enabled ? "" : " · paused"}
               </span>
-              {task.enabled && task.nextRunAt !== null ? (
-                <span className="text-muted-foreground">
-                  Next {relativeLabel(task.nextRunAt, nowMs)}
-                </span>
+              {task.enabled && task.nextRunAt ? (
+                <span className="text-muted-foreground">{nextRunLabel(task.nextRunAt, nowMs)}</span>
               ) : null}
-              {task.lastRunStatus === "never" ? null : (
-                <span className="text-muted-foreground">
-                  {task.lastRunStatus === "running"
-                    ? "Running now"
-                    : `Last run ${task.lastRunStatus}${task.lastRunAt ? ` · ${pastLabel(task.lastRunAt, nowMs)}` : ""}`}
-                </span>
-              )}
+              {delivery ? <span className="text-muted-foreground">{delivery}</span> : null}
               {missed ? <span className="text-warning-foreground">{missed}</span> : null}
               {task.enabled && task.pauseQuestion && !task.pauseQuestion.keepsRunning ? (
                 <span className="text-muted-foreground">{SCHEDULE_PAUSE_QUESTION}</span>

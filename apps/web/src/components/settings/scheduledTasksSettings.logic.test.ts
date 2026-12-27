@@ -1,6 +1,9 @@
 import {
   EnvironmentId,
+  MessageId,
   ProjectId,
+  ThreadId,
+  TurnItemId,
   DEFAULT_SERVER_SETTINGS,
   ProviderDriverKind,
   type ServerConfig,
@@ -9,6 +12,7 @@ import {
   type ScheduledTask,
 } from "@t3tools/contracts";
 import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts/settings";
+import { searchJumpTarget } from "@t3tools/client-runtime/state/thread-search";
 import { getCustomModelOptionsByInstance } from "../../modelSelection";
 import { describe, expect, it, vi } from "vite-plus/test";
 
@@ -33,10 +37,13 @@ import {
   scheduleFromDraft,
   mergeTaskDraft,
   taskToDraft,
+  duplicateTaskDraft,
   missedRunLabel,
   scheduleLabel,
   relativeLabel,
   pastLabel,
+  runHistoryLabel,
+  scheduledRunJump,
   nextRunLabel,
   onceLabel,
   missingWebhookUrlText,
@@ -119,6 +126,51 @@ it("distinguishes a due task from a future run while waiting for the next schedu
   expect(nextRunLabel("2026-12-24T22:24:00.000Z", now)).toBe("Due now");
   expect(nextRunLabel("2026-12-24T22:31:00.000Z", now)).toBe("Next run in 7m");
   expect(nextRunLabel(null, now)).toBe("Not scheduled");
+});
+
+it("opens the selected occurrence in a chat reused by the schedule", () => {
+  const environment = EnvironmentId.make("computer");
+  const run = {
+    projectId: ProjectId.make("project"),
+    threadId: ThreadId.make("chat"),
+    messageId: MessageId.make("morning"),
+    dispatchedAt: "2026-12-25T14:00:00.000Z",
+    dispatchStatus: "dispatched",
+    runStatus: "completed",
+  } as const;
+  for (const messageId of [run.messageId, MessageId.make("afternoon")]) {
+    const match = scheduledRunJump(environment, { ...run, messageId });
+    expect(match).toMatchObject({
+      environmentId: environment,
+      projectId: run.projectId,
+      threadId: run.threadId,
+      messageId,
+    });
+    // The destination selects the chat. The row may come from a fork's parent.
+    expect(match && searchJumpTarget(match)).toEqual({
+      sourceItemId: TurnItemId.make(messageId),
+      messageId,
+    });
+  }
+  expect(scheduledRunJump(environment, { ...run, dispatchStatus: "skipped" })).toBeNull();
+  expect(scheduledRunJump(environment, { ...run, runStatus: "queued" })).toBeNull();
+  const cancelled = { ...run, runStatus: "cancelled" } as const;
+  expect(scheduledRunJump(environment, cancelled)).toBeNull();
+  expect(
+    scheduledRunJump(environment, { ...cancelled, retainQueuedMessage: true })?.messageId,
+  ).toBe(run.messageId);
+  expect(scheduledRunJump(environment, { ...run, runStatus: "rolled_back" })).toBeNull();
+});
+
+it("dates a catch-up by when the message went out and keeps its original slot", () => {
+  const now = new Date(2026, 11, 26, 9, 5).getTime();
+  const scheduledAt = new Date(2026, 11, 25, 9).toISOString();
+  const sent = new Date(2026, 11, 26, 9).toISOString();
+  const label = (dispatchedAt: string | null) =>
+    runHistoryLabel({ trigger: "scheduled", scheduledAt, dispatchedAt }, "12-hour", now);
+  expect(label(sent)).toBe("5m ago · scheduled for Dec 25, 9:00 AM");
+  expect(label(null)).toBe("1d ago · scheduled");
+  expect(label(scheduledAt)).toBe("1d ago · scheduled");
 });
 
 it("never says that a run from this minute is still to come", () => {
@@ -636,6 +688,14 @@ it("round trips a scheduled message without changing its target workspace intent
   };
   expect(scheduleFromDraft(taskToDraft(task))).toEqual(task.schedule);
   expect(scheduleLabel(task.schedule, "12-hour")).toContain("Once");
+});
+
+it("duplicates a future time exactly and asks for a new time after it passes", () => {
+  const schedule = { type: "once" as const, runAt: "2027-01-15T14:30:45.123Z" };
+  const task = { ...legacyTask, schedule };
+  const due = Date.parse(schedule.runAt);
+  expect(scheduleFromDraft(duplicateTaskDraft(task, due - 1))).toEqual(schedule);
+  expect(scheduleFromDraft(duplicateTaskDraft(task, due))).toBeNull();
 });
 
 it("keeps the exact run time when only the name of a one-time task changes", () => {

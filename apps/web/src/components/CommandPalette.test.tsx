@@ -1,7 +1,19 @@
 // @vitest-environment jsdom
 
+import { useComposerDraftStore } from "../composerDraftStore";
+import { OVERVIEW_ENABLED_STORAGE_KEY } from "@t3tools/client-runtime/overview";
 import { privacyLabel } from "@t3tools/client-runtime/privacy";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { pendingThreadSearchJumpAtom } from "@t3tools/client-runtime/state/thread-search";
+import { AppAtomRegistryProvider, appAtomRegistry } from "../rpc/atomRegistry";
+import { useSharedPullRequestSummary } from "../state/pullRequests";
+import * as queries from "../state/queries";
+import {
+  EnvironmentId,
+  MessageId,
+  ProjectId,
+  SourceControlProviderKind,
+  ThreadId,
+} from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -13,11 +25,14 @@ const mocks = vi.hoisted(() => ({
   threads: [] as unknown[],
   projects: [] as unknown[],
   activeThread: null as unknown,
+  secondComputer: false,
+  visibleItems: new Map<string, unknown[]>(),
   privacy: false,
   leadingStatus: vi.fn((_props: { thread: { id: string } }) => null),
   commands: {} as Record<string, (request: never) => Promise<unknown>>,
   setOpen: vi.fn(),
   focusAtEnd: vi.fn(),
+  newProject: vi.fn(async (_input: unknown) => false),
   newThread: vi.fn(async (_project: unknown) => null),
   pickFolder: vi.fn(async (_options: unknown) => null as string | null),
 }));
@@ -46,7 +61,8 @@ vi.mock("./ThreadStatusIndicators", async (original) => ({
 }));
 vi.mock("./ThreadCommandSubtitle", async (original) => ({
   ...(await original<object>()),
-  ThreadCommandSubtitle: () => "A chat",
+  ThreadCommandSubtitle: ({ isCurrent }: { isCurrent: boolean }) =>
+    isCurrent ? "Current chat" : "A chat",
 }));
 vi.mock("../localApi", async (original) => ({
   ...(await original<object>()),
@@ -61,6 +77,7 @@ vi.mock("../hooks/useHandleNewThread", () => ({
   }),
   useNewThreadHandler: () => mocks.newThread,
 }));
+vi.mock("../hooks/useNewProject", () => ({ useNewProject: () => mocks.newProject }));
 vi.mock("../hooks/useScratchProject", () => ({
   useScratchProject: () => ({
     canStartChatOn: () => true,
@@ -90,6 +107,8 @@ vi.mock("../state/entities", async (original) => ({
   useProjects: () => mocks.projects,
   useServerConfigs: () => new Map(),
   useCommandPaletteThreadShells: () => mocks.threads,
+  useThreadVisibleTurnItems: (ref: { environmentId: string; threadId: string } | null) =>
+    ref ? (mocks.visibleItems.get(`${ref.environmentId}:${ref.threadId}`) ?? []) : [],
   waitForProject: async () => null,
 }));
 vi.mock("../state/environments", async (original) => {
@@ -104,14 +123,16 @@ vi.mock("../state/environments", async (original) => {
         platform: { os: "darwin" },
         capabilities: { projectCloneTracking: true },
       },
+      newProjectsRoot: "/work",
       settings: { addProjectBaseDirectory: "~/code" },
       providers: [],
     },
   };
   const environments = [environment];
+  const both = [environment, { ...environment, environmentId: "second", label: "Second computer" }];
   return {
     ...(await original<object>()),
-    useEnvironments: () => ({ environments }),
+    useEnvironments: () => ({ environments: mocks.secondComputer ? both : environments }),
     usePrimaryEnvironmentId: () => "computer",
   };
 });
@@ -119,12 +140,18 @@ vi.mock("../state/filesystem", () => ({
   filesystemEnvironment: { browse: () => "browse" },
   useFilesystemReadAccess: () => ({ canReadFiles: true, isPending: false, error: null }),
 }));
-vi.mock("../state/query", () => {
+vi.mock("../state/query", async () => {
+  const Option = await import("effect/Option");
   const answers: Record<string, unknown> = {
     browse: { parentPath: "/Users/me/code", entries: [] },
     discovery: {
       sourceControlProviders: [
-        { kind: "github", label: "GitHub", status: "available", auth: { status: "authenticated" } },
+        {
+          kind: "github",
+          label: "GitHub",
+          status: "available",
+          auth: { status: "authenticated", account: Option.none() },
+        },
       ],
       versionControlSystems: [],
     },
@@ -169,22 +196,21 @@ import { CommandDialog } from "./ui/command";
 let root: Root;
 let container: HTMLDivElement;
 
-const show = (opening = 1, open = true, returnFocusTarget: Element | null = null) =>
-  act(async () =>
-    root.render(
-      <CommandDialog open={open}>
-        <CommandPaletteDialog
-          opening={opening}
-          returnFocusTarget={returnFocusTarget}
-          mode={"command" satisfies SearchOverlayMode}
-          openIntent={null}
-          setOpen={mocks.setOpen}
-          openOverlayMode={() => {}}
-          clearOpenIntent={() => {}}
-        />
-      </CommandDialog>,
-    ),
-  );
+const palette = (opening = 1, open = true, returnFocusTarget: Element | null = null) => (
+  <CommandDialog open={open}>
+    <CommandPaletteDialog
+      opening={opening}
+      returnFocusTarget={returnFocusTarget}
+      mode={"command" satisfies SearchOverlayMode}
+      openIntent={null}
+      setOpen={mocks.setOpen}
+      openOverlayMode={() => {}}
+      clearOpenIntent={() => {}}
+    />
+  </CommandDialog>
+);
+const show = (...args: Parameters<typeof palette>) =>
+  act(async () => root.render(palette(...args)));
 const field = () => document.querySelector<HTMLInputElement>("[data-command-palette] input")!;
 const put = (text: string) => {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field(), text);
@@ -211,11 +237,14 @@ beforeEach(() => {
   mocks.threads = [];
   mocks.projects = [];
   mocks.activeThread = null;
+  mocks.secondComputer = false;
+  mocks.visibleItems.clear();
   mocks.privacy = false;
   mocks.commands = {};
   mocks.navigate.mockClear();
   mocks.setOpen.mockClear();
   mocks.newThread.mockClear();
+  mocks.newProject.mockClear();
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -256,6 +285,78 @@ const openLocalFolder = async () => {
   await click("Local folder");
 };
 
+it("copies only the open chat's finished reply, with Markdown and file citations intact", async () => {
+  const writeText = vi.fn(async (_text: string) => {});
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  const finished = {
+    type: "assistant_message",
+    status: "completed",
+    streaming: false,
+    text: "Earlier",
+  };
+  const thread = { ...chat("one", "Report"), source: { latestVisibleMessage: { id: "reply" } } };
+  const final = {
+    ...finished,
+    messageId: "reply",
+    text: '**Ready**\n\n:codex-file-citation{path="files/check.txt" purpose="output"}',
+  };
+  const shown = () => document.body.textContent?.includes("Copy last reply");
+  try {
+    mocks.activeThread = thread;
+    mocks.visibleItems.set("computer:one", [
+      { item: finished },
+      { item: { ...final, streaming: true } },
+    ]);
+    await show();
+    await type(">copy last reply");
+    expect(shown()).toBe(false);
+    mocks.activeThread = { ...thread, runtime: { status: "running" } };
+    mocks.visibleItems.set("computer:one", [{ item: finished }, { item: final }]);
+    await show();
+    expect(shown()).toBe(false);
+    mocks.activeThread = thread;
+    await show();
+    expect(shown()).toBe(true);
+    mocks.activeThread = { ...thread, source: { latestVisibleMessage: { id: "newer" } } };
+    await show();
+    expect(shown()).toBe(false);
+    mocks.activeThread = { ...thread, environmentId: "other" };
+    await show();
+    expect(shown()).toBe(false);
+    mocks.activeThread = thread;
+    mocks.visibleItems.set("computer:one", [
+      { item: final },
+      { item: { ...finished, messageId: "retry", status: "cancelled", text: "" } },
+    ]);
+    await show();
+    expect(shown()).toBe(true);
+    await enter();
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(
+      "**Ready**\n\n[check.txt](<files/check.txt>)",
+    );
+  } finally {
+    Reflect.deleteProperty(navigator, "clipboard");
+  }
+});
+
+it("opens the Board and Overview, which the chat list may not link to", async () => {
+  await show();
+  await type("board");
+  await click("Open Board");
+  expect(mocks.navigate).toHaveBeenLastCalledWith({ to: "/board" });
+  await show(2);
+  await type("overview");
+  await click("Open Overview");
+  expect(mocks.navigate).toHaveBeenLastCalledWith({ to: "/overview" });
+
+  localStorage.setItem(OVERVIEW_ENABLED_STORAGE_KEY, "false");
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  await show(3);
+  await type("overview");
+  expect(document.body.textContent).not.toContain("Open Overview");
+});
+
 it.each([
   ["/work/Café Desk", "/work/Café Desk"],
   ["~/Documents/Notes", "~/Documents/Notes"],
@@ -288,6 +389,36 @@ it.each([
   },
 );
 
+it("returns a dismissed palette to the selection it covered, while Focus composer still moves there", async () => {
+  mocks.activeThread = chat("lead", "Fix the parser");
+  const search = document.body.appendChild(document.createElement("input"));
+  search.value = "Fix the parser";
+  const composer = document.body.appendChild(document.createElement("textarea"));
+  mocks.focusAtEnd.mockImplementation(() => composer.focus());
+  try {
+    search.focus();
+    search.setSelectionRange(8, 14);
+    await show(1, true, search);
+    act(() => field().focus());
+    await show(1, false, search);
+    expect(document.activeElement).toBe(search);
+    expect(search.value.slice(search.selectionStart!, search.selectionEnd!)).toBe("parser");
+
+    await show(2, true, search);
+    act(() => {
+      field().focus();
+      put(">Focus composer");
+    });
+    await enter();
+    await show(2, false, search);
+    expect(document.activeElement).toBe(composer);
+  } finally {
+    mocks.focusAtEnd.mockReset();
+    search.remove();
+    composer.remove();
+  }
+});
+
 it("returns to the open dialog the palette covered, even in a chat with a composer", async () => {
   const dialog = document.body.appendChild(document.createElement("div"));
   dialog.setAttribute("role", "dialog");
@@ -307,6 +438,23 @@ it("returns to the open dialog the palette covered, even in a chat with a compos
     dialog.remove();
     composer.remove();
   }
+});
+
+it("keeps browsing the home directory after deleting the slash in ~/", async () => {
+  const create = vi.fn(async () => AsyncResult.success({}));
+  mocks.commands.create = create;
+  await show();
+  await openLocalFolder();
+  await type("~/");
+  await type("~");
+  expect(field().value).toBe("~");
+  expect(document.body.textContent).toContain("Directories");
+  await enter();
+  expect(create).toHaveBeenCalledWith(
+    expect.objectContaining({
+      input: expect.objectContaining({ workspaceRoot: "/Users/me/code" }),
+    }),
+  );
 });
 
 it("adds no folder while Enter only confirms a Japanese conversion", async () => {
@@ -338,6 +486,46 @@ it("adds a project once when Enter is pressed twice", async () => {
   await act(async () => added.resolve(AsyncResult.success({})));
   expect(mocks.newThread).toHaveBeenCalledOnce();
   expect(mocks.setOpen).not.toHaveBeenCalled();
+});
+
+it("allows a second try after creating a project fails and keeps a reopened palette open", async () => {
+  const pending = deferred<boolean>();
+  mocks.newProject.mockResolvedValueOnce(false).mockReturnValueOnce(pending.promise);
+  await show();
+  await click("New project");
+  await type("Notebook");
+  await enter();
+  await type("Notebook Two");
+  await enter();
+  await enter();
+  expect(mocks.newProject).toHaveBeenCalledTimes(2);
+  expect(mocks.newProject).toHaveBeenLastCalledWith({
+    name: "Notebook Two",
+    environmentId,
+    publishTo: null,
+  });
+  await show(2);
+  await act(async () => pending.resolve(true));
+  expect(mocks.setOpen).not.toHaveBeenCalled();
+});
+
+it("keeps the folder picker available after a failed attempt", async () => {
+  Object.defineProperty(window, "desktopBridge", { configurable: true, value: {} });
+  mocks.pickFolder
+    .mockRejectedValueOnce(new Error("Picker busy"))
+    .mockResolvedValueOnce("/work/retry");
+  const create = vi.fn(async () => AsyncResult.success({}));
+  mocks.commands.create = create;
+  await show();
+  await openLocalFolder();
+  await click("Open in ");
+  expect(create).not.toHaveBeenCalled();
+  await click("Open in ");
+  expect(create).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      input: expect.objectContaining({ workspaceRoot: "/work/retry" }),
+    }),
+  );
 });
 
 it("forgets a repository lookup once the person went back", async () => {
@@ -387,6 +575,45 @@ it("clones into the folder picked in the Finder instead of adding that folder", 
   );
 });
 
+it("jumps to the latest message match when a chat stays in the results", async () => {
+  const thread = chat("shared", "Writing notes");
+  mocks.threads = [thread];
+  const search = vi.spyOn(queries, "useThreadSearch").mockImplementation((_, query) => ({
+    matches: query
+      ? [
+          {
+            environmentId,
+            threadId: thread.id,
+            projectId: thread.projectId,
+            messageId: MessageId.make("hit-" + query),
+            messageCreatedAt: null,
+            source: "assistant",
+            snippet: query,
+          },
+        ]
+      : [],
+    query,
+    failed: false,
+    isPending: false,
+    pagination: undefined,
+  }));
+  try {
+    await show();
+    await type("otter");
+    expect(document.body.textContent).toContain("Writing notes");
+    await type("otters");
+    await enter();
+    expect(appAtomRegistry.get(pendingThreadSearchJumpAtom)).toMatchObject({
+      environmentId,
+      threadId: thread.id,
+      messageId: "hit-otters",
+    });
+  } finally {
+    search.mockRestore();
+    appAtomRegistry.set(pendingThreadSearchJumpAtom, null);
+  }
+});
+
 it("opens the chat that was typed, also when Enter comes before the list has caught up", async () => {
   mocks.threads = [
     { ...chat("1", "Alpha tests"), updatedAt: "2026-01-02T00:00:00.000Z" },
@@ -420,6 +647,104 @@ const subagentChat = {
   latestUserMessageAt: "2026-01-03T00:00:00.000Z",
   lineage: { relationshipToParent: "subagent" },
 };
+
+it("finds working chats by status and title, and follows changes while the palette stays open", async () => {
+  const running = { status: "running" };
+  const retry = { status: "failed", retryAt: "2026-01-02T00:00:00.000Z" };
+  const lead = { ...chat("lead", "Parser work"), runtime: running };
+  mocks.threads = [
+    lead,
+    { ...chat("retry", "Parser retry"), runtime: retry },
+    { ...chat("other", "Paint icons"), runtime: running },
+    { ...chat("input", "Parser question"), runtime: running, hasPendingUserInput: true },
+    {
+      ...chat("wait", "Parser monitor"),
+      runtime: running,
+      source: {
+        activityRunStatus: "running",
+        pendingRuntimeRequest: null,
+        turnWait: { subagents: 2 },
+      },
+    },
+    { ...chat("offline", "Parser offline"), environmentId: "offline", runtime: running },
+    { ...chat("archived", "Parser archive"), archivedAt: lead.updatedAt, runtime: running },
+    { ...subagentChat, runtime: running },
+  ];
+  await show();
+  await type("is:working");
+  const results = () =>
+    [...document.querySelectorAll('[role="option"]')].map((row) => row.textContent).join(" ");
+  expect(results()).toContain("Paint icons");
+  await type("IS:Working parser");
+  expect(results()).toContain("Parser work");
+  expect(results()).toContain("Parser retry");
+  expect(results()).not.toMatch(/icons|question|monitor|offline|archive|Read the parser/);
+  mocks.threads = mocks.threads.slice(1);
+  await show();
+  expect(results()).not.toContain("Parser work");
+  await type("is:waiting");
+  expect(results()).toContain("Parser monitor");
+  await type("is:input");
+  expect(results()).toContain("Parser question");
+  await type("is:subagent is:working parser");
+  expect(results()).toContain("Read the parser");
+  await enter();
+  expect(mocks.navigate.mock.lastCall?.[0]).toMatchObject({ params: { threadId: "sub" } });
+});
+
+it.each(["is:ready", "fernleaf"])(
+  "opens the highlighted computer's chat when IDs coincide in %s",
+  async (query) => {
+    mocks.secondComputer = true;
+    mocks.threads = [
+      { ...chat("same", "Fernleaf plans"), updatedAt: "2026-01-02T00:00:00.000Z" },
+      { ...chat("same", "Fernleaf notes"), environmentId: "second" },
+    ];
+    mocks.activeThread = mocks.threads[0];
+    await show();
+    await type(query);
+    const results = (selector = "") =>
+      [...document.querySelectorAll(`[role=option]${selector}`)].map((row) => row.textContent);
+    expect(results()).toEqual([
+      expect.stringContaining("Fernleaf plans"),
+      expect.stringContaining("Fernleaf notes"),
+    ]);
+    expect(results().filter((row) => row?.includes("Current chat"))).toEqual([
+      expect.stringContaining("Fernleaf plans"),
+    ]);
+    const down = () =>
+      act(async () => {
+        field().dispatchEvent(
+          new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }),
+        );
+      });
+    await down();
+    await down();
+    expect(results("[data-active]")).toEqual([expect.stringContaining("Fernleaf notes")]);
+    await enter();
+    expect(mocks.navigate.mock.lastCall?.[0]).toMatchObject({
+      params: { environmentId: "second", threadId: "same" },
+    });
+  },
+);
+
+it("separates usage limits from failures without changing ordinary searches", async () => {
+  const failed = { status: "failed" };
+  mocks.threads = [
+    { ...chat("one", "Quota"), runtime: { ...failed, lastErrorClass: "usage_limit" } },
+    { ...chat("two", "Missing tool"), runtime: failed },
+    chat("three", "is:feature"),
+  ];
+  await show();
+  await type("is:limited");
+  expect(document.body.textContent).toContain("Quota");
+  expect(document.body.textContent).not.toContain("Missing tool");
+  await type("is:failed");
+  expect(document.body.textContent).toContain("Missing tool");
+  expect(document.body.textContent).not.toContain("Quota");
+  await type("is:feature");
+  expect(document.body.textContent).toContain("is:feature");
+});
 
 it("opens a project on the person's newest chat, not on a subagent's", async () => {
   mocks.projects = [project];
@@ -494,4 +819,221 @@ it("keeps the highlight on a chat while others move past it", async () => {
   await press("ArrowDown");
   await enter();
   expect(mocks.navigate.mock.lastCall?.[0]).toMatchObject({ params: { threadId: "three" } });
+});
+
+it("finds unsent replies on the right computer and follows a cleared draft without exposing its text", async () => {
+  const chatWithDraft = chat("same", "Import work");
+  const other = EnvironmentId.make("second");
+  mocks.secondComputer = true;
+  mocks.threads = [
+    chatWithDraft,
+    { ...chatWithDraft, environmentId: other, title: "Other work" },
+    subagentChat,
+  ];
+  const target = { environmentId, threadId: chatWithDraft.id };
+  const subagent = { environmentId, threadId: subagentChat.id };
+  const drafts = useComposerDraftStore.getState();
+  drafts.setPrompt(target, "unsent words");
+  drafts.setPrompt(subagent, "another reply");
+  try {
+    await show();
+    await type("HAS:draft");
+    const rows = () =>
+      [...document.querySelectorAll('[role="option"]')].map((row) => row.textContent).join(" ");
+    expect(rows()).toContain("Import work");
+    expect(rows()).not.toMatch(/Other work|Read the parser|unsent words/);
+    await act(() => drafts.setPrompt(target, "   "));
+    expect(rows()).not.toContain("Import work");
+    await type("is:subagent has:draft parser");
+    expect(rows()).toContain("Read the parser");
+    await enter();
+    expect(mocks.navigate.mock.lastCall?.[0]).toMatchObject({ params: { threadId: "sub" } });
+  } finally {
+    await act(() => {
+      drafts.clearComposerContent(target);
+      drafts.clearComposerContent(subagent);
+    });
+  }
+});
+
+it("finds branch PRs observed in this project and follows the list while filtering", async () => {
+  const branchPullRequest = {
+    projectId: ProjectId.make("project"),
+    repository: "sample/board",
+    number: 94,
+    url: "https://review.example/sample/board/pull/94",
+  };
+  mocks.threads = [
+    { ...chat("found", "Branch work"), branchPullRequest },
+    {
+      ...chat("other", "Separate project"),
+      branchPullRequest: { ...branchPullRequest, projectId: ProjectId.make("other") },
+    },
+    { ...chat("none", "No status"), branchPullRequest: { ...branchPullRequest, number: 95 } },
+  ];
+  function Observation({ state }: { state: "open" | "merged" }) {
+    useSharedPullRequestSummary(
+      environmentId,
+      branchPullRequest,
+      {
+        ...branchPullRequest,
+        provider: SourceControlProviderKind.make("github"),
+        title: "Review",
+        headBranch: "work",
+        baseBranch: "main",
+        updatedAt: "2026-12-21T01:00:00.000Z",
+        state,
+        checksState: "failing",
+      },
+      1,
+    );
+    return null;
+  }
+  const render = (state: "open" | "merged") =>
+    act(async () =>
+      root.render(
+        <AppAtomRegistryProvider>
+          <Observation state={state} />
+          {palette()}
+        </AppAtomRegistryProvider>,
+      ),
+    );
+  const rows = () =>
+    [...document.querySelectorAll('[role="option"]')].map((row) => row.textContent);
+  await render("open");
+  await type("pr:open");
+  expect(rows()).toEqual([expect.stringContaining("Branch work")]);
+  await type("pr:failing #94");
+  expect(rows()).toEqual([expect.stringContaining("Branch work")]);
+  const link = {
+    host: "review.example",
+    repository: branchPullRequest.repository,
+    number: 63,
+    source: "manual",
+    url: "https://review.example/sample/board/pull/63",
+    snapshot: { state: "open", checksState: "passing", title: "Other work" },
+  };
+  mocks.threads = [
+    { ...chat("found", "Branch work"), branchPullRequest, pullRequests: [link] },
+    {
+      ...chat("dismissed", "Removed from stack"),
+      branchPullRequest,
+      pullRequests: [{ ...link, ...branchPullRequest, source: "stack-dismissed" }],
+    },
+  ];
+  await render("open");
+  await type("pr:failing #94");
+  expect(rows()).toEqual([expect.stringContaining("Branch work")]);
+  await type("pr:failing #63");
+  expect(rows()).toEqual([]);
+  await type("pr:open #63");
+  expect(rows()).toEqual([expect.stringContaining("Branch work")]);
+  await type("pr:open #94");
+  expect(rows()).toEqual([expect.stringContaining("Branch work")]);
+  await type("pr:failing #94");
+  expect(rows()).toEqual([expect.stringContaining("Branch work")]);
+  await render("merged");
+  expect(rows()).toEqual([]);
+  await type("pr:merged");
+  expect(rows()).toEqual([expect.stringContaining("Branch work")]);
+  await enter();
+  expect(mocks.navigate.mock.lastCall?.[0]).toMatchObject({ params: { threadId: "found" } });
+});
+
+it("filters current PR snapshots, including stacks, and follows changing checks", async () => {
+  const link = (number: number, state: string, checksState = "passing") => ({
+    source: "manual",
+    repository: "sample/board",
+    url: `https://review.example/sample/board/pull/${number}`,
+    number,
+    snapshot: { state, checksState, title: `Revision ${number}` },
+  });
+  const red = link(42, "open", "failing");
+  const stack = { ...chat("stack", "Fix the build"), pullRequests: [link(41, "merged"), red] };
+  mocks.threads = [
+    stack,
+    { ...chat("draft", "Pending"), pullRequests: [link(43, "open", "pending")] },
+    { ...chat("closed", "Abandoned"), pullRequests: [link(44, "closed", "failing")] },
+    { ...chat("unknown", "Unsynced"), pullRequests: [{ ...red, snapshot: null }] },
+    { ...chat("removed", "Dismissed"), pullRequests: [{ ...red, source: "stack-dismissed" }] },
+    { ...subagentChat, pullRequests: [red] },
+    chat("literal", "pr:opened"),
+  ];
+  const rows = () =>
+    [...document.querySelectorAll('[role="option"]')].map((row) => row.textContent);
+  await show();
+  await type("PR:FAILING");
+  expect(rows()).toEqual([expect.stringContaining("Fix the build")]);
+  await type("pr:open");
+  expect(rows()).toHaveLength(2);
+  expect(rows().join(" ")).toMatch(/Pending/);
+  await type("pr:merged #41");
+  expect(rows()).toEqual([expect.stringContaining("Fix the build")]);
+  await type("pr:merged #42");
+  expect(rows()).toEqual([]);
+  await type("pr:opened");
+  expect(rows().join(" ")).toContain("pr:opened");
+  await type("pr:failing");
+  mocks.threads = [{ ...stack, pullRequests: [link(42, "open")] }, ...mocks.threads.slice(1)];
+  await show();
+  expect(rows()).toEqual([]);
+  await type("is:subagent pr:failing parser");
+  expect(rows()).toEqual([expect.stringContaining("Read the parser")]);
+  await enter();
+  expect(mocks.navigate.mock.lastCall?.[0]).toMatchObject({ params: { threadId: "sub" } });
+});
+
+it("offers the last chat filter again without retaining search words or stale results", async () => {
+  mocks.threads = [
+    { ...chat("old", "Review names"), notificationsMuted: true },
+    chat("other", "Other chat"),
+  ];
+  await show();
+  await type("IS:muted names");
+  await enter();
+  expect(mocks.navigate.mock.lastCall?.[0]).toMatchObject({ params: { threadId: "old" } });
+  mocks.threads = [
+    chat("old", "Review names"),
+    { ...chat("new", "Next chat"), notificationsMuted: true },
+  ];
+  await show(2);
+  expect(field().value).toBe("");
+  await click("Reuse filter is:muted");
+  expect(field().value).toBe("is:muted ");
+  expect(document.activeElement).toBe(field());
+  await enter();
+  expect(mocks.navigate.mock.lastCall?.[0]).toMatchObject({ params: { threadId: "new" } });
+  await show(3);
+  await type("Review names");
+  await enter();
+  await show(4);
+  expect(document.querySelector('[aria-label^="Reuse filter"]')).toBeNull();
+});
+
+it("reuses both filters for subagents and leaves the query ready for new words", async () => {
+  mocks.threads = [{ ...subagentChat, notificationsMuted: true }];
+  await show();
+  await type("is:subagent  IS:muted parser");
+  await enter();
+  await show(2);
+  await click("Reuse filter is:subagent is:muted");
+  expect(field().value).toBe("is:subagent is:muted ");
+  expect(field().selectionStart).toBe(field().value.length);
+});
+
+it("distinguishes muted chats and chats with pinned messages", async () => {
+  mocks.threads = [
+    { ...chat("silent", "Quiet"), notificationsMuted: true },
+    { ...chat("saved", "Decisions"), pinnedMessages: [{ messageId: "answer" }] },
+    { ...chat("pin", "Pinned chat"), pinnedAt: "2026-01-02T00:00:00.000Z", pinnedMessages: [] },
+  ];
+  await show();
+  await type("is:muted");
+  const rows = () =>
+    [...document.querySelectorAll('[role="option"]')].map((row) => row.textContent).join(" ");
+  expect(rows()).toContain("Quiet");
+  expect(rows()).not.toContain("Decisions");
+  await type("has:pins");
+  expect(rows()).toContain("Decisions");
+  expect(rows()).not.toMatch(/Quiet|Pinned chat/);
 });

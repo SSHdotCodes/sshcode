@@ -381,6 +381,7 @@ interface ThreadWorkLogProps {
   readonly renderImage: MarkdownImageRenderer;
   /** Renders an expanded thought's markdown, like a reply. */
   readonly renderReasoning: (text: string) => ReactNode;
+  readonly renderQuestionAnswerText?: (text: string) => ReactNode;
   readonly onPressPreview: (source: FilePreviewSource) => void;
 }
 
@@ -399,6 +400,7 @@ export function ThreadWorkLog(props: ThreadWorkLogProps) {
         onToggleRow={props.onToggleRow}
         renderImage={props.renderImage}
         renderReasoning={props.renderReasoning}
+        renderQuestionAnswerText={props.renderQuestionAnswerText}
         onPressPreview={props.onPressPreview}
         themeAppearance={props.themeAppearance}
       />
@@ -413,6 +415,7 @@ export function ThreadWorkLog(props: ThreadWorkLogProps) {
       props.onToggleRow,
       props.renderImage,
       props.renderReasoning,
+      props.renderQuestionAnswerText,
       props.onPressPreview,
       props.themeAppearance,
     ],
@@ -1261,6 +1264,7 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
             <QuestionAnswerHistory
               environmentId={props.environmentId}
               answer={row.workEntry.questionAnswer}
+              renderText={props.renderQuestionAnswerText}
             />
           ) : null}
           {viewedImagePath ? (

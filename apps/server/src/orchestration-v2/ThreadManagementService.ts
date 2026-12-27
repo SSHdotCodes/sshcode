@@ -56,6 +56,7 @@ import {
   ThreadId,
   type TurnItemId,
 } from "@t3tools/contracts";
+import { turnItemIsWithdrawnReply } from "@t3tools/client-runtime/state/turn-item-presentation";
 import { latestExecutedRun, runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import * as Context from "effect/Context";
@@ -443,6 +444,7 @@ export interface ThreadManagementServiceShape {
   readonly listProjectThreads: (input: {
     readonly projectId: ProjectId;
     readonly includeSubagents: boolean;
+    readonly skipItemCounts?: boolean;
   }) => Effect.Effect<ReadonlyArray<OrchestrationV2ThreadShell>, ThreadManagementError>;
   readonly sendToThread: (
     input: ThreadManagementSendInput,
@@ -817,12 +819,14 @@ const make = Effect.gen(function* () {
         threadId: projection.thread.id,
         title: projection.thread.title,
         updatedAt: projection.updatedAt,
-        // Whole tool output belongs in a transcript. What a wake told the agent does not.
-        items: projection.visibleTurnItems.map((row) =>
-          row.item.type === "notification"
-            ? { ...row, item: projectTurnItemForWire(row.item) }
-            : row,
-        ),
+        // Whole tool output belongs in a transcript. Withdrawn drafts and wake prompts do not.
+        items: projection.visibleTurnItems
+          .filter((row) => !turnItemIsWithdrawnReply(row.item))
+          .map((row) =>
+            row.item.type === "notification"
+              ? { ...row, item: projectTurnItemForWire(row.item) }
+              : row,
+          ),
       };
       let sizeBytes = Buffer.byteLength(
         threadTranscriptHeader(yield* environment.getEnvironmentId, transcript),
@@ -1048,6 +1052,7 @@ const make = Effect.gen(function* () {
         location: "active",
         excludeSubagents: !input.includeSubagents,
         skipSessionBoxReads: true,
+        skipItemCounts: input.skipItemCounts === true,
       })
       .pipe(
         Effect.mapError(
@@ -1329,7 +1334,9 @@ const make = Effect.gen(function* () {
       const afterSequence = yield* orchestrator
         .getThreadEventSequence(input.threadId)
         .pipe(Effect.mapError(loadError));
-      const target = yield* getProjectThreadRecords(input, ["runs"]);
+      const target = yield* getProjectThreadRecords(input, ["runs"], {
+        runsFrom: input.runId === undefined ? "latest" : { runId: input.runId },
+      });
       const selectedRun =
         input.runId === undefined
           ? latestRun(target)
@@ -1382,7 +1389,9 @@ const make = Effect.gen(function* () {
       // projection for up to an hour. Each stream keeps one event type, so
       // transcript events never fill its buffer. A declined continuation
       // records no event, so its effect settling wakes the wait too.
-      const readOutcome = getProjectThreadRecords(input, ["runs"]).pipe(Effect.flatMap(outcome));
+      const readOutcome = getProjectThreadRecords(input, ["runs"], {
+        runsFrom: { runId: selectedRun.id },
+      }).pipe(Effect.flatMap(outcome));
       const updates = Stream.merge(
         orchestrator.streamStoredEventsFrom({
           threadId: input.threadId,
@@ -1425,7 +1434,7 @@ const make = Effect.gen(function* () {
       // The run may have reached a terminal status while the timeout was
       // winning the race; the final projection read decides what actually
       // happened, so only a still-active run counts as timed out.
-      const final = yield* outcome(yield* getProjectThreadRecords(input, ["runs"]));
+      const final = yield* readOutcome;
       return { threadId: input.threadId, run: final.run, timedOut: !final.settled };
     });
 

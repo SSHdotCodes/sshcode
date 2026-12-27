@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import { ComposerAddMenu } from "./ComposerAddMenu";
 import { ProviderModelPicker } from "./ProviderModelPicker";
+import { ComposerHandleContext, type ComposerHandleRef } from "../../composerHandleContext";
 
 vi.mock("./ModelPickerContent", () => ({
   resolveModelPickerSelectedModel: () => undefined,
@@ -47,6 +48,7 @@ function ComposerControls() {
         }}
       />
       <ProviderModelPicker
+        isComposerOwned
         environmentId={null}
         activeInstanceId={instanceId}
         model="gpt-6.1"
@@ -82,6 +84,53 @@ async function key(element: HTMLElement, value: string) {
 }
 
 describe("ComposerAddMenu", () => {
+  it("returns Escape to the opener and keeps a draft selection when opened from the editor", async () => {
+    const draft = document.createElement("textarea");
+    draft.dataset.testid = "composer-editor";
+    draft.value = "Keep these words unchanged";
+    const composer = {
+      current: {
+        focusAtEnd: () => {
+          draft.focus();
+          draft.setSelectionRange(draft.value.length, draft.value.length);
+        },
+      },
+    } as unknown as ComposerHandleRef;
+    await act(async () =>
+      root.render(
+        <ComposerHandleContext value={composer}>
+          <ComposerControls />
+        </ComposerHandleContext>,
+      ),
+    );
+    container.append(draft);
+    draft.focus();
+    draft.setSelectionRange(11, 16);
+    await act(async () => addTrigger().focus());
+    await key(addTrigger(), "ArrowDown");
+    await key(menuItem("Attach files"), "Escape");
+    expect(document.activeElement).toBe(addTrigger());
+
+    // The model picker shortcut activates its trigger directly from the draft.
+    draft.focus();
+    const model = container.querySelector<HTMLButtonElement>("[data-chat-provider-model-picker]")!;
+    await act(async () => model.click());
+    await key(document.querySelector<HTMLInputElement>('[aria-label="Search models"]')!, "Escape");
+    expect(document.activeElement).toBe(draft);
+    expect(draft.value.slice(draft.selectionStart, draft.selectionEnd)).toBe("words");
+
+    await act(async () => model.click());
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("Search models");
+    await act(async () => model.click());
+    expect(document.activeElement).toBe(draft);
+    expect(draft.value.slice(draft.selectionStart, draft.selectionEnd)).toBe("words");
+
+    await act(async () => addTrigger().focus());
+    await key(addTrigger(), "ArrowDown");
+    await key(menuItem("Attach files"), "Enter");
+    expect(document.activeElement).toBe(draft);
+  });
+
   it.each(["keyboard", "pointer"])(
     "hands focus to the comparison picker after %s activation and lets it be turned off",
     async (interaction) => {

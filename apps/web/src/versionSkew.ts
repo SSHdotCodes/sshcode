@@ -120,7 +120,7 @@ export function supportsServerUpdateThreadContinuation(
     npm package (the `sshcode` name there is not ours), so such a server runs from a
     source checkout: check out the release tag and rebuild there. */
 export function manualServerUpdateCommand(targetVersion: string): string {
-  return `git fetch --tags && git checkout v${targetVersion} && vp i && vp run build:desktop`;
+  return `git fetch --tags && git checkout v${targetVersion} && vp i && vp run --filter ./apps/server build`;
 }
 
 export function serverUpdateGuidance(capability: ServerSelfUpdateCapability): string {

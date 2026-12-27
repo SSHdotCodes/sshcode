@@ -1,38 +1,13 @@
-import type { ProviderDriverKind } from "@t3tools/contracts";
-import { FolderGit2Icon, FolderIcon, GitBranchIcon } from "lucide-react";
+import { FolderGit2Icon, FolderIcon } from "lucide-react";
 import { ProjectFavicon, type ProjectFaviconProject } from "./ProjectFavicon";
-import { ProviderInstanceIcon } from "./chat/ProviderInstanceIcon";
 import { cn } from "~/lib/utils";
 
 import { MiddleTruncate } from "./ui/middle-truncate";
-
-/**
- * Flip this while reviewing command-palette thread subtitles.
- * - favicon-workspace-harness: favicon + Folder/FolderGit2 + branch + harness (default)
- * - favicon-workspace: same without harness
- * - favicon-branch-harness: GitBranch for local, FolderGit2 for worktrees, + harness
- */
-export type ThreadCommandSubtitleVariant =
-  | "favicon-workspace-harness"
-  | "favicon-workspace"
-  | "favicon-branch-harness";
-
-const THREAD_COMMAND_SUBTITLE_VARIANT: ThreadCommandSubtitleVariant = "favicon-workspace-harness";
 
 export const COMMAND_PALETTE_META_ICON_CLASS = "size-3 shrink-0 text-muted-foreground/70";
 
 export function CommandPaletteMetaDot() {
   return <span className="shrink-0 text-muted-foreground/50">·</span>;
-}
-
-function WorkspaceIcon(props: { variant: ThreadCommandSubtitleVariant; isWorktree: boolean }) {
-  if (props.isWorktree) {
-    return <FolderGit2Icon className={COMMAND_PALETTE_META_ICON_CLASS} aria-hidden />;
-  }
-  if (props.variant === "favicon-branch-harness") {
-    return <GitBranchIcon className={COMMAND_PALETTE_META_ICON_CLASS} aria-hidden />;
-  }
-  return <FolderIcon className={COMMAND_PALETTE_META_ICON_CLASS} aria-hidden />;
 }
 
 export function ThreadCommandSubtitle(props: {
@@ -42,23 +17,14 @@ export function ThreadCommandSubtitle(props: {
   branch: string | null;
   worktreePath: string | null;
   isCurrent: boolean;
-  model?: string;
-  driverKind?: ProviderDriverKind | null;
-  providerDisplayName?: string | null;
-  acpRegistryAgentId?: string | undefined;
-  acpRegistryIconUrl?: string | undefined;
-  variant?: ThreadCommandSubtitleVariant;
   className?: string;
 }) {
-  const variant = props.variant ?? THREAD_COMMAND_SUBTITLE_VARIANT;
   const isWorktree = props.worktreePath != null && props.worktreePath.trim().length > 0;
-  const showHarness =
-    variant !== "favicon-workspace" && props.driverKind != null && props.providerDisplayName;
-
+  const WorkspaceIcon = isWorktree ? FolderGit2Icon : FolderIcon;
   const projectLabel = props.projectTitle?.trim() || null;
   const branchLabel = props.branch?.trim() || null;
 
-  if (!projectLabel && !branchLabel && !props.isCurrent && !showHarness) {
+  if (!projectLabel && !branchLabel && !props.isCurrent) {
     return null;
   }
 
@@ -88,29 +54,15 @@ export function ThreadCommandSubtitle(props: {
         <>
           {projectLabel ? <CommandPaletteMetaDot /> : null}
           <span className="inline-flex min-w-0 items-center gap-1">
-            <WorkspaceIcon variant={variant} isWorktree={isWorktree} />
+            <WorkspaceIcon className={COMMAND_PALETTE_META_ICON_CLASS} aria-hidden />
             <MiddleTruncate value={branchLabel} />
           </span>
         </>
       ) : null}
 
-      {showHarness && props.driverKind ? (
-        <>
-          {projectLabel || branchLabel ? <CommandPaletteMetaDot /> : null}
-          <ProviderInstanceIcon
-            model={props.model}
-            driverKind={props.driverKind}
-            displayName={props.providerDisplayName ?? props.driverKind}
-            acpRegistryAgentId={props.acpRegistryAgentId}
-            acpRegistryIconUrl={props.acpRegistryIconUrl}
-            iconClassName="size-3 shrink-0 opacity-70"
-          />
-        </>
-      ) : null}
-
       {props.isCurrent ? (
         <>
-          {projectLabel || branchLabel || showHarness ? <CommandPaletteMetaDot /> : null}
+          {projectLabel || branchLabel ? <CommandPaletteMetaDot /> : null}
           <span className="shrink-0">Current chat</span>
         </>
       ) : null}

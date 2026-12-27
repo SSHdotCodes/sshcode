@@ -1,5 +1,8 @@
 import { OVERVIEW_LAST_LOOKED_STORAGE_KEY } from "@t3tools/client-runtime/overview";
-import { OVERVIEW_INITIAL_LOOKBACK_MS } from "@t3tools/client-runtime/overview-digest";
+import {
+  isRecentOverviewSummary,
+  OVERVIEW_INITIAL_LOOKBACK_MS,
+} from "@t3tools/client-runtime/overview-digest";
 import type { EnvironmentId, OverviewSummary } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -60,18 +63,40 @@ export function useOverviewLook() {
   return visit;
 }
 
+// A briefing links chats, so a look at one and back must not lose it.
+let lastSummary: { environmentId: EnvironmentId; value: OverviewSummary } | null = null;
+
+const isBeingWritten = (environmentId: EnvironmentId | null) =>
+  lastSummary?.environmentId === environmentId && lastSummary?.value.generating === true;
+
+/** The computer's last briefing. Only `refresh` has one written; opening Overview never does. */
 export function useOverviewBriefing(environmentId: EnvironmentId | null, permitted: boolean) {
   const request = useAtomCommand(serverEnvironment.overviewSummary, {
     reportFailure: false,
   });
-  const [scopedSummary, setSummary] = useState<{
-    environmentId: EnvironmentId;
-    value: OverviewSummary;
-  } | null>(null);
+  const [scopedSummary, setSummary] = useState(() =>
+    lastSummary && isRecentOverviewSummary(lastSummary.value, Date.now()) ? lastSummary : null,
+  );
   const summary = scopedSummary?.environmentId === environmentId ? scopedSummary.value : null;
-  const [reading, setReading] = useState(false);
+  const [reading, setReading] = useState(() => isBeingWritten(environmentId));
   const [requestFailed, setRequestFailed] = useState(false);
   const requestId = useRef(0);
+  const keep = useCallback((next: NonNullable<typeof lastSummary>) => {
+    lastSummary = next;
+    setSummary(next);
+  }, []);
+  useEffect(() => {
+    if (environmentId === null || !permitted) return;
+    const id = ++requestId.current;
+    const asked = isBeingWritten(environmentId);
+    // Waits for one that is being written, from here or from another window.
+    void request({ environmentId, input: { wait: true } }).then((result) => {
+      if (requestId.current !== id) return;
+      if (result._tag === "Success" && (asked || isRecentOverviewSummary(result.value, Date.now())))
+        keep({ environmentId, value: result.value });
+      setReading(false);
+    });
+  }, [environmentId, keep, permitted, request]);
   const refresh = useCallback(async () => {
     if (environmentId === null || !permitted) return;
     setReading(true);
@@ -80,14 +105,14 @@ export function useOverviewBriefing(environmentId: EnvironmentId | null, permitt
     let result = await request({ environmentId, input: { force: true } });
     if (requestId.current !== id) return;
     if (result._tag === "Success" && result.value.generating) {
-      setSummary({ environmentId, value: result.value });
+      keep({ environmentId, value: result.value });
       result = await request({ environmentId, input: { wait: true } });
     }
     if (requestId.current !== id) return;
-    if (result._tag === "Success") setSummary({ environmentId, value: result.value });
+    if (result._tag === "Success") keep({ environmentId, value: result.value });
     setRequestFailed(result._tag === "Failure");
     setReading(false);
-  }, [environmentId, permitted, request]);
+  }, [environmentId, keep, permitted, request]);
 
   return {
     refresh,

@@ -13,11 +13,11 @@ import {
 import { MessageSquareIcon, RotateCcwIcon, SquareIcon, XIcon } from "lucide-react";
 import { useState } from "react";
 
-import { useKeptText } from "../../hooks/useKeptText";
+import { useKeptMessage } from "../../hooks/useKeptMessage";
 import { cn } from "../../lib/utils";
 import { useThreadShell } from "../../state/entities";
 import { threadEnvironment } from "../../state/threads";
-import { sentMessageIds, useSendOnce } from "../../state/sendOnce";
+import { sentMessageIds } from "../../state/sendOnce";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -94,7 +94,11 @@ export function WorkflowRunAgentPanel({
           />
         ) : (
           <p className="text-xs text-muted-foreground">
-            {box.agents.length > 0 ? "Pick an agent." : "Not started yet."}
+            {box.agents.length > 0
+              ? "Pick an agent."
+              : box.didNotStart
+                ? "No agent started."
+                : "Not started yet."}
           </p>
         )}
       </div>
@@ -268,8 +272,9 @@ function SteerField({
 }) {
   const send = useOrchestrationCommand(threadEnvironment.startTurn, { reportFailure: false });
   const shell = useThreadShell(scopeThreadRef(environmentId, threadId));
-  const { sendOnce, edited } = useSendOnce();
-  const [text, setText] = useKeptText(`steer-agent:${environmentId}:${threadId}`);
+  const { text, setText, sendOnce, clearSent } = useKeptMessage(
+    `steer-agent:${environmentId}:${threadId}`,
+  );
   const [sending, setSending] = useState(false);
   const submit = async () => {
     const message = text.trim();
@@ -301,7 +306,7 @@ function SteerField({
       return;
     }
     // Words typed while it was on its way are the next message.
-    setText((current) => (current.trim() === message ? "" : current));
+    clearSent();
   };
   return (
     <form
@@ -319,7 +324,6 @@ function SteerField({
         maxLength={4_000}
         disabled={disabled}
         onChange={(event) => {
-          edited();
           setText(event.target.value);
         }}
       />

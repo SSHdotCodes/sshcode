@@ -520,8 +520,10 @@ const PrimaryIdentity = Schema.fromJsonString(
   Schema.Struct({ environmentId: EnvironmentId, label: Schema.String }),
 );
 
+const encodePrimaryIdentity = Schema.encodeEffect(PrimaryIdentity);
+
 const rememberPrimaryIdentity = ({ environmentId, label }: PrimaryConnectionTarget) =>
-  Schema.encodeEffect(PrimaryIdentity)({ environmentId, label }).pipe(
+  encodePrimaryIdentity({ environmentId, label }).pipe(
     Effect.flatMap((identity) =>
       Effect.try(() => {
         if (window.desktopBridge?.getHostEnvironmentId === undefined) return;

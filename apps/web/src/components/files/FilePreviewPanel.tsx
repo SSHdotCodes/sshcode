@@ -92,8 +92,11 @@ import { useWorkspaceHtmlScripts, WorkspaceHtmlScriptsBar } from "./WorkspaceHtm
 import { DelimitedTablePreview } from "./DelimitedTablePreview";
 import type { WorkspaceDiffAction } from "~/fileContextMenu";
 import FileBrowserPanel from "./FileBrowserPanel";
+import { observeResize } from "~/lib/observeResize";
 import { FileBreadcrumbs } from "./FileBreadcrumbs";
+import { findMarkdownHeading } from "~/components/ChatMarkdown";
 import { FileMarkdownPreview } from "./FileMarkdownPreview";
+import { markdownHeadingLine } from "./FileMarkdownPreview.logic";
 import {
   type FileCommentAnnotationEntry,
   type FileCommentAnnotationGroup,
@@ -149,6 +152,7 @@ export interface FilePreviewPanelProps {
   keybindings: ResolvedKeybindingsConfig;
   availableEditors: ReadonlyArray<EditorId>;
   revealLine: number | null;
+  revealHeading?: string | undefined;
   revealRequestId: number;
   onOpenFile: (relativePath: string) => void;
   onPendingChange: (relativePath: string, pending: boolean) => void;
@@ -920,6 +924,9 @@ function EditableFileSurface({
   );
 }
 
+/** By file, the last link whose heading was shown. Coming back later keeps the reader's place. */
+const shownHeadings = new Map<string, number>();
+
 function RenderedMarkdownSurface({
   environmentId,
   cwd,
@@ -929,21 +936,27 @@ function RenderedMarkdownSurface({
   threadRef,
   readOnly,
   placeKey,
+  revealHeading,
+  revealRequestId,
+  filesChanged,
   onPendingChange,
 }: Omit<
   EditableFileSurfaceProps,
-  | "resolvedTheme"
-  | "composerDraftTarget"
-  | "revealLine"
-  | "revealRequestId"
-  | "wordWrap"
-  | "onPostRender"
+  "resolvedTheme" | "composerDraftTarget" | "revealLine" | "wordWrap" | "onPostRender"
 > & {
   threadRef: ScopedThreadRef;
   readOnly: boolean;
   placeKey: string;
+  revealHeading: string | undefined;
+  filesChanged: string | null;
 }) {
   const keptScrollTop = useKeptScrollTop(placeKey);
+  const documentRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (revealHeading === undefined || shownHeadings.get(placeKey) === revealRequestId) return;
+    shownHeadings.set(placeKey, revealRequestId);
+    findMarkdownHeading(documentRef.current!, revealHeading)?.scrollIntoView({ block: "start" });
+  }, [placeKey, revealHeading, revealRequestId]);
   const saveCoordinator = useFileSaveCoordinator({
     environmentId,
     cwd,
@@ -953,25 +966,32 @@ function RenderedMarkdownSurface({
 
   return (
     <ScrollArea ref={keptScrollTop} className="min-h-0 flex-1">
-      <FileMarkdownPreview
-        text={contents}
-        cwd={cwd}
-        relativePath={relativePath}
-        threadRef={threadRef}
-        onTaskListChange={
-          readOnly
-            ? undefined
-            : ({ markerOffset, checked }) => {
-                const currentContents =
-                  getOptimisticProjectFileQueryData(environmentId, cwd, relativePath)?.contents ??
-                  contents;
-                const nextContents = setMarkdownTaskChecked(currentContents, markerOffset, checked);
-                if (nextContents === currentContents) return;
-                setProjectFileQueryData(environmentId, cwd, relativePath, nextContents, base);
-                saveCoordinator.change(nextContents);
-              }
-        }
-      />
+      <div ref={documentRef}>
+        <FileMarkdownPreview
+          text={contents}
+          cwd={cwd}
+          relativePath={relativePath}
+          threadRef={threadRef}
+          filesChanged={filesChanged}
+          onTaskListChange={
+            readOnly
+              ? undefined
+              : ({ markerOffset, checked }) => {
+                  const currentContents =
+                    getOptimisticProjectFileQueryData(environmentId, cwd, relativePath)?.contents ??
+                    contents;
+                  const nextContents = setMarkdownTaskChecked(
+                    currentContents,
+                    markerOffset,
+                    checked,
+                  );
+                  if (nextContents === currentContents) return;
+                  setProjectFileQueryData(environmentId, cwd, relativePath, nextContents, base);
+                  saveCoordinator.change(nextContents);
+                }
+          }
+        />
+      </div>
     </ScrollArea>
   );
 }
@@ -1045,6 +1065,7 @@ export default function FilePreviewPanel({
   keybindings,
   availableEditors,
   revealLine,
+  revealHeading,
   revealRequestId,
   onOpenFile,
   onPendingChange,
@@ -1197,7 +1218,21 @@ export default function FilePreviewPanel({
     (openAsDownload ||
       (!encrypted && canOperatePreview && previewAvailable && isBrowserPreviewFile(previewPath)));
   const placeKey = JSON.stringify([environmentId, threadRef.threadId, cwd, relativePath]);
-  const onFilePostRender = useFileLineReveal(relativePath, placeKey, revealLine, revealRequestId);
+  // Shown as source, a heading is a line like any other.
+  const contents = file.data?.contents;
+  const headingLine = useMemo(
+    () =>
+      revealHeading === undefined || contents === undefined
+        ? null
+        : markdownHeadingLine(contents, revealHeading),
+    [contents, revealHeading],
+  );
+  const onFilePostRender = useFileLineReveal(
+    relativePath,
+    placeKey,
+    revealLine ?? headingLine,
+    revealRequestId,
+  );
   // Media and PDFs never show their contents, so re-reading them on every
   // workspace mutation is waste. A folder named like one still re-reads, so
   // it notices when the path becomes a file.
@@ -1225,11 +1260,18 @@ export default function FilePreviewPanel({
   });
 
   useEffect(() => {
-    const currentCrumb = breadcrumbRef.current?.querySelector<HTMLElement>(
-      "[data-current-file-crumb='true']",
-    );
-    currentCrumb?.scrollIntoView({ block: "nearest", inline: "end" });
-  }, [relativePath]);
+    if (!canReadFiles || !relativePath || attachment) return;
+    const trail = breadcrumbRef.current;
+    const viewport = trail?.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]');
+    if (!trail || !viewport) return;
+    // The file actions arrive after the read and can push the filename out of view. The trail
+    // itself is there only once the computer has said that its files may be read.
+    const showName = () => {
+      viewport.scrollLeft = viewport.scrollWidth - viewport.clientWidth;
+    };
+    showName();
+    return observeResize(trail, showName);
+  }, [relativePath, attachment, canReadFiles]);
 
   const toggleExplorer = () => {
     setExplorerOpen((current) => {
@@ -1296,15 +1338,15 @@ export default function FilePreviewPanel({
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background">
+    <div className="@container/file-pane flex min-h-0 flex-1 flex-col overflow-hidden bg-background">
       {relativePath && attachment === undefined ? (
-        <div className={FILE_SURFACE_SUBHEADER_CLASS} data-surface-subheader>
+        <div className={cn(FILE_SURFACE_SUBHEADER_CLASS, "gap-1 px-2")} data-surface-subheader>
           <ScrollArea
             radius="none"
             ref={breadcrumbRef}
             hideScrollbars
             scrollFade
-            className="min-w-0 flex-1"
+            className="@container/crumbs min-w-0 flex-1"
             data-file-breadcrumbs
           >
             <div className="flex h-full w-max min-w-full items-center text-xs">
@@ -1314,6 +1356,7 @@ export default function FilePreviewPanel({
                 onOpenFile={onOpenFile}
                 projectName={projectName}
                 relativePath={relativePath}
+                isDirectory={isDirectory}
                 workspaceMutationId={workspaceMutationId}
               />
             </div>
@@ -1421,9 +1464,12 @@ export default function FilePreviewPanel({
           {keptFileNotice(file.readError)}
         </div>
       ) : null}
-      <div className="@container/file-preview relative flex min-h-0 flex-1 overflow-hidden">
+      <div className="relative flex min-h-0 flex-1 overflow-hidden @max-[40rem]/file-pane:flex-col">
         <div
-          className={cn("min-w-0 flex-1 flex-col overflow-hidden", previewPath ? "flex" : "hidden")}
+          className={cn(
+            "min-h-0 min-w-0 flex-1 flex-col overflow-hidden",
+            previewPath ? "flex" : "hidden",
+          )}
         >
           {isDirectory ? null : relativePath && attachment ? (
             <AttachmentFilePreview
@@ -1481,49 +1527,41 @@ export default function FilePreviewPanel({
               workspaceMutationId={workspaceMutationId}
             />
           ) : relativePath && noPreviewBinary ? (
-            // In a narrow panel the file explorer lies over the content. It must not hide the button.
-            <div
-              className={cn(
-                "flex min-h-0 flex-1 flex-col",
-                showExplorer && "@max-[34rem]/file-preview:pr-64",
-              )}
+            <FileSurfaceNoPreview
+              name={relativePath}
+              detail={
+                linkedFile
+                  ? undefined
+                  : noPreviewText(relativePath).detail.replace(/^Save it to open/, "Open it")
+              }
             >
-              <FileSurfaceNoPreview
-                name={relativePath}
-                detail={
-                  linkedFile
-                    ? undefined
-                    : noPreviewText(relativePath).detail.replace(/^Save it to open/, "Open it")
-                }
-              >
-                {linkedFile !== null || (absolutePath !== null && copiesFiles()) ? (
-                  <div className="flex flex-wrap justify-center gap-2">
-                    {linkedFile ? (
-                      <Button
-                        type="button"
-                        size="sm"
-                        disabled={linkedFile.saving}
-                        onClick={linkedFile.save}
-                      >
-                        <DownloadIcon />
-                        {linkedFile.saving ? "Saving…" : "Save file"}
-                      </Button>
-                    ) : null}
-                    {absolutePath !== null && copiesFiles() ? (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        onClick={() => void copyLinkedFile({ ...threadRef, absolutePath })}
-                      >
-                        <CopyIcon />
-                        Copy file
-                      </Button>
-                    ) : null}
-                  </div>
-                ) : null}
-              </FileSurfaceNoPreview>
-            </div>
+              {linkedFile !== null || (absolutePath !== null && copiesFiles()) ? (
+                <div className="flex flex-wrap justify-center gap-2">
+                  {linkedFile ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={linkedFile.saving}
+                      onClick={linkedFile.save}
+                    >
+                      <DownloadIcon />
+                      {linkedFile.saving ? "Saving…" : "Save file"}
+                    </Button>
+                  ) : null}
+                  {absolutePath !== null && copiesFiles() ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void copyLinkedFile({ ...threadRef, absolutePath })}
+                    >
+                      <CopyIcon />
+                      Copy file
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
+            </FileSurfaceNoPreview>
           ) : relativePath && file.error && file.data === null ? (
             <div
               role="alert"
@@ -1579,6 +1617,13 @@ export default function FilePreviewPanel({
                 // Saving a part of a long file would drop the rest of it.
                 readOnly={isHostFile || !canWriteFiles || file.data.truncated}
                 placeKey={placeKey}
+                revealHeading={revealHeading}
+                revealRequestId={revealRequestId}
+                filesChanged={
+                  fileChange === null && imageRefresh === 0
+                    ? workspaceMutationId
+                    : JSON.stringify([workspaceMutationId, fileChange, imageRefresh])
+                }
                 onPendingChange={onPendingChange}
               />
             ) : tableDelimiter && renderTable ? (
@@ -1621,7 +1666,7 @@ export default function FilePreviewPanel({
             className={cn(
               "flex min-h-0 shrink-0 bg-background",
               previewPath
-                ? "w-[min(20rem,44%)] min-w-52 border-l border-border/60 @max-[34rem]/file-preview:absolute @max-[34rem]/file-preview:inset-y-0 @max-[34rem]/file-preview:right-0 @max-[34rem]/file-preview:z-20 @max-[34rem]/file-preview:w-64 @max-[34rem]/file-preview:max-w-[85%] @max-[34rem]/file-preview:shadow-lg"
+                ? "border-border/60 @max-[40rem]/file-pane:h-[min(13rem,32%)] @max-[40rem]/file-pane:border-t @min-[40rem]/file-pane:w-[min(20rem,36%)] @min-[40rem]/file-pane:border-l"
                 : "min-w-0 flex-1",
             )}
           >
@@ -1639,7 +1684,12 @@ export default function FilePreviewPanel({
               {...(previewPath && isImage && !attachment
                 ? { onRefreshSelectedFile: () => setImageRefresh((current) => current + 1) }
                 : previewPath && !isMedia && !isPdf
-                  ? { onRefreshSelectedFile: file.refresh }
+                  ? {
+                      onRefreshSelectedFile: () => {
+                        file.refresh();
+                        setImageRefresh((current) => current + 1);
+                      },
+                    }
                   : {})}
             />
           </aside>

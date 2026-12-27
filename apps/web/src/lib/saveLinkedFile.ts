@@ -206,6 +206,23 @@ export async function saveLinkedFile(file: LinkedFile): Promise<void> {
   });
 }
 
+export const fileDownloadFetch = (environmentId: EnvironmentId) =>
+  authorizedFileFetch(environmentFetch, () => {
+    const prepared = readPreparedConnection(environmentId);
+    if (!prepared) return null;
+    return {
+      httpAuthorization: prepared.httpAuthorization ?? null,
+      createDpopProof: async (input) => {
+        const { runtime } = await import("./runtime");
+        const signer = await runtime.runPromise(
+          Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner),
+        );
+        if (signer._tag === "None") throw new FileSaveError("connection");
+        return runtime.runPromise(signer.value.createProof(input));
+      },
+    };
+  });
+
 /** Brings the file to `destination`, with the progress and the outcome in one toast. */
 export async function transferLinkedFile(
   file: LinkedFile,
@@ -227,26 +244,11 @@ export async function transferLinkedFile(
       open = false;
     },
   });
-  const fetchAuthorized = authorizedFileFetch(environmentFetch, () => {
-    const prepared = readPreparedConnection(file.environmentId);
-    if (!prepared) return null;
-    return {
-      httpAuthorization: prepared.httpAuthorization ?? null,
-      createDpopProof: async (input) => {
-        const { runtime } = await import("./runtime");
-        const signer = await runtime.runPromise(
-          Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner),
-        );
-        if (signer._tag === "None") throw new FileSaveError("connection");
-        return runtime.runPromise(signer.value.createProof(input));
-      },
-    };
-  });
   let shownAt = 0;
   try {
     await transferFile({
       sign: () => signFile(file),
-      fetch: fetchAuthorized,
+      fetch: fileDownloadFetch(file.environmentId),
       write: destination.write,
       signal: stop.signal,
       onWaiting: () => {

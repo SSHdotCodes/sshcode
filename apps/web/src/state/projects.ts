@@ -25,5 +25,6 @@ export const projectContentSearch = createEnvironmentRpcQueryAtomFamily(connecti
   label: "environment-data:projects:search-contents",
   tag: WS_METHODS.projectsSearchContents,
   staleTimeMs: 5_000,
+  revalidateOnRemount: true,
   idleTtlMs: 60_000,
 });

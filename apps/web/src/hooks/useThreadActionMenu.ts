@@ -39,10 +39,12 @@ import { useCallback, useMemo } from "react";
 
 import { resolveSnoozePresets } from "../components/Sidebar.snooze";
 import {
+  archiveActionLabel,
   buildThreadActionMenuItems,
   threadActionRequiresOperate,
   type ThreadActionMenuId,
 } from "../components/threadActionMenu.logic";
+import { exportChat } from "../lib/exportChat";
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { threadEnvironment } from "../state/threads";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
@@ -72,7 +74,9 @@ import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import { useCopyToClipboard } from "./useCopyToClipboard";
 import { usePrivacyLabel } from "./usePrivacyMode";
 import { useNewThreadHandler } from "./useHandleNewThread";
+import { useUiMode } from "./useTheme";
 import { useClientSettings } from "./useSettings";
+import { chatReadTargets, useMarkChatsRead } from "./useMarkChatsRead";
 import { useThreadActions } from "./useThreadActions";
 
 const SEND_TO_BOT_PREFIX = "send-to-bot:";
@@ -144,6 +148,8 @@ export function useThreadActionMenu(input: {
     deleteThread,
     markThreadUnread,
   } = useThreadActions();
+  const [uiMode] = useUiMode();
+  const markChatsRead = useMarkChatsRead();
   const updateThreadMetadata = useOrchestrationCommand(threadEnvironment.updateMetadata, {
     reportFailure: false,
   });
@@ -200,7 +206,10 @@ export function useThreadActionMenu(input: {
             candidate.environmentId === thread.environmentId && candidate.id === thread.projectId,
         );
         const isOnSettledShelf = supports.settlement && isChatOnSettledShelf(thread);
+        const { unread } = chatReadTargets([thread], uiMode === "discord");
         const allItems = buildThreadActionMenuItems({
+          isUnread: unread.length > 0,
+          canExport: serverConfigs.get(threadRef.environmentId)?.saveFiles === true,
           canOperate: readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope),
           operateRefusal: readOperateRefusal(threadRef.environmentId),
           branch: thread.branch ?? null,
@@ -222,6 +231,7 @@ export function useThreadActionMenu(input: {
           canMessageSubagents: hasSubagentsToMessage(threadRef),
           isRegeneratingTitle,
           isRunning: !threadRuntimeCanArchive(thread.runtime),
+          monitorCount: thread.longRunningWork?.monitorCount ?? 0,
           supports,
           snoozePresets,
         });
@@ -474,6 +484,9 @@ export function useThreadActionMenu(input: {
               }),
             );
             return;
+          case "mark-read":
+            await markChatsRead(unread);
+            return;
           case "mark-unread":
             markThreadUnread(threadRef);
             return;
@@ -500,11 +513,17 @@ export function useThreadActionMenu(input: {
           case "copy-thread-id":
             copyThreadIdToClipboard(thread.id, { threadId: thread.id });
             return;
+          case "export-markdown":
+          case "export-json":
+            return exportChat(threadRef, action);
           case "archive": {
             if (confirmThreadArchive) {
               const confirmed = await settlePromise(() =>
                 api.dialogs.confirm(
-                  `Archive chat "${privateLabel("Chat", thread.id, thread.title)}"?`,
+                  archiveActionLabel(
+                    `Archive chat "${privateLabel("Chat", thread.id, thread.title)}"`,
+                    thread.longRunningWork?.monitorCount,
+                  ) + "?",
                 ),
               );
               if (confirmed._tag === "Failure" || !confirmed.value) return;
@@ -565,6 +584,8 @@ export function useThreadActionMenu(input: {
       deleteThread,
       handleNewThread,
       logicalProjectKeyByPhysicalKey,
+      markChatsRead,
+      uiMode,
       markThreadUnread,
       onStartRename,
       onLinkChat,

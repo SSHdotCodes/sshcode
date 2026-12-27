@@ -32,6 +32,8 @@ const mocks = vi.hoisted(() => ({
   readFile: null as unknown,
   optimisticFile: null as unknown,
   write: vi.fn(),
+  resize: new Map<Element, () => void>(),
+  canReadFiles: true,
   /** One object for as long as the same editor is on screen. */
   editor: null as unknown,
   theme: null as unknown as { setState: (theme: "light" | "dark") => void },
@@ -68,14 +70,24 @@ vi.mock("../DiffWorkerPoolProvider", () => ({
 vi.mock("./FileMarkdownPreview", () => ({
   FileMarkdownPreview: (props: { onTaskListChange?: typeof mocks.tasks }) => {
     mocks.tasks = props.onTaskListChange;
-    return null;
+    return <h2 id="user-content-setup">Setup</h2>;
+  },
+}));
+vi.mock("~/lib/observeResize", () => ({
+  observeResize(element: Element, resize: () => void) {
+    mocks.resize.set(element, resize);
+    return () => mocks.resize.delete(element);
   },
 }));
 vi.mock("./FileBrowserPanel", () => ({ default: () => null }));
 vi.mock("./FileBreadcrumbs", () => ({ FileBreadcrumbs: () => null }));
 vi.mock("~/components/chat/OpenInPicker", () => ({ OpenInPicker: () => null }));
 vi.mock("~/state/filesystem", () => ({
-  useFilesystemReadAccess: () => ({ canReadFiles: true, isPending: false, error: null }),
+  useFilesystemReadAccess: () => ({
+    canReadFiles: mocks.canReadFiles,
+    isPending: !mocks.canReadFiles,
+    error: null,
+  }),
 }));
 vi.mock("~/state/session", async (original) => ({
   ...(await original<object>()),
@@ -132,7 +144,7 @@ const show = (relativePath: string, file: Partial<ProjectReadFileResult>) => {
   return showAgain(relativePath);
 };
 /** Draws the panel with what `mocks.readFile` holds. */
-const showAgain = (relativePath: string) =>
+const showAgain = (relativePath: string, link: { heading?: string; request?: number } = {}) =>
   act(async () =>
     root.render(
       <AppAtomRegistryProvider>
@@ -146,7 +158,8 @@ const showAgain = (relativePath: string) =>
           keybindings={[]}
           availableEditors={[]}
           revealLine={null}
-          revealRequestId={0}
+          revealHeading={link.heading}
+          revealRequestId={link.request ?? 0}
           onOpenFile={() => {}}
           onPendingChange={() => {}}
           selectedFilePending={false}
@@ -203,6 +216,7 @@ beforeEach(() => {
   localStorage.clear();
   mocks.write.mockReset();
   mocks.tasks = undefined;
+  mocks.canReadFiles = true;
   mocks.theme.setState("light");
   container = document.createElement("div");
   document.body.append(container);
@@ -213,6 +227,25 @@ afterEach(async () => {
   container.remove();
   useComposerDraftStore.setState({ draftsByThreadKey: {} });
   vi.unstubAllGlobals();
+});
+
+it.each([
+  ["when the panel narrows after opening a file", true],
+  ["when the computer's answer about access comes after the panel opened", false],
+])("keeps the filename in view %s", async (_when, canReadFiles) => {
+  mocks.canReadFiles = canReadFiles;
+  await show("src/features/checkout/payment.ts", { contents: "hello" });
+  mocks.canReadFiles = true;
+  await showAgain("src/features/checkout/payment.ts");
+  const viewport = container.querySelector<HTMLElement>(
+    '[data-file-breadcrumbs] [data-slot="scroll-area-viewport"]',
+  )!;
+  Object.defineProperties(viewport, {
+    scrollWidth: { value: 410 },
+    clientWidth: { value: 180 },
+  });
+  for (const resize of mocks.resize.values()) resize();
+  expect(viewport.scrollLeft).toBe(230);
 });
 
 it("does not bring a comment back into the message box once it was sent or taken out there", async () => {
@@ -319,6 +352,26 @@ it.each([
   await show("other.ts", { contents: "" });
   await show(path, { contents: "a,b\n1,2\n" });
   expect(areas().item(areas().length - 1).scrollTop).toBe(480);
+});
+
+it("scrolls to the heading a link names, once for each click", async () => {
+  setLocalStorageItem("t3code.renderMarkdown", true, Schema.Boolean);
+  const scrolledTo = vi.fn();
+  Element.prototype.scrollIntoView = function (this: Element) {
+    scrolledTo(this.id);
+  };
+  await show("guide.md", { contents: "## Setup\n" });
+  expect(scrolledTo).not.toHaveBeenCalled();
+  await showAgain("guide.md", { heading: "setup", request: 2 });
+  expect(scrolledTo.mock.calls).toEqual([["user-content-setup"]]);
+  // Another tab and back: the reader's own place counts.
+  await showAgain("other.md");
+  await showAgain("guide.md", { heading: "setup", request: 2 });
+  expect(scrolledTo).toHaveBeenCalledOnce();
+  await showAgain("guide.md", { heading: "setup", request: 3 });
+  expect(scrolledTo).toHaveBeenCalledTimes(2);
+  await showAgain("guide.md", { heading: "gone", request: 4 });
+  expect(scrolledTo).toHaveBeenCalledTimes(2);
 });
 
 it("keeps the reader's place in a file it only shows while that file grows", async () => {

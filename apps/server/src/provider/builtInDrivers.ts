@@ -34,6 +34,7 @@ import { MuseDriver, type MuseDriverEnv } from "@t3tools/provider-muse/server";
 import { PiDriver, StepCodeDriver, type PiDriverEnv } from "@t3tools/provider-pi/server";
 import type * as ServerConfig from "../config.ts";
 import { vibeUsageReader } from "./Drivers/vibeUsage.ts";
+import { makeHermesUsageReader } from "./Drivers/hermesUsage.ts";
 import { devinUsageReader } from "./Drivers/devinUsage.ts";
 import { qwenUsageReader } from "./Drivers/qwenUsage.ts";
 import { kimiUsageReader } from "./Drivers/kimiUsage.ts";
@@ -124,5 +125,10 @@ export const BUILT_IN_USAGE_DRIVERS: ReadonlyArray<
     ...AcpRegistryDriver,
     metadata: { ...AcpRegistryDriver.metadata, displayName: "Devin" },
     usage: devinUsageReader,
+  },
+  {
+    ...AcpRegistryDriver,
+    metadata: { ...AcpRegistryDriver.metadata, displayName: "Hermes" },
+    usage: makeHermesUsageReader(),
   },
 ];

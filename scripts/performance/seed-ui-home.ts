@@ -36,10 +36,11 @@ import {
 } from "../../packages/contracts/src/index.ts";
 
 const windowDays = process.argv.includes("--window-days");
+const distant = process.argv.includes("--long-chat");
 const windowActions = process.argv.includes("--window-actions");
 const [target, scaleText = "1", openText = "100"] = process.argv
   .slice(2)
-  .filter((v) => v !== "--window-actions" && v !== "--window-days");
+  .filter((v) => v !== "--window-actions" && v !== "--window-days" && v !== "--long-chat");
 if (!target) throw new Error("Usage: seed-ui-home.ts <empty-folder> [scale] [open chats]");
 const directory = NodePath.resolve(target);
 if (NodeFS.existsSync(directory) && NodeFS.readdirSync(directory).length > 0) {
@@ -429,6 +430,8 @@ const program = Effect.gen(function* () {
       NodePath.join(workspaceRoot, "src/chat.ts"),
       Array.from({ length: 40 }, (_, line) => `export const line${line} = ${line};\n`).join(""),
     );
+    if (windowDays)
+      NodeFS.appendFileSync(NodePath.join(workspaceRoot, "src/model.ts"), "// second change\n");
     const createdAt = new Date(NOW - 90 * 24 * HOUR + index).toISOString();
     yield* sink.commitProjectCommand({
       commandId: CommandId.make(`create-${projectId}`),
@@ -464,7 +467,8 @@ const program = Effect.gen(function* () {
 
   // The big chat, its 1,769 subagents, and the subagents those started.
   const big = ThreadId.make("big-chat");
-  const turns = count(5_700);
+  // Keep the fast days small. A jump to the first message needs several history pages.
+  const turns = windowDays && distant ? 900 : count(5_700);
   const children = count(1_769);
   const grandchildren = count(1_350);
   const bigStart = NOW - 60 * 24 * HOUR;

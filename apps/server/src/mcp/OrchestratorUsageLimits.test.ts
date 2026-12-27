@@ -75,7 +75,12 @@ describe("usage limits report", () => {
   });
 
   it("keeps forecast inputs out of the tool result after a flat interval", () => {
-    const paused = { ...window, recentPercentPerHour: undefined, recentUsageFlat: true as const };
+    const paused = {
+      ...window,
+      recentPercentPerHour: undefined,
+      recentUsageFlat: true as const,
+      lastWeekUsedPercent: 40,
+    };
     const result = collectUsageLimits(
       [{ ...provider, usageLimits: { checkedAt, windows: [paused] } }],
       [],
@@ -85,6 +90,7 @@ describe("usage limits report", () => {
     expect(result.providers[0]?.windows[0]).not.toHaveProperty("recentUsageFlat");
     expect(result.providers[0]?.windows[0]).not.toHaveProperty("recentPaceComparison");
     expect(result.providers[0]?.windows[0]).not.toHaveProperty("dailyRise");
+    expect(result.providers[0]?.windows[0]).not.toHaveProperty("lastWeekUsedPercent");
     expect(result.providers[0]?.windows[0]?.runOutInMinutes).toBeUndefined();
     expect(result.providers[0]?.pace).toBeUndefined();
   });

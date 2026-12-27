@@ -23,6 +23,21 @@ describe("parseWorkflowAgentAnswers", () => {
     ).toEqual(["first", "second"]);
   });
 
+  it("leaves out Claude's marks around what it knows from memory", () => {
+    const text = 'Sure. <cc-memory filenames="tests.md">Run bun test</cc-memory>.';
+    expect(parseWorkflowAgentAnswers(assistant("a", [{ type: "text", text }]))).toEqual([
+      "Sure. Run bun test.",
+    ]);
+  });
+
+  it("keeps a code sample split over a workflow member's records", () => {
+    const example = '<cc-memory filenames="guide.md">sample</cc-memory>';
+    const record = (text: string) => assistant("a", [{ type: "text", text }]);
+    expect(parseWorkflowAgentAnswers(record("```xml") + record(example) + record("```"))).toEqual([
+      "```xml\n\n" + example + "\n\n```",
+    ]);
+  });
+
   it("joins the lines of one split assistant message into a single turn", () => {
     expect(
       parseWorkflowAgentAnswers(

@@ -17,7 +17,7 @@ import type {
   ModelSelection,
   ServerConfig,
 } from "@t3tools/contracts";
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   buildNewChatActivity,
   chatBackdropPalette,
@@ -144,7 +144,7 @@ function HappeningNowRow({
       provider ? config?.settings.providerInstances[provider.instanceId]?.config : null,
     ),
   });
-  const title = privateLabel("Chat", scopedThreadKey(ref), thread.title);
+  const title = privateLabel("Chat", thread.id, thread.title);
   return (
     <Link
       to="/$environmentId/$threadId"

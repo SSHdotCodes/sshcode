@@ -9,8 +9,10 @@ and enable **Muse Code**. Set **Binary path** if Muse is not on the host's `PATH
 Refresh provider status after installation or login, then select Muse in a
 thread's model picker.
 
-Provider status does not check your login. If you are signed out, the next message
-fails and the Muse card shows **Sign in**. Use it, or run `muse login` on the host.
+A model list alone doesn't confirm your login. If Muse reports you're signed
+out, choose **Sign in** on its card. Follow the link and enter the code shown.
+Keep settings open until sign-in finishes. You can also run `muse login` on
+the computer running Muse.
 
 ## Sign-in and API keys
 
@@ -41,7 +43,7 @@ unavailable, select an available model before sending another message.
 
 Muse can list models that your account cannot use. If a message fails with
 "does not exist or you lack access", pick another model, or add one your account
-can use under **Custom models** in the instance settings.
+can use with **Add custom model** under **Models**.
 
 ## Permissions and limitations
 
@@ -59,9 +61,8 @@ itself. Manage them with `muse skills` on the host.
 Forking a Muse conversation starts a new session with a copy of the conversation
 context. Conversation rewind is unavailable.
 
-Install Muse and sign in on the host; in-app installation and sign-in are not
-available. Updates can run from **Settings → Providers** when SSHCode recognizes
-the Muse launcher; otherwise update Muse on that host manually.
+Install Muse on the computer that runs the chat. Updates can run from **Settings → Providers** when SSHCode recognizes
+the Muse launcher. Otherwise update Muse on that computer.
 
 To stop using Muse in an environment, disable it in **Settings → Providers**.
 This keeps the host's Muse login, thread history, and workspace files.

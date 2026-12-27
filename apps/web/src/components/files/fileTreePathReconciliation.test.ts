@@ -1,6 +1,7 @@
+import { FileTree } from "@pierre/trees";
 import { describe, expect, it } from "vite-plus/test";
 
-import { buildFileTreePathUpdates } from "./fileTreePathReconciliation";
+import { buildFileTreePathUpdates, updateFileTreePaths } from "./fileTreePathReconciliation";
 
 describe("buildFileTreePathUpdates", () => {
   it("updates only paths that changed", () => {
@@ -28,4 +29,21 @@ describe("buildFileTreePathUpdates", () => {
     const paths = ["src/", "src/index.ts"];
     expect(buildFileTreePathUpdates(paths, [...paths])).toEqual([]);
   });
+});
+
+it("keeps the file marked with the arrows when more matches arrive", () => {
+  const paths = ["src/a.ts", "src/b.ts"];
+  const more = [...paths, "src/another.ts"];
+  const model = new FileTree({ paths, fileTreeSearchMode: "hide-non-matches" });
+  try {
+    model.setSearch(".ts");
+    model.focusNextSearchMatch();
+    expect(model.getFocusedPath()).toBe("src/b.ts");
+    updateFileTreePaths(model, paths, more);
+    expect(model.getFocusedPath()).toBe("src/b.ts");
+    updateFileTreePaths(model, more, ["src/a.ts"]);
+    expect(model.getFocusedPath()).toBe("src/a.ts");
+  } finally {
+    model.cleanUp();
+  }
 });

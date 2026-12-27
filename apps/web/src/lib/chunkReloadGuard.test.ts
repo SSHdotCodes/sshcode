@@ -213,6 +213,24 @@ describe("a chunk that fails in a window on screen", () => {
     expect(reload).not.toHaveBeenCalled();
   });
 
+  it("does not reload when the panel retry succeeds before the error handler runs", async () => {
+    const { fail, reload, server } = openWindow();
+    const load = async () => {
+      if (server.up) return "panel";
+      const error = missing();
+      fail(error);
+      throw error;
+    };
+    const opened = trackRequiredChunkLoad(load, async () => {
+      const answered = server.up;
+      server.up = true;
+      return answered;
+    });
+    await expect(opened).resolves.toBe("panel");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reload).not.toHaveBeenCalled();
+  });
+
   it("still reloads for a page that failed at the same moment as such a part", async () => {
     const { answers, fail, reload, server } = openWindow({ answerMs: 50 });
     const load = async () => {

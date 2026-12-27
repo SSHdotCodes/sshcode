@@ -28,7 +28,7 @@ export function ProjectsSettings() {
         </SettingsPageContainer>
       ) : (
         <SettingsScopeNotice target="project">
-          Choose a project to manage its name, icon, checkouts and actions.
+          Manage the project’s name, icon, checkouts and actions.
         </SettingsScopeNotice>
       )}
     </div>

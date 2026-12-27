@@ -75,6 +75,36 @@ function importedItem(
 }
 
 it.layer(layerTest)("ContextHandoffService legacy import", (it) => {
+  it.effect("leaves withdrawn replies out of fork summaries and history", () =>
+    Effect.gen(function* () {
+      const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+      const handoff = yield* service.prepareForkDelta({
+        sourceThreadId: ThreadId.make("thread:legacy-context"),
+        targetThreadId: ThreadId.make("thread:target"),
+        targetRunId: RunId.make("run:next"),
+        transferId: null,
+        fromProviderThreadIds: [],
+        toProviderThreadId: ProviderThreadId.make("provider-thread:next"),
+        fromProviderInstanceId: ProviderInstanceId.make("claudeAgent"),
+        toProviderInstanceId: ProviderInstanceId.make("codex"),
+        coveredRunOrdinals: { from: 1, to: 1 },
+        deltaItems: [
+          {
+            ...importedItem({ role: "assistant", id: "first", text: "", ordinal: 1 }),
+            status: "cancelled",
+          },
+          importedItem({ role: "assistant", id: "final", text: "Done.", ordinal: 2 }),
+        ],
+        createdAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
+      });
+      assert.equal(handoff.summaryText.split("Fork delta:\n")[1], "- Assistant: Done.");
+      assert.deepEqual(
+        handoff.history?.messages.map((message) => message.text),
+        ["Done."],
+      );
+    }),
+  );
+
   it.effect("tells the next provider where pasted text is saved", () =>
     Effect.gen(function* () {
       const service = yield* ContextHandoffService.ContextHandoffServiceV2;

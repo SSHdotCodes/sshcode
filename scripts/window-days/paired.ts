@@ -1,6 +1,15 @@
 /// <reference lib="dom" />
 import type { Page } from "playwright-core";
-import { contents, emptyChat, onMac, same, screen, settled, type Chat } from "./observe.ts";
+import {
+  contents,
+  emptyChat,
+  onMac,
+  readSidebar,
+  same,
+  screen,
+  settled,
+  type Chat,
+} from "./observe.ts";
 
 export async function front(page: Page, peer: Page | null) {
   if (peer) await peer.evaluate(() => window.day.focus(false));
@@ -41,7 +50,12 @@ export async function results(page: Page, label: Filter, matches: string[], reta
 // Compare before bringing either window forward or opening a fresh one. Opening a
 // chat can itself fix a stale read receipt, title or draft. Order can legitimately
 // differ when the pointer or the open chat holds a row in place.
-export async function checkWindows(pages: Page[], chats: Map<string, Chat>, ids: Set<string>) {
+export async function checkWindows(
+  home: string,
+  pages: Page[],
+  chats: Map<string, Chat>,
+  ids: Set<string>,
+) {
   const rows = [...ids].sort();
   // Every action leaves its cards answered and replies read. One settled chat
   // comes from the seed, and settling chat-6 puts a second one beside it.
@@ -51,6 +65,11 @@ export async function checkWindows(pages: Page[], chats: Map<string, Chat>, ids:
     async () => {
       const views = await Promise.all(pages.map((p) => p.evaluate(screen)));
       const faults = [];
+      // The first window can hide a deleted row before the server commits.
+      // Both windows and the server must settle on the day's list together.
+      const server = readSidebar(home);
+      const saved = [...server.keys()].sort();
+      if (!same(saved, rows)) faults.push({ server: saved });
       for (const v of views) {
         const messageIds = v.messages.flatMap((m) => (m.id ? [m.id] : []));
         if (new Set(messageIds).size !== messageIds.length)
@@ -58,6 +77,11 @@ export async function checkWindows(pages: Page[], chats: Map<string, Chat>, ids:
         const present = v.rows.map((row) => row.id).sort();
         if (!same(present, rows) || v.filter !== "All" || !same(v.counts, counts))
           faults.push({ present, filter: v.filter, counts: v.counts });
+        for (const row of v.rows) {
+          const title = server.get(row.id);
+          if (title === undefined || !row.name?.startsWith(title))
+            faults.push({ id: row.id, shown: row.name, title });
+        }
         const expected = chats.get(v.chat) ?? emptyChat();
         const seen = contents(v);
         if (!same(seen, { ...expected, draft: expected.draft.join("") }))

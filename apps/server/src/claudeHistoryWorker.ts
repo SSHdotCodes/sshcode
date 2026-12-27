@@ -1,5 +1,6 @@
 import {
   forkSession,
+  type ForkSessionOptions,
   getSessionMessages,
   getSubagentMessages,
 } from "@anthropic-ai/claude-agent-sdk";
@@ -22,6 +23,25 @@ export const ClaudeHistoryOptions = Schema.Struct({
 });
 const decodeHistoryOptions = Schema.decodeSync(Schema.fromJsonString(ClaudeHistoryOptions));
 
+/** A moved chat may still live in its old folder. If the current transcript exists, a
+ * failed cut or write must never fall back to a stale copy with the same session id. */
+export async function forkClaudeSession(sessionId: string, options: ForkSessionOptions) {
+  try {
+    return await forkSession(sessionId, options);
+  } catch (error) {
+    const { dir, ...anywhere } = options;
+    if (
+      !dir ||
+      !(error instanceof Error) ||
+      error.message !== `Session ${sessionId} not found in project directory for ${dir}`
+    )
+      throw error;
+    return forkSession(sessionId, anywhere).catch(() => {
+      throw error;
+    });
+  }
+}
+
 export async function runClaudeHistoryWorker(
   method: string | undefined,
   sessionId: string | undefined,
@@ -35,7 +55,7 @@ export async function runClaudeHistoryWorker(
       result = await getSessionMessages(sessionId, options);
       break;
     case "forkSession":
-      result = await forkSession(sessionId, options);
+      result = await forkClaudeSession(sessionId, options);
       break;
     // Only the answer travels back: a long chat's messages overflow the pipe.
     case "holdsMessage":

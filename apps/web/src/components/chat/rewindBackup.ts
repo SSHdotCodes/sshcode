@@ -108,14 +108,6 @@ export function forgetRewinds(chats: string): void {
   }
 }
 
-/** A queued message stays when the conversation goes back. */
-export function rewindThroughOrdinal(runs: OrchestrationV2ThreadProjection["runs"]): number {
-  return runs.reduce(
-    (last, run) => (run.status === "queued" ? last : Math.max(last, run.ordinal)),
-    0,
-  );
-}
-
 /** How a rewind ended that this page did not see the end of; `null` while nobody can tell. */
 export function rewindEnd(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,

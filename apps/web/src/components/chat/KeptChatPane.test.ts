@@ -18,6 +18,21 @@ function fixture() {
 }
 
 describe("kept chat pane registry", () => {
+  it("can read a dropped snapshot during render without notifying the returning chat", async () => {
+    const { registry, source, derived, pane, mounted, subscribe, seen } = fixture();
+    pane.registry.get(derived);
+    // The view can leave between rendering and subscribing. Its snapshot expires.
+    await settle();
+    expect(mounted()).toBe(false);
+    const release = subscribe();
+    expect(pane.registry.get(derived)).toEqual({ value: 1 });
+    expect(seen).toEqual([]);
+    registry.set(source, 2);
+    expect(seen).toEqual([2]);
+    release();
+    registry.dispose();
+  });
+
   it("holds a hidden view's atoms, by identity and silently, until it is shown again", async () => {
     const { registry, source, derived, pane, seen, subscribe, mounted } = fixture();
     const release = subscribe();

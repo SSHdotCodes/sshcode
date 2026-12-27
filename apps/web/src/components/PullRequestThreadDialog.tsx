@@ -1,3 +1,5 @@
+import { useRouter } from "@tanstack/react-router";
+import { checkoutFailure } from "./checkoutFailure";
 import {
   AuthOrchestrationOperateScope,
   type EnvironmentId,
@@ -60,7 +62,8 @@ export function PullRequestThreadDialog({
   const [reference, setReference] = useState(initialReference ?? "");
   const [referenceDirty, setReferenceDirty] = useState(false);
   const [preparingMode, setPreparingMode] = useState<"local" | "worktree" | null>(null);
-  const [prepareErrorMessage, setPrepareErrorMessage] = useState<string | null>(null);
+  const router = useRouter();
+  const [prepareError, setPrepareError] = useState<ReturnType<typeof checkoutFailure> | null>(null);
   const [debouncedReference, referenceDebouncer] = useDebouncedValue(
     reference,
     { wait: 450 },
@@ -158,7 +161,7 @@ export function PullRequestThreadDialog({
       if (!parsedReference || !resolvedPullRequest || !cwd) {
         return;
       }
-      setPrepareErrorMessage(null);
+      setPrepareError(null);
       setPreparingMode(mode);
       const result = await preparePullRequestThreadAction.run({
         reference: parsedReference,
@@ -170,7 +173,9 @@ export function PullRequestThreadDialog({
         if (isAtomCommandInterrupted(result)) {
           preparePullRequestThreadAction.resetError();
         } else {
-          setPrepareErrorMessage(gitFailureDescription(squashAtomCommandFailure(result)));
+          setPrepareError(
+            checkoutFailure(squashAtomCommandFailure(result), environmentId, threadId, router),
+          );
         }
         return;
       }
@@ -191,6 +196,7 @@ export function PullRequestThreadDialog({
       parsedReference,
       preparePullRequestThreadAction,
       resolvedPullRequest,
+      router,
       threadId,
     ],
   );
@@ -204,7 +210,7 @@ export function PullRequestThreadDialog({
         : null;
   const errorMessage =
     validationMessage ??
-    prepareErrorMessage ??
+    prepareError?.description ??
     (resolvedPullRequest === null && pullRequestResolution.error
       ? pullRequestResolution.error
       : preparePullRequestThreadAction.error
@@ -243,6 +249,8 @@ export function PullRequestThreadDialog({
               onChange={(event) => {
                 setReferenceDirty(true);
                 setReference(event.target.value);
+                setPrepareError(null);
+                preparePullRequestThreadAction.resetError();
               }}
               onKeyDown={(event) => {
                 if (event.key !== "Enter") {
@@ -286,6 +294,18 @@ export function PullRequestThreadDialog({
           {errorMessage ? (
             <p role="alert" className="text-destructive text-xs">
               {errorMessage}
+              {prepareError?.actionProps && !validationMessage ? (
+                <Button
+                  variant="link"
+                  size="xs"
+                  onClick={() => {
+                    onOpenChange(false);
+                    prepareError.actionProps?.onClick();
+                  }}
+                >
+                  Open chat
+                </Button>
+              ) : null}
             </p>
           ) : null}
         </DialogPanel>

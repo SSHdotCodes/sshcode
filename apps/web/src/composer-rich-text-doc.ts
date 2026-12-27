@@ -5,7 +5,14 @@ import { Blockquote } from "@tiptap/extension-blockquote";
 import { CodeBlock } from "@tiptap/extension-code-block";
 import { Heading } from "@tiptap/extension-heading";
 import { HorizontalRule } from "@tiptap/extension-horizontal-rule";
-import { type Command, type Editor, Extension, markInputRule, mergeAttributes } from "@tiptap/core";
+import {
+  type Command,
+  type Editor,
+  Extension,
+  InputRule,
+  markInputRule,
+  mergeAttributes,
+} from "@tiptap/core";
 import { BulletList, ListItem, OrderedList } from "@tiptap/extension-list";
 import { TaskItem } from "@tiptap/extension-task-item";
 import { TaskList } from "@tiptap/extension-task-list";
@@ -16,6 +23,8 @@ import {
   TextSelection,
   type Transaction,
 } from "@tiptap/pm/state";
+import { Transform } from "@tiptap/pm/transform";
+import StarterKit from "@tiptap/starter-kit";
 
 import { splitPromptIntoComposerSegments } from "~/composer-editor-mentions";
 import { nextOrderedMarkerText } from "~/composer-list-continuation";
@@ -64,6 +73,57 @@ const TIPTAP_TO_MARK: Record<string, RichTextMark> = {
 };
 
 /**
+ * Lets a typing rule style text only while the message stays exactly as it was typed. Tiptap's
+ * rules pair any two delimiters, so `2 * 3 * 4`, `rm *.log *.tmp` or a `*` inside a code span
+ * became styled text that was then sent with its delimiters somewhere else.
+ */
+function keepsTypedText(rule: InputRule): InputRule {
+  return new InputRule({
+    find: rule.find,
+    undoable: rule.undoable,
+    handler: (props) => {
+      const { state, range, match } = props;
+      // The last typed characters are part of the match, but not in the document yet.
+      const at = Math.min(state.selection.from, range.to);
+      const typed = match[0].slice(at - range.from);
+      const outerMarks = state.storedMarks ?? state.doc.resolve(at).marks();
+      const literal = new Transform(state.doc);
+      if (typed) {
+        literal.replaceWith(at, range.to, state.schema.text(typed, outerMarks));
+      }
+      if (rule.handler(props) === null) return null;
+      if (serializeEditorDoc(state.tr.doc).value !== serializeEditorDoc(literal.doc).value) {
+        return null;
+      }
+      // Tiptap's markInputRule exits only its own mark, starting from the end of the wrapped span.
+      // When that span ends in another mark (such as `**a `b`**`), that inner mark would leak onto
+      // the text typed after it; restore the marks active outside the span instead.
+      if (state.tr.storedMarks !== null) {
+        state.tr.setStoredMarks(outerMarks);
+      }
+      return undefined;
+    },
+  });
+}
+
+const TYPED_MARKS = new Set(["bold", "italic", "strike"]);
+
+/** Tiptap's starter kit for the composer: its bold, italic and strike leave typed text alone. */
+export const ComposerStarterKit = StarterKit.extend({
+  addExtensions() {
+    return (this.parent?.() ?? []).map((extension) =>
+      TYPED_MARKS.has(extension.name)
+        ? extension.extend({
+            addInputRules() {
+              return (this.parent?.() ?? []).map(keepsTypedText);
+            },
+          })
+        : extension,
+    );
+  },
+});
+
+/**
  * Tiptap's code mark excludes every other mark, which rejects the `bold+code`
  * spans markdown like `**\`x\`**` parses into and drops the whole insert.
  * Code nests inside emphasis here, so it only excludes itself like the rest.
@@ -73,6 +133,9 @@ export const ComposerCodeExtension = Code.extend({
   // ArrowRight leaves code through the caret stops at styled edges, so the
   // stock exit (inserting a space at the end of a line) is not needed.
   exitable: false,
+  addInputRules() {
+    return (this.parent?.() ?? []).map(keepsTypedText);
+  },
 });
 
 /**
@@ -113,7 +176,49 @@ export const ComposerUnderscoreExtension = Extension.create({
             }),
           ]
         : []),
-    ];
+    ].map(keepsTypedText);
+  },
+  addProseMirrorPlugins() {
+    return [wordAfterUnderscoresPlugin];
+  },
+});
+
+const WORD_AFTER_UNDERSCORES = /^[\p{L}\p{N}_]$/u;
+
+/**
+ * `_my_var` looks styled until the letter after its second underscore. Markdown reads no style
+ * there, so the underscores become plain text again instead of turning into stars. Runs as a
+ * ProseMirror text-input handler rather than a Tiptap InputRule so it still fires when the
+ * underscored span ends in inline code (such as `` __a `b`__c ``).
+ */
+const wordAfterUnderscoresPlugin = new Plugin({
+  props: {
+    handleTextInput(view, from, to, text) {
+      if (view.composing || from !== to || !WORD_AFTER_UNDERSCORES.test(text)) return false;
+      const { state } = view;
+      const $from = state.doc.resolve(from);
+      if ($from.parent.type.spec.code) return false;
+      const before = $from.nodeBefore;
+      const mark = before?.marks.find((candidate) => candidate.attrs.underscored === true);
+      // Text typed inside the style goes on in it; only an exited underscored span unwraps.
+      if (!before || !mark || !state.storedMarks) return false;
+      if (mark.type.isInSet(state.storedMarks)) return false;
+      let start = from;
+      state.doc.nodesBetween($from.start(), from, (node, pos) => {
+        if (!node.isInline) return;
+        if (!mark.isInSet(node.marks)) start = from;
+        else if (start === from) start = pos;
+      });
+      const delimiter = mark.type.name === "bold" ? "__" : "_";
+      const plain = state.storedMarks;
+      view.dispatch(
+        state.tr
+          .removeMark(start, from, mark)
+          .insert(from, state.schema.text(`${delimiter}${text}`, plain))
+          .insert(start, state.schema.text(delimiter, plain)),
+      );
+      return true;
+    },
   },
 });
 
@@ -142,7 +247,7 @@ function withoutBlockChords<Shortcuts extends Record<string, unknown>>(
  */
 const LIST_ITEM_CONTENT = "paragraph list*";
 
-/** Task lists come from `- [ ]` alone; Mod-Shift-9 would nest one in a quote. */
+/** Mod-Shift-9 would nest a task list in a quote. */
 export const ComposerTaskListExtension = TaskList.extend({
   addKeyboardShortcuts() {
     return withoutBlockChords(this.parent?.(), ["Mod-Shift-9"]);
@@ -157,17 +262,15 @@ export const ComposerTaskListExtension = TaskList.extend({
  */
 const LIST_NESTING_KEYS = ["Tab", "Shift-Tab"];
 
-/**
- * Task list items keep their exact source indent in an attribute so nesting
- * round-trips byte-identically. Checkbox case (`[X]`) normalizes to `[x]`,
- * which reads back the same.
- */
+/** The checkbox can change state without changing its bullet or the case of its check. */
 export const ComposerTaskItemExtension = TaskItem.extend({
   content: LIST_ITEM_CONTENT,
   addAttributes() {
     return {
       ...this.parent?.(),
       indent: { default: "" },
+      marker: { default: "-" },
+      check: { default: "x" },
       markerSpace: { default: " " },
       contentSpace: { default: null },
     };
@@ -186,8 +289,8 @@ export const ComposerTaskItemExtension = TaskItem.extend({
  * Neither delimiter owns a document character, so the caret can never land
  * inside a fence — the same deal as a checkbox marker.
  *
- * An empty block written with a blank line (```` ```\n\n``` ````) canonicalizes
- * to the blank-free form, which reads back the same.
+ * ProseMirror has no text node for an empty string. Remember whether there
+ * was a line of code, so a blank line is distinct from no line at all.
  */
 export const ComposerCodeBlockExtension = CodeBlock.extend({
   addAttributes() {
@@ -195,6 +298,7 @@ export const ComposerCodeBlockExtension = CodeBlock.extend({
       ...this.parent?.(),
       language: { default: "" },
       fence: { default: "```" },
+      hasBodyLine: { default: false, rendered: false },
       close: { default: "\n```" },
     };
   },
@@ -259,7 +363,8 @@ function codeBlockSource(
   // An unclosed fence runs to the end of the draft, so with a block after it
   // the fence is written closed, or the next rebuild would read that block as code.
   if (!close && followed) close = `\n${fence}`;
-  return { open: `${fence}${language}${content ? "\n" : ""}`, content, close };
+  const open = `${fence}${language}${content || attrs.hasBodyLine ? "\n" : ""}`;
+  return { open, content, close };
 }
 
 /**
@@ -398,22 +503,24 @@ function randomNodeKey(): string {
 
 interface TaskLinePrefix {
   indent: string;
-  checked: boolean;
+  marker: string;
+  check: string;
   markerSpace: string;
   contentSpace: string;
 }
 
 function parseTaskPrefix(head: string): { prefix: TaskLinePrefix; markerLength: number } | null {
-  const match = head.match(/^([ \t]*)-([ \t]+)\[([ xX])\]([ \t]*)/);
+  const match = head.match(/^([ \t]*)([-*+])([ \t]+)\[([ xX])\]([ \t]*)/);
   if (!match) return null;
   const after = head.slice(match[0].length);
-  if (after.length > 0 && !match[4]) return null;
+  if (after.length > 0 && !match[5]) return null;
   return {
     prefix: {
       indent: match[1] ?? "",
-      checked: (match[3] ?? " ").toLowerCase() === "x",
-      markerSpace: match[2]!,
-      contentSpace: match[4]!,
+      marker: match[2]!,
+      markerSpace: match[3]!,
+      check: match[4]!,
+      contentSpace: match[5]!,
     },
     markerLength: match[0].length,
   };
@@ -477,7 +584,7 @@ function parseListPrefix(line: string): { prefix: ListLinePrefix; markerLength: 
 
 /** Items of one kind and marker family belong to one list; a change starts a sibling list. */
 function listKey(prefix: ListLinePrefix): string {
-  if (prefix.kind === "task") return "task";
+  if (prefix.kind === "task") return `task:${prefix.marker}`;
   if (prefix.kind === "ordered") return `ordered:${prefix.marker.slice(-1)}`;
   return `bullet:${prefix.marker}`;
 }
@@ -562,7 +669,8 @@ function listJson(list: PendingList): InlineJson {
       return {
         type: "taskItem",
         attrs: {
-          checked: item.prefix.checked,
+          ...taskCheckAttributes(item.prefix.check),
+          marker: item.prefix.marker,
           indent: item.prefix.indent,
           markerSpace: item.prefix.markerSpace,
           contentSpace: item.prefix.contentSpace,
@@ -752,7 +860,7 @@ export function buildTiptapContent(
     entries.push({
       code: {
         type: "codeBlock",
-        attrs: { language, fence: opening.fence, close },
+        attrs: { language, fence: opening.fence, close, hasBodyLine: body.length > 0 },
         ...(content ? { content: [{ type: "text", text: content }] } : {}),
       },
     });
@@ -1149,6 +1257,7 @@ function alignListItemWithSiblings(tr: Transaction, itemType: string): void {
   if (!sibling) return;
   const attrs: Record<string, unknown> = { ...item.attrs, indent: sibling.attrs.indent };
   if (item.type.name === "taskItem") {
+    attrs.marker = sibling.attrs.marker;
     attrs.markerSpace = sibling.attrs.markerSpace;
   } else {
     const marker = typeof sibling.attrs.marker === "string" ? sibling.attrs.marker : "-";
@@ -1210,6 +1319,10 @@ export function splitOrLiftListItem(editor: Editor): boolean {
   return editor.can().command(move) && editor.chain().command(move).run();
 }
 
+export function taskCheckAttributes(check: string) {
+  return { checked: check === "x" || check === "X", check: check === "X" ? "X" : "x" };
+}
+
 /**
  * Deletes `from`–`to`, the typed `[ ]` at the start of a bullet item's text,
  * and makes that item a task where it stands. A task list holds only tasks, so
@@ -1221,7 +1334,7 @@ export function convertBulletItemToTask(
   tr: Transaction,
   from: number,
   to: number,
-  checked: boolean,
+  check: string,
 ): void {
   tr.delete(from, to);
   const $pos = tr.doc.resolve(from);
@@ -1239,7 +1352,12 @@ export function convertBulletItemToTask(
   const markerSpace =
     typeof item.attrs.space === "string" && item.attrs.space ? item.attrs.space : " ";
   const task = schema.nodes.taskItem!.create(
-    { checked, indent: item.attrs.indent, markerSpace },
+    {
+      ...taskCheckAttributes(check),
+      marker: item.attrs.marker,
+      indent: item.attrs.indent,
+      markerSpace,
+    },
     item.content,
   );
   const lists = [
@@ -1320,7 +1438,9 @@ function listItemPrefix(item: ProseMirrorNode, empty: boolean): string {
         : empty
           ? ""
           : " ";
-    return `${indent}-${markerSpace}[${attrs.checked === true ? "x" : " "}]${contentSpace}`;
+    const marker = attrs.marker === "*" || attrs.marker === "+" ? attrs.marker : "-";
+    const check = attrs.check === "X" ? "X" : "x";
+    return `${indent}${marker}${markerSpace}[${attrs.checked === true ? check : " "}]${contentSpace}`;
   }
   const marker = typeof attrs.marker === "string" && attrs.marker ? attrs.marker : "-";
   // A bare `-` keeps its missing space only while the item is empty: once it

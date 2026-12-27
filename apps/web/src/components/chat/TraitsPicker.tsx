@@ -114,6 +114,8 @@ export interface TraitsPersistence {
 }
 
 const ULTRATHINK_PROMPT_PREFIX = "Ultrathink:\n";
+// Only remove the separator the prefix contributed. The next line may start with code.
+const withoutUltrathinkPrefix = (prompt: string) => prompt.replace(/^Ultrathink:(?:\r?\n| )?/i, "");
 
 function DefaultBadge() {
   return (
@@ -197,7 +199,7 @@ function getSelectedTraits(
 
   // Check if "ultrathink" appears in the body text (not just our prefix)
   const ultrathinkInBodyText =
-    ultrathinkPromptControlled && isClaudeUltrathinkPrompt(prompt.replace(/^Ultrathink:\s*/i, ""));
+    ultrathinkPromptControlled && isClaudeUltrathinkPrompt(withoutUltrathinkPrefix(prompt));
   const effort =
     (ultrathinkPromptControlled
       ? "ultrathink"
@@ -381,15 +383,14 @@ export function useTraitsSelection({
     if (descriptor.promptInjectedValues?.includes(value)) {
       const nextPrompt =
         prompt.trim().length === 0
-          ? ULTRATHINK_PROMPT_PREFIX
-          : applyClaudePromptEffortPrefix(prompt, "ultrathink");
+          ? ULTRATHINK_PROMPT_PREFIX + prompt
+          : applyClaudePromptEffortPrefix(prompt, "ultrathink", { preserveWhitespace: true });
       onPromptChange(nextPrompt);
       return;
     }
     if (ultrathinkInBodyText && descriptor.id === primarySelectDescriptor?.id) return;
     if (ultrathinkPromptControlled && descriptor.id === primarySelectDescriptor?.id) {
-      const stripped = prompt.replace(/^Ultrathink:\s*/i, "");
-      onPromptChange(stripped);
+      onPromptChange(withoutUltrathinkPrefix(prompt));
     }
     updateDescriptor(descriptor.id, value);
   };

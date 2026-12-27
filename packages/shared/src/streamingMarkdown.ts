@@ -35,11 +35,11 @@ interface Fences {
   readonly closedEnd: number;
 }
 
-function findFences(text: string): Fences {
+function findFences(text: string, line = FENCE_LINE): Fences {
   let open: { mark: string; start: number } | null = null;
   let closedEnd = 0;
   if (!text.includes("```") && !text.includes("~~~")) return { open, closedEnd };
-  for (const match of text.matchAll(FENCE_LINE)) {
+  for (const match of text.matchAll(line)) {
     const mark = match[1]!;
     const rest = match[2]!;
     if (open === null) {
@@ -51,6 +51,11 @@ function findFences(text: string): Fences {
     }
   }
   return { open, closedEnd };
+}
+
+/** A quoted or listed fence cannot swallow the next top-level message in a transcript. */
+export function mayHaveOpenTopLevelFence(text: string): boolean {
+  return findFences(text, /^ {0,3}(`{3,}|~{3,})(.*)$/gm).open !== null;
 }
 
 /** Drops a fence that is still being typed from the end of an open code block. */

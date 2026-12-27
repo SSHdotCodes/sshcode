@@ -1,3 +1,4 @@
+import "../test/keepContracts";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { afterEach, expect, it, vi } from "vite-plus/test";

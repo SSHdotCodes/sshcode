@@ -10,10 +10,12 @@ import {
   RuntimeRequestId,
   TurnItemId,
   type OrchestrationV2TurnItem,
+  type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
+import { applyOrchestrationV2ProjectionEvent } from "./orchestrationV2Projection.ts";
 import { v2Projection, v2ThreadId } from "./orchestrationV2TestFixtures.ts";
 import { EMPTY_V2_ITEM_SUPPORT, resolveV2ItemSupport, v2ItemSupportEqual } from "./itemSupport.ts";
 
@@ -171,6 +173,30 @@ describe("resolveV2ItemSupport", () => {
     expect(support.providerThread).toBe(providerThread);
     expect(support.providerTurn).toBe(providerTurn);
     expect(support.runtimeRequest).toBe(runtimeRequest);
+  });
+
+  it("finds a running command without reading completed IDs again after a stream update", () => {
+    let reads = 0;
+    const history = Array.from({ length: 100 }, (_, index) => ({
+      ...commandItem,
+      get id() {
+        reads++;
+        return TurnItemId.make(`history-${index}`);
+      },
+    }));
+    const changed = applyOrchestrationV2ProjectionEvent(
+      { ...v2Projection, turnItems: [...history, commandItem] },
+      {
+        id: "command",
+        type: "turn-item.updated",
+        threadId: v2ThreadId,
+        occurredAt: now,
+        payload: { ...commandItem, output: "now running" },
+      } as OrchestrationV2DomainEvent,
+    )!;
+    reads = 0;
+    expect(resolveV2ItemSupport(changed, itemId).item).toBe(changed.turnItems.at(-1));
+    expect(reads).toBe(0);
   });
 
   it("resolves synthetic items from the authoritative visible sequence", () => {

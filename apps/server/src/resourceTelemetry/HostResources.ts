@@ -1,7 +1,6 @@
 import * as NodeOS from "node:os";
 import type { HostResourcesSnapshot } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -11,7 +10,10 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 export class HostResources extends Context.Service<
   HostResources,
-  { readonly read: Effect.Effect<HostResourcesSnapshot> }
+  {
+    readonly read: Effect.Effect<HostResourcesSnapshot>;
+    readonly availableMemoryBytes: Effect.Effect<number>;
+  }
 >()("t3/resourceTelemetry/HostResources") {}
 
 function readCpu() {
@@ -43,7 +45,7 @@ const make = Effect.fn("makeHostResources")(function* () {
   const platform = yield* HostProcess.Platform;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
-  const sample = Effect.fn("HostResources.sample")(function* () {
+  const sampleCpu = Effect.fn("HostResources.sampleCpu")(function* () {
     const previousCpu = readCpu();
     // CPU counters need two readings; idle servers do no polling or process scans.
     yield* Effect.sleep("200 millis");
@@ -54,6 +56,14 @@ const make = Effect.fn("makeHostResources")(function* () {
       previousCpu.count === cpu.count && totalDelta > 0 && idleDelta >= 0
         ? Math.min(1, Math.max(0, 1 - idleDelta / totalDelta))
         : null;
+    return {
+      sampledAt: DateTime.toEpochMillis(yield* DateTime.now),
+      cpuUtilization,
+      cpuCount: cpu.count,
+    };
+  });
+
+  const sampleMemory = Effect.fn("HostResources.sampleMemory")(function* () {
     const totalMemoryBytes = NodeOS.totalmem();
     // On Windows libuv returns GlobalMemoryStatusEx.ullAvailPhys, including standby memory.
     let availableMemoryBytes = NodeOS.freemem();
@@ -73,21 +83,20 @@ const make = Effect.fn("makeHostResources")(function* () {
       availableMemoryBytes = darwinAvailableMemory(output) ?? availableMemoryBytes;
     }
     return {
-      sampledAt: DateTime.toEpochMillis(yield* DateTime.now),
-      cpuUtilization,
-      cpuCount: cpu.count,
       availableMemoryBytes: Math.min(totalMemoryBytes, Math.max(0, availableMemoryBytes)),
       totalMemoryBytes,
     };
   });
 
-  // One server-lifetime cache deduplicates simultaneous requests from all sockets.
-  const cache = yield* Cache.make({
-    capacity: 1,
-    lookup: (_key: "host") => sample(),
-    timeToLive: "5 seconds",
+  // Share each sample across callers. Agents already have load averages and need only memory.
+  const cpu = yield* Effect.cachedWithTTL(sampleCpu(), "5 seconds");
+  const memory = yield* Effect.cachedWithTTL(sampleMemory(), "5 seconds");
+  return HostResources.of({
+    read: Effect.gen(function* () {
+      return { ...(yield* cpu), ...(yield* memory) };
+    }),
+    availableMemoryBytes: Effect.map(memory, (sample) => sample.availableMemoryBytes),
   });
-  return HostResources.of({ read: Cache.get(cache, "host") });
 });
 
 export const layer = Layer.effect(HostResources, make());

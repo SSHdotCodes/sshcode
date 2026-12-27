@@ -76,6 +76,10 @@ export const make = Effect.gen(function* () {
       platform === "linux" ? resolveEarlyLinuxElectronOptionsFromProcess(homeDirectory) : null;
 
     if (linux !== null) {
+      // An AppImage tells the app its own name in ARGV0. zsh gives an inherited ARGV0 to every command it
+      // starts, so programs that look at their name (python, mise, reboot) fail for agents and at sign-in.
+      if (process.env.APPIMAGE !== undefined) delete process.env.ARGV0;
+
       // The portal also requires a valid desktop entry. An AppImage update may
       // have removed the executable referenced by the previous launch's entry.
       try {

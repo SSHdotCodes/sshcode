@@ -1,5 +1,6 @@
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { resolveMobileMarkdownMediaSource } from "../../lib/markdownMediaSource";
+import { frontMatterAsCode } from "@t3tools/shared/markdownFrontMatter";
 import { getBrowseDirectoryPath } from "@t3tools/client-runtime/state/projects";
 import { useCallback, useMemo, useState } from "react";
 import { RefreshControl, ScrollView, View } from "react-native";
@@ -26,7 +27,7 @@ import {
   type MarkdownImageRenderer,
   type NativeMarkdownTextStyle,
 } from "../../native/SelectableMarkdownText";
-import { resolveWorkspaceFilePath } from "./filePath";
+import { hrefInMarkdownFile, linkedFileInMarkdownFile, resolveWorkspaceFilePath } from "./filePath";
 
 interface MarkdownPreviewStyles {
   readonly nativeTextStyle: NativeMarkdownTextStyle;
@@ -97,7 +98,10 @@ export function FileMarkdownPreview(props: {
   /** Absent for a file opened from a project draft, which has no thread yet. */
   readonly threadId: ThreadId | null;
   readonly onRefresh?: () => Promise<void> | void;
+  /** Absent for an attachment, whose links name files the phone cannot open. */
+  readonly onOpenFile?: (path: string, line?: number) => void;
 }) {
+  const { cwd, relativePath, onOpenFile } = props;
   const [isPullRefreshing, setIsPullRefreshing] = useState(false);
   const [expandedFile, setExpandedFile] = useState<FilePreviewSource | null>(null);
   const [expandedVideo, setExpandedVideo] = useState<VideoPreviewSource | null>(null);
@@ -118,15 +122,18 @@ export function FileMarkdownPreview(props: {
   );
   const renderImage = useCallback<MarkdownImageRenderer>(
     (image) => {
-      const media = resolveMobileMarkdownMediaSource(image.href, {
+      const imageHref = hrefInMarkdownFile({ cwd, relativePath }, image.href);
+      const media = resolveMobileMarkdownMediaSource(imageHref, {
         threadId: props.threadId ?? undefined,
         workspaceRoot: markdownDirectory,
+        threadRoot: cwd,
         imageEmbed: true,
       });
-      const preview = resolveMarkdownMediaPreview(image.href, {
+      const preview = resolveMarkdownMediaPreview(imageHref, {
         environmentId: props.environmentId,
         threadId: props.threadId ?? undefined,
         workspaceRoot: markdownDirectory,
+        threadRoot: cwd,
         captured: props.captured,
         imageEmbed: true,
       });
@@ -178,21 +185,31 @@ export function FileMarkdownPreview(props: {
         />
       );
     },
-    [markdownDirectory, props.environmentId, props.threadId, props.captured],
+    [markdownDirectory, cwd, relativePath, props.environmentId, props.threadId, props.captured],
   );
   const styles = useMarkdownPreviewStyles();
-  const resolveImageSource = useMarkdownImageSource({
+  const resolveNativeImage = useMarkdownImageSource({
     environmentId: props.environmentId,
     threadId: props.threadId,
     workspaceRoot: markdownDirectory,
+    threadRoot: cwd,
     captured: props.captured,
   });
+  const resolveImageSource = useCallback<typeof resolveNativeImage>(
+    (image) =>
+      resolveNativeImage({
+        ...image,
+        href: hrefInMarkdownFile({ cwd, relativePath }, image.href),
+      }),
+    [cwd, relativePath, resolveNativeImage],
+  );
   const openMedia = useCallback(
     (href: string, imageEmbed = false) => {
-      const media = resolveMarkdownMediaPreview(href, {
+      const media = resolveMarkdownMediaPreview(hrefInMarkdownFile({ cwd, relativePath }, href), {
         environmentId: props.environmentId,
         threadId: props.threadId ?? undefined,
         workspaceRoot: markdownDirectory,
+        threadRoot: cwd,
         captured: props.captured,
         imageEmbed,
       });
@@ -201,7 +218,7 @@ export function FileMarkdownPreview(props: {
       else setExpandedFile(media.source);
       return true;
     },
-    [markdownDirectory, props.environmentId, props.threadId, props.captured],
+    [markdownDirectory, cwd, relativePath, props.environmentId, props.threadId, props.captured],
   );
   const onImagePress = useCallback(
     (href: string) => {
@@ -211,9 +228,12 @@ export function FileMarkdownPreview(props: {
   );
   const onLinkPress = useCallback(
     (href: string) => {
-      if (!openMedia(href)) void tryOpenExternalUrl(href, "markdown-link");
+      if (openMedia(href)) return;
+      const linked = onOpenFile && linkedFileInMarkdownFile({ cwd, relativePath }, href);
+      if (linked) onOpenFile(linked.path, linked.line);
+      else void tryOpenExternalUrl(href, "markdown-link");
     },
-    [openMedia],
+    [cwd, onOpenFile, openMedia, relativePath],
   );
 
   return (
@@ -232,7 +252,7 @@ export function FileMarkdownPreview(props: {
     >
       <View className="mx-auto w-full max-w-[760px]">
         <SelectableMarkdownText
-          markdown={props.markdown}
+          markdown={frontMatterAsCode(props.markdown)}
           onLinkPress={onLinkPress}
           renderImage={renderImage}
           resolveImageSource={resolveImageSource}

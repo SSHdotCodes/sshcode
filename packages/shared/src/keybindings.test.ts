@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   compileResolvedKeybindingsConfig,
   DEFAULT_RESOLVED_KEYBINDINGS,
+  fixedShortcutKey,
   mergeWithDefaultKeybindings,
   parseKeybindingShortcut,
   resolveEventKeys,
@@ -50,6 +51,14 @@ describe("non-US keyboard layout matching", () => {
     // German QWERTZ: "Z" sits on physical KeyY and "Y" sits on physical KeyZ.
     expect(resolveEventKeys({ ...base, key: "z", code: "KeyY" })).toEqual(new Set(["z"]));
     expect(resolveEventKeys({ ...base, key: "y", code: "KeyZ" })).toEqual(new Set(["y"]));
+  });
+
+  it("reads a fixed shortcut by its place only where the layout has no Latin letters", () => {
+    expect(fixedShortcutKey({ key: "\u0421", code: "KeyC" })).toBe("c");
+    expect(fixedShortcutKey({ key: "J", code: "KeyC" })).toBe("j");
+    expect(fixedShortcutKey({ key: ",", code: "KeyM" })).toBe(",");
+    expect(fixedShortcutKey({ key: "\u00e7", code: "KeyC", altKey: true })).toBe("\u00e7");
+    expect(fixedShortcutKey({ key: "Esc", code: "Escape" })).toBe("escape");
   });
 
   it("keeps US Shift punctuation pairs, AZERTY digits, non-Latin letters, and macOS Option-letter fallbacks", () => {

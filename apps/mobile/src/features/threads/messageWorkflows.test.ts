@@ -58,6 +58,7 @@ describe("message workflow availability", () => {
   it("offers editing only with a usable source and target checkpoint", () => {
     expect(editMessageTarget(input)).toEqual({
       turnCount: 0,
+      throughRunOrdinal: 1,
       canRestoreFiles: true,
       stoppedLatestRun: false,
       startsNewSession: false,
@@ -81,6 +82,7 @@ describe("message workflow availability", () => {
   it("says how the agent goes on when its rewind starts a new session", () => {
     const plan = {
       turnCount: 0,
+      throughRunOrdinal: 1,
       canRestoreFiles: true,
       stoppedLatestRun: false,
       startsNewSession: false,
@@ -145,6 +147,7 @@ describe("message workflow availability", () => {
     };
     expect(editMessageTarget({ ...input, projection: missing })).toEqual({
       turnCount: 0,
+      throughRunOrdinal: 1,
       canRestoreFiles: false,
       stoppedLatestRun: false,
       startsNewSession: false,
@@ -161,6 +164,7 @@ describe("message workflow availability", () => {
       }),
     ).toEqual({
       turnCount: 0,
+      throughRunOrdinal: 1,
       canRestoreFiles: false,
       stoppedLatestRun: true,
       startsNewSession: false,

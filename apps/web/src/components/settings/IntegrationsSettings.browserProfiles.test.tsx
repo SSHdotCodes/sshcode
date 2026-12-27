@@ -7,6 +7,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 const h = vi.hoisted(() => ({
+  desktop: true,
   clearServer: vi.fn(),
   clearCookies: vi.fn(),
   clearCache: vi.fn(),
@@ -17,7 +18,11 @@ const h = vi.hoisted(() => ({
   update: vi.fn(),
 }));
 vi.mock("../ui/toast", () => ({ toastManager: { add: h.toast } }));
-vi.mock("../../env", () => ({ isElectron: true }));
+vi.mock("../../env", () => ({
+  get isElectron() {
+    return h.desktop;
+  },
+}));
 vi.mock("../preview/previewBridge", () => ({
   previewBridge: {
     clearCookies: h.clearCookies,
@@ -88,6 +93,7 @@ const work: BrowserProfile = { id: "profile-work", name: "Work", kind: "persiste
 
 let root: Root;
 beforeEach(() => {
+  h.desktop = true;
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   Element.prototype.getAnimations = () => [];
   h.settings = { ...DEFAULT_CLIENT_SETTINGS, browserProfiles: [work] };
@@ -119,6 +125,28 @@ async function choose(item: string) {
   await press('[role="menuitem"]', item);
 }
 const dialog = () => document.querySelector('[role="alertdialog"]')?.textContent;
+
+it("lets a web client choose the integrated browser once a computer offers it", async () => {
+  h.desktop = false;
+  const click = (label: string) =>
+    act(async () => document.querySelector<HTMLElement>(`[aria-label="${label}"]`)!.click());
+  await act(async () => root.render(<IntegrationsSettingsPanel />));
+  await click("Open links in");
+  expect(document.querySelector('[role="option"]')).toBeNull();
+  await click("Auto-show floating preview");
+  expect(h.update).not.toHaveBeenCalled();
+  h.serverBrowsers = ["remote"];
+  await act(async () => root.render(<IntegrationsSettingsPanel />));
+  await click("Default browser zoom");
+  expect(document.querySelector('[role="option"]')).toBeNull();
+  await click("Auto-show floating preview");
+  expect(h.update).toHaveBeenCalledWith({ browserAutoShowFloatingPreview: false });
+  await click("Open links in");
+  await press('[role="option"]', "SSHCode");
+  expect(h.update).toHaveBeenCalledWith({ browserLinkTarget: "app" });
+  await click("Default browser viewport");
+  expect(document.querySelectorAll('[role="option"]').length).toBeGreaterThan(1);
+});
 
 it("asks before it signs a profile out of its sites", async () => {
   await choose("Clear cookies and cache");

@@ -13,8 +13,18 @@ ROOT=${SSHCODE_ROOT:-${0:A:h:h}}
 unset T3CODE_THREAD_ID
 cd "$ROOT" || exit 1
 if (( $# )); then PKGS=("$@"); else PKGS=(packages/*(/) apps/web apps/mobile apps/desktop apps/server); fi
-: > $LOG; failed=0
-has() { jq -e --arg s $2 '.scripts[$s] != null' $1/package.json >/dev/null 2>&1; }
+: > $LOG || exit 1
+failed=0
+has() {
+  jq -e --arg s $2 '.scripts[$s] != null' $1/package.json >/dev/null
+  local result=$?
+  # Only a false result means the package has no such script.
+  if (( result > 1 )); then
+    echo "FAIL: jq could not read $1/package.json" >> $LOG
+    exit 1
+  fi
+  return $result
+}
 for p in $PKGS; do
   if [ ! -f $p/package.json ]; then echo "TC $p: FAIL no package.json" >> $LOG; failed=1; continue; fi
   has $p typecheck || { echo "TC $p: no typecheck script" >> $LOG; continue; }

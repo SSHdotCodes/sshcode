@@ -80,14 +80,7 @@ function Tile(props: { item: ThreadMediaItem; environmentId: EnvironmentId; onOp
         onClick={props.onOpen}
         draggable={desktop.enabled}
         onDragStart={desktop.onDragStart}
-        onMouseEnter={() => {
-          if (desktop.enabled) void desktop.prepare();
-        }}
-        onFocus={() => {
-          if (desktop.enabled) void desktop.prepare();
-        }}
-        onMouseLeave={desktop.cancelPreparation}
-        onBlur={desktop.cancelPreparation}
+        onMouseDown={desktop.onMouseDown}
         onKeyDown={desktop.onKeyDown}
         aria-label={
           desktop.enabled

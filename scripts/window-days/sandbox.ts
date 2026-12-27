@@ -27,11 +27,12 @@ async function freePort() {
 // ui-bench-server strips inherited credentials, blocks outgoing connections and forwards TERM
 // to its own child. Wait for both to exit before reusing the port or removing the database.
 function start(home: string, port: number) {
-  const child = NodeChildProcess.spawn(
-    process.execPath,
-    [performanceScript("ui-bench-server.ts"), home, String(port)],
-    { stdio: ["ignore", "pipe", "pipe"] },
-  );
+  const launcher = process.env.WINDOW_SERVER
+    ? NodePath.resolve(process.env.WINDOW_SERVER, "scripts/performance/ui-bench-server.ts")
+    : performanceScript("ui-bench-server.ts");
+  const child = NodeChildProcess.spawn(process.execPath, [launcher, home, String(port)], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
 
   const exited = NodeEvents.EventEmitter.once(child, "exit");
   const stop = async () => {
@@ -65,7 +66,7 @@ export interface Sandbox {
   restart: () => Promise<void>;
 }
 
-export async function inSandbox<T>(play: (sandbox: Sandbox) => Promise<T>) {
+export async function inSandbox<T>(play: (sandbox: Sandbox) => Promise<T>, longChat = false) {
   NodeFS.accessSync(NodePath.join(build, "index.html"));
   const port = await freePort();
 
@@ -74,7 +75,13 @@ export async function inSandbox<T>(play: (sandbox: Sandbox) => Promise<T>) {
   cleanup.defer(() => NodeFS.rmSync(home, { recursive: true, force: true }));
   NodeChildProcess.execFileSync(
     process.execPath,
-    [performanceScript("seed-ui-home.ts"), home, "--window-days"],
+    [
+      performanceScript("seed-ui-home.ts"),
+      // The CLI sees the physical working directory even when TMPDIR is a symlink.
+      NodeFS.realpathSync(home),
+      "--window-days",
+      ...(longChat ? ["--long-chat"] : []),
+    ],
     {
       env: { PATH: process.env.PATH, HOME: home, TMPDIR: home },
       timeout: 30000,

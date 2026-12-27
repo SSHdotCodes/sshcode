@@ -131,3 +131,17 @@ it("leaves Enter on the Confirm button to the button", async () => {
   await press(container.querySelector("[role=link]")!, "Enter");
   expect(navigateToThread).toHaveBeenCalledOnce();
 });
+
+it("reflects a mute and its reversal from another device", async () => {
+  const thread = makeThreadFixture({
+    environmentId: EnvironmentId.make("second"),
+    id: ThreadId.make("chat"),
+  });
+  const muted = () => container.querySelector('[aria-label="Notifications muted"]');
+  await show({ thread });
+  expect(muted()).toBeNull();
+  await show({ thread: { ...thread, notificationsMuted: true } });
+  expect(muted()).not.toBeNull();
+  await show({ thread });
+  expect(muted()).toBeNull();
+});

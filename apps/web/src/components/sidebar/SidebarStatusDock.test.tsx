@@ -9,6 +9,7 @@ const state = vi.hoisted(() => ({
   choices: {} as SharedChoices,
   presentations: new Map<string, unknown>(),
   threadReads: 0,
+  ringSpace: null as { width: number; height: number } | null,
   navigate: vi.fn(),
   focusPlan: vi.fn(),
 }));
@@ -27,7 +28,15 @@ vi.mock("../../hooks/useSettings", () => ({
   usePrimarySettings: (select: (settings: { timestampFormat: string }) => unknown) =>
     select({ timestampFormat: "12-hour" }),
 }));
-vi.mock("../../lib/observeResize", () => ({ observeResize: () => () => {} }));
+vi.mock("../../lib/observeResize", () => ({
+  observeResize: (
+    _element: Element,
+    notify: (entries: { contentRect: { width: number; height: number } }[]) => void,
+  ) => {
+    if (state.ringSpace) notify([{ contentRect: state.ringSpace }]);
+    return () => {};
+  },
+}));
 vi.mock("../chat/ProviderInstanceIcon", () => ({ ProviderInstanceIcon: () => null }));
 vi.mock("../ui/sidebar", () => ({
   useSidebar: () => ({ isMobile: false, setOpenMobile: () => {} }),
@@ -112,6 +121,7 @@ async function render(needsYou = { here: 0, elsewhere: 0 }) {
         needsYouActive={false}
         onToggleNeedsYou={() => {}}
       />,
+      { createNodeMock: () => ({}) },
     );
   });
   const planButtons = renderer!.root.findAll(
@@ -137,6 +147,7 @@ const asBars = { usageShownAs: { value: "bars", at: 1 } } satisfies SharedChoice
 beforeEach(() => {
   state.choices = {};
   state.threadReads = 0;
+  state.ringSpace = null;
   vi.clearAllMocks();
 });
 afterEach(async () => {
@@ -155,6 +166,18 @@ it("draws rings and their count unless bars are chosen", async () => {
   // Eight places: seven rings and the count of the rest.
   expect(names).toHaveLength(8);
   expect(names.at(-1)).toMatch(/^3 more plans/);
+});
+
+it.each([
+  [32, 4],
+  [40, 3],
+  [48, 2],
+])("keeps the last button visible with %i pixel ring buttons", async (height, count) => {
+  plans(many);
+  state.ringSpace = { width: 128, height };
+  const { names } = await render();
+  expect(names).toHaveLength(count);
+  expect(names.at(-1)).toBe(`${10 - (count - 1)} more plans. Open limits.`);
 });
 
 it("opens the limits from the count of the rest, whichever tab Usage shows", async () => {

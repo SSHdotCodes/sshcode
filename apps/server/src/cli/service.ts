@@ -76,12 +76,15 @@ export const reconcileService = Effect.fn("cli.service.reconcile")(function* (op
 export function formatServiceStatus(
   status: BootService.BootServiceStatus,
   cliVersion: string,
+  downloadsPublished?: boolean,
 ): string {
   if (!status.supported) {
     return "SSHCode service\n  Status: unavailable on this machine\n  Supported on: Linux with systemd, macOS with launchd";
   }
   if (!status.installed) {
-    return "SSHCode service\n  Status: not installed\n  Next: Run `sshcode service install`.";
+    const next =
+      serverDownloadsUnavailable(downloadsPublished) ?? "Next: Run `sshcode service install`.";
+    return `SSHCode service\n  Status: not installed\n  ${next}`;
   }
   const installedVersion = status.installedVersion ?? cliVersion;
   const problems = (status.problems ?? []).map(
@@ -222,7 +225,13 @@ const serviceStatusCommand = Command.make("status", projectLocationFlags).pipe(
       flags,
       Effect.gen(function* () {
         const service = yield* BootService.BootService;
-        yield* Console.log(formatServiceStatus(yield* service.status, packageJson.version));
+        yield* Console.log(
+          formatServiceStatus(
+            yield* service.status,
+            packageJson.version,
+            yield* ServerDownloadsPublished,
+          ),
+        );
       }),
     ),
   ),

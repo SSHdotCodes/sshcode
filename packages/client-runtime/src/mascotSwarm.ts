@@ -82,6 +82,53 @@ export function createSwarmWatcher(
   };
 }
 
+/** A swarm that stays empty this long is over: an agent often sends the next ones right away. */
+export const SWARM_OVER_MS = 1500;
+
+/**
+ * Reports a swarm once all of it has finished and most of it worked out, with those that did. One
+ * already under way when the watch begins counts too: its end is seen all the same.
+ */
+export function createSwarmFinishWatcher(onFinish: (agents: ReadonlyArray<SwarmAgent>) => void) {
+  const members = new Map<string, SwarmAgent>();
+  let swarm = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return {
+    update(subagents: ReadonlyArray<OrchestrationV2Subagent>) {
+      clearTimeout(timer);
+      const working = workingSwarmAgents(subagents);
+      for (const agent of working) members.set(agent.id, agent);
+      swarm ||= working.length >= SWARM_SIZE;
+      if (working.length > 0) return;
+      if (!swarm) {
+        members.clear();
+        return;
+      }
+      timer = setTimeout(() => {
+        const completed = new Set(
+          subagents.flatMap(({ id, status, workflow }) =>
+            workflow === undefined
+              ? status === "completed"
+                ? [id as string]
+                : []
+              : workflow.agents
+                  .filter((agent) => agent.state === "completed")
+                  .map((agent) => `${id}:agent:${agent.index}`),
+          ),
+        );
+        const all = [...members.values()];
+        const done = all.filter(({ id }) => completed.has(id));
+        members.clear();
+        swarm = false;
+        if (done.length * 2 > all.length) onFinish(done);
+      }, SWARM_OVER_MS);
+    },
+    dispose() {
+      clearTimeout(timer);
+    },
+  };
+}
+
 const HERD_MIN = 12;
 const HERD_MAX = 24;
 

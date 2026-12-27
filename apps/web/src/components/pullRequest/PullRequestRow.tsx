@@ -74,7 +74,7 @@ function PullRequestRowLabels({ labels }: { labels: EnvironmentPullRequestEntry[
  * The page row keeps a little more room around the shared lines than the panel, which sits in
  * a narrow column. Its outer wrapper reserves the full row height when offscreen.
  */
-const PAGE_ROW_CLASS = "px-3 py-2.5";
+const PAGE_ROW_CLASS = "px-3 py-2.5 @max-[36rem]/pr-list:px-2 @max-[36rem]/pr-list:pt-1.5";
 
 export type PullRequestRowTarget = Pick<
   EnvironmentPullRequestEntry,
@@ -130,7 +130,7 @@ function PullRequestRowImpl({
       data-pull-request-key={statsKey}
       className={cn(
         // Keep the action buttons inside the same skipped row, but outside its selection button.
-        "flex items-center rounded-lg transition-colors duration-100 ease-out motion-reduce:transition-none [content-visibility:auto] [contain-intrinsic-block-size:56.5px]",
+        "group/pr-item relative flex items-center rounded-lg transition-colors duration-100 ease-out motion-reduce:transition-none [content-visibility:auto] [contain-intrinsic-block-size:56.5px] @max-[36rem]/pr-list:[contain-intrinsic-block-size:auto_5.5rem]",
         selected ? "bg-accent ring-1 ring-inset ring-border/60" : "hover:bg-accent/55",
       )}
     >
@@ -218,7 +218,7 @@ function PullRequestRowImpl({
               />
             </>
           }
-          metaClassName="@container/pr-row-meta container-unskipped"
+          metaClassName="@container/pr-row-meta container-unskipped @max-[36rem]/pr-list:group-has-[[data-quick-actions-visible]]/pr-item:invisible"
           meta={
             <>
               {matchedElsewhere ? (

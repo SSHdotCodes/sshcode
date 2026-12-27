@@ -28,6 +28,44 @@ it("preserves in-app thread links through the shared Markdown sanitizer", () => 
   expect(JSON.stringify(tree)).not.toContain("javascript:");
 });
 
+it("keeps the links and pictures Codex writes for files on its own computer", () => {
+  const processor = unified()
+    .use(remarkParse)
+    .use(CHAT_MARKDOWN_REMARK_PLUGINS)
+    .use(remarkRehype, { allowDangerousHtml: true })
+    .use(CHAT_MARKDOWN_REHYPE_PLUGINS);
+  const html = JSON.stringify(
+    processor.runSync(
+      processor.parse("[guide](sandbox:/tmp/x/guide.md) ![chart](sandbox:/tmp/x/chart.png)"),
+    ),
+  );
+  expect(html).toContain('"href":"sandbox:/tmp/x/guide.md"');
+  expect(html).toContain('"src":"sandbox:/tmp/x/chart.png"');
+});
+
+it("keeps the link to a file beside the text that names its line", () => {
+  const processor = unified()
+    .use(remarkParse)
+    .use(CHAT_MARKDOWN_REMARK_PLUGINS)
+    .use(remarkRehype, { allowDangerousHtml: true })
+    .use(CHAT_MARKDOWN_REHYPE_PLUGINS);
+  const html = (markdown: string) => JSON.stringify(processor.runSync(processor.parse(markdown)));
+  for (const [href, kept] of [
+    ["package.json:3", "./package.json:3"],
+    ["README.md:12:4", "./README.md:12:4"],
+    ["Makefile:7", "./Makefile:7"],
+    [".gitignore:3", "./.gitignore:3"],
+    ["a.ts:3-9", "./a.ts:3-9"],
+    ["src/a.ts:3", "src/a.ts:3"],
+  ]) {
+    expect(html(`[it](${href})`)).toContain(`"href":"${kept}"`);
+    expect(html(`[it][1]\n\n[1]: ${href}`)).toContain(`"href":"${kept}"`);
+  }
+  // These are other programs' addresses, a computer or a word, not files.
+  for (const href of ["tel:12345", "example.com:8080", "localhost:3000", "error:1", ".:1"])
+    expect(html(`[it](${href})`)).not.toContain('"href"');
+});
+
 it("strikes through only double-tilde text in chat", () => {
   const processor = unified()
     .use(remarkParse)
@@ -114,4 +152,67 @@ it("reads bold and italics beside Chinese, Japanese and Korean letters without s
   expect(marked("中文** 注意：**這是")).toEqual([]);
   expect(marked("重要**　「注意」**　です")).toEqual([]);
   expect(marked('2 * 3 * 4, a**"foo"**b, **a:**b')).toEqual([]);
+});
+
+it("ends a bare web address at quotes, dashes and full-width marks", () => {
+  const processor = unified()
+    .use(remarkParse)
+    .use(CHAT_MARKDOWN_REMARK_PLUGINS)
+    .use(remarkRehype, { allowDangerousHtml: true })
+    .use(CHAT_MARKDOWN_REHYPE_PLUGINS);
+  const links = (markdown: string) => {
+    const found: string[] = [];
+    let text = "";
+    const visit = (node: { properties?: object; value?: string; children?: unknown[] }) => {
+      const href = (node.properties as { href?: string } | undefined)?.href;
+      if (href !== undefined) found.push(href);
+      text += node.value ?? "";
+      node.children?.forEach((child) => visit(child as never));
+    };
+    visit(processor.runSync(processor.parse(markdown)) as never);
+    return { found, text };
+  };
+  for (const [markdown, ...addresses] of [
+    ["„https://e.com/y“ and “https://e.com/x.”", "https://e.com/y", "https://e.com/x"],
+    ["«https://e.com/z» — https://e.com/a—next", "https://e.com/z", "https://e.com/a"],
+    ["https://e.com/c’s page, https://e.com/b…", "https://e.com/c", "https://e.com/b"],
+    ["https://e.com/a→https://e.com/b", "https://e.com/a", "https://e.com/b"],
+    [
+      "打开http://localhost:3000，然后（见https://e.com/a）。",
+      "http://localhost:3000",
+      "https://e.com/a",
+    ],
+    ["http://localhost:3000を開く", "http://localhost:3000"],
+    ["看【www.example.com/a】", "http://www.example.com/a"],
+    ["افتح https://e.com/a، ثم https://e.com/b؟", "https://e.com/a", "https://e.com/b"],
+    // Letters and marks that addresses do hold stay in them.
+    ["https://de.wikipedia.org/wiki/Käse", "https://de.wikipedia.org/wiki/K%C3%A4se"],
+    [
+      "https://fr.wikipedia.org/wiki/L’Équipe",
+      "https://fr.wikipedia.org/wiki/L%E2%80%99%C3%89quipe",
+    ],
+    ["https://ja.wikipedia.org/wiki/東京", "https://ja.wikipedia.org/wiki/%E6%9D%B1%E4%BA%AC"],
+    ["https://e.com/a–b_(c)", "https://e.com/a%E2%80%93b_(c)"],
+    // A written link keeps the address it was given.
+    [
+      "[x](https://e.com/a—b) <https://e.com/c—d>",
+      "https://e.com/a%E2%80%94b",
+      "https://e.com/c%E2%80%94d",
+    ],
+  ] as const) {
+    const { found, text } = links(markdown);
+    expect(found, markdown).toEqual(addresses);
+    if (!/[<[]/.test(markdown)) expect(text).toBe(markdown);
+  }
+});
+
+it("renders a long list of addresses separated by arrows without overflowing the stack", () => {
+  const urls = Array.from({ length: 6000 }, (_, index) => `https://example.org/${index}`);
+  const processor = unified().use(remarkParse).use(CHAT_MARKDOWN_REMARK_PLUGINS).use(remarkRehype);
+  const tree = processor.runSync(processor.parse(urls.join("→")));
+  const paragraph = tree.children[0];
+  expect(
+    paragraph?.type === "element" &&
+      paragraph.children.flatMap((part) => (part.type === "element" ? [part.properties.href] : [])),
+  ).toEqual(urls);
 });

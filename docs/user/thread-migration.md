@@ -38,9 +38,15 @@ handoff is also a good choice when the old conversation contains conflicting ins
 
 ## Keeping a recovery copy
 
-SSHCode does not currently have a whole-thread export command. Before a major server update, stop
-the server and copy its `userdata` directory to a safe location. The default is
-`~/.sshcode/userdata`; a server started with `--home-dir <path>` uses `<path>/userdata`.
+For a readable transcript, choose [Export chat](./thread-sidebar.md#export-a-chat).
+It omits attachment contents. For a recovery copy, find **Where your data is**
+in **Settings → Storage**, stop the server and copy its `userdata` folder to
+a safe location. A server started with `--base-dir <path>` uses `<path>/userdata`.
+Back up your project files separately.
+
+On Linux with Btrfs, SSHCode can create separate subvolumes for projects, chat
+folders and worktrees. A snapshot of the parent folder skips those subvolumes.
+Include them separately in your backup.
 
 If a migrated transcript is missing from the app, keep that copy unchanged. You can inspect the
 old transcript without starting a server against it:

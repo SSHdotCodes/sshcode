@@ -21,7 +21,7 @@ export function AutoModelSettingRow() {
   const setEnabled = useSetAutoModelEnabled();
   const { target } = useSettingsScope();
   const environment = useEnvironment(target?.environmentId ?? null);
-  const hasAuto = autoModelAvailable(environment?.serverConfig);
+  if (!autoModelAvailable(environment?.serverConfig)) return null;
   return (
     <>
       <SettingsRow
@@ -29,7 +29,7 @@ export function AutoModelSettingRow() {
         compactControl
         title={suggestions.title}
         id={!enabled && targetId === "auto-model-decision" ? targetId : suggestions.id}
-        description={`For a new chat, suggests a model based on the task, your choices over the last 30 days, and remaining usage limits. You decide whether to switch. ${hasAuto ? "Chats on Auto do not use it. " : ""}Syncs everywhere.`}
+        description="For a new chat, suggests a model based on the task, your choices over the last 30 days, and remaining usage limits. You decide whether to switch. Chats on Auto do not use it. Syncs everywhere."
         control={
           <ScopedSwitch
             settingKeys={["autoModelEnabled"]}

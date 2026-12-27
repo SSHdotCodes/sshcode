@@ -11,6 +11,7 @@ import {
   isActiveHistoryRequestCursor,
   keepOlderHistory,
   mergeOlderHistoryIntoProjection,
+  prependDisjointHistoryPages,
   shouldShowLoadEarlierControl,
 } from "./threadHistoryMerge.ts";
 import { applyOrchestrationV2ProjectionEvent } from "./orchestrationV2Projection.ts";
@@ -133,6 +134,93 @@ describe("threadHistoryMerge", () => {
     });
     expect(again?.projection.checkpoints).toEqual([older[0], newest]);
   });
+  it("prepends consecutive pages with the same row, item and checkpoint order as separate loads", () => {
+    const live = { ...v2Projection, turnItems: [row(6).item], visibleTurnItems: [row(6)] };
+    const pages = [4, 2, 0].map((index) => ({
+      snapshotSequence: 20,
+      hasMoreHistory: index > 0,
+      nextCursor: index > 0 ? String(index) : null,
+      items: [row(index), row(index + 1)],
+      checkpoints: [{ id: `cp-${index}` } as (typeof v2Projection.checkpoints)[number]],
+    }));
+    const separate = pages.reduce<typeof v2Projection>(
+      (current, page) => mergeOlderHistoryIntoProjection(current, page.items, page.checkpoints),
+      live,
+    );
+    expect(prependDisjointHistoryPages(live, pages)).toEqual(separate);
+    expect(
+      prependDisjointHistoryPages({ ...live, turnItems: [...live.turnItems, row(1).item] }, pages),
+    ).toBeNull();
+    expect(prependDisjointHistoryPages(live, [...pages, pages[0]!])).toBeNull();
+  });
+
+  it("does not resurrect items of a run rolled back while an older page was in flight", () => {
+    const rolledBackRunId = "run-undone" as never;
+    const keptRunId = "run-kept" as never;
+    const undoneRow: OrchestrationV2ProjectedTurnItem = {
+      ...row(2),
+      item: { ...row(2).item, runId: rolledBackRunId },
+    };
+    const keptRow: OrchestrationV2ProjectedTurnItem = {
+      ...row(1),
+      item: { ...row(1).item, runId: keptRunId },
+    };
+    const live = {
+      ...v2Projection,
+      runs: [
+        {
+          id: keptRunId,
+          threadId: v2ThreadId,
+          ordinal: 1,
+          providerInstanceId: "codex" as never,
+          modelSelection: { instanceId: "codex" as never, model: "gpt-5" },
+          providerThreadId: null,
+          userMessageId: "message-1" as never,
+          rootNodeId: "node-1" as never,
+          activeAttemptId: null,
+          status: "completed" as const,
+          requestedAt: NOW,
+          startedAt: NOW,
+          completedAt: NOW,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+        {
+          id: rolledBackRunId,
+          threadId: v2ThreadId,
+          ordinal: 2,
+          providerInstanceId: "codex" as never,
+          modelSelection: { instanceId: "codex" as never, model: "gpt-5" },
+          providerThreadId: null,
+          userMessageId: "message-2" as never,
+          rootNodeId: "node-2" as never,
+          activeAttemptId: null,
+          status: "rolled_back" as const,
+          requestedAt: NOW,
+          startedAt: NOW,
+          completedAt: NOW,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      ],
+      turnItems: [row(5).item],
+      visibleTurnItems: [row(5)],
+    };
+    const pages = [
+      { snapshotSequence: 20, hasMoreHistory: true, nextCursor: "1", items: [undoneRow] },
+      { snapshotSequence: 20, hasMoreHistory: false, nextCursor: null, items: [keptRow] },
+    ];
+    expect(prependDisjointHistoryPages(live, pages)).toBeNull();
+    const merged = pages.reduce<typeof v2Projection>(
+      (current, page) => mergeOlderHistoryIntoProjection(current, page.items),
+      live,
+    );
+    expect(merged.visibleTurnItems.map((entry) => entry.sourceItemId)).toEqual([
+      "item-1",
+      "item-5",
+    ]);
+  });
+
   it("fills activity around partial messages in canonical order and preserves live edits", () => {
     const initial = { ...v2Projection, turnItems: [row(4).item], visibleTurnItems: [row(4)] };
     const preview = [row(1), row(3)];

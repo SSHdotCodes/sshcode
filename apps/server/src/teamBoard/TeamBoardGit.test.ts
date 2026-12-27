@@ -444,6 +444,97 @@ const commitFiles = (
 const paths = (state: { readonly files: ReadonlyArray<{ readonly path: string }> }) =>
   state.files.map(({ path }) => path).toSorted();
 
+it.live(
+  "without reflogs a fast-forward from another worktree credits only this branch's edits",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup;
+      const { cmd, board, base, lead, worktree } = fixture;
+      yield* cmd(lead, "config", "core.logAllRefUpdates", "false");
+      const other = yield* worktree("sibling");
+      const own = yield* worktree("own");
+      yield* commitFiles(fixture, other, ["theirs.ts"]);
+      yield* cmd(own, "merge", "--ff-only", "sibling");
+      yield* commitFiles(fixture, own, ["mine.ts"]);
+      expect((yield* cmd(own, "reflog", "show", "HEAD")).stdout).toBe("");
+      expect(paths((yield* board.inspect(own, base))!)).toEqual(["mine.ts"]);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.live("without reflogs an orphan checkout still owns its root commit", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup;
+    const { cmd, board, lead, worktree } = fixture;
+    yield* cmd(lead, "config", "core.logAllRefUpdates", "false");
+    const own = yield* worktree("own");
+    yield* cmd(own, "switch", "--orphan", "clean");
+    yield* commitFiles(fixture, own, ["first.ts"]);
+    yield* commitFiles(fixture, own, ["second.ts"]);
+    const base = (yield* board.worktreeBase(own)) ?? (yield* board.head(own))!;
+    expect(paths((yield* board.inspect(own, base))!)).toEqual(["first.ts", "second.ts"]);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.live("without reflogs a checkout from another agent's branch excludes that agent's work", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup;
+    const { cmd, board, lead, worktree } = fixture;
+    yield* cmd(lead, "config", "core.logAllRefUpdates", "false");
+    const parent = yield* worktree("parent");
+    yield* commitFiles(fixture, parent, ["parent.ts"]);
+    const own = yield* worktree("own");
+    yield* cmd(own, "reset", "--hard", "parent");
+    const start = (yield* board.head(parent))!;
+    yield* commitFiles(fixture, own, ["mine.ts"]);
+    expect(yield* board.worktreeBase(own)).toBe(start);
+    expect(paths((yield* board.inspect(own, start))!)).toEqual(["mine.ts"]);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.live("keeps files committed before the first board scan without a reflog", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup;
+    const { cmd, board, lead, worktree } = fixture;
+    yield* cmd(lead, "config", "core.logAllRefUpdates", "false");
+    const own = yield* worktree("own");
+    yield* commitFiles(fixture, own, ["early.ts"]);
+    const base = (yield* board.worktreeBase(own)) ?? (yield* board.head(own))!;
+    expect(paths((yield* board.inspect(own, base))!)).toEqual(["early.ts"]);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.live(
+  "without reflogs keeps a pushed branch's own files and finds the first-parent base across a merge",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup;
+      const { cmd, board, base, lead, worktree, fs } = fixture;
+      yield* cmd(lead, "config", "core.logAllRefUpdates", "false");
+      const remote = yield* fs.makeTempDirectoryScoped({ prefix: "board-remote-" });
+      const initialBranch = (yield* cmd(lead, "branch", "--show-current")).stdout.trim();
+      yield* cmd(remote, "init", "--bare", "-b", initialBranch);
+      yield* cmd(lead, "remote", "add", "origin", remote);
+      yield* cmd(lead, "push", "-u", "origin", initialBranch);
+
+      // 1. Pushing own branch to origin/own must not erase its committed files.
+      const own = yield* worktree("own");
+      yield* commitFiles(fixture, own, ["pushed.ts"]);
+      yield* cmd(own, "push", "-u", "origin", "own");
+      expect(yield* board.worktreeBase(own)).toBe(base);
+      expect(paths((yield* board.inspect(own, base))!)).toEqual(["pushed.ts"]);
+
+      // 2. Merging a sibling branch before the first scan must still pick the first-parent base.
+      const sibling = yield* worktree("sibling");
+      yield* commitFiles(fixture, sibling, ["theirs.ts"]);
+      const merged = yield* worktree("merged");
+      yield* commitFiles(fixture, merged, ["early.ts"]);
+      yield* cmd(merged, "merge", "--no-ff", "-m", "merge sibling", "sibling");
+      yield* commitFiles(fixture, merged, ["after.ts"]);
+      expect(yield* board.worktreeBase(merged)).toBe(base);
+      expect(paths((yield* board.inspect(merged, base))!)).toEqual(["after.ts", "early.ts"]);
+    }).pipe(Effect.provide(layer)),
+);
+
 it.live("a worktree that checks out a branch 60 commits ahead lists only the file it writes", () =>
   Effect.gen(function* () {
     const fixture = yield* setup;

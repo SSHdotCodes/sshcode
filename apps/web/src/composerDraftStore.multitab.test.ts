@@ -1,3 +1,4 @@
+import "./test/keepContracts";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -162,4 +163,11 @@ it("keeps newly saved images when two draft attachment saves overlap", async () 
       .getComposerDraft(first)
       ?.images.map((image) => image.id),
   ).toEqual(["first", "second"]);
+});
+
+it("opens independent draft stores without rebuilding the wire schemas for each tab", async () => {
+  const one = await openTab();
+  const two = await openTab();
+  expect(one).not.toBe(two);
+  expect((await import("@t3tools/contracts")).ThreadId).toBe(ThreadId);
 });

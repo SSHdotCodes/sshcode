@@ -1,6 +1,15 @@
 import { useLayoutEffect, type PointerEvent as ReactPointerEvent } from "react";
-import { type SensorProps } from "@dnd-kit/core";
+import { type AutoScrollOptions, type SensorProps } from "@dnd-kit/core";
 import { getOwnerDocument, getWindow } from "@dnd-kit/utilities";
+
+/**
+ * dnd-kit scrolls at full speed within a fifth of the list's height from its edges, so a chat
+ * picked up near the bottom ran the list away under a pointer held still. Only the edge scrolls.
+ */
+export const SIDEBAR_AUTO_SCROLL: AutoScrollOptions = {
+  threshold: { x: 0, y: 0.05 },
+  acceleration: 3,
+};
 
 // Search unmounts the drag context while its owning Sidebar remains mounted.
 export function SidebarDragLifecycle({ onUnmount }: { onUnmount: () => void }) {

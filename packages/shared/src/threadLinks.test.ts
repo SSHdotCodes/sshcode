@@ -70,6 +70,12 @@ describe("thread links", () => {
       ["```ts", 'const fence = "```";', hidden, "```", after],
       ["> ```ts", '> const fence = "```";', `> ${hidden}`, "> ```", `> ${after}`],
       ["> ```", ` > ${hidden}`, "> ```", after],
+      [`    ${hidden}`, after],
+      ["Indented code:", "", `\t${hidden}`, after],
+      ["Example:", "", "    ```", `    ${hidden}`, "", after],
+      [`>     ${hidden}`, "", after],
+      ["Keep going", `    ${after}`],
+      ["1. Intro", "", `    ${after}`],
       ["- ```bash", "  echo hi", "  ```", "", after],
       ["- > ```md", `  > ${hidden}`, "  > ```", "", after],
       ["1. Run:", "", "    ```bash", '    echo "```"', `    ${hidden}`, "    ```", "", after],
@@ -116,6 +122,8 @@ describe("thread links", () => {
   });
 
   it.each(["\r", "\r\n", "\n"])("keeps fenced thread links literal with %j line endings", (eol) => {
+    const sample = ["Indented:", "", `    ${hidden}`, after].join(eol);
+    expect(relabelThreadLinks(sample, () => "New")).toBe(sample.replace("[old]", "[New]"));
     for (const fence of ["~~~", "```"]) {
       const markdown = [fence, hidden, fence, after].join(eol);
       expect(relabelThreadLinks(markdown, () => "New")).toBe(markdown.replace("[old]", "[New]"));

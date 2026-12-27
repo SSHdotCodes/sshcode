@@ -17,6 +17,7 @@ import {
   ThreadId,
   TurnItemId,
   ProviderDriverKind,
+  TURN_STOPPED_CODE,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -793,6 +794,118 @@ describe("orchestration v2 provider switching", () => {
           );
         }),
       ),
+  );
+
+  it.live.each([
+    ["refused its history", { code: "invalid_encrypted_content", message: "Refused." }, true],
+    [
+      "refused its history before an update",
+      { code: "other", message: '{"error":{"code":"invalid_encrypted_content"}}' },
+      true,
+    ],
+    ["failed in another way", { code: "other", message: "Something else broke." }, false],
+    [
+      "lost its connection while reporting an error",
+      {
+        code: "responseStreamDisconnected",
+        message: "Connection reset while reporting invalid_encrypted_content.",
+      },
+      false,
+    ],
+    [
+      "could not verify a login",
+      { code: "other", message: "Encrypted content in the login response could not be verified." },
+      false,
+    ],
+  ] as const)("a Codex chat after a turn that %s", ([name, failure, fresh]) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace(`refused-history-${failure.code}-${fresh}`);
+        const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const generation = yield* Ref.make(0);
+        const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
+          makeTestAdapter({
+            instanceId: CODEX_MODEL_SELECTION.instanceId,
+            driver: CODEX_DRIVER,
+            capabilities: CodexProviderCapabilitiesV2,
+            modelSelection: CODEX_MODEL_SELECTION,
+            responseByRunOrdinal: { 1: "The release color is violet." },
+            capturedTurns,
+            nativeThreadGeneration: generation,
+            failedRunOrdinals: new Set([2]),
+            failure,
+          }),
+        ]);
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("refused:create"),
+            threadId,
+            projectId,
+            createdBy: "user",
+            creationSource: "web",
+            title: name,
+            modelSelection: CODEX_MODEL_SELECTION,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+          for (const ordinal of [1, 2, 3, 4]) {
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`refused:${ordinal}`),
+              threadId,
+              messageId: MessageId.make(`refused:${ordinal}`),
+              createdBy: "user",
+              creationSource: "web",
+              text: `Request ${ordinal}`,
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+            });
+            yield* orchestrator.streamStoredEvents.pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "run.updated" &&
+                  event.payload.ordinal === ordinal &&
+                  (event.payload.status === "completed" || event.payload.status === "failed"),
+              ),
+              Stream.runHead,
+              Effect.andThen(worker.drain()),
+            );
+          }
+          const { runs } = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(
+            runs.map((run) => run.status),
+            ["completed", "failed", "completed", "completed"],
+          );
+          const [first, second, third, fourth] = yield* Ref.get(capturedTurns);
+          assert.equal(second!.nativeThreadId, first!.nativeThreadId);
+          assert.equal(third!.nativeThreadId !== first!.nativeThreadId, fresh);
+          assert.equal(third!.text.includes("The release color is violet."), fresh);
+          assert.include(third!.text, "Request 3");
+          // The fresh session is kept, and told the history once.
+          assert.equal(fourth!.nativeThreadId, third!.nativeThreadId);
+          assert.equal(fourth!.text, "Request 4");
+        }).pipe(
+          Effect.provide(
+            ProviderReplayHarness.layerWithRegistry(
+              {
+                name: `refused-history-${failure.code}-${fresh}`,
+                runtimePolicyOverride: {
+                  cwd,
+                  approvalPolicy: "never",
+                  sandboxPolicy: { type: "readOnly" },
+                },
+              },
+              layerRegistry,
+            ),
+          ),
+        );
+      }),
+    ),
   );
 
   it.live.each(["resume", "inline", "resume on switch", "follow-up on switch"] as const)(
@@ -3574,7 +3687,7 @@ describe("orchestration v2 provider switching", () => {
           if (kind === "stricter")
             yield* orchestrator.streamStoredEvents.pipe(
               Stream.filter(
-                ({ event }) => event.type === "run.updated" && event.payload.status === "failed",
+                ({ event }) => event.type === "run.updated" && event.payload.completedAt !== null,
               ),
               Stream.runHead,
             );
@@ -3591,7 +3704,7 @@ describe("orchestration v2 provider switching", () => {
               ? { mode: true, run: ["running"], sessions: 1, words: undefined }
               : {
                   mode: true,
-                  run: ["failed"],
+                  run: ["interrupted"],
                   sessions: 0,
                   words:
                     "The agent's permissions changed, so its turn was stopped. Send a message to go on.",
@@ -3601,6 +3714,154 @@ describe("orchestration v2 provider switching", () => {
           Effect.provide(
             ProviderReplayHarness.layerWithRegistry(
               { name: `mode-while-running-${kind}` },
+              ProviderAdapterRegistry.layerFromAdapters([
+                makeTestAdapter({
+                  instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+                  driver: CLAUDE_DRIVER,
+                  capabilities: ClaudeProviderCapabilitiesV2,
+                  modelSelection: CLAUDE_MODEL_SELECTION,
+                  responseByRunOrdinal: {},
+                  capturedTurns,
+                  holdFirstTurn: started,
+                }),
+              ]),
+            ),
+          ),
+        );
+      }),
+    ),
+  );
+
+  it.live("an agent restarted while it works says so, not that its connection broke", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("restarted-while-running");
+        const started = yield* Deferred.make<void>();
+        const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const threadId = ThreadId.make("thread:restarted-while-running");
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("command:restarted-while-running:create"),
+            threadId,
+            projectId: ProjectId.make("project:restarted-while-running"),
+            title: "Restarted while running",
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            runtimeMode: "auto-accept-edits",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("command:restarted-while-running:send"),
+            threadId,
+            messageId: MessageId.make("message:restarted-while-running:send"),
+            text: "Work for a while",
+            attachments: [],
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            dispatchMode: { type: "start_immediately" },
+          });
+          yield* worker.drain();
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("command:restarted-while-running:queue"),
+            threadId,
+            messageId: MessageId.make("message:restarted-while-running:queue"),
+            text: "Wait for me",
+            attachments: [],
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            dispatchMode: { type: "queue_after_active" },
+          });
+          const session = (yield* orchestrator.getThreadProjection(threadId)).providerSessions[0]!;
+          yield* orchestrator.dispatch({
+            type: "provider-session.detach",
+            commandId: CommandId.make("command:restarted-while-running:detach"),
+            threadId,
+            providerSessionId: session.id,
+            reason: "client-requested",
+          });
+          yield* worker.drain();
+          yield* orchestrator.streamStoredEvents.pipe(
+            Stream.filter(
+              ({ event }) => event.type === "run.updated" && event.payload.completedAt !== null,
+            ),
+            Stream.runHead,
+          );
+          const { runs, attempts, nodes, turnItems } =
+            yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(runs[0]?.status, "interrupted");
+          assert.equal(runs[0]?.automaticProviderRetry, undefined);
+          assert.equal(attempts[0]?.status, "interrupted");
+          assert.equal(
+            nodes.find((node) => node.id === runs[0]?.rootNodeId)?.status,
+            "interrupted",
+          );
+          yield* orchestrator.streamStoredEvents.pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "run.updated" &&
+                event.payload.id === runs[1]?.id &&
+                (event.payload.queueHeld === true || event.payload.status !== "queued"),
+            ),
+            Stream.runHead,
+          );
+          const held = (yield* orchestrator.getThreadProjection(threadId)).runs[1];
+          assert.equal(held?.status, "queued");
+          assert.equal(held?.queueHoldReason?.kind, "manual");
+          const shell = yield* orchestrator.getThreadShell(threadId);
+          assert.equal(shell?.status, "interrupted");
+          assert.equal(shell?.lastError, null);
+          assert.deepEqual(
+            turnItems.flatMap((item) =>
+              item.type === "error"
+                ? [[item.status, item.title, item.failure.code, item.failure.message]]
+                : [],
+            ),
+            [
+              [
+                "failed",
+                "Turn stopped",
+                TURN_STOPPED_CODE,
+                "The agent was stopped, and its turn with it. Send a message to go on.",
+              ],
+            ],
+          );
+          yield* orchestrator.resumeQueuedRuns;
+          yield* worker.drain();
+          assert.lengthOf(yield* Ref.get(capturedTurns), 1);
+          yield* orchestrator.dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make("command:restarted-while-running:resume"),
+            threadId,
+          });
+          yield* worker.drain();
+          yield* orchestrator.streamStoredEvents.pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "run.updated" &&
+                event.payload.id === held?.id &&
+                event.payload.completedAt !== null,
+            ),
+            Stream.runHead,
+          );
+          const sent = yield* Ref.get(capturedTurns);
+          assert.lengthOf(sent, 2);
+          assert.equal(sent[0]?.text, "Work for a while");
+          assert.include(sent[1]?.text, "Work for a while");
+          assert.match(sent[1]!.text, /User message:\nWait for me$/u);
+        }).pipe(
+          Effect.provide(
+            ProviderReplayHarness.layerWithRegistry(
+              { name: "restarted-while-running" },
               ProviderAdapterRegistry.layerFromAdapters([
                 makeTestAdapter({
                   instanceId: CLAUDE_MODEL_SELECTION.instanceId,
@@ -3691,7 +3952,7 @@ describe("orchestration v2 provider switching", () => {
           yield* worker.drain();
           const stopped = yield* orchestrator.streamStoredEvents.pipe(
             Stream.filter(
-              ({ event }) => event.type === "run.updated" && event.payload.status === "failed",
+              ({ event }) => event.type === "run.updated" && event.payload.status === "interrupted",
             ),
             Stream.runHead,
             Effect.timeoutOption("10 seconds"),
@@ -3702,7 +3963,7 @@ describe("orchestration v2 provider switching", () => {
           assert.equal(thread.runtimeMode, "approval-required");
           assert.deepEqual(
             runs.map((run) => run.status),
-            ["failed"],
+            ["interrupted"],
           );
           assert.lengthOf(providerSessions, 0);
         }).pipe(
@@ -3727,8 +3988,8 @@ describe("orchestration v2 provider switching", () => {
   );
 
   it.live.each([
-    ["stricter", "approval-required", "is silent about", "failed"],
-    ["stricter", "approval-required", "refuses", "failed"],
+    ["stricter", "approval-required", "is silent about", "interrupted"],
+    ["stricter", "approval-required", "refuses", "interrupted"],
     ["looser", "full-access", "is silent about", "running"],
   ] as const)("a %s mode (%s) that a working agent %s", ([, picked, answer, status]) =>
     Effect.scoped(
@@ -3792,10 +4053,11 @@ describe("orchestration v2 provider switching", () => {
           });
           yield* Deferred.await(asked);
           yield* worker.drain();
-          if (status === "failed") {
+          if (status === "interrupted") {
             const stopped = yield* orchestrator.streamStoredEvents.pipe(
               Stream.filter(
-                ({ event }) => event.type === "run.updated" && event.payload.status === "failed",
+                ({ event }) =>
+                  event.type === "run.updated" && event.payload.status === "interrupted",
               ),
               Stream.runHead,
               Effect.timeoutOption("10 seconds"),
@@ -3810,7 +4072,7 @@ describe("orchestration v2 provider switching", () => {
           const error = projection.turnItems.find((item) => item.type === "error");
           assert.equal(
             error?.type === "error" ? error.failure.message : undefined,
-            status === "failed"
+            status === "interrupted"
               ? "The agent's permissions changed, so its turn was stopped. Send a message to go on."
               : undefined,
           );

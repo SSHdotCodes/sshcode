@@ -1,6 +1,6 @@
 import * as DateTime from "effect/DateTime";
 import { applyThreadPullRequestLinkUpdate } from "@t3tools/shared/threadPullRequests";
-import { preservesThreadActivityTime } from "@t3tools/contracts";
+import { isOrchestrationV2WorkActive, preservesThreadActivityTime } from "@t3tools/contracts";
 import type {
   OrchestrationV2DomainEvent,
   OrchestrationV2Run,
@@ -34,6 +34,7 @@ interface VisibleTurnItemsRevision {
   readonly previousRevision: object | null;
   readonly originRevision: object;
   readonly index: number | null;
+  readonly appendedTo?: object | undefined;
 }
 
 // Stop only depends on the active run and interrupt requests. Carry a token
@@ -56,6 +57,65 @@ export function requestRevision(items: OrchestrationV2ThreadProjection["turnItem
 function isRequestItem(item: OrchestrationV2TurnItem | undefined) {
   return item?.type === "user_input_request" || item?.type === "approval_request";
 }
+
+type TurnItems = OrchestrationV2ThreadProjection["turnItems"];
+
+// Only maintain a selection for a transcript someone has actually read.
+// A late item that newly qualifies needs a fresh pass to find its place.
+function turnItemSelection(matches: (item: OrchestrationV2TurnItem) => boolean) {
+  const selections = new WeakMap<TurnItems, TurnItems>();
+  function read(items: TurnItems): TurnItems {
+    let selected = selections.get(items);
+    if (!selected) {
+      selected = items.filter(matches);
+      selections.set(items, selected);
+    }
+    return selected;
+  }
+  function update(
+    before: TurnItems,
+    after: TurnItems,
+    previous: OrchestrationV2TurnItem | undefined,
+    item: OrchestrationV2TurnItem,
+  ) {
+    const selected = selections.get(before);
+    if (!selected) return;
+    const include = matches(item);
+    if (previous && matches(previous)) {
+      const changed = selected.slice();
+      const index = changed.indexOf(previous);
+      if (include) changed[index] = item;
+      else changed.splice(index, 1);
+      selections.set(after, changed);
+    } else if (!include) {
+      selections.set(after, selected);
+    } else if (!previous) {
+      selections.set(after, selected.concat(item));
+    }
+  }
+  return { read, update };
+}
+
+const userActions = turnItemSelection(
+  (item) => item.type === "run_interrupt_request" || item.type === "user_message",
+);
+export const projectedUserActions = userActions.read;
+
+// The Tasks tab can show a plan from thousands of commands ago.
+const plans = turnItemSelection(
+  (item) => item.type === "proposed_plan" || item.type === "todo_list",
+);
+export const projectedPlanItems = plans.read;
+
+// A child can still be running when its parent's card has already settled.
+// Leave the final decision (including rollback and deduplication) to the shared selector.
+const background = turnItemSelection(
+  (item) =>
+    item.type === "subagent" ||
+    ((item.type === "command_execution" || item.type === "dynamic_tool") &&
+      isOrchestrationV2WorkActive(item.status)),
+);
+export const backgroundWorkCandidates = background.read;
 
 type EntityIndexNode =
   | { readonly kind: "map"; readonly map: ReadonlyMap<unknown, number> }
@@ -171,6 +231,27 @@ export function findProjectedMessage(
   return messages[entityIndex(messages, id)];
 }
 
+/** Cards can reuse the stream's item indexes. A cold lookup need not build either index. */
+export function findProjectedTurnItem(
+  {
+    turnItems,
+    visibleTurnItems,
+  }: Pick<OrchestrationV2ThreadProjection, "turnItems" | "visibleTurnItems">,
+  id: OrchestrationV2TurnItem["id"],
+) {
+  const local = entityIndices.get(turnItems);
+  const item = local
+    ? turnItems[lookupIndexNode(local, id)]
+    : turnItems.find((item) => item.id === id);
+  if (item !== undefined) return item;
+  const visible = visibleTurnItemIndices.get(visibleTurnItems);
+  return (
+    visible
+      ? visibleTurnItems[lookupIndexNode(visible, id)]
+      : visibleTurnItems.find((row) => row.sourceItemId === id)
+  )?.item;
+}
+
 function initVisibleTurnItemCaches(rows: VisibleTurnItems): {
   readonly node: EntityIndexNode;
   readonly meta: VisibleTurnItemsMeta;
@@ -233,12 +314,35 @@ export function isSingleRowReplacement(
   );
 }
 
+/** An ordered append can be followed by several edits of that same new item before a render.
+ * Keep replacement-only readers (including mobile) on their existing length-preserving path. */
+export function visibleTurnItemChangeIndex(before: VisibleTurnItems, after: VisibleTurnItems) {
+  const previous = visibleTurnItemsRevision(before);
+  const next = visibleTurnItemsRevision(after);
+  if (next.appendedTo === previous.revision) return before.length;
+  return isSingleRowReplacement(previous, next) ? next.index : null;
+}
+
+function appendVisibleTurnItem(rows: VisibleTurnItems, row: VisibleTurnItems[number]) {
+  const updated = rows.concat(row);
+  const token = {};
+  visibleTurnItemsRevisions.set(updated, {
+    revision: token,
+    originRevision: token,
+    previousRevision: null,
+    index: null,
+    appendedTo: visibleTurnItemsRevision(rows).revision,
+  });
+  return updated;
+}
+
 /** Replacing a row in place preserves order and permits incremental client presentation. */
 export function replaceVisibleTurnItem(
   rows: VisibleTurnItems,
   index: number,
   row: VisibleTurnItems[number],
 ): VisibleTurnItems {
+  if (index === rows.length) return appendVisibleTurnItem(rows, row);
   const updated = rows.slice();
   updated[index] = row;
   const previous = visibleTurnItemsRevision(rows);
@@ -246,6 +350,7 @@ export function replaceVisibleTurnItem(
     revision: {},
     previousRevision: previous.revision,
     originRevision: previous.index === index ? previous.originRevision : previous.revision,
+    appendedTo: index === rows.length - 1 ? previous.appendedTo : undefined,
     index,
   });
   const indices = visibleTurnItemIndices.get(rows);
@@ -473,7 +578,7 @@ function upsertVisibleTurnItem(
   if (index === -1) {
     const meta = getVisibleTurnItemsMeta(rows);
     if (meta.sequentiallyNumbered && item.ordinal > meta.maxLocalOrdinal) {
-      const updated = [...rows, { ...next, position: rows.length }];
+      const updated = appendVisibleTurnItem(rows, { ...next, position: rows.length });
       const appended = appendIndexNode(visibleTurnItemIndices.get(rows), item.id, rows.length);
       if (appended !== undefined) visibleTurnItemIndices.set(updated, appended);
       visibleTurnItemsMeta.set(updated, {
@@ -691,6 +796,9 @@ export function applyOrchestrationV2ProjectionEvent(
       // Only interrupt requests can change another item's visibility. Streaming
       // text/tool updates must not recheck every row against every run.
       const previous = projection.turnItems[entityIndex(projection.turnItems, event.payload.id)];
+      background.update(base.turnItems, next.turnItems, previous, payload);
+      plans.update(base.turnItems, next.turnItems, previous, payload);
+      userActions.update(base.turnItems, next.turnItems, previous, payload);
       const interruptChanged =
         payload.type === "run_interrupt_request" || previous?.type === "run_interrupt_request";
       if (!interruptChanged) {

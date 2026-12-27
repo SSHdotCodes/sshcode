@@ -8,12 +8,13 @@ export interface TeamRowFacts {
   /** Waits for its plan's limit to reset, then goes on by itself. */
   readonly paused: boolean;
   readonly failed: boolean;
+  readonly stopped: boolean;
   /** Epoch ms; 0 when unknown. */
   readonly startedAt: number;
   readonly finishedAt: number;
 }
 
-export type TeamGroup = "needsYou" | "failed" | "working" | "paused" | "finished";
+export type TeamGroup = "needsYou" | "failed" | "working" | "paused" | "finished" | "stopped";
 
 export const TEAM_GROUPS: ReadonlyArray<{ readonly group: TeamGroup; readonly label: string }> = [
   { group: "needsYou", label: "Needs you" },
@@ -21,24 +22,22 @@ export const TEAM_GROUPS: ReadonlyArray<{ readonly group: TeamGroup; readonly la
   { group: "working", label: "Running" },
   { group: "paused", label: "Paused" },
   { group: "finished", label: "Finished" },
+  { group: "stopped", label: "Stopped" },
 ];
 
 /** Each subagent is in one group, whatever else is true of it; the groups and the summary agree. */
-const teamGroupOf = (row: TeamRowFacts): TeamGroup =>
-  row.needsYou
-    ? "needsYou"
-    : row.paused
-      ? "paused"
-      : row.working
-        ? "working"
-        : row.failed
-          ? "failed"
-          : "finished";
+const teamGroupOf = (row: TeamRowFacts): TeamGroup => {
+  if (row.needsYou) return "needsYou";
+  if (row.paused) return "paused";
+  if (row.working) return "working";
+  if (row.failed) return "failed";
+  return row.stopped ? "stopped" : "finished";
+};
 
 /**
  * A lead's subagents in the order the owner reads them: who waits on the owner (longest first),
- * who stopped without a result, who works (in the order they started, so a row keeps its place
- * while they work), who waits for a limit to reset, then the results, newest first.
+ * who failed, who works (in the order they started, so a row keeps its place while they work),
+ * who waits for a limit to reset, then results and stopped agents, newest first.
  */
 export function groupTeamRows<Row extends TeamRowFacts>(
   rows: ReadonlyArray<Row>,
@@ -49,6 +48,7 @@ export function groupTeamRows<Row extends TeamRowFacts>(
     working: [],
     paused: [],
     finished: [],
+    stopped: [],
   };
   for (const row of rows) groups[teamGroupOf(row)].push(row);
   const byStart = (left: Row, right: Row) => left.startedAt - right.startedAt;
@@ -59,6 +59,7 @@ export function groupTeamRows<Row extends TeamRowFacts>(
     working: groups.working.toSorted(byStart),
     paused: groups.paused.toSorted(byStart),
     finished: groups.finished.toSorted(newestFirst),
+    stopped: groups.stopped.toSorted(newestFirst),
   };
 }
 
@@ -67,7 +68,7 @@ export function groupTeamRows<Row extends TeamRowFacts>(
  * out. `older` ones finished in turns the chat has not loaded, and are not among the rows yet.
  */
 export function teamSummary(rows: ReadonlyArray<TeamRowFacts>, older = 0): string {
-  const { needsYou, working, paused, finished, failed } = groupTeamRows(rows);
+  const { needsYou, working, paused, finished, failed, stopped } = groupTeamRows(rows);
   const parts = [
     needsYou.length > 0
       ? `${needsYou.length} ${needsYou.length === 1 ? "needs" : "need"} you`
@@ -76,6 +77,7 @@ export function teamSummary(rows: ReadonlyArray<TeamRowFacts>, older = 0): strin
     paused.length > 0 ? `${paused.length} paused` : null,
     finished.length > 0 ? `${finished.length} finished` : null,
     failed.length > 0 ? `${failed.length} failed` : null,
+    stopped.length > 0 ? `${stopped.length} stopped` : null,
     older > 0 ? `${older.toLocaleString("en-US")} older` : null,
   ].filter((part) => part !== null);
   return parts.length === 0 ? "No subagents yet" : parts.join(" · ");

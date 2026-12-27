@@ -271,6 +271,8 @@ export interface RevertThreadCheckpointInput extends ThreadCommandInput {
   readonly checkpointId?: string;
   readonly scopeId?: string;
   readonly turnCount?: number;
+  /** The newest run the chat showed (`newestRunOrdinal`). The server refuses if there is a later one. */
+  readonly throughRunOrdinal?: number;
   /** The open chat may already identify the target. Older pages can lack its checkpoint. */
   readonly knownCheckpoints?: ReadonlyArray<OrchestrationV2Checkpoint>;
 }
@@ -293,6 +295,7 @@ export interface MergeThreadBackInput extends CommandMetadata {
 export interface ReorderQueuedRunInput extends ThreadCommandInput {
   readonly runId: RunId;
   readonly beforeRunId: RunId | null;
+  readonly toFront?: true;
 }
 
 export interface PromoteQueuedRunInput extends ThreadCommandInput {
@@ -1114,6 +1117,9 @@ export const revertThreadCheckpoint = Effect.fn("EnvironmentCommands.revertThrea
         threadId: input.threadId,
         scopeId: checkpoint.scopeId,
         checkpointId: checkpoint.id,
+        ...(input.throughRunOrdinal === undefined
+          ? {}
+          : { throughRunOrdinal: input.throughRunOrdinal }),
       }),
     );
   },
@@ -1198,6 +1204,7 @@ export const reorderQueuedRun = Effect.fn("EnvironmentCommands.reorderQueuedRun"
     threadId: input.threadId,
     runId: input.runId,
     beforeRunId: input.beforeRunId,
+    ...(input.toFront ? { toFront: true } : {}),
   });
 });
 

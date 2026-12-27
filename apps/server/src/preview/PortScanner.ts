@@ -799,10 +799,13 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
         terminalByProcessId.set(processId, registration.owner);
       }
     }
+    // Only a terminal's servers and configured addresses are ever listed. The scan reads every
+    // program's sockets, and on macOS that can close one that is being replaced at that moment,
+    // which cuts off an agent that shares it with a command.
+    if (terminalByProcessId.size === 0 && configuredUrls.length === 0) {
+      return { discovered: [], configured: new Map() } satisfies WebProbeSnapshot;
+    }
     if (hostPlatform === "win32") {
-      if (terminalByProcessId.size === 0 && configuredUrls.length === 0) {
-        return { discovered: [], configured: new Map() } satisfies WebProbeSnapshot;
-      }
       const recoverWindowsProbeFailure = recoverProcessProbeFailure("windows-listeners");
       const runNetstat = (protocol: "tcp" | "tcpv6") =>
         processRunner.run({

@@ -80,4 +80,35 @@ describe("workflow lead line", () => {
       "Workflow NeurIPS repro, cancelled",
     );
   });
+
+  it("does not announce success for a lead whose required workers never started", () => {
+    const summary = workflowLeadSummary({
+      ...run,
+      status: "completed",
+      agents: [],
+      diagnostics: [
+        {
+          nodeId: run.agents[0]!.nodeId,
+          kind: "missing",
+          threadId: null,
+          message: "No workers started.",
+        },
+      ],
+    });
+    expect(workflowLeadLabel(summary)).toContain("incomplete");
+  });
+
+  it.each(["cancelled", "failed"] as const)(
+    "names a %s run even after its first agent starts",
+    (status) => {
+      const summary = workflowLeadSummary({
+        ...run,
+        status,
+        agents: [run.agents[0]!, { ...run.agents[1]!, status: "interrupted" }],
+      });
+      const label = workflowLeadLabel(summary);
+      expect(label).toContain(status);
+      expect(label).toContain("0 of 1 agent done");
+    },
+  );
 });

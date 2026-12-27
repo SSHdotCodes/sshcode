@@ -46,6 +46,8 @@ export type ResolvedMediaSource = {
 export interface ResolveMediaSourceInput {
   readonly threadId: ThreadId | undefined;
   readonly workspaceRoot?: string | null | undefined;
+  /** The chat's folder, when `workspaceRoot` is the folder of a file that may lie outside it. */
+  readonly threadRoot?: string | null | undefined;
   readonly resolvedFilePath?: string | undefined;
   /** Image syntax can target an endpoint without a recognizable extension. */
   readonly imageEmbed?: boolean | undefined;
@@ -53,7 +55,7 @@ export interface ResolveMediaSourceInput {
 
 function classify(source: string, input: ResolveMediaSourceInput): MarkdownImageSource {
   return input.resolvedFilePath === undefined
-    ? classifyMarkdownImageSource(source, input.workspaceRoot)
+    ? classifyMarkdownImageSource(source, input.workspaceRoot, input.threadRoot)
     : { _tag: "WorkspaceFile", path: input.resolvedFilePath };
 }
 

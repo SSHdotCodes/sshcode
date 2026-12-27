@@ -51,6 +51,8 @@ export class ElectronUpdaterQuitAndInstallError extends Schema.TaggedError<Elect
     cause: Schema.Defect(),
     /** A sentence for the update menu, when the updater has one. */
     reason: Schema.optional(Schema.String),
+    /** True when the staged bundle is gone and the update must be downloaded again. */
+    redownload: Schema.optional(Schema.Boolean),
   },
 ) {
   override get message(): string {

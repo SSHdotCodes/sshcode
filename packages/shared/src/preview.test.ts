@@ -14,11 +14,11 @@ describe("resolveAddressBarInput", () => {
     expect(resolveAddressBarInput("127.0.0.1:3000/path")).toBe("http://127.0.0.1:3000/path");
     expect(resolveAddressBarInput("my-box.tailnet.ts.net")).toBe("https://my-box.tailnet.ts.net/");
     expect(resolveAddressBarInput("cnn.com")).toBe("https://cnn.com/");
-    expect(resolveAddressBarInput("devbox:8080")).toBe("https://devbox:8080/");
+    expect(resolveAddressBarInput("devbox:8080")).toBe("http://devbox:8080/");
     expect(resolveAddressBarInput(" https://example.com/a b ")).toBe("https://example.com/a%20b");
     expect(resolveAddressBarInput("example.com:8080")).toBe("https://example.com:8080/");
     expect(resolveAddressBarInput("[::1]:3000")).toBe("http://[::1]:3000/");
-    expect(resolveAddressBarInput("192.168.1.5:3000")).toBe("https://192.168.1.5:3000/");
+    expect(resolveAddressBarInput("192.168.1.5:3000")).toBe("http://192.168.1.5:3000/");
   });
 
   it("searches for text that is not an address", () => {
@@ -35,6 +35,9 @@ describe("resolveAddressBarInput", () => {
     expect(resolveAddressBarInput("what is 10:30")).toBe(
       "https://duckduckgo.com/?q=what%20is%2010%3A30",
     );
+    // The URL parser would read these as 2.0.0.5 and 1.2.0.3.
+    expect(resolveAddressBarInput("2.5")).toBe("https://duckduckgo.com/?q=2.5");
+    expect(resolveAddressBarInput("1.2.3")).toBe("https://duckduckgo.com/?q=1.2.3");
     expect(resolveAddressBarInput("note: buy milk")).toBe(
       "https://duckduckgo.com/?q=note%3A%20buy%20milk",
     );
@@ -53,7 +56,7 @@ describe("resolveAddressBarInput", () => {
     for (const input of ["ftp:21", "tel:5551234"]) {
       expect(() => resolveAddressBarInput(input)).toThrow(PreviewUrlNormalizationError);
     }
-    expect(resolveAddressBarInput("devbox:8080")).toBe("https://devbox:8080/");
+    expect(resolveAddressBarInput("devbox:8080")).toBe("http://devbox:8080/");
   });
 });
 
@@ -84,6 +87,21 @@ describe("normalizePreviewUrl", () => {
 
   it("treats bare public hosts as https", () => {
     expect(normalizePreviewUrl("example.com")).toBe("https://example.com/");
+  });
+
+  it.each([
+    ["192.168.1.20:3000/app", "http://192.168.1.20:3000/app"],
+    ["100.100.1.2:3000", "http://100.100.1.2:3000/"],
+    ["my_service:3000", "http://my_service:3000/"],
+    ["my_app.local:3000", "http://my_app.local:3000/"],
+    ["[fd00::5]:3000", "http://[fd00::5]:3000/"],
+    // `tailscale serve` answers MagicDNS names with a real certificate.
+    ["my-box.tailnet.ts.net:8080", "https://my-box.tailnet.ts.net:8080/"],
+    ["192.168.1.1:443", "https://192.168.1.1/"],
+    ["nas.local:8443/login", "https://nas.local:8443/login"],
+    ["8.8.8.8:3000", "https://8.8.8.8:3000/"],
+  ])("reads %s from the own network as %s", (typed, url) => {
+    expect(normalizePreviewUrl(typed)).toBe(url);
   });
 
   it("respects explicit schemes", () => {

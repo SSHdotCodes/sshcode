@@ -191,6 +191,26 @@ describe("desktop media ipc", () => {
       );
       expect(startDesktopMediaDrag(dragEvent, window, token, store, makeIcon)).toBe(true);
       expect(startDrag).toHaveBeenCalledOnce();
+      const document = {
+        name: "notes.txt",
+        bytes: new Uint8Array([0, 1, 2, 255]),
+        mimeType: "application/octet-stream",
+        dragOnly: true,
+      };
+      const dragToken = yield* methods.prepare
+        .handler(document, valid)
+        .pipe(Effect.provideService(ElectronWindow.ElectronWindow, windowLayer));
+      expect(startDesktopMediaDrag(dragEvent, window, dragToken, store, makeIcon)).toBe(true);
+      const dragged = startDrag.mock.calls.at(-1)![0].file as string;
+      expect(NodePath.basename(dragged)).toBe("notes.txt");
+      expect([...(yield* Effect.promise(() => NodeFSP.readFile(dragged)))]).toEqual([
+        ...document.bytes,
+      ]);
+      const quickLook = yield* methods.preview
+        .handler(dragToken, valid)
+        .pipe(Effect.provideService(ElectronWindow.ElectronWindow, windowLayer));
+      expect(quickLook).toBe(false);
+      expect(main.previewFile).toHaveBeenCalledOnce();
       yield* methods.close
         .handler(token, valid)
         .pipe(Effect.provideService(ElectronWindow.ElectronWindow, windowLayer));

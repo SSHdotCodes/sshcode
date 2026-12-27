@@ -25,6 +25,7 @@ import {
   type OrchestrationV2ServerCommand,
   type OrchestrationV2TurnItem,
   OrchestratorMcpFailure,
+  PlanId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -106,6 +107,11 @@ export const faultProjectId = ProjectId.make("project:faults");
 /** One thing the scripted model does. A job runs its steps in order, once. */
 export type Step =
   | { readonly say: string }
+  /** A provider retries a streamed block, withdrawing it before the new answer begins. */
+  | { readonly withdraw: "reply" | "thought" | "plan"; readonly draft: string }
+  | { readonly goal: "active" | "complete" }
+  | { readonly plan: string }
+  | { readonly compacted: string }
   /** A command that runs and finishes. */
   | { readonly tool: string }
   /** A command that starts and is never heard of again. */
@@ -142,8 +148,11 @@ export type Step =
 export interface Prompt {
   readonly boot: number;
   readonly kind: "turn" | "steer";
+  readonly runtimeMode: ProviderAdapter.ProviderAdapterV2TurnInput["runtimePolicy"]["runtimeMode"];
   readonly threadId: ThreadId;
   readonly nativeThreadId: string;
+  readonly cwd: string | null;
+  readonly attachmentIds: readonly string[];
   readonly runId: RunId;
   readonly text: string;
   /** Whether the model did anything after reading it. A prompt cut before that may be sent again. */
@@ -168,12 +177,14 @@ export const outageWays = [
   "start worked",
 ] as const;
 
+export const testGateway = "https://provider.invalid:8443";
+
 export interface Outage {
   /**
    * The whole internet is away, only the provider is, or both answer while every request
    * breaks. `check` is a network that blocks the hosts of the general check and nothing else.
    */
-  readonly of: "internet" | "provider" | "requests" | "check";
+  readonly of: "internet" | "provider" | "gateway" | "requests" | "check";
   readonly way: (typeof outageWays)[number];
 }
 
@@ -182,7 +193,8 @@ interface NativeThread {
   readonly jobs: Map<string, number>;
   /** The jobs each of its turns was asked for, so an undo can take them back. */
   readonly turns: Array<{ readonly id: ProviderTurnId; readonly jobs: Array<string> }>;
-  /** The last thing it said, which it says again when asked to continue finished work. */
+  /** Its last scripted answer, which it repeats when asked to continue finished work.
+   * Acknowledging news from a different job does not replace that answer. */
   said: string;
 }
 
@@ -317,6 +329,9 @@ export class FakeWorld {
   threads: ThreadManagementService.ThreadManagementService["Service"] | undefined;
   /** Starts a subagent on the other computer, when there is one. */
   elsewhere: DelegateElsewhere | undefined;
+  workflowDelegate?: (
+    command: Extract<OrchestrationV2ServerCommand, { type: "delegated_task.request" }>,
+  ) => Effect.Effect<void, Error>;
   talkElsewhere: TalkElsewhere | undefined;
   /** The model's program sleeps when its computer does. */
   awake: Effect.Effect<void> = Effect.void;
@@ -343,6 +358,9 @@ export class FakeWorld {
   opening: "at once" | "waits" | "refused" = "at once";
   /** Whether the agent program still has an earlier conversation, or starts a new one. */
   resuming: "at once" | "refused" = "at once";
+  /** Leave the current side question mid-answer until its chat is deleted. */
+  holdSideAnswer = false;
+  answeringSide = false;
   /** Set while this computer cannot reach what its programs need. */
   outage: Outage | undefined;
   /** Mistakes in the script itself, which would otherwise look like a hung model. */
@@ -377,6 +395,7 @@ export class FakeWorld {
   /** Whether the general check, or one provider's own host, gets an answer. */
   answers(host: string | undefined) {
     const { of } = this.outage ?? {};
+    if (of === "gateway") return host !== testGateway;
     return of === undefined || of === "requests"
       ? true
       : host === undefined
@@ -461,6 +480,28 @@ function makeFakeAdapter(
     driver,
     getCapabilities: () => Effect.succeed(ClaudeProviderCapabilitiesV2),
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+    openSideChat: () =>
+      Effect.succeed({
+        kind: "btw",
+        // After reopening, the side conversation comes before the new question.
+        ask: ({ prompt, onUpdate }) =>
+          onUpdate({ type: "text", text: "Checking" }).pipe(
+            Effect.andThen(() => {
+              if (!world.holdSideAnswer) return Effect.void;
+              world.answeringSide = true;
+              return Deferred.await(world.gate("side")).pipe(
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    world.answeringSide = false;
+                  }),
+                ),
+              );
+            }),
+            Effect.as(
+              `${selection.instanceId} answered ${prompt.split("\n\nSide question: ").at(-1)}`,
+            ),
+          ),
+      }),
     openSession: (opened) =>
       Effect.gen(function* () {
         if (world.opening === "waits") yield* Deferred.await(world.gate("opening"));
@@ -778,10 +819,92 @@ function makeFakeAdapter(
           if ("say" in step || "twice" in step) {
             const text = "say" in step ? step.say : step.twice;
             if ("twice" in step) current.repeats = true;
-            world.native(input.providerThread.nativeThreadRef!.nativeId!).said = text;
+            if (job !== "")
+              world.native(input.providerThread.nativeThreadRef!.nativeId!).said = text;
             yield* publish(message(text.slice(0, 1), true));
             yield* publish(message(text, false));
             if ("twice" in step) yield* publish(message(text, false));
+          } else if ("withdraw" in step) {
+            for (const streaming of [true, false]) {
+              const text = streaming ? step.draft : "";
+              const block = {
+                ...item,
+                streaming,
+                status: streaming ? ("running" as const) : ("cancelled" as const),
+                completedAt: streaming ? null : now,
+              };
+              yield* publish({
+                type: "turn_item.updated",
+                driver,
+                turnItem:
+                  step.withdraw === "thought"
+                    ? { ...block, type: "reasoning", text }
+                    : step.withdraw === "plan"
+                      ? {
+                          ...block,
+                          type: "proposed_plan",
+                          planId: PlanId.make(`plan:${item.id}`),
+                          markdown: text,
+                        }
+                      : {
+                          ...block,
+                          type: "assistant_message",
+                          messageId: MessageId.make(`message:${item.id}`),
+                          text,
+                        },
+              });
+            }
+          } else if ("goal" in step) {
+            yield* publish({
+              type: "provider_thread.updated",
+              driver,
+              providerThread: {
+                ...input.providerThread,
+                updatedAt: now,
+                goal: { objective: "Review files", status: step.goal },
+              },
+            });
+          } else if ("plan" in step) {
+            const id = PlanId.make(`plan:${current.turn.id}:${ordinal}`);
+            yield* publish({
+              type: "plan.updated",
+              driver,
+              plan: {
+                id,
+                threadId: input.threadId,
+                runId: input.runId,
+                nodeId: input.rootNodeId,
+                kind: "proposed_plan",
+                markdown: step.plan,
+                status: "active",
+              },
+            });
+            yield* publish({
+              type: "turn_item.updated",
+              driver,
+              turnItem: {
+                ...item,
+                type: "proposed_plan",
+                planId: id,
+                markdown: step.plan,
+                streaming: false,
+                status: "completed",
+                completedAt: now,
+              },
+            });
+          } else if ("compacted" in step) {
+            yield* publish({
+              type: "turn_item.updated",
+              driver,
+              turnItem: {
+                ...item,
+                type: "compaction",
+                driver,
+                summary: step.compacted,
+                status: "completed",
+                completedAt: now,
+              },
+            });
           } else if ("pause" in step) {
             yield* Effect.sleep(step.pause * 1_000);
           } else if ("flood" in step) {
@@ -826,30 +949,35 @@ function makeFakeAdapter(
             // the first call never answered, which reuses the same tool call id.
             const handed = { threadId: input.threadId, job, child: step.delegate };
             world.state.delegated.push({ ...handed, sure: false });
-            const delegate = (call: string): ReturnType<typeof orchestrator.dispatch> =>
-              orchestrator
-                .dispatch({
-                  type: "delegated_task.request",
-                  createdBy: "agent",
-                  creationSource: "mcp",
-                  commandId: CommandId.make(call),
-                  parentThreadId: input.threadId,
-                  parentRunId: input.runId,
-                  parentNodeId: input.rootNodeId,
-                  task: ask(step.delegate),
-                  title: step.delegate,
-                  modelSelection: input.modelSelection,
-                  runtimeMode: "full-access",
-                  interactionMode: "default",
-                  completionWake: step.wake ?? "always",
-                })
-                .pipe(
-                  // One refused in a turn that was being stopped is a new call in the next turn.
-                  Effect.catchIf(
-                    (error) => error._tag === "OrchestratorCommandPreviouslyRejectedError",
-                    () => delegate(`${call}:again`),
-                  ),
-                );
+            const delegate = (call: string): Effect.Effect<void, Error> => {
+              const command: Extract<
+                OrchestrationV2ServerCommand,
+                { type: "delegated_task.request" }
+              > = {
+                type: "delegated_task.request",
+                createdBy: "agent",
+                creationSource: "mcp",
+                commandId: CommandId.make(call),
+                parentThreadId: input.threadId,
+                parentRunId: input.runId,
+                parentNodeId: input.rootNodeId,
+                task: ask(step.delegate),
+                title: step.delegate,
+                modelSelection: input.modelSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                completionWake: step.wake ?? "always",
+              };
+              if (world.workflowDelegate) return world.workflowDelegate(command);
+              return orchestrator.dispatch(command).pipe(
+                Effect.asVoid,
+                // One refused in a turn that was being stopped is a new call in the next turn.
+                Effect.catchIf(
+                  (error) => error._tag === "OrchestratorCommandPreviouslyRejectedError",
+                  () => delegate(`${call}:again`),
+                ),
+              );
+            };
             yield* callTool(input, delegate(`delegate:${job}:${step.delegate}`));
             world.state.delegated.push({ ...handed, sure: true });
           } else if ("send" in step || "tell" in step || "callOff" in step) {
@@ -1096,7 +1224,16 @@ function makeFakeAdapter(
             if (job === undefined) {
               // Asked to go on with nothing left to do, a model still answers.
               if (worked && !current.prompts.some((prompt) => !prompt.acted)) break;
-              yield* runStep(current, "", { say: native.said || "Noted." });
+              // A report can wake an older task after this chat answered another.
+              // Acknowledge the news without repeating that other task's answer.
+              const request = requestIn(current.input.message.text);
+              const unrelated = world.state.delegated.some(
+                ({ threadId, job, child }) =>
+                  threadId === current.input.threadId &&
+                  native.said !== resultOf(job) &&
+                  request.includes(resultOf(child)),
+              );
+              yield* runStep(current, "", { say: unrelated ? "Noted." : native.said || "Noted." });
               worked = true;
               continue;
             }
@@ -1142,8 +1279,12 @@ function makeFakeAdapter(
           const prompt: Prompt = {
             boot: world.boot,
             kind,
+            runtimeMode: current.input.runtimePolicy.runtimeMode,
             threadId: current.input.threadId,
             nativeThreadId,
+            cwd: current.input.runtimePolicy.cwd,
+            attachmentIds:
+              kind === "turn" ? current.input.message.attachments.map((a) => a.id) : [],
             runId: current.input.runId,
             text,
             acted: false,

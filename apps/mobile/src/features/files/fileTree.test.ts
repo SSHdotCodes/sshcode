@@ -93,6 +93,17 @@ describe("mobile file tree helpers", () => {
     }
   });
 
+  it("finds a name whose accents or Korean letters a Mac stored in parts", () => {
+    const paths = ["docs/회의록.md", "Übungen.md"].map((path) => path.normalize("NFD"));
+    const nodes = buildFileTree(paths.map((path) => ({ kind: "file", path })));
+    const found = (searchQuery: string) =>
+      flattenFileTree({ nodes, expanded: new Set(), searchQuery }).map((item) => item.node.path);
+
+    expect(found("회의")).toEqual(["docs", paths[0]]);
+    expect(found("übung")).toEqual([paths[1]]);
+    expect(found("übung".normalize("NFD"))).toEqual([paths[1]]);
+  });
+
   it("expands top-level directories by default", () => {
     const tree = buildFileTree(entries);
 

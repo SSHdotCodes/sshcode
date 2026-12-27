@@ -7,6 +7,8 @@ import {
 import {
   createUpwardScrollDetector,
   createUpwardWheelIntent,
+  isLongTimelineJump,
+  isLongTimelineJumpOffset,
   isTimelineScrollTarget,
 } from "./timelineScrollTarget";
 
@@ -217,5 +219,34 @@ describe("createUpwardWheelIntent", () => {
     expect(intent(wheel(4, 910))).toBe(false);
     expect(intent(wheel(-20, 920))).toBe(false);
     expect(intent(wheel(-4, 930))).toBe(true);
+  });
+});
+
+describe("isLongTimelineJump", () => {
+  const makeState = (overrides: Record<string, unknown> = {}) =>
+    ({
+      scroll: 0,
+      scrollLength: 800,
+      contentLength: 100_000,
+      data: Array.from({ length: 100 }),
+      positionAtIndex: (index: number) => (index < 100 ? index * 1_000 : undefined),
+      ...overrides,
+    }) as never;
+
+  it("keeps short scrolls smooth and jumps directly over long distances", () => {
+    expect(isLongTimelineJump(makeState({ scroll: 97_000 }))).toBe(false);
+    expect(isLongTimelineJump(makeState({ scroll: 10_000 }))).toBe(true);
+    expect(isLongTimelineJump(makeState({ scroll: 10_000 }), 12)).toBe(false);
+    expect(isLongTimelineJump(makeState({ scroll: 90_000 }), 2)).toBe(true);
+  });
+
+  it("treats a newly appended tail row without a measured position as jumping to the end", () => {
+    expect(isLongTimelineJump(makeState({ scroll: 1_000 }), 100)).toBe(true);
+    expect(isLongTimelineJump(makeState({ scroll: 98_500 }), 100)).toBe(false);
+  });
+
+  it("checks explicit target offsets against the viewport height", () => {
+    expect(isLongTimelineJumpOffset({ scroll: 10_000, scrollLength: 800 }, 8_000)).toBe(false);
+    expect(isLongTimelineJumpOffset({ scroll: 50_000, scrollLength: 800 }, 80)).toBe(true);
   });
 });

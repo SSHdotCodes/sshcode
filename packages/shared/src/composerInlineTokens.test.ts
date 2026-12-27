@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { collectComposerInlineTokens } from "./composerInlineTokens.ts";
+import { collectComposerInlineTokens, SKILL_MENTION_PATTERN } from "./composerInlineTokens.ts";
 import { serializeComposerFileLink } from "./composerTrigger.ts";
 import { resolveMarkdownFileLinkTarget } from "./markdownLinks.ts";
 import { startCpuTimer } from "./testing/cpuTime.ts";
@@ -29,6 +29,53 @@ describe("collectComposerInlineTokens", () => {
   it("keeps an explicit authored relative path when it needs no serializer prefix", () => {
     expect(collectComposerInlineTokens("inspect [a.ts](./src/a.ts) please")).toMatchObject([
       { type: "mention", value: "./src/a.ts" },
+    ]);
+  });
+
+  it.each([
+    ["Run $review, then stop.", ["review"]],
+    ["Run $review.", ["review"]],
+    ["(see $review) and $pdf:pdf; then $deploy: now", ["review", "pdf:pdf", "deploy"]],
+    ['He said "use $review".', ["review"]],
+    ["先运行 $review，再运行 $deploy。", ["review", "deploy"]],
+    ["It costs $20k, $100M. or $1e6; and $3.50", []],
+    ["Open $review.md or $review's page, or $review/notes", []],
+  ])("finds the skills in %j", (text, names) => {
+    expect([...text.matchAll(SKILL_MENTION_PATTERN)].map((match) => match[2])).toEqual(names);
+    expect(
+      collectComposerInlineTokens(`${text} `).flatMap((token) =>
+        token.type === "skill" ? [token.value] : [],
+      ),
+    ).toEqual(names);
+  });
+
+  it.each(["帮我看看", "对比，", "見て", "확인"])(
+    "keeps a picked file as a chip after %j",
+    (before) => {
+      expect(collectComposerInlineTokens(`${before}[a.ts](src/a.ts) `)).toEqual([
+        {
+          type: "mention",
+          value: "src/a.ts",
+          source: "[a.ts](src/a.ts)",
+          start: before.length,
+          end: before.length + 16,
+        },
+      ]);
+      expect(collectComposerInlineTokens("x[a.ts](src/a.ts) ")).toEqual([]);
+    },
+  );
+
+  it("leaves a name that may go on as text while it is typed", () => {
+    expect(collectComposerInlineTokens("Run $pdf")).toEqual([]);
+    expect(collectComposerInlineTokens("Run $pdf:")).toEqual([]);
+    expect(collectComposerInlineTokens("Open $review.")).toEqual([]);
+    expect(collectComposerInlineTokens("Check $review'")).toEqual([]);
+    expect(collectComposerInlineTokens("Run $pdf,")).toEqual([]);
+    expect(collectComposerInlineTokens("Run $pdf, ")).toMatchObject([
+      { type: "skill", value: "pdf", source: "$pdf", start: 4, end: 8 },
+    ]);
+    expect(collectComposerInlineTokens("先运行 $review，")).toMatchObject([
+      { type: "skill", value: "review", source: "$review", start: 4, end: 11 },
     ]);
   });
 
@@ -152,6 +199,34 @@ describe("collectComposerInlineTokens", () => {
   it("keeps scoped package references plain across incomplete input and IME whitespace", () => {
     expect(collectComposerInlineTokens("Install @expo/ui")).toEqual([]);
     expect(collectComposerInlineTokens("入力 @expo/ui　を追加")).toEqual([]);
+  });
+
+  it.each([
+    ["Read @AGENTS.md. Thanks", "AGENTS.md"],
+    ["see @./src/a.ts, please", "./src/a.ts"],
+    ["Is it @./src/a.ts?! Yes", "./src/a.ts"],
+    ["Look (at @./src/a.ts). Next", "./src/a.ts"],
+    ["Check @dir/file(1). Next", "dir/file(1)"],
+    ["Check @a)(b) Next", "a)(b)"],
+    ["看 @./src/a.ts。 然后", "./src/a.ts"],
+  ])("leaves the punctuation behind a typed file path out of it: %s", (text, path) => {
+    const start = text.indexOf("@");
+    expect(collectComposerInlineTokens(text)).toEqual([
+      {
+        type: "mention",
+        value: path,
+        source: `@${path}`,
+        start,
+        end: start + path.length + 1,
+      },
+    ]);
+  });
+
+  it("keeps punctuation inside a quoted path, and makes no path of dots or a package", () => {
+    expect(collectComposerInlineTokens('Read @"AGENTS.md." Thanks')).toMatchObject([
+      { value: "AGENTS.md.", source: '@"AGENTS.md."' },
+    ]);
+    expect(collectComposerInlineTokens("Ignore @... and @expo/ui, next")).toEqual([]);
   });
 
   it("keeps bare non-scoped file paths as mentions", () => {

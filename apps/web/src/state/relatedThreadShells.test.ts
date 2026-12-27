@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { deriveThreadRelationshipGraph } from "@t3tools/client-runtime/state/thread-relationships";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { createRelatedThreadShellsSelector } from "./relatedThreadShells";
 
@@ -29,6 +30,29 @@ describe("createRelatedThreadShellsSelector", () => {
     const pick = select();
     const before = pick([shell({ replyPreview: "Reading" })]);
     expect(pick([shell({ replyPreview: "Writing" })])).toBe(before);
+  });
+
+  it("drops every expired retry from the running count after a fresh shell snapshot", () => {
+    const pick = select();
+    const running = (retry: boolean) => {
+      const children = Array.from({ length: 36 }, (_, index) =>
+        shell({
+          id: ThreadId.make(`child-${index}`),
+          lineage: { parentThreadId: threadId, relationshipToParent: "subagent" },
+          latestRunId: `run-${index}`,
+          status: index < 18 ? "failed" : "completed",
+          ...(index < 18 && retry ? { providerRetryAt: "2026-12-21T01:00:00.000Z" } : {}),
+        }),
+      );
+      return deriveThreadRelationshipGraph({
+        threads: pick([shell(), ...children]).map((row) => row.source),
+        around: threadId,
+        projection: null,
+      }).edges.filter((edge) => edge.status === "running").length;
+    };
+    expect(running(true)).toBe(18);
+    expect(running(false)).toBe(0);
+    expect(running(true)).toBe(18);
   });
 
   it("reports the chat's own subagents switch", () => {

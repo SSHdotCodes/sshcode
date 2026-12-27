@@ -10,6 +10,8 @@ const state = vi.hoisted(() => ({
   lastKnownSettings: null as object | null,
   hideNames: false,
   awaitingConfig: false,
+  pathname: "/settings/general",
+  readers: new Set<() => void>(),
 }));
 
 vi.mock("../../hooks/usePrivacyMode", async () => {
@@ -28,22 +30,37 @@ vi.mock("@tanstack/react-router", async (importOriginal) => ({
     useNavigate: () => vi.fn(),
   }),
   useLocation: (options?: { select: (location: unknown) => unknown }) => {
-    const location = { pathname: "/settings/general", hash: "", state: {} };
+    const location = { pathname: state.pathname, hash: "", state: {} };
     return options ? options.select(location) : location;
   },
-  Outlet: () => <p>The settings</p>,
+  Outlet: () => (
+    <p>
+      The settings
+      <input />
+    </p>
+  ),
   redirect: vi.fn(),
 }));
-vi.mock("./SettingsScopeContext", () => ({
-  SettingsScopeProvider: ({ children }: { children: ReactNode }) => children,
-  useSettingsScope: () => ({
-    search: {},
-    scope: state.scope,
-    environment: null,
-    connectedEnvironments: state.phase === "connected" && !state.awaitingConfig ? [{}] : [],
-    lastKnownSettings: state.lastKnownSettings,
-  }),
-}));
+vi.mock("./SettingsScopeContext", async () => {
+  const { useSyncExternalStore } = await import("react");
+  const subscribe = (changed: () => void) => {
+    state.readers.add(changed);
+    return () => state.readers.delete(changed);
+  };
+  return {
+    SettingsScopeProvider: ({ children }: { children: ReactNode }) => children,
+    useSettingsScope: () => {
+      useSyncExternalStore(subscribe, () => state.phase);
+      return {
+        search: {},
+        scope: state.scope,
+        environment: null,
+        connectedEnvironments: state.phase === "connected" && !state.awaitingConfig ? [{}] : [],
+        lastKnownSettings: state.lastKnownSettings,
+      };
+    },
+  };
+});
 vi.mock("./ProviderSettingsPanel", () => ({ ProviderSettingsPanel: () => null }));
 vi.mock("../../state/environments", () => ({
   usePrimaryEnvironmentId: () => "home",
@@ -93,6 +110,7 @@ const shown = async (change: Partial<typeof state>, Page = Layout) => {
 beforeEach(() => {
   state.hideNames = false;
   state.awaitingConfig = false;
+  state.pathname = "/settings/general";
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   container = document.createElement("div");
   document.body.append(container);
@@ -168,4 +186,23 @@ it("waits for the settings after the computer connects instead of asking to reco
     "Loading settings",
   );
   expect(await shown({ awaitingConfig: false })).toContain("The settings");
+});
+
+it("keeps a schedule that is being edited when its computer disconnects", async () => {
+  const scope = {
+    kind: "environment",
+    environmentId: "tower",
+    environmentIds: ["tower"],
+    label: "Tower",
+  };
+  await shown({ scope, pathname: "/settings/scheduled-tasks", phase: "connected" });
+  const input = container.querySelector("input");
+  expect(input).not.toBeNull();
+  for (const phase of ["connecting", "offline", "connected"]) {
+    await act(async () => {
+      state.phase = phase;
+      for (const changed of state.readers) changed();
+    });
+    expect(container.querySelector("input")).toBe(input);
+  }
 });

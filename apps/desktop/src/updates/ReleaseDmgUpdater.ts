@@ -228,6 +228,16 @@ export type ReleaseDmgEvent =
 /** A failure with a sentence the update menu can show as is. */
 export class ReleaseUpdateError extends Error {
   override readonly name = "ReleaseUpdateError";
+  /** The staged bundle is gone, so the UI must offer Download again instead of Install. */
+  readonly redownload: boolean;
+
+  constructor(
+    message: string,
+    options?: { readonly cause?: unknown; readonly redownload?: boolean },
+  ) {
+    super(message, options?.cause === undefined ? undefined : { cause: options.cause });
+    this.redownload = options?.redownload === true;
+  }
 }
 
 const USER_AGENT = "SSHCode-Updater";
@@ -456,6 +466,19 @@ export function createReleaseDmgUpdater(deps: ReleaseDmgUpdaterDeps) {
       const mount = NodePath.join(dir, "mount");
       // From here the old copy may only be partially on disk.
       downloaded = null;
+      // Clear any earlier uninstalled downloads before fetching the new one so an old staged app
+      // does not fill the disk or stay behind if this download fails.
+      const prior = await NodeFSP.readdir(updatesRoot).catch(() => []);
+      for (const entry of prior) {
+        if (entry === release.version) continue;
+        const entryMount = NodePath.join(updatesRoot, entry, "mount");
+        if (NodeFS.existsSync(entryMount)) {
+          await deps.run("hdiutil", ["detach", entryMount, "-quiet", "-force"]).catch(() => "");
+        }
+        await NodeFSP.rm(NodePath.join(updatesRoot, entry), { recursive: true, force: true }).catch(
+          () => undefined,
+        );
+      }
       // An app that ended while it unpacked this version left the disk image mounted in there.
       if (NodeFS.existsSync(mount)) {
         await deps.run("hdiutil", ["detach", mount, "-quiet", "-force"]).catch(() => "");
@@ -575,11 +598,14 @@ export function createReleaseDmgUpdater(deps: ReleaseDmgUpdaterDeps) {
   const quitAndInstall = () => {
     if (busy) throw new ReleaseUpdateError("An update is already in progress.");
     const ready = downloaded;
-    if (!ready) throw new ReleaseUpdateError("No downloaded update to install.");
+    if (!ready) {
+      throw new ReleaseUpdateError("No downloaded update to install.", { redownload: true });
+    }
     if (!NodeFS.existsSync(ready.staged)) {
       downloaded = null;
       throw new ReleaseUpdateError(
         "The downloaded update is no longer on disk. Download it again.",
+        { redownload: true },
       );
     }
     const target = installTarget(deps.execPath);

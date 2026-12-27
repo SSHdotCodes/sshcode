@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - A plain program, started by the code under test.
 /** OpenCode 1's server. Shapes recorded from 1.14.39 (`simple`, `opencode_child_approval`). */
 import * as NodeHttp from "node:http";
-import { playTurn, unique } from "./moments.mjs";
+import { playTurn, unique, waitForSummary } from "./moments.mjs";
 
 const version = "1.14.39";
 if (process.argv.includes("--version")) {
@@ -211,6 +211,14 @@ const routes = [
       setImmediate(() => void run(sessionID, body.messageID ?? id("msg"), text));
     },
   ],
+  [
+    "POST",
+    /^\/session\/([^/]+)\/summarize$/u,
+    async () => {
+      await waitForSummary();
+      return true;
+    },
+  ],
   ["POST", /^\/session\/([^/]+)\/abort$/u, (_, sessionID) => (stops.get(sessionID)?.(), true)],
   ["GET", /^\/session\/([^/]+)\/message$/u, (_, sessionID) => messages.get(sessionID) ?? []],
   ["GET", /^\/session\/([^/]+)$/u, (_, sessionID) => session(sessionID)],
@@ -237,7 +245,7 @@ NodeHttp.createServer(async (request, response) => {
     return;
   }
   const route = routes.find(([method, path]) => method === request.method && path.test(pathname));
-  const answer = route?.[2](text === "" ? {} : JSON.parse(text), route[1].exec(pathname)[1]);
+  const answer = await route?.[2](text === "" ? {} : JSON.parse(text), route[1].exec(pathname)[1]);
   if (answer === undefined) return void response.writeHead(204).end();
   response.writeHead(200, { "content-type": "application/json" });
   response.end(JSON.stringify(answer));

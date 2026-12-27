@@ -6,6 +6,7 @@ import {
   providerErrorDetails,
   providerErrorPresentation,
   providerFailureLabel,
+  providerFailureText,
 } from "./providerErrorPresentation.ts";
 
 type ErrorItem = Extract<OrchestrationV2TurnItem, { type: "error" }>;
@@ -39,6 +40,21 @@ it("heads a failed turn with its own title, or with the limit it hit", () => {
   expect(
     providerFailureLabel(error({ failure: { ...limit, summary: "Opus is used up." } }), null),
   ).toBe("Opus is used up.");
+});
+
+it("does not repeat a heading that says what is wrong with the account", () => {
+  const title = "Budget exhausted. Add credits or raise the spending limit.";
+  const summary = "The credit balance blocked this turn, so add credits.";
+  const billing = { ...failure, class: "billing_error", message: "HTTP 402", summary };
+  expect(providerFailureText(error({ title, failure: billing }))).toBeNull();
+  // An older row has no heading of its own.
+  expect(providerFailureText(error({ failure: billing }))).toBe(summary);
+  expect(providerFailureText(error({ title, failure: { ...billing, summary: undefined } }))).toBe(
+    "HTTP 402",
+  );
+  expect(providerFailureText(error({ failure: { ...failure, summary: "Try again." } }))).toBe(
+    "Try again.",
+  );
 });
 
 it("does not advise waiting for a reset that predated the refusal", () => {

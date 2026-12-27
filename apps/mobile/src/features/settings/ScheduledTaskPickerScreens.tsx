@@ -1,4 +1,5 @@
 import { useNavigation } from "@react-navigation/native";
+import { findAcpApprovalModes } from "@t3tools/shared/acpComposer";
 import * as Haptics from "expo-haptics";
 import { useMemo, useState } from "react";
 
@@ -8,6 +9,10 @@ import { resolveProviderOptionDescriptors } from "../../lib/providerOptions";
 import { useEnvironmentServerConfig, useProjects } from "../../state/entities";
 import { useDebouncedValue, usePaginatedBranches } from "../../state/queries";
 import { BranchPickerScreen } from "../threads/NewTaskContextPickerScreens";
+import {
+  compatibleRuntimeModeForChoices,
+  runtimeModeChoicesForSupportedModes,
+} from "../threads/thread-settings-options";
 import { ThreadSettingsPickerScreen } from "../threads/ThreadSettingsSheet";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { useScheduledTaskEditor } from "./scheduled-task-editor";
@@ -53,7 +58,16 @@ export function ScheduledTaskModelPickerRouteScreen() {
       projectId={projectId}
       providerGroups={providerGroups}
       selectedModel={selectedModel}
-      onSelectModel={(option) =>
+      onSelectModel={(option) => {
+        const provider = config?.providers.find(
+          (entry) => entry.instanceId === option.selection.instanceId,
+        );
+        const approvalModes = findAcpApprovalModes(option.capabilities?.optionDescriptors ?? []);
+        const choices = runtimeModeChoicesForSupportedModes(
+          provider?.supportedRuntimeModes,
+          provider?.driver,
+          approvalModes,
+        );
         setEditor((current) =>
           current
             ? {
@@ -62,11 +76,12 @@ export function ScheduledTaskModelPickerRouteScreen() {
                   ...current.draft,
                   modelSelection: option.selection,
                   modelSelectionIsExplicit: true,
+                  runtimeMode: compatibleRuntimeModeForChoices(current.draft.runtimeMode, choices),
                 },
               }
             : current,
-        )
-      }
+        );
+      }}
       optionDescriptors={optionDescriptors}
       onUpdateOptionSelections={(options) =>
         setEditor((current) =>

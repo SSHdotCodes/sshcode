@@ -141,6 +141,29 @@ describe("cozy message grouping", () => {
       )[1]?.startsAgentGroup,
     ).toBeUndefined();
   });
+  it("names the agent once above an answer that hides no work", () => {
+    const fold = (hidesWork: boolean): MessagesTimelineRow => ({
+      kind: "turn-fold",
+      id: "turn-fold:claude",
+      createdAt: stamp(25, 15, 1),
+      runId: RunId.make("claude"),
+      label: "Worked for 4s",
+      expanded: false,
+      hidesWork,
+    });
+    const shown = (hidesWork: boolean, discord = true) =>
+      decorateMessagesTimelineRows(
+        [message("ask", stamp(25), "user"), fold(hidesWork), message("reply", stamp(25, 15, 2))],
+        { ...options, discord },
+      ).map((row) => [row.id, row.startsAgentGroup ?? false, row.groupedMessage]);
+    // Discord mode has no line for the time alone, so the row would be a name above nothing.
+    expect(shown(false)).toEqual([
+      ["ask", false, false],
+      ["reply", false, false],
+    ]);
+    expect(shown(true).map(([id]) => id)).toEqual(["ask", "turn-fold:claude", "reply"]);
+    expect(shown(false, false).map(([id]) => id)).toEqual(["ask", "turn-fold:claude", "reply"]);
+  });
   it("keeps the tool disclosure reachable when reasoning follows a tool", () => {
     const tool = {
       id: "tool",

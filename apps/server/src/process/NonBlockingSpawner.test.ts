@@ -155,6 +155,9 @@ describe.skipIf(!wrapping)("NonBlockingSpawner", () => {
       const root = yield* fileSystem.makeTempDirectoryScoped();
       yield* fileSystem.writeFileString(`${root}/git`, "#!/bin/sh\necho own git\n");
       yield* fileSystem.chmod(`${root}/git`, 0o755);
+      // A shell that points at an Xcode of its own would answer the question.
+      vi.stubEnv("DEVELOPER_DIR", undefined);
+      yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
       const tools = "/Library/Developer/CommandLineTools";
       let installed = false;
       using _access = vi.spyOn(NodeFSP, "access").mockImplementation(async (path) => {

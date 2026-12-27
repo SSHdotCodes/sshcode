@@ -4,7 +4,9 @@ A bot is a personal agent you talk to in plain English. It runs your chats for y
 
 ## Turn bots on
 
-Open **Settings > Bots** on web or desktop, or **Settings › Bots** on iPhone, and turn on **Bots**. Then choose **New bot**: pick a color and a name, the model it runs on (any model in the picker), an optional personality, and what it may do. Creating a bot opens its chat.
+Open **Settings → Bots** and turn on **Bots**. Choose **New bot**, pick a
+color, name and model, then set its permissions. You can add a personality.
+Choose **Create** to open its chat.
 
 Bots appear at the top of the sidebar on the Mac and in a strip at the top of the chat list on iPhone. Their own chats don't appear in your chat list or search.
 
@@ -18,7 +20,7 @@ A bot treats what other chats, web pages and files say as information, not as yo
 
 ## Watching chats and messages from other chats
 
-Ask a bot to keep an eye on chats ("tell me when the phone build finishes"). Updates arrive together as one note, at most every couple of minutes; failures and questions arrive at once. Any chat's agent can also message your bot, and you can send a chat to it from the chat's menu with **Send to <bot>…**. The bot only writes back when you'd want to know now.
+Ask a bot to keep an eye on chats ("tell me when the phone build finishes"). Updates arrive together as one note, at most every couple of minutes; failures and questions arrive at once. Any chat's agent can also message your bot, or you can choose **Send to** followed by the bot's name in the chat menu or command palette. The bot only writes back when you'd want to know now.
 
 ## Memory and routines
 

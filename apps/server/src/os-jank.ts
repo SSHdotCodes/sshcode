@@ -5,6 +5,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   listLoginShellCandidates,
   mergePathEntries,
+  OWN_LOGIN_SHELL_TIMEOUT_MS,
   readEnvironmentFromLoginShell,
   readPathFromLaunchctl,
   resolveWindowsEnvironment,
@@ -26,12 +27,17 @@ function logPathHydrationWarning(message: string, error?: unknown): void {
 
 function hydratePosixPath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): void {
   let shellEnvironment: Partial<Record<string, string>> = {};
-  for (const shell of listLoginShellCandidates(platform, env.SHELL)) {
+  for (const [index, shell] of listLoginShellCandidates(platform, env.SHELL).entries()) {
     try {
       // mise's record of the PATH entries it added. It must travel with the
       // shell's PATH, or `mise x` can rebuild PATH behind a same-named wrapper
       // (`exec mise x claude -- claude`) that then re-runs itself forever.
-      shellEnvironment = readEnvironmentFromLoginShell(shell, ["PATH", "__MISE_DIFF"]);
+      shellEnvironment = readEnvironmentFromLoginShell(
+        shell,
+        ["PATH", "__MISE_DIFF"],
+        undefined,
+        index === 0 ? OWN_LOGIN_SHELL_TIMEOUT_MS : undefined,
+      );
     } catch (error) {
       logPathHydrationWarning(`Failed to read PATH from login shell ${shell}.`, error);
     }

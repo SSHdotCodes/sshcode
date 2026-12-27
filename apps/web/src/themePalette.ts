@@ -605,14 +605,36 @@ const STANDARD_STATUS_COLORS = {
     errorForeground: "#c10007",
     warning: "#fe9a00",
     warningForeground: "#bb4d00",
+    attention: "#bb4d00",
+    info: "#1447e6",
+    success: "#007a55",
   },
   dark: {
     error: "#fb414a",
     errorForeground: "#ff6467",
     warning: "#fe9a00",
     warningForeground: "#ffb900",
+    attention: "#ffd230",
+    info: "#51a2ff",
+    success: "#00d492",
   },
 } as const;
+
+function readableStatusColor(
+  foreground: string,
+  surface: ThemeRgbColor,
+  appearance: ThemeAppearance,
+) {
+  return themeOklchToThemeColor(
+    solveOklchLightness(
+      themeRgbToOklch(parseThemeRgbColor(foreground, surface)),
+      surface,
+      // Leave a little headroom for browser color conversion at render time.
+      4.6,
+      appearance === "dark" ? "lighter" : "darker",
+    ),
+  );
+}
 
 /**
  * Status surfaces are the standard color laid over the theme's own canvas
@@ -638,24 +660,14 @@ function standardStatusColors(canvas: ThemeRgbColor): {
   // The standard foregrounds are tuned against the unthemed canvas; on a
   // tinted one they can fall just short, so lightness is nudged until the
   // pair clears 4.5 while the hue stays standard.
-  const readableOn = (foreground: string, surface: ThemeRgbColor) =>
-    themeOklchToThemeColor(
-      solveOklchLightness(
-        themeRgbToOklch(parseThemeRgbColor(foreground, canvas)),
-        surface,
-        // Leave a little headroom for browser color conversion at render time.
-        4.6,
-        appearance === "dark" ? "lighter" : "darker",
-      ),
-    );
   const errorSurface = surfaceOf(standard.error);
   const warningSurface = surfaceOf(standard.warning);
   return {
     error: toCanonicalThemeColor(standard.error)!,
-    errorForeground: readableOn(standard.errorForeground, errorSurface),
+    errorForeground: readableStatusColor(standard.errorForeground, errorSurface, appearance),
     errorSurface: themeRgbToThemeColor(errorSurface),
     warning: toCanonicalThemeColor(standard.warning)!,
-    warningForeground: readableOn(standard.warningForeground, warningSurface),
+    warningForeground: readableStatusColor(standard.warningForeground, warningSurface, appearance),
     warningSurface: themeRgbToThemeColor(warningSurface),
   };
 }
@@ -1579,6 +1591,68 @@ export function getThemeColorVariable(role: ThemeColorRole): string {
 /** Marks the document as wearing an unsaved draft rather than a stored theme. */
 export const THEME_PREVIEW_ID = "__preview";
 
+const contrastSurfaces = [
+  "canvas",
+  "sidebar",
+  "toolbar",
+  "toolbarControl",
+  "surface",
+  "surfaceOverlay",
+  "accentSurface",
+  "secondary",
+  "messageSurface",
+] as const;
+const statusLabels = ["attention", "info", "success"] as const;
+
+// A palette can have a dark toolbar on a light canvas, and either can
+// occupy the dark appearance slot. Boost each label away from its own surface.
+function paintContrastTargets(root: HTMLElement, colors: ThemeColors) {
+  const canvas = parseThemeRgbColor(colors.canvas, THEME_WHITE_FOREGROUND);
+  for (const role of contrastSurfaces) {
+    const parsed = parseThemeColor(colors[role]);
+    if (!parsed) continue;
+    const background = mixThemeRgbColors(canvas, themeOklchToRgb(parsed.color), parsed.alpha);
+    const dark = themeRelativeLuminance(background) < 0.179;
+    root.style.setProperty(`${APP_THEME_VARIABLES[role]}-contrast`, dark ? "white" : "black");
+    if (role !== "canvas" && role !== "sidebar") continue;
+    // These labels keep their meaning across themes. In the sidebar they
+    // must also survive the stronger background of the selected chat.
+    const appearance = dark ? "dark" : "light";
+    let surface = background;
+    if (role === "sidebar") {
+      const target = dark ? THEME_WHITE_FOREGROUND : THEME_BLACK_FOREGROUND;
+      for (const value of [
+        colors.sidebarRowHover,
+        colors.sidebarRowActive,
+        colors.sidebarRowSelected,
+      ]) {
+        const parsedRow = parseThemeColor(value);
+        if (!parsedRow) continue;
+        const row = mixThemeRgbColors(
+          background,
+          themeOklchToRgb(parsedRow.color),
+          parsedRow.alpha,
+        );
+        if (themeContrastRatio(target, row) < themeContrastRatio(target, surface)) surface = row;
+      }
+      root.style.setProperty(
+        "--app-theme-sidebar-secondary-label",
+        readableStatusColor(colors.secondaryLabel, surface, appearance),
+      );
+      root.style.setProperty(
+        "--app-theme-sidebar-muted-label",
+        readableStatusColor(colors.sidebarMutedForeground, surface, appearance),
+      );
+    }
+    for (const status of statusLabels) {
+      root.style.setProperty(
+        `${APP_THEME_VARIABLES[role]}-${status}`,
+        readableStatusColor(STANDARD_STATUS_COLORS[appearance][status], surface, appearance),
+      );
+    }
+  }
+}
+
 /**
  * Paint a draft palette onto the live app without installing it, so the editor
  * can be judged against the real interface instead of a miniature. Callers
@@ -1594,6 +1668,7 @@ export function applyThemeColorPreview(colors: ThemeColors, appearance: ThemeApp
   setThemePreviewSidebarArtwork(false);
   root.dataset.themeId = THEME_PREVIEW_ID;
   root.classList.toggle("dark", appearance === "dark");
+  paintContrastTargets(root, colors);
   for (const [role, value] of Object.entries(colors) as Array<[ThemeColorRole, string]>) {
     // A half-typed hex keeps the last good value instead of blanking the role.
     if (isThemeColor(value)) root.style.setProperty(APP_THEME_VARIABLES[role], value);
@@ -1603,6 +1678,7 @@ export function applyThemeColorPreview(colors: ThemeColors, appearance: ThemeApp
 function paintThemeColors(root: HTMLElement, palette: ThemeDefinition, mode: ThemeAppearance) {
   root.dataset.themeId = palette.id;
   const colors = getThemeColorsForMode(palette, mode) ?? palette.colors;
+  paintContrastTargets(root, colors);
   for (const [role, value] of Object.entries(colors) as Array<[ThemeColorRole, string]>) {
     root.style.setProperty(APP_THEME_VARIABLES[role], value);
   }
@@ -1623,6 +1699,15 @@ export function applyThemePalette(theme: ThemePreference, appearance?: ThemeAppe
   }
 
   delete root.dataset.themeId;
+  root.style.removeProperty("--app-theme-sidebar-secondary-label");
+  root.style.removeProperty("--app-theme-sidebar-muted-label");
+  for (const role of contrastSurfaces) {
+    root.style.removeProperty(`${APP_THEME_VARIABLES[role]}-contrast`);
+    if (role === "sidebar" || role === "canvas") {
+      for (const status of statusLabels)
+        root.style.removeProperty(`${APP_THEME_VARIABLES[role]}-${status}`);
+    }
+  }
   for (const variable of Object.values(APP_THEME_VARIABLES)) {
     root.style.removeProperty(variable);
   }

@@ -9,6 +9,7 @@ import { type ComponentProps, type RefObject, useCallback, useState } from "reac
 import { cn } from "~/lib/utils";
 import { shortcutLabelForCommand } from "../keybindings";
 import {
+  paletteItemKey,
   presentCommandPaletteItem,
   type CommandPaletteActionItem,
   type CommandPaletteGroup,
@@ -62,13 +63,13 @@ export function CommandPaletteResults(props: CommandPaletteResultsProps) {
           <CommandCollection>
             {(item) =>
               item.disabled ? (
-                <DisabledCommandPaletteResultRow item={item} key={item.value} />
+                <DisabledCommandPaletteResultRow item={item} key={paletteItemKey(item)} />
               ) : (
                 <CommandPaletteResultRow
                   item={item}
-                  key={item.value}
+                  key={paletteItemKey(item)}
                   keybindings={props.keybindings}
-                  isActive={props.highlightedItemValue === item.value}
+                  isActive={props.highlightedItemValue === paletteItemKey(item)}
                   onExecuteItem={props.onExecuteItem}
                 />
               )
@@ -206,7 +207,7 @@ function DisabledCommandPaletteResultRow(props: {
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="flex min-w-0 items-center gap-1.5 text-sm text-foreground">
             {item.titleLeadingContent}
-            <span className="truncate">
+            <span className={item.threadSearchKey ? "line-clamp-2 wrap-anywhere" : "truncate"}>
               {item.threadContentMatch && typeof item.title === "string" ? (
                 <HighlightedSearchText
                   text={item.title}
@@ -242,7 +243,7 @@ function VirtualizedResultRow({
 }: Omit<ComponentProps<typeof CommandPaletteResultRow>, "isActive"> & {
   highlight: Atom.Atom<string | null>;
 }) {
-  const isActive = useAtomValue(highlight, (value) => value === props.item.value);
+  const isActive = useAtomValue(highlight, (value) => value === paletteItemKey(props.item));
   return <CommandPaletteResultRow {...props} isActive={isActive} />;
 }
 
@@ -261,7 +262,7 @@ function CommandPaletteResultRow(props: {
   return (
     <CommandItem
       {...(props.index === undefined ? {} : { index: props.index })}
-      value={item.value}
+      value={paletteItemKey(props.item)}
       active={props.isActive}
       onMouseDown={(event) => {
         event.preventDefault();
@@ -275,7 +276,7 @@ function CommandPaletteResultRow(props: {
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="flex min-w-0 items-center gap-1.5 text-sm text-foreground">
             {item.titleLeadingContent}
-            <span className="truncate">
+            <span className={item.threadSearchKey ? "line-clamp-2 wrap-anywhere" : "truncate"}>
               {item.threadContentMatch && typeof item.title === "string" ? (
                 <HighlightedSearchText
                   text={item.title}

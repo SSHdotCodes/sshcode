@@ -13,7 +13,6 @@ import {
 import type {
   ModelSelection,
   WorkflowAgentNode,
-  WorkflowAgentStatus,
   WorkflowMarkColor,
   WorkflowNoteNode,
   WorkflowRunAgent,
@@ -290,7 +289,8 @@ function ConnectionHandles({ id }: { readonly id: string }) {
   );
 }
 
-function StatusLine({ status }: { readonly status: WorkflowAgentStatus }) {
+function StatusLine({ box }: { readonly box: RunBox }) {
+  const { status } = box;
   return (
     <span className={styles.status}>
       {status === "completed" ? (
@@ -304,7 +304,7 @@ function StatusLine({ status }: { readonly status: WorkflowAgentStatus }) {
       ) : (
         <span className={styles.statusDot} />
       )}
-      {AGENT_STATUS_LABEL[status]}
+      {box.didNotStart ? "Not started" : AGENT_STATUS_LABEL[status]}
     </span>
   );
 }
@@ -513,7 +513,7 @@ export const AgentNodeView = memo(function AgentNodeView({
           {box ? (
             <>
               <div className="flex items-center gap-2">
-                <StatusLine status={box.status} />
+                <StatusLine box={box} />
                 <Elapsed agents={box.agents} />
               </div>
               {many ? (

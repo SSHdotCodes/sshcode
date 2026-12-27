@@ -475,7 +475,7 @@ function WorkflowCard({
         <div className="flex items-center gap-2 text-xs text-muted-foreground">
           {lastRun ? (
             <>
-              <RunStatusBadge status={lastRun.status} />
+              <RunStatusBadge run={lastRun} />
               <span>
                 <RelativeTimeLabel at={lastRun.createdAt} />
               </span>
@@ -572,7 +572,7 @@ function RunRow({
         className="flex min-w-0 flex-1 items-center gap-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
         onClick={onOpen}
       >
-        <RunStatusBadge status={run.status} />
+        <RunStatusBadge run={run} />
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="truncate text-sm">{title}</span>
           <span className="truncate text-xs text-muted-foreground">

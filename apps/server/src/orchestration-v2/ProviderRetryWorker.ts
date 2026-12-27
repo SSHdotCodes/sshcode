@@ -11,8 +11,9 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { InternetReach, makeProviderProbe, ProviderReach } from "../provider/internetReach.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import { isCompactionCommand, isSignOutCommand } from "./CommandPolicy.ts";
-import { NETWORK_RETRY_WINDOW, providerHost } from "./ProviderRetry.ts";
+import { makeProviderReachTarget } from "./ProviderRetry.ts";
 import { neverReachedProvider } from "./RestartBackgroundNote.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
@@ -142,60 +143,53 @@ export function providerRetryCommand(
   };
 }
 
-export const sweep = (probe = makeProviderProbe()) => sweepWith(probe, new Map());
+export const sweep = (probe = makeProviderProbe()) => sweepWith(probe);
 
 const sweepWith = Effect.fn("ProviderRetryWorker.sweep")(function* (
   probe: (host: string) => Effect.Effect<boolean>,
-  providerDeadlines: Map<string, DateTime.Utc>,
 ) {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const threads = yield* ThreadManagement.ThreadManagementService;
-  const candidates = yield* projections.getProviderRetryCandidates(yield* DateTime.now);
+  const now = yield* DateTime.now;
+  const candidates = yield* projections.getProviderRetryCandidates(now);
+  if (candidates.length === 0) return;
   const internetReachable = Option.getOrUndefined(yield* Effect.serviceOption(InternetReach));
+  const serverSettings = Option.getOrUndefined(yield* Effect.serviceOption(ServerSettingsService));
+  const resolveProviderReachTarget = yield* makeProviderReachTarget;
+  const settings =
+    serverSettings === undefined
+      ? undefined
+      : yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => undefined));
+  let internetUp: boolean | undefined;
+  const checkInternet = Effect.fnUntraced(function* () {
+    if (internetReachable === undefined) return undefined;
+    internetUp ??= yield* internetReachable;
+    return internetUp;
+  });
   const checks = new Map<string, boolean>();
   const reaches = Effect.fnUntraced(function* (host: string) {
     const online = checks.get(host) ?? (yield* probe(host));
     checks.set(host, online);
     return online;
   });
+  const targets = new Map<string, string | null>();
   for (const run of candidates) {
-    const host = providerHost(run.modelSelection.instanceId);
     // Even a scheduled capacity retry can come due just as the internet goes out.
-    if (internetReachable && !(yield* internetReachable) && !(yield* reaches(host))) {
-      providerDeadlines.clear();
-      continue;
-    }
-    const deadline = run.automaticProviderRetry?.networkDeadline;
-    if (deadline !== undefined) {
-      // Internet and provider can come back minutes apart. Bound a provider-only
-      // outage from the first failed TLS check with the internet up, even on restart.
-      const now = yield* DateTime.now;
-      const expired = DateTime.toEpochMillis(now) >= Date.parse(deadline);
-      const online = (!expired || internetReachable !== undefined) && (yield* reaches(host));
-      if (online) {
-        providerDeadlines.delete(host);
-      } else if (internetReachable) {
-        const until = providerDeadlines.get(host) ?? DateTime.add(now, NETWORK_RETRY_WINDOW);
-        providerDeadlines.set(host, until);
-        if (DateTime.isLessThan(now, until)) continue;
+    // A local model or local gateway can carry on without it, and so can a provider
+    // this network lets through.
+    // Only time spent retrying a reachable provider counts against the retry
+    // window. A scheduled retry can wait for its host across sleep and restarts.
+    if (
+      run.automaticProviderRetry?.networkDeadline !== undefined ||
+      (yield* checkInternet()) === false
+    ) {
+      const id = run.modelSelection.instanceId;
+      let target = targets.get(id);
+      if (target === undefined) {
+        target = yield* resolveProviderReachTarget(id, settings);
+        targets.set(id, target);
       }
-      if (!online && expired) {
-        yield* threads
-          .dispatch({
-            type: "provider-retry.cancel",
-            commandId: CommandId.make(`provider-retry-exhausted:${run.id}`),
-            threadId: run.threadId,
-            runId: run.id,
-            exhausted: true,
-          })
-          .pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Could not expire network retry", cause),
-            ),
-          );
-        continue;
-      }
-      if (!online) continue;
+      if (target !== null && !(yield* reaches(target))) continue;
     }
     const cancel = threads.dispatch({
       type: "provider-retry.cancel",
@@ -222,9 +216,6 @@ const sweepWith = Effect.fn("ProviderRetryWorker.sweep")(function* (
         }),
       ),
     );
-  }
-  for (const host of providerDeadlines.keys()) {
-    if (!checks.has(host)) providerDeadlines.delete(host);
   }
 });
 

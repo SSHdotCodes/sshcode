@@ -1362,6 +1362,12 @@ describe("isTerminalClearShortcut", () => {
     assert.isTrue(isTerminalClearShortcut(event({ key: "k", metaKey: true }), "MacIntel"));
   });
 
+  it("matches the same keys on a layout without Latin letters", () => {
+    const russian = (key: string, code: string) => event({ key, code, metaKey: true });
+    assert.isTrue(isTerminalClearShortcut(russian("\u043b", "KeyK"), "MacIntel"));
+    assert.isFalse(isTerminalClearShortcut(russian("\u043e", "KeyJ"), "MacIntel"));
+  });
+
   it("ignores non-keydown events", () => {
     assert.isFalse(
       isTerminalClearShortcut(event({ type: "keyup", key: "l", ctrlKey: true }), "Linux"),

@@ -25,6 +25,11 @@ describe("imageMimeType", () => {
     );
   });
 
+  it("reads the label some Android apps give a JPEG", () => {
+    expect(imageMimeType({ name: "photo", mimeType: "image/jpg" })).toBe("image/jpeg");
+    expect(imageMimeType({ name: "photo.jpg", mimeType: "image/JPG; q=1" })).toBe("image/jpeg");
+  });
+
   it("leaves images the provider cannot accept as files", () => {
     // Promoting these would put an attachment on the image path that cannot be sent.
     expect(imageMimeType({ name: "scan.heic", mimeType: "image/heic" })).toBeNull();

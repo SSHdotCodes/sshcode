@@ -51,6 +51,7 @@ const state = vi.hoisted(() => ({
         threadIds: ThreadId[];
         subagentParents: Record<string, ThreadId>;
         looseCommits?: number;
+        keptPath?: string;
       } | null)
     | undefined,
   isPrivate: false,
@@ -107,12 +108,15 @@ vi.mock("../state/use-atom-command", () => ({
 vi.mock("../state/orchestration", () => ({
   orchestrationEnvironment: { worktreeThreadIds: "worktreeThreadIds" },
 }));
-vi.mock("../state/server", async () => {
+vi.mock("../state/server", async (original) => {
   const { Atom } = await import("effect/reactivity");
   const configs = {
     get: () => (state.occupants === undefined ? undefined : { shellThreadFamilies: true }),
   };
-  return { environmentServerConfigsAtom: Atom.make(configs) };
+  return {
+    ...(await original<typeof import("../state/server")>()),
+    environmentServerConfigsAtom: Atom.make(configs),
+  };
 });
 vi.mock("../state/use-atom-query-runner", () => ({
   useAtomQueryRunner: (query: string) => async (environmentId: string) =>
@@ -613,6 +617,23 @@ describe("deleting a thread's worktree", () => {
       );
     },
   );
+
+  it("keeps the worktree even if a stale dialog answers delete for a kept file", async () => {
+    state.scopes
+      .get(secondary)!
+      .add(AuthOrchestrationOperateScope)
+      .add(AuthSourceControlWriteScope);
+    state.threads[0]!.worktreePath = "/worktrees/thread";
+    state.occupants = () => ({
+      threadIds: [target.threadId],
+      subagentParents: {},
+      keptPath: ".env",
+    });
+    state.choose.mockResolvedValue("delete");
+    await useThreadActions().deleteThread(target);
+    expect(state.choose.mock.lastCall?.[0]).toContain(".env");
+    expect(state.requests.some(({ action }) => action === "removeWorktree")).toBe(false);
+  });
 
   it("says which commits go with the worktree because they are on no branch", async () => {
     state.scopes

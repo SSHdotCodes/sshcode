@@ -17,11 +17,13 @@ import {
   deriveThreadRuntime,
   threadRuntimeHasInterruptibleRun,
 } from "@t3tools/client-runtime/state/thread-execution";
+import { getUserQueuedThreadRuns } from "@t3tools/client-runtime/state/thread-workflows";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert } from "react-native";
 
 import {
   CommandId,
+  isProviderNativeSubagentThread,
   MessageId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
@@ -334,6 +336,22 @@ export function useThreadComposerState(options?: { readonly subscribeToDraft?: b
       selectedThreadKey,
     ],
   );
+  const selectedThreadSource =
+    selectedThreadProjection?.projection.thread ?? selectedThreadShell?.source;
+  const showsQueueControl =
+    selectedThreadSource !== undefined &&
+    selectedThreadSource.movedTo === undefined &&
+    !isProviderNativeSubagentThread(selectedThreadSource);
+  const queuedMessageIds = useMemo(
+    () =>
+      !showsQueueControl || selectedThreadRuns === undefined || selectedThreadMessages === undefined
+        ? undefined
+        : getUserQueuedThreadRuns({
+            runs: selectedThreadRuns,
+            messages: selectedThreadMessages,
+          }).map((run) => run.userMessageId),
+    [selectedThreadMessages, selectedThreadRuns, showsQueueControl],
+  );
   const selectedThreadFeed = useMemo(() => {
     const pendingCreation =
       pendingCreationMessage !== null &&
@@ -344,6 +362,7 @@ export function useThreadComposerState(options?: { readonly subscribeToDraft?: b
       anchoredMessages: pendingCreation,
       attempts: selectedThreadAttempts,
       nodes: selectedThreadNodes,
+      ...(queuedMessageIds?.length ? { queuedMessageIds } : {}),
     });
     const pendingAcknowledgments = acknowledgedMessages.filter(
       (message) =>
@@ -360,6 +379,7 @@ export function useThreadComposerState(options?: { readonly subscribeToDraft?: b
     selectedThreadMessages,
     selectedThreadAttempts,
     selectedThreadNodes,
+    queuedMessageIds,
     selectedThreadVisibleTurnItems,
     pendingCreationMessage,
     selectedThreadKey,

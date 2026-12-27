@@ -6,7 +6,7 @@ import {
   RouterContextProvider,
 } from "@tanstack/react-router";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { MessageId, RunId } from "@t3tools/contracts";
+import { MessageId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -29,6 +29,7 @@ vi.mock("../state/entities", async (load) => ({
   ...(await load<typeof import("../state/entities")>()),
   useThreadBootstrap: () => bootstrap,
   useThreadProjection: () => detail,
+  useThreadVisibleTurnItems: () => detail.projection.visibleTurnItems,
 }));
 vi.mock("@t3tools/client-runtime/thread-media", async (load) => ({
   ...(await load<typeof import("@t3tools/client-runtime/thread-media")>()),
@@ -55,6 +56,19 @@ vi.mock("./chat/ThreadDetailsPanel", () => ({
 }));
 vi.mock("./chat/ThreadMediaGallery", () => ({
   ThreadMediaGallery: () => <div role="dialog" aria-label="Media" />,
+}));
+vi.mock("./chat/MessagesTimeline", () => ({
+  MessagesTimeline: ({
+    timelineEntries,
+  }: {
+    timelineEntries: ReadonlyArray<{ id: string; kind: string; message?: { text: string } }>;
+  }) => (
+    <div data-testid="timeline">
+      {timelineEntries.map((entry) =>
+        entry.kind === "message" ? <p key={entry.id}>{entry.message?.text}</p> : null,
+      )}
+    </div>
+  ),
 }));
 vi.mock("./chat/ChatComposer", () => ({
   ChatComposer: ({ queuedRunsControl }: { queuedRunsControl: ReactNode }) => (
@@ -125,6 +139,7 @@ beforeEach(async () => {
   await render(false);
 });
 afterEach(async () => {
+  bootstrap.shell = thread;
   detail = { projection };
   await act(async () => root.unmount());
   host.remove();
@@ -208,4 +223,157 @@ it("an untouched edit of a queued message follows what another device saved", as
   await act(async () => useComposerDraftStore.getState().setPrompt(draftId, "newer words, mine"));
   await messageSays("words from elsewhere");
   expect(shown()).toBe("newer words, mine");
+});
+
+it("keeps a queued message in the chat when the queue control is not mounted", async () => {
+  const messageId = MessageId.make("queued-hidden-msg");
+  const runId = RunId.make("queued-hidden-run");
+  const base = {
+    ...projection,
+    runs: [
+      {
+        id: runId,
+        threadId: projection.thread.id,
+        ordinal: 1,
+        status: "queued" as const,
+        userMessageId: messageId,
+        providerInstanceId: projection.thread.providerInstanceId,
+        modelSelection: projection.thread.modelSelection,
+        requestedAt: projection.thread.createdAt,
+        startedAt: null,
+        completedAt: null,
+      },
+    ],
+    messages: [
+      {
+        id: MessageId.make("earlier-msg"),
+        threadId: projection.thread.id,
+        runId: null,
+        nodeId: null,
+        role: "user" as const,
+        text: "Earlier message",
+        attachments: [],
+        streaming: false,
+        createdBy: "user" as const,
+        creationSource: "web" as const,
+        createdAt: projection.thread.createdAt,
+        updatedAt: projection.thread.createdAt,
+      },
+      {
+        id: messageId,
+        threadId: projection.thread.id,
+        runId,
+        nodeId: null,
+        role: "user" as const,
+        text: "Waiting for the next turn",
+        attachments: [],
+        streaming: false,
+        createdBy: "user" as const,
+        creationSource: "web" as const,
+        createdAt: projection.thread.createdAt,
+        updatedAt: projection.thread.createdAt,
+      },
+    ],
+    visibleTurnItems: [
+      {
+        position: 0,
+        visibility: "local" as const,
+        sourceThreadId: projection.thread.id,
+        sourceItemId: TurnItemId.make("turn-item:earlier-msg"),
+        item: {
+          id: TurnItemId.make("turn-item:earlier-msg"),
+          threadId: projection.thread.id,
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 0,
+          status: "completed" as const,
+          title: null,
+          startedAt: projection.thread.createdAt,
+          completedAt: projection.thread.createdAt,
+          updatedAt: projection.thread.createdAt,
+          type: "user_message" as const,
+          messageId: MessageId.make("earlier-msg"),
+          inputIntent: "turn_start" as const,
+          text: "Earlier message",
+          attachments: [],
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+        },
+      },
+      {
+        position: 1,
+        visibility: "local" as const,
+        sourceThreadId: projection.thread.id,
+        sourceItemId: TurnItemId.make("turn-item:queued-hidden-msg"),
+        item: {
+          id: TurnItemId.make("turn-item:queued-hidden-msg"),
+          threadId: projection.thread.id,
+          runId,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "pending" as const,
+          title: null,
+          startedAt: null,
+          completedAt: null,
+          updatedAt: projection.thread.createdAt,
+          type: "user_message" as const,
+          messageId,
+          inputIntent: "queued_turn" as const,
+          text: "Waiting for the next turn",
+          attachments: [],
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+        },
+      },
+    ],
+  };
+
+  // Normal chat: composer + queue control are mounted, so the message stays out of the timeline.
+  detail = { projection: base as unknown as typeof projection };
+  await render(true);
+  await render(false);
+  expect(host.querySelector("#edit")).not.toBeNull();
+  expect(host.querySelector('[data-testid="timeline"]')?.textContent).toContain("Earlier message");
+  expect(host.querySelector('[data-testid="timeline"]')?.textContent).not.toContain(
+    "Waiting for the next turn",
+  );
+
+  // Provider-native side chat: status bar replaces the composer and queue, so it stays visible.
+  const subagentThread = {
+    ...projection.thread,
+    creationSource: "provider" as const,
+    lineage: {
+      parentThreadId: ThreadId.make("parent-thread"),
+      relationshipToParent: "subagent" as const,
+      rootThreadId: ThreadId.make("parent-thread"),
+    },
+  };
+  bootstrap.shell = {
+    ...thread,
+    source: {
+      ...thread.source,
+      creationSource: "provider" as const,
+      lineage: subagentThread.lineage,
+    },
+  };
+  detail = {
+    projection: {
+      ...base,
+      thread: subagentThread,
+    } as unknown as typeof projection,
+  };
+  await render(true);
+  await render(false);
+  expect(host.querySelector("#edit")).toBeNull();
+  expect(host.querySelector('[data-testid="timeline"]')?.textContent).toContain(
+    "Waiting for the next turn",
+  );
 });

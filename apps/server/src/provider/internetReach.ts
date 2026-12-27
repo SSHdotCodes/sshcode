@@ -109,11 +109,29 @@ export const canConnect = (
     });
   }).pipe(Effect.timeoutOption(CONNECT_TIMEOUT), Effect.map(Option.getOrElse(() => false)));
 
+const parseProbeTarget = (target: string) => {
+  if (!target.includes("://")) return { host: target, port: 443, secure: true };
+  const url = URL.parse(target);
+  if (!url?.hostname) return undefined;
+  const secure = url.protocol === "https:";
+  const defaultPort = secure ? 443 : (PROXY_PORTS[url.protocol] ?? 1080);
+  return {
+    host: url.hostname.replace(/^\[|\]$/gu, ""),
+    port: Number(url.port) || defaultPort,
+    secure,
+  };
+};
+
 /** A retry needs the actual provider to answer over TLS. Share blocked lookups across sweeps. */
 export const makeProviderProbe = (environment: NodeJS.ProcessEnv = {}) => {
   const lookup = makeSharedLookup();
   const proxy = viaProxy(environment, lookup);
-  return (host: string) => proxy ?? canConnect(host, 443, lookup, true);
+  return (target: string) => {
+    if (proxy !== undefined && !target.includes("://")) return proxy;
+    const parsed = parseProbeTarget(target);
+    if (parsed === undefined) return Effect.succeed(true);
+    return canConnect(parsed.host, parsed.port, lookup, parsed.secure);
+  };
 };
 
 /** One answer shared by everyone asking at about the same time. */

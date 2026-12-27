@@ -1,17 +1,17 @@
 # Computer use
 
-Computer use lets agents control macOS apps on an environment with mouse and
+Computer use lets agents control apps on a Mac with mouse and
 keyboard input. It works across providers, so an instructed task can use the
 apps it needs without separate approval cards for each app or action.
 
-The apps run on the machine hosting the environment. From the mobile app or a
-remote browser, you control that host rather than the device you are holding.
-For iOS Simulator and Android Emulator control, use the Device panel instead.
+Choose the Mac where those apps run. If you connect from a phone or browser,
+the agent still controls that Mac. To control an iOS Simulator or Android
+Emulator, use the [Device panel](./devices.md).
 
 ## Turn on Computer use
 
-Open **Settings → Computer use**, choose an environment, and turn on **Enable
-Computer use**. It is off by default and the choice applies to that environment.
+Open **Settings → Computer use**, select the Mac, and turn on **Enable
+Computer use**. It is off by default and the choice applies to that Mac.
 
 The status section shows whether the computer-use driver is installed and
 whether the operating system has granted the permissions it needs. If setup is
@@ -34,9 +34,8 @@ access** when agents may continue.
 ## Limit app access
 
 All apps are available by default after you enable Computer use. To exclude
-specific apps, enter their bundle or application identifiers under **Blocked
-app identifiers**, one per line, and save. For example, Safari's bundle
+specific apps, enter their bundle or application identifiers under **Blocked apps**, one per line, and choose **Save**. For example, Safari's bundle
 identifier is `com.apple.Safari`. Leave the list empty to allow every app.
 
 Turn off **Enable Computer use** to stop making computer control available to
-agents on the environment.
+agents on this Mac.

@@ -43,11 +43,17 @@ import {
 } from "../threadRoutes";
 import { toastManager } from "./ui/toast";
 
-/** Layout commands a focused desktop browser page hands back to the app. */
-const PREVIEW_FORWARDED_LAYOUT_COMMANDS = [
+/** Commands a focused desktop browser page hands back to the app. It reloads by itself. */
+const PREVIEW_FORWARDED_COMMANDS = [
   "sidebar.toggle",
   "rightPanel.toggle",
+  "rightPanel.close",
   "rightPanel.toggleMaximized",
+  "preview.find",
+  "preview.focusUrl",
+  "preview.zoomIn",
+  "preview.zoomOut",
+  "preview.resetZoom",
 ] as const;
 
 const isGlobalPullRequests = (ref: ScopedThreadRef) =>
@@ -200,7 +206,7 @@ export function ReopenClosedViewShortcut() {
     // sends each command back as a menu action.
     const commands = [
       ...(hasHistory ? (["view.reopenClosed"] as const) : []),
-      ...PREVIEW_FORWARDED_LAYOUT_COMMANDS,
+      ...PREVIEW_FORWARDED_COMMANDS,
     ];
     void preview
       .setForwardedShortcuts(

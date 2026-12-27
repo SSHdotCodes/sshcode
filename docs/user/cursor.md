@@ -1,83 +1,37 @@
 # Cursor
 
-Cursor V2 runs through the official [`@cursor/sdk`](https://cursor.com/docs/api/sdk/typescript)
-TypeScript package. It does not use Cursor's ACP transport for V2 execution.
-
-## Prerequisites
-
-- Node.js 22.13 or newer. The repository's supported Node version satisfies this requirement.
-- Sign in with Cursor in **Settings > Providers > Cursor**, or provide a Cursor API key in
-  `CURSOR_API_KEY`.
-- A model accepted by the Cursor SDK. `auto` is sent to the SDK as its `default` model selection.
-
-The adapter currently uses the SDK's local-agent runtime so runs operate in the selected SSHCode
-workspace. Cursor cloud agents need repository and cloud-environment configuration that SSHCode does
-not expose yet.
+SSHCode runs Cursor through its SDK in the project on the selected computer.
+The Cursor editor and CLI have separate logins. You don't need to launch
+`cursor-agent` for a chat.
 
 ## Sign in
 
-Choose **Sign in**, then open the sign-in page and complete it in your browser. SSHCode
-updates automatically when sign-in finishes. This works when connected to a remote environment too.
-On mobile, use **Settings > Provider accounts** for an already configured Cursor instance.
+In the desktop app, choose **Settings → Providers**, select the computer, then
+select **Cursor**. Choose **Sign in** and finish in your browser.
+On mobile, use **Settings → Provider accounts** for an already configured Cursor instance.
 
-Each provider instance keeps its own login on the environment that runs it. Your Cursor editor and
-CLI login are separate. A configured `CURSOR_API_KEY` overrides browser sign-in; remove that override
-to use the browser flow.
+Each instance keeps its own login. **Cursor API key** or a configured
+`CURSOR_API_KEY` overrides browser sign-in. Remove that override to use the browser.
 
 Use **Change account** or **Sign out** in the same settings section. Both stop that
 instance's running threads and keep their history. Sign-out forgets the saved credential; to revoke
 the generated key before it expires, remove it from your Cursor dashboard's API keys.
 
-## V2 Capability Mapping
+## Work in a chat
 
-The adapter supports:
+You can change models between turns, attach images and steer Cursor while it
+works. A message that can't steer the current turn waits in the queue.
 
-- creating and resuming local Cursor agent threads;
-- changing the model and model parameters between turns;
-- assistant text, reasoning, tool activity, plans, and todo streaming;
-- thread-scoped SSHCode MCP tools;
-- image attachments;
-- interruption, queued app messages, and native mid-turn steering;
-- provider conversation snapshots through `Agent.messages.list()`;
-- Cursor `task` subagents, projected as read-only child app threads with their tool activity and
-  final result.
+A native Cursor subagent opens as a read-only chat with its activity and final
+result. Send instructions through the parent chat. Forking starts a fresh Cursor
+session with [portable context](./portable-handoffs.md). Cursor can't rewind its
+native conversation.
 
-Messages sent while Cursor works use its native steering path without cancelling the running turn.
-If Cursor cannot accept a steer, the message queues and starts after the current turn finishes.
+**Full access** disables Cursor's sandbox. Restricted modes enable it. Cursor's
+own review doesn't send interactive approval cards to SSHCode.
 
-The public SDK does not currently expose native agent fork, conversation rollback, or interactive
-approval callbacks. Same-provider Cursor forks use the orchestrator's portable full-thread context
-handoff into a fresh Cursor agent. The SDK has in-process custom callback tools, but the V2 adapter
-intentionally uses the authenticated, thread-scoped MCP server instead.
+## Track usage
 
-Portable handoffs summarize eligible timeline items and can omit the end of long messages. Read
-[Context in portable handoffs](./portable-handoffs.md) before using a fork for work whose exact
-instructions must carry forward.
-
-Cursor task events include an `agentId`, but the local SDK does not register that identifier as a
-resumable agent: `Agent.resume()` returns `AgentNotFoundError`. The adapter therefore does not attach
-a provider thread to native task projections or advertise subagent thread IDs. A projected child is
-read-only: send messages from the parent thread.
-
-Runtime modes map to the controls the local SDK exposes: full access disables its sandbox, while
-restricted modes and explicit non-full-access sandbox policies enable it. Explicit approval policy
-overrides also control Cursor Auto-review. Auto-review is not represented as an interactive SSHCode
-approval flow.
-
-The existing Cursor binary path and API endpoint settings belong to the CLI/ACP integration. Cursor
-V2 execution does not launch that binary, and the SDK does not expose an API endpoint override.
-
-## Replay And Live Testing
-
-Cursor replay fixtures preserve the SDK boundary: agent open/resume, sends, ordered `onDelta`
-updates, terminal results, cancellation, message snapshots, and close. The real V2 adapter,
-orchestrator, event store, projections, and checkpoint logic still run in tests.
-
-Record a fixture against the real SDK with:
-
-```bash
-pnpm --filter ./apps/server record:cursor-replay --scenario simple
-```
-
-Use `--out <path>` to record a temporary probe without replacing a checked-in fixture. Supported
-scenarios are listed by the recorder when an invalid scenario is supplied.
+Cursor chat sign-in and usage reporting use different credentials. If Usage
+can't find your account, check the [Cursor CLI login](./usage.md#understand-your-usage)
+on the computer running the chat. On macOS you may need to enable Cursor usage.

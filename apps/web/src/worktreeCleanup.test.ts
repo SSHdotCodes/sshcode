@@ -154,3 +154,18 @@ it("says that unfinished subagents lose their work with the chat", () => {
     "11 subagents are still working. They stop, and their work is lost.",
   ]);
 });
+
+it("names ignored entries separately and says why a protected checkout will stay", () => {
+  const losses = { ignoredEntries: [".env", "dist/"], moreIgnored: true };
+  expect(worktreeDeletionQuestion("/atlas", 0, 0, losses)).toContain('".env", "dist/" and more');
+  const kept = worktreeDeletionQuestion("/atlas", 0, 0, { ...losses, keptPath: ".env" });
+  expect(kept.split("\n")).toEqual([
+    'The worktree stays, because it contains ".env":',
+    "atlas",
+    "",
+    "Delete this chat?",
+  ]);
+  const invalid = worktreeDeletionQuestion("/atlas", 0, 0, { ...losses, keptPath: "invalid rule" });
+  expect(invalid).not.toContain('contains "invalid rule"');
+  expect(invalid).toContain("Settings → Storage");
+});

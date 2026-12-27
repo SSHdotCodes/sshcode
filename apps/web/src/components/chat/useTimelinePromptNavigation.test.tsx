@@ -9,7 +9,7 @@ import {
 } from "./useTimelinePromptNavigation";
 
 function Probe(props: Parameters<typeof useTimelinePromptNavigation>[0]) {
-  const announcement = useTimelinePromptNavigation(props);
+  const { announcement } = useTimelinePromptNavigation(props);
   return <output>{announcement?.text}</output>;
 }
 
@@ -66,6 +66,46 @@ function setup() {
 }
 
 describe("virtualized prompt navigation", () => {
+  it("steps through the prompts sharing the bottom of a chat, until the reader scrolls", async () => {
+    const { props, scrollToIndex, setScroll } = setup();
+    Object.defineProperties(viewport, {
+      clientHeight: { value: 500 },
+      scrollHeight: { value: 600 },
+    });
+    setScroll(100);
+    scrollToIndex.mockImplementation(() => Promise.resolve());
+    await act(async () => root.render(<Probe {...props} />));
+    const jump = (direction: 1 | -1) => act(async () => props.navigationRef.current?.(direction));
+    await jump(1);
+    expect(host.textContent).toBe("Prompt 2 of 3: prompt 2");
+    await jump(1);
+    expect(host.textContent).toBe("Prompt 3 of 3: prompt 4");
+    await jump(1);
+    expect(scrollToIndex).toHaveBeenCalledTimes(2);
+    await jump(-1);
+    expect(host.textContent).toBe("Prompt 2 of 3: prompt 2");
+    await act(async () => {
+      viewport.dispatchEvent(new Event("wheel"));
+    });
+    await jump(-1);
+    expect(host.textContent).toBe("Prompt 1 of 3: prompt 0");
+  });
+
+  it("uses the viewport again if the last chosen prompt has scrolled away", async () => {
+    const { props, setScroll } = setup();
+    Object.defineProperties(viewport, {
+      clientHeight: { value: 500 },
+      scrollHeight: { value: 800 },
+    });
+    setScroll(100);
+    await act(async () => root.render(<Probe {...props} />));
+    await act(async () => props.navigationRef.current?.(1));
+    expect(host.textContent).toBe("Prompt 2 of 3: prompt 2");
+    setScroll(300);
+    await act(async () => props.navigationRef.current?.(-1));
+    expect(host.textContent).toBe("Prompt 2 of 3: prompt 2");
+  });
+
   it("announces a bounded destination preview without moving composer focus", async () => {
     const { props } = setup();
     const text = "Inspect\n\n this pasted log. " + "Line details ".repeat(15);

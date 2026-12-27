@@ -93,3 +93,17 @@ export async function playTurn(text, agent, home = process.env.HOME) {
       throw new Error(`Unknown moment ${name}`);
   }
 }
+
+/** Keep the native summary in flight until the test has submitted the next prompts. */
+export function waitForSummary() {
+  const done = NodePath.join(process.env.HOME, "finish-summary");
+  return new Promise((resolve) => {
+    const check = () => {
+      if (!NodeFS.existsSync(done)) return;
+      watcher.close();
+      resolve();
+    };
+    const watcher = NodeFS.watch(process.env.HOME, check);
+    check();
+  });
+}

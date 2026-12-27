@@ -290,6 +290,11 @@ it.effect("opens only the chats that worked near the folder", () =>
 it.effect.each([
   { name: "completed child", isolated: true },
   { name: "completed native child", isolated: true },
+  { name: "stopped child", isolated: true },
+  { name: "stopped native child", isolated: true },
+  { name: "stopped child with a tool still running", isolated: false },
+  { name: "stopped child with a completed parent task and a running tool", isolated: false },
+  { name: "failed native child", isolated: false },
   { name: "native child with running tool", isolated: false },
   { name: "native child with provider background task", isolated: false },
   { name: "native child with parent background task", isolated: false },
@@ -335,7 +340,9 @@ it.effect.each([
           ? "running"
           : name === "failed child"
             ? "failed"
-            : "completed",
+            : name.startsWith("stopped")
+              ? "interrupted"
+              : "completed",
       pendingRuntimeRequest: null,
       pendingBackgroundTasks: [],
       lineage: {
@@ -364,7 +371,14 @@ it.effect.each([
       nativeTaskRef: { nativeId: "native-task" },
       childThreadId,
       origin: native ? "provider_native" : "app_owned",
-      status: name === "completed child with pending task" ? "running" : "completed",
+      status:
+        name === "completed child with pending task"
+          ? "running"
+          : name.startsWith("stopped") && !name.includes("completed parent task")
+            ? "cancelled"
+            : name === "failed native child"
+              ? "failed"
+              : "completed",
     });
     const projections = {
       getChatFolders: () =>
@@ -408,7 +422,10 @@ it.effect.each([
                 ? [{ status: "idle", pendingBackgroundTasks: [{ taskId: "background" }] }]
                 : [],
           turnItems:
-            filter.turnItemStatuses !== undefined && name === "native child with running tool"
+            filter.turnItemStatuses !== undefined &&
+            (name === "stopped child with a completed parent task and a running tool" ||
+              name === "native child with running tool" ||
+              name === "stopped child with a tool still running")
               ? [{ type: "command_execution", status: "running" }]
               : [],
           subagents:

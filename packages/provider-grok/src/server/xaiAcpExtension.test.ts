@@ -1877,6 +1877,54 @@ describe("XAiAcpExtension", () => {
     }),
   );
 
+  it.effect("a retry that overtakes Grok's last text chunk leaves only the replacement reply", () =>
+    Effect.gen(function* () {
+      const handlers = new Map<string, (notification: unknown) => Effect.Effect<void>>();
+      const received: string[] = [];
+      let update: (notification: unknown) => Effect.Effect<void>;
+      const runtime = yield* makeXAiPromptCompletionRuntime({
+        start: () => Effect.succeed({ sessionId: "root-session" }),
+        handleExtNotification: (
+          method: string,
+          _schema: unknown,
+          handler: (notification: unknown) => Effect.Effect<void>,
+        ) => Effect.sync(() => handlers.set(method, handler)),
+        handleSessionUpdate: (handler: typeof update) =>
+          Effect.sync(() => {
+            update = handler;
+          }),
+        prompt: ({ _meta }: { _meta: { promptId: string } }) =>
+          Effect.gen(function* () {
+            const chunk = (text: string, eventId?: string, promptId = _meta.promptId) =>
+              update({
+                sessionId: "root-session",
+                _meta: { eventId, promptId },
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+              });
+            yield* handlers.get("_x.ai/session_notification")!({
+              sessionId: "root-session",
+              _meta: { eventId: "root-session-12" },
+              update: { sessionUpdate: "retry_state", type: "retrying" },
+            });
+            yield* chunk("Partial", "root-session-9");
+            yield* chunk(" draft", "root-session-11");
+            yield* chunk("Unrelated", "root-session-7", "other-prompt");
+            yield* chunk("Unnumbered");
+            yield* chunk("Final", "root-session-13");
+            return { stopReason: "end_turn" };
+          }),
+      } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"]);
+      yield* runtime.handleSessionUpdate(({ update }) =>
+        Effect.sync(() => {
+          if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text")
+            received.push(update.content.text);
+        }),
+      );
+      yield* runtime.prompt({ prompt: [{ type: "text", text: "hi" }] });
+      expect(received).toEqual(["Unrelated", "Unnumbered", "Final"]);
+    }),
+  );
+
   it.effect("lists Grok's own schedules in every state update and again at a prompt", () =>
     Effect.gen(function* () {
       const handlers = new Map<string, (notification: unknown) => Effect.Effect<void>>();

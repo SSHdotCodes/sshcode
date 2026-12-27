@@ -738,7 +738,7 @@ effectIt.effect("does not swallow process probe defects", () =>
     const defect = new Error("unexpected process probe defect");
     const layer = layerProbeFailure(() => Effect.die(defect));
 
-    const exit = yield* Effect.flatMap(PortScanner.PortDiscovery, (scanner) => scanner.scan()).pipe(
+    const exit = yield* Effect.flatMap(ownedScanner(), (scanner) => scanner.scan()).pipe(
       Effect.provide(layer),
       Effect.exit,
     );
@@ -830,6 +830,19 @@ effectIt.effect(
   },
 );
 
+effectIt.effect("reads no other program's sockets while no terminal is open", () => {
+  let scans = 0;
+  const layer = layerProbeFailure(() => {
+    scans += 1;
+    return Effect.die(new Error("the scan ran"));
+  });
+  return Effect.gen(function* () {
+    const scanner = yield* PortScanner.PortDiscovery;
+    expect(yield* scanner.scan()).toEqual([]);
+    expect(scans).toBe(0);
+  }).pipe(Effect.provide(layer));
+});
+
 effectIt.effect("keeps spawning lsof after a spawn failure that is not a missing command", () => {
   let lsofSpawns = 0;
   const layer = layerProbeFailure((input) => {
@@ -849,7 +862,7 @@ effectIt.effect("keeps spawning lsof after a spawn failure that is not a missing
     );
   });
   return Effect.gen(function* () {
-    const scanner = yield* PortScanner.PortDiscovery;
+    const scanner = yield* ownedScanner();
     yield* scanner.scan();
     yield* scanner.scan();
     expect(lsofSpawns).toBe(2);
@@ -860,7 +873,7 @@ effectIt.effect("does not swallow process probe interruption", () =>
   Effect.gen(function* () {
     const layer = layerProbeFailure(() => Effect.interrupt);
 
-    const exit = yield* Effect.flatMap(PortScanner.PortDiscovery, (scanner) => scanner.scan()).pipe(
+    const exit = yield* Effect.flatMap(ownedScanner(), (scanner) => scanner.scan()).pipe(
       Effect.provide(layer),
       Effect.exit,
     );
@@ -1037,7 +1050,7 @@ effectIt.effect("runs lsof under a 256 fd soft limit and caches exit 127 as miss
   );
 
   return Effect.gen(function* () {
-    const scanner = yield* PortScanner.PortDiscovery;
+    const scanner = yield* ownedScanner();
     expect(yield* scanner.scan()).toEqual([]);
     expect(yield* scanner.scan()).toEqual([]);
     expect(calls).toHaveLength(1);

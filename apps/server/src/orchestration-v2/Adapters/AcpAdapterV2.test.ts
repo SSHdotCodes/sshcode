@@ -269,7 +269,7 @@ describe("acpProjectedCommandExitCode", () => {
 });
 
 describe("acpToolCallDiffPatch", () => {
-  it("builds a patch per file from ACP v1 oldText/newText, with /dev/null for a new file", () => {
+  it("builds a patch per file from ACP v1 oldText/newText, and marks a new file as new", () => {
     assert.equal(
       acpToolCallDiffPatch([
         { type: "diff", path: "/repo/new.txt", oldText: null, newText: "hello\n" },
@@ -277,11 +277,14 @@ describe("acpToolCallDiffPatch", () => {
         { type: "diff", path: "/repo/same.ts", oldText: "x\n", newText: "x\n" },
       ]),
       [
+        'diff --git "a//repo/new.txt" "b//repo/new.txt"',
+        "new file mode 100644",
         "--- /dev/null",
         "+++ /repo/new.txt",
         "@@ -0,0 +1,1 @@",
         "+hello",
         "",
+        'diff --git "a//repo/a.ts" "b//repo/a.ts"',
         "--- /repo/a.ts",
         "+++ /repo/a.ts",
         "@@ -1,3 +1,3 @@",
@@ -360,6 +363,7 @@ describe("acpToolCallDiffPatch", () => {
       ]),
       [
         'diff --git "a//repo/new.txt" "b//repo/new.txt"',
+        "new file mode 100644",
         "--- /dev/null",
         "+++ /repo/new.txt",
         "@@ -0,0 +1,1 @@",
@@ -3251,6 +3255,7 @@ describe("AcpAdapterV2", () => {
       name: "each retry with Grok's own count, then the recovery",
       stopReason: "end_turn",
       updates: [
+        { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Do" } },
         ...[1, 2].map((attempt) => ({
           sessionUpdate: "retry_state",
           type: "retrying",
@@ -3404,6 +3409,20 @@ describe("AcpAdapterV2", () => {
       assert.equal(new Set(shown.map(({ id }) => id)).size, items);
       if (
         updates.some(
+          (update) => "sessionUpdate" in update && update.sessionUpdate === "retry_state",
+        )
+      ) {
+        const replies = new Map(
+          events.flatMap((event) =>
+            event.type === "message.updated" && event.message.role === "assistant"
+              ? [[event.message.id, event.message.text] as const]
+              : [],
+          ),
+        );
+        assert.deepEqual([...replies.values()], ["", "Done."]);
+      }
+      if (
+        updates.some(
           (update) =>
             "sessionUpdate" in update && update.sessionUpdate === "auto_compact_completed",
         )
@@ -3416,6 +3435,172 @@ describe("AcpAdapterV2", () => {
           maxTokens: 4000,
         });
       }
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.live("withdraws a Grok subagent's unfinished chunk when its session retries", () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const selfInvocation = yield* resolveSelfInvocation();
+      const instanceId = ProviderInstanceId.make("grok-subagent-retry");
+      const threadId = ThreadId.make("thread-grok-subagent-retry");
+      const childSessionId = "child-retry-session";
+      type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+      let sessionUpdateHandler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+      let reportRetry: AcpAdapterV2ExtensionContext["reportProviderRetry"] | undefined;
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        selfInvocation,
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          extractSubagentUpdate: (toolCall) =>
+            toolCall.toolCallId !== "tool-call-sub-retry"
+              ? undefined
+              : {
+                  nativeTaskId: "task-sub-retry",
+                  prompt: "check the files",
+                  title: "check the files",
+                  model: null,
+                  status: toolCall.status === "completed" ? "completed" : "running",
+                  childSessionId,
+                  result: toolCall.status === "completed" ? "The fix is done." : null,
+                },
+          registerExtensions: (ext) =>
+            Effect.sync(() => {
+              reportRetry = ext.reportProviderRetry;
+            }),
+          makeRuntime: makeMockRuntime({
+            childProcessSpawner,
+            mockAgentPath: acpMockAgentPath,
+            wrapRuntime: (runtime) => ({
+              ...runtime,
+              handleSessionUpdate: (handler) =>
+                Effect.sync(() => {
+                  sessionUpdateHandler = handler;
+                }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+              prompt: () =>
+                Effect.gen(function* () {
+                  const sessionId = "mock-session-1";
+                  yield* sessionUpdateHandler!({
+                    sessionId,
+                    update: { sessionUpdate: "state_update", state: "running" },
+                  });
+                  yield* sessionUpdateHandler!({
+                    sessionId,
+                    update: {
+                      sessionUpdate: "tool_call",
+                      toolCallId: "tool-call-sub-retry",
+                      title: "Subagent",
+                      kind: "other",
+                      status: "in_progress",
+                    },
+                  });
+                  yield* sessionUpdateHandler!({
+                    sessionId: childSessionId,
+                    update: {
+                      sessionUpdate: "agent_message_chunk",
+                      content: { type: "text", text: "The fix i" },
+                    },
+                  });
+                  yield* reportRetry!({
+                    sessionId: childSessionId,
+                    inStream: true,
+                    failure: makeProviderFailure({
+                      message: "overloaded",
+                      class: "provider_error",
+                      retryable: true,
+                    }),
+                    attempt: 1,
+                    maxAttempts: 50,
+                  });
+                  yield* sessionUpdateHandler!({
+                    sessionId: childSessionId,
+                    update: {
+                      sessionUpdate: "agent_message_chunk",
+                      content: { type: "text", text: "The fix is done." },
+                    },
+                  });
+                  yield* sessionUpdateHandler!({
+                    sessionId,
+                    update: {
+                      sessionUpdate: "tool_call_update",
+                      toolCallId: "tool-call-sub-retry",
+                      status: "completed",
+                    },
+                  });
+                  yield* sessionUpdateHandler!({
+                    sessionId,
+                    update: {
+                      sessionUpdate: "state_update",
+                      state: "idle",
+                      stopReason: "end_turn",
+                    },
+                  });
+                  return { stopReason: "end_turn" as const };
+                }),
+            }),
+          }),
+        },
+      });
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("session-grok-subagent-retry"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      yield* runtime.startTurn(
+        makeTurnInput({
+          threadId,
+          providerThread,
+          instanceId,
+          runtimePolicy,
+          now: yield* DateTime.now,
+        }),
+      );
+      const events = Array.from(
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+        ),
+      );
+      const childMessages = new Map<string, string>();
+      const childItems = new Map<string, [string, string]>();
+      for (const event of events) {
+        if (
+          event.type === "message.updated" &&
+          event.message.threadId !== threadId &&
+          event.message.role === "assistant"
+        ) {
+          childMessages.set(event.message.id, event.message.text);
+        }
+        if (
+          event.type === "turn_item.updated" &&
+          event.turnItem.threadId !== threadId &&
+          event.turnItem.type === "assistant_message"
+        ) {
+          childItems.set(event.turnItem.id, [event.turnItem.text, event.turnItem.status]);
+        }
+      }
+      assert.deepEqual([...childMessages.values()], ["", "The fix is done."]);
+      assert.deepEqual(
+        [...childItems.values()],
+        [
+          ["", "cancelled"],
+          ["The fix is done.", "completed"],
+        ],
+      );
     }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 

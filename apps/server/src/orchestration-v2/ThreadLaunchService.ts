@@ -560,7 +560,7 @@ const make = Effect.gen(function* () {
     let createdWorktreePath: string | null = null;
     // Git makes the branch before the folder, and can stop between the two.
     let createdBranch: string | null = null;
-    let createdFrom: string | null = null;
+    let createdFromSha: string | null = null;
     let warmLease: NonNullable<Effect.Success<ReturnType<typeof warmWorktrees.claim>>> | undefined;
     let setupTerminalId: string | null = null;
     let missReason = "unavailable";
@@ -736,9 +736,6 @@ const make = Effect.gen(function* () {
             warmLease = lease;
           },
         });
-        createdFrom = startRef;
-        // Nobody else has a name that was made up a moment ago.
-        if (warm === null && generatedTemporaryBranch) createdBranch = branch;
         const worktree =
           warm !== null
             ? { worktree: { path: warm.path, refName: branch! } }
@@ -753,10 +750,15 @@ const make = Effect.gen(function* () {
                   },
                   {
                     progress: {
+                      onBranchCreated: (startSha) =>
+                        Effect.sync(() => {
+                          createdBranch = branch;
+                          createdFromSha = startSha;
+                          return "claimed" as const;
+                        }),
                       onWorktreeClaimed: (path) =>
                         Effect.sync(() => {
                           createdWorktreePath = path;
-                          createdBranch = branch;
                         }),
                       onCheckoutProgress: (progress) =>
                         setupTracker.stage(threadId, "checkout", { percent: progress.percent }),
@@ -1132,15 +1134,19 @@ const make = Effect.gen(function* () {
               .pipe(Effect.ignore);
           // Only the branch made here, and only while nothing was committed on it.
           const dropUnusedBranch = Effect.gen(function* () {
-            if (createdBranch === null || createdFrom === null) return;
+            if (createdBranch === null || createdFromSha === null) return;
             const refName = createdBranch;
             const tip = yield* git.resolveCommit({
               cwd: sourceCwd,
               revision: `refs/heads/${refName}`,
             });
-            const start = yield* git.resolveCommit({ cwd: sourceCwd, revision: createdFrom });
-            if (tip.commitSha !== start.commitSha) return;
-            yield* git.deleteLocalBranch({ cwd: sourceCwd, refName, force: true });
+            if (tip.commitSha !== createdFromSha) return;
+            yield* git.deleteLocalBranch({
+              cwd: sourceCwd,
+              refName,
+              expectedTip: createdFromSha,
+              force: true,
+            });
           }).pipe(Effect.ignoreCause);
           if (createdWorktreePath === null) yield* dropUnusedBranch;
           if (

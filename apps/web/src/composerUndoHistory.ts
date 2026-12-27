@@ -1,5 +1,6 @@
 import { closeHistory, history, redo, redoDepth, undo, undoDepth } from "@tiptap/pm/history";
 import { EditorState, Selection } from "@tiptap/pm/state";
+import { AttachmentStep } from "./components/composerAttachmentInsertion";
 
 // Evicted chat views release their editors. Keep only serialized documents and
 // selections, never a plugin, node view, editor schema or React closure.
@@ -29,12 +30,16 @@ export function saveComposerHistory(key: string, state: EditorState) {
   const read = (step: typeof undo, count: number) => {
     const edits: string[] = [];
     let cursor = current;
+    let needsAttachments = false;
     while (
       edits.length < count &&
       step(cursor, (tr) => {
+        needsAttachments = tr.steps.some((step) => step instanceof AttachmentStep);
         cursor = cursor.apply(tr);
       })
     ) {
+      // A text snapshot cannot restore uploads owned by the evicted composer.
+      if (needsAttachments) break;
       const json = snapshot(cursor);
       if (!json) break;
       edits.push(json);

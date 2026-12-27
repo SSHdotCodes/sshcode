@@ -1,6 +1,6 @@
 import type { PreviewSessionSnapshot } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
-import { latestBrowserTab, showBrowserTabInChat } from "./browserTabs";
+import { browserTabTitle, latestBrowserTab, showBrowserTabInChat } from "./browserTabs";
 
 const blank: PreviewSessionSnapshot = {
   threadId: "thread",
@@ -15,6 +15,15 @@ const blank: PreviewSessionSnapshot = {
 };
 
 describe("browser tabs above the mobile composer", () => {
+  it("names an agent recording even when the page has no title", () => {
+    const tab: PreviewSessionSnapshot = {
+      ...blank,
+      navStatus: { _tag: "Loading", title: "", url: "https://example.com/" },
+    };
+    expect(browserTabTitle({ ...tab, agentRecording: true })).toBe("Recording · example.com");
+    expect(browserTabTitle({ ...tab, agentRecording: false })).toBe("example.com");
+  });
+
   it("reclaims the row when only empty background agent tabs remain", () => {
     const tabs: PreviewSessionSnapshot[] = [
       blank,

@@ -27,6 +27,8 @@ export function resolveMarkdownMediaPreview(
     readonly environmentId: EnvironmentId;
     readonly threadId: ThreadId | undefined;
     readonly workspaceRoot: string | null | undefined;
+    /** The chat's folder, when `workspaceRoot` is the folder of a file that may lie outside it. */
+    readonly threadRoot?: string | null | undefined;
     /** Captured markdown may only open media with a direct URL. */
     readonly captured?: boolean;
     /** Image syntax can target an endpoint without a recognizable extension. */
@@ -40,7 +42,7 @@ export function resolveMarkdownMediaPreview(
   | { readonly kind: "pdf"; readonly source: FilePreviewSource }
   | { readonly kind: "video"; readonly source: MediaVideoPreviewSource }
   | null {
-  const classified = classifyMarkdownImageSource(href, input.workspaceRoot);
+  const classified = classifyMarkdownImageSource(href, input.workspaceRoot, input.threadRoot);
   if (classified._tag !== "Blocked") {
     const path =
       classified._tag === "Direct" ? classified.uri : splitFilePathPosition(classified.path).path;

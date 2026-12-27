@@ -52,9 +52,9 @@ The main sidebar, right panel, and terminal drawer open and close immediately by
 in your operating system. Moving between threads always snaps to the selected thread's panel state
 without replaying its transitions.
 
-When the agent of an open chat puts three or more subagents to work at once, the window shakes and
-the mascots of their models run across it. Turn off **Swarm stampede** in **Settings → Appearance**
-to keep the window still. Reduced motion turns it off too.
+Turn on **Swarm stampede** in **Settings → Appearance** for a small show: when the agent of an open
+chat puts three or more subagents to work at once, the window shakes and the mascots of their models
+run across it. It stays still while your computer asks for reduced motion.
 
 ## Harness themes
 

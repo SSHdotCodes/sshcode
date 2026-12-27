@@ -65,6 +65,7 @@ beforeEach(async () => {
   reducedMotion = false;
   animate.mockClear();
   localStorage.clear();
+  localStorage.setItem("sshcode.swarm-stampede", "true");
   await loadHerd(["claude", "codex", "deepseek"], false);
   vi.useFakeTimers();
   host = document.createElement("div");
@@ -147,13 +148,16 @@ it("runs for a new chat that begins with a swarm, but not again when the chat is
   expect(runners()).toEqual([]);
 });
 
-it.each(["reduced motion", "turned off", "nobody watching"])("holds still: %s", async (reason) => {
-  if (reason === "reduced motion") reducedMotion = true;
-  if (reason === "turned off") localStorage.setItem("sshcode.swarm-stampede", "false");
-  if (reason === "nobody watching") vi.spyOn(document, "hasFocus").mockReturnValue(false);
-  await show([]);
-  await show(SWARM);
-  await pass(SWARM_GATHER_MS);
-  expect(runners()).toEqual([]);
-  expect(animate).not.toHaveBeenCalled();
-});
+it.each(["reduced motion", "never turned on", "nobody watching"])(
+  "holds still: %s",
+  async (reason) => {
+    if (reason === "reduced motion") reducedMotion = true;
+    if (reason === "never turned on") localStorage.clear();
+    if (reason === "nobody watching") vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    await show([]);
+    await show(SWARM);
+    await pass(SWARM_GATHER_MS);
+    expect(runners()).toEqual([]);
+    expect(animate).not.toHaveBeenCalled();
+  },
+);

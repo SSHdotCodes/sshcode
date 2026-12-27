@@ -19,9 +19,9 @@ import { useLocalStorage } from "../hooks/useLocalStorage";
 import { useResolvedTheme } from "../hooks/useTheme";
 import { useServerConfigs } from "../state/entities";
 
-/** Saved on this device, as the desktop pet is. */
+/** Saved on this device, as the desktop pet is. Off until someone wants the show. */
 export const useSwarmStampedePreference = () =>
-  useLocalStorage("sshcode.swarm-stampede", true, Schema.Boolean);
+  useLocalStorage("sshcode.swarm-stampede", false, Schema.Boolean);
 
 type Stampede = {
   readonly herd: ReadonlyArray<HarnessMascotId>;

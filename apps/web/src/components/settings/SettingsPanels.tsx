@@ -1461,7 +1461,7 @@ export function AppearanceSettingsPanel() {
         />
         <SettingsRow
           {...searchableSetting("swarm-stampede")}
-          description="When an agent puts three or more subagents to work at once, their mascots shake the window and run across it."
+          description="When an agent starts three or more subagents at once, the window shakes and their mascots run across it."
           control={
             <Switch
               checked={swarmStampede}

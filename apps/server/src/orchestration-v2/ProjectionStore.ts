@@ -891,7 +891,24 @@ export function selectInheritedBackgroundTurnItems(
   );
 }
 
+export interface HandoffRow {
+  readonly automated: number | null;
+  readonly fileName: string | null;
+  readonly providerThreadId: ProviderThreadId | null;
+  readonly id: TurnItemId;
+  readonly runId: RunId | null;
+  readonly type: OrchestrationV2TurnItem["type"];
+  readonly status: OrchestrationV2TurnItem["status"];
+  readonly payload: string | null;
+}
+
 export interface ProjectionStoreV2Shape {
+  /** The selector must read any needed bodies inside this same snapshot. */
+  readonly withHandoffItems?: <A>(
+    threadId: ThreadId,
+    runIds: ReadonlyArray<RunId | null>,
+    use: (rows: ReadonlyArray<HandoffRow>, load: (row: HandoffRow) => OrchestrationV2TurnItem) => A,
+  ) => Effect.Effect<A, ProjectionStoreV2Error>;
   readonly getUsageSubagentRuns: (threadIds: readonly ThreadId[]) => Effect.Effect<
     {
       readonly runs: readonly {
@@ -2367,6 +2384,9 @@ const decodeMessagePayload = Schema.decodeUnknownEffect(
 );
 const decodePlanArtifact = Schema.decodeUnknownEffect(OrchestrationV2PlanArtifactSchema);
 const decodePlanPayload = (json: string) => decodePlanArtifact(parseEncodedPayload(json));
+const decodeHandoffItem = Schema.decodeUnknownSync(
+  Schema.fromJsonString(OrchestrationV2TurnItemJsonSchema),
+);
 const decodeTurnItemPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2TurnItemJsonSchema),
 );
@@ -8721,6 +8741,71 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         } satisfies ProjectionRecordFilter;
       });
 
+    // The selection needs ids in order, even for omitted items. Keep the large
+    // bodies off this path until the selector actually considers their text.
+    // Keep the kinds in sync with handoffMessage, including rows whose body
+    // determines whether to omit them or to report pending work.
+    const withHandoffItems: NonNullable<ProjectionStoreV2Shape["withHandoffItems"]> = (
+      threadId,
+      runIds,
+      use,
+    ) =>
+      sql
+        .withTransaction(
+          Effect.gen(function* () {
+            // Returning arrays avoids allocating a dictionary per item in the SQLite binding.
+            const values = yield* sql`
+              SELECT turn_item_id, run_id, provider_thread_id, type, status,
+                CASE WHEN type='user_message' THEN
+                  json_extract(payload_json, '$.createdBy') <> 'user'
+                  OR json_extract(payload_json, '$.scheduledTaskId') IS NOT NULL END AS automated,
+                CASE WHEN type='file_change' THEN json_extract(payload_json, '$.fileName') END AS file_name,
+                CASE WHEN type IN ('notification','web_search','subagent')
+                  OR (type IN ('assistant_message','proposed_plan') AND status='cancelled')
+                  OR (type IN ('command_execution','dynamic_tool') AND status IN ('running','pending','waiting'))
+                  THEN payload_json END AS payload_json
+              FROM orchestration_v2_projection_turn_items
+              INDEXED BY orchestration_v2_projection_turn_items_thread_ordinal_idx
+              WHERE thread_id = ${threadId}
+                AND (run_id IN (SELECT value FROM json_each(${encodeNullableIds(runIds)}))
+                  OR (run_id IS NULL AND ${runIds.includes(null) ? 1 : 0}))
+                AND (type <> 'file_change' OR json_type(payload_json, '$.linkedEdit') IS NULL)
+                AND type IN ('user_message','notification','assistant_message','proposed_plan','command_execution',
+                  'error','run_interrupt_result','file_change','dynamic_tool','web_search','subagent')
+              ORDER BY ordinal, turn_item_id
+            `.values;
+            const rows = values.map(
+              ([id, runId, providerThreadId, type, status, automated, fileName, payload]) =>
+                ({
+                  id,
+                  runId,
+                  providerThreadId,
+                  type,
+                  status,
+                  automated,
+                  fileName,
+                  payload,
+                }) as HandoffRow,
+            );
+            return yield* NodeSqliteClient.direct(
+              sql,
+              (db) =>
+                use(rows, (row) => {
+                  const json =
+                    row.payload ??
+                    db.get<PayloadRow>(
+                      "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ? AND thread_id = ?",
+                      row.id,
+                      threadId,
+                    )!.payload_json;
+                  return decodeHandoffItem(json);
+                }),
+              identity,
+            );
+          }),
+        )
+        .pipe(Effect.mapError(controlReadError(threadId)));
+
     const getThreadRecords: ProjectionStoreV2Shape["getThreadRecords"] = (
       threadId,
       fields,
@@ -8982,8 +9067,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           }),
         ),
       ).pipe(
-        // A result delivery or a wait for an old turn can still visit years of runs.
+        // Transfers, recovery and waits for old turns can visit years of history.
+        // Keep the small control reads and the writer's dispatch hints on their usual path.
         (read) =>
+          (filter === undefined &&
+            fields.some((field) =>
+              ["runs", "subagents", "providerTurns", "messages", "turnItems"].includes(field),
+            )) ||
+          // An account move selects only live nodes but still reads every provider turn.
+          (filter?.liveNodesOnly && fields.some((field) => field === "providerTurns")) ||
           filter?.recoveryRuns !== undefined ||
           filter?.closing === "delete" ||
           filter?.rollback ||
@@ -9014,10 +9106,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.flatMap(decodeRows(decodeProviderThreadPayload, threadId)),
       );
 
-    const getMessageDispatchProjection: ProjectionStoreV2Shape["getMessageDispatchProjection"] = (
-      threadId,
-      input,
-    ) =>
+    const getMessageDispatchProjection = (
+      threadId: ThreadId,
+      input: MessageDispatchRead,
+      onReader = input.needsRunHistory,
+    ): Effect.Effect<OrchestrationV2ThreadProjection, ProjectionStoreV2Error> =>
       Effect.flatMap(Effect.serviceOption(sql.transactionService), (outer) =>
         sql.withTransaction(
           Effect.gen(function* () {
@@ -9049,7 +9142,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 !input.followupTaskId &&
                 activeProvider?.providerInstanceId !==
                   (input.instanceId ?? base.thread.modelSelection.instanceId));
-            const version = Option.isNone(outer) ? yield* dispatchHistory.dataVersion : undefined;
+            // A provider switch can be discovered only after reading the thread. End the
+            // writer transaction and repeat the whole decision on one reader snapshot.
+            // An empty chat also has no provider, but has no history to move.
+            const standaloneWriter = !onReader && Option.isNone(outer);
+            if (
+              standaloneWriter &&
+              fullRunHistory &&
+              (yield* sql`SELECT 1 FROM orchestration_v2_projection_runs
+                 WHERE thread_id = ${threadId} LIMIT 1`).length > 0
+            )
+              return undefined;
+            // A reader's data_version is unrelated to the writer's dispatch caches.
+            const version =
+              standaloneWriter && !fullRunHistory ? yield* dispatchHistory.dataVersion : undefined;
             // A result's send also decides by the runs with a delivery under way, and by the run
             // its message is already on when an earlier steer was refused.
             const deliveryRunIds =
@@ -9126,6 +9232,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     run.providerInstanceId !== previous.providerInstanceId,
                 )
               ) {
+                if (standaloneWriter) return undefined;
                 fullRunHistory = true;
                 runs = (yield* readCanonicalProjection(threadId, undefined, ["runs"])).runs;
               }
@@ -9374,7 +9481,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             };
           }),
         ),
-      ).pipe(Effect.mapError(controlReadError(threadId)));
+      ).pipe(
+        (read) => (onReader ? NodeSqliteClient.readOnly(read) : read),
+        Effect.mapError(controlReadError(threadId)),
+        Effect.flatMap((projection) =>
+          projection !== undefined
+            ? Effect.succeed(projection)
+            : getMessageDispatchProjection(threadId, input, true),
+        ),
+      );
 
     const getThreadSnapshot: ProjectionStoreV2Shape["getThreadSnapshot"] = (threadId) =>
       sql
@@ -13804,6 +13919,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getTurnItem,
       getRunProviderRecords,
       getThreadRecords,
+      withHandoffItems,
       getRuntimeRequest,
       getPendingChildQuestions,
       getPlan,

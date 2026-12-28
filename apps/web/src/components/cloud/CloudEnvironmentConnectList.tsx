@@ -35,6 +35,7 @@ import { useAtomCommand } from "~/state/use-atom-command";
 import { ConnectionStatusDot } from "../ConnectionStatusDot";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { ITEM_ROW_CLASSNAME, ITEM_ROW_INNER_CLASSNAME } from "../settings/itemRows";
+import { ConnectionListError } from "../settings/ConnectionListError";
 import { Checkbox } from "../ui/checkbox";
 import { Button } from "../ui/button";
 import { Skeleton } from "../ui/skeleton";
@@ -234,14 +235,13 @@ export function CloudEnvironmentConnectRows({
     return false;
   };
 
-  // During onboarding selection a machine saved over another route already
-  // has its own row elsewhere, and selecting it must not add a T3 Connect
-  // route as a side effect, so it is left out here.
+  // Settings offers the fallback in the existing computer's Routes. The welcome
+  // selection must also leave that computer's routes alone.
   const visibleEnvironments = [...environmentsState.environments.values()].filter(
     ({ environment }) =>
       environment.environmentId !== primaryEnvironmentId &&
       (showSavedEnvironments || !savedById.has(environment.environmentId)) &&
-      !(selection && savedWithoutRelay.has(environment.environmentId)),
+      !((!showSavedEnvironments || selection) && savedWithoutRelay.has(environment.environmentId)),
   );
   const selectNewComputers = useEffectEvent(() => {
     const seen = selection?.autoSelectedComputers;
@@ -331,40 +331,48 @@ export function CloudEnvironmentConnectRows({
     return <RemoteEnvironmentRowsSkeleton />;
   }
 
-  if (standalone && visibleEnvironments.length === 0) {
-    // A failed or offline discovery is not "no environments" — misreporting it
-    // as empty would read as the user's devices having disappeared.
-    const discoveryProblem = environmentsState.offline
-      ? "You appear to be offline."
-      : (Option.getOrNull(environmentsState.error)?.message ?? null);
-    if (discoveryProblem !== null && !environmentsState.refreshing) {
-      return (
-        <div className={ITEM_ROW_CLASSNAME}>
-          <p className="text-sm font-medium text-destructive">
-            Could not load T3 Connect computers
-          </p>
-          <p className="mt-1 text-xs text-muted-foreground">{discoveryProblem}</p>
-          <Button
-            size="sm"
-            variant="outline"
-            className="mt-3"
-            onClick={() => void refreshRelayEnvironments()}
-          >
-            Try again
-          </Button>
-        </div>
-      );
-    }
-    return empty;
-  }
+  // A saved computer can still be connected when the account list fails. On web the
+  // discovery step that reports a network failure is getting the sign-in, before listing.
+  const failure = Option.getOrNull(environmentsState.error);
+  const problem =
+    !environmentsState.refreshing && (failure !== null || environmentsState.offline) ? (
+      <ConnectionListError
+        title={
+          environmentsState.offline
+            ? "This device appears offline"
+            : failure?.reason === "network"
+              ? "Can't get a sign-in for T3 Connect"
+              : "Can't load computers from T3 Connect"
+        }
+        detail={
+          environmentsState.offline
+            ? "Check your network to refresh T3 Connect."
+            : failure?._tag === "ConnectionBlockedError"
+              ? failure.message
+              : savedEnvironments.some((saved) => saved.connection.phase === "connected")
+                ? "Connected computers still work."
+                : "You can still pair directly with a link."
+        }
+        onRetry={() => void refreshRelayEnvironments()}
+      />
+    ) : null;
+  if (visibleEnvironments.length === 0) return problem ?? (standalone ? empty : null);
 
-  return visibleEnvironments.map(({ environment, availability, error, status }) => (
-    <WithRelayAdmission key={environment.environmentId} environmentId={environment.environmentId}>
-      {(needsConfirming) =>
-        renderRow({ environment, availability, error, status }, needsConfirming)
-      }
-    </WithRelayAdmission>
-  ));
+  return (
+    <>
+      {problem}
+      {visibleEnvironments.map(({ environment, availability, error, status }) => (
+        <WithRelayAdmission
+          key={environment.environmentId}
+          environmentId={environment.environmentId}
+        >
+          {(needsConfirming) =>
+            renderRow({ environment, availability, error, status }, needsConfirming)
+          }
+        </WithRelayAdmission>
+      ))}
+    </>
+  );
 
   function renderRow(
     { environment, availability, error, status }: (typeof visibleEnvironments)[number],
@@ -401,41 +409,36 @@ export function CloudEnvironmentConnectRows({
       savedEnvironment?.serverConfig ??
         (descriptor === undefined ? null : { environment: descriptor }),
     );
-    const dotClassName = savedConnection
+    const needsAction =
+      unsupported || needsConfirming || savedConnection?.tone === "error" || !!offlineReason;
+    const reachable = savedConnection
       ? savedConnection.tone === "connected"
+      : availability === "online" && !environmentsState.offline;
+    const dotClassName = needsAction
+      ? "bg-warning"
+      : reachable
         ? "bg-success"
-        : savedConnection.tone === "connecting"
-          ? "bg-warning"
-          : savedConnection.tone === "error"
-            ? "bg-destructive"
-            : "bg-muted-foreground/35"
-      : availability === "online"
-        ? "bg-success"
-        : availability === "error"
-          ? "bg-destructive"
-          : availability === "checking"
-            ? "bg-warning"
-            : "bg-muted-foreground/35";
+        : "bg-muted-foreground/35";
     const notAdded = savedWithoutRelay.has(environment.environmentId)
       ? "Saved without T3 Connect"
       : "Not added";
+    const availabilityText = environmentsState.offline
+      ? "Status unknown"
+      : availability === "online"
+        ? "Available"
+        : availability === "offline"
+          ? "No reply from this computer"
+          : availability === "checking"
+            ? "Checking…"
+            : "Can't check this connection";
     const statusText =
       unsupported && !savedEnvironment
-        ? `T3 Connect · ${notAdded} · Client not supported`
+        ? `T3 Connect · ${notAdded} · Update needed`
         : needsConfirming
           ? `T3 Connect · ${notAdded} · Needs confirming`
-          : offlineReason !== null
-            ? offlineReason
-            : savedConnection
-              ? savedConnection.statusText
-              : availability === "online"
-                ? `T3 Connect · ${notAdded} · Relay online`
-                : availability === "offline"
-                  ? `T3 Connect · ${notAdded} · Relay offline`
-                  : availability === "checking"
-                    ? `T3 Connect · ${notAdded} · Checking relay status…`
-                    : (Option.getOrNull(error)?.message ??
-                      `T3 Connect · ${notAdded} · Relay status unavailable`);
+          : (offlineReason ??
+            savedConnection?.statusText ??
+            `T3 Connect · ${notAdded} · ${availabilityText}`);
     if (selection) {
       return (
         <label
@@ -499,26 +502,12 @@ export function CloudEnvironmentConnectRows({
             <div className="flex items-center gap-2">
               <ConnectionStatusDot
                 dotClassName={dotClassName}
-                pingClassName={
-                  savedConnection?.tone === "connecting" ||
-                  (savedConnection === null && availability === "checking")
-                    ? "bg-warning/60 duration-2000"
-                    : null
-                }
                 tooltipText={
-                  unsupportedDetail !== null
-                    ? unsupportedDetail
-                    : offlineReason !== null
-                      ? offlineReason
-                      : savedConnection
-                        ? savedConnection.statusText
-                        : availability === "online"
-                          ? "Relay online"
-                          : availability === "offline"
-                            ? "Relay offline"
-                            : availability === "checking"
-                              ? "Checking relay status"
-                              : (Option.getOrNull(error)?.message ?? "Relay status unavailable")
+                  unsupportedDetail ??
+                  offlineReason ??
+                  savedConnection?.statusText ??
+                  Option.getOrNull(error)?.message ??
+                  statusText
                 }
               />
               <EnvironmentMachineIcon
@@ -532,12 +521,8 @@ export function CloudEnvironmentConnectRows({
             </div>
             <p
               className={cn(
-                "mt-1 truncate text-xs",
-                savedConnection?.tone === "error" ||
-                  (savedConnection?.tone === "connecting" && savedEnvironment?.connection.error) ||
-                  (savedConnection === null && availability === "error")
-                  ? "text-destructive"
-                  : "text-muted-foreground",
+                "mt-1 wrap-anywhere text-xs",
+                needsAction ? "text-warning-foreground" : "text-muted-foreground",
               )}
             >
               {statusText}

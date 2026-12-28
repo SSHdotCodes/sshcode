@@ -5005,7 +5005,14 @@ it.effect.each([1_000, 0, -30_000])(
     }).pipe(Effect.scoped),
 );
 
-it.effect.each(["alone", "replacement", "clock moved back"] as const)(
+it.effect.each([
+  "alone",
+  "replacement",
+  "clock moved back",
+  "clock moved back before crash",
+  "replacement after clock moved back",
+  "replacement reported a new roster",
+] as const)(
   "a crashed session still reports lost work on the right turn after a roster timeout (%s)",
   (scenario) =>
     Effect.gen(function* () {
@@ -5020,11 +5027,18 @@ it.effect.each(["alone", "replacement", "clock moved back"] as const)(
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
         const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
         const outbox = yield* EffectOutbox.EffectOutboxV2;
-        const { threadId, providerSessionId, providerThreads, writeProviderThread } =
+        const { threadId, providerSessionId, providerThreads, writeProviderThread, rosters } =
           yield* openSessionWithBackgroundCommand("provider-session-manager-stalled-crash-note");
-        const now = yield* DateTime.now;
+        const clock = yield* DateTime.now;
+        // The turn and roster were stored before the system clock was set back.
+        const moved =
+          scenario === "clock moved back before crash" ||
+          scenario === "replacement after clock moved back";
+        const replaced = scenario !== "alone" && scenario !== "clock moved back before crash";
+        const now = moved ? DateTime.add(clock, { minutes: 1 }) : clock;
         yield* writeProviderThread({
           ...providerThreads[0]!,
+          updatedAt: now,
           pendingBackgroundTasks: [
             { ...providerThreads[0]!.pendingBackgroundTasks[0]!, wakesAgent: true },
           ],
@@ -5072,9 +5086,16 @@ it.effect.each(["alone", "replacement", "clock moved back"] as const)(
         yield* Deferred.await(reading);
         yield* TestClock.adjust("11 seconds");
         yield* Fiber.join(releasing);
-        if (scenario !== "alone") {
+        if (replaced) {
           yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
-          const at = scenario === "replacement" ? yield* DateTime.now : now;
+          const at = scenario === "replacement" ? yield* DateTime.now : clock;
+          if (scenario === "replacement reported a new roster") {
+            yield* writeProviderThread({
+              ...providerThreads[0]!,
+              updatedAt: at,
+              pendingBackgroundTasks: [{ taskId: "new-task", kind: "command" }],
+            });
+          }
           const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
           yield* eventSink.write({
             events: [
@@ -5114,6 +5135,17 @@ it.effect.each(["alone", "replacement", "clock moved back"] as const)(
           );
         assert.deepStrictEqual(Array.from(reports), [runId]);
         const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+        const lostIds =
+          runs
+            .find((run) => run.id === runId)
+            ?.restartCancelledBackgroundWork?.map((work) => work.id) ?? [];
+        if (scenario === "replacement reported a new roster") {
+          assert.deepStrictEqual((yield* rosters)[0], ["new-task"]);
+          assert.notInclude(lostIds, "new-task");
+        } else {
+          assert.deepStrictEqual((yield* rosters)[0], []);
+          assert.include(lostIds, "dev-server");
+        }
         assert.isDefined(runs.find((run) => run.id === runId)?.restartCancelledBackgroundWork);
         assert.isUndefined(
           runs.find((run) => run.id === replacementId)?.restartCancelledBackgroundWork,
@@ -5123,9 +5155,7 @@ it.effect.each(["alone", "replacement", "clock moved back"] as const)(
         );
         assert.deepStrictEqual(
           Option.getOrUndefined(yield* outbox.get(`effect:restart-continuation:${runId}`))?.request,
-          scenario === "alone"
-            ? { type: "provider-runtime.continue", sourceRunId: runId }
-            : undefined,
+          !replaced ? { type: "provider-runtime.continue", sourceRunId: runId } : undefined,
         );
       }).pipe(
         Effect.ensuring(Deferred.succeed(back, undefined)),

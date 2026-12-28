@@ -135,6 +135,68 @@ it("drags the linked document as a Mac file and checks the connection again at d
   }
 });
 
+it("drags a linked picture as the original file on this Mac without downloading it for Quick Look", async () => {
+  const { readEnvironmentScope } = await import("../state/session");
+  const scope = vi.mocked(readEnvironmentScope).mockReturnValue(true);
+  const copy = await import("../lib/copyFile");
+  const access = vi.spyOn(copy, "canCopyFile").mockReturnValue(true);
+  const local = vi.spyOn(copy, "isLocalFileSource").mockResolvedValue(true);
+  const sign = vi.spyOn(await import("../lib/saveLinkedFile"), "signFile").mockResolvedValue({
+    url: "https://sample.invalid/api/assets/asset/download",
+    revision: "one",
+  });
+  const prepareOriginalDrag = vi.fn(async () => ({ token: "original", path: "/canonical/file" }));
+  const dragDesktopMedia = vi.fn();
+  const prepareDesktopMedia = vi.fn();
+  vi.stubGlobal(
+    "window",
+    Object.assign(new EventTarget(), {
+      desktopBridge: {
+        getClientPlatform: () => "darwin",
+        copyFile: { prepareOriginalDrag, prepareDrag: vi.fn() },
+        prepareDesktopMedia,
+        dragDesktopMedia,
+        previewDesktopMedia: vi.fn(),
+      },
+    }),
+  );
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  let renderer: ReactTestRenderer | undefined;
+  const environmentId = EnvironmentId.make("computer");
+  const threadId = ThreadId.make("chat");
+  try {
+    await act(async () => {
+      asset.state = {
+        _tag: "Success",
+        url: "https://sample.invalid/picture",
+        fileRevision: "same",
+      };
+      renderer = create(
+        <ChatMarkdownAssetImage
+          environmentId={environmentId}
+          resource={{ _tag: "media-file", threadId, path: "/work/chart.png" }}
+          standalone={false}
+          alt="Chart"
+        />,
+      );
+    });
+    const image = renderer!.root.findByType("img").props;
+    await act(async () => image.onMouseDown({ button: 0 }));
+    await act(async () => image.onDragStart({ preventDefault: vi.fn() }));
+    expect(sign).toHaveBeenCalledWith({ environmentId, threadId, absolutePath: "/work/chart.png" });
+    expect(prepareOriginalDrag).toHaveBeenCalledWith("asset");
+    expect(prepareDesktopMedia).not.toHaveBeenCalled();
+    expect(dragDesktopMedia).toHaveBeenCalledExactlyOnceWith("original");
+  } finally {
+    scope.mockReset();
+    access.mockRestore();
+    sign.mockRestore();
+    local.mockRestore();
+    await act(async () => renderer?.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
 it.each([
   { kind: "link", released: false },
   { kind: "image", released: false },
@@ -240,7 +302,70 @@ it.each([
   },
 );
 
-it("stops fetching a picture's original when the press was only a click", async () => {
+it("waits for a drag to fetch a picture of unknown size and cancels on Escape", async () => {
+  const { readEnvironmentScope } = await import("../state/session");
+  const allowed = vi.mocked(readEnvironmentScope).mockReturnValue(true);
+  const prepareDesktopMedia = vi.fn(async () => "prepared");
+  const dragDesktopMedia = vi.fn();
+  vi.stubGlobal(
+    "window",
+    Object.assign(new EventTarget(), {
+      desktopBridge: {
+        getClientPlatform: () => "darwin",
+        prepareDesktopMedia,
+        dragDesktopMedia,
+        previewDesktopMedia: vi.fn(),
+      },
+    }),
+  );
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  mint.mockResolvedValue(AsyncResult.success({ relativeUrl: "/api/assets/photo", expiresAt: 1 }));
+  let signal: AbortSignal | null | undefined;
+  encryptedFetch.mockImplementationOnce((_url, init) => {
+    signal = init?.signal;
+    return new Promise<Response>((_resolve, reject) => {
+      signal?.addEventListener("abort", () => reject(new Error("stopped")));
+    });
+  });
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      asset.state = { _tag: "Success", url: "https://sample.invalid/photo" };
+      renderer = create(
+        <ChatMarkdownAssetImage
+          environmentId={EnvironmentId.make("computer")}
+          resource={{ _tag: "attachment", attachmentId: "photo", fileName: "garden.png" }}
+          standalone={false}
+          alt="A small garden"
+        />,
+      );
+    });
+    const image = renderer!.root.findByType("img").props;
+    await act(async () => image.onMouseDown({ button: 0 }));
+    expect.soft(signal).toBeUndefined();
+    await act(async () => image.onDragStart({ preventDefault: vi.fn() }));
+    expect(signal?.aborted).toBe(false);
+    await act(async () =>
+      window.dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape" })),
+    );
+    expect.soft(signal?.aborted).toBe(true);
+    expect(prepareDesktopMedia).not.toHaveBeenCalled();
+    await act(async () => window.dispatchEvent(new Event("mouseup")));
+    encryptedFetch.mockResolvedValueOnce(new Response(new Uint8Array([1, 2, 3])));
+    await act(async () => image.onDragStart({ preventDefault: vi.fn() }));
+    expect(dragDesktopMedia).toHaveBeenCalledExactlyOnceWith("prepared");
+    expect(prepareDesktopMedia).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "garden.png" }),
+    );
+  } finally {
+    allowed.mockReset();
+    asset.state = { _tag: "Loading" };
+    await act(async () => renderer?.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("stops fetching a picture's original after a click or a drag released too soon", async () => {
   const { readEnvironmentScope } = await import("../state/session");
   const allowed = vi.mocked(readEnvironmentScope).mockReturnValue(true);
   const prepareDesktopMedia = vi.fn(async () => "prepared");
@@ -281,6 +406,13 @@ it("stops fetching a picture's original when the press was only a click", async 
       await act(async () => window.dispatchEvent(new Event("mouseup")));
       expect(signals.at(-1)?.aborted).toBe(true);
     }
+    // A release during the transfer also stops a drag that never reached macOS.
+    const picture = renderer!.root.findByType("a").props;
+    await act(async () => picture.onMouseDown({ button: 0 }));
+    await act(async () => picture.onDragStart({ preventDefault: vi.fn() }));
+    expect(signals.at(-1)?.aborted).toBe(false);
+    await act(async () => window.dispatchEvent(new Event("mouseup")));
+    expect(signals.at(-1)?.aborted).toBe(true);
     expect(prepareDesktopMedia).not.toHaveBeenCalled();
   } finally {
     allowed.mockReset();

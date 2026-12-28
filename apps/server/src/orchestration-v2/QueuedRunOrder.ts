@@ -45,6 +45,16 @@ export function queuedRunsInDeliveryOrder(
     ),
     index: 0,
   }));
+  // A steer that came back, or a message moved up, stands ahead of older ones. What it holds up
+  // keeps the turn its own request time gave it.
+  const waitingSince = new Map<OrchestrationV2Run["id"], number>();
+  for (const { runs } of lanes) {
+    let oldest = Infinity;
+    for (const run of runs.toReversed()) {
+      oldest = Math.min(oldest, DateTime.toEpochMillis(run.requestedAt));
+      waitingSince.set(run.id, oldest);
+    }
+  }
   // Each lane keeps its queue order and the lanes interleave by request time, so no kind can
   // hold another back while more of it keeps arriving.
   for (;;) {
@@ -55,8 +65,7 @@ export function queuedRunsInDeliveryOrder(
       const run = lane.runs[lane.index];
       if (
         run !== undefined &&
-        (next === undefined ||
-          DateTime.toEpochMillis(run.requestedAt) < DateTime.toEpochMillis(next.run.requestedAt))
+        (next === undefined || waitingSince.get(run.id)! < waitingSince.get(next.run.id)!)
       ) {
         next = { lane, run };
       }
@@ -68,6 +77,25 @@ export function queuedRunsInDeliveryOrder(
 }
 
 const queuePosition = (run: OrchestrationV2Run) => run.queuePosition ?? run.ordinal;
+
+// Queue positions are sort keys. Leave space between sends for manual moves and
+// for steers (turn items use a block of a million ordinals per run).
+export const queueSlot = (runOrdinal: number) => runOrdinal * 2_000_000;
+
+export const directSteerSlot = (afterRunOrdinal: number, itemOrdinal: number) =>
+  queueSlot(afterRunOrdinal) + 1_000_000 + (itemOrdinal % 1_000_000);
+
+/** Leave the gaps occupied by promotions intact. Older queues can still have adjacent keys. */
+export function movedQueueSlots(runs: readonly OrchestrationV2Run[], moving: OrchestrationV2Run) {
+  const index = runs.indexOf(moving);
+  const next = runs[index + 1];
+  let previous = 0;
+  return runs.map((run) => {
+    const target = run !== moving ? queuePosition(run) : next ? queuePosition(next) - 1 : 0;
+    previous = Math.max(previous + 1, target);
+    return previous;
+  });
+}
 
 /** A new send at the tail has all existing entries ahead, whatever their kind.
  * Look up queued messages only on a replay, a concurrent reorder or a clock change. */

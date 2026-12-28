@@ -98,6 +98,15 @@ function clipboardDestination(
   };
 }
 
+/** A remote, paired or SSH server claiming this Mac's id must still transfer a copy. */
+export async function isLocalFileSource(environmentId: EnvironmentId) {
+  return (
+    !isLocalEnvironmentDisabled() &&
+    readPreparedConnection(environmentId)?.target._tag === "PrimaryConnectionTarget" &&
+    (await window.desktopBridge?.getHostEnvironmentId?.()) === environmentId
+  );
+}
+
 /**
  * Copies a file a chat or a panel names. One on this Mac goes to the clipboard as it is; one on
  * another computer is fetched first, with its progress and a way to stop.
@@ -109,13 +118,7 @@ export async function copyLinkedFile(file: LinkedFile): Promise<void> {
   const words = copyWords(name);
   let destination: Destination;
   try {
-    // Only the app's own local server can authorize putting a file on this Mac straight on the
-    // clipboard; a remote, paired, or SSH server claiming the same id must transfer a copy.
-    const isLocalPrimary =
-      !isLocalEnvironmentDisabled() &&
-      readPreparedConnection(file.environmentId)?.target._tag === "PrimaryConnectionTarget" &&
-      (await window.desktopBridge?.getHostEnvironmentId?.()) === file.environmentId;
-    if (isLocalPrimary) {
+    if (await isLocalFileSource(file.environmentId)) {
       // Its server says whether the file is there and may be handed out.
       await answered(signFile(file));
       if (await bridge.original(file.absolutePath)) {

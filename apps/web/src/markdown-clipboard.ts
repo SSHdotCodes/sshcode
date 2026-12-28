@@ -945,6 +945,58 @@ function restoreSelectedTable(container: Element, ancestor: Element, range: Rang
   container.replaceChildren(table);
 }
 
+type CodeSections = readonly { text: string; html: string }[];
+const highlightedSections = new WeakMap<Element, CodeSections>();
+
+/** Reuse the lexer output without mounting the invisible spans in the chat. */
+export function registerCodeForCopy(wrapper: Element, sections: CodeSections) {
+  const code = wrapper.querySelector("pre > code");
+  if (code) highlightedSections.set(code, sections);
+}
+
+function restoreCodeColors(container: Element, range: Range, ancestor: Element) {
+  const inside = ancestor.closest("code");
+  const originals = inside
+    ? [inside]
+    : Array.from(ancestor.querySelectorAll("pre.diffs > code")).filter((code) =>
+        range.intersectsNode(code),
+      );
+  if (!originals.length) return;
+  const copies = inside
+    ? [container]
+    : container.querySelectorAll(ancestor.matches("pre") ? "code" : "pre.diffs > code");
+  for (const [index, code] of originals.entries()) {
+    const sections = highlightedSections.get(code);
+    const copy = copies[index];
+    if (!sections || !copy) continue;
+    // cloneContents leaves out the common ancestor and clips the two end nodes.
+    let child = 0;
+    for (const [i, section] of Array.from(code.children).entries()) {
+      if (!range.intersectsNode(section)) continue;
+      const target = section.contains(ancestor) ? copy : copy.children[child++];
+      const source = sections[i];
+      if (!source || !target || section.childElementCount || section.textContent !== source.text)
+        continue;
+      const start = range.startContainer === section.firstChild ? range.startOffset : 0;
+      const selected = target.textContent ?? "";
+      if (!selected || selected !== source.text.slice(start, start + selected.length)) continue;
+      target.innerHTML = source.html;
+      if (selected === source.text) continue;
+      // Keep the token styles even when the selection cuts a token in two.
+      const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
+      let offset = 0;
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const text = node.nodeValue ?? "";
+        node.nodeValue = text.slice(
+          Math.max(0, start - offset),
+          Math.max(0, start + selected.length - offset),
+        );
+        offset += text.length;
+      }
+    }
+  }
+}
+
 /**
  * What a selection copies as. An element with `data-markdown-copy` copies as that text, so an empty
  * one marks what stands around a message (its time, its buttons) and is never part of a copy.
@@ -975,6 +1027,7 @@ export function chatMarkdownClipboardPayload(
       ancestor.nodeType === Node.ELEMENT_NODE ? (ancestor as Element) : ancestor.parentElement;
     if (ancestorElement && rows.length === 0)
       restoreSelectedTable(container, ancestorElement, expanded);
+    if (ancestorElement) restoreCodeColors(container, expanded, ancestorElement);
     if (!startMath && !endMath && ancestorElement?.closest("pre")) {
       const text = range.toString();
       if (text) {

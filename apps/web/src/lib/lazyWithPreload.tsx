@@ -14,11 +14,17 @@ import { preloadChunk, trackRequiredChunkLoad } from "./chunkReloadGuard";
 export const lazyChunk = <T extends ComponentType<any>>(load: () => Promise<{ default: T }>) =>
   lazy(() => trackRequiredChunkLoad(load));
 
-/** Shows nothing until its code is there, and then itself in the same moment. */
+interface PendingView<Props> {
+  dismiss?: (props: Props) => void;
+  placeholder?: ReactNode;
+}
+
+/** Replaces the placeholder as soon as the code arrives. */
 function arriving<Props extends object>(
   fetch: () => Promise<{ default: ComponentType<Props> }>,
-  dismiss?: (props: Props) => void,
+  pending?: PendingView<Props>,
 ) {
+  const dismiss = pending?.dismiss;
   type Arrived = { readonly Component: ComponentType<Props> } | { readonly error: unknown };
   return function Arriving(props: Props) {
     const [arrived, setArrived] = useState<Arrived | null>(null);
@@ -53,7 +59,7 @@ function arriving<Props extends object>(
         window.removeEventListener("keydown", escape, true);
       };
     }, [arrived, props]);
-    if (arrived === null) return null;
+    if (arrived === null) return pending?.placeholder ?? null;
     if ("error" in arrived) throw arrived.error;
     return <arrived.Component {...props} />;
   };
@@ -63,25 +69,26 @@ function arriving<Props extends object>(
  * A component in its own chunk that renders straight away once `preload` has run, so a
  * dialog or panel fetched while the app was idle opens as if it had been there all along.
  * Without a preload `whileLoading` shows first, and React then keeps it up for at least
- * 300 ms, however fast the chunk arrives. That spares a flashing spinner; a component
- * without `whileLoading` has none to spare and shows as soon as it is there.
+ * 300 ms, however fast the chunk arrives. Use `placeholder` for an existing loading
+ * state that should end as soon as the component is ready.
  */
 export function lazyWithPreload<Props extends object>(
   load: () => Promise<ComponentType<Props>>,
-  pending?: ((props: Props) => ReactNode) | { dismiss: (props: Props) => void },
+  pending?: ((props: Props) => ReactNode) | PendingView<Props>,
 ) {
   const whileLoading = typeof pending === "function" ? pending : undefined;
   let loaded: ComponentType<Props> | undefined;
   const fetch = () => load().then((component) => ({ default: (loaded = component) }));
+  const view = typeof pending === "object" ? pending : undefined;
   const Waiting = whileLoading
     ? (lazy(() => trackRequiredChunkLoad(fetch)) as unknown as ComponentType<Props>)
-    : arriving(fetch, typeof pending === "object" ? pending.dismiss : undefined);
+    : arriving(fetch, view);
 
   function Preloadable(props: Props) {
     // Chosen once per mount: a preload that finishes later must not remount what is showing.
     const [Component] = useState(() => loaded ?? Waiting);
     return (
-      <Suspense fallback={whileLoading?.(props)}>
+      <Suspense fallback={whileLoading?.(props) ?? view?.placeholder}>
         <Component {...props} />
       </Suspense>
     );

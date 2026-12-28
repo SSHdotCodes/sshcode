@@ -230,6 +230,7 @@ import {
   useHasChatWindow,
 } from "../chatWindow/chatWindows";
 import { ChatWindowMark } from "./ChatWindowMark";
+import { useSettingsJump } from "./sidebar/ThreadSidebarPane";
 import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
 import {
   archiveSelectedThreadEntries,
@@ -3892,6 +3893,7 @@ export default function LegacySidebar() {
     updateThreadJumpHintsVisibility(shouldShowThreadJumpHintsNow);
   }, [shouldShowThreadJumpHintsNow, updateThreadJumpHintsVisibility]);
 
+  const settingsJump = useSettingsJump();
   useEffect(() => {
     const onWindowKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.defaultPrevented || event.repeat || isCommandPaletteOpen()) return;
@@ -3945,12 +3947,14 @@ export default function LegacySidebar() {
       navigateToThread(scopeThreadRef(targetThread.environmentId, targetThread.id));
     };
 
+    settingsJump?.(onWindowKeyDown);
     window.addEventListener("keydown", onWindowKeyDown);
 
     return () => {
       window.removeEventListener("keydown", onWindowKeyDown);
     };
   }, [
+    settingsJump,
     getCurrentSidebarShortcutContext,
     keybindings,
     navigateToThread,

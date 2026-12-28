@@ -3,6 +3,8 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import { fromLenientJson } from "@t3tools/shared/schemaJson";
 
 /**
  * Live output for a foreground Claude Bash call.
@@ -38,6 +40,53 @@ export function claudeTaskOutputRoots(
   const bases = configured ? [configured] : [environment?.TMPDIR?.trim() || "/tmp", "/tmp"];
   return [...new Set(bases)].map((base) => path.join(base, `claude-${uid}`));
 }
+
+interface TaskSettings {
+  readonly files: readonly string[];
+  readonly launch?: string | null | undefined;
+}
+
+const decodeSettings = Schema.decodeUnknownOption(
+  fromLenientJson(
+    Schema.Struct({
+      env: Schema.Struct({
+        CLAUDE_CODE_TMPDIR: Schema.optional(Schema.String),
+        TMPDIR: Schema.optional(Schema.String),
+        TMP: Schema.optional(Schema.String),
+        TEMP: Schema.optional(Schema.String),
+      }),
+    }),
+  ),
+);
+
+// Claude applies settings inside its process. Look for these overrides once,
+// only when the command's output wasn't in the launch environment's folders.
+const configuredRoots = Effect.fnUntraced(function* (settings: TaskSettings, cwd = ".") {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const files = [...settings.files];
+  for (const file of settings.files) {
+    if (path.basename(file) !== "managed-settings.json") continue;
+    const dir = path.join(path.dirname(file), "managed-settings.d");
+    const names = yield* fs.readDirectory(dir).pipe(Effect.orElseSucceed(() => []));
+    for (const name of names) if (name.endsWith(".json")) files.push(path.join(dir, name));
+  }
+  const launch = settings.launch?.trim();
+  const sources: string[] = [];
+  if (launch?.startsWith("{")) sources.push(launch);
+  else if (launch) files.push(path.resolve(cwd, launch));
+  for (const file of files) {
+    const raw = yield* fs.readFileString(file).pipe(Effect.orElseSucceed(() => undefined));
+    if (raw) sources.push(raw);
+  }
+  return sources.flatMap((raw) => {
+    const env = Option.getOrUndefined(decodeSettings(raw))?.env;
+    const base = env?.CLAUDE_CODE_TMPDIR || env?.TMPDIR || env?.TMP || env?.TEMP;
+    return base?.trim()
+      ? claudeTaskOutputRoots({ CLAUDE_CODE_TMPDIR: path.resolve(cwd, base.trim()) }, path)
+      : [];
+  });
+});
 
 const locate = Effect.fn("ClaudeTaskOutputTail.locate")(function* (input: {
   readonly roots: ReadonlyArray<string>;
@@ -83,6 +132,7 @@ const locate = Effect.fn("ClaudeTaskOutputTail.locate")(function* (input: {
  */
 export const tailClaudeTaskOutput = Effect.fn("ClaudeTaskOutputTail.tail")(function* (input: {
   readonly roots: ReadonlyArray<string>;
+  readonly settings?: TaskSettings;
   /** The chat's folder, which names the project folder its output lands in. */
   readonly cwd?: string | undefined;
   readonly sessionId: string;
@@ -97,8 +147,20 @@ export const tailClaudeTaskOutput = Effect.fn("ClaudeTaskOutputTail.tail")(funct
     Deferred.await(input.stop).pipe(Effect.as(true)),
   );
   let file = Option.none<string>();
+  let roots = input.roots;
   for (let attempt = 0; Option.isNone(file); attempt += 1) {
-    file = yield* locate({ ...input, scan: attempt % SCAN_EVERY_ATTEMPTS === 0 });
+    file = yield* locate({ ...input, roots, scan: attempt % SCAN_EVERY_ATTEMPTS === 0 });
+    if (attempt === 0 && Option.isNone(file) && input.settings) {
+      const fallback = yield* configuredRoots(input.settings, input.cwd).pipe(
+        Effect.timeout("2 seconds"),
+        Effect.orElseSucceed(() => []),
+      );
+      const extra = [...new Set(fallback)].filter((root) => !roots.includes(root));
+      if (extra.length) {
+        roots = [...roots, ...extra];
+        file = yield* locate({ ...input, roots: extra, scan: true });
+      }
+    }
     if (Option.isSome(file)) break;
     if (attempt + 1 >= MAX_LOCATE_ATTEMPTS || (yield* pause)) return;
   }

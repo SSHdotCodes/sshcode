@@ -25,7 +25,12 @@ export const DesktopBrowserEvent = Schema.Union([
    */
   Schema.Struct({ type: Schema.Literal("mounting"), ...TabKey }),
   /** A desktop `<webview>` for this server tab is attached and can be driven. */
-  Schema.Struct({ type: Schema.Literal("attached"), ...TabKey }),
+  Schema.Struct({
+    type: Schema.Literal("attached"),
+    ...TabKey,
+    /** The guest left the first address to the server so it can collect immediate downloads. */
+    awaitingNavigation: Schema.optionalKey(Schema.Literal(true)),
+  }),
   /** Its `<webview>` went away: closed, crashed, swapped, or devtools took the debugger. */
   Schema.Struct({ type: Schema.Literal("detached"), ...TabKey }),
   /** One CDP message from the tab's relay. */
@@ -37,6 +42,8 @@ export type DesktopBrowserEvent = typeof DesktopBrowserEvent.Type;
 export const DesktopBrowserCommand = Schema.Union([
   /** One CDP message for the tab's relay. */
   Schema.Struct({ type: Schema.Literal("cdp"), ...TabKey, message: Schema.String }),
+  /** The server runs this tab itself, so a fresh page loads its first address undriven. */
+  Schema.Struct({ type: Schema.Literal("load"), ...TabKey, url: Schema.String }),
   /** The server stopped driving this tab, so the relay can drop its sessions. */
   Schema.Struct({ type: Schema.Literal("release"), ...TabKey }),
   /** Where an agent action is about to land, so the desktop draws its cursor there. */

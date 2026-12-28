@@ -78,6 +78,13 @@ export function relayProtectedErrorMessage(error: RelayProtectedError): string {
 export const RELAY_GATEWAY_TIMEOUT_MESSAGE =
   "T3 Connect took too long to answer (HTTP 504). Try again in a few minutes. If it keeps failing, copy the trace ID when you report it.";
 
+/** Headline when T3 Connect itself is unreachable or timing out and no direct route answered. */
+export const RELAY_UNAVAILABLE_TITLE = "T3 Connect isn't answering";
+
+/** What still works during a T3 Connect outage. Shown on every device, so it names the one it is true for. */
+export const RELAY_OUTAGE_DIRECT_HINT =
+  "A phone added under Your phones still connects on your home Wi-Fi or Tailscale.";
+
 /**
  * User-facing detail for a failed relay request: the relay's typed error, or
  * the HTTP status when the relay sent a response the contract does not declare.

@@ -2,6 +2,7 @@ import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as References from "effect/References";
 import * as Runtime from "effect/Runtime";
 import { Argument, Command } from "effect/cli";
 import * as CliError from "effect/cli/CliError";
@@ -111,6 +112,8 @@ export const makeCli = ({ cloudEnabled = hasCloudPublicConfig } = {}): T3Cli =>
       triageCommand,
       cloudEnabled ? connectCommand : connectUnavailableCommand,
     ]),
+    // Scripts consume the command result on stdout.
+    Command.provideSync(References.LogToStderr, true),
   );
 
 export const cli = makeCli();

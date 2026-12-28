@@ -43,6 +43,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
@@ -1873,20 +1874,20 @@ export const layer: Layer.Layer<
             )
               return yield* releaseNextTurn;
             // Its terminal event releases the next turn.
-            yield* input.session
-              .interruptTurn({
-                providerThread: yield* Ref.get(latestProviderThread),
-                providerTurnId: turn.id,
-              })
-              .pipe(
-                Effect.timeout("25 seconds"),
-                Effect.catch((cause) =>
-                  Effect.logWarning("Could not stop a provider turn that started after Stop", {
-                    runId: input.run.id,
-                    cause,
-                  }).pipe(Effect.andThen(releaseNextTurn)),
-                ),
-              );
+            const providerThread = yield* Ref.get(latestProviderThread);
+            yield* Effect.suspend(() =>
+              input.session.interruptTurn({ providerThread, providerTurnId: turn.id }),
+            ).pipe(
+              // The run has ended and another Stop cannot reach this turn anymore.
+              Effect.retry({ times: 2, schedule: Schedule.spaced("500 millis") }),
+              Effect.timeout("25 seconds"),
+              Effect.catch((cause) =>
+                Effect.logWarning("Could not stop a provider turn that started after Stop", {
+                  runId: input.run.id,
+                  cause,
+                }).pipe(Effect.andThen(releaseNextTurn)),
+              ),
+            );
           });
           let stopCheckedForStartedTurn = false;
           const ingestInput = {

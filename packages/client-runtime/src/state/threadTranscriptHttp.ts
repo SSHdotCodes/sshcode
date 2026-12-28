@@ -1,5 +1,6 @@
-import type { ThreadId } from "@t3tools/contracts";
+import { THREAD_TRANSCRIPT_EXPORT_ACCEPT, type ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import { HttpClient, HttpClientRequest } from "effect/http";
 import type * as Option from "effect/Option";
 
 import type { RemoteEnvironmentAuthorization } from "../authorization/service.ts";
@@ -15,10 +16,11 @@ export const fetchEnvironmentThreadTranscript = Effect.fn(
 )(function* (input: {
   readonly prepared: PreparedConnection;
   readonly threadId: ThreadId;
+  readonly forExport?: boolean;
   readonly signer: Option.Option<ManagedRelayDpopSigner["Service"]>;
   readonly remoteAuthorization?: Option.Option<RemoteEnvironmentAuthorization["Service"]>;
 }) {
-  return yield* executeAuthenticatedEnvironmentHttpRequest({
+  const request = executeAuthenticatedEnvironmentHttpRequest({
     ...input,
     group: "orchestration",
     method: "GET",
@@ -30,4 +32,11 @@ export const fetchEnvironmentThreadTranscript = Effect.fn(
         headers: withOrchestrationProtocolHeader(headers),
       }),
   });
+  return yield* input.forExport
+    ? Effect.updateService(
+        request,
+        HttpClient.HttpClient,
+        HttpClient.mapRequest(HttpClientRequest.accept(THREAD_TRANSCRIPT_EXPORT_ACCEPT)),
+      )
+    : request;
 });

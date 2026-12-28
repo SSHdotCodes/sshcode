@@ -565,6 +565,28 @@ describe("DesktopWindow", () => {
         guest.emit("did-create-window", popupWindow);
         guest.emit("did-create-window", popupWindow);
 
+        const hostContents = host.window.webContents;
+        host.webContentsListeners.get("context-menu")!(
+          { preventDefault: vi.fn() },
+          {
+            isEditable: true,
+            editFlags: { canEditRichly: true, canUndo: false, canRedo: false, canPaste: true },
+            linkURL: "",
+          },
+        );
+        const composerMenu = (yield* Queue.take(menus)).input;
+        nativeHistory.focusedContents = hostContents;
+        for (const label of ["Undo", "Redo", "Paste as Text"]) {
+          const item = composerMenu.template.find((item) => item.label === label);
+          assert.isDefined(item?.click);
+          item.click({} as Electron.MenuItem, host.window, {} as Electron.KeyboardEvent);
+        }
+        nativeHistory.focusedContents = null;
+        assert.deepEqual(
+          host.send.mock.calls,
+          ["undo", "redo", "paste-as-text"].map((action) => [MENU_ACTION_CHANNEL, action]),
+        );
+
         for (const [contents, owner] of [
           [guest, host.window],
           [popupContents, popupWindow],
@@ -595,6 +617,29 @@ describe("DesktopWindow", () => {
               { role: "copy", enabled: true },
               { role: "paste", enabled: true },
               { role: "selectAll", enabled: true },
+            ],
+          );
+          contents.emit(
+            "context-menu",
+            { preventDefault },
+            {
+              ...params,
+              isEditable: true,
+              editFlags: { ...params.editFlags, canUndo: true, canRedo: false, canDelete: true },
+            },
+          );
+          const fieldMenu = (yield* Queue.take(menus)).input;
+          assert.deepEqual(
+            fieldMenu.template.filter((item) => item.role).map((item) => [item.role, item.enabled]),
+            [
+              ["undo", true],
+              ["redo", false],
+              ["cut", false],
+              ["copy", true],
+              ["paste", true],
+              ["pasteAndMatchStyle", true],
+              ["delete", true],
+              ["selectAll", true],
             ],
           );
           const correction = menu.input.template.find((item) => item.label === "hello");
@@ -1078,6 +1123,40 @@ describe("DesktopWindow", () => {
         assert.equal(popup.reloadIgnoringCache.mock.calls.length, 0);
         assert.equal(popup.toggleDevTools.mock.calls.length, 0);
       }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("pastes plain text directly in the focused page without arming the chat composer", () =>
+    Effect.gen(function* () {
+      const host = makeFakeBrowserWindow();
+      const layer = layerTest({
+        window: host.window,
+        createCount: yield* Ref.make(0),
+        mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+      });
+      const page = makeFakeBrowserWindow();
+      const pasteAndMatchStyle = vi.fn();
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:4100"));
+        nativeHistory.focusedContents = Object.assign(page.window.webContents, {
+          pasteAndMatchStyle,
+        });
+        yield* desktopWindow.dispatchMenuAction("paste-as-text", { reveal: false });
+        assert.equal(pasteAndMatchStyle.mock.calls.length, 1);
+        assert.equal(host.send.mock.calls.length, 0);
+        nativeHistory.focusedContents = host.window.webContents;
+        yield* desktopWindow.dispatchMenuAction("paste-as-text", { reveal: false });
+        assert.deepEqual(host.send.mock.calls, [[MENU_ACTION_CHANNEL, "paste-as-text"]]);
+        assert.equal(pasteAndMatchStyle.mock.calls.length, 1);
+      }).pipe(
+        Effect.provide(layer),
+        Effect.ensuring(
+          Effect.sync(() => {
+            nativeHistory.focusedContents = null;
+          }),
+        ),
+      );
     }),
   );
 

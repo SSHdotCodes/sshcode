@@ -7,6 +7,8 @@ import {
   ORCHESTRATION_V2_WS_METHODS,
   ProjectId,
   ProviderInstanceId,
+  ProviderTurnId,
+  TurnItemId,
   RunId,
   ThreadId,
   WS_METHODS,
@@ -30,6 +32,8 @@ import { EnvironmentRpcUnavailableError } from "../rpc/client.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { ThreadHistoryController } from "./threadHistoryController.ts";
 import { shellThreadsDelta, threadArrayIndexMap, threadArrayToken } from "./shellReducer.ts";
+import { v2Projection } from "./orchestrationV2TestFixtures.ts";
+import { EMPTY_ENVIRONMENT_THREAD_STATE, type EnvironmentThreadState } from "./threadState.ts";
 import { createThreadEnvironmentAtoms } from "./threadCommands.ts";
 
 const ENVIRONMENT_ID = EnvironmentId.make("remote");
@@ -139,14 +143,27 @@ const makeHarness = Effect.fn("TestThreadCommands.makeHarness")(function* (
   );
   const snapshotAtom = Atom.family((_environmentId: EnvironmentId) => Atom.make(SNAPSHOT));
   const titleFailures: string[] = [];
-  const commands = createThreadEnvironmentAtoms(runtime, snapshotAtom, (message) =>
-    titleFailures.push(message),
+  const detail = Atom.make<EnvironmentThreadState>(EMPTY_ENVIRONMENT_THREAD_STATE);
+  const commands = createThreadEnvironmentAtoms(
+    runtime,
+    snapshotAtom,
+    (message) => titleFailures.push(message),
+    () => detail,
   );
   const registry = AtomRegistry.make();
   yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
   const visibleAtom = commands.snapshotAtom(ENVIRONMENT_ID);
   registry.mount(visibleAtom);
-  return { registry, commands, snapshotAtom, visibleAtom, requests, supervisor, titleFailures };
+  return {
+    registry,
+    commands,
+    detail,
+    snapshotAtom,
+    visibleAtom,
+    requests,
+    supervisor,
+    titleFailures,
+  };
 });
 
 describe("remote thread lifecycle commands", () => {
@@ -872,6 +889,171 @@ describe("shared composer settings", () => {
       h.registry.set(h.snapshotAtom(ENVIRONMENT_ID), remote);
       expect(h.registry.get(h.visibleAtom)).toBe(remote);
     }),
+  );
+
+  it.effect.each(["queue", "auto", "steer"] as const)(
+    "a live queued message confirms %s before the dispatch reply arrives",
+    (dispatchMode) =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const messageId = MessageId.make("follow-up");
+        const runId = RunId.make("queued");
+        h.registry.mount(h.detail);
+        const sending = h.commands.startTurn.run(h.registry, {
+          environmentId: ENVIRONMENT_ID,
+          input: {
+            threadId: THREAD_ID,
+            message: { messageId, role: "user", text: "next", attachments: [] },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            dispatchMode,
+            resendAfterSocketLoss: true,
+          },
+        });
+        const sent = yield* Queue.take(h.requests);
+        const next = h.commands.setInteractionMode.run(h.registry, {
+          environmentId: ENVIRONMENT_ID,
+          input: { threadId: THREAD_ID, interactionMode: "plan" },
+        });
+        const projection = {
+          ...v2Projection,
+          thread: { ...v2Projection.thread, id: THREAD_ID },
+          runs: [
+            {
+              id: runId,
+              threadId: THREAD_ID,
+              ordinal: 2,
+              providerInstanceId: v2Projection.thread.providerInstanceId,
+              modelSelection: v2Projection.thread.modelSelection,
+              providerThreadId: null,
+              userMessageId: messageId,
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "queued" as const,
+              requestedAt: NOW,
+              startedAt: null,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          ],
+        };
+        const state = {
+          ...EMPTY_ENVIRONMENT_THREAD_STATE,
+          status: "live" as const,
+          appliedSequence: 2,
+          data: Option.some(projection),
+        };
+        h.registry.set(h.detail, state);
+        const data = Option.some({
+          ...projection,
+          messages: [
+            {
+              id: messageId,
+              threadId: THREAD_ID,
+              runId,
+              nodeId: null,
+              role: "user" as const,
+              createdBy: "user" as const,
+              creationSource: "web" as const,
+              text: "next",
+              attachments: [],
+              streaming: false,
+              createdAt: NOW,
+              updatedAt: NOW,
+            },
+          ],
+        });
+        h.registry.set(h.detail, { ...state, status: "cached", data, appliedSequence: 3 });
+        h.registry.set(h.detail, { ...state, data, appliedSequence: 4 });
+        const second = yield* Queue.take(h.requests);
+        expect(second.command.type).toBe("thread.interaction-mode.set");
+        expect(yield* Effect.promise(() => sending)).toMatchObject({
+          _tag: "Success",
+          value: { sequence: 4 },
+        });
+        yield* Deferred.succeed(sent.reply, { sequence: 9 });
+        yield* Deferred.succeed(second.reply, { sequence: 10 });
+        yield* Effect.promise(() => next);
+      }),
+  );
+
+  it.effect.each(["auto", "steer"] as const)(
+    "a recorded native steer confirms %s but a restart or cancelled item does not",
+    (dispatchMode) =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        h.registry.mount(h.detail);
+        const messageId = MessageId.make("steer");
+        const runId = RunId.make("active");
+        const sending = h.commands.startTurn.run(h.registry, {
+          environmentId: ENVIRONMENT_ID,
+          input: {
+            threadId: THREAD_ID,
+            message: { messageId, role: "user", text: "a correction", attachments: [] },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            dispatchMode,
+          },
+        });
+        const sent = yield* Queue.take(h.requests);
+        const row = {
+          threadId: THREAD_ID,
+          runId,
+          nodeId: null,
+          creationSource: "web" as const,
+          createdBy: "user" as const,
+          text: "a correction",
+          attachments: [],
+          updatedAt: NOW,
+        };
+        const item = {
+          ...row,
+          id: TurnItemId.make("steering"),
+          messageId,
+          type: "user_message" as const,
+          inputIntent: "steer" as const,
+          ordinal: 2,
+          status: "completed" as const,
+          providerThreadId: null,
+          providerTurnId: ProviderTurnId.make("live-turn"),
+          nativeItemRef: null,
+          parentItemId: null,
+          title: null,
+          startedAt: NOW,
+          completedAt: NOW,
+        };
+        const publish = (
+          appliedSequence: number,
+          change: Partial<{
+            status: "pending" | "cancelled";
+            providerTurnId: null;
+            messageId: MessageId;
+          }>,
+        ) =>
+          h.registry.set(h.detail, {
+            ...EMPTY_ENVIRONMENT_THREAD_STATE,
+            status: "live",
+            appliedSequence,
+            data: Option.some({
+              ...v2Projection,
+              thread: { ...v2Projection.thread, id: THREAD_ID },
+              messages: [
+                { ...row, id: messageId, role: "user" as const, streaming: false, createdAt: NOW },
+              ],
+              turnItems: [{ ...item, ...change }],
+            }),
+          });
+        publish(1, { providerTurnId: null });
+        publish(2, { status: "cancelled" });
+        publish(3, { messageId: MessageId.make("other") });
+        publish(4, dispatchMode === "auto" ? { status: "pending" } : {});
+        expect(yield* Effect.promise(() => sending)).toMatchObject({
+          _tag: "Success",
+          value: { sequence: 4 },
+        });
+        yield* Deferred.succeed(sent.reply, { sequence: 9 });
+      }),
   );
 
   it.effect("orders picks before sends and lets the server resolve the current model", () =>

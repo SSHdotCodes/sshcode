@@ -254,6 +254,7 @@ import {
   runChatWindowMenuItem,
   useHasChatWindow,
 } from "../chatWindow/chatWindows";
+import { useSettingsJump } from "./sidebar/ThreadSidebarPane";
 import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
 import { restoreSidebarFocus } from "./sidebar/restoreSidebarFocus";
 import { registerSettleAndAdvance } from "../settleAndAdvance";
@@ -7814,6 +7815,7 @@ export default memo(function Sidebar() {
       ? selectThreadTerminalUiState(state.terminalUiStateByThreadKey, routeThreadRef).terminalOpen
       : false,
   );
+  const settingsJump = useSettingsJump();
   useEffect(() => {
     const onWindowKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.repeat || isCommandPaletteOpen()) return;
@@ -7953,9 +7955,11 @@ export default memo(function Sidebar() {
       if (jumpIndex === null) return;
       navigateToThreadKey((results ?? orderedThreadKeys)[jumpIndex] ?? null);
     };
+    settingsJump?.(onWindowKeyDown);
     window.addEventListener("keydown", onWindowKeyDown);
     return () => window.removeEventListener("keydown", onWindowKeyDown);
   }, [
+    settingsJump,
     keybindings,
     navigateToThread,
     isShowingThreadResults,

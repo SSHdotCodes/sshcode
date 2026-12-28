@@ -1,6 +1,8 @@
 import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import {
+  type ConnectionRoute,
   type ConnectionTarget,
+  connectionRouteKind,
   connectionRouteId,
   connectionRouteLabel,
   connectionRoutes,
@@ -23,29 +25,37 @@ export function formatDesktopSshTarget(target: DesktopSshEnvironmentTarget): str
   return target.port ? `${authority}:${target.port}` : authority;
 }
 
-/**
- * How this client reaches a machine, printed first in every environment row so
- * T3 Connect, SSH, WSL, and plain remote links are told apart without a legend.
- * A machine with several routes names the one in use, or how many it has.
- */
-export function environmentTransportLabel(
+/** A saved address alone does not tell us which network answered. */
+export function routeName(route: ConnectionRoute) {
+  switch (connectionRouteKind(route)) {
+    case "lan":
+      return "Local network";
+    case "public":
+      return "Direct link";
+    case "ssh":
+      return "SSH";
+    default:
+      return connectionRouteLabel(route);
+  }
+}
+
+export function connectedRouteLabel(
   environment: EnvironmentPresentation,
-  activeTarget: ConnectionTarget | null = null,
-): string {
+  active: ConnectionTarget | null,
+) {
+  if (environment.connection.phase !== "connected" || !active) return null;
+  const match = connectionRoutes(environment.entry).find(
+    (route) => connectionRouteId(route.target) === connectionRouteId(active),
+  );
+  return match ? routeName(match) : null;
+}
+
+/** Lists that configure a computer regardless of its current connection. */
+export function environmentTransportLabel(environment: EnvironmentPresentation): string {
   const { entry } = environment;
   if (entry.target._tag === "PrimaryConnectionTarget") return "This computer";
   const routes = connectionRoutes(entry);
-  if (routes.length > 1) {
-    const active =
-      activeTarget === null
-        ? undefined
-        : routes.find(
-            (route) => connectionRouteId(route.target) === connectionRouteId(activeTarget),
-          );
-    return active === undefined
-      ? connectionRouteLabel(routes[0]!)
-      : `via ${connectionRouteLabel(active)}`;
-  }
+  if (routes.length > 1) return `${routes.length} routes`;
   if (environment.relayManaged) return "T3 Connect";
   if (isDesktopLocalConnectionTarget(entry.target)) return "WSL";
   if (
@@ -68,6 +78,7 @@ export function EnvironmentRow({
   environmentId,
   label,
   subtitle,
+  links,
   below,
   detail,
   dimmed = false,
@@ -79,6 +90,7 @@ export function EnvironmentRow({
   /** The real name; the row hides it while names are hidden. */
   readonly label: string;
   readonly subtitle: ReactNode;
+  readonly links?: ReactNode;
   /** Extra content under the subtitle, such as update progress. */
   readonly below?: ReactNode;
   /** Expanded content under the whole row, aligned with the label, such as its routes. */
@@ -93,6 +105,7 @@ export function EnvironmentRow({
     <div
       className={cn(
         "grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 px-3 py-2.5 sm:px-4",
+        links && "@min-[40rem]/computers:grid-cols-[auto_minmax(0,1fr)_auto_auto]",
         dimmed && "opacity-60",
         className,
       )}
@@ -107,8 +120,13 @@ export function EnvironmentRow({
         </div>
         {below}
       </div>
-      <div className="flex shrink-0 items-center gap-1">{children}</div>
-      {detail ? <div className="col-span-2 col-start-2 min-w-0">{detail}</div> : null}
+      {links && (
+        <div className="col-span-2 col-start-2 row-start-2 flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 @min-[40rem]/computers:col-span-1 @min-[40rem]/computers:col-start-3 @min-[40rem]/computers:row-start-1 @min-[40rem]/computers:pt-0">
+          {privacy ? null : links}
+        </div>
+      )}
+      <div className="col-start-[-2] row-start-1 flex shrink-0 items-center gap-1">{children}</div>
+      {detail ? <div className="col-start-2 col-end-[-1] min-w-0">{detail}</div> : null}
     </div>
   );
 }

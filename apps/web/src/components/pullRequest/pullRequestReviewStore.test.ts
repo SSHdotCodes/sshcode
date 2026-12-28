@@ -104,3 +104,45 @@ describe("pull request review drafts", () => {
     }
   });
 });
+
+it.each(["before", "after"])(
+  "combines edits to one review when another window saves %s the storage notice",
+  async (order) => {
+    vi.stubGlobal("localStorage", createMemoryStorage());
+    const open = async () => {
+      const target = new EventTarget();
+      vi.stubGlobal("window", target);
+      vi.resetModules();
+      const { usePullRequestReviewStore: store } = await import("./pullRequestReviewStore");
+      return {
+        flush: () => target.dispatchEvent(new Event("t3code:flush-pending-storage")),
+        read: () => store.persist.rehydrate(),
+        state: store.getState,
+      };
+    };
+    try {
+      const first = await open();
+      first.state().addComment("review", comment("sent"));
+      first.state().setSummary("review", "Old summary");
+      first.flush();
+      const second = await open();
+      first.state().addComment("review", comment("first"));
+      first.state().setSummary("review", "New summary");
+      second.state().addComment("review", comment("second"));
+      second.state().removeComments("review", ["sent"]);
+      second.state().clearSummary("review", "Old summary");
+      first.flush();
+      if (order === "after") await second.read();
+      second.flush();
+      await first.read();
+      await second.read();
+      for (const view of [first, second, await open()]) {
+        expect(view.state().drafts.review).toEqual([comment("first"), comment("second")]);
+        expect(view.state().summaries.review).toBe("New summary");
+      }
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  },
+);

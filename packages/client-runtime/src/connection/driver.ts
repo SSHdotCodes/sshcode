@@ -911,12 +911,23 @@ export const make = Effect.gen(function* () {
       });
     }
     // In session mode the login lives beside the encrypted socket and still needs renewing.
-    const login = plainConnection(lease.prepared).httpAuthorization;
+    const plainLease = plainConnection(lease.prepared);
+    const login = plainLease.httpAuthorization;
     if (login?._tag === "Dpop") {
+      const directEndpoint =
+        plainLease.target._tag === "BearerConnectionTarget" &&
+        typeof plainLease.httpBaseUrl === "string" &&
+        plainLease.httpBaseUrl.length > 0
+          ? {
+              httpBaseUrl: plainLease.httpBaseUrl,
+              wsBaseUrl: plainLease.httpBaseUrl.replace(/^http/i, "ws"),
+            }
+          : undefined;
       yield* remote
         .renewDpopBeforeExpiry({
           expectedEnvironmentId: lease.prepared.environmentId,
           expiresAtEpochMs: login.expiresAtEpochMs,
+          ...(directEndpoint === undefined ? {} : { directEndpoint }),
         })
         .pipe(
           Effect.catch((error) =>
@@ -937,7 +948,15 @@ export const make = Effect.gen(function* () {
         .saveLastRoute(target.environmentId, winningRouteId)
         .pipe(Effect.ignore, Effect.forkScoped);
     }
-    return lease;
+    const refused = login?._tag === "Dpop" ? remote.directSignInRefused : undefined;
+    if (refused === undefined) return lease;
+    return {
+      ...lease,
+      session: {
+        ...lease.session,
+        closed: Effect.raceFirst(lease.session.closed, refused(lease.prepared.environmentId)),
+      },
+    };
   });
 
   const preflight = (

@@ -52,7 +52,7 @@ interface ComposerPrimaryActionsProps {
   sendDisabledReason: string | null;
   isConnecting: boolean;
   isEnvironmentUnavailable: boolean;
-  /** Why sending is unavailable when the computer itself is connected. */
+  /** What the user needs to do before sending. */
   unavailableReason?: string | null | undefined;
   isPreparingWorktree: boolean;
   hasSendableContent: boolean;
@@ -396,7 +396,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     ? (unavailableReason ?? "Computer disconnected")
     : (sendDisabledReason ??
       (isConnecting
-        ? "Connecting"
+        ? "Waiting to send"
         : isPreparingWorktree
           ? "Preparing worktree"
           : isSendBusy

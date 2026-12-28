@@ -485,6 +485,20 @@ export const ROUTE_ENTRIES: ReadonlyArray<RouteEntry> = [
     "bootstrap",
     "pairing, bootstrap or cloud-connect grant, exchanged for a bearer",
   ),
+  typed(
+    "auth.ownerChallenge",
+    ["POST"],
+    "/api/auth/owner-challenge",
+    "bootstrap",
+    "none; single-use challenge for the trusted owner phone's direct sign-in",
+  ),
+  typed(
+    "auth.ownerToken",
+    ["POST"],
+    "/api/auth/owner-token",
+    "bootstrap",
+    "DPoP proof over single-use challenge from a currently trusted owner phone key",
+  ),
   typed("auth.webSocketTicket", ["POST"], "/api/auth/websocket-ticket", "bootstrap", SESSION_AUTH),
   typed(
     "auth.webSocketTicketFor",

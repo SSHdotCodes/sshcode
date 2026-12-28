@@ -200,6 +200,11 @@ describe("EncryptedDevicesSection (web)", () => {
 
     expect(host.querySelector("h2")?.textContent).toBe("Encrypted devices · Studio Mac");
     expect(host.textContent).toContain("Couldn't load encrypted devices.");
+    expect(host.textContent).not.toContain("Showing the last list");
+    expect(host.textContent).toContain("Try again");
+    act(() => host.querySelector("button")!.click());
+    expect(state.refresh).toHaveBeenCalledOnce();
+    expect(state.remove).not.toHaveBeenCalled();
   });
 
   it("shows a section per connected computer, this Mac first, each with its own load error", async () => {

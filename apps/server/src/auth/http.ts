@@ -12,6 +12,7 @@ import {
   EnvironmentInternalError,
   type EnvironmentInternalErrorReason,
   EnvironmentOperationForbiddenError,
+  EnvironmentRateLimitedError,
   EnvironmentRequestInvalidError,
   type EnvironmentRequestInvalidReason,
   EnvironmentResourceNotFoundError,
@@ -73,6 +74,7 @@ const appendDpopChallengeOnUnauthorized = (error: EnvironmentAuthInvalidError) =
     const request = yield* HttpServerRequest.HttpServerRequest;
     const usesDpop =
       (request.originalUrl.startsWith("/oauth/token") && request.headers.dpop !== undefined) ||
+      request.originalUrl.startsWith("/api/auth/owner-token") ||
       request.headers.authorization?.startsWith("DPoP ") === true;
     if (usesDpop) {
       yield* appendDpopChallengeHeader;
@@ -192,6 +194,14 @@ export function failEnvironmentNotFound(reason: EnvironmentResourceNotFoundReaso
   return currentEnvironmentTraceId.pipe(
     Effect.flatMap((traceId) =>
       Effect.fail(new EnvironmentResourceNotFoundError({ code: "not_found", reason, traceId })),
+    ),
+  );
+}
+
+export function failEnvironmentRateLimited() {
+  return currentEnvironmentTraceId.pipe(
+    Effect.flatMap((traceId) =>
+      Effect.fail(new EnvironmentRateLimitedError({ code: "rate_limited", traceId })),
     ),
   );
 }
@@ -479,6 +489,53 @@ export const layer = HttpApiBuilder.group(
           Effect.catchIf(EnvironmentAuth.isServerAuthInvalidRequestError, (error) =>
             failEnvironmentInvalidRequest(EnvironmentAuth.serverAuthInvalidRequestReason(error)),
           ),
+          Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
+            failEnvironmentInternal("access_token_issuance_failed", error),
+          ),
+        ),
+      )
+      .handle(
+        "ownerChallenge",
+        Effect.fn("environment.auth.ownerChallenge")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.name);
+          yield* appendCredentialResponseHeaders;
+          return yield* serverAuth.issueOwnerPhoneChallenge;
+        }),
+      )
+      .handle(
+        "ownerToken",
+        Effect.fn("environment.auth.ownerToken")(
+          function* (args) {
+            yield* annotateEnvironmentRequest(args.endpoint.name);
+            const request = yield* HttpServerRequest.HttpServerRequest;
+            yield* appendCredentialResponseHeaders;
+            return yield* serverAuth.exchangeOwnerPhoneChallengeForAccessToken({
+              request,
+              challenge: args.payload.challenge,
+              requestMetadata: deriveAuthClientMetadata({
+                request,
+                presented: {
+                  ...(args.payload.client_device_type
+                    ? { deviceType: args.payload.client_device_type }
+                    : {}),
+                  ...(args.payload.client_os ? { os: args.payload.client_os } : {}),
+                },
+              }),
+            });
+          },
+          Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, (error) =>
+            appendDpopChallengeHeader.pipe(
+              Effect.andThen(
+                failEnvironmentAuthInvalid(
+                  EnvironmentAuth.serverAuthCredentialReason(error),
+                  EnvironmentAuth.serverAuthDpopFailureReason(error),
+                ),
+              ),
+            ),
+          ),
+          Effect.catchTags({
+            ServerAuthRateLimitedError: () => failEnvironmentRateLimited(),
+          }),
           Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
             failEnvironmentInternal("access_token_issuance_failed", error),
           ),

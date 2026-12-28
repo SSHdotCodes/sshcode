@@ -6,6 +6,8 @@ const EDITABLE_SELECTOR = [
   '[contenteditable="true"]',
   '[contenteditable="plaintext-only"]',
   '[role="textbox"]',
+  // A desktop browser page. Its own fields are out of sight, so it may be typing.
+  "webview",
 ].join(",");
 
 /**

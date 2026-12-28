@@ -1089,10 +1089,8 @@ const make = Effect.gen(function* () {
     const adopted = adoptedPages.get(tabIdKey);
     adoptedPages.delete(tabIdKey);
     const forceIsolated = forceIsolatedTabs.delete(tabIdKey);
-    const desktop =
-      adopted === undefined && !forceIsolated && (await desktopRenders(snapshot))
-        ? await connectDesktop(snapshot)
-        : null;
+    const attached = adopted === undefined && !forceIsolated && (await desktopRenders(snapshot));
+    const desktop = attached ? await connectDesktop(snapshot) : null;
     if (desktop ?? adopted) held.push(desktop ?? adopted!.page);
     // An agent tab without a profile (no client reported one) keeps throwaway storage.
     const isolatedContext =
@@ -1322,16 +1320,24 @@ const make = Effect.gen(function* () {
     reportLiveTabs();
     // A fast popup has loaded before the tab listened; this resolves at once for it.
     if (adopted) void page.waitForLoadState("load").then(() => reportShown(tab), constVoid);
-    // A popup is already loading its own URL, and the desktop loads its tab's.
+    // A popup or an older desktop already started loading. A fresh guest waits until
+    // Playwright is listening for the first response, which may itself be a download.
     const restoring = savedRestored !== undefined && snapshot.navStatus._tag === "Success";
-    if (!adopted && !desktop && (snapshot.navStatus._tag === "Loading" || restoring)) {
-      tab.initialNavigation = page
-        .goto(snapshot.navStatus.url, {
+    // Connected early, Playwright can know no address yet for a page that is at about:blank.
+    const waiting =
+      attached === "navigate" &&
+      (page.url() === "" || page.url() === "about:blank") &&
+      snapshot.navStatus._tag === "Loading";
+    if (!adopted && (!desktop || waiting) && (snapshot.navStatus._tag === "Loading" || restoring)) {
+      const url = snapshot.navStatus.url;
+      tab.initialNavigation = (async () => {
+        await using _acting = waiting && snapshot.automationOwner ? await agentActs(tab) : null;
+        await page.goto(url, {
           // A committed address can still have an empty document while the body arrives.
           waitUntil: restoring ? "domcontentloaded" : "commit",
           timeout: NAVIGATION_TIMEOUT_MS,
-        })
-        .then(constVoid);
+        });
+      })();
       if (restoring) {
         tab.restoring = tab.initialNavigation
           .then(() => {
@@ -3708,12 +3714,27 @@ const make = Effect.gen(function* () {
   yield* desktopChannel.attached.pipe(
     Stream.runForEach((key) =>
       Effect.gen(function* () {
-        if (tabs.has(tabKey(key.threadId, key.tabId))) return;
-        const { sessions } = yield* manager.list({ threadId: ThreadId.make(key.threadId) });
-        const snapshot = sessions.find(
-          (session) => session.tabId === key.tabId && session.runtime === "server",
-        );
-        if (snapshot) yield* Effect.promise(() => ensureTab(snapshot).catch(constVoid));
+        const session = manager
+          .list({ threadId: ThreadId.make(key.threadId) })
+          .pipe(
+            Effect.map(({ sessions }) =>
+              sessions.find(
+                (candidate) => candidate.tabId === key.tabId && candidate.runtime === "server",
+              ),
+            ),
+          );
+        let tab = tabs.get(tabKey(key.threadId, key.tabId));
+        if (!tab) {
+          const snapshot = yield* session;
+          if (!snapshot) return;
+          tab = yield* Effect.tryPromise(() => ensureTab(snapshot));
+        }
+        if (tab.desktop || (yield* desktopChannel.isAttached(key)) !== "navigate") return;
+        // The server runs this tab itself, as it does an agent's until its chat is opened. The panel
+        // shows a failed address itself, and one that was a file would download again.
+        const status = (yield* session)?.navStatus;
+        if (status?._tag === "Loading" || status?._tag === "Success")
+          yield* desktopChannel.load(key, status.url);
       }).pipe(Effect.ignore),
     ),
     Effect.forkScoped,

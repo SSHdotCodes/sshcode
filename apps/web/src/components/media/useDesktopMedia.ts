@@ -1,3 +1,5 @@
+import { canCopyFile } from "../../lib/copyFile";
+import { fileDragProps } from "../../lib/fileDrag";
 import { environmentFetch } from "../../lib/environmentFetch";
 import {
   DESKTOP_MEDIA_MAX_BYTES,
@@ -86,15 +88,21 @@ export function desktopMediaEnabled() {
   );
 }
 
-/** Start fetching on press so passing over a chat never downloads its originals. */
+/** A drag or Quick Look can request the original. Hovering never does. */
 export function useDesktopMedia(source: MediaActionSource, mimeType?: string) {
   const bridge = typeof window === "undefined" ? undefined : window.desktopBridge;
   const enabled = desktopMediaEnabled();
   const { actionAsset, assertCanReadMedia, canReadMedia } = useMediaActions(source);
   const byteSource = useMemo(() => mediaActionByteSource(source), [source]);
-  const tag = byteSource.asset?.resource._tag;
+  const resource = byteSource.asset?.resource;
+  const tag = resource?._tag;
   const hostFile =
     tag === "workspace-file" || tag === "media-file" || tag === "draft-workspace-file";
+  const byteName =
+    source.original?.name ??
+    (resource?._tag === "attachment" ? resource.fileName : undefined) ??
+    byteSource.name;
+  const smallOriginal = !!source.original && source.original.sizeBytes <= 1024 * 1024;
   const byteMimeType = source.original?.mimeType ?? mimeType;
   const [status, setStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const [error, setError] = useState<string | null>(null);
@@ -108,6 +116,7 @@ export function useDesktopMedia(source: MediaActionSource, mimeType?: string) {
   const pending = useRef<Promise<string | null> | null>(null);
   const controller = useRef<AbortController | null>(null);
   const dragging = useRef<AbortController | null>(null);
+  const sendingToMac = useRef<AbortController | null>(null);
   const press = useRef<AbortController | null>(null);
   const recheckBackup = useRef<{
     value: string;
@@ -123,7 +132,7 @@ export function useDesktopMedia(source: MediaActionSource, mimeType?: string) {
       throw new Error("This connection cannot read media.");
   }, [assertCanReadMedia, byteSource.asset, hostFile]);
   const sourceKey = JSON.stringify([
-    byteSource.name,
+    byteName,
     byteSource.kind,
     byteSource.src,
     byteSource.asset?.environmentId,
@@ -204,12 +213,13 @@ export function useDesktopMedia(source: MediaActionSource, mimeType?: string) {
         const bytes = await readBoundedDesktopMedia(url, abort.signal);
         assertDesktopMediaAccess();
         if (abort.signal.aborted) return null;
-        const name = byteSource.name || byteSource.kind;
+        const name = byteName || byteSource.kind;
         const type =
           byteMimeType ??
           mediaMimeType(name) ??
           mediaMimeType(url) ??
           (byteSource.kind === "image" ? "image/*" : "video/mp4");
+        sendingToMac.current = abort;
         const prepared = await bridge.prepareDesktopMedia!({ name, mimeType: type, bytes });
         if (abort.signal.aborted) return null;
         token.current = { value: prepared, expiresAt: Date.now() + 9 * 60 * 1000, fileRevision };
@@ -226,6 +236,7 @@ export function useDesktopMedia(source: MediaActionSource, mimeType?: string) {
         })
         .finally(() => {
           releaseSlot();
+          if (sendingToMac.current === abort) sendingToMac.current = null;
           if (pending.current === task) pending.current = null;
         });
       pending.current = task;
@@ -237,14 +248,31 @@ export function useDesktopMedia(source: MediaActionSource, mimeType?: string) {
       bridge,
       actionAsset,
       assertDesktopMediaAccess,
-      byteSource.name,
+      byteName,
       byteSource.kind,
       byteMimeType,
     ],
   );
+  const linkedDrag = useCallback(() => {
+    const asset = byteSource.asset;
+    if (
+      !asset ||
+      !bridge?.copyFile?.prepareOriginalDrag ||
+      !canReadMedia ||
+      !canCopyFile(asset.environmentId) ||
+      (asset.resource._tag !== "media-file" && asset.resource._tag !== "workspace-file")
+    )
+      return;
+    return fileDragProps({
+      environmentId: asset.environmentId,
+      threadId: asset.resource.threadId,
+      absolutePath: asset.resource.path,
+    });
+  }, [bridge, byteSource.asset, canReadMedia]);
+
   const onMouseDown = useCallback(
     (event: MouseEvent) => {
-      if (event.button !== 0) return;
+      if (event.button !== 0 || (!hostFile && !smallOriginal) || linkedDrag()) return;
       press.current?.abort();
       press.current = null;
       void prepare(hostFile);
@@ -267,11 +295,13 @@ export function useDesktopMedia(source: MediaActionSource, mimeType?: string) {
       window.addEventListener("mouseup", cancelPress, { capture: true, signal: pressAbort.signal });
       window.addEventListener("blur", cancelPress, { signal: pressAbort.signal });
     },
-    [prepare, hostFile],
+    [prepare, hostFile, smallOriginal, linkedDrag],
   );
   const onDragStart = useCallback(
     (event: DragEvent) => {
       if (!enabled) return;
+      const file = linkedDrag();
+      if (file) return file.onDragStart(event);
       event.preventDefault();
       press.current?.abort();
       press.current = null;
@@ -296,23 +326,53 @@ export function useDesktopMedia(source: MediaActionSource, mimeType?: string) {
       dragging.current?.abort();
       const gesture = new AbortController();
       dragging.current = gesture;
-      const release = () => gesture.abort();
+      const cancel = (showHint: boolean) => {
+        gesture.abort();
+        if (dragging.current !== gesture) return;
+        dragging.current = null;
+        // The Mac may already have all the bytes. Keep that copy for the next drag,
+        // but never leave an unfinished network read occupying a preparation slot.
+        if (pending.current && controller.current !== sendingToMac.current) {
+          controller.current?.abort();
+          pending.current = null;
+          setStatus("idle");
+        }
+        if (showHint)
+          toastManager.add({
+            type: "info",
+            title: "Drag stopped",
+            description: "Try again or use Copy file.",
+          });
+      };
+      const release = () => cancel(true);
       const options = { capture: true, signal: gesture.signal };
+      window.addEventListener(
+        "keydown",
+        (event) => {
+          if (event.key === "Escape") cancel(false);
+        },
+        options,
+      );
       window.addEventListener("mouseup", release, options);
       window.addEventListener("blur", release, { signal: gesture.signal });
       window.addEventListener("mousedown", release, options);
       const started = generation.current;
+      const timer = setTimeout(release, 5000);
+      gesture.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
       void prepare().then((ready) => {
-        const held = !gesture.signal.aborted;
         gesture.abort();
         if (dragging.current !== gesture || started !== generation.current || !allowed()) return;
         dragging.current = null;
-        if (!ready) toastManager.add({ type: "error", title: "Could not drag the file" });
-        else if (held) bridge?.dragDesktopMedia?.(ready);
-        else toastManager.add({ type: "info", title: "File ready. Drag it again." });
+        if (!ready)
+          toastManager.add({
+            type: "error",
+            title: "Could not drag the file",
+            description: "Use Copy file instead.",
+          });
+        else bridge?.dragDesktopMedia?.(ready);
       });
     },
-    [enabled, bridge, prepare, assertDesktopMediaAccess],
+    [enabled, bridge, prepare, assertDesktopMediaAccess, linkedDrag],
   );
   const onKeyDown = useCallback(
     (event: KeyboardEvent) => {

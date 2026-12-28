@@ -1,4 +1,5 @@
 import {
+  type ConnectionIssue,
   connectionRecovery,
   UNKNOWN_COMPUTER,
   type EnvironmentConnectionPresentation,
@@ -8,9 +9,77 @@ import { TriangleAlertIcon, WifiOffIcon } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { cn } from "~/lib/utils";
+import { formatConnectionTime } from "../settings/settingsTime";
 import { Button } from "../ui/button";
 import { Spinner } from "../ui/spinner";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
+
+type RecoveryInput = {
+  readonly label: string;
+  readonly connection: EnvironmentConnectionPresentation;
+  readonly issue?: ConnectionIssue | null;
+  readonly local?: boolean;
+  readonly hideDetails?: boolean;
+  readonly onRetry: () => void;
+  readonly onOpenConnections?: () => void;
+};
+
+/** Only suggest a new pairing when the computer specifically reported an expired one. */
+export function computerRecovery(input: RecoveryInput) {
+  const { label, onRetry, issue, onOpenConnections, connection } = input;
+  const recovery = connectionRecovery(connection, label);
+  if (!recovery) return null;
+  const fallback = {
+    ...recovery,
+    detail: input.hideDetails ? null : recovery.detail,
+    onPress: onRetry,
+  };
+  if (connection.phase === "error" && onOpenConnections) {
+    if (issue?.kind === "identity") {
+      return {
+        kind: "failed" as const,
+        title: `${label} answered with a different identity`,
+        action: "Open Connections",
+        detail: "Check the route before reconnecting.",
+        onPress: onOpenConnections,
+      };
+    }
+    if (issue?.kind === "expired") {
+      return {
+        kind: "failed" as const,
+        title: `Sign-in to ${label} expired`,
+        action: "Open Connections",
+        detail: "Use a new pairing link.",
+        onPress: onOpenConnections,
+      };
+    }
+    if (issue?.kind === "cloud-sign-in") {
+      return {
+        kind: "failed" as const,
+        title: "Your T3 Connect sign-in changed",
+        action: "Open Connections",
+        detail: "Sign in to T3 Connect again.",
+        onPress: onOpenConnections,
+      };
+    }
+  }
+  if (connection.phase === "offline" && issue) {
+    return { ...fallback, title: "This device appears offline" };
+  }
+  // An update, switched-off computer or blocked sign-in needs its own action.
+  if (recovery.kind !== "reconnecting") return fallback;
+  if (!issue) return fallback;
+  return {
+    ...fallback,
+    title: input.local
+      ? "Can't reach SSHCode on this computer"
+      : issue.kind === "relay"
+        ? `Can't reach ${label} through T3 Connect`
+        : `Can't reach ${label}`,
+    action: "Try again",
+    detail: null,
+  };
+}
 
 /** Said under an offline notice: the timeline above still reads from the local cache. */
 export const SAVED_MESSAGES_NOTE = "Showing saved messages";
@@ -19,23 +88,37 @@ export const SAVED_MESSAGES_NOTE = "Showing saved messages";
  * The composer notice for a chat whose environment is not live. A reconnect stays
  * neutral with the working spinner, an offline or stopped connection stays neutral
  * over the cached timeline, and amber is kept for a failure only the owner can fix.
- * The raw failure goes in the description, whose details popover holds it when clipped.
+ * Keep technical transport errors in Connections. A loaded chat can still show messages
+ * and hold drafts. An unloaded chat below must never promise either.
  */
-export function environmentRecoveryBannerItem(input: {
-  readonly environmentId: EnvironmentId;
-  readonly label: string;
-  readonly connection: EnvironmentConnectionPresentation;
-  readonly onRetry: () => void;
-  /** Further actions after the retry, such as disconnecting the server. */
-  readonly extraActions?: ReactNode;
-}): ComposerBannerStackItem | null {
-  const recovery = connectionRecovery(input.connection, input.label);
+export function environmentRecoveryBannerItem(
+  input: RecoveryInput & {
+    readonly environmentId: EnvironmentId;
+    readonly draftOnly?: boolean;
+    readonly waitingToSend?: boolean;
+    /** Further actions after the retry, such as disconnecting the server. */
+    readonly extraActions?: ReactNode;
+  },
+): ComposerBannerStackItem | null {
+  const recovery = computerRecovery(input);
   if (recovery === null) return null;
+  const rawDetail = recovery.detail !== null && recovery.detail === input.connection.error;
+  const saved =
+    input.waitingToSend && recovery.kind !== "failed"
+      ? "Waiting to send · Your draft stays here"
+      : input.draftOnly || recovery.detail
+        ? "Your draft stays here"
+        : "Read saved messages or write a draft.";
+  const description = input.issue
+    ? [`Since ${formatConnectionTime(input.issue.since)}`, saved, recovery.detail]
+        .filter(Boolean)
+        .join(" · ")
+    : (recovery.detail ?? (recovery.kind === "offline" ? SAVED_MESSAGES_NOTE : undefined));
   const actions =
     recovery.action !== null || input.extraActions ? (
       <>
         {recovery.action !== null ? (
-          <Button size="xs" variant="ghost" onClick={input.onRetry}>
+          <Button size="xs" variant="ghost" onClick={recovery.onPress}>
             {recovery.action}
           </Button>
         ) : null}
@@ -56,11 +139,8 @@ export function environmentRecoveryBannerItem(input: {
         <WifiOffIcon />
       ),
     title: recovery.title,
-    ...(recovery.detail !== null
-      ? { description: recovery.detail }
-      : recovery.kind === "offline"
-        ? { description: SAVED_MESSAGES_NOTE }
-        : {}),
+    wrapText: !!input.issue && !rawDetail,
+    ...(description ? { description } : {}),
     ...(actions === undefined ? {} : { actions }),
   };
 }
@@ -86,19 +166,15 @@ export function LookingForChat() {
  * is unreachable. A quiet first connect usually lands within a moment, so it says nothing
  * about the computer.
  */
-export function EnvironmentRecoveryScreen(props: {
-  readonly label: string;
-  readonly connection: EnvironmentConnectionPresentation;
-  readonly onRetry: () => void;
-}) {
-  const recovery = connectionRecovery(props.connection, props.label);
+export function EnvironmentRecoveryScreen(props: RecoveryInput) {
+  const recovery = computerRecovery(props);
   if (recovery === null || (recovery.kind === "reconnecting" && recovery.action === null)) {
     return <LookingForChat />;
   }
-  // Update guidance is the next step itself; a raw failure stays in Connections.
+  // A refusal means the computer answered. Waiting for it to return won't fix the sign-in.
   const note =
-    recovery.kind === "failed" && recovery.action === null && recovery.detail !== null
-      ? recovery.detail
+    recovery.kind === "failed" && (props.issue || recovery.action === null)
+      ? (recovery.detail ?? "Check this computer in Connections.")
       : props.connection.phase === "offline"
         ? "This chat opens when your network returns."
         : `This chat opens once ${props.label} is back.`;
@@ -117,9 +193,12 @@ export function EnvironmentRecoveryScreen(props: {
       >
         {recovery.title}
       </p>
-      <p className="max-w-md text-xs text-muted-foreground">{note}</p>
+      <p className="max-w-md text-xs wrap-anywhere text-muted-foreground">
+        {props.issue && `Since ${formatConnectionTime(props.issue.since)} · `}
+        {note}
+      </p>
       {recovery.action !== null ? (
-        <Button size="xs" variant="outline" className="mt-2" onClick={props.onRetry}>
+        <Button size="xs" variant="outline" className="mt-2" onClick={recovery.onPress}>
           {recovery.action}
         </Button>
       ) : null}

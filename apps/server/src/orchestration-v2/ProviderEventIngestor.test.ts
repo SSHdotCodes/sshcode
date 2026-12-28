@@ -591,6 +591,7 @@ layer("ProviderEventIngestorV2", (it) => {
   it.effect.each([
     "claudeAgent",
     "atPromptStart",
+    "beforeAcceptance",
     "replayed",
     "pi",
     "codex",
@@ -600,10 +601,17 @@ layer("ProviderEventIngestorV2", (it) => {
     (scenario) =>
       Effect.gen(function* () {
         const atPromptStart = scenario === "atPromptStart";
+        const beforeAcceptance = scenario === "beforeAcceptance";
         const legacy = scenario === "legacyCodex";
-        const exact = scenario !== "pi" && !legacy;
+        const exact = scenario !== "pi" && !legacy && !beforeAcceptance;
         const driver = ProviderDriverKind.make(
-          scenario === "pi" ? "pi" : scenario === "codex" || legacy ? "codex" : "claudeAgent",
+          beforeAcceptance
+            ? "acp"
+            : scenario === "pi"
+              ? "pi"
+              : scenario === "codex" || legacy
+                ? "codex"
+                : "claudeAgent",
         );
         const now = yield* DateTime.now;
         const eventSink = yield* EventSink.EventSinkV2;
@@ -661,14 +669,20 @@ layer("ProviderEventIngestorV2", (it) => {
             messageId,
             status,
             ...(legacy && status === "completed" ? { unconfirmed: true } : {}),
-            ...(atPromptStart && status === "completed" ? { atPromptStart: true } : {}),
+            ...((atPromptStart && status === "completed") ||
+            (beforeAcceptance && status === "pending")
+              ? { atPromptStart: true }
+              : {}),
           });
 
         yield* ingest({ type: "turn_item.updated", driver, turnItem: steer });
-        yield* steerUpdated("pending");
-        assert.deepInclude(yield* projected, { status: "pending", completedAt: null });
-        assert.deepEqual(yield* steerUpdated("completed", RunId.make("old-turn")), []);
-        assert.equal((yield* projected)?.status, "pending");
+        const markPending = Effect.gen(function* () {
+          yield* steerUpdated("pending");
+          assert.deepInclude(yield* projected, { status: "pending", completedAt: null });
+          assert.deepEqual(yield* steerUpdated("completed", RunId.make("old-turn")), []);
+          assert.equal((yield* projected)?.status, "pending");
+        });
+        if (!beforeAcceptance) yield* markPending;
         if (scenario === "replayed") {
           // A native read can arrive even after a continuation was committed. Nothing can
           // retract a sent prompt, but an interrupted carrier must not replay the same id again.
@@ -707,11 +721,18 @@ layer("ProviderEventIngestorV2", (it) => {
           itemId: answer.id,
         }))!.ordinal;
         assert.isAbove(answerPosition, firstPosition);
+        if (beforeAcceptance) {
+          yield* markPending;
+          assert.equal((yield* projected)?.ordinal, answerPosition + 1);
+        }
         yield* steerUpdated("completed");
         const read = yield* projected;
         assert.ok(read?.type === "user_message");
         assert.equal(read.status, "completed");
-        assert.equal(read.ordinal, atPromptStart ? answerPosition + 1 : firstPosition);
+        assert.equal(
+          read.ordinal,
+          atPromptStart || beforeAcceptance ? answerPosition + 1 : firstPosition,
+        );
         assert.equal(read.steerDeliveryRunId, exact ? runId : undefined);
         // Pi and older Codex consume a FIFO queue, so a user echo can name the wrong steer.
         assert.equal(

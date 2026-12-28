@@ -1,11 +1,17 @@
 import { usePrivateComputers } from "../hooks/usePrivacyMode";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
-import { useShortcutModifierState } from "~/shortcutModifierState";
-import type { PullRequestSpeedActionResult } from "~/components/pullRequest/PullRequestSpeedActions";
+import {
+  PullRequestSpeedMode,
+  type PullRequestSpeedActionResult,
+} from "~/components/pullRequest/PullRequestSpeedActions";
 import { usePullRequestCloseBatch } from "~/components/pullRequest/usePullRequestActions";
 import { SidebarPointerSensor } from "~/components/Sidebar.pointer";
 import { resolveSidebarSweepKeys } from "~/components/Sidebar.logic";
 import { sortProjectsByGroupOrder } from "@t3tools/client-runtime/state/project-grouping";
+import {
+  createOrderHoldController,
+  holdOrderedItems,
+} from "@t3tools/client-runtime/state/thread-sort";
 import { pullRequestHostOf, resolveEnvironmentMachineKind } from "@t3tools/contracts";
 import { fixedShortcutKey } from "@t3tools/shared/keybindings";
 import type {
@@ -45,6 +51,7 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -146,6 +153,7 @@ import { SidebarInset } from "../components/ui/sidebar";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../components/ui/tooltip";
 import { useIsMobile } from "../hooks/useMediaQuery";
 import { useLiveRefresh } from "../hooks/useLiveRefresh";
+import { useCommittedRef } from "../hooks/useCommittedRef";
 import { useOpenPanelPullRequestUrl } from "../hooks/useOpenPanelPullRequestUrl";
 import { writeTextToClipboard } from "../hooks/useCopyToClipboard";
 import { toastManager } from "../components/ui/toast";
@@ -392,9 +400,6 @@ export const Route = createFileRoute("/_chat/pull-requests")({
 
 function PullRequestsRouteView() {
   useEscapeToGoBack();
-  const modifiers = useShortcutModifierState(true);
-  const speedMode =
-    modifiers.shiftKey && !modifiers.metaKey && !modifiers.ctrlKey && !modifiers.altKey;
   const search = Route.useSearch();
   const sort = search.sort ?? "ready";
   const statsPolicy: PullRequestStatsPolicy =
@@ -924,6 +929,7 @@ function PullRequestsRouteView() {
   // from the first moment rather than the second: a button that stays live through the slow half
   // of its own work is a button that gets pressed again, and buys the whole cascade twice.
   const [invalidating, setInvalidating] = useState(false);
+  const visibleStatsKeys = useRef({ key: filterKey, values: new Set<string>() });
   const refreshListAndStats = (
     requestedStatsScope = statsScopeRef.current,
     actedEnvironmentId?: EnvironmentId,
@@ -1465,20 +1471,31 @@ function PullRequestsRouteView() {
 
   // Date sorts keep optional line-count reads near the viewport. Size and readiness sorts need
   // every loaded count before their order is final. Counts stay cached across both policies.
-  const entriesByStatsKey = useRef<ReadonlyMap<string, EnvironmentPullRequestEntry>>(new Map());
-  entriesByStatsKey.current = new Map(
-    groups.flatMap((group) =>
-      group.entries.map((entry) => [pullRequestEntryKey(entry), entry] as const),
-    ),
+  const statsEntries = useMemo(
+    () =>
+      new Map(
+        groups.flatMap((group) =>
+          group.entries.map((entry) => [pullRequestEntryKey(entry), entry] as const),
+        ),
+      ),
+    [groups],
   );
-  const visibleStatsKeys = useRef({ key: filterKey, values: new Set<string>() });
-  const [statsByRow, setStatsByRow] = useState<PullRequestDiffStats>(() => new Map());
-  const statsByRowRef = useRef(statsByRow);
-  statsByRowRef.current = statsByRow;
+  const entriesByStatsKey = useRef(statsEntries);
+  // Reopening can hit both caches. Subscribe to the first batch with the list, so
+  // the first frame already sorts by the known sizes instead of moving rows later.
   const [statsTargetState, setStatsTargetState] = useState<{
     readonly key: string;
     readonly batches: ReadonlyArray<PullRequestStatsBatch>;
-  }>({ key: filterKey, batches: [] });
+  }>(() => ({
+    key: filterKey,
+    batches: pullRequestStatsRequestBatches({
+      entriesByKey: statsEntries,
+      candidateKeys: new Set(),
+      policy: statsPolicy,
+      activeBatches: [],
+      statsByRow: new Map(),
+    }),
+  }));
   const statsBatches = statsTargetState.key === filterKey ? statsTargetState.batches : [];
   const statsTargets = useMemo(
     () =>
@@ -1488,11 +1505,21 @@ function PullRequestsRouteView() {
       })),
     [statsBatches],
   );
+  const statsQuery = usePullRequestListStats(statsTargets);
+  const [statsByRow, setStatsByRow] = useState<PullRequestDiffStats>(() =>
+    mergePullRequestDiffStats(new Map(), statsQuery.stats ?? []),
+  );
+  const statsByRowRef = useRef(statsByRow);
   const statsObserver = useRef<IntersectionObserver | null>(null);
   const statsRows = useRef(new Set<HTMLDivElement>());
-  const statsPending = useRef(true);
+  const statsPending = useRef(statsQuery.isPending);
   const statsPolicyRef = useRef(statsPolicy);
-  statsPolicyRef.current = statsPolicy;
+  useLayoutEffect(() => {
+    entriesByStatsKey.current = statsEntries;
+    statsByRowRef.current = statsByRow;
+    statsPending.current = statsQuery.isPending;
+    statsPolicyRef.current = statsPolicy;
+  }, [statsEntries, statsByRow, statsQuery.isPending, statsPolicy]);
   const registerStatsRow = useCallback((node: HTMLDivElement | null) => {
     if (node === null || typeof IntersectionObserver === "undefined") return;
     statsRows.current.add(node);
@@ -1522,7 +1549,7 @@ function PullRequestsRouteView() {
     setStatsTargetState((current) => {
       const batches = current.key === filterKey ? current.batches : [];
       const added = pullRequestStatsRequestBatches({
-        entriesByKey: entriesByStatsKey.current,
+        entriesByKey: statsEntries,
         candidateKeys: visibleStatsKeys.current.values,
         policy: statsPolicy,
         activeBatches: batches,
@@ -1531,7 +1558,7 @@ function PullRequestsRouteView() {
       if (added.length === 0 && current.key === filterKey) return current;
       return { key: filterKey, batches: [...batches, ...added] };
     });
-  }, [filterKey, groups, statsPolicy]);
+  }, [filterKey, statsEntries, statsPolicy]);
   useEffect(() => {
     if (statsPolicy !== "visible" || typeof IntersectionObserver === "undefined") return;
     visibleStatsKeys.current = { key: filterKey, values: new Set() };
@@ -1579,8 +1606,6 @@ function PullRequestsRouteView() {
       if (statsObserver.current === observer) statsObserver.current = null;
     };
   }, [filterKey, statsPolicy]);
-  const statsQuery = usePullRequestListStats(statsTargets);
-  statsPending.current = statsQuery.isPending;
   useEffect(() => {
     if (statsPolicy !== "visible" || statsQuery.isPending) return;
     const visible = visibleStatsKeys.current;
@@ -1598,7 +1623,7 @@ function PullRequestsRouteView() {
     if (stats === null) return;
     setStatsByRow((previous) => mergePullRequestDiffStats(previous, stats));
   }, [statsQuery.stats]);
-  const displayGroups = useMemo(() => {
+  const sortedGroups = useMemo(() => {
     // The reader's pending answers go on here, after grouping: the authored and reviewing
     // groups are read separately from the feed, and a row closed a moment ago has to leave
     // whichever group it was in.
@@ -1650,23 +1675,73 @@ function PullRequestsRouteView() {
     typedParsed.text,
     viewers,
   ]);
+  // A check can finish between pressing and releasing a row. As in the chat list,
+  // show its new status now and wait to move it until the reader is done pointing.
+  const currentOrder = useCommittedRef({ sortedGroups, filterKey, typedQuery, sort });
+  const [heldOrder, setHeldOrder] = useState<typeof currentOrder.current | null>(null);
+  const [orderHold] = useState(() =>
+    createOrderHoldController({
+      onHold: () => setHeldOrder(currentOrder.current),
+      onRelease: () => setHeldOrder(null),
+      setTimeoutFn: (callback, ms) => window.setTimeout(callback, ms),
+      clearTimeoutFn: (timer) => window.clearTimeout(timer),
+    }),
+  );
+  useEffect(() => {
+    window.addEventListener("blur", orderHold.forceRelease);
+    return () => {
+      window.removeEventListener("blur", orderHold.forceRelease);
+      orderHold.dispose();
+    };
+  }, [orderHold]);
+  useLayoutEffect(() => {
+    if (
+      heldOrder &&
+      (heldOrder.filterKey !== filterKey ||
+        heldOrder.typedQuery !== typedQuery ||
+        heldOrder.sort !== sort ||
+        sortedGroups.length === 0)
+    ) {
+      orderHold.forceRelease();
+    }
+  }, [orderHold, heldOrder, filterKey, typedQuery, sort, sortedGroups.length]);
+  const displayGroups = useMemo(() => {
+    if (!heldOrder || heldOrder.sortedGroups === sortedGroups) return sortedGroups;
+    return sortedGroups.map((group) => {
+      const previous = heldOrder.sortedGroups.find((held) => held.key === group.key);
+      return previous
+        ? {
+            ...group,
+            entries: holdOrderedItems(
+              group.entries,
+              previous.entries.map(pullRequestIdentityKey),
+              pullRequestIdentityKey,
+            ),
+          }
+        : group;
+    });
+  }, [heldOrder, sortedGroups]);
   /** What is actually on screen once the reader's pending answers are on the rows. */
   const shownCount = displayGroups.reduce((count, group) => count + group.entries.length, 0);
   // The provider list is the workspace's hosts, not the filtered ones, so switching to a host
   // cannot make the switcher that got you there disappear.
-  const [hosts, setHosts] = useState<PullRequestListResult["providers"]>([]);
+  const [heldHosts, setHeldHosts] = useState<PullRequestListResult["providers"]>([]);
+  const hosts = useMemo(() => {
+    // A continuation only knows the hosts with more rows. A filtered answer can seed
+    // the switcher on a direct link but cannot replace the full set.
+    if (!answered || sentCursors !== null || (search.host !== undefined && heldHosts.length > 0)) {
+      return heldHosts;
+    }
+    // Apply capabilities with the rows on their first paint. Rebuilding the action sets
+    // on an unchanged refresh would invalidate every memoized row.
+    return answered.providers === heldHosts ||
+      JSON.stringify(answered.providers) === JSON.stringify(heldHosts)
+      ? heldHosts
+      : answered.providers;
+  }, [answered, heldHosts, search.host, sentCursors]);
   useEffect(() => {
-    // Only from an answer to these filters. Rows carried over from the previous ones bring the
-    // host summaries of the question they answered, and coming back from one host to all of them
-    // would take the switcher's other hosts out of it on the strength of the narrowed answer.
-    // A continuation only asks the computers with more rows, so it knows only their hosts.
-    if (answered === null || sentCursors !== null) return;
-    // An unfiltered response is the full set of hosts. A filtered one only seeds the switcher
-    // when there is nothing to seed it with, which is a link that arrived already scoped.
-    setHosts((previous) =>
-      search.host === undefined || previous.length === 0 ? answered.providers : previous,
-    );
-  }, [answered, search.host, sentCursors]);
+    if (hosts !== heldHosts) setHeldHosts(hosts);
+  }, [hosts, heldHosts]);
   const showProvider = hosts.length > 1;
   const hostActionsOf = useMemo(() => pullRequestHostActions(hosts), [hosts]);
   const [closeSweepKeys, setCloseSweepKeys] = useState<ReadonlySet<string>>(() => new Set());
@@ -1984,7 +2059,7 @@ function PullRequestsRouteView() {
       ? null
       : pullRequestIdentityKey({ ...selected, host: selected.host });
   const listBody = (
-    <>
+    <PullRequestSpeedMode>
       {!capabilityKnown ? (
         <PullRequestListGhost rows={7} />
       ) : !pullRequestsSupported ? (
@@ -1999,6 +2074,7 @@ function PullRequestsRouteView() {
           error={listQuery.error}
           refreshing={listQuery.isPending}
           onRetry={() => listQuery.refresh()}
+          offersSettings
         />
       ) : carriedToNothing ? (
         <PullRequestListGhost rows={7} />
@@ -2021,7 +2097,17 @@ function PullRequestsRouteView() {
           onLoadMore={loadMore}
         />
       ) : (
-        <div className={cn("space-y-3", closeSweepKeys.size > 0 && "**:pointer-events-none")}>
+        <div
+          className={cn("space-y-3", closeSweepKeys.size > 0 && "**:pointer-events-none")}
+          onPointerOver={(event) => {
+            if (event.pointerType === "mouse") orderHold.beginPointer();
+          }}
+          onPointerLeave={orderHold.endPointer}
+          onPointerCancel={orderHold.forceRelease}
+          onWheel={orderHold.markScroll}
+          onTouchStart={orderHold.markScroll}
+          onTouchMove={orderHold.markScroll}
+        >
           {displayGroups.map((group) => (
             <div key={group.key} className="space-y-0.5">
               {group.label ? <PullRequestGroupHeader group={group} /> : null}
@@ -2047,7 +2133,6 @@ function PullRequestsRouteView() {
                     }
                     selected={selectedKey === pullRequestIdentityKey(entry)}
                     onSelect={selectEntry}
-                    speedMode={speedMode}
                     hostActions={hostActionsOf(entry)}
                     onActed={onSpeedAction}
                     closing={closingKeys.has(entryKey)}
@@ -2096,7 +2181,7 @@ function PullRequestsRouteView() {
           </div>
         )
       ) : null}
-    </>
+    </PullRequestSpeedMode>
   );
   // The same names and glyphs the host pills wear, so the compact menu and the pills read as
   // one control: "GitHub" with its mark, never the bare hostname — unless two installs of one

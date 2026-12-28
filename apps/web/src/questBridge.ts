@@ -215,7 +215,6 @@ export function listenForQuestComposer(target: EventTarget, actions: QuestCompos
 }
 
 export function useQuestComposer(actions: QuestComposerActions) {
-  // Not useEffectEvent: React 19.2 never refreshes it in memo() components (ChatComposer).
   const handle = useStableCallback(() => actions);
   useEffect(() => {
     if (!questPanelRole()) return;

@@ -356,6 +356,70 @@ it.effect("keeps other database work runnable while discovering compaction candi
 );
 
 it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
+  it.effect("clears old background tasks only if the stored provider thread still matches", () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:old-roster");
+      const id = ProviderThreadId.make("provider:old-roster");
+      const event = {
+        id: EventId.make("old-roster"),
+        type: "provider-thread.updated",
+        threadId,
+        providerInstanceId,
+        occurredAt: now,
+        payload: {
+          id,
+          driver: providerDriver,
+          providerInstanceId,
+          providerSessionId: null,
+          appThreadId: threadId,
+          ownerNodeId: null,
+          nativeThreadRef: null,
+          nativeConversationHeadRef: null,
+          status: "idle",
+          firstRunOrdinal: 1,
+          lastRunOrdinal: 1,
+          handoffIds: [],
+          forkedFrom: null,
+          pendingBackgroundTasks: [{ taskId: "job", kind: "command" }],
+          createdAt: now,
+          updatedAt: now,
+        },
+      } satisfies OrchestrationV2DomainEvent;
+      yield* sink.write({
+        events: [
+          threadCreatedEvent({ id: "old-roster-thread", thread: makeThread(threadId, now), now }),
+          event,
+        ],
+      });
+      const read = store.getThreadProjection(threadId);
+      const [expected] = (yield* read).providerThreads;
+      assert.isDefined(expected);
+      const clear = sink.writeIfProviderThreadUnchanged({
+        expected,
+        events: [
+          {
+            ...event,
+            id: EventId.make("clear-roster"),
+            payload: { ...expected, pendingBackgroundTasks: [] },
+          },
+        ],
+      });
+      yield* sql`UPDATE orchestration_v2_projection_provider_threads SET payload_json =
+        json_set(payload_json, '$.futureField', 'keep') WHERE provider_thread_id = ${id}`;
+      assert.isFalse((yield* clear).committed);
+      yield* sql`UPDATE orchestration_v2_projection_provider_threads SET payload_json =
+        json_remove(payload_json, '$.futureField', '$.goal', '$.contextUsage', '$.nativeMetadata')
+        WHERE provider_thread_id = ${id}`;
+      assert.isTrue((yield* clear).committed);
+      assert.deepEqual((yield* read).providerThreads[0]?.pendingBackgroundTasks, []);
+      assert.isFalse((yield* clear).committed);
+    }),
+  );
+
   it.effect("projects oversized tool bodies before both replay and live RPC retention", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -2392,6 +2456,89 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
         ),
       );
     }),
+  );
+
+  it.effect.each(["30 seconds", "2 hours"] as const)(
+    "keeps a retry's delay but lets ready effects run when the clock goes back %s",
+    (offset) =>
+      Effect.gen(function* () {
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const workerId = "clock-worker";
+        const claim = outbox
+          .claimNext({ workerId, leaseDurationMs: 30_000 })
+          .pipe(Effect.map((claimed) => Option.getOrUndefined(claimed)?.id));
+        const cleanup = (id: string) => ({
+          id,
+          threadId: ThreadId.make(`thread:${id}`),
+          commandId: CommandId.make(`command:${id}`),
+          request: { type: "terminal.cleanup" as const },
+        });
+        yield* TestClock.adjust(offset);
+        yield* outbox.enqueue([cleanup("retry")]);
+        assert.equal(yield* claim, "retry");
+        yield* outbox.retry({ effectId: "retry", workerId, delayMs: 1_250, error: "try again" });
+        yield* outbox.enqueue([cleanup("ready")]);
+        yield* TestClock.setTime(0);
+        assert.equal(yield* claim, "ready");
+        assert.isUndefined(yield* claim);
+        assert.equal(
+          DateTime.toEpochMillis(Option.getOrThrow(yield* outbox.nextClaimableAt)),
+          1_250,
+        );
+        yield* TestClock.adjust("1250 millis");
+        assert.equal(yield* claim, "retry");
+      }).pipe(
+        Effect.provide(Layer.merge(Layer.fresh(layerEffectOutboxProvided), TestClock.layer())),
+      ),
+  );
+
+  it.effect("finds the next deadline after the clock changes before the first claim", () =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      yield* TestClock.adjust("2 hours");
+      const now = yield* DateTime.now;
+      yield* outbox.enqueue([
+        {
+          id: "cleanup",
+          commandId: CommandId.make("command:clock-reset"),
+          threadId: ThreadId.make("thread:clock-reset"),
+          request: { type: "terminal.cleanup" },
+          availableAt: DateTime.add(now, { seconds: 10 }),
+        },
+      ]);
+      yield* TestClock.setTime(0);
+      assert.equal(
+        DateTime.toEpochMillis(Option.getOrThrow(yield* outbox.nextClaimableAt)),
+        10_000,
+      );
+      yield* TestClock.adjust("5 seconds");
+      assert.equal(
+        DateTime.toEpochMillis(Option.getOrThrow(yield* outbox.nextClaimableAt)),
+        10_000,
+      );
+    }).pipe(Effect.provide(Layer.merge(Layer.fresh(layerEffectOutboxProvided), TestClock.layer()))),
+  );
+
+  it.effect("runs ready work first when the clock went back while the server was off", () =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const cleanup = (id: string) => ({
+        id,
+        threadId: ThreadId.make(`thread:${id}`),
+        commandId: CommandId.make(`command:${id}`),
+        request: { type: "terminal.cleanup" as const },
+      });
+      yield* TestClock.adjust("2 hours");
+      yield* outbox.enqueue([cleanup("ready")]);
+      yield* TestClock.setTime(0);
+      // Another chat's grace period is the earliest deadline and hides the older work.
+      const now = yield* DateTime.now;
+      yield* outbox.enqueue([
+        { ...cleanup("later"), availableAt: DateTime.add(now, { seconds: 10 }) },
+      ]);
+      const claimed = yield* outbox.claimNext({ workerId: "worker", leaseDurationMs: 30_000 });
+      assert.equal(Option.getOrUndefined(claimed)?.id, "ready");
+    }).pipe(Effect.provide(Layer.merge(Layer.fresh(layerEffectOutboxProvided), TestClock.layer()))),
   );
 
   it.effect("ignores deadlines blocked by a running effect on the same thread", () =>

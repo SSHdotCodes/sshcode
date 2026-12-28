@@ -31,12 +31,12 @@ function readCpu() {
 function darwinAvailableMemory(output: string): number | null {
   const pageSize = /page size of (\d+) bytes/.exec(output)?.[1];
   const free = /^Pages free:\s+(\d+)\./m.exec(output)?.[1];
-  const inactive = /^Pages inactive:\s+(\d+)\./m.exec(output)?.[1];
-  const speculative = /^Pages speculative:\s+(\d+)\./m.exec(output)?.[1];
-  if (!pageSize || !free || !inactive || !speculative) return null;
-  // vm_stat subtracts speculative pages from its printed "Pages free" count.
-  // Adding them here counts each reclaimable page once; purgeable pages overlap.
-  const available = (Number(free) + Number(inactive) + Number(speculative)) * Number(pageSize);
+  const cached = /^File-backed pages:\s+(\d+)\./m.exec(output)?.[1];
+  const purgeable = /^Pages purgeable:\s+(\d+)\./m.exec(output)?.[1];
+  if (!pageSize || !free || !cached || !purgeable) return null;
+  // Inactive includes anonymous pages that need compression or swap. The file cache
+  // already includes speculative pages, which vm_stat subtracts from free.
+  const available = (Number(free) + Number(cached) + Number(purgeable)) * Number(pageSize);
   return Number.isSafeInteger(available) && Number(pageSize) > 0 ? available : null;
 }
 

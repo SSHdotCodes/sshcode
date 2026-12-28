@@ -690,15 +690,18 @@ export function mergePullRequestDiffStats(
     readonly deletions: number;
   }>,
 ): PullRequestDiffStats {
-  if (stats.length === 0) return previous;
-  const next = new Map(previous);
+  let next: Map<string, { additions: number; deletions: number }> | undefined;
   for (const stat of stats) {
-    next.set(pullRequestDiffStatKey(stat), {
+    const key = pullRequestDiffStatKey(stat);
+    const held = (next ?? previous).get(key);
+    if (held?.additions === stat.additions && held.deletions === stat.deletions) continue;
+    next ??= new Map(previous);
+    next.set(key, {
       additions: stat.additions,
       deletions: stat.deletions,
     });
   }
-  return next;
+  return next ?? previous;
 }
 
 /** A project can back multiple recent-chat repositories, so the key carries environment, project, repository and number. */

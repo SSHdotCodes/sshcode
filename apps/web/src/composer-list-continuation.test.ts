@@ -101,3 +101,11 @@ describe("nextOrderedMarkerText", () => {
     expect(nextOrderedMarkerText(marker)).toBe(expected);
   });
 });
+
+it("adds a blank item above the checked task when splitting before its text", () => {
+  const prompt = "Today\n  * [X]  done";
+  const edit = listContinuationForEnter(prompt, prompt.indexOf("done"))!;
+  const next = applyEdit(prompt, edit);
+  expect(next).toBe("Today\n  * [ ]  \n  * [X]  done");
+  expect(edit.cursorAfter ?? edit.start + edit.replacement.length).toBe(next.indexOf("done"));
+});

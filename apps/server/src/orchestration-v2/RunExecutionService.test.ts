@@ -4547,6 +4547,52 @@ it.effect("cascade helper is provider-neutral for Claude and Codex-shaped child 
   }),
 );
 
+it.effect("stops a turn first reported after Stop even if its first interrupt fails", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    let stopped = false;
+    let calls = 0;
+    const run = yield* captureRootRunTermination({
+      key: "late-stop-retry",
+      shouldFinalizeRun: () => Effect.succeed(false),
+      events: (ids) =>
+        Stream.make(
+          {
+            type: "provider_turn.updated" as const,
+            driver,
+            providerTurn: {
+              id: ids.rootProviderTurnId,
+              providerThreadId: ids.providerThreadId,
+              nodeId: ids.rootNodeId,
+              runAttemptId: ids.attemptId,
+              nativeTurnRef: null,
+              ordinal: 1,
+              status: "running" as const,
+              startedAt: now,
+              completedAt: null,
+            },
+          },
+          rootTerminalEvent(ids, "interrupted"),
+        ),
+      interruptTurn: (input) =>
+        Effect.gen(function* () {
+          if (++calls === 1)
+            return yield* new ProviderAdapter.ProviderAdapterInterruptError({
+              driver,
+              providerThreadId: input.providerThread.id,
+              providerTurnId: input.providerTurnId,
+              cause: "busy",
+            });
+          stopped = true;
+        }),
+    }).pipe(Effect.forkScoped);
+    yield* TestClock.adjust("2 seconds");
+    yield* Fiber.join(run);
+    assert.isTrue(stopped);
+    assert.equal(calls, 2);
+  }),
+);
+
 it.effect("omits interrupt results and subagent cascade for a superseded attempt", () =>
   Effect.gen(function* () {
     const { written, observed } = yield* captureRootRunTermination({

@@ -75,6 +75,7 @@ vi.mock("../ui/button", () => ({
 vi.mock("../ui/toast", () => ({ toastManager: { add: vi.fn() } }));
 
 import {
+  ConnectionTransientError,
   RELAY_NEEDS_CONFIRMING,
   RelayAdditionRefusedError,
 } from "@t3tools/client-runtime/connection";
@@ -167,6 +168,68 @@ afterEach(async () => {
 });
 
 describe("cloud environment offline reasons", () => {
+  it("leaves a directly paired computer's optional T3 Connect route in its own Settings row", async () => {
+    discovery.listEnvironments.mockResolvedValueOnce(linkedMachines);
+    await act(async () => {
+      renderer = create(
+        <CloudEnvironmentConnectRows
+          primaryEnvironmentId={null}
+          savedEnvironments={[
+            {
+              environmentId: newMachineId,
+              connection: { phase: "connected", error: null, traceId: null },
+              relayManaged: false,
+            },
+          ]}
+        />,
+      );
+    });
+    expect(renderer!.root.findAllByType("p").flatMap((p) => p.children)).not.toContain(
+      "Work laptop",
+    );
+    expect(discovery.register).not.toHaveBeenCalled();
+  });
+
+  it("keeps a failed lookup and its retry visible alongside saved computers", async () => {
+    await act(async () => {
+      renderer = create(
+        <CloudEnvironmentConnectRows
+          primaryEnvironmentId={null}
+          savedEnvironments={[
+            {
+              environmentId: EnvironmentId.make("desk"),
+              connection: { phase: "connected", error: null, traceId: null },
+              relayManaged: false,
+            },
+          ]}
+        />,
+      );
+    });
+    const fail = async (reason: "network" | "relay-unavailable") =>
+      act(async () =>
+        publish({
+          ...discovery.state!,
+          error: Option.some(new ConnectionTransientError({ reason, detail: "HTTP 503" })),
+        }),
+      );
+    const text = () =>
+      renderer!.root
+        .findAllByType("p")
+        .flatMap((p) => p.children)
+        .join(" ");
+    await fail("network");
+    expect(text()).toContain("Can't get a sign-in for T3 Connect");
+    expect(text()).toContain("Connected computers still work");
+    await fail("relay-unavailable");
+    expect(text()).toContain("Can't load computers from T3 Connect");
+    expect(text()).not.toContain("HTTP 503");
+    discovery.listEnvironments.mockResolvedValueOnce(linkedMachines);
+    await act(async () => renderer!.root.findByType("button").props.onClick());
+    expect(text()).toContain("Work laptop");
+    expect(text()).not.toContain("Can't load");
+    expect(discovery.register).not.toHaveBeenCalled();
+  });
+
   it("tells the user to update a computer whose idle tunnel was removed", async () => {
     const base = linkedMachines.get(newMachineId)!;
     const offlineEntry = (offlineReason?: "tunnel_released") => ({
@@ -186,7 +249,7 @@ describe("cloud environment offline reasons", () => {
 
     discovery.listEnvironments.mockResolvedValue(new Map([[newMachineId, offlineEntry()]]));
     await mount();
-    expect(rowText()).toContain("T3 Connect · Not added · Relay offline");
+    expect(rowText()).toContain("T3 Connect · Not added · No reply from this computer");
 
     await act(async () => {
       publish({

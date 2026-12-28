@@ -63,6 +63,42 @@ const remark = (
 const noRemarks: ReadonlyArray<PullRequestComment> = [];
 
 describe("evaluatePullRequestWatch", () => {
+  it("records routine Vercel deployments quietly and reports failures in edits", () => {
+    const row = (state: string) =>
+      `| [site](https://vercel.com/site) | ![${state}](https://vercel.com/status.svg) [${state}](https://vercel.com/site) | [Preview](https://site.vercel.app) | <relative-time datetime="2026-10-02T12:03:00Z">Oct 2, 2026 12:03pm UTC</relative-time> |`;
+    const body = [
+      "[vc]: #report",
+      "The latest updates on your projects. Learn more about [Vercel for GitHub](https://vercel.link/github-learn-more).",
+      "| Project | Deployment | Actions | Updated |",
+      "| :--- | :----- | :------ | :------ |",
+      row("Ready"),
+      "<details><summary>1 Skipped Deployment</summary>",
+      row("Skipped"),
+      "</details>",
+    ].join("\r\n");
+    const comment: PullRequestComment = {
+      ...remark("vercel[bot]", "2026-10-02T12:03:00Z", body),
+      kind: "issue-comment",
+      path: null,
+    };
+    const quiet = evaluatePullRequestWatch(watch(), detail(), [comment]);
+    assert.deepEqual(quiet.changes, []);
+    assert.equal(quiet.next.wakes, 0);
+    assert.equal(quiet.next.remarksThrough, comment.createdAt);
+    for (const edit of [
+      body.replace(row("Ready"), row("Error")),
+      body + "\nPlease review.",
+      body.replace("Preview", "Logs"),
+    ]) {
+      const updated = { ...comment, body: edit, editedAt: "2026-10-02T12:04:00Z" };
+      assert.deepEqual(evaluatePullRequestWatch(quiet.next, detail(), [updated]).changes, [
+        { kind: "remarks", remarks: [updated] },
+      ]);
+    }
+    const human = { ...comment, author: { ...comment.author!, isBot: false } };
+    assert.equal(evaluatePullRequestWatch(watch(), detail(), [human]).next.wakes, 1);
+  });
+
   it("reports each failure at once, even while another check never finishes", () => {
     const bot = check("CodeRabbit", "pending");
     const first = detail({ checks: [check("lint", "failure"), check("test", "pending"), bot] });

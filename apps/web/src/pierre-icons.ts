@@ -80,13 +80,16 @@ const T3_FILE_ICON_SPRITE = `
   </symbol>
 </svg>`;
 
+// A filename override bypasses Pierre's built-in color lookup.
+const builtInIcon = (token: string) => ({ name: `file-tree-builtin-${token}`, token });
+
 export const T3_PIERRE_ICONS = {
   set: "complete",
   colored: true,
   spriteSheet: T3_FILE_ICON_SPRITE,
   byFileName: {
-    "package.json": "file-tree-builtin-npm",
-    "tsconfig.json": "file-tree-builtin-typescript",
+    "package.json": builtInIcon("npm"),
+    "tsconfig.json": builtInIcon("typescript"),
     "agents.md": "t3-file-icon-agents",
     "pnpm-lock.yaml": "t3-file-icon-pnpm",
     "pnpm-workspace.yaml": "t3-file-icon-pnpm",

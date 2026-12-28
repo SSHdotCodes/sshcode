@@ -42,6 +42,13 @@ connection. Pull request diffs and provider settings keep working after the
 previous credential expires. A failed renewal affects that request; it does not
 disconnect an otherwise healthy conversation.
 
+If T3 Connect isn't answering, a phone you added under **Your phones** on your
+Mac can still sign in directly to your computers over your home Wi-Fi,
+Tailscale, or an already open tunnel while that phone stays trusted. Removing
+the phone on your Mac ends direct sign-in there right away, and on a linked
+Linux computer as soon as your Mac can reach it. Disconnecting a computer from
+T3 Connect ends it on that computer too.
+
 ## Pair over a LAN or private network
 
 Use direct pairing when the other device can reach the host's network address.

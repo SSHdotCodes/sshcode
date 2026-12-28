@@ -413,6 +413,11 @@ describe("createAutocorrectEngine", () => {
     expect(await engine.correct(findWord("the vite config", "vite"))).toBeNull();
     expect(await engine.correct(findWord("use pnpm and tmux", "pnpm"))).toBeNull();
     expect(await engine.correct(findWord("use pnpm and tmux", "tmux"))).toBeNull();
+    // Each is one letter away from a common word: print, strict, upset.
+    const near = new Map([...dictionary, ["print", 6e7], ["strict", 3e7], ["upset", 2e7]]);
+    const nearEngine = createAutocorrectEngine({ dictionary: near, scorer: null });
+    for (const word of ["printf", "struct", "upsert"])
+      expect(await nearEngine.correct(findWord(`call ${word} in the`, word))).toBeNull();
     expect(await engine.correct(findWord("we should analyze the", "analyze"))).toBeNull();
     expect(await engine.correct(findWord("the build got canceled", "canceled"))).toBeNull();
     expect(await engine.correct(findWord("modeling is hard", "modeling"))).toBeNull();

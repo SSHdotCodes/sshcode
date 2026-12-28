@@ -109,43 +109,46 @@ export async function applyWslEnableSelection(input: {
   return await bridge.setWslBackendEnabled(true);
 }
 
-/**
- * Status word for a row subtitle: "Reconnecting: <reason>" instead of the
- * long-form sentence, since the row has one line and the full text is one
- * hover away.
- */
+/** Keep identity warnings visible even if a second route connected. */
 export function savedBackendStatus(
   environment: Pick<EnvironmentPresentation, "entry" | "connection">,
+  route: string | null = null,
 ): {
   readonly text: string;
   readonly tone: "muted" | "error";
 } {
-  if (!environment.entry.enabled && environment.connection.phase !== "unsupported")
-    return { text: "Off", tone: "muted" };
   const { connection } = environment;
+  if (connection.phase === "unsupported") return { text: "Update needed", tone: "error" };
+  if (!environment.entry.enabled) return { text: "Off", tone: "muted" };
   switch (connection.phase) {
-    case "connected":
-      // Another route answered with a different identity: connected, but say so.
+    case "connected": {
+      const connected =
+        route === "Local network"
+          ? "Connected on the local network"
+          : route === "This device"
+            ? "Connected on this device"
+            : route === "Direct link"
+              ? "Connected directly"
+              : route
+                ? `Connected via ${route}`
+                : "Connected";
       return connection.identityWarning === undefined
-        ? { text: "Connected", tone: "muted" }
-        : { text: `Connected: ${connection.identityWarning}`, tone: "error" };
+        ? { text: connected, tone: connection.encryption === "none-chosen" ? "error" : "muted" }
+        : { text: `${connected}: ${connection.identityWarning}`, tone: "error" };
+    }
     case "connecting":
-      return { text: "Connecting", tone: "muted" };
     case "reconnecting":
       return {
-        text: connection.error ? `Reconnecting: ${connection.error}` : "Reconnecting",
-        tone: "error",
+        text: connection.phase === "connecting" ? "Connecting…" : "Reconnecting…",
+        tone: "muted",
       };
-    // Not a failure: the machine is fine, this build just cannot talk to it.
-    case "unsupported":
-      return { text: "Client not supported", tone: "muted" };
     case "error":
       return {
         text: connection.error ? `Connection failed: ${connection.error}` : "Connection failed",
         tone: "error",
       };
     case "offline":
-      return { text: "Offline", tone: "muted" };
+      return { text: "This device appears offline", tone: "muted" };
     case "available":
       return { text: "Not connected", tone: "muted" };
   }

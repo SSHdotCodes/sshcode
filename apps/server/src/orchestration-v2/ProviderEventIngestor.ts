@@ -1111,7 +1111,7 @@ export const layer: Layer.Layer<
       const update = events[0];
       const placement =
         input.event.type === "steer.updated" &&
-        input.event.status === "completed" &&
+        input.event.status !== "cancelled" &&
         input.event.atPromptStart &&
         update?.type === "turn-item.updated" &&
         update.payload.type === "user_message"

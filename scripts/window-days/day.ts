@@ -542,14 +542,13 @@ async function play(sandbox: Sandbox, day: Day) {
           // change scrollTop when it measures earlier messages.
           const position = () =>
             scroller.evaluate((el) => {
-              const row = [...el.querySelectorAll<HTMLElement>("[data-message-id]")].find(
-                (node) => {
-                  const y = node.getBoundingClientRect().top;
-                  return (
-                    y >= el.getBoundingClientRect().top && y < el.getBoundingClientRect().bottom
-                  );
-                },
-              );
+              const top = (node: Element) => node.getBoundingClientRect().top;
+              // The list reuses its rows, so their order in the page is not the order on screen.
+              const row = [...el.querySelectorAll<HTMLElement>("[data-message-id]")]
+                .filter(
+                  (node) => top(node) >= top(el) && top(node) < el.getBoundingClientRect().bottom,
+                )
+                .toSorted((a, b) => top(a) - top(b))[0];
               return {
                 id: row?.dataset.messageId,
                 y: row?.getBoundingClientRect().top,
@@ -747,7 +746,13 @@ async function play(sandbox: Sandbox, day: Day) {
           await editor(page).evaluate((el, text) => {
             const data = new DataTransfer();
             data.setData("text/plain", text);
-            el.dispatchEvent(
+            // The row takes letters and pastes until the composer gets focus.
+            // Its editor can already be visible with the caret still being placed.
+            const target = document.activeElement;
+            if (!target || !(el.contains(target) || target.closest("[data-sidebar-thread-row]"))) {
+              throw new Error("Expected focus on the opening chat or its editor");
+            }
+            target.dispatchEvent(
               new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }),
             );
           }, pasted);

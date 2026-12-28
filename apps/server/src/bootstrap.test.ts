@@ -15,6 +15,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import {
   BootstrapEnvelopeDecodeError,
+  BootstrapEnvelopeReadError,
   BootstrapFdStatError,
   BootstrapInputStreamOpenError,
   readBootstrapEnvelope,
@@ -156,6 +157,18 @@ it.layer(NodeServices.layer)("readBootstrapEnvelope", (it) => {
         openSyncInterceptor.failPath = null;
         openSyncInterceptor.errorCode = "ENXIO";
       }
+    }),
+  );
+
+  it.effect.skipIf(windowsHost)("reports a read failure after opening the bootstrap input", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      // A directory opens successfully but the first read fails.
+      const fd = yield* openBootstrapInputFd(yield* fs.makeTempDirectoryScoped());
+      const error = yield* readBootstrapEnvelope(TestEnvelopeSchema, fd).pipe(Effect.flip);
+      assert.instanceOf(error, BootstrapEnvelopeReadError);
+      assert.equal(error.fd, fd);
+      assert.equal((error.cause as NodeJS.ErrnoException).code, "EISDIR");
     }),
   );
 

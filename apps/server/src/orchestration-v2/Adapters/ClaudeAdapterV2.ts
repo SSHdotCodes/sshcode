@@ -164,7 +164,10 @@ import {
 } from "../../provider/Drivers/ClaudeExecutable.ts";
 import { planClaudeSkillDispatch } from "../../provider/Drivers/ClaudeSkillDispatch.ts";
 import { withoutDeleteCharacters } from "../../utils/deleteCharacters.ts";
-import { discoverClaudeSkills } from "../../provider/Drivers/ClaudeSkills.ts";
+import {
+  discoverClaudeSkills,
+  skillOverrideSettingsPaths,
+} from "../../provider/Drivers/ClaudeSkills.ts";
 import {
   compileClaudeModelSelection,
   type CompiledClaudeModelSelection,
@@ -11073,6 +11076,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             context.nativeMessageCursor = message.uuid;
             if (message.error === undefined) context.hasRootAssistantMessage = true;
             context.latestAssistantError = message.error;
+          } else if (
+            context.nativeMessageCursor === null &&
+            input.replayed !== true &&
+            message.type === "user" &&
+            message.parent_tool_use_id === null &&
+            message.uuid !== undefined &&
+            isClaudeLocalCommandEcho(message) &&
+            field(field(message, "local_command_run"), "command") === "compact"
+          ) {
+            // A manual /compact can end without an assistant reply. Its output follows
+            // the summary in Claude's transcript, so a rewind keeps the compaction.
+            context.nativeMessageCursor = message.uuid;
           }
 
           if (message.type === "system" && message.subtype === "status") {
@@ -11415,8 +11430,23 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   nativeItemId: tailedCall.itemKey,
                 });
                 const stop = yield* Deferred.make<void>();
+                const env = liveQuery.options.env ?? adapterOptions.environment;
+                const configDir =
+                  claudeHistoryConfigDir(env, taskOutputCwd) ??
+                  path.join(yield* HostProcess.HomeDirectory, ".claude");
                 const fiber = yield* tailClaudeTaskOutput({
                   roots: taskOutputRoots,
+                  settings: {
+                    // Claude ignores project settings when picking its temp directory.
+                    files: skillOverrideSettingsPaths(
+                      path,
+                      configDir,
+                      undefined,
+                      yield* HostProcess.Platform,
+                      env,
+                    ),
+                    launch: liveQuery.options.extraArgs?.["settings"],
+                  },
                   cwd: taskOutputCwd ?? undefined,
                   sessionId: message.session_id,
                   taskId: message.task_id,

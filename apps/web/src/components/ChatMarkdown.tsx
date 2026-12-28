@@ -198,6 +198,12 @@ import {
   createIncrementalHighlightedDocument,
   highlightCodeToHast,
 } from "../lib/incrementalHighlighting";
+import {
+  highlightSettledCode,
+  LongCodeBlock,
+  canSplitCodeBlock,
+  type SettledCode,
+} from "./chat/LongCodeBlock";
 import { HighlightedCodeLines } from "./chat/HighlightedCodeLines";
 import { RenderErrorBoundary } from "./RenderErrorBoundary";
 import { MermaidDiagram } from "./chat/MermaidDiagram";
@@ -205,6 +211,7 @@ import { useResolvedTheme } from "../hooks/useTheme";
 import { getClientSettings, useClientSettings } from "../hooks/useSettings";
 import {
   chatMarkdownClipboardPayload,
+  registerCodeForCopy,
   serializeTableElementToCsv,
   serializeTableElementToHtml,
   serializeTableElementToMarkdown,
@@ -483,7 +490,7 @@ function reportMarkdownCopyFailure(context: MarkdownActionFailureContext, cause:
   );
 }
 
-const highlightedCodeCache = new LRUCache<string>(
+const highlightedCodeCache = new LRUCache<SettledCode>(
   MAX_HIGHLIGHT_CACHE_ENTRIES,
   MAX_HIGHLIGHT_CACHE_MEMORY_BYTES,
 );
@@ -669,7 +676,7 @@ export function createHighlightCacheKey(
 }
 
 /** Approximate UTF-16 bytes for a cache entry, counting its key, which holds the code. */
-function estimateHighlightedSize(html: string, cacheKey: string): number {
+function estimateHighlightedSize(html: SettledCode, cacheKey: string): number {
   return (cacheKey.length + html.length) * 2;
 }
 
@@ -1308,17 +1315,9 @@ function SuspenseShikiCodeBlock({
   const cacheKey = createHighlightCacheKey(code, language, themeName);
   // Once lines are mounted individually, keep that renderer when streaming
   // finishes so switching to cached HTML cannot clear an existing selection.
-  const cachedHighlightedHtml =
-    !isStreaming && !hasStreamed ? highlightedCodeCache.get(cacheKey) : null;
+  const cached = !isStreaming && !hasStreamed ? highlightedCodeCache.get(cacheKey) : null;
 
-  if (cachedHighlightedHtml != null) {
-    return (
-      <div
-        className="chat-markdown-shiki"
-        dangerouslySetInnerHTML={{ __html: cachedHighlightedHtml }}
-      />
-    );
-  }
+  if (cached != null) return <SettledCodeBlock block={cached} />;
 
   return (
     <UncachedShikiCodeBlock
@@ -1329,6 +1328,21 @@ function SuspenseShikiCodeBlock({
       isStreaming={isStreaming}
       preserveLines={isStreaming || hasStreamed}
     />
+  );
+}
+
+function SettledCodeBlock({ block }: { block: SettledCode }) {
+  return typeof block === "string" ? (
+    <div className="chat-markdown-shiki" dangerouslySetInnerHTML={{ __html: block }} />
+  ) : (
+    <div
+      className="chat-markdown-shiki"
+      ref={(element) => {
+        if (element) registerCodeForCopy(element, block.sections);
+      }}
+    >
+      <LongCodeBlock block={block} />
+    </div>
   );
 }
 
@@ -1361,7 +1375,7 @@ function UncachedShikiCodeBlock({
       if (incrementalHighlight) return incrementalHighlight(code);
       // Statements, not a conditional expression: the React Compiler cannot compile one in a `try`.
       if (preserveLines) return highlightCodeToHast(highlighter, code, language, themeName);
-      return highlighter.codeToHtml(code, { lang: language, theme: themeName });
+      return highlightSettledCode(highlighter, code, language, themeName);
     } catch (error) {
       // Log highlighting failures for debugging while falling back to plain text
       console.warn(
@@ -1371,25 +1385,26 @@ function UncachedShikiCodeBlock({
       // If highlighting fails for this language, render as plain text
       return preserveLines
         ? highlightCodeToHast(highlighter, code, "text", themeName)
-        : highlighter.codeToHtml(code, { lang: "text", theme: themeName });
+        : highlightSettledCode(highlighter, code, "text", themeName);
     }
   }, [code, highlighter, incrementalHighlight, language, preserveLines, themeName]);
 
   useEffect(() => {
     if (!isStreaming) {
       incrementalHighlight?.dispose();
-      const highlightedHtml = typeof highlighted === "string" ? highlighted : toHtml(highlighted);
-      highlightedCodeCache.set(
-        cacheKey,
-        highlightedHtml,
-        estimateHighlightedSize(highlightedHtml, cacheKey),
-      );
+      if (preserveLines && canSplitCodeBlock(code, highlighter)) return;
+      const block =
+        typeof highlighted !== "string" && "type" in highlighted
+          ? toHtml(highlighted)
+          : highlighted;
+      highlightedCodeCache.set(cacheKey, block, estimateHighlightedSize(block, cacheKey));
     }
-  }, [cacheKey, highlighted, incrementalHighlight, isStreaming]);
+  }, [cacheKey, code, highlighted, highlighter, incrementalHighlight, isStreaming, preserveLines]);
 
-  return typeof highlighted === "string" ? (
-    <div className="chat-markdown-shiki" dangerouslySetInnerHTML={{ __html: highlighted }} />
-  ) : (
+  if (typeof highlighted === "string" || "sections" in highlighted) {
+    return <SettledCodeBlock block={highlighted} />;
+  }
+  return (
     <div className="chat-markdown-shiki">
       <HighlightedCodeLines root={highlighted} />
     </div>

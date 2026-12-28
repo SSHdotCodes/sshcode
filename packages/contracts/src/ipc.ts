@@ -599,6 +599,8 @@ export const ClipboardFileSchema = Schema.Struct({
 export interface DesktopCopyFileBridge {
   /** Prepare a temporary copy for a native drag, leaving the clipboard alone. */
   prepareDrag?: (name: string, bytes: Uint8Array) => Promise<string>;
+  /** Redeem this Mac's save ticket for a one-use drag. A link with a different name needs a copy. */
+  prepareOriginalDrag?: (ticket: string) => Promise<{ token: string; path: string } | null>;
   /** False when the path is no plain file on this Mac. */
   original: (path: string) => Promise<boolean>;
   start: () => Promise<string>;
@@ -1104,7 +1106,11 @@ export const DesktopPreviewCreateTabInputSchema = Schema.Struct({
   zoomFactor: Schema.optional(Schema.Number.check(Schema.isGreaterThan(0))),
   colorScheme: Schema.optional(DesktopPreviewColorSchemeSchema),
   serverTab: Schema.optional(
-    Schema.Struct({ threadId: TrimmedNonEmptyString, tabId: TrimmedNonEmptyString }),
+    Schema.Struct({
+      threadId: TrimmedNonEmptyString,
+      tabId: TrimmedNonEmptyString,
+      awaitingNavigation: Schema.optionalKey(Schema.Literal(true)),
+    }),
   ),
 });
 
@@ -1112,7 +1118,7 @@ export interface DesktopPreviewTabDefaults {
   readonly zoomFactor?: number | undefined;
   readonly colorScheme?: DesktopPreviewColorScheme | undefined;
   /** A tab of the desktop's own server: the server drives it through the desktop browser channel. */
-  readonly serverTab?: { readonly threadId: string; readonly tabId: string } | undefined;
+  readonly serverTab?: (typeof DesktopPreviewCreateTabInputSchema.Type)["serverTab"];
 }
 
 export const DesktopPreviewRegisterWebviewInputSchema = Schema.Struct({
@@ -1266,6 +1272,7 @@ export interface DesktopBridge {
   getAppBranding: () => DesktopAppBranding | null;
   /** Absolute path of a dropped or picked file; absent on desktop builds predating it. */
   getPathForFile?: (file: File) => string;
+  getFileExecuteBits?: (file: File) => Promise<number>;
   /** The desktop client's OS platform, read from Electron's preload process. */
   getClientPlatform?: () => string;
   setNotificationBadge?: (badge: { count: number; image: string | null }) => Promise<void>;

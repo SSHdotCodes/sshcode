@@ -8,6 +8,22 @@
  */
 class PendingDraftWork {
   private readonly counts = new Map<string, number>();
+  private readonly waiting = new Map<string, Set<() => void>>();
+  private readonly scheduled = new Set<string>();
+
+  /** Run once after the last transfer. A newer message or a closed edit cancels the wait. */
+  whenIdle(draftKey: string, follow: () => void) {
+    if (!this.has(draftKey)) return follow();
+    const waiting = this.waiting.get(draftKey) ?? new Set<() => void>();
+    waiting.add(follow);
+    this.waiting.set(draftKey, waiting);
+    return () => {
+      waiting.delete(follow);
+      // A later wait has a set of its own.
+      if (waiting.size === 0 && this.waiting.get(draftKey) === waiting)
+        this.waiting.delete(draftKey);
+    };
+  }
 
   begin(draftKey: string): void {
     this.counts.set(draftKey, (this.counts.get(draftKey) ?? 0) + 1);
@@ -15,8 +31,22 @@ class PendingDraftWork {
 
   end(draftKey: string): void {
     const remaining = (this.counts.get(draftKey) ?? 0) - 1;
-    if (remaining > 0) this.counts.set(draftKey, remaining);
-    else this.counts.delete(draftKey);
+    if (remaining > 0) {
+      this.counts.set(draftKey, remaining);
+      return;
+    }
+    this.counts.delete(draftKey);
+    if (!this.waiting.has(draftKey) || this.scheduled.has(draftKey)) return;
+    this.scheduled.add(draftKey);
+    // Let the caller finish writing the prepared attachment to the draft store in the same turn.
+    queueMicrotask(() => {
+      this.scheduled.delete(draftKey);
+      if (this.has(draftKey)) return;
+      const waiting = this.waiting.get(draftKey);
+      if (!waiting) return;
+      this.waiting.delete(draftKey);
+      for (const follow of waiting) follow();
+    });
   }
 
   has(draftKey: string): boolean {

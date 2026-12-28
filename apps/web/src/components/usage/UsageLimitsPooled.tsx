@@ -1162,10 +1162,11 @@ function NoLimits({
     ({ serverConfig, connection }) =>
       serverConfig === null || (connection !== undefined && connection.phase !== "connected"),
   );
+  // Right after a start the catalog of the last visit is there before the connection.
   const loading = unheard.some(
     ({ serverConfig, connection }) =>
-      serverConfig === null &&
-      (connection?.phase === "connecting" || connection?.phase === "connected"),
+      connection?.phase === "connecting" ||
+      (serverConfig === null && connection?.phase === "connected"),
   );
   const noneHeard = unheard.length > 0 && unheard.length === presentations.size;
   return (

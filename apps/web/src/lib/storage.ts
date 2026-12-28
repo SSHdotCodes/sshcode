@@ -204,10 +204,11 @@ function recordStorage<S extends object>(
   };
 }
 
-export function localRecords<S extends object>(keep?: (state: S) => S) {
+export function localRecords<S extends object>(keep?: (state: S) => S, mergeRecord?: MergeRecord) {
   return recordStorage(
     resolveStorage(typeof localStorage === "undefined" ? undefined : localStorage),
     keep,
+    mergeRecord,
   );
 }
 
@@ -221,13 +222,14 @@ export function localRecords<S extends object>(keep?: (state: S) => S) {
 export function persistUnsentText<T extends object, Saved extends keyof T>(
   name: string,
   keep: (state: Pick<T, Saved>) => Pick<T, Saved>,
+  mergeRecord?: MergeRecord,
 ): {
   readonly name: string;
   readonly storage: PersistStorage<Pick<T, Saved>>;
   readonly merge: (saved: unknown, current: T) => T;
 } {
   type S = Pick<T, Saved>;
-  const records = localRecords(keep);
+  const records = localRecords(keep, mergeRecord);
   let beforeRead: SavedRecords = {};
   let version: number | undefined;
   const waiting = new Debouncer(
@@ -270,6 +272,13 @@ export function persistUnsentText<T extends object, Saved extends keyof T>(
         const records = { ...mine[field] };
         for (const key of new Set([...Object.keys(records), ...Object.keys(after)])) {
           if (!sameRecord(records[key], before[key])) {
+            // A storage notice can beat this window's pending save. Resolve the same
+            // conflict here as on write, before the new snapshot becomes our baseline.
+            if (mergeRecord && !sameRecord(after[key], before[key])) {
+              const changed = mergeRecord(records[key], after[key], before[key]);
+              if (changed === undefined) delete records[key];
+              else records[key] = changed;
+            }
             unsaved ||= !sameRecord(records[key], after[key]);
           } else if (!(key in after)) delete records[key];
           else if (!sameRecord(records[key], after[key])) records[key] = after[key];

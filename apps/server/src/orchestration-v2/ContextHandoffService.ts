@@ -24,6 +24,7 @@ import {
   DEFAULT_HANDOFF_TOKEN_CAP,
   MAX_HANDOFF_TOKEN_CAP,
   handoffChangedFiles,
+  type HandoffFile,
   handoffTokenCapConfig,
   handoffCoverage,
   handoffMessage,
@@ -35,7 +36,7 @@ import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/s
 
 import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
-import { forkRunOrdinals, type ProjectionStoreV2 } from "./ProjectionStore.ts";
+import { forkRunOrdinals, type ProjectionStoreV2, type HandoffRow } from "./ProjectionStore.ts";
 import { cancelledTurnItemWork } from "./RestartBackgroundNote.ts";
 
 /** Whether a restart cut the turn. What the user withdrew before it began is cancelled as well. */
@@ -145,6 +146,39 @@ export const readHandoffHistory = Effect.fnUntraced(function* (
   return segments.toReversed().flat();
 });
 
+type ProviderHistory =
+  | ReadonlyArray<HandoffItem>
+  | {
+      readonly threadId: ThreadId;
+      readonly runIds: ReadonlyArray<RunId | null>;
+      readonly read: NonNullable<ProjectionStoreV2["Service"]["withHandoffItems"]>;
+    };
+
+/** A single conversation can be selected in its database order. Forks and
+ * merges first need the original interleaving, including inherited messages. */
+export const readProviderSwitchHistory = Effect.fnUntraced(function* (
+  store: ProjectionStoreV2["Service"],
+  threadId: ThreadId,
+  runIds: ReadonlyArray<RunId | null>,
+  includeInherited: boolean,
+  prefix: ReadonlyArray<OrchestrationV2TurnItem>,
+) {
+  // A delta can cover just one run in years of history. Keep its run-indexed read.
+  if (includeInherited && store.withHandoffItems && prefix.length === 0) {
+    const { thread, contextHandoffs } = yield* store.getThreadRecords(
+      threadId,
+      ["contextHandoffs"],
+      { mergedIntoRunIds: runIds },
+    );
+    if (thread.forkedFrom?.type !== "run" && contextHandoffs.length === 0)
+      return { threadId, runIds, read: store.withHandoffItems };
+  }
+  return [
+    ...prefix,
+    ...(yield* readHandoffHistory(store.getThreadRecords, threadId, runIds, includeInherited)),
+  ];
+});
+
 export class ContextHandoffPrepareError extends Schema.TaggedError<ContextHandoffPrepareError>()(
   "ContextHandoffPrepareError",
   {
@@ -205,7 +239,7 @@ export interface ContextHandoffServiceV2Shape {
       OrchestrationV2ContextHandoff["strategy"],
       "delta_since_target_last_seen" | "full_thread_summary"
     >;
-    readonly items: ReadonlyArray<HandoffItem>;
+    readonly items: ProviderHistory;
     readonly createdAt: DateTime.Utc;
   }) => Effect.Effect<OrchestrationV2ContextHandoff, ContextHandoffServiceV2Error>;
 }
@@ -237,15 +271,91 @@ export function withAttachmentPaths(
   };
 }
 
+function handoffMessageReader(attachmentsDir: string, runs?: ReadonlyArray<OrchestrationV2Run>) {
+  // Rewinding the source after a fork did not undo those turns in the fork.
+  const runStatuses = new Map(
+    runs?.filter((run) => run.status !== "rolled_back").map((run) => [run.id, run.status]),
+  );
+  const messageFor = (item: OrchestrationV2TurnItem | HandoffFile) => {
+    const message = handoffMessage(
+      item.type === "user_message" ? withAttachmentPaths(item, attachmentsDir) : item,
+    );
+    return message === null || item.runId === null || !runs
+      ? message
+      : { ...message, runStatus: runStatuses.get(item.runId) };
+  };
+  return { messageFor, runStatuses };
+}
+
+function indexedHistory(
+  threadId: ThreadId,
+  rows: readonly HandoffRow[],
+  load: (row: HandoffRow) => OrchestrationV2TurnItem,
+  attachmentsDir: string,
+  runs?: readonly OrchestrationV2Run[],
+) {
+  const { messageFor, runStatuses } = handoffMessageReader(attachmentsDir, runs);
+  const messages: OrchestrationV2HistoricalMessage[] = [];
+  const deferred: (HandoffRow | undefined)[] = [];
+  const workspaceItems: (OrchestrationV2TurnItem | HandoffFile)[] = [];
+  for (const row of rows) {
+    if (row.fileName !== null) {
+      const file: HandoffFile = {
+        type: "file_change",
+        fileName: row.fileName,
+        id: row.id,
+        threadId,
+        runId: row.runId,
+        providerThreadId: row.providerThreadId,
+        status: row.status,
+      };
+      workspaceItems.push(file);
+      messages.push(messageFor(file)!);
+    } else if (row.payload !== null) {
+      // Whether a withdrawn reply or a notice counts depends on the body.
+      const item = load(row);
+      workspaceItems.push(item);
+      const message = messageFor(item);
+      if (message) messages.push(message);
+    } else {
+      // Priority and source lines only need these fields, even for a linked message.
+      deferred[messages.length] = row;
+      messages.push({
+        threadId,
+        runId: row.runId,
+        itemId: row.id,
+        status: row.status,
+        runStatus: row.runId === null ? undefined : runStatuses.get(row.runId),
+        kind: row.type,
+        ...(row.automated === 1 && { automatedPrompt: true as const }),
+        role: row.type === "user_message" ? "user" : "assistant",
+        providerThreadId: row.providerThreadId,
+        text: "",
+      });
+    }
+  }
+  return {
+    messages,
+    workspace: workspaceOf(workspaceItems),
+    materialize(index: number) {
+      const row = deferred[index];
+      if (row) {
+        const message = messageFor(load(row));
+        if (!message) throw new Error("A handoff candidate has no message");
+        messages[index] = message;
+        deferred[index] = undefined;
+      }
+      return messages[index]!;
+    },
+  };
+}
+
 function handoffMessages(
   items: ReadonlyArray<HandoffItem>,
   attachmentsDir: string,
   runs?: ReadonlyArray<OrchestrationV2Run>,
 ) {
-  // Rewinding the source after a fork did not undo those turns in the fork.
-  const runStatuses = new Map(
-    runs?.filter((run) => run.status !== "rolled_back").map((run) => [run.id, run.status]),
-  );
+  const { messageFor } = handoffMessageReader(attachmentsDir, runs);
   const messages: OrchestrationV2HistoricalMessage[] = [];
   const merged = new Set<string>();
   for (const item of items) {
@@ -258,13 +368,8 @@ function handoffMessages(
       }
       continue;
     }
-    const message = handoffMessage(withAttachmentPaths(item, attachmentsDir));
-    if (message !== null)
-      messages.push(
-        item.runId === null || !runs
-          ? message
-          : { ...message, runStatus: runStatuses.get(item.runId) },
-      );
+    const message = messageFor(item);
+    if (message) messages.push(message);
   }
   return messages;
 }
@@ -427,7 +532,7 @@ function providerMessageWithContextHandoffs(input: {
 const MAX_PENDING_WORK = 20;
 
 /** What the successor should know about the workspace, from the covered items. */
-function workspaceOf(items: ReadonlyArray<OrchestrationV2TurnItem>) {
+function workspaceOf(items: ReadonlyArray<OrchestrationV2TurnItem | HandoffFile>) {
   const changedFiles = handoffChangedFiles(items);
   // Settled runs leave background work running: subagents, monitors, background shells.
   const pendingWork = items
@@ -439,7 +544,7 @@ function workspaceOf(items: ReadonlyArray<OrchestrationV2TurnItem>) {
           (item.type === "command_execution" && item.monitor === true)),
     )
     .flatMap((item) => {
-      const work = cancelledTurnItemWork(item);
+      const work = item.type === "file_change" ? undefined : cancelledTurnItemWork(item);
       return work === undefined ? [] : [{ kind: work.kind, label: work.label }];
     })
     .slice(-MAX_PENDING_WORK);
@@ -657,35 +762,55 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         OrchestrationV2ContextHandoff["strategy"],
         "delta_since_target_last_seen" | "full_thread_summary"
       >;
-      readonly items: ReadonlyArray<HandoffItem>;
+      readonly items: ProviderHistory;
       readonly createdAt: DateTime.Utc;
     }) {
+      const prepareError = (cause: unknown) =>
+        new ContextHandoffPrepareError({
+          threadId: input.threadId,
+          targetRunId: input.targetRunId,
+          fromProviderThreadIds: input.fromProviderThreadIds,
+          toProviderThreadId: input.toProviderThreadId,
+          cause,
+        });
       const handoffId = yield* idAllocator.allocate
         .contextHandoff({
           threadId: input.threadId,
           fromProviderInstanceId: input.fromProviderInstanceId,
           toProviderInstanceId: input.toProviderInstanceId,
         })
-        .pipe(
-          Effect.mapError(
-            (cause) =>
-              new ContextHandoffPrepareError({
-                threadId: input.threadId,
-                targetRunId: input.targetRunId,
-                fromProviderThreadIds: Array.from(input.fromProviderThreadIds),
-                toProviderThreadId: input.toProviderThreadId,
-                cause,
-              }),
-          ),
-        );
+        .pipe(Effect.mapError(prepareError));
       const coverage = handoffCoverage(input);
-      const messages = handoffMessages(input.items, attachmentsDir, input.runs);
-      const selected = selectHistory({ messages, coverage, budget: tokenCap });
-      // The record agents read back keeps the smallest handoff's size; delivery uses `history`.
-      const summary =
-        tokenCap <= DEFAULT_HANDOFF_TOKEN_CAP
-          ? selected
-          : selectHistory({ messages, coverage, budget: DEFAULT_HANDOFF_TOKEN_CAP });
+      const select = ({
+        messages,
+        workspace,
+        materialize,
+      }: {
+        messages: OrchestrationV2HistoricalMessage[];
+        workspace: ReturnType<typeof workspaceOf>;
+        materialize?: (index: number) => OrchestrationV2HistoricalMessage;
+      }) => {
+        const source = { messages, coverage, materialize };
+        const selected = selectHistory({ ...source, budget: tokenCap });
+        // The record agents read back keeps the smallest handoff's size; delivery uses history.
+        const summary =
+          tokenCap <= DEFAULT_HANDOFF_TOKEN_CAP
+            ? selected
+            : selectHistory({ ...source, budget: DEFAULT_HANDOFF_TOKEN_CAP });
+        return { selected, summary, workspace };
+      };
+      const items = input.items;
+      const { selected, summary, workspace } =
+        "read" in items
+          ? yield* items
+              .read(items.threadId, items.runIds, (rows, load) =>
+                select(indexedHistory(items.threadId, rows, load, attachmentsDir, input.runs)),
+              )
+              .pipe(Effect.mapError(prepareError))
+          : select({
+              messages: handoffMessages(items, attachmentsDir, input.runs),
+              workspace: workspaceOf(items.filter((item) => item.type !== "merged_history")),
+            });
       return {
         id: handoffId,
         transferId: input.transferId,
@@ -703,7 +828,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           coverage,
           omittedItems: selected.omittedItems,
           omittedItemIds: selected.omittedItemIds,
-          ...workspaceOf(input.items.filter((item) => item.type !== "merged_history")),
+          ...workspace,
         },
         createdByProviderInstanceId: null,
         createdAt: input.createdAt,

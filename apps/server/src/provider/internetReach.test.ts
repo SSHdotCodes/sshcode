@@ -5,6 +5,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 
 import { TEST_HOST_CERT, TEST_HOST_KEY, TEST_HOST_NAME } from "../link/fakeLinkHost.test-utils.ts";
@@ -40,6 +41,19 @@ describe("internetReach", () => {
       });
       assert.isFalse(yield* canConnect("agent.example", port, loopback));
     }).pipe(Effect.scoped),
+  );
+
+  // Such an address fails at once, as every address does on a computer without a network.
+  it.live("without a network, answers no at once and the server goes on", () =>
+    Effect.gen(function* () {
+      const unreachable = () => Promise.resolve([{ address: "255.255.255.255", family: 4 }]);
+      const answer = (secure: boolean) =>
+        canConnect("agent.example", 443, unreachable, secure).pipe(
+          Effect.timeoutOption("2 seconds"),
+        );
+      assert.deepStrictEqual(yield* answer(false), Option.some(false));
+      assert.deepStrictEqual(yield* answer(true), Option.some(false));
+    }),
   );
 
   it.effect("gives up on a name lookup that never answers", () =>

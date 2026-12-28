@@ -452,8 +452,10 @@ it.effect(
     }).pipe(Effect.provide(layer)),
 );
 
-it.effect.each(["ready", "error"] as const)("scheduleTask skips a hidden default (%s)", (status) =>
+it.effect.each(["ready", "error", "custom"] as const)("scheduleTask model (%s)", (scenario) =>
   Effect.gen(function* () {
+    const restored = scenario === "custom";
+    const status = restored ? "ready" : scenario;
     const schedules = yield* Schedules.ScheduledTaskService;
     const instanceId = ProviderInstanceId.make("claudeAgent");
     const projectId = ProjectId.make("project-hidden-default");
@@ -466,7 +468,7 @@ it.effect.each(["ready", "error"] as const)("scheduleTask skips a hidden default
       version: null,
       auth: { status: "authenticated" },
       checkedAt: "2026-01-01T00:00:00.000Z",
-      models: ["claude-opus", "claude-sonnet"].map((slug) => ({
+      models: (restored ? ["claude-sonnet"] : ["claude-opus", "claude-sonnet"]).map((slug) => ({
         slug,
         name: slug,
         isCustom: false,
@@ -496,6 +498,15 @@ it.effect.each(["ready", "error"] as const)("scheduleTask skips a hidden default
             Layer.mergeAll(
               ServerSettings.layerTest({
                 defaultModelSelection: { instanceId, model: "claude-opus" },
+                ...(restored && {
+                  providerInstances: {
+                    [instanceId]: {
+                      driver: provider.driver,
+                      enabled: true,
+                      config: { customModels: ["claude-opus"] },
+                    },
+                  },
+                }),
                 providerModelPreferences: {
                   [instanceId]: { hiddenModels: ["claude-opus"], modelOrder: [] },
                 },
@@ -521,7 +532,7 @@ it.effect.each(["ready", "error"] as const)("scheduleTask skips a hidden default
     );
     expect((yield* schedules.list()).tasks[0]?.modelSelection).toEqual(
       status === "ready"
-        ? { instanceId, model: "claude-sonnet" }
+        ? { instanceId, model: restored ? "claude-opus" : "claude-sonnet" }
         : { instanceId: fallback.instanceId, model: "gpt" },
     );
   }).pipe(Effect.provide(layer)),

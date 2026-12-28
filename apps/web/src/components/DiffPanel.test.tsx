@@ -8,7 +8,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 import { useComposerDraftStore } from "../composerDraftStore";
-import { useDiffPanelStore } from "../diffPanelStore";
+import { useDiffPanelStore, selectThreadDiffPanelSelection } from "../diffPanelStore";
 import type { TurnDiffSummary } from "../types";
 
 const environmentId = EnvironmentId.make("environment");
@@ -17,6 +17,7 @@ const threadRef = { environmentId, threadId };
 
 const page = vi.hoisted(() => ({
   turns: [] as unknown[],
+  refs: "ready" as "loading" | "failed" | "ready",
   changes: "",
   status: null as { refName: string; branchChanges: { insertions: number } } | null,
   outside: "",
@@ -66,12 +67,33 @@ vi.mock("../state/review", () => ({
 }));
 vi.mock("../state/vcs", async (original) => {
   const actual = await original<typeof import("../state/vcs")>();
-  return { ...actual, vcsEnvironment: { ...actual.vcsEnvironment, status: () => "status" } };
+  return {
+    ...actual,
+    vcsEnvironment: {
+      ...actual.vcsEnvironment,
+      status: () => "status",
+      listRefs: ({ input }: { input: { query?: string; refKind: string } }) =>
+        input.query === "fix-login" ? input.refKind : "unmatched",
+    },
+  };
 });
 vi.mock("../state/query", () => {
   let preview = { diff: "none" as string, data: {} };
   return {
     useEnvironmentQuery: (query: unknown) => {
+      if (query === "local" || query === "remote" || query === "unmatched") {
+        return {
+          data:
+            page.refs === "ready"
+              ? {
+                  refs:
+                    query === "remote" ? [{ name: "origin/fix-login", remoteName: "origin" }] : [],
+                }
+              : null,
+          error: page.refs === "failed" ? "Could not load branches." : null,
+          isPending: page.refs === "loading",
+        };
+      }
       if (query === "status" && page.status)
         return {
           data: page.status,
@@ -206,6 +228,7 @@ const comments = () =>
 beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   page.turns = [];
+  page.refs = "ready";
   page.changes = "";
   page.status = null;
   page.outside = "";
@@ -494,6 +517,41 @@ it("leaves the diff where it is when its chat is opened again", async () => {
     useDiffPanelStore.getState().selectTurn(threadRef, RunId.make("run-1"), "b.ts"),
   );
   expect(page.scrolledTo).toHaveLength(2);
+});
+
+it("distinguishes a pending or failed branch search from no matches and finds a spaced query", async () => {
+  page.changes = patch("a.ts", "one");
+  page.refs = "loading";
+  useDiffPanelStore.getState().selectBranchBaseRef(threadRef, "main");
+  await show();
+  await act(async () =>
+    container.querySelector<HTMLElement>('[aria-label^="Change comparison target"]')!.click(),
+  );
+  const input = document.querySelector<HTMLInputElement>('input[placeholder="Search branches…"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+      input,
+      "fix login",
+    );
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(document.body.textContent).toContain("Loading branches");
+  page.refs = "failed";
+  await show();
+  expect(document.body.textContent).toContain("Could not load branches.");
+  expect(document.body.textContent).not.toContain("No matching branches.");
+  page.refs = "ready";
+  await show();
+  const match = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(
+    (option) => option.textContent === "origin/fix-login",
+  );
+  await act(async () => match!.click());
+  expect(
+    selectThreadDiffPanelSelection(useDiffPanelStore.getState().byThreadKey, threadRef),
+  ).toEqual({
+    kind: "branch",
+    baseRef: "origin/fix-login",
+  });
 });
 
 it("lets another branch be picked after the chosen one was deleted", async () => {

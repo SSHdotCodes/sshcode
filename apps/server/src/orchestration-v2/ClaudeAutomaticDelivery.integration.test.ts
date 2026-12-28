@@ -384,10 +384,7 @@ it.effect.each(["child completion", "scheduled message", "user steering"] as con
           yield* worker.drain();
           const afterDelivery = yield* orchestrator.getThreadProjection(threadId);
           const card = afterDelivery.turnItems.find((item) => item.id === secretCardId);
-          assert.equal(
-            card?.type === "secret_request" && card.secretStatus,
-            delivery === "user steering" ? "cancelled" : "pending",
-          );
+          assert.equal(card?.type === "secret_request" && card.secretStatus, "pending");
           // A user steer and a child's completion join the running turn with Claude
           // Code's "next" priority, landing at the next tool boundary instead of
           // aborting the batch. A scheduled message still waits for its own run.

@@ -378,7 +378,20 @@ function mapContentMatchRanges(
   byteRanges: ReadonlyArray<readonly [number, number]>,
 ): Array<{ readonly start: number; readonly end: number }> {
   const lineBytes = Buffer.from(line);
-  const toStringIndex = (byteOffset: number) => lineBytes.subarray(0, byteOffset).toString().length;
+  // Grep normally reports ranges in order. Decode only the gap since the
+  // previous boundary, and never carry a partial UTF-8 character forward.
+  let byte = 0;
+  let index = 0;
+  const toStringIndex = (byteOffset: number) => {
+    const end = Math.max(0, Math.min(lineBytes.length, byteOffset));
+    if (lineBytes.length === line.length) return end;
+    if (end < byte || (end < lineBytes.length && (lineBytes[end]! & 0xc0) === 0x80)) {
+      return lineBytes.toString("utf8", 0, end).length;
+    }
+    index += lineBytes.toString("utf8", byte, end).length;
+    byte = end;
+    return index;
+  };
   return byteRanges.map(([startByte, endByte]) => ({
     start: toStringIndex(startByte),
     end: toStringIndex(endByte),

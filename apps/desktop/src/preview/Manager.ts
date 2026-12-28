@@ -32,6 +32,7 @@ import { normalizePreviewUrl } from "@t3tools/shared/preview";
 import {
   BrowserWindow,
   ClipboardItem,
+  Menu,
   app,
   type Session,
   clipboard,
@@ -66,12 +67,15 @@ import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
 import {
   MENU_ACTION_CHANNEL,
+  PREVIEW_SHORTCUT_CHANNEL,
   PAGE_UNSEEN_CHANNEL,
   PREVIEW_PICTURE_IN_PICTURE_FRAME_CHANNEL,
 } from "../ipc/channels.ts";
 import * as DesktopBrowserHost from "./DesktopBrowserHost.ts";
 import * as PreviewPasskeys from "./Passkeys.ts";
 import * as BrowserSession from "./BrowserSession.ts";
+import { guestShortcut, pageShortcutFallback } from "./GuestShortcuts.ts";
+import { isInjectedGuestKey } from "./GuestInput.ts";
 import {
   ANNOTATION_CAPTURED_CHANNEL,
   ANNOTATION_SEND_ENABLED_CHANNEL,
@@ -79,6 +83,8 @@ import {
   CANCEL_PICK_CHANNEL,
   ELEMENT_PICKED_CHANNEL,
   HUMAN_INPUT_CHANNEL,
+  SHORTCUT_RESULT_CHANNEL,
+  isPageShortcut,
   MOUSE_NAVIGATE_CHANNEL,
   RECORDING_CURSOR_CHANNEL,
   RECORDING_INPUT_CHANNEL,
@@ -118,7 +124,7 @@ export interface PreviewTabState {
   controller: "human" | "agent" | "none";
   favicon?: DesktopPreviewFavicon;
   /** Set for a tab of the desktop's own server, which drives it over the browser channel. */
-  serverTab?: { readonly threadId: string; readonly tabId: string };
+  serverTab?: DesktopBrowserHost.DesktopBrowserTabKey;
   /** The server needs frames even when this tab is hidden. */
   capturing?: boolean;
   updatedAt: string;
@@ -576,16 +582,16 @@ export const isPreviewEditingShortcut = (
   );
 };
 
-/** Hide Others, and Cmd with one of `keys`: H hides, M minimizes and W closes any Mac window. */
-const isMacWindowShortcut = (
-  input: Electron.Input,
-  platform: NodeJS.Platform,
-  keys: string,
-): boolean => {
-  if (platform !== "darwin" || !input.meta || input.control || input.shift) return false;
-  // Option changes the key's character, so Hide Others goes by the key itself.
-  if (input.alt) return input.code === "KeyH";
-  return input.key.length === 1 && keys.includes(input.key.toLowerCase());
+/** Cocoa actions that a browser page must not be able to cancel. */
+const macWindowAction = (input: Electron.Input) => {
+  if (!input.meta || input.shift || input.isComposing) return null;
+  const key = fixedShortcutKey(input);
+  if (input.control) return !input.alt && key === "f" ? "toggleFullScreen:" : null;
+  // Option changes the character on the H key.
+  if (input.alt) return input.code === "KeyH" ? "hideOtherApplications:" : null;
+  if (key === "h") return "hide:";
+  if (key === "m") return "performMiniaturize:";
+  return null;
 };
 
 const isPreviewInputSignal = (value: unknown): value is PreviewInputSignal => {
@@ -625,7 +631,8 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
   const runFork = Effect.runForkWith(context);
   const resolvedArtifactDirectory = path.resolve(artifactDirectory);
 
-  let forwardedShortcuts: ReadonlyArray<PreviewForwardedShortcut> = [];
+  // Until the host installs its bindings the page still handles reload directly.
+  let forwardedShortcuts: ReadonlyArray<PreviewForwardedShortcut> | undefined;
   const annotationThemeRef = yield* Ref.make(DEFAULT_ANNOTATION_THEME);
   const annotationSendEnabled = new Map<string, boolean>();
   const mainWindowRef = yield* Ref.make<Option.Option<BrowserWindow>>(Option.none());
@@ -1475,7 +1482,10 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       if (Option.isSome(next)) yield* emitIfCurrent(tabId, next.value);
     });
     const sync = () => runFork(syncState(true));
-    const syncNavigation = () => runFork(syncState(false, true));
+    const syncNavigation = () => {
+      fallback?.reset();
+      return runFork(syncState(false, true));
+    };
     const syncInPageNavigation = () => runFork(syncState(false));
     const restoreRecordingCursor = () =>
       runFork(
@@ -1665,16 +1675,32 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     };
     const syncMenuShortcuts = (
       contents: Electron.WebContents,
+      event: Electron.Event,
       input: Electron.Input,
-      windowKeys: string,
-    ): void => {
-      if (input.type !== "keyDown") return;
-      // Native editing and window roles must remain available after the page handles the key.
-      // Background automation must not edit whichever other renderer has focus.
-      const native =
-        isPreviewEditingShortcut(input, hostPlatform) ||
-        isMacWindowShortcut(input, hostPlatform, windowKeys);
-      contents.setIgnoreMenuShortcuts(!native || webContents.getFocusedWebContents() !== contents);
+      popup: boolean,
+    ): boolean => {
+      if (input.type !== "keyDown") return false;
+      if (isInjectedGuestKey(contents) || webContents.getFocusedWebContents() !== contents) {
+        contents.setIgnoreMenuShortcuts(true);
+        return true;
+      }
+      const action = hostPlatform === "darwin" ? macWindowAction(input) : null;
+      // Cmd+W closes a popup. In a tab it must not close the containing window.
+      const closePopup =
+        popup &&
+        hostPlatform === "darwin" &&
+        input.meta &&
+        !input.control &&
+        !input.alt &&
+        !input.shift &&
+        fixedShortcutKey(input) === "w";
+      contents.setIgnoreMenuShortcuts(
+        !action && !closePopup && !isPreviewEditingShortcut(input, hostPlatform),
+      );
+      if (!action) return false;
+      event.preventDefault();
+      if (!input.isAutoRepeat) Menu.sendActionToFirstResponder(action);
+      return true;
     };
     // A popup opens with Electron's default handler, so the page inside it could
     // otherwise spawn native windows without limit. Nothing in an OAuth flow
@@ -1684,54 +1710,84 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
       window.webContents.on("will-navigate", keepNavigationOnWeb);
       window.webContents.on("will-redirect", keepNavigationOnWeb);
-      window.webContents.on("before-input-event", (_event, input) => {
-        // A popup is a window of its own, so Cmd+W closes it. In a tab that would close the app's.
-        syncMenuShortcuts(window.webContents, input, "hmw");
+      window.webContents.on("before-input-event", (event, input) => {
+        syncMenuShortcuts(window.webContents, event, input, true);
       });
     };
+    const focused = () => webContents.getFocusedWebContents() === wc;
+    const fallback = hostPlatform === "darwin" ? pageShortcutFallback(wc, tabId, focused) : null;
+    const refreshGuest = (event: Electron.Event) => {
+      event.preventDefault();
+      runFork(
+        attempt({ operation: "shortcut.refresh", tabId, webContentsId: wc.id }, () =>
+          wc.reload(),
+        ).pipe(Effect.ignore),
+      );
+    };
     const beforeInput = (event: Electron.Event, input: Electron.Input): void => {
-      syncMenuShortcuts(wc, input, "hm");
+      if (syncMenuShortcuts(wc, event, input, false)) {
+        // Direct input cannot use the app menu. Reload only the agent's own background tab.
+        if (
+          isInjectedGuestKey(wc) &&
+          !focused() &&
+          !input.isComposing &&
+          isPreviewRefreshShortcut(input)
+        )
+          refreshGuest(event);
+        return;
+      }
+      if (input.type !== "keyDown" || input.isComposing) return;
       const host = wc.hostWebContents;
+      if (!host || host.isDestroyed()) return;
+      const key = guestShortcut(input);
+      if (fallback && forwardedShortcuts) {
+        if (input.meta && !input.control && !input.shift && !input.alt && input.key === ",") {
+          event.preventDefault();
+          if (!input.isAutoRepeat) host.send(MENU_ACTION_CHANNEL, "open-settings");
+          return;
+        }
+        if (
+          !isPageShortcut(key) ||
+          isPreviewEditingShortcut(input, hostPlatform) ||
+          (input.meta &&
+            !input.control &&
+            !input.alt &&
+            !input.shift &&
+            fixedShortcutKey(input) === "q") ||
+          (input.meta && input.shift && fixedShortcutKey(input) === "v")
+        )
+          return;
+      }
       const forwarded =
-        input.type === "keyDown" &&
-        !input.isComposing &&
-        host &&
-        !host.isDestroyed() &&
-        webContents.getFocusedWebContents() === wc &&
         !(
           hostPlatform !== "darwin" &&
           input.control &&
           input.alt &&
           /^(?:[^a-zA-Z0-9]|Dead)$/u.test(input.key)
         ) &&
-        forwardedShortcuts.find(({ shortcut }) =>
+        forwardedShortcuts?.find(({ shortcut }) =>
           matchesKeybindingShortcut(
-            {
-              key: input.key,
-              code: input.code,
-              metaKey: input.meta,
-              ctrlKey: input.control,
-              shiftKey: input.shift,
-              altKey: input.alt,
-            },
+            key,
             shortcut,
             hostPlatform === "darwin" ? "MacIntel" : hostPlatform,
           ),
         );
-      if (forwarded && host) {
+      // Only the top page answers. From a frame inside it nobody would hand the key back.
+      if (forwarded && !(forwarded.pageFirst && wc.focusedFrame === wc.mainFrame)) {
         event.preventDefault();
-        if (!input.isAutoRepeat) host.send(MENU_ACTION_CHANNEL, forwarded.command);
+        if (input.isAutoRepeat) return;
+        if (forwarded.command.startsWith("chat.") || forwarded.command.startsWith("thread.")) {
+          host.send(PREVIEW_SHORTCUT_CHANNEL, tabId, key);
+        } else {
+          host.send(MENU_ACTION_CHANNEL, forwarded.command);
+        }
         return;
       }
-      if (isPreviewRefreshShortcut(input)) {
-        event.preventDefault();
-        runFork(
-          attempt({ operation: "shortcut.refresh", tabId, webContentsId: wc.id }, () =>
-            wc.reload(),
-          ).pipe(Effect.ignore),
-        );
+      if (fallback && forwardedShortcuts) {
+        if (!input.isAutoRepeat) fallback.offer(key);
         return;
       }
+      if (isPreviewRefreshShortcut(input)) refreshGuest(event);
     };
     yield* Scope.addFinalizer(
       scope,
@@ -1749,6 +1805,12 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         wc.off("audio-state-changed", audioStateChanged);
         wc.off("did-create-window", windowCreated);
         wc.off("before-input-event", beforeInput);
+        if (fallback) {
+          fallback.reset();
+          wc.off("input-event", fallback.sent);
+          wc.off("blur", fallback.reset);
+          wc.ipc.off(SHORTCUT_RESULT_CHANNEL, fallback.result);
+        }
         wc.off("will-navigate", keepNavigationOnWeb);
         wc.off("will-redirect", keepNavigationOnWeb);
         wc.ipc.off(HUMAN_INPUT_CHANNEL, humanInput);
@@ -1808,6 +1870,11 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         });
         wc.on("did-create-window", windowCreated);
         wc.on("before-input-event", beforeInput);
+        if (fallback) {
+          wc.on("input-event", fallback.sent);
+          wc.on("blur", fallback.reset);
+          wc.ipc.on(SHORTCUT_RESULT_CHANNEL, fallback.result);
+        }
         wc.on("will-navigate", keepNavigationOnWeb);
         wc.on("will-redirect", keepNavigationOnWeb);
       });

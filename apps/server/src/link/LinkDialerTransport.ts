@@ -346,6 +346,20 @@ export const makeLiveLinkDialerTransport = (
   const handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
   const port = options.port ?? 443;
 
+  const timedOut = () =>
+    Effect.fail(
+      new LinkDialError({
+        reason: "network",
+        message: "The other computer did not answer in time. Check that it is on and online.",
+      }),
+    );
+  // Socket timeouts count only silence and start after DNS. A stalled lookup or a partial
+  // handshake that keeps getting another byte must let the reconnect loop try again.
+  const withDialDeadline = Effect.timeoutOrElse({
+    duration: Duration.millis(2 * handshakeTimeoutMs),
+    orElse: timedOut,
+  });
+
   const resolveChecked = (host: string) =>
     Effect.tryPromise({
       try: () => addressChecker(host),
@@ -516,15 +530,7 @@ export const makeLiveLinkDialerTransport = (
 
         req.setTimeout(handshakeTimeoutMs, () => {
           req.destroy();
-          done(
-            Effect.fail(
-              new LinkDialError({
-                reason: "network",
-                message:
-                  "The other computer did not answer in time. Check that it is on and online.",
-              }),
-            ),
-          );
+          done(timedOut());
         });
         req.on("error", () => {
           done(
@@ -542,19 +548,7 @@ export const makeLiveLinkDialerTransport = (
           if (!settled) req.destroy();
         });
       });
-    }).pipe(
-      // `setTimeout` above only counts silence: an address that keeps dripping bytes ends here.
-      Effect.timeoutOrElse({
-        duration: Duration.millis(2 * handshakeTimeoutMs),
-        orElse: () =>
-          Effect.fail(
-            new LinkDialError({
-              reason: "network",
-              message: "The other computer did not answer in time. Check that it is on and online.",
-            }),
-          ),
-      }),
-    );
+    }).pipe(withDialDeadline);
 
   const openSocket: LinkDialerTransport["openSocket"] = (origin, token) =>
     Effect.gen(function* () {
@@ -694,7 +688,7 @@ export const makeLiveLinkDialerTransport = (
           }
         });
       });
-    });
+    }).pipe(withDialDeadline);
 
   return { redeemInvite, openSocket };
 };

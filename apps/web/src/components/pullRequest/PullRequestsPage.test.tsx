@@ -26,6 +26,7 @@ const workspace = vi.hoisted(() => ({
 }));
 const hosts = vi.hoisted(() => ({
   version: 0,
+  countsCached: false,
   listeners: new Set<() => void>(),
   answer: (_targets: ReadonlyArray<unknown>): unknown => null,
   act: undefined as undefined | ((action: string, phase: "sent" | "done" | "failed") => void),
@@ -55,7 +56,11 @@ vi.mock("../../state/pullRequests", async (importOriginal) => {
         });
       return cache.get(key);
     },
-    usePullRequestListStats: () => ({ stats: null, isPending: false, refresh: () => {} }),
+    usePullRequestListStats: (targets: ReadonlyArray<unknown>) => ({
+      stats: targets.length > 0 && hosts.countsCached ? cachedCounts : null,
+      isPending: false,
+      refresh: () => {},
+    }),
     usePullRequestTurnRefreshes: () => [],
   };
 });
@@ -158,6 +163,7 @@ const listed = (
   truncatedEnvironments: [],
   ...fields,
 });
+const cachedCounts = [pullRequest("mac", 1, { additions: 30 }), pullRequest("mac", 2)];
 const summary = (host: string) => ({
   host,
   kind: SourceControlProviderKind.make(host === "github.com" ? "github" : "gitlab"),
@@ -232,6 +238,7 @@ beforeEach(() => {
     removeEventListener: () => {},
   }));
   localStorage.clear();
+  hosts.countsCached = false;
   hosts.version += 1;
   Object.assign(workspace, {
     projectsKnown: true,
@@ -249,6 +256,103 @@ afterEach(() => {
 });
 
 describe("the pull requests page", () => {
+  it("updates a row under the pointer but waits to move it until the pointer leaves", async () => {
+    const first = pullRequest("mac", 1);
+    const second = pullRequest("mac", 2);
+    hosts.answer = () => listed([first, second]);
+    await open();
+    const row = container.querySelector("[data-row]")!;
+    await act(async () => {
+      row.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }));
+    });
+    await answerWith(() =>
+      listed([first, { ...second, title: "Checks finished", checksState: "passing" }]),
+    );
+    expect(rows()).toEqual(["mac Change 1: close", "mac Checks finished: close"]);
+    await act(async () => {
+      row.dispatchEvent(new PointerEvent("pointerout", { bubbles: true, pointerType: "mouse" }));
+    });
+    expect(rows()).toEqual(["mac Checks finished: close", "mac Change 1: close"]);
+  });
+
+  it("waits for scrolling to finish before sorting by the new sizes", async () => {
+    const first = pullRequest("mac", 1);
+    const second = pullRequest("mac", 2);
+    hosts.answer = () => listed([first, second]);
+    await open();
+    vi.useFakeTimers();
+    try {
+      const scroll = () =>
+        act(async () => {
+          container
+            .querySelector("[data-row]")!
+            .dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 10 }));
+        });
+      await scroll();
+      await answerWith(() => listed([{ ...first, additions: 12 }, second]));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      await scroll();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(rows()).toEqual(["mac Change 1: close", "mac Change 2: close"]);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(rows()).toEqual(["mac Change 2: close", "mac Change 1: close"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("opens in size order without moving rows when the counts are already known", async () => {
+    hosts.countsCached = true;
+    hosts.answer = () =>
+      listed([
+        pullRequest("mac", 1, { additions: 0, deletions: 0 }),
+        pullRequest("mac", 2, { additions: 0, deletions: 0 }),
+      ]);
+    const moved: Node[] = [];
+    const observer = new MutationObserver((changes) => {
+      for (const { removedNodes } of changes) {
+        for (const node of removedNodes) {
+          if (node instanceof HTMLElement && node.matches("[data-row]")) moved.push(node);
+        }
+      }
+    });
+    observer.observe(container, { subtree: true, childList: true });
+    try {
+      await open();
+      expect(rows()).toEqual(["mac Change 2: close", "mac Change 1: close"]);
+      expect(moved).toHaveLength(0);
+    } finally {
+      observer.disconnect();
+    }
+  });
+
+  it("never flashes unsupported quick actions when a list first arrives", async () => {
+    hosts.answer = () => null;
+    await open();
+    const frames: string[] = [];
+    const observer = new MutationObserver((changes) => {
+      for (const change of changes) {
+        if (change.target.parentElement?.closest("[data-row]") && change.oldValue) {
+          frames.push(change.oldValue);
+        }
+      }
+    });
+    observer.observe(container, { subtree: true, characterDataOldValue: true });
+    try {
+      await answerWith(() => listed([pullRequest("mac", 1)]));
+      expect(rows()).toEqual(["mac Change 1: close"]);
+      expect(frames).not.toContain("mac Change 1: close,merge,ready,reopen");
+    } finally {
+      observer.disconnect();
+    }
+  });
+
   it("does not bring a closed pull request back from the other computer's list", async () => {
     hosts.answer = () =>
       listed([pullRequest("mac", 1), pullRequest("tower", 1), pullRequest("mac", 2)]);

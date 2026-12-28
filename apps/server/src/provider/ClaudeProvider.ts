@@ -998,9 +998,11 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
 
   if (Result.isFailure(versionProbe)) {
     const error = versionProbe.failure;
-    yield* Effect.logWarning("Claude Agent CLI health check failed.", {
-      errorTag: error._tag,
-    });
+    // An agent that isn't installed is no fault: its card says so.
+    if (!isCommandMissingCause(error))
+      yield* Effect.logWarning("Claude Agent CLI health check failed.", {
+        errorTag: error._tag,
+      });
     return buildServerProvider({
       presentation: CLAUDE_PRESENTATION,
       enabled: claudeSettings.enabled,

@@ -3,9 +3,11 @@ import {
   authScopeRequiredResponse,
   CommandId,
   EnvironmentAuthorizationError,
+  type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as Crypto from "effect/Crypto";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -15,6 +17,8 @@ import {
   type OrchestrationV2ShellSnapshot,
 } from "@t3tools/contracts";
 
+import { findProjectedMessage } from "./orchestrationV2Projection.ts";
+import type { EnvironmentThreadState } from "./threadState.ts";
 import { afterDelay } from "./afterDelay.ts";
 import { threadArrayIndexMap } from "./shellReducer.ts";
 import { createOptimisticThreadLifecycle } from "./threadLifecycle.ts";
@@ -169,6 +173,7 @@ export function createThreadEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | Crypto.Crypto | R, E>,
   snapshotAtom: (environmentId: EnvironmentId) => Atom.Atom<OrchestrationV2ShellSnapshot | null>,
   onTitleFailure?: (message: string) => void,
+  threadStateAtom?: (ref: ScopedThreadRef) => Atom.Atom<EnvironmentThreadState>,
 ) {
   const scheduler = createAtomCommandScheduler();
   const concurrency = {
@@ -377,7 +382,62 @@ export function createThreadEnvironmentAtoms<R, E>(
     }),
     startTurn: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:start-turn",
-      execute: (input: StartThreadTurnInput) => startThreadTurn(input),
+      execute: (input: StartThreadTurnInput, registry, environmentId) => {
+        if (
+          !threadStateAtom ||
+          input.bootstrap ||
+          input.dispatchMode === "restart" ||
+          input.dispatchMode === "start"
+        ) {
+          return startThreadTurn(input);
+        }
+        const source = threadStateAtom({ environmentId, threadId: input.threadId });
+        if (!registry.getNodes().has(source)) return startThreadTurn(input);
+        const recorded = Effect.gen(function* () {
+          if (!registry.getNodes().has(source)) return yield* Effect.never;
+          const receipt = yield* Deferred.make<{ sequence: number }>();
+          const unsubscribe = registry.subscribe(
+            source,
+            (state) => {
+              if (
+                state.status !== "live" ||
+                state.appliedSequence === undefined ||
+                Option.isNone(state.data)
+              )
+                return;
+              const thread = state.data.value;
+              // A run can arrive before its text. Auto and Steer can also restart a
+              // turn, so a running turn alone does not confirm them.
+              const message = findProjectedMessage(thread.messages, input.message.messageId);
+              if (!message || message.threadId !== input.threadId) return;
+              const run = thread.runs.findLast((run) => run.id === message.runId);
+              if (run?.userMessageId === message.id) {
+                if (input.dispatchMode !== "queue" && run.status !== "queued") return;
+              } else {
+                // A native steer joins an existing run. Its item names the live
+                // provider turn, while a restart has no provider turn yet.
+                if (input.dispatchMode === "queue") return;
+                const item = thread.turnItems.findLast(
+                  (item) => item.type === "user_message" && item.messageId === message.id,
+                );
+                if (
+                  item?.type !== "user_message" ||
+                  item.threadId !== input.threadId ||
+                  item.runId !== message.runId ||
+                  item.inputIntent !== "steer" ||
+                  item.providerTurnId == null ||
+                  (item.status !== "pending" && item.status !== "completed")
+                )
+                  return;
+              }
+              Deferred.doneUnsafe(receipt, Effect.succeed({ sequence: state.appliedSequence }));
+            },
+            { immediate: true },
+          );
+          return yield* Deferred.await(receipt).pipe(Effect.ensuring(Effect.sync(unsubscribe)));
+        });
+        return startThreadTurn(input, recorded);
+      },
       scheduler,
       concurrency,
     }),

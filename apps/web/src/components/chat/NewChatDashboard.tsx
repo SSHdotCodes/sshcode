@@ -351,9 +351,10 @@ const AGENT_SETUP_STATUS: Record<AgentSetupRow["state"], string> = {
 
 /**
  * Shown on a new chat while no agent on this environment can run yet: one row per agent
- * harness with its status and the one step that moves it along. Install copies the official
- * installer and opens its docs (or opens SSHCode's own installer in Settings); Sign in opens
- * that provider's setup. Gone once any agent is ready; Settings › Providers adds the rest.
+ * harness with its status and the one step that moves it along. Codex and Claude open the
+ * welcome steps. For the others, Install copies the official installer and opens its docs (or
+ * opens SSHCode's own installer in Settings); Sign in opens that provider's setup. Gone once any
+ * agent is ready; Settings › Providers adds the rest.
  */
 function AgentSetup({
   environmentId,
@@ -385,6 +386,10 @@ function AgentSetup({
 
   const runAction = (row: AgentSetupRow) => {
     const { action, provider } = row;
+    if (action.kind === "welcome") {
+      void navigate({ to: "/welcome", hash: `agents:${environmentId}` });
+      return;
+    }
     if (action.kind === "settings") {
       void navigate({
         to: "/settings/providers",
@@ -444,10 +449,10 @@ function AgentSetup({
               <button
                 type="button"
                 className={styles["setup-action"]}
-                aria-label={`${action.kind === "settings" ? action.label : "Install"} ${name}`}
+                aria-label={`${action.kind === "install" ? "Install" : action.label} ${name}`}
                 onClick={() => runAction(row)}
               >
-                {action.kind === "settings" ? action.label : "Install"}
+                {action.kind === "install" ? "Install" : action.label}
               </button>
             </li>
           );

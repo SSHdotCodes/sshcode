@@ -155,6 +155,7 @@ vi.mock("../diffs/StyledDiffCodeView", () => ({
 }));
 
 import PullRequestCodeTab from "./PullRequestCodeTab";
+import { setKeptText } from "~/hooks/useKeptText";
 import { pullRequestReviewKey, usePullRequestReviewStore } from "./pullRequestReviewStore";
 
 const reference: PullRequestRef = {
@@ -341,6 +342,28 @@ it("keeps the diff on screen while it is read again, and when that fails", async
   expect(container.querySelector("[data-viewer]")).toBe(viewed);
   // Nobody pushed, so the pages after the first are not asked for again.
   expect(host.asked).toEqual([null, null]);
+});
+
+it("reopens a cached diff without announcing an empty change or parsing its files again", async () => {
+  const previous = viewer.items[0]!.fileDiff;
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  host.reuse = true;
+  const removed: string[] = [];
+  const observer = new MutationObserver((changes) => {
+    for (const { removedNodes } of changes) {
+      for (const node of removedNodes) removed.push(node.textContent ?? "");
+    }
+  });
+  observer.observe(container, { subtree: true, childList: true });
+  try {
+    await draw();
+    expect(files()).toEqual(["a.ts"]);
+    expect.soft(removed.join("")).not.toContain("This pull request has no file changes.");
+    expect(viewer.items[0]!.fileDiff).toBe(previous);
+  } finally {
+    observer.disconnect();
+  }
 });
 
 it("does not reuse the last commit's cached pages when reopening after a push", async () => {
@@ -560,6 +583,50 @@ it("offers the lines again when the file of a comment left the diff", async () =
   await draw();
   expect(files()).toEqual(["other.ts"]);
   expect(viewer.options.enableGutterUtility).toBe(true);
+});
+
+it("keeps an unfinished line comment reachable after a push removes its file", async () => {
+  await commentOn("a.ts", 2);
+  await type("Please keep the fallback");
+  head = "second";
+  answer(null, patch("other.ts", 1, "one"));
+  await draw();
+  expect(files()).toEqual(["other.ts"]);
+  expect(box()?.value).toBe("Please keep the fallback");
+  expect(container.textContent).toContain("a.ts:2");
+  await press("Add to review");
+  expect(box()).toBeNull();
+  expect(usePullRequestReviewStore.getState().drafts[pullRequestReviewKey(reference)]).toEqual([
+    expect.objectContaining({
+      path: "a.ts",
+      position: { kind: "added", newLine: 2 },
+      headSha: "first",
+    }),
+  ]);
+  expect(container.textContent).toContain("Please keep the fallback");
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[aria-label="Discard this comment"]')!.click(),
+  );
+  expect(container.textContent).not.toContain("Please keep the fallback");
+});
+
+it("can replace the entire text of a restored comment without losing the editor", async () => {
+  const address = JSON.stringify({
+    path: "old.ts",
+    oldPath: null,
+    position: { kind: "added", newLine: 2 },
+    headSha: "older",
+  });
+  const key = `pull-request-line:${environmentId}:${pullRequestReviewKey(reference)}:${address}`;
+  await act(async () => setKeptText(key, "First thought"));
+  expect(box()?.value).toBe("First thought");
+  await act(async () => box()!.focus());
+  await type("");
+  expect(box()).not.toBeNull();
+  await type("Better wording");
+  await press("Add to review");
+  expect(box()).toBeNull();
+  expect(container.textContent).toContain("Better wording");
 });
 
 /** A frame later, which is when a new box has taken the cursor. */

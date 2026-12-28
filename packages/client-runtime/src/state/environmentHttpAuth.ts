@@ -167,10 +167,18 @@ const executeEnvironmentRequest = Effect.fnUntraced(function* <
             cause: input.prepared.target._tag,
           });
         }
+        const directEndpoint =
+          input.prepared.target._tag === "BearerConnectionTarget"
+            ? {
+                httpBaseUrl: input.prepared.httpBaseUrl,
+                wsBaseUrl: input.prepared.httpBaseUrl.replace(/^http/i, "ws"),
+              }
+            : undefined;
         const current = yield* remote.value
           .authorizeDpopHttp({
             expectedEnvironmentId: input.prepared.environmentId,
             ...(rejectedAccessToken === undefined ? {} : { rejectedAccessToken }),
+            ...(directEndpoint === undefined ? {} : { directEndpoint }),
           })
           .pipe(
             Effect.mapError(

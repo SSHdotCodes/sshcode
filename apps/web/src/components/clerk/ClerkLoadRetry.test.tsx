@@ -6,10 +6,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import BrowserManagedAuthShell from "./BrowserManagedAuthShell";
 import ElectronManagedAuthShell from "./ElectronManagedAuthShell";
+import { T3ConnectSidebarSignIn } from "./T3ConnectSidebarSignIn";
 
 const removeRelayEnvironments = vi.hoisted(() => vi.fn(async () => ({ _tag: "Success" })));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => removeRelayEnvironments }));
 vi.mock("../../connection/catalog", () => ({ environmentCatalog: {} }));
+vi.mock("./T3ConnectAccountPages", () => ({ T3_CONNECT_ACCOUNT_PAGES: [] }));
+vi.mock("../../cloud/publicConfig", async (original) => ({
+  ...(await original<typeof import("../../cloud/publicConfig")>()),
+  hasCloudPublicConfig: () => true,
+}));
 vi.mock("../../lib/runtime", () => ({
   runtime: { runPromiseExit: async () => ({ _tag: "Success" }) },
 }));
@@ -242,16 +248,20 @@ it.each(shells)(
       root.render(
         <Shell publishableKey={`pk_test_${btoa(key)}`}>
           <Probe />
+          <T3ConnectSidebarSignIn />
         </Shell>,
       ),
     );
     await wait(120);
     expect(seen).toMatchObject({ isLoaded: false });
+    expect(document.body.textContent).toContain("Can't load T3 Connect sign-in");
+    expect(document.body.textContent).toContain("Add computer");
 
     online = true;
     window.dispatchEvent(new Event("online"));
     await wait(100);
     expect(seen).toMatchObject({ isLoaded: true, isSignedIn: true, userId: "user_1" });
+    expect(document.body.textContent).not.toContain("Can't load T3 Connect sign-in");
     await act(async () => root.unmount());
   },
 );

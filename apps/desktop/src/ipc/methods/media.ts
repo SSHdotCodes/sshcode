@@ -5,6 +5,9 @@ import * as Schema from "effect/Schema";
 import * as Electron from "electron";
 import * as DesktopAssets from "../../app/DesktopAssets.ts";
 import * as DesktopEnvironment from "../../app/DesktopEnvironment.ts";
+import * as DesktopBackendPool from "../../backend/DesktopBackendPool.ts";
+import * as DesktopLocalEnvironmentAuth from "../../backend/DesktopLocalEnvironmentAuth.ts";
+import * as DesktopAppSettings from "../../settings/DesktopAppSettings.ts";
 import { trustedSenderWindow } from "../../electron/chatWindows.ts";
 import { getDesktopUrl } from "../../electron/ElectronProtocol.ts";
 import * as ElectronWindow from "../../electron/ElectronWindow.ts";
@@ -104,10 +107,11 @@ export function startDesktopMediaDrag(
   allowedOriginUrl?: string,
 ): boolean {
   if (!isTrustedMediaSender(event, window, allowedOriginUrl)) return false;
-  const file = store.get(token, "drag");
+  const file = store.get(token, "drag", event?.sender.id);
   if (!file || !window) return false;
   try {
-    const dragIcon = icon();
+    const appIcon = icon();
+    const dragIcon = appIcon.isEmpty() ? Electron.nativeImage.createFromNamedImage("doc") : appIcon;
     if (dragIcon.isEmpty()) return false;
     window.webContents.startDrag({ file, icon: dragIcon.resize({ width: 64, height: 64 }) });
     return true;
@@ -140,6 +144,51 @@ export const installMediaIpc = Effect.fn("desktop.ipc.installMedia")(function* (
   yield* ipc.handle(methods.prepare);
   yield* ipc.handle(methods.preview);
   yield* ipc.handle(methods.close);
+  const pool = yield* DesktopBackendPool.DesktopBackendPool;
+  const auth = yield* DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth;
+  const settings = yield* DesktopAppSettings.DesktopAppSettings;
+  yield* ipc.handle(
+    DesktopIpc.makeIpcMethod({
+      channel: Channels.PREPARE_ORIGINAL_DRAG_CHANNEL,
+      callers: DesktopIpc.ANY_APP_WINDOW,
+      payload: Schema.String.check(Schema.isMaxLength(16384)),
+      result: Schema.NullOr(Schema.Struct({ token: Schema.String, path: Schema.String })),
+      handler: (ticket, event) =>
+        Effect.gen(function* () {
+          if (!event || !(yield* settings.get).localEnvironmentEnabled) return null;
+          const primary = yield* pool.primary;
+          const config = yield* primary.currentConfig;
+          if (Option.isNone(config) || !(yield* primary.snapshot).ready) return null;
+          const bearer = yield* auth.getBearerToken;
+          // HEAD consumes the ticket and checks the session and the file's identity
+          // exactly as a download would, without pulling the file through the window.
+          return yield* Effect.tryPromise({
+            try: (signal) =>
+              store.prepareOriginal(ticket, event.sender.id, async (route) => {
+                const response = await Electron.net.fetch(
+                  new URL(route, config.value.httpBaseUrl).href,
+                  {
+                    method: "HEAD",
+                    headers: { Authorization: `Bearer ${bearer}` },
+                    redirect: "error",
+                    credentials: "omit",
+                    cache: "no-store",
+                    signal,
+                  },
+                );
+                return (
+                  response.status === 200 &&
+                  response.headers.get("content-disposition")?.startsWith("attachment;") === true
+                );
+              }),
+            catch: (cause) => new DesktopMediaError({ cause }),
+          });
+        }).pipe(
+          Effect.timeout("3 seconds"),
+          Effect.orElseSucceed(() => null),
+        ),
+    }),
+  );
   const onDrag = (event: Electron.IpcMainEvent, token: unknown) => {
     if (!ipc.isTrustedEvent(event, DesktopIpc.ANY_APP_WINDOW)) return;
     const main = Option.getOrNull(Effect.runSync(windows.main));
@@ -148,16 +197,10 @@ export const installMediaIpc = Effect.fn("desktop.ipc.installMedia")(function* (
       trustedSenderWindow(event, main, allowedOriginUrl),
       token,
       store,
-      () => {
-        let icon = Option.isSome(icons.png)
+      () =>
+        Option.isSome(icons.png)
           ? Electron.nativeImage.createFromPath(icons.png.value)
-          : Electron.nativeImage.createEmpty();
-        if (icon.isEmpty())
-          icon = Electron.nativeImage.createFromDataURL(
-            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
-          );
-        return icon;
-      },
+          : Electron.nativeImage.createEmpty(),
       allowedOriginUrl,
     );
   };

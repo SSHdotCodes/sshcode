@@ -16,6 +16,11 @@ import {
   type SupervisorConnectionState,
 } from "./model.ts";
 import {
+  RELAY_GATEWAY_TIMEOUT_MESSAGE,
+  RELAY_OUTAGE_DIRECT_HINT,
+  RELAY_UNAVAILABLE_TITLE,
+} from "../relay/errorPresentation.ts";
+import {
   connectionCatalogDisplayUrl,
   connectionEncryptionText,
   connectionOwnerAccess,
@@ -503,6 +508,26 @@ describe("connection recovery notice", () => {
 
   it("has nothing to say for a live environment", () => {
     expect(recover({ phase: "connected" })).toBeNull();
+  });
+
+  it("says T3 Connect isn't answering with what still works when no direct address answers", () => {
+    expect(
+      recover({
+        phase: "backoff",
+        attempt: 2,
+        lastFailure: new ConnectionTransientError({
+          reason: "relay-unavailable",
+          source: "relay",
+          relayCode: "http_504",
+          detail: RELAY_GATEWAY_TIMEOUT_MESSAGE,
+        }),
+      }),
+    ).toEqual({
+      kind: "reconnecting",
+      title: RELAY_UNAVAILABLE_TITLE,
+      action: "Try again",
+      detail: `${RELAY_OUTAGE_DIRECT_HINT} ${RELAY_GATEWAY_TIMEOUT_MESSAGE}`,
+    });
   });
 });
 

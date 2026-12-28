@@ -20,6 +20,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as RpcTest from "effect/rpc/RpcTest";
 
+import { createPendingAttachmentId } from "../attachmentStore.ts";
 import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -578,6 +579,78 @@ describe("Workspace file-scope confinement", () => {
         }).pipe(Effect.flip);
         assert.strictEqual(draftAbsError._tag, "EnvironmentAuthorizationError");
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("saves a pending upload only for an owner who can upload and edit", () =>
+    Effect.gen(function* () {
+      const fx = yield* makeFixture;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = fx.projectRoot;
+      const attachmentId = createPendingAttachmentId(".bin");
+      const bytes = new Uint8Array(256 * 1024 + 1);
+      bytes.set([0, 255, 128, 1]);
+      bytes[bytes.length - 1] = 9;
+      yield* fs.writeFile(path.join(fx.attachmentsDir, attachmentId + ".bin"), bytes);
+      const input = {
+        cwd,
+        relativePath: "src/photo.bin",
+        upload: { attachmentId, sizeBytes: bytes.length },
+      };
+      const target = path.join(cwd, input.relativePath);
+      for (const client of [
+        yield* fx.makeClient(FULL_SCOPES),
+        yield* fx.makeClient(RESTRICTED_READ_WRITE_SCOPES, { isOwner: true }),
+        yield* fx.makeClient(
+          FULL_SCOPES.filter((s) => s !== AuthFilesystemWriteScope),
+          { isOwner: true },
+        ),
+      ]) {
+        const error = yield* client[WS_METHODS.projectsWriteFile](input).pipe(Effect.flip);
+        assert.strictEqual(error._tag, "EnvironmentAuthorizationError");
+      }
+      assert.isFalse(yield* fs.exists(target));
+      const owner = yield* fx.makeClient(FULL_SCOPES, { isOwner: true });
+      const write = owner[WS_METHODS.projectsWriteFile];
+      const results = yield* Effect.all([write(input), write(input)], { concurrency: 2 });
+      assert.strictEqual(results.filter((r) => r.conflict).length, 1);
+      assert.isTrue(Buffer.from(yield* fs.readFile(target)).equals(bytes));
+      // Like any file made here, not the private mode of the copy in progress.
+      const plain = path.join(cwd, "plain");
+      yield* fs.writeFileString(plain, "");
+      assert.strictEqual((yield* fs.stat(target)).mode, (yield* fs.stat(plain)).mode);
+
+      const replace = { ...input, relativePath: "src/app.ts" };
+      const asked = yield* write(replace);
+      assert.isString(asked.conflict?.revision);
+      assert.strictEqual(yield* fs.readFileString(fx.projectFilePath), "export const ok = true;\n");
+      yield* writeFile(fx.projectFilePath, "a later edit");
+      const again = yield* write({ ...replace, ifRevision: asked.conflict!.revision! });
+      assert.notStrictEqual(again.conflict?.revision, asked.conflict?.revision);
+      assert.strictEqual(yield* fs.readFileString(fx.projectFilePath), "a later edit");
+      yield* write({ ...replace, ifRevision: again.conflict!.revision! });
+      assert.isTrue(Buffer.from(yield* fs.readFile(fx.projectFilePath)).equals(bytes));
+      yield* write({ ...input, relativePath: "empty", upload: null });
+      assert.strictEqual((yield* fs.stat(path.join(cwd, "empty"))).size, 0n);
+
+      yield* write({ ...input, relativePath: "../outside" }).pipe(Effect.flip);
+      yield* write({
+        ...input,
+        relativePath: "src/broken",
+        upload: { attachmentId, sizeBytes: 5 },
+      }).pipe(Effect.flip);
+      assert.isFalse(yield* fs.exists(path.join(cwd, "src/broken")));
+      if (symlinksSupported) {
+        yield* write({ ...input, relativePath: "leak-dir/new.bin" }).pipe(Effect.flip);
+        assert.isFalse(yield* fs.exists(path.join(fx.outsideDir, "new.bin")));
+        yield* fs.symlink(target, path.join(cwd, "alias"));
+        assert.deepStrictEqual((yield* write({ ...input, relativePath: "alias" })).conflict, {});
+      }
+      assert.deepStrictEqual((yield* fs.readDirectory(path.join(cwd, "src"))).sort(), [
+        "app.ts",
+        "photo.bin",
+      ]);
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("gives a ticket to save any file to the owner's own login alone", () =>

@@ -1,4 +1,5 @@
 import { SourceControlProviderKind } from "@t3tools/contracts";
+import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Result from "effect/Result";
@@ -365,10 +366,23 @@ export const make = Effect.gen(function* () {
           commentCount: timeline.length,
           commentsTruncated:
             comments.truncated || reviews.truncated || allInline.length > inline.length,
-          reviewThreads: inline.map((comment) => ({
-            ...forgejoReviewThread(comment),
-            comments: [byId.get(String(comment.id)) ?? forgejoComment(comment)],
-          })),
+          // Only the first comment carries the resolution. Forgejo associates replies
+          // by review, file, side and the last line of the range.
+          reviewThreads: reviewComments.flatMap((review) => {
+            const threads = Arr.groupBy(
+              review.filter((comment) => byId.has(String(comment.id))),
+              ({ id, path, position, original_position, extra_lines_count }) => {
+                // Keep ambiguous anchors separate if both sides (or neither) have a line.
+                if ((position === 0) === (original_position === 0)) return `comment:${id}`;
+                const end = (position || original_position) + (extra_lines_count ?? 0);
+                return `${position === 0 ? "left" : "right"}:${end}:${path}`;
+              },
+            );
+            return Object.values(threads).map((comments) => ({
+              ...forgejoReviewThread(comments[0]),
+              comments: comments.map((comment) => byId.get(String(comment.id))!),
+            }));
+          }),
           // Forgejo lists them newest first; every host answers oldest first.
           commits: commits.items.map(forgejoCommit).toReversed(),
           reactions: forgejoReactions(reactions, viewer),

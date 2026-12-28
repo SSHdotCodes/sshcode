@@ -297,7 +297,9 @@ export const appCommand = Command.make("app", {
 export const openCommand = Command.make("open", {
   baseDir: baseDirFlag,
   chat: Argument.String("chat").pipe(
-    Argument.withDescription("Chat ID, or . for the newest chat in this folder."),
+    Argument.withDescription(
+      "Chat ID, or . for the newest chat in the current project or worktree.",
+    ),
   ),
   computer: Flag.String("computer").pipe(
     Flag.withDescription("Computer ID for a chat ID shared by multiple computers."),

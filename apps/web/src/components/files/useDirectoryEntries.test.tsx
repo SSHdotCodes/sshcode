@@ -97,6 +97,17 @@ function setup() {
   };
 }
 
+it("lists a name once when two names on disk arrive as the same one", async () => {
+  const state = setup();
+  await using _screen = await render(<state.Probe />, { router: false });
+  // "art" and " art", or two names that are not valid text. The tree throws on a second one.
+  const art = { path: "art", kind: "directory" } as const;
+  await state.settle(0, [art, art, { path: "\uFFFD.txt", kind: "file" }]);
+  await act(async () => void state.view.load("art"));
+  await state.settle(1, [{ path: "art/a.txt", kind: "file" }]);
+  expect(state.view.entries.map((entry) => entry.path)).toEqual(["art", "art/a.txt", "\uFFFD.txt"]);
+});
+
 it("coalesces 20 overlapping refreshes", async () => {
   const state = setup();
   // The hook probe does not navigate.

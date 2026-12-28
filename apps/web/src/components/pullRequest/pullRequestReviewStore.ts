@@ -64,6 +64,26 @@ const latest = <T extends { readonly length: number }>(byKey: Readonly<Record<st
       .slice(-MAX_SAVED_REVIEWS),
   );
 
+/** Two windows can add to one review, or send it while the other is still writing. */
+function mergeReviewRecord(next: unknown, saved: unknown, previous: unknown) {
+  if (!Array.isArray(next) && !Array.isArray(saved) && !Array.isArray(previous)) {
+    // A late acknowledgement for the old summary must not erase its replacement.
+    return next || saved;
+  }
+  const mine: readonly PendingReviewComment[] = Array.isArray(next) ? next : EMPTY;
+  const theirs: readonly PendingReviewComment[] = Array.isArray(saved) ? saved : EMPTY;
+  const before: readonly PendingReviewComment[] = Array.isArray(previous) ? previous : EMPTY;
+  // Comments are immutable. Keep new IDs from either window and old IDs only if
+  // neither window has submitted or discarded them.
+  const old = new Set(before.map((entry) => entry.id));
+  const remaining = new Set(mine.map((entry) => entry.id));
+  const merged = new Map(
+    theirs.filter(({ id }) => !old.has(id) || remaining.has(id)).map((entry) => [entry.id, entry]),
+  );
+  for (const entry of mine) if (!old.has(entry.id)) merged.set(entry.id, entry);
+  return merged.size > 0 ? [...merged.values()] : undefined;
+}
+
 export const usePullRequestReviewStore = create<PullRequestReviewStoreState>()(
   persist(
     (set) => ({
@@ -113,6 +133,7 @@ export const usePullRequestReviewStore = create<PullRequestReviewStoreState>()(
           drafts: latest(state.drafts),
           summaries: latest(state.summaries),
         }),
+        mergeReviewRecord,
       ),
       partialize: ({ drafts, summaries }): SavedReviews => ({ drafts, summaries }),
     },

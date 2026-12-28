@@ -136,3 +136,41 @@ it.each(["video", "audio"] as const)(
     }
   },
 );
+
+it("keeps picture-in-picture playing across tab switches and pauses when closed in the background", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const pause = vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  vi.useFakeTimers();
+  try {
+    await act(async () =>
+      root.render(<MediaVideoPlayer src="/clip.mp4" label="clip" preload="metadata" />),
+    );
+    const video = container.querySelector("video")!;
+    Object.defineProperty(document, "pictureInPictureElement", {
+      configurable: true,
+      value: video,
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(pause).not.toHaveBeenCalled();
+
+    Reflect.deleteProperty(document, "pictureInPictureElement");
+    video.dispatchEvent(new Event("leavepictureinpicture"));
+    hidden.mockReturnValue(false);
+    vi.advanceTimersByTime(1000);
+    expect(pause).not.toHaveBeenCalled();
+
+    hidden.mockReturnValue(true);
+    video.dispatchEvent(new Event("leavepictureinpicture"));
+    vi.advanceTimersByTime(1000);
+    expect(pause).toHaveBeenCalledOnce();
+  } finally {
+    Reflect.deleteProperty(document, "pictureInPictureElement");
+    await act(async () => root.unmount());
+    container.remove();
+    vi.useRealTimers();
+  }
+});

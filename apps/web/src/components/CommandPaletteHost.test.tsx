@@ -50,7 +50,7 @@ vi.mock("../lib/lazyWithPreload", async () => {
   };
 });
 
-import { openCommandPalette } from "../commandPaletteBus";
+import { dismissCommandPalette, openCommandPalette } from "../commandPaletteBus";
 import {
   registerConfirmDialogHost,
   requestConfirmDialog,
@@ -149,6 +149,30 @@ it("reopens during a fade with an empty search and the original focus target", a
   expect(document.activeElement).toBe(opener);
 });
 
+it("requires a new Escape press to close the palette after leaving a search", async () => {
+  await act(async () => chunk.arrive());
+  await act(() => {
+    document.activeElement!.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "p", ctrlKey: true, bubbles: true, cancelable: true }),
+    );
+  });
+  await settle();
+  const escape = (repeat: boolean) =>
+    act(async () => {
+      document.activeElement!.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", repeat, bubbles: true, cancelable: true }),
+      );
+    });
+  await escape(false);
+  await settle();
+  await escape(true);
+  await settle();
+  expect(document.activeElement?.getAttribute("aria-label")).toBe("Search");
+  await escape(false);
+  await settle();
+  expect(document.activeElement?.getAttribute("aria-label")).toBe("Composer");
+});
+
 it("stays open while its shortcut is held", async () => {
   await act(async () => chunk.arrive());
   const press = (repeat: boolean) =>
@@ -189,4 +213,15 @@ it("waits until an open question is answered, which would lie above it", async (
   await settle();
   expect(document.querySelector("[data-command-palette]")).not.toBeNull();
   unregister();
+});
+
+it("releases the palette for a command that leaves the current page", async () => {
+  await act(async () => chunk.arrive());
+  await act(() => openCommandPalette());
+  await settle();
+  expect(document.activeElement?.getAttribute("aria-label")).toBe("Search");
+  await act(() => dismissCommandPalette());
+  await settle();
+  expect(document.querySelector("[data-command-palette]")).toBeNull();
+  expect(container.querySelector("[inert]")).toBeNull();
 });

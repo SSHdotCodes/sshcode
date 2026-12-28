@@ -38,6 +38,7 @@ import {
   WINDOW_FOCUS_CHANNEL,
   WINDOW_FULLSCREEN_STATE_CHANNEL,
 } from "../ipc/channels.ts";
+import { isInjectedGuestKey } from "../preview/GuestInput.ts";
 import { PASSKEY_BRIDGE_ARGUMENT } from "../preview/GuestProtocol.ts";
 import * as PreviewManager from "../preview/Manager.ts";
 import * as PreviewPasskeys from "../preview/Passkeys.ts";
@@ -45,7 +46,12 @@ import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
-import { chatFromWindowUrl, chatWindowUrl, MIN_CHAT_WINDOW_SIZE } from "./chatWindowPlacement.ts";
+import {
+  chatFromWindowUrl,
+  chatWindowUrl,
+  MIN_CHAT_WINDOW_SIZE,
+  windowUsableOnDisplay,
+} from "./chatWindowPlacement.ts";
 import { copyContextMenuImage } from "./ContextMenuImage.ts";
 import { type DesktopChatWindows, makeDesktopChatWindows } from "./DesktopChatWindows.ts";
 import { makeQuitShortcutHandler } from "./QuitHold.ts";
@@ -204,23 +210,6 @@ function getInitialWindowBackgroundColor(shouldUseDarkColors: boolean): string {
 }
 
 type DisplayBounds = Pick<Electron.Rectangle, "x" | "y" | "width" | "height">;
-
-/** Whether a saved window can be used on a screen as it is: it may hang over an edge, but not far. */
-function windowUsableOnDisplay(
-  windowBounds: DesktopAppSettings.DesktopWindowBounds,
-  displayBounds: DisplayBounds,
-): boolean {
-  const middleX = windowBounds.x + windowBounds.width / 2;
-  const middleY = windowBounds.y + windowBounds.height / 2;
-  return (
-    windowBounds.width <= displayBounds.width &&
-    windowBounds.height <= displayBounds.height &&
-    windowBounds.y >= displayBounds.y &&
-    middleX >= displayBounds.x &&
-    middleX <= displayBounds.x + displayBounds.width &&
-    middleY <= displayBounds.y + displayBounds.height
-  );
-}
 
 function windowBoundsEqual(
   left: DesktopAppSettings.DesktopWindowBounds,
@@ -423,6 +412,17 @@ export const make = Effect.gen(function* () {
       : Effect.succeed(window),
   );
 
+  const focusedEditor = Effect.gen(function* () {
+    const window = yield* focusedAppWindow;
+    const focused = Electron.webContents.getFocusedWebContents();
+    const inApp =
+      Option.isSome(window) &&
+      applicationWindows.has(window.value) &&
+      focused === window.value.webContents &&
+      !focused.focusedFrame?.parent;
+    return { focused, inApp };
+  });
+
   /**
    * A window that shows the app itself, hidden until it has painted, under the same rules for
    * every one: preload, sandbox, navigation, context menu, quit shortcut and crash recovery.
@@ -535,12 +535,52 @@ export const make = Effect.gen(function* () {
           menuTemplate.push({ type: "separator" });
         }
 
+        const flags = params.editFlags;
+        const macField = environment.platform === "darwin" && params.isEditable;
+        // The app's rich editors keep their own history and treat some pastes
+        // as attachments. Use the same actions as the Edit menu for them.
+        const richEditor =
+          flags.canEditRichly && contents === window.webContents && !params.frame?.parent;
+        const edit = (action: HistoryCommand | "paste-as-text") => () => {
+          if (
+            !contents.isDestroyed() &&
+            Electron.webContents.getFocusedWebContents() === contents &&
+            !contents.focusedFrame?.parent
+          ) {
+            contents.send(MENU_ACTION_CHANNEL, action);
+          }
+        };
+        if (macField) {
+          menuTemplate.push(
+            richEditor
+              ? { label: "Undo", accelerator: "Cmd+Z", click: edit("undo") }
+              : { role: "undo", enabled: flags.canUndo },
+            richEditor
+              ? { label: "Redo", accelerator: "Shift+Cmd+Z", click: edit("redo") }
+              : { role: "redo", enabled: flags.canRedo },
+            { type: "separator" },
+          );
+        }
         menuTemplate.push(
-          { role: "cut", enabled: params.editFlags.canCut },
-          { role: "copy", enabled: params.editFlags.canCopy },
-          { role: "paste", enabled: params.editFlags.canPaste },
-          { role: "selectAll", enabled: params.editFlags.canSelectAll },
+          { role: "cut", enabled: flags.canCut },
+          { role: "copy", enabled: flags.canCopy },
+          { role: "paste", enabled: flags.canPaste },
         );
+        if (macField) {
+          menuTemplate.push(
+            richEditor
+              ? {
+                  label: "Paste as Text",
+                  accelerator: "Cmd+Shift+V",
+                  enabled: flags.canPaste,
+                  click: edit("paste-as-text"),
+                }
+              : { role: "pasteAndMatchStyle", enabled: flags.canPaste },
+            { role: "delete", enabled: flags.canDelete },
+            { type: "separator" },
+          );
+        }
+        menuTemplate.push({ role: "selectAll", enabled: flags.canSelectAll });
 
         void runPromise(
           electronMenu.popupTemplate({
@@ -638,7 +678,7 @@ export const make = Effect.gen(function* () {
       quitGuardedPages.add(page);
       page.on("before-input-event", (event, input) => {
         // Keys an agent sends to a page it drives are not the person's.
-        if (page.isFocused()) quitShortcutHandler(event, input);
+        if (page.isFocused() && !isInjectedGuestKey(page)) quitShortcutHandler(event, input);
       });
       page.on("did-create-window", (popup) => guardQuitShortcut(popup.webContents));
     };
@@ -1288,6 +1328,15 @@ export const make = Effect.gen(function* () {
     ),
     dispatchMenuAction: Effect.fn("desktop.window.dispatchMenuAction")(function* (action, options) {
       yield* Effect.annotateCurrentSpan({ action });
+      if (action === "paste-as-text" && environment.platform === "darwin") {
+        const { focused, inApp } = yield* focusedEditor;
+        // A page or popup has no composer to arm and needs a plain-text
+        // paste at the original target, even when it owns a separate window.
+        if (focused && !inApp) {
+          if (!focused.isDestroyed()) focused.pasteAndMatchStyle();
+          return;
+        }
+      }
       // An action that must not move focus is about whatever has it.
       const chat = options?.reveal === false ? yield* focusedChatWindow : Option.none();
       if (Option.isSome(chat)) {
@@ -1342,14 +1391,8 @@ export const make = Effect.gen(function* () {
     }),
     runHistoryCommand: Effect.fn("desktop.window.runHistoryCommand")(function* (command) {
       yield* Effect.annotateCurrentSpan({ command });
-      const window = yield* focusedAppWindow;
-      const focused = Electron.webContents.getFocusedWebContents();
-      if (
-        Option.isSome(window) &&
-        applicationWindows.has(window.value) &&
-        focused === window.value.webContents &&
-        !focused.focusedFrame?.parent
-      ) {
+      const { focused, inApp } = yield* focusedEditor;
+      if (inApp && focused) {
         focused.send(MENU_ACTION_CHANNEL, command);
         return;
       }

@@ -25,6 +25,23 @@ const withTerminals = <A, E>(use: (terminals: AcpClientTerminals) => Effect.Effe
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped);
 
 describe("AcpClientTerminals", () => {
+  it.live("gives commands that read stdin an immediate end of input", () =>
+    withTerminals((terminals) =>
+      Effect.gen(function* () {
+        const sessionId = "reader";
+        const terminal = yield* terminals.create({
+          sessionId,
+          command: process.execPath,
+          args: ["-e", "process.stdin.resume().on('end', () => console.log('done'))"],
+        });
+        const request = { sessionId, ...terminal };
+        const exit = yield* terminals.waitForExit(request).pipe(Effect.timeout("3 seconds"));
+        expect(exit.exitCode).toBe(0);
+        expect((yield* terminals.output(request)).output.trim()).toBe("done");
+      }),
+    ),
+  );
+
   it.effect("finishes after the child exits even when inherited output pipes remain open", () =>
     Effect.gen(function* () {
       const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();

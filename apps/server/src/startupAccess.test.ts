@@ -95,6 +95,19 @@ it("formats headless serve output with the connection string, token, pairing url
   assert.isTrue(output.includes("█") || output.includes("▀") || output.includes("▄"));
 });
 
+it("prints no code to scan for an address that a phone can't open", () => {
+  for (const origin of ["http://localhost:3773", "http://127.0.0.1:3773", "http://[::1]:3773"]) {
+    const output = formatHeadlessServeOutput({
+      connectionString: origin,
+      token: "PAIRCODE",
+      pairingUrl: `${origin}/pair#token=PAIRCODE`,
+    });
+    expect(output).toContain(`Pairing URL: ${origin}/pair#token=PAIRCODE`);
+    expect(output).toContain("restart with --host");
+    expect(output).not.toMatch(/[█▀▄]/u);
+  }
+});
+
 describe("headlessServeOutput", () => {
   const output = (serviceManaged: boolean) =>
     Effect.gen(function* () {

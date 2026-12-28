@@ -87,6 +87,26 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("does not let held Escape or ending text composition dismiss another layer", async () => {
+  await openMarkup();
+  for (const options of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }]) {
+    await act(async () => {
+      document.activeElement!.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+          ...options,
+        }),
+      );
+    });
+    expect(find("[aria-label='Draw on image']")).not.toBeNull();
+  }
+  await escape();
+  expect(find("[aria-label='Draw on image']")).toBeNull();
+  expect(onClose).not.toHaveBeenCalled();
+});
+
 it("asks before Escape or the close button throws a drawing away", async () => {
   await openMarkup();
   await drawCircle();

@@ -1,9 +1,13 @@
 import * as ThreadAppearance from "../assets/ThreadAppearance.ts";
 import {
+  AuthFilesystemReadScope,
+  AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
   OrchestrationV2ThreadBoundedSnapshot,
   OrchestrationV2ThreadDetailSnapshot,
+  OrchestrationV2ThreadTranscript,
+  THREAD_TRANSCRIPT_EXPORT_ACCEPT,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationProjectShell,
 } from "@t3tools/contracts";
@@ -11,6 +15,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import { HttpApiSchemaError } from "effect/http-api/HttpApiError";
@@ -23,6 +28,7 @@ import {
   failEnvironmentNotFound,
   requireEnvironmentScope,
 } from "../auth/http.ts";
+import { isOwnerSession } from "../auth/ownerAccess.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { traceLocalHandlerWork } from "../cloud/traceRelayRequest.ts";
 import { matchesIfNoneMatch, sha256EtagToken } from "../httpConditional.ts";
@@ -47,12 +53,28 @@ import {
   type IdleSubagentOmission,
 } from "./ShellStream.ts";
 import { snapshotBytes } from "./snapshotJson.ts";
+import { SNAPSHOT_BATCH_SIZE } from "./mapSnapshotRows.ts";
 import { boundedSnapshotResponseFields } from "./ThreadStream.ts";
 import { projectFullThreadForWire, projectThreadProjectionForWire } from "./WireProjection.ts";
 
 const isThreadTranscriptTooLargeError = Schema.is(
   ThreadManagementService.ThreadTranscriptTooLargeError,
 );
+
+const { items: transcriptItems, ...transcriptHeader } = OrchestrationV2ThreadTranscript.fields;
+const encodeHeader = Schema.encodeSync(Schema.toCodecJson(Schema.Struct(transcriptHeader)));
+const encodeItems = Schema.encodeSync(Schema.toCodecJson(transcriptItems));
+
+// Keep one snapshot, encoding only the next batch when the client is ready.
+function* transcriptJson(transcript: OrchestrationV2ThreadTranscript) {
+  const header = encodeHeader(transcript);
+  yield Buffer.from(`${JSON.stringify(header).slice(0, -1)},"items":[`);
+  for (let i = 0; i < transcript.items.length; i += SNAPSHOT_BATCH_SIZE) {
+    const rows = encodeItems(transcript.items.slice(i, i + SNAPSHOT_BATCH_SIZE));
+    yield Buffer.from((i ? "," : "") + JSON.stringify(rows).slice(1, -1));
+  }
+  yield Buffer.from("]}");
+}
 
 const encodeBoundedThreadSnapshotJson = Schema.encodeEffect(
   Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadBoundedSnapshot)),
@@ -249,24 +271,40 @@ export const layer = HttpApiBuilder.group(
         "threadTranscript",
         Effect.fn("environment.orchestration.threadTranscript")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
-          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
-          return yield* threadManagement.getThreadTranscript(args.params.threadId).pipe(
-            Effect.provideService(ServerEnvironment.ServerEnvironmentIdentity, environment),
-            traceLocalHandlerWork,
-            Effect.catch(
-              Effect.fnUntraced(function* (error) {
-                if (isThreadTranscriptTooLargeError(error)) {
-                  return yield* failEnvironmentInvalidRequest("thread_transcript_too_large");
-                }
-                if (isThreadNotFound(error)) {
-                  return yield* failEnvironmentNotFound("thread_not_found");
-                }
-                return yield* failEnvironmentInternal(
-                  "orchestration_thread_snapshot_failed",
-                  error,
-                );
-              }),
-            ),
+          const session = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          // Match the saveFiles capability. Attaching a chat still has the provider file limit.
+          const download =
+            args.request.headers.accept === THREAD_TRANSCRIPT_EXPORT_ACCEPT &&
+            session.scopes.has(AuthFilesystemReadScope) &&
+            session.scopes.has(AuthOrchestrationOperateScope) &&
+            isOwnerSession({ ...session, scopes: [...session.scopes] });
+          const transcript = yield* threadManagement
+            .getThreadTranscript(args.params.threadId, download ? "export" : "attachment")
+            .pipe(
+              Effect.provideService(ServerEnvironment.ServerEnvironmentIdentity, environment),
+              traceLocalHandlerWork,
+              Effect.catch(
+                Effect.fnUntraced(function* (error) {
+                  if (isThreadTranscriptTooLargeError(error)) {
+                    return yield* failEnvironmentInvalidRequest("thread_transcript_too_large");
+                  }
+                  if (isThreadNotFound(error)) {
+                    return yield* failEnvironmentNotFound("thread_not_found");
+                  }
+                  return yield* failEnvironmentInternal(
+                    "orchestration_thread_snapshot_failed",
+                    error,
+                  );
+                }),
+              ),
+            );
+          if (!download) return transcript;
+          return HttpServerResponse.stream(
+            Stream.fromIterable(transcriptJson(transcript), { chunkSize: 1 }),
+            {
+              contentType: "application/json",
+              headers: { "cache-control": "no-store" },
+            },
           );
         }),
       )

@@ -33,7 +33,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import { Argument, Command, Flag } from "effect/cli";
+import { Argument, CliError, Command, Flag } from "effect/cli";
 import { lock } from "proper-lockfile";
 
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
@@ -630,7 +630,13 @@ const themeSetCommand = Command.make("set", {
           ? `Published ${target} as "${themeId}" and set it as the environment theme.\n`
           : `Environment theme set to "${themeId}" in ${paths.settingsPath}.\n`,
       );
-    }),
+    }).pipe(
+      Effect.catchIf(
+        (error) => error.cause === undefined,
+        (error) =>
+          Effect.fail(new CliError.UserError({ cause: error, userMessage: error.message })),
+      ),
+    ),
   ),
 );
 

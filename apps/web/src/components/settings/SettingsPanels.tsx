@@ -2884,7 +2884,7 @@ export function ChatsSettingsPanel() {
         />
         <SettingsRow
           {...searchableSetting("composer-autocorrect")}
-          description="Fixes misspelled words on your Mac as you type, using a small model that never leaves this device. Only letters change, never capitals or punctuation. Press Backspace right after a fix, or click the word, to undo it."
+          description="Fixes misspelled words as you type. The spelling model runs on this device, after one download of about 230 MB from Hugging Face. Only letters change, never capitals or punctuation. Press Backspace right after a fix, or click the word, to undo it."
           resetAction={
             settings.composerAutocorrectEnabled !==
             DEFAULT_UNIFIED_SETTINGS.composerAutocorrectEnabled ? (

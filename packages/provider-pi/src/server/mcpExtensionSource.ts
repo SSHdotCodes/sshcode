@@ -30,6 +30,7 @@ export const PI_T3_PREPARED_COMPACTION_COMMAND = "t3-prepared-compaction";
 export const PI_T3_COMPACTION_POINT_STATUS = "t3-compaction-point";
 // Turns that status on; T3 sends it before each turn while background compaction is on.
 export const PI_T3_COMPACTION_POINT_COMMAND = "t3-compaction-point";
+export const PI_T3_SKILL_RANGE_COMMAND = "t3-skill-range";
 // Pi's built-in compaction.reserveTokens.
 const PI_DEFAULT_COMPACTION_RESERVE_TOKENS = 16_384;
 /** Set to `1` when this chat has subagents off. Unset keeps the full rules. */
@@ -365,7 +366,15 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
       if (name !== "t3-code" && name !== "t3-code-direct") pi.registerMcpServer(name, server);
     }
   }
+  let skillRange: { start: number; end: number; length: number } | undefined;
   if (typeof pi.registerCommand === "function") {
+  pi.registerCommand(${JSON.stringify(PI_T3_SKILL_RANGE_COMMAND)}, {
+    description: "Identify the current request in SSHCode's next prompt",
+    handler: async (args) => {
+      const [start, end, length] = args.trim().split(" ").map(Number);
+      skillRange = { start, end, length };
+    },
+  });
   // Off until SSHCode asks, so the status exists only while background compaction is on.
   let reportsCompactionPoint = false;
   const reportCompactionPoint = (model, ctx, cleared = false) => {
@@ -471,14 +480,18 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // Keep skill chips in the request. Pi expands only one leading /skill:
   // command, so use its own frontmatter loader for every selected chip here.
   pi.on("input", async (event, ctx) => {
-    if (!/\\p{Sc}/u.test(event.text)) return;
+    // Consume once, even if another extension has changed the text.
+    const range = skillRange;
+    skillRange = undefined;
+    const request = range?.length === event.text.length ? event.text.slice(range.start, range.end) : event.text;
+    if (!/\\p{Sc}/u.test(request)) return;
     const commands = pi.getCommands().filter((command) => command.source === "skill");
     const nativeSkill = /^\\/skill:([^ ]+)(?: |$)/.exec(event.text)?.[1];
     const seen = new Set<string>(nativeSkill === undefined ? [] : [nativeSkill]);
     const blocks: string[] = [];
     // Keep prompt order. A literal Pi name wins if punctuation could name a second skill.
     const findSkill = (name: string) => commands.find((candidate) => candidate.name === "skill:" + name);
-    for (const [token, sigil, raw] of event.text.matchAll(/(?:^|\\s)(\\p{Sc})(\\S+)/gu)) {
+    for (const [token, sigil, raw] of request.matchAll(/(?:^|\\s)(\\p{Sc})(\\S+)/gu)) {
       const literal = sigil === "$" ? findSkill(raw) : undefined;
       const name = literal ? raw : SKILL_MENTION.exec(token)?.[2];
       if (name === undefined || seen.has(name)) continue;

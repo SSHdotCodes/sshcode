@@ -8,6 +8,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { safeErrorLogAttributes } from "@t3tools/client-runtime/errors";
+import { sanitizeNewRefName } from "@t3tools/shared/git";
 import type { ScopedThreadRef, RunId } from "@t3tools/contracts";
 import {
   ArrowRightIcon,
@@ -80,6 +81,7 @@ import {
   Combobox,
   ComboboxEmpty,
   ComboboxSearchInput,
+  ComboboxStatus,
   ComboboxItem,
   ComboboxList,
   ComboboxPopup,
@@ -491,6 +493,7 @@ export default function DiffPanel({
     selectedGitScope === "branch" &&
     activeThread != null &&
     branchRefsCwd != null;
+  const baseRefSearch = sanitizeNewRefName(baseRefQuery);
   const localBranchRefs = useEnvironmentQuery(
     shouldLoadBaseRefs && activeThread && branchRefsCwd
       ? vcsEnvironment.listRefs({
@@ -499,7 +502,7 @@ export default function DiffPanel({
             cwd: branchRefsCwd,
             includeMatchingRemoteRefs: true,
             refKind: "local",
-            ...(baseRefQuery.trim().length > 0 ? { query: baseRefQuery.trim() } : {}),
+            ...(baseRefSearch.length > 0 ? { query: baseRefSearch } : {}),
             limit: 100,
           },
         })
@@ -513,24 +516,28 @@ export default function DiffPanel({
             cwd: branchRefsCwd,
             includeMatchingRemoteRefs: true,
             refKind: "remote",
-            ...(baseRefQuery.trim().length > 0 ? { query: baseRefQuery.trim() } : {}),
+            ...(baseRefSearch.length > 0 ? { query: baseRefSearch } : {}),
             limit: 100,
           },
         })
       : null,
   );
+  const loadingBaseRefs = [localBranchRefs, remoteBranchRefs].some(
+    (refs) => refs.isPending && refs.data === null,
+  );
+  const baseRefsError = localBranchRefs.error ?? remoteBranchRefs.error;
   const baseRefChoices = buildBaseRefChoices(
     localBranchRefs.data?.refs.filter((ref) => ref.name !== comparisonHeadRef) ?? [],
     remoteBranchRefs.data?.refs ?? [],
   );
-  const matchingBaseRefChoices = filterBaseRefChoices(baseRefChoices, baseRefQuery);
+  const matchingBaseRefChoices = filterBaseRefChoices(baseRefChoices, baseRefSearch);
   const valueForBaseRefChoice = (choice: (typeof baseRefChoices)[number]) =>
     selectedBaseRef && selectedBaseRef === choice.remote?.name
       ? selectedBaseRef
       : (choice.local?.name ?? choice.remote?.name ?? choice.id);
   const baseRefItems = [AUTOMATIC_BASE_REF, ...baseRefChoices.map(valueForBaseRefChoice)];
   const filteredBaseRefItems = [
-    ...(baseRefQuery.trim().length === 0 ? [AUTOMATIC_BASE_REF] : []),
+    ...(baseRefSearch.length === 0 ? [AUTOMATIC_BASE_REF] : []),
     ...matchingBaseRefChoices.map(valueForBaseRefChoice),
   ];
   const gitDiff = selectedGitSource?.diff;
@@ -1072,7 +1079,11 @@ export default function DiffPanel({
                     <span className="text-right">Remote</span>
                   </div>
                 </div>
-                <ComboboxEmpty>No matching branches.</ComboboxEmpty>
+                <ComboboxEmpty>
+                  {loadingBaseRefs
+                    ? "Loading branches…"
+                    : !baseRefsError && "No matching branches."}
+                </ComboboxEmpty>
                 <ComboboxList className="max-h-64 min-w-0 overflow-x-hidden">
                   <ComboboxItem
                     className="w-full min-w-0 grid-cols-[1rem_minmax(0,1fr)]"
@@ -1131,6 +1142,7 @@ export default function DiffPanel({
                     );
                   })}
                 </ComboboxList>
+                {baseRefsError && <ComboboxStatus>{baseRefsError}</ComboboxStatus>}
               </ComboboxPopup>
             </Combobox>
           </div>

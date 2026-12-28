@@ -7,7 +7,7 @@ import * as NodeURL from "node:url";
 import * as DesktopAppSettings from "../../settings/DesktopAppSettings.ts";
 import * as Channels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
-import { CopiedFiles } from "./copiedFiles.ts";
+import { CopiedFiles, droppedFileExecuteBits } from "./copiedFiles.ts";
 
 class CopyFileError extends Schema.TaggedError<CopyFileError>()("CopyFileError", {
   cause: Schema.Defect(),
@@ -27,6 +27,13 @@ export function copyFileIpcMethods(
 ) {
   const callers = DesktopIpc.ANY_APP_WINDOW;
   return [
+    DesktopIpc.makeIpcMethod({
+      channel: Channels.DROPPED_FILE_EXECUTE_BITS_CHANNEL,
+      callers,
+      payload: Schema.String,
+      result: Schema.Int,
+      handler: (file) => attempt(() => droppedFileExecuteBits(file)),
+    }),
     DesktopIpc.makeIpcMethod({
       channel: Channels.COPY_ORIGINAL_FILE_CHANNEL,
       callers,

@@ -99,6 +99,17 @@ if (canExposeDesktopApi) {
     for (const listener of focusListeners) listener();
   });
 
+  // A DOM event reaches the same contextual handlers as a host key, without
+  // typing a second time or routing native input straight back into the guest.
+  ipcRenderer.on(
+    IpcChannels.PREVIEW_SHORTCUT_CHANNEL,
+    (_event, tabId: string, key: KeyboardEventInit) => {
+      const page = document.activeElement;
+      if (page?.tagName !== "WEBVIEW" || page.getAttribute("data-preview-tab") !== tabId) return;
+      page.dispatchEvent(new KeyboardEvent("keydown", { ...key, bubbles: true, cancelable: true }));
+    },
+  );
+
   const bridge: DesktopBridge = {
     prepareDesktopMedia: (input) => {
       if (
@@ -121,7 +132,15 @@ if (canExposeDesktopApi) {
     writeLocalStorage: () => ipcRenderer.invoke(IpcChannels.WRITE_LOCAL_STORAGE_CHANNEL),
     ...(clientPlatform === "darwin"
       ? {
+          getFileExecuteBits: async (file) => {
+            const path = webUtils.getPathForFile(file);
+            return path
+              ? ipcRenderer.invoke(IpcChannels.DROPPED_FILE_EXECUTE_BITS_CHANNEL, path)
+              : 0;
+          },
           copyFile: {
+            prepareOriginalDrag: (ticket) =>
+              ipcRenderer.invoke(IpcChannels.PREPARE_ORIGINAL_DRAG_CHANNEL, ticket),
             prepareDrag: (name, bytes) => {
               if (
                 typeof name !== "string" ||

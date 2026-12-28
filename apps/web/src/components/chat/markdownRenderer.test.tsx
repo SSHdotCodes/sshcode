@@ -58,4 +58,18 @@ describe("createMarkdownRenderer", () => {
     render.remember(large, render(large));
     expect(render("Kept *message*")).toBe(element);
   });
+
+  it("reuses a long code answer after remount, but still evicts it under memory pressure", () => {
+    const code = "~~~ts\n" + "const answer = 42; ".repeat(10).concat("\n").repeat(5_000) + "\n~~~";
+    const first = "First example\n\n" + code;
+    const element = render(first);
+    render.remember(first, element);
+    expect(render(first) === element).toBe(true);
+
+    for (const title of ["Second", "Third"]) {
+      const source = title + " example\n\n" + code;
+      render.remember(source, render(source));
+    }
+    expect(render(first) === element).toBe(false);
+  });
 });

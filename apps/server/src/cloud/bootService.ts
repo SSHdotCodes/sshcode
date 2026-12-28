@@ -22,6 +22,7 @@ import {
 } from "./pinnedRuntime.ts";
 import { BOOT_SERVICE_LOG_FILE } from "./serviceLog.ts";
 import {
+  BOOT_SERVICE_UNIT_ENV,
   SERVICE_LAUNCHER_PROTOCOL,
   SERVICE_RESTART_PENDING_FILE,
   SERVICE_STATE_FILE,
@@ -38,7 +39,6 @@ const BOOT_SERVICE_UNIT_FILE = `${BOOT_SERVICE_NAME}.service`;
 // (io.github.sshdotcodes.sshcode), so launchd and TCC records never collide.
 const BOOT_SERVICE_LAUNCHD_LABEL = "io.github.sshdotcodes.sshcode.service";
 const BOOT_SERVICE_PLIST_FILE = `${BOOT_SERVICE_LAUNCHD_LABEL}.plist`;
-const BOOT_SERVICE_UNIT_ENV = "T3_BOOT_SERVICE_UNIT";
 
 /** Where each service manager looks for this user's service. */
 export const bootServiceUnitPaths = (path: Path.Path, homeDir: string) => ({

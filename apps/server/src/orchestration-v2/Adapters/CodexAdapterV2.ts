@@ -137,6 +137,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Cache from "effect/Cache";
@@ -2812,6 +2813,17 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             sharedSkills,
           })
           .pipe(Effect.provideService(Scope.Scope, clientScope));
+        // Codex rejects an overloaded request before acting on it. Keep the same target
+        // and let each caller's existing Stop deadline cover all attempts.
+        const requestInterrupt = (params: CodexSchema.V2TurnInterruptParams) =>
+          client.request("turn/interrupt", params).pipe(
+            Effect.retry({
+              while: (error) =>
+                error._tag === "CodexAppServerRequestError" && error.code === -32001,
+              schedule: Schedule.spaced("1 second"),
+              times: 10,
+            }),
+          );
         // Delegated subagents run in the user's own Codex home, so each one would
         // otherwise stay in the Codex app's recent chats. Archive them when this
         // session closes; resuming one later unarchives it first.
@@ -4096,32 +4108,27 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               if (terminalizedNativeTurns.has(ancestor.nativeTurnId)) {
                 const nativeThreadId = yield* getNativeThreadId(subagent.providerThread);
                 // Fork requests off the notification reader so it can read their responses.
-                yield* client
-                  .request("turn/interrupt", {
-                    threadId: nativeThreadId,
-                    turnId: turn.nativeTurnId,
-                  })
-                  .pipe(
-                    Effect.catch((cause) =>
-                      Effect.logWarning("orchestration-v2.codex-late-subagent-interrupt-failed", {
+                yield* requestInterrupt({
+                  threadId: nativeThreadId,
+                  turnId: turn.nativeTurnId,
+                }).pipe(
+                  Effect.catch((cause) =>
+                    Effect.logWarning("orchestration-v2.codex-late-subagent-interrupt-failed", {
+                      nativeThreadId,
+                      nativeTurnId: turn.nativeTurnId,
+                      cause,
+                    }),
+                  ),
+                  Effect.timeoutOrElse({
+                    duration: "10 seconds",
+                    orElse: () =>
+                      Effect.logWarning("orchestration-v2.codex-late-subagent-interrupt-timeout", {
                         nativeThreadId,
                         nativeTurnId: turn.nativeTurnId,
-                        cause,
                       }),
-                    ),
-                    Effect.timeoutOrElse({
-                      duration: "10 seconds",
-                      orElse: () =>
-                        Effect.logWarning(
-                          "orchestration-v2.codex-late-subagent-interrupt-timeout",
-                          {
-                            nativeThreadId,
-                            nativeTurnId: turn.nativeTurnId,
-                          },
-                        ),
-                    }),
-                    Effect.forkIn(scope),
-                  );
+                  }),
+                  Effect.forkIn(scope),
+                );
                 return;
               }
               ancestor = ancestor.subagent?.parentContext;
@@ -6837,7 +6844,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     Effect.logWarning("orchestration-v2.codex-goal-pause-failed", { cause }),
                   ),
                   Effect.andThen(
-                    client.request("turn/interrupt", {
+                    requestInterrupt({
                       threadId: payload.threadId,
                       turnId: payload.turn.id,
                     }),
@@ -9113,7 +9120,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           });
           if (!finalized) return;
           const threadId = yield* getNativeThreadId(context.providerThread);
-          yield* client.request("turn/interrupt", { threadId, turnId: context.nativeTurnId }).pipe(
+          yield* requestInterrupt({ threadId, turnId: context.nativeTurnId }).pipe(
             Effect.timeout("10 seconds"),
             Effect.catch((cause) =>
               Effect.logWarning("Codex retry interrupt failed", {
@@ -10259,7 +10266,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
               const interruptNativeTurn = (context: ActiveCodexTurnContext) =>
                 Effect.flatMap(getNativeThreadId(context.providerThread), (threadId) =>
-                  client.request("turn/interrupt", { threadId, turnId: context.nativeTurnId }),
+                  requestInterrupt({ threadId, turnId: context.nativeTurnId }),
                 ).pipe(
                   Effect.catchTags({
                     CodexAppServerRequestError: (error) =>
@@ -10333,7 +10340,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       newlyDiscovered,
                       (context) =>
                         Effect.flatMap(getNativeThreadId(context.providerThread), (threadId) =>
-                          client.request("turn/interrupt", {
+                          requestInterrupt({
                             threadId,
                             turnId: context.nativeTurnId,
                           }),
@@ -10716,7 +10723,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   ({ providerThread, nativeTurnId }) =>
                     getNativeThreadId(providerThread).pipe(
                       Effect.flatMap((childThreadId) =>
-                        client.request("turn/interrupt", {
+                        requestInterrupt({
                           threadId: childThreadId,
                           turnId: nativeTurnId,
                         }),

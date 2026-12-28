@@ -124,6 +124,7 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     providerTurnId: ProviderTurnId,
     messageId: MessageId,
     afterRunOrdinal: Schema.optional(Schema.Number),
+    queuePosition: Schema.optional(Schema.Int),
     modelSelection: Schema.optional(ModelSelection),
     steerExistingOnly: Schema.optional(Schema.Boolean),
   }),
@@ -261,8 +262,6 @@ export type OrchestrationEffectStatusV2 = typeof OrchestrationEffectStatusV2.Typ
  */
 export const SETTLED_EFFECT_RETENTION = Duration.days(7);
 const PRUNE_BATCH_SIZE = 500;
-/** No effect is enqueued or retried with a longer delay than this. */
-const LONGEST_DELAY = Duration.minutes(1);
 
 export interface OrchestrationEffectV2 {
   readonly id: string;
@@ -579,18 +578,9 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
     // per-thread lane and cannot delay provider lifecycle effects. A
     // continuation grace waits on purpose, so it has one too: it must not
     // hold back the continuation run it is waiting for.
-    // Nothing waits longer than `LONGEST_DELAY`, so a later date means the computer's
-    // clock was set back since, and the effect is due.
     const claimableCandidatePredicate = (now?: DateTime.Utc, excludeRestartContinuations = false) =>
       sql`
-        ${
-          now === undefined
-            ? sql`1 = 1`
-            : sql`(
-                candidate.available_at <= ${DateTime.formatIso(now)}
-                OR candidate.available_at > ${DateTime.formatIso(DateTime.addDuration(now, LONGEST_DELAY))}
-              )`
-        }
+        ${now === undefined ? sql`1 = 1` : sql`candidate.available_at <= ${DateTime.formatIso(now)}`}
         AND candidate.status = 'pending'
         AND NOT EXISTS (
           SELECT 1
@@ -684,16 +674,37 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         Effect.mapError((cause) => new EffectOutboxError({ operation, cause })),
       );
 
+    // A future write proves the wall clock moved back. Preserve each retry's
+    // own delay, including fractions of a second, and release ready work now.
+    const resetDeadlines = (now: string) =>
+      sql`
+      UPDATE orchestration_v2_effect_outbox
+      SET available_at = strftime(
+        '%Y-%m-%dT%H:%M:%fZ', ${now},
+        printf('+%.3f seconds', max(0, unixepoch(available_at, 'subsec') - unixepoch(updated_at, 'subsec')))
+      ), updated_at = ${now}
+      WHERE status = 'pending' AND updated_at > ${now}
+    `.pipe(Effect.withTracerEnabled(false));
+    let lastClaim: string | undefined;
     const availability = (lane: EffectClaimLane): EffectAvailability => ({
       awaitAvailable: Queue.take(available[lane]),
       nextClaimableAt: Effect.gen(function* () {
-        const rows = yield* sql<{ readonly available_at: string | null }>`
-          SELECT MIN(candidate.available_at) AS available_at
+        const earliest = sql<{ readonly available_at: string; readonly updated_at: string }>`
+          SELECT candidate.available_at, candidate.updated_at
           FROM orchestration_v2_effect_outbox AS candidate
           WHERE ${claimableCandidatePredicate()} AND ${lanePredicate(lane)}
+          ORDER BY candidate.available_at LIMIT 1
         `.pipe(Effect.withTracerEnabled(false));
-        const availableAt = rows[0]?.available_at;
-        if (availableAt === undefined || availableAt === null) return Option.none();
+        let row = (yield* earliest)[0];
+        // The clock can also move between claims or while the server is off.
+        if (row === undefined) return Option.none();
+        const now = DateTime.formatIso(yield* DateTime.now);
+        if (row.updated_at > now) {
+          yield* resetDeadlines(now);
+          row = (yield* earliest)[0];
+          if (row === undefined) return Option.none();
+        }
+        const availableAt = row.available_at;
         const parsed = DateTime.make(availableAt);
         if (Option.isNone(parsed)) {
           return yield* new EffectOutboxError({
@@ -976,6 +987,9 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         Effect.gen(function* () {
           const now = yield* DateTime.now;
           const nowIso = DateTime.formatIso(now);
+          // The clock may also have gone back while the server was off.
+          if (lastClaim === undefined || nowIso < lastClaim) yield* resetDeadlines(nowIso);
+          lastClaim = nowIso;
           const leaseExpiresAt = DateTime.formatIso(
             DateTime.add(now, { milliseconds: Math.max(1, leaseDurationMs) }),
           );

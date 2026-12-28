@@ -316,3 +316,55 @@ it.each([
   await post();
   expect(host.posts[1]?.input).toMatchObject({ verdict: "comment", body: "One more question" });
 });
+
+it("submits the selected verdict with Command+Return only when the button can submit", async () => {
+  const form = (headSha: string) => (
+    <PullRequestReviewForm
+      environmentId={environmentId}
+      reference={reference}
+      headSha={headSha}
+      verdicts={["comment", "approve"]}
+      requestChangesSummaryRequired={false}
+      textareaRef={{ current: null }}
+      pending={false}
+      onPendingChange={() => {}}
+      onSubmitted={() => {}}
+      onRefused={() => {}}
+    />
+  );
+  const enter = (extra = {}) =>
+    act(async () => {
+      renderer!.root.findByType("textarea").props.onKeyDown?.({
+        key: "Enter",
+        metaKey: true,
+        nativeEvent: {},
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+        ...extra,
+      });
+    });
+  const approve = () =>
+    act(() => {
+      renderer!.root
+        .find((node) => typeof node.props.onValueChange === "function")
+        .props.onValueChange("approve");
+    });
+  await open(form("first"));
+  host.answers = [AsyncResult.success(undefined)];
+  await write("");
+  await enter();
+  await approve();
+  await enter({ nativeEvent: { isComposing: true } });
+  await enter({ keyCode: 229 });
+  await enter({ repeat: true });
+  await enter({ shiftKey: true });
+  await enter({ metaKey: false });
+  await act(() => renderer!.update(form("pushed")));
+  await enter();
+  expect(host.posts).toHaveLength(0);
+  await approve();
+  await enter();
+  expect(host.posts.map((post) => post.input)).toEqual([
+    expect.objectContaining({ headSha: "pushed", verdict: "approve", body: "" }),
+  ]);
+});

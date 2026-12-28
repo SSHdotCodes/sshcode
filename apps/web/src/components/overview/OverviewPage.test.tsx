@@ -94,7 +94,7 @@ it("asks to connect a computer only when this app has none of its own", async ()
 
   state.pending = false;
   await act(async () => root.render(<OverviewPage key="hosted" />));
-  expect(container.textContent).toContain("Connect to your Mac");
+  expect(container.textContent).toContain("Connect to a computer");
 });
 
 it("returns to the same spot on Back but starts a fresh visit at the top", async () => {

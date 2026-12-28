@@ -12,7 +12,7 @@ Use Claude Code, Codex, Cursor, and more with your own accounts. Give agents a t
   <img src="docs/pictures/panorama-dawn.png" alt="" width="100%">
 </picture>
 
-**0.7.3 · Apple silicon, macOS 13 or later · [Not notarized](#install) · MIT**
+**0.7.4 · Apple silicon, macOS 13 or later · [Not notarized](#install) · MIT**
 
 SSHCode is an unofficial fork of [T3 Code](https://github.com/pingdotgg/t3code).
 It is not made, endorsed, or supported by T3 Tools Inc.
@@ -20,7 +20,7 @@ It is not made, endorsed, or supported by T3 Tools Inc.
 ## What’s different from T3 Code?
 
 Both apps let you split work across models, give each agent a separate copy of a project, review
-changes, and open pull requests. Both support remote access. Here’s how SSHCode 0.7.3 compares
+changes, and open pull requests. Both support remote access. Here’s how SSHCode 0.7.4 compares
 with [T3 Code on December 25, 2026](https://github.com/pingdotgg/t3code/tree/5c6524073417bfa8456eb7e0cd3c0f6e41f031fd).
 
 ### Adds
@@ -181,8 +181,8 @@ The computer running SSHCode stores your chats and settings in `~/.sshcode`. The
 uses `~/Library/Application Support/sshcode-shared`. Local storage doesn’t mean offline use.
 
 - **Agents and tools.** Your agents can send prompts, files, and command output to their providers. An agent can also write chat titles and commit messages. Tools you connect receive the input they need. The Codex `/feedback` command sends the conversation and Codex logs to OpenAI.
-- **Models and updates.** SSHCode contacts GitHub for its model list, app updates, and LiteLLM’s price table. It can also read public model catalogs and prices from OpenAI, Anthropic, Google, xAI, and OpenRouter. App updates download when you choose. The app checks the Agent Client Protocol registry, npm, and vendors for agent installs and updates. Manage **Provider update checks** in **Settings → General**.
-- **First-message text.** With an OpenRouter key available to all chats, SSHCode can send up to 2,500 characters of your first draft and the attachment count to Perplexity through OpenRouter before you press Send. SSHCode requests zero data retention there. Without that key or if the service fails, SSHCode can use a separately configured Google AI Studio key. Google may retain prompts for abuse checks. Turn off **Ask a decision model** in **Settings → General** to stop these requests.
+- **Models and updates.** SSHCode contacts GitHub for its model list, app updates, and LiteLLM’s price table. It can also read public model catalogs and prices from OpenAI, Anthropic, Google, xAI, and OpenRouter. App updates download when you choose. The app checks the Agent Client Protocol registry, npm, and vendors for agent installs and updates. While a chat is running, it reads the public status pages of Claude, Cursor and Devin if you have them turned on. Manage **Provider update checks** and **Provider incident checks** in **Settings → General**.
+- **Typo fixing.** The app checks your spelling on your own device. It gets the language model for that, about 230 MB, from Hugging Face the first time a message box opens. What you type isn’t sent. Turn off **Fix typos as you type** in **Settings → Chats** to skip the download.
 - **Links.** Reading an X post can contact X’s embed service, FxTwitter, and vxTwitter. **Settings → Appearance → Website icons** starts off. Turn it on and Google’s icon service receives linked site names. Sites an agent browses also receive icon requests.
 - **Analytics and diagnostics.** Public builds send no product analytics or crash reports by default. Product events require both explicit activation and your own PostHog destination. `DO_NOT_TRACK=1` disables those events. OpenTelemetry diagnostics require a receiver you configure. See [telemetry settings](docs/user/telemetry.md).
 
@@ -205,7 +205,7 @@ unset in the build environment. Read the [security guide](SECURITY.md).
 
 ## Build from source
 
-Use Git, Node.js 24 (24.13.1 or newer in the 24.x series) and pnpm through Corepack.
+Use Git and Node.js 24 (24.13.1 or newer in the 24.x series). Vite+ brings the right pnpm.
 For the Mac app, use an Apple silicon Mac with the Xcode command-line tools and Rust.
 
 ### Install vp
@@ -231,7 +231,7 @@ opens the server folder as a project. To try first-time setup, follow
 
 ```bash
 node scripts/build-desktop-artifact.ts --platform mac --target dmg --arch arm64 \
-  --build-version 0.7.3 --output-dir release
+  --build-version 0.7.4 --output-dir release
 ```
 
 Open the disk image in `release/` and drag SSHCode to Applications.

@@ -19,6 +19,8 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
+import { createPinnedLookup } from "../net/publicAddresses.ts";
+
 const HOSTS: ReadonlyArray<string> = ["api.anthropic.com", "api.openai.com"];
 const CONNECT_TIMEOUT = "3 seconds";
 /** All providers are checked together; they share one answer for this long. */
@@ -79,13 +81,11 @@ export const canConnect = (
     };
     lookup(host).then(
       (addresses) => {
-        const first = addresses[0];
-        if (ended || first === undefined) return finish(false);
+        if (ended || addresses.length === 0) return finish(false);
         const options: NodeNet.TcpNetConnectOpts = {
           host,
           port,
-          lookup: (_host, options, done) =>
-            options.all ? done(null, [...addresses]) : done(null, first.address, first.family),
+          lookup: createPinnedLookup(addresses),
         };
         socket = secure
           ? NodeTls.connect({ ...options, servername: host, rejectUnauthorized: false })

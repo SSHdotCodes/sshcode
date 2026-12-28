@@ -8,6 +8,8 @@ import remarkRehype from "remark-rehype";
 import { type PluggableList, unified } from "unified";
 import { VFile } from "vfile";
 
+import { LRUCache } from "../../lib/lruCache";
+
 export type MarkdownUrlTransform = (url: string, key: string, node: Element) => string;
 
 interface MarkdownRendererOptions {
@@ -19,27 +21,28 @@ interface MarkdownRendererOptions {
 
 // Elements are immutable, so a remount (a thread switch, a row scrolled back into view)
 // reuses one instead of parsing again. Parsing is most of the cost of rendering markdown.
-// An element and the hast it keeps hold about 20 bytes per source character, so ~10 MB.
-const MAX_CACHED_CHARS = 500_000;
-const rendered = new Map<string, ReactElement>();
+// A typical element and its hast hold about 20 bytes per source character.
+const CACHE_BYTES = 10_000_000;
+const ENTRY_BYTES = 4_000;
+const MARKUP_BYTES_PER_CHAR = 20;
+const LARGE_FENCE_CHARS = CACHE_BYTES / 4 / MARKUP_BYTES_PER_CHAR;
+const rendered = new LRUCache<ReactElement>(CACHE_BYTES / ENTRY_BYTES, CACHE_BYTES);
 const markdownUrlAttributes = Object.entries(urlAttributes);
-let cachedChars = 0;
 let nextRendererId = 0;
 
-// A short block still holds a whole element tree.
-const ENTRY_OVERHEAD_CHARS = 200;
-const entrySize = (key: string) => key.length + ENTRY_OVERHEAD_CHARS;
+// A long fence is one literal in this tree. Its coloured tokens live in the
+// highlighter's own cache. Count the source key and the literal at two bytes
+// per character each, so revisiting a page of code can skip the parser too.
+const literalLengths = new WeakMap<ReactElement, number>();
 
 function remember(key: string, element: ReactElement) {
-  // One huge message would otherwise evict everything else.
-  if (entrySize(key) > MAX_CACHED_CHARS / 4) return;
-  rendered.set(key, element);
-  cachedChars += entrySize(key);
-  for (const oldest of rendered.keys()) {
-    if (cachedChars <= MAX_CACHED_CHARS) break;
-    rendered.delete(oldest);
-    cachedChars -= entrySize(oldest);
-  }
+  const literal = literalLengths.get(element) ?? 0;
+  const markupBytes = ENTRY_BYTES + MARKUP_BYTES_PER_CHAR * (key.length - literal);
+  const bytes = markupBytes + 4 * literal;
+  // Keep the quarter-cache limit for markup and leave at least half the
+  // cache for other messages even when a single fence dominates the reply.
+  if (markupBytes > CACHE_BYTES / 4 || bytes > CACHE_BYTES / 2) return;
+  rendered.set(key, element, bytes);
 }
 
 /** Renders markdown as react-markdown does, with one processor per plugin set. */
@@ -97,22 +100,31 @@ export function createMarkdownRenderer({
       passNode: true,
     });
 
-  const lookup = (key: string) => {
-    const cached = rendered.get(key);
-    if (cached !== undefined) {
-      // Refresh its place in the eviction order.
-      rendered.delete(key);
-      rendered.set(key, cached);
+  const render = (text: string): ReactElement => {
+    const cached = rendered.get(keyPrefix + text);
+    if (cached) return cached;
+    const tree = parse(text);
+    const result = element(tree);
+    if (text.length >= LARGE_FENCE_CHARS) {
+      for (const node of tree.children) {
+        if (node.type !== "element" || node.tagName !== "pre") continue;
+        const code = node.children[0];
+        if (code?.type !== "element" || code.tagName !== "code") continue;
+        const literal = code.children[0];
+        if (literal?.type === "text" && literal.value.length >= LARGE_FENCE_CHARS) {
+          literalLengths.set(result, Math.min(text.length, literal.value.length));
+          break;
+        }
+      }
     }
-    return cached;
+    return result;
   };
-  const render = (text: string): ReactElement => lookup(keyPrefix + text) ?? element(parse(text));
   const bodyKey = (text: string) => "body:" + keyPrefix + text;
 
   return Object.assign(render, {
     tableSection(text: string, first: boolean, cacheHead = false) {
       const key = first ? "head:" + keyPrefix + text : bodyKey(text);
-      const cached = lookup(key);
+      const cached = rendered.get(key);
       if (cached) return cached;
       const tree = parse(text);
       const nodes = tree.children.filter((child) => child.type !== "text" || child.value.trim());
@@ -129,7 +141,7 @@ export function createMarkdownRenderer({
     },
     remember(text: string, element: ReactElement, body = false) {
       const key = body ? bodyKey(text) : keyPrefix + text;
-      if (!rendered.has(key)) remember(key, element);
+      if (!rendered.get(key)) remember(key, element);
     },
   });
 }

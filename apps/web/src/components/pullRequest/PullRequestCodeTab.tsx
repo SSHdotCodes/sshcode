@@ -10,9 +10,7 @@ import type {
   PullRequestDetailView,
   PullRequestDiffResult,
   PullRequestDiffSide,
-  PullRequestOmittedFileStat,
   PullRequestRef,
-  PullRequestReviewPosition,
   PullRequestReviewThread,
   PullRequestThreadCommentsResult,
 } from "@t3tools/contracts";
@@ -44,7 +42,10 @@ import {
   type ReactNode,
 } from "react";
 
-import { useKeptText } from "~/hooks/useKeptText";
+import { PullRequestReviewPosition } from "@t3tools/contracts";
+import { useShallow } from "zustand/react/shallow";
+import { useComposerDraftStore } from "~/composerDraftStore";
+import { keptTextTarget, useKeptText } from "~/hooks/useKeptText";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { useSessionChoice } from "~/hooks/useSessionChoice";
 import { useClientSettings, useUpdateClientSettings } from "~/hooks/useSettings";
@@ -149,10 +150,7 @@ const PULL_REQUEST_FILE_TREE_STORAGE_KEY = "t3code.pullRequestFileTreeOpen";
 interface DiffSlice {
   /** What was asked for, null being the first slice. Identifies the slice among the loaded ones. */
   readonly cursor: string | null;
-  readonly patch: string;
-  readonly truncated: boolean;
-  readonly nextCursor: string | null;
-  readonly omittedFileStats: ReadonlyArray<PullRequestOmittedFileStat>;
+  readonly data: PullRequestDiffResult;
 }
 
 /**
@@ -168,12 +166,12 @@ const REPLACE_FILE_COUNTS_CSS = `
 
 /** Nothing loaded yet, as one identity, so the memos below do not see a new array every render. */
 const NO_SLICES: ReadonlyArray<DiffSlice> = [];
-const patchHashes = new WeakMap<DiffSlice, number>();
-function patchHash(slice: DiffSlice): number {
-  let hash = patchHashes.get(slice);
-  if (hash === undefined) patchHashes.set(slice, (hash = fnv1a32(slice.patch)));
-  return hash;
-}
+// Keep the parse for as long as the query keeps that exact page. A replacement
+// at the same cursor must never pick up a previous answer's lines.
+const parsedPages = new WeakMap<
+  PullRequestDiffResult,
+  { scope: string; parsed: RenderablePatch | null }
+>();
 
 const threadsByPathCache = new WeakMap<
   ReadonlyArray<PullRequestReviewThread>,
@@ -205,16 +203,41 @@ interface MutableAnnotationGroup {
   draft: boolean;
 }
 
-interface DraftAnchor {
+const LineAddress = Schema.Struct({
+  path: Schema.String,
+  oldPath: Schema.NullOr(Schema.String),
+  position: PullRequestReviewPosition,
+  headSha: Schema.optional(Schema.String),
+});
+type LineAddress = typeof LineAddress.Type;
+const decodeLineAddress = Schema.decodeUnknownOption(Schema.fromJsonString(LineAddress));
+const lineBoxPrefix = (readerKey: string) => `pull-request-line:${readerKey}:`;
+
+function lineBox(readerKey: string, address: LineAddress) {
+  const prefix = lineBoxPrefix(readerKey);
+  // Older drafts knew only their line and side. Keep opening them on that line.
+  const legacy = `${prefix}${address.path}:${JSON.stringify(getReviewPositionAnchor(address.position))}`;
+  if (useComposerDraftStore.getState().getComposerDraft(keptTextTarget(legacy))?.prompt)
+    return legacy;
+  return prefix + JSON.stringify(address);
+}
+
+function pendingLine(address: LineAddress, body: string): PendingReviewComment {
+  return {
+    id: nextPendingReviewCommentId(),
+    path: address.path,
+    ...(address.oldPath === null ? {} : { oldPath: address.oldPath }),
+    position: address.position,
+    body,
+    ...(address.headSha === undefined ? {} : { headSha: address.headSha }),
+  };
+}
+
+interface DraftAnchor extends LineAddress {
+  readonly box: string;
   readonly fileKey: string;
   /** The file as it was when the lines were chosen; a push can change it while the reader types. */
   readonly file: FileDiffMetadata;
-  /** The commit the lines were chosen at, where the host names it. */
-  readonly headSha: string | undefined;
-  readonly path: string;
-  /** What the file was called before the change, for the hosts that resolve a position by both. */
-  readonly oldPath: string | null;
-  readonly position: PullRequestReviewPosition;
   /** The whole selection, which the comment collapses to one line but a question keeps. */
   readonly range: SelectedLineRange;
 }
@@ -240,13 +263,15 @@ function LineCommentDraft({
   onCancel,
   onComment,
   onAddToAgent,
+  recovered = false,
   ...props
 }: Pick<ComponentProps<typeof DiffCommentAnnotation>, "rangeLabel" | "onCancel" | "onComment"> & {
   readonly box: string;
+  readonly recovered?: boolean;
   readonly onAddToAgent?: ((text: string) => void) | undefined;
 }) {
   const [text, setText] = useKeptText(box);
-  const [focusOnMount] = useState(() => mayFocusKeptBox(box));
+  const [focusOnMount] = useState(() => !recovered && mayFocusKeptBox(box));
   return (
     <div data-kept-box={box}>
       <DiffCommentAnnotation
@@ -278,6 +303,65 @@ function LineCommentDraft({
       />
     </div>
   );
+}
+
+/** A restart loses the selection, and a push can take the whole file away. Keep
+ * the box reachable with its original address in both cases. */
+function UnfinishedLineComments({
+  readerKey,
+  inlineBox,
+  headSha,
+  onDone,
+}: {
+  readerKey: string;
+  inlineBox: string | undefined;
+  headSha: string | undefined;
+  onDone: (box: string, comment?: PendingReviewComment) => void;
+}) {
+  const prefix = lineBoxPrefix(readerKey);
+  const start = keptTextTarget(prefix);
+  const inline = inlineBox && keptTextTarget(inlineBox);
+  const [editing, setEditing] = useState<string | null>(null);
+  const keys = useComposerDraftStore(
+    useShallow(({ draftsByThreadKey }) =>
+      Object.keys(draftsByThreadKey).filter((key) => key !== inline && key.startsWith(start)),
+    ),
+  );
+  // Deleting all the words removes the stored draft, even mid-edit.
+  const visible =
+    editing && editing !== inline && !keys.includes(editing) ? [...keys, editing] : keys;
+  return visible.map((key) => {
+    const encoded = key.slice(start.length);
+    const decoded = decodeLineAddress(encoded);
+    if (decoded._tag === "None") return null;
+    const address = decoded.value;
+    const box = prefix + encoded;
+    const label = `${address.path}:${getReviewPositionAnchor(address.position).line}`;
+    const moved = address.headSha && headSha && address.headSha !== headSha;
+    const finish = (body?: string) => {
+      setEditing(null);
+      onDone(box, body === undefined ? undefined : pendingLine(address, body));
+    };
+    return (
+      <div
+        key={key}
+        className="border-b border-border/60"
+        onFocus={() => setEditing(key)}
+        onBlur={() => setEditing(null)}
+      >
+        <p className="truncate px-3 pt-2 text-xs text-muted-foreground">
+          {moved ? "Draft from before the last push" : "Unfinished comment"} · {label}
+        </p>
+        <LineCommentDraft
+          recovered
+          box={box}
+          rangeLabel={label}
+          onCancel={() => finish()}
+          onComment={finish}
+        />
+      </div>
+    );
+  });
 }
 
 /** A range of the diff and the reader's request for the agent. */
@@ -384,8 +468,7 @@ function PullRequestCodeTab({
     readonly headSha?: string | undefined;
     /** Set while the slices are read again one after the other, new for each one asked for. */
     readonly rereading?: { readonly headSha: string | undefined };
-  }>({ key: "", cursor: null, slices: NO_SLICES });
-  const parseCache = useRef(new Map<string, RenderablePatch>());
+  }>({ key: readerKey, cursor: null, slices: NO_SLICES });
   const [viewer, setViewer] = useState<CodeViewHandle<ReviewAnnotationGroup, undefined> | null>(
     null,
   );
@@ -406,21 +489,20 @@ function PullRequestCodeTab({
     setFoldOverride(left.foldOverride);
     setVisibleCommitCount(COMMIT_PAGE_SIZE);
     setOrphansOpen(false);
-    setSliceState({ key: scopeKey, cursor: null, slices: NO_SLICES });
-    parseCache.current.clear();
-  }, [readerKey, scopeKey]);
+    setSliceState({ key: readerKey, cursor: null, slices: NO_SLICES });
+  }, [readerKey]);
 
-  const loadedSlices = sliceState.key === scopeKey ? sliceState.slices : NO_SLICES;
-  const rereading = sliceState.key === scopeKey ? sliceState.rereading : undefined;
+  const heldSlices = sliceState.key === readerKey ? sliceState.slices : NO_SLICES;
+  const rereading = sliceState.key === readerKey ? sliceState.rereading : undefined;
   // What the line numbers on screen count in: the page can know of a push before the diff does.
-  const shownHeadSha = sliceState.key === scopeKey ? sliceState.headSha : undefined;
+  const shownHeadSha = heldSlices.length === 0 ? detail.headSha : sliceState.headSha;
   // A push can arrive with a later page, even during a reread for a previous push.
   // Its cursor says nothing about the pages before it. Check those first.
   const restart =
-    loadedSlices.length > 0 &&
+    heldSlices.length > 0 &&
     detail.headSha !== undefined &&
     detail.headSha !== (rereading?.headSha ?? shownHeadSha);
-  const cursor = !restart && sliceState.key === scopeKey ? sliceState.cursor : null;
+  const cursor = !restart && sliceState.key === readerKey ? sliceState.cursor : null;
   const diffQuery = useEnvironmentQuery(
     pullRequestEnvironment.diff({
       environmentId,
@@ -433,6 +515,14 @@ function PullRequestCodeTab({
   );
   // Asks for the slice again, and remembers the answer it has now: that one is not the new one.
   const diffData = diffQuery.data;
+  // A cached first page is already readable. Waiting for the accumulation effect
+  // would briefly tell the reader this pull request has no changes.
+  const firstPage = useMemo(
+    () => (cursor === null && diffData !== null ? [{ cursor, data: diffData }] : NO_SLICES),
+    [cursor, diffData],
+  );
+  const loadedSlices =
+    sliceState.key === readerKey && heldSlices.length === 0 ? firstPage : heldSlices;
   const readAnswers = useRef(new WeakSet<PullRequestDiffResult>());
   const answerBeforeReread = useRef<typeof diffData>(null);
   const readSliceAgain = useEffectEvent(() => {
@@ -463,28 +553,25 @@ function PullRequestCodeTab({
         return { ...previous, cursor: null, rereading: { headSha: detail.headSha } };
       }
       if (diffData === null) return previous;
-      const slices = previous.key === scopeKey ? previous.slices : NO_SLICES;
-      const next = {
-        cursor,
-        patch: diffData.patch,
-        truncated: diffData.truncated,
-        nextCursor: diffData.nextCursor,
-        omittedFileStats: diffData.omittedFileStats ?? [],
-      };
+      const slices = previous.key === readerKey ? previous.slices : NO_SLICES;
+      if (slices.length === 0 && cursor === null) {
+        return { key: readerKey, cursor, slices: firstPage, headSha: detail.headSha };
+      }
+      const next = { cursor, data: diffData };
       const index = slices.findIndex((slice) => slice.cursor === cursor);
       if (index === -1) {
         const headSha = slices.length === 0 ? detail.headSha : previous.headSha;
-        return { key: scopeKey, cursor, slices: [...slices, next], headSha };
+        return { key: readerKey, cursor, slices: [...slices, next], headSha };
       }
-      const existing = slices[index];
+      const existing = slices[index]?.data;
       if (
         existing !== undefined &&
-        existing.patch === next.patch &&
-        existing.truncated === next.truncated &&
-        existing.nextCursor === next.nextCursor &&
-        existing.omittedFileStats.length === next.omittedFileStats.length &&
-        existing.omittedFileStats.every((file, index) => {
-          const refreshed = next.omittedFileStats[index];
+        existing.patch === diffData.patch &&
+        existing.truncated === diffData.truncated &&
+        existing.nextCursor === diffData.nextCursor &&
+        (existing.omittedFileStats?.length ?? 0) === (diffData.omittedFileStats?.length ?? 0) &&
+        (existing.omittedFileStats ?? []).every((file, index) => {
+          const refreshed = diffData.omittedFileStats?.[index];
           return (
             refreshed !== undefined &&
             refreshed.path === file.path &&
@@ -499,19 +586,19 @@ function PullRequestCodeTab({
         const following = slices[index + 1];
         return following === undefined ||
           (detail.headSha !== undefined && detail.headSha === previous.headSha)
-          ? { key: scopeKey, cursor, slices, headSha: detail.headSha }
+          ? { key: readerKey, cursor, slices, headSha: detail.headSha }
           : { ...previous, cursor: following.cursor, rereading: { headSha: detail.headSha } };
       }
       // A page that came back different means the diff moved under the review. The slices
       // after it go with the replacement: their cursors were positions in the old diff.
       return {
-        key: scopeKey,
+        key: readerKey,
         cursor,
         slices: [...slices.slice(0, index), next],
         headSha: detail.headSha,
       };
     });
-  }, [cursor, detail.headSha, diffData, rereading, restart, scopeKey]);
+  }, [cursor, detail.headSha, diffData, firstPage, rereading, restart, readerKey]);
   const reviewKey = referenceKey;
   const pendingComments = usePendingReviewComments(reference);
   const addComment = usePullRequestReviewStore((store) => store.addComment);
@@ -560,20 +647,18 @@ function PullRequestCodeTab({
   // the tokenizer caches against, so a theme change is still a fresh parse.
   const parsedSlices = useMemo(
     () =>
-      loadedSlices.map((slice) => {
-        // The patch's own hash is part of the key: a refreshed page reuses its cursor, and a
-        // key of position alone would keep handing back the parse of the patch it replaced.
-        const cacheKey = `pull-request:${scopeKey}:${resolvedTheme}:${ignoreWhitespace}:${slice.cursor ?? "first"}:${patchHash(slice)}`;
-        const cached = parseCache.current.get(cacheKey);
-        if (cached) return cached;
-        const parsed = getRenderablePatch(slice.patch, cacheKey, {
+      loadedSlices.map(({ cursor, data }) => {
+        const scope = `pull-request:${readerKey}:${resolvedTheme}:${ignoreWhitespace}:${cursor ?? "first"}`;
+        const cached = parsedPages.get(data);
+        if (cached?.scope === scope) return cached.parsed;
+        const parsed = getRenderablePatch(data.patch, `${scope}:${fnv1a32(data.patch)}`, {
           compactPartialHunkOffsets: true,
           ignoreWhitespace,
         });
-        if (parsed) parseCache.current.set(cacheKey, parsed);
+        parsedPages.set(data, { scope, parsed });
         return parsed;
       }),
-    [loadedSlices, resolvedTheme, scopeKey, ignoreWhitespace],
+    [loadedSlices, resolvedTheme, readerKey, ignoreWhitespace],
   );
   // Ordered within a slice rather than across them: ordering the accumulated set would let a late
   // slice push a file the reader is part way through further down the page.
@@ -623,17 +708,17 @@ function PullRequestCodeTab({
     if (appliedRefreshToken.current === refreshToken) return;
     appliedRefreshToken.current = refreshToken;
     setSliceState((previous) => ({
-      ...(previous.key === scopeKey ? previous : { key: scopeKey, slices: NO_SLICES }),
+      ...(previous.key === readerKey ? previous : { key: readerKey, slices: NO_SLICES }),
       cursor: null,
       rereading: { headSha: detail.headSha },
     }));
     refreshFilesViewed();
-  }, [refreshToken, scopeKey, refreshFilesViewed, detail.headSha]);
-  const nextCursor = loadedSlices.at(-1)?.nextCursor ?? null;
+  }, [refreshToken, readerKey, refreshFilesViewed, detail.headSha]);
+  const nextCursor = loadedSlices.at(-1)?.data.nextCursor ?? null;
   // What a slice withheld: the host declining to inline part of it, or a patch the viewer could
   // not structure and so dropped. Neither says anything about there being more to fetch.
   const withheldContent =
-    loadedSlices.some((slice) => slice.truncated) ||
+    loadedSlices.some((slice) => slice.data.truncated) ||
     parsedSlices.some((parsed) => parsed?.kind === "raw");
 
   // Placing a conversation takes more than its file being in the diff: its line has to fall
@@ -705,6 +790,7 @@ function PullRequestCodeTab({
           for (const comment of pendingComments) {
             if (comment.path !== path) continue;
             const anchor = getReviewPositionAnchor(comment.position);
+            if (!isLineInFileDiff(fileDiff, anchor.side, anchor.line)) continue;
             groupAt(anchor.side, anchor.line).pending.push(comment);
           }
         }
@@ -806,7 +892,7 @@ function PullRequestCodeTab({
     () =>
       new Map(
         loadedSlices.flatMap((slice) =>
-          slice.omittedFileStats.map((file) => [file.path, file] as const),
+          (slice.data.omittedFileStats ?? []).map((file) => [file.path, file] as const),
         ),
       ),
     [loadedSlices],
@@ -915,7 +1001,7 @@ function PullRequestCodeTab({
     },
     [place],
   );
-  const requestTreeReveal = useCodeViewFileReveal(viewer, scopeKey);
+  const requestTreeReveal = useCodeViewFileReveal(viewer, readerKey);
   const revealFile = useCallback(
     (path: string) => {
       const item = items.find((candidate) => resolveFileDiffPath(candidate.fileDiff) === path);
@@ -997,17 +1083,15 @@ function PullRequestCodeTab({
         resolveDiffReviewPosition(file, range.end, side);
       if (position === null) return;
       if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
-      setDraft({
-        fileKey: item.id,
-        file,
-        headSha: shownHeadSha,
+      const address = {
         path,
         oldPath: previousPath === path ? null : previousPath,
         position,
-        range,
-      });
+        headSha: shownHeadSha,
+      };
+      setDraft({ ...address, box: lineBox(readerKey, address), fileKey: item.id, file, range });
     },
-    [canCommentOnLines, files, parsedSlices, shownHeadSha],
+    [canCommentOnLines, files, parsedSlices, readerKey, shownHeadSha],
   );
 
   // Built here because the parsed diff only lives here, and built by the same function the
@@ -1304,7 +1388,7 @@ function PullRequestCodeTab({
         ))}
         {annotation.metadata.draft && draft ? (
           <LineCommentDraft
-            box={`pull-request-line:${environmentId}:${reviewKey}:${draft.path}:${JSON.stringify(getReviewPositionAnchor(draft.position))}`}
+            box={draft.box}
             rangeLabel={`${draft.path}:${getReviewPositionAnchor(draft.position).line}`}
             onAddToAgent={
               onAddToAgentSelection &&
@@ -1318,14 +1402,7 @@ function PullRequestCodeTab({
               setSelectedLines(null);
             }}
             onComment={(body) => {
-              addComment(reviewKey, {
-                id: nextPendingReviewCommentId(),
-                path: draft.path,
-                ...(draft.oldPath === null ? {} : { oldPath: draft.oldPath }),
-                position: draft.position,
-                body,
-                ...(draft.headSha === undefined ? {} : { headSha: draft.headSha }),
-              });
+              addComment(reviewKey, pendingLine(draft, body));
               setDraft(null);
               setSelectedLines(null);
             }}
@@ -1336,7 +1413,6 @@ function PullRequestCodeTab({
     [
       addComment,
       draft,
-      environmentId,
       finishSelection,
       onAddToAgentSelection,
       removeComment,
@@ -1707,12 +1783,58 @@ function PullRequestCodeTab({
       </FileSurfaceNotice>
     ) : null;
 
+  const outside =
+    commit === null && sliceState.key === readerKey ? (
+      <div className="max-h-52 shrink-0 overflow-auto empty:hidden">
+        {canCommentOnLines ? (
+          <UnfinishedLineComments
+            key={readerKey}
+            readerKey={readerKey}
+            inlineBox={draftFile ? draft?.box : undefined}
+            headSha={shownHeadSha}
+            onDone={(box, comment) => {
+              if (comment) addComment(reviewKey, comment);
+              if (box === draft?.box) {
+                setDraft(null);
+                setSelectedLines(null);
+              }
+            }}
+          />
+        ) : null}
+        {nextCursor === null &&
+          loadedSlices.length > 0 &&
+          pendingComments.map((comment) => {
+            const { side, line } = getReviewPositionAnchor(comment.position);
+            if (
+              files.some(
+                (file) =>
+                  resolveFileDiffPath(file) === comment.path && isLineInFileDiff(file, side, line),
+              )
+            )
+              return null;
+            return (
+              <div key={comment.id}>
+                <p className="truncate px-3 pt-2 text-xs text-muted-foreground">
+                  {comment.path}:{line}
+                </p>
+                <PendingReviewCommentCard
+                  comment={comment}
+                  headSha={shownHeadSha}
+                  onRemove={() => removeComment(reviewKey, comment.id)}
+                />
+              </div>
+            );
+          })}
+      </div>
+    ) : null;
+
   // The toolbar rides above every branch below, not just the one with a patch in it: a commit
   // whose diff is empty or unreadable still needs the scope dropdown that got the reader there.
   const withToolbar = (body: ReactNode) => (
     <div className="flex h-full min-h-0 flex-col">
       {toolbar}
       {refreshFailure}
+      {outside}
       <div ref={scrollerRef} className="min-h-0 flex-1 overflow-auto">
         {body}
       </div>
@@ -1721,7 +1843,7 @@ function PullRequestCodeTab({
 
   // Under the toolbar rather than in place of it, so choosing a commit does not take the
   // dropdown that was just used off the screen while its diff loads.
-  if (diffQuery.isPending && loadedSlices.length === 0) {
+  if ((diffQuery.isPending || sliceState.key !== readerKey) && loadedSlices.length === 0) {
     return withToolbar(<DiffPanelLoadingState label="Loading pull request diff…" />);
   }
 
@@ -1793,6 +1915,7 @@ function PullRequestCodeTab({
     <div className="flex h-full min-h-0 flex-col">
       {toolbar}
       {refreshFailure}
+      {outside}
       {/* Above the code, closed, and counted: these belong to the change rather than to any
             line of it, and in the stream they read as cards dropped into the patch. */}
       {orphanFiles.size > 0 ? (

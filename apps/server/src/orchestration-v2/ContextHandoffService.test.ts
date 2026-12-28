@@ -1,12 +1,19 @@
+import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import { assert, it } from "@effect/vitest";
 import {
   MessageId,
   ProviderInstanceId,
   ProviderThreadId,
   RunId,
+  ScheduledTaskId,
   ThreadId,
   TurnItemId,
-  type OrchestrationV2TurnItem,
+  OrchestrationV2TurnItem,
+  EventId,
+  ProjectId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -17,6 +24,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as ServerConfig from "../config.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { historicalMessage, selectHistory } from "@t3tools/provider-core/server/handoffBudget";
 
 const layerTest = ContextHandoffService.layer.pipe(
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-context-handoff-" })),
@@ -73,6 +81,31 @@ function importedItem(
         streaming: false,
       };
 }
+
+it("keeps typed instructions ahead of scheduled and agent prompts in a tight handoff", () => {
+  const prompt = (ordinal: number, text: string) => {
+    const item = importedItem({ role: "user", id: String(ordinal), text, ordinal });
+    if (item.type !== "user_message") throw new Error("Expected a user message");
+    return item;
+  };
+  const messages = [
+    {
+      ...prompt(1, "Run checks and summarize the results of the nightly build."),
+      createdBy: "agent" as const,
+    },
+    prompt(2, "Keep the original."),
+    prompt(3, "Work on a copy."),
+    {
+      ...prompt(4, "Repeat checks and report any errors since the previous nightly build."),
+      scheduledTaskId: ScheduledTaskId.make("check"),
+    },
+  ].map((item) => historicalMessage(item)!);
+  const result = selectHistory({ messages, coverage: "History", budget: 1050 });
+  assert.deepEqual(
+    result.messages.map((item) => item.text),
+    ["Keep the original.", "Work on a copy."],
+  );
+});
 
 it.layer(layerTest)("ContextHandoffService legacy import", (it) => {
   it.effect("leaves withdrawn replies out of fork summaries and history", () =>
@@ -328,6 +361,125 @@ it.layer(layerTest)("ContextHandoffService legacy import", (it) => {
       assert.include(handoff.summaryText, "User:\n... ");
       assert.include(handoff.summaryText, "LATEST_SINGLE_TOKEN");
       assert.notInclude(handoff.summaryText, "\ufffd");
+    }),
+  );
+});
+
+const encodeItems = Schema.encodeEffect(
+  Schema.fromJsonString(Schema.Array(OrchestrationV2TurnItem)),
+);
+const storedLayer = Layer.merge(
+  layerTest,
+  ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+);
+it.layer(storedLayer)("switching providers with stored history", (it) => {
+  it.effect("keeps the same handoff without reading the bodies of old commands", () =>
+    Effect.gen(function* () {
+      const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.make("thread:legacy-context");
+      const now = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
+      const provider = ProviderInstanceId.make("codex");
+      const runId = RunId.make("run:history");
+      yield* store.apply({
+        id: EventId.make("event:history"),
+        type: "thread.created",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: threadId,
+          createdBy: "user",
+          creationSource: "web",
+          projectId: ProjectId.make("project:history"),
+          title: "History",
+          providerInstanceId: provider,
+          modelSelection: { instanceId: provider, model: "test" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+      });
+      const items = Array.from({ length: 1800 }, (_, index) => {
+        const source = importedItem({
+          role: index % 83 === 0 ? "user" : "assistant",
+          id: String(index),
+          text: "Review the changes " + index,
+          ordinal: index,
+        });
+        if (source.type !== "user_message" && source.type !== "assistant_message")
+          throw new Error("Expected a message");
+        const item = { ...source, runId };
+        if (source.type === "user_message" && (index === 0 || index > 1700))
+          return { ...item, scheduledTaskId: ScheduledTaskId.make("scan") };
+        if (index % 83 === 0 || index % 103 === 0) return item;
+        if (index % 31 === 0)
+          return {
+            ...item,
+            type: "file_change" as const,
+            fileName: "file" + index + ".ts",
+            additions: 1,
+            deletions: 0,
+            diffStr: "+line",
+          };
+        return {
+          ...item,
+          type: "command_execution" as const,
+          input: "build " + index,
+          output: "working\n".repeat(60),
+          exitCode: 0,
+        };
+      });
+      const encoded = yield* encodeItems(items);
+      yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+        (thread_id, run_id, turn_item_id, ordinal, type, status, updated_at, payload_json)
+        SELECT ${threadId}, ${runId}, json_extract(value,'$.id'), json_extract(value,'$.ordinal'),
+          json_extract(value,'$.type'), 'completed', 'now', value FROM json_each(${encoded})`;
+      const target = {
+        threadId,
+        targetRunId: RunId.make("run:next"),
+        transferId: null,
+        fromProviderThreadIds: [],
+        toProviderThreadId: ProviderThreadId.make("provider-thread:next"),
+        fromProviderInstanceId: provider,
+        toProviderInstanceId: ProviderInstanceId.make("other"),
+        coveredRunOrdinals: { from: 1, to: 1 },
+        strategy: "full_thread_summary" as const,
+        createdAt: now,
+      };
+      const complete = yield* ContextHandoffService.readHandoffHistory(
+        store.getThreadRecords,
+        threadId,
+        [runId],
+        true,
+      );
+      const before = yield* service.prepareProviderHandoff({ ...target, items: complete });
+      const omitted = before.history!.omittedItemIds!;
+      assert.isAbove(omitted.length, 500);
+      // A record outside the budget still contributes its id. Reading its body would fail.
+      yield* sql`UPDATE orchestration_v2_projection_turn_items SET payload_json = '{}'
+        WHERE turn_item_id = ${omitted.find((id) => complete.some((item) => item.type === "command_execution" && item.id === id))!}`;
+      const history = yield* ContextHandoffService.readProviderSwitchHistory(
+        store,
+        threadId,
+        [runId],
+        true,
+        [],
+      );
+      const after = yield* service.prepareProviderHandoff({ ...target, items: history });
+      assert.equal(after.summaryText, before.summaryText);
+      assert.deepStrictEqual(after.history, before.history);
     }),
   );
 });

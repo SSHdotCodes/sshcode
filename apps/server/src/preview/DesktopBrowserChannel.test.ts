@@ -138,6 +138,12 @@ it("does not release a tab's new connection when its old one closes late", () =>
     const key = { threadId: "thread-1", tabId: "tab-1" };
     NodeFS.writeSync(eventFd, `${JSON.stringify({ type: "attached", ...key })}\n`);
     expect(yield* channel.awaitAttached(key, "5 seconds")).toBe(true);
+    const fresh = { ...key, tabId: "new-tab" };
+    NodeFS.writeSync(
+      eventFd,
+      `${JSON.stringify({ type: "attached", ...fresh, awaitingNavigation: true })}\n`,
+    );
+    expect(yield* channel.awaitAttached(fresh, "5 seconds")).toBe("navigate");
 
     const oldScope = yield* Scope.make();
     yield* channel.endpoint(key).pipe(Scope.provide(oldScope));

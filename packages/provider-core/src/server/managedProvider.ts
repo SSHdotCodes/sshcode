@@ -8,6 +8,7 @@ import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgro
 import * as Cause from "effect/Cause";
 import * as Exit from "effect/Exit";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -96,12 +97,20 @@ const withoutInternet = (last: ServerProvider, checked: ServerProvider): ServerP
   };
 };
 
-/**
- * Why a status check was asked for. `explicit` comes from a client or agent,
- * `background` from the registry's usage poll; the timer splits into its plain
- * `periodic` wait and the `recheck` of a provider left in `error`.
- */
-type RefreshReason = "startup" | "explicit" | "background" | "periodic" | "recheck" | "sign-in";
+/** The automatic catalog sweep uses the same fresh checks as the model picker. */
+export const ScheduledCatalogRefresh = Context.Reference<boolean>(
+  "@t3tools/provider-core/ScheduledCatalogRefresh",
+  { defaultValue: () => false },
+);
+
+type RefreshReason =
+  | "startup"
+  | "explicit"
+  | "catalog"
+  | "background"
+  | "periodic"
+  | "recheck"
+  | "sign-in";
 
 // Each `refreshSnapshot` span carries `provider.refresh.slot`, a number that
 // tells sources apart within one server run without naming any of them, so
@@ -739,8 +748,13 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   // If a timer, file watcher or usage poll started first, follow it with one
   // fresh check. These internal passes can bypass the registry's own queue.
   const refreshSnapshot = Effect.fn("refreshSnapshot")(function* (reason: RefreshReason) {
-    const kind: RefreshKind = reason === "startup" || reason === "explicit" ? reason : "background";
-    const background = reason !== "explicit" && reason !== "sign-in";
+    const kind: RefreshKind =
+      reason === "catalog"
+        ? "explicit"
+        : reason === "startup" || reason === "explicit"
+          ? reason
+          : "background";
+    const background = kind !== "explicit" && reason !== "sign-in";
     yield* Effect.annotateCurrentSpan({
       "provider.refresh.slot": refreshSlot,
       "provider.refresh.reason": reason,
@@ -999,11 +1013,20 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     republish: Effect.suspend(() =>
       PubSub.publish(changesPubSub, Ref.getUnsafe(snapshotStateRef).snapshot).pipe(Effect.asVoid),
     ),
-    refresh: refreshSnapshot("explicit").pipe(
-      Effect.tap(() => resumePlainInterval),
-      Effect.tapError(Effect.logError),
-      Effect.orDie,
-    ),
+    refresh: Effect.gen(function* () {
+      const scheduled = yield* ScheduledCatalogRefresh;
+      const before = scheduled ? yield* Ref.get(lastProbedFindingsRef) : null;
+      const checked = yield* refreshSnapshot(scheduled ? "catalog" : "explicit");
+      // A timer finding the same healthy account isn't a sign of use. A change
+      // in the models published later also wakes the timer in publishEnrichedSnapshot.
+      if (
+        before === null ||
+        checked.status !== "ready" ||
+        before !== (yield* Ref.get(lastProbedFindingsRef))
+      )
+        yield* resumePlainInterval;
+      return checked;
+    }).pipe(Effect.tapError(Effect.logError), Effect.orDie),
     refreshBackground: refreshSnapshot("background").pipe(
       Effect.tapError(Effect.logError),
       Effect.orDie,

@@ -7,7 +7,8 @@ import {
 } from "@tanstack/react-router";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { MessageId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts";
-import { act, type ReactNode } from "react";
+import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
+import { act, useImperativeHandle, type ReactNode, type Ref } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
@@ -17,6 +18,7 @@ import ChatView from "./ChatView";
 import { KeptChatPane } from "./chat/KeptChatPane";
 import type { EditQueuedRunRequest } from "./chat/QueuedRunsControl";
 import { persistQueuedEditImages } from "./chat/queuedMessageEdit";
+import { pendingDraftWork } from "./chat/pendingDraftWork";
 import { useRecoveredQueuedEdits } from "./chat/recoveredQueuedEdits";
 import { toastManager } from "./ui/toast";
 
@@ -31,9 +33,9 @@ vi.mock("../state/entities", async (load) => ({
   useThreadProjection: () => detail,
   useThreadVisibleTurnItems: () => detail.projection.visibleTurnItems,
 }));
-vi.mock("@t3tools/client-runtime/thread-media", async (load) => ({
-  ...(await load<typeof import("@t3tools/client-runtime/thread-media")>()),
-  threadHasMedia: () => true,
+vi.mock("./chat/useChatTranscript", async (load) => ({
+  ...(await load<typeof import("./chat/useChatTranscript")>()),
+  useChatHasMedia: () => true,
 }));
 vi.mock("./chat/ChatHeader", () => ({
   ChatHeader: ({ onOpenMedia }: { onOpenMedia: () => void }) => (
@@ -70,10 +72,26 @@ vi.mock("./chat/MessagesTimeline", () => ({
     </div>
   ),
 }));
+const composer = vi.hoisted(() => ({
+  resetCursorState: vi.fn(),
+}));
 vi.mock("./chat/ChatComposer", () => ({
-  ChatComposer: ({ queuedRunsControl }: { queuedRunsControl: ReactNode }) => (
-    <>{queuedRunsControl}</>
-  ),
+  ChatComposer: ({
+    queuedRunsControl,
+    composerRef,
+  }: {
+    queuedRunsControl: ReactNode;
+    composerRef?: Ref<{
+      focusAtEnd: () => void;
+      resetCursorState: typeof composer.resetCursorState;
+    }>;
+  }) => {
+    useImperativeHandle(composerRef, () => ({
+      focusAtEnd: () => {},
+      resetCursorState: composer.resetCursorState,
+    }));
+    return <>{queuedRunsControl}</>;
+  },
 }));
 vi.mock("./chat/QueuedRunsControl", () => ({
   QueuedRunsControl: ({
@@ -190,7 +208,16 @@ it("an untouched edit of a queued message follows what another device saved", as
   const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
   const draftId = DraftId.make(`queued-edit:${threadKey}:dequeued`);
   const shown = () => useComposerDraftStore.getState().getComposerDraft(draftId)?.prompt;
-  const messageSays = async (text: string) => {
+  const messageSays = async (
+    text: string,
+    attachments: ReadonlyArray<{
+      type: "image";
+      id: string;
+      name: string;
+      mimeType: string;
+      sizeBytes: number;
+    }> = [],
+  ) => {
     detail = {
       projection: {
         ...projection,
@@ -205,7 +232,7 @@ it("an untouched edit of a queued message follows what another device saved", as
             completedAt: null,
           },
         ],
-        messages: [{ id: MessageId.make("message"), text, attachments: [] }],
+        messages: [{ id: MessageId.make("message"), text, attachments }],
       } as unknown as typeof projection,
     };
     await render(true);
@@ -219,8 +246,52 @@ it("an untouched edit of a queued message follows what another device saved", as
   await messageSays("newer words");
   expect(shown()).toBe("newer words");
 
+  pendingDraftWork.begin(draftId);
+  pendingDraftWork.begin(draftId);
+  await messageSays("superseded remote edit");
+  await messageSays("remote edit while attaching");
+  await act(async () => pendingDraftWork.end(draftId));
+  expect(shown()).toBe("newer words");
+  // The file was rejected and nothing has changed locally.
+  await act(async () => pendingDraftWork.end(draftId));
+  expect(shown()).toBe("remote edit while attaching");
+
+  // A prepared image releases its preparing placeholder right before joining the draft store
+  // in the same synchronous turn; the remote edit must not overwrite the draft in between.
+  pendingDraftWork.begin(draftId);
+  await messageSays("remote edit while image finished");
+  await act(async () => {
+    pendingDraftWork.end(draftId);
+    expect(
+      useComposerDraftStore.getState().addImages(draftId, [
+        {
+          type: "image",
+          id: "img-1",
+          name: "shot.png",
+          mimeType: "image/png",
+          sizeBytes: 4,
+          previewUrl: "blob:shot",
+          file: new File(["test"], "shot.png", { type: "image/png" }),
+        },
+      ]),
+    ).toEqual(["img-1"]);
+  });
+  expect(shown()).toBe("remote edit while attaching");
+
+  await act(async () => useComposerDraftStore.getState().removeImage(draftId, "img-1"));
+  composer.resetCursorState.mockClear();
+  await messageSays(ATTACHMENT_ONLY_BOOTSTRAP_PROMPT, [
+    { type: "image", id: "remote-img", name: "photo.png", mimeType: "image/png", sizeBytes: 4 },
+  ]);
+  expect(shown() ?? "").toBe("");
+  expect(composer.resetCursorState).toHaveBeenLastCalledWith({ prompt: "", cursor: 0 });
+
+  pendingDraftWork.begin(draftId);
+  await messageSays("updated while typing");
   // Words typed here are never replaced.
   await act(async () => useComposerDraftStore.getState().setPrompt(draftId, "newer words, mine"));
+  await act(async () => pendingDraftWork.end(draftId));
+  expect(shown()).toBe("newer words, mine");
   await messageSays("words from elsewhere");
   expect(shown()).toBe("newer words, mine");
 });

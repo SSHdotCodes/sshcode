@@ -1,4 +1,6 @@
 import { publishAppMonitors } from "../monitors/appMonitorCounts.ts";
+import { upgradeLegacyContextMessage } from "@t3tools/shared/composerContextLegacy";
+import { AgentQueueOwner } from "./AgentQueueOwner.ts";
 import * as Fiber from "effect/Fiber";
 import * as SubagentRankings from "../subagentRankings/SubagentRankings.ts";
 import { terminalRunRecord } from "../subagentRankings/recording.ts";
@@ -66,6 +68,80 @@ const layerTest = Layer.mergeAll(
     ProviderAdapterRegistry.layerFromAdapters([adapter]),
     { databaseLayer: layerDatabase, runEffectWorker: false },
   ),
+);
+
+it.effect("an agent rewording its queued send keeps the review attached by another editor", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = ThreadId.make("review-destination");
+    const senderThreadId = ThreadId.make("review-sender");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create"),
+      threadId,
+      projectId: ProjectId.make("project:review"),
+      title: "Review",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("active"),
+      threadId,
+      messageId: MessageId.make("active"),
+      text: "First",
+      attachments: [],
+      dispatchMode: { type: "defer_start" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const messageId = MessageId.make("message:mcp:review:thread-send:1");
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("queued"),
+      threadId,
+      senderThreadId,
+      messageId,
+      text: "Read this",
+      attachments: [],
+      dispatchMode: { type: "queue_after_active" },
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+    const runId = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+      (run) => run.userMessageId === messageId,
+    )!.id;
+    const review = upgradeLegacyContextMessage(
+      '<review_comment sectionId="a" filePath="a.ts" startIndex="1" endIndex="1">Check the error.</review_comment>',
+    );
+    const edit = { type: "queued-run.edit" as const, threadId, runId };
+    yield* orchestrator.dispatch({
+      ...edit,
+      commandId: CommandId.make("attach"),
+      text: "Read " + review.text,
+      context: { version: 1, records: review.records },
+    });
+    const reword = (text: string) =>
+      orchestrator
+        .dispatch({ ...edit, commandId: CommandId.make(text), text })
+        .pipe(Effect.provideService(AgentQueueOwner, { threadId: senderThreadId }));
+    const queued = Effect.map(orchestrator.getThreadProjection(threadId), (p) =>
+      p.messages.find((m) => m.id === messageId)!,
+    );
+    yield* reword("Check this");
+    assert.equal((yield* queued).text, "Check this\n\n" + review.text);
+    assert.deepEqual((yield* queued).context?.records, review.records);
+    yield* reword("Already linked " + review.text);
+    assert.equal((yield* queued).text, "Already linked " + review.text);
+    yield* reword("/compact");
+    assert.equal((yield* queued).text, "/compact");
+    assert.isUndefined((yield* queued).context);
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("message dispatch seeks control items without walking the thread's tool history", () =>
@@ -138,7 +214,8 @@ it.effect("message dispatch seeks control items without walking the thread's too
     );
     assert.deepEqual(
       runs.slice(1).map((run) => run.queuePosition),
-      [1, 2],
+      // Runs 2 and 3 have room for a steer to return between them.
+      [4_000_000, 6_000_000],
     );
     assert.equal((yield* orchestrator.dispatch(send("prepare"))).sequence, first.sequence);
     assert.lengthOf((yield* store.getThreadRecords(threadId, ["runs"])).runs, 3);

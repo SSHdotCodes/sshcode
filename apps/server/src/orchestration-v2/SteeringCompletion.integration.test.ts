@@ -728,7 +728,8 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
   steerUnavailable = false,
   beforeSteerReturns: Effect.Effect<
     void,
-    ProviderAdapter.ProviderAdapterSteerRunError
+    | ProviderAdapter.ProviderAdapterSteerRunError
+    | ProviderAdapter.ProviderAdapterSteerRunUnsupportedError
   > = Effect.void,
   /** Runs while a steer with other options is decided on, after its chat was read. */
   whileSteerIsPlanned: Effect.Effect<void> = Effect.void,
@@ -2629,6 +2630,110 @@ it.effect.each(["user", "agent"] as const)(
             assert.lengthOf(notices, 1);
             assert.equal(notices[0]?.text, `Thread ${threadId} run 2 completed`);
           }
+        }).pipe(Effect.provide(layer));
+      }),
+    ),
+);
+
+it.effect.each(["two promotions", "reorder", "direct"] as const)(
+  "keeps the order after a refused steer (%s)",
+  (scenario) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const { started, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+          "declined-order",
+          false,
+          "apply_on_next_turn",
+          false,
+          Effect.gen(function* () {
+            yield* Deferred.succeed(entered, undefined);
+            yield* Deferred.await(release);
+            return yield* new ProviderAdapter.ProviderAdapterSteerRunUnsupportedError({
+              driver,
+              providerThreadId: ProviderThreadId.make("test-provider"),
+              refused: true,
+            });
+          }),
+        );
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const threadId = yield* startFirstTurn;
+          const targetRunId = started[0]!.runId;
+          const send = (text: string, steer = false) =>
+            orchestrator.dispatch({
+              type: "message.dispatch",
+              threadId,
+              commandId: CommandId.make(text),
+              messageId: MessageId.make(text),
+              text,
+              attachments: [],
+              dispatchMode: steer
+                ? { type: "steer_active", targetRunId }
+                : { type: "queue_after_active" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+          const queued = Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) =>
+            runs
+              .filter((run) => run.status === "queued")
+              .sort((a, b) => a.queuePosition! - b.queuePosition!),
+          );
+          const promote = (index: number) =>
+            Effect.gen(function* () {
+              yield* orchestrator.dispatch({
+                type: "queued-message.promote-to-steer",
+                threadId,
+                targetRunId,
+                commandId: CommandId.make("promote-" + index),
+                queuedRunId: (yield* queued)[index]!.id,
+              });
+            });
+          yield* send("one");
+          if (scenario === "direct") {
+            yield* send("steer", true);
+          } else {
+            yield* send("two");
+            if (scenario === "reorder") {
+              yield* send("three");
+              yield* send("four");
+            }
+            yield* promote(1);
+          }
+          const draining = yield* worker.drain().pipe(Effect.forkScoped);
+          yield* Deferred.await(entered);
+          if (scenario === "two promotions") {
+            yield* promote(0);
+            yield* send("three");
+          } else {
+            if (scenario === "direct") {
+              yield* send("two");
+              yield* send("three");
+            }
+            const runs = yield* queued;
+            yield* orchestrator.dispatch({
+              type: "queued-run.reorder",
+              threadId,
+              commandId: CommandId.make("move"),
+              runId: runs.find((r) => r.userMessageId === "three")!.id,
+              beforeRunId: runs.find(
+                (r) => r.userMessageId === (scenario === "direct" ? "two" : "one"),
+              )!.id,
+            });
+          }
+          yield* Deferred.succeed(release, undefined);
+          yield* Fiber.join(draining);
+          yield* worker.drain();
+          assert.deepEqual(
+            (yield* queued).map((r) => r.userMessageId),
+            scenario === "two promotions"
+              ? ["one", "two", "three"]
+              : scenario === "direct"
+                ? ["one", "steer", "three", "two"]
+                : ["three", "one", "two", "four"],
+          );
         }).pipe(Effect.provide(layer));
       }),
     ),

@@ -193,6 +193,48 @@ const layerTest = (input: {
   );
 };
 
+it.effect.skipIf(windowsHost)(
+  "opens editors and browsers outside a Linux service's process group",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const bin = yield* fs.makeTempDirectoryScoped();
+      const executable = (name: string) =>
+        Effect.gen(function* () {
+          const file = path.join(bin, name);
+          yield* fs.writeFileString(file, "#!/bin/sh\n");
+          yield* fs.chmod(file, 0o755);
+        });
+      yield* executable("cursor");
+      yield* executable("xdg-open");
+      const launched: string[][] = [];
+      yield* Effect.gen(function* () {
+        const launcher = yield* ExternalLauncher.ExternalLauncher;
+        const target = "https://example.com/a?q=two%20words";
+        yield* launcher.launchBrowser(target);
+        yield* executable("systemd-run");
+        yield* TestClock.adjust("31 seconds"); // Expire the cached missing command.
+        yield* launcher.launchBrowser(target);
+        yield* launcher.launchEditor({ editor: "cursor", cwd: "/workspace with spaces" });
+        const scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--"];
+        assert.deepEqual(launched, [
+          ["xdg-open", target],
+          [...scope, "xdg-open", target],
+          [...scope, "cursor", "--classic", "/workspace with spaces"],
+        ]);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            platform: "linux",
+            env: { PATH: bin, XDG_RUNTIME_DIR: bin, T3_BOOT_SERVICE_UNIT: "test.service" },
+            onSpawn: (command) => launched.push([command.command, ...command.args]),
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("launches the default browser through the platform command", () => {
   let spawned: ChildProcess.StandardCommand | undefined;
   let didUnref = false;

@@ -1630,6 +1630,64 @@ describe("connectOverRoutes", () => {
       }).pipe(Effect.scoped),
   );
 
+  it.effect("closes a connection that direct sign-in opened when T3 Connect refuses it later", () =>
+    Effect.gen(function* () {
+      const refusal = yield* Deferred.make<never, ConnectionBlockedError>();
+      const driver = yield* ConnectionDriver.make.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            Layer.succeed(RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization, {
+              authorizeBearer: () => Effect.die("unused"),
+              authorizeDpop: () => Effect.die("unused"),
+              authorizeDpopHttp: () => Effect.die("unused"),
+              renewDpopBeforeExpiry: () => Effect.never,
+              directSignInRefused: () => Deferred.await(refusal),
+            }),
+            Layer.succeed(ConnectionResolver.ConnectionResolver, {
+              prepare: () =>
+                Effect.succeed({
+                  target: entry.target,
+                  environmentId: entry.target.environmentId,
+                  label: "Desk",
+                  httpBaseUrl: "https://tunnel.example.test",
+                  socketUrl: "wss://tunnel.example.test/ws",
+                  httpAuthorization: {
+                    _tag: "Dpop",
+                    accessToken: "direct-token",
+                    expiresAtEpochMs: 3_600_000,
+                  },
+                } satisfies PreparedConnection),
+              prepareForUpdate: () => Effect.die("unused"),
+            }),
+            Layer.succeed(RpcSession.RpcSessionFactory, {
+              connect: () =>
+                Effect.succeed({
+                  client: {} as WsRpcProtocolClient,
+                  initialConfig: Effect.never,
+                  subscribeServerConfig: () => Stream.never,
+                  probe: Effect.void,
+                  closed: Effect.never,
+                  ready: Effect.void,
+                }),
+            }),
+            RpcHttp.layerRemoteHttpClient(fetch),
+          ),
+        ),
+      );
+      const lease = yield* driver.connect({ ...entry, alternateRoutes: [] }, () => Effect.void);
+      const closed = yield* lease.session.closed.pipe(
+        Effect.flip,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      expect(closed.pollUnsafe()).toBeUndefined();
+      yield* Deferred.fail(
+        refusal,
+        new ConnectionBlockedError({ reason: "permission", detail: "Link removed" }),
+      );
+      expect(yield* Fiber.join(closed)).toMatchObject({ detail: "Link removed" });
+    }).pipe(Effect.scoped),
+  );
+
   it.effect(
     "evicts a cached relay token and retries once when a skipped-descriptor relay socket fails",
     () =>

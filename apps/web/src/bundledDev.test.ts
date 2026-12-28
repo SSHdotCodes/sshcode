@@ -36,6 +36,8 @@ it("initializes React refresh before a shared UI chunk runs in bundled dev", asy
       "src/chatWindow/chatWindowRole.ts",
       "src/lib/bootError.ts",
       "src/lib/bootMessage.ts",
+      "src/lib/loadStartup.ts",
+      "src/lib/serverRetry.ts",
       "src/lib/serverTrouble.ts",
     ]) {
       await NodeFSP.copyFile(new URL(`../${file}`, import.meta.url), NodePath.join(root, file));
@@ -116,6 +118,8 @@ globalThis.window = globalThis;
 globalThis.document = {
   createElement: () => ({ relList: { supports: () => true } }),
   getElementById: () => null,
+  addEventListener() {},
+  removeEventListener() {},
 };
 globalThis.__rolldown_runtime__ = {
   registerGraph() {},

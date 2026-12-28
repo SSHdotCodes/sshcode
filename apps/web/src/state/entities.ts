@@ -435,9 +435,15 @@ export function useWorkingSubagents(lead: ScopedThreadRef | null): ReadonlyArray
   );
 }
 
-export function useThreadProjection(ref: ScopedThreadRef | null): EnvironmentThread | null {
+const identity = <T>(value: T) => value;
+
+export function useThreadProjection(
+  ref: ScopedThreadRef | null,
+  select: (value: EnvironmentThread | null) => EnvironmentThread | null = identity,
+): EnvironmentThread | null {
   return useAtomValue(
     ref === null ? EMPTY_THREAD_PROJECTION_ATOM : environmentThreadDetails.threadAtom(ref),
+    select,
   );
 }
 
@@ -544,11 +550,15 @@ export function useThreadBootstrap(
 
 export function useThreadVisibleTurnItems(
   ref: ScopedThreadRef | null,
+  select: (
+    value: ReadonlyArray<OrchestrationV2ProjectedTurnItem>,
+  ) => ReadonlyArray<OrchestrationV2ProjectedTurnItem> = identity,
 ): ReadonlyArray<OrchestrationV2ProjectedTurnItem> {
   return useAtomValue(
     ref === null
       ? EMPTY_VISIBLE_TURN_ITEMS_ATOM
       : environmentThreadDetails.visibleTurnItemsAtom(ref),
+    select,
   );
 }
 

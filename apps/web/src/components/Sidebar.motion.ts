@@ -18,6 +18,8 @@ const STANDALONE_ROW_TRAVEL_PX = 4;
 // in between force synchronous reflows. Translating displaced rows is cheap,
 // so only the fade count decides whether an update animates.
 const MAX_FADED_ROWS_PER_UPDATE = 40;
+// Include the next row at either edge in case the list scrolls during the animation.
+const MOTION_MARGIN = 100;
 
 type RowPosition = { top: number; left: number; width: number; height: number };
 
@@ -38,6 +40,7 @@ export function createSidebarListMotion(parent: HTMLUListElement) {
   const reducedMotion = parent.ownerDocument.defaultView?.matchMedia(
     "(prefers-reduced-motion: reduce)",
   );
+  const viewport = parent.closest('[data-slot="scroll-area-viewport"]');
   const running = new Map<HTMLElement, { animation: Animation; offset: number }>();
   const entering = new Map<HTMLElement, { animation: Animation; travel: number }>();
   const exiting = new Map<HTMLElement, Animation>();
@@ -194,6 +197,17 @@ export function createSidebarListMotion(parent: HTMLUListElement) {
         positions !== null &&
         !reducedMotion?.matches &&
         fadeCount <= MAX_FADED_ROWS_PER_UPDATE;
+      // An animation forces even a content-visibility: auto row to render. Keep rows
+      // crossing the viewport, including a drag that starts and ends outside it.
+      const top =
+        viewport && (shouldAnimate || released)
+          ? viewport.getBoundingClientRect().top - parent.getBoundingClientRect().top
+          : null;
+      const bottom = top === null ? Infinity : top + viewport!.clientHeight;
+      const inView = (start: number, offset: number, height: number) =>
+        top === null ||
+        (Math.min(start, start + offset) <= bottom + MOTION_MARGIN &&
+          Math.max(start, start + offset) + height >= top - MOTION_MARGIN);
       const movedDelta = new Map<HTMLElement, number>();
       const nextOrder = [...next.keys()];
       const oldOrder = positions === null ? [] : [...positions.keys()];
@@ -224,7 +238,16 @@ export function createSidebarListMotion(parent: HTMLUListElement) {
         for (const [node, position] of positions!) {
           if (next.has(node)) continue;
           const delta = ridingDelta(oldOrder, oldOrder.indexOf(node), (n) => next.has(n));
-          fadeOut(node, position, delta !== undefined && delta !== 0 ? -delta : null);
+          const travel = delta !== undefined && delta !== 0 ? -delta : null;
+          if (
+            inView(
+              position.top + remainingOffset(node),
+              travel ?? -STANDALONE_ROW_TRAVEL_PX,
+              position.height,
+            )
+          ) {
+            fadeOut(node, position, travel);
+          }
         }
       }
       for (const [node, entry] of entering) {
@@ -245,6 +268,7 @@ export function createSidebarListMotion(parent: HTMLUListElement) {
               const delta = ridingDelta(nextOrder, index, (n) => positions!.has(n));
               const ridingShelf = delta !== undefined && delta !== 0;
               const travel = ridingShelf ? delta : -STANDALONE_ROW_TRAVEL_PX;
+              if (!inView(position.top, travel, position.height)) continue;
               const animation = node.animate(
                 ridingShelf
                   ? [
@@ -279,14 +303,18 @@ export function createSidebarListMotion(parent: HTMLUListElement) {
           const delta = movedDelta.get(node);
           // Computed progress includes the effect's easing. Only our own
           // translate is carried forward; dnd-kit's transforms are never read.
-          if (delta !== undefined) move(node, delta);
+          if (delta === undefined) continue;
+          if (inView(position.top, delta, position.height)) move(node, delta);
+          else cancel(node);
         }
       }
       if (released !== null) {
         if (!reducedMotion?.matches) {
           for (const [node, position] of next) {
-            const top = released.get(node);
-            if (top !== undefined) move(node, top - position.top);
+            const from = released.get(node);
+            if (from !== undefined && inView(from, position.top - from, position.height)) {
+              move(node, from - position.top);
+            }
           }
         }
         released = null;

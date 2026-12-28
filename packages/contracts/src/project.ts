@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import { RepositoryIdentity, ThreadEnvMode } from "./environment.ts";
+import { ChatAttachmentId, PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES } from "./chatAttachment.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import {
   ClientRequestId,
@@ -572,18 +573,47 @@ export class ProjectReadFileError extends Schema.TaggedError<ProjectReadFileErro
   }
 }
 
-export const ProjectWriteFileInput = Schema.Struct({
+const projectWriteTarget = {
   cwd: TrimmedNonEmptyString,
   relativePath: TrimmedNonEmptyString.check(Schema.isMaxLength(PROJECT_WRITE_FILE_PATH_MAX_LENGTH)),
-  contents: Schema.String,
   /** Write only while the file still has this revision, so nobody else's change is lost. */
   ifRevision: Schema.optionalKey(ProjectFileRevision),
+};
+
+export const ProjectWriteFileInput = Schema.Struct({
+  ...projectWriteTarget,
+  contents: Schema.String,
   /** Recreate a deleted file only if nothing else has taken its place. */
   createOnly: Schema.optionalKey(Schema.Literal(true)),
 });
 export type ProjectWriteFileInput = typeof ProjectWriteFileInput.Type;
 
+/** A finished upload, or null for an empty file. Create only unless replacing a known revision. */
+export const ProjectSaveFileInput = Schema.Union([
+  ProjectWriteFileInput,
+  Schema.Struct({
+    ...projectWriteTarget,
+    /** After a lost reply, compare the destination with the upload without writing. */
+    checkOnly: Schema.optionalKey(Schema.Literal(true)),
+    /** Only the source file's execute bits, for new files. */
+    executeBits: Schema.optionalKey(NonNegativeInt.check(Schema.isLessThanOrEqualTo(0o111))),
+    upload: Schema.NullOr(
+      Schema.Struct({
+        attachmentId: ChatAttachmentId.check(Schema.isPattern(/^pending-/)),
+        sizeBytes: PositiveInt.check(
+          Schema.isLessThanOrEqualTo(PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES),
+        ),
+      }),
+    ),
+  }),
+]);
+export type ProjectSaveFileInput = typeof ProjectSaveFileInput.Type;
+
 export const ProjectWriteFileResult = Schema.Struct({
+  /** Upload only. A name is taken. Only a regular file offers a revision for Replace. */
+  conflict: Schema.optionalKey(
+    Schema.Struct({ revision: Schema.optionalKey(ProjectFileRevision) }),
+  ),
   relativePath: TrimmedNonEmptyString,
   revision: Schema.optionalKey(ProjectFileRevision),
 });

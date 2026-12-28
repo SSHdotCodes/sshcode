@@ -43,7 +43,7 @@ With the desktop app running, try these on the same computer.
 | --------------------------- | ----------------------------------------------------------------------------------- |
 | `sshcode app`               | A fresh chat for the current folder, adding the project if needed                   |
 | `sshcode app ../my-project` | A fresh chat in another folder                                                      |
-| `sshcode open .`            | The newest existing chat in this folder                                             |
+| `sshcode open .`            | The newest unarchived chat in the nearest enclosing project or worktree             |
 | `sshcode open CHAT_ID`      | An existing chat by ID. Add `--computer COMPUTER_ID` if two computers have that ID. |
 
 ## Server only

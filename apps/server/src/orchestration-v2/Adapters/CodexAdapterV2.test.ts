@@ -5413,6 +5413,84 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
+  it.live("retries Stop when Codex rejects the interrupt as overloaded", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "busy-thread";
+      const nativeTurnId = "busy-turn";
+      let interrupts = 0;
+      const stop = (id: number) => ({
+        type: "expect_outbound" as const,
+        label: "stop",
+        frame: {
+          id,
+          method: "turn/interrupt",
+          params: { threadId: nativeThreadId, turnId: nativeTurnId },
+        },
+      });
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "busy-interrupt",
+          entries: [
+            ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "work" }),
+            stop(4),
+            {
+              type: "emit_inbound",
+              label: "busy",
+              frame: { id: 4, error: { code: -32001, message: "Server overloaded" } },
+            },
+            stop(5),
+            { type: "emit_inbound", label: "accepted", frame: { id: 5, result: {} } },
+            {
+              type: "emit_inbound",
+              label: "ended",
+              frame: {
+                method: "turn/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: nativeTurnId, status: "interrupted" }),
+                },
+              },
+            },
+          ],
+        }),
+        () => Effect.void,
+        (method) =>
+          method === "turn/interrupt"
+            ? Effect.sync(() => {
+                interrupts++;
+              })
+            : Effect.void,
+      );
+      yield* harness.runtime.startTurn(
+        makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("busy-stop"),
+          text: "work",
+        }),
+      );
+      yield* harness.runtime.interruptTurn({
+        providerThread: harness.providerThread,
+        providerTurnId: (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+          driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+          nativeTurnId,
+        }),
+      });
+      assert.equal(interrupts, 2);
+      yield* harness.firstTerminal;
+      assert.deepEqual(
+        harness.terminalEvents().map((event) => event.status),
+        ["interrupted"],
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+      ),
+    ),
+  );
+
   it.effect("falls back after ten seconds when turn/interrupt itself never answers", () =>
     Effect.gen(function* () {
       const nativeThreadId = "stalled-stop-thread";

@@ -94,17 +94,27 @@ export function MediaVideoPlayer({
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
+    const document = video.ownerDocument;
     const pauseWhenHidden = () => {
-      // Native fullscreen can hide the inline page while this video is still visible.
-      const fullscreen =
+      const showingOutsidePage =
+        document.pictureInPictureElement === video ||
         document.fullscreenElement?.contains(video) ||
         ("webkitDisplayingFullscreen" in video && video.webkitDisplayingFullscreen === true);
-      if (document.hidden && !fullscreen) video.pause();
+      if (document.hidden && !showingOutsidePage) video.pause();
     };
+    // “Back to tab” exits picture-in-picture just before the page becomes visible.
+    let leaveTimer: ReturnType<typeof setTimeout> | undefined;
+    const onLeave = () => {
+      clearTimeout(leaveTimer);
+      leaveTimer = setTimeout(pauseWhenHidden, 500);
+    };
+    video.addEventListener("leavepictureinpicture", onLeave);
     document.addEventListener("visibilitychange", pauseWhenHidden);
     document.addEventListener("fullscreenchange", pauseWhenHidden);
     video.addEventListener("webkitendfullscreen", pauseWhenHidden);
     return () => {
+      clearTimeout(leaveTimer);
+      video.removeEventListener("leavepictureinpicture", onLeave);
       document.removeEventListener("visibilitychange", pauseWhenHidden);
       document.removeEventListener("fullscreenchange", pauseWhenHidden);
       video.removeEventListener("webkitendfullscreen", pauseWhenHidden);

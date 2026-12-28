@@ -49,6 +49,7 @@ import {
   openFileInPreview,
   opensAsEncryptedDownload,
 } from "~/browser/openFileInPreview";
+import { fileDragProps } from "~/lib/fileDrag";
 import { copiesFiles, copyLinkedFile } from "~/lib/copyFile";
 import { isEncryptedEnvironmentUrl } from "~/lib/environmentFetch";
 import { OpenInPicker } from "~/components/chat/OpenInPicker";
@@ -226,6 +227,7 @@ export function WorkspaceImagePreview(props: {
       <MediaActions source={actionsSource}>
         <img
           ref={cancelDetachedImage}
+          {...fileDragProps({ ...props.threadRef, absolutePath: props.absolutePath })}
           className="max-h-full max-w-full object-contain"
           src={imageUrl}
           alt={props.alt}
@@ -1351,6 +1353,7 @@ export default function FilePreviewPanel({
           >
             <div className="flex h-full w-max min-w-full items-center text-xs">
               <FileBreadcrumbs
+                dragProps={absolutePath ? fileDragProps({ ...threadRef, absolutePath }) : undefined}
                 cwd={cwd}
                 environmentId={environmentId}
                 onOpenFile={onOpenFile}

@@ -1,6 +1,7 @@
 import {
   EnvironmentHttpApi,
   EnvironmentHttpCommonError,
+  EnvironmentRateLimitedError,
   type EnvironmentAuthInvalidError,
   type EnvironmentInternalError,
   type EnvironmentOperationForbiddenError,
@@ -29,6 +30,7 @@ import {
 import { E2eClient } from "../e2e/client.ts";
 
 const isEnvironmentHttpCommonError = Schema.is(EnvironmentHttpCommonError);
+const isEnvironmentRateLimitedError = Schema.is(EnvironmentRateLimitedError);
 
 /** The computer in an address, for words a person reads: the path says nothing to them. */
 const hostOf = (requestUrl: string) => /^[a-z]+:\/\/([^/?#]+)/i.exec(requestUrl)?.[1] ?? requestUrl;
@@ -236,6 +238,9 @@ const failRemoteRequest = (
   }
   if (isEnvironmentHttpCommonError(cause)) {
     return Effect.fail(cause);
+  }
+  if (isEnvironmentRateLimitedError(cause)) {
+    return Effect.fail(new RemoteEnvironmentAuthUndeclaredStatusError(requestUrl, 429));
   }
   if (Schema.isSchemaError(cause)) {
     return Effect.fail(

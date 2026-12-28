@@ -22,6 +22,7 @@ function SuppressionProbe({ navigationKey }: { navigationKey: string }) {
   return null;
 }
 
+let presenceRenders = 0;
 let observedPresence: Array<{ present: boolean; value: string | null }> = [];
 
 function PresenceProbe(props: {
@@ -31,6 +32,7 @@ function PresenceProbe(props: {
   scopeKey: string | null;
   exitDurationMs: number;
 }) {
+  presenceRenders++;
   const result = usePanelPresence(
     props.open,
     props.value,
@@ -165,6 +167,43 @@ describe("usePanelAnimationSettings", () => {
 });
 
 describe("usePanelPresence", () => {
+  it("opening and switching tabs each draw once and a second close keeps the latest tab", async () => {
+    vi.useFakeTimers();
+    const view = (value: string | null) => (
+      <PresenceProbe
+        open={value !== null}
+        value={value}
+        animated
+        scopeKey="one"
+        exitDurationMs={120}
+      />
+    );
+    await act(() => {
+      renderer = create(view(null));
+    });
+    const before = presenceRenders;
+    await act(() => renderer?.update(view("files")));
+    expect(observedPresence.at(-1)).toEqual({ present: true, value: "files" });
+    expect.soft(presenceRenders - before).toBe(1);
+    await act(() => renderer?.update(view("diff")));
+    expect.soft(presenceRenders - before).toBe(2);
+    await act(() => renderer?.update(view(null)));
+    expect(observedPresence.at(-1)).toEqual({ present: true, value: "diff" });
+    await act(() => {
+      vi.advanceTimersByTime(60);
+    });
+    await act(() => renderer?.update(view("preview")));
+    await act(() => renderer?.update(view(null)));
+    await act(() => {
+      vi.advanceTimersByTime(60);
+    });
+    expect(observedPresence.at(-1)).toEqual({ present: true, value: "preview" });
+    await act(() => {
+      vi.advanceTimersByTime(60);
+    });
+    expect(observedPresence.at(-1)).toEqual({ present: false, value: null });
+  });
+
   it("retains closing content until the exit duration finishes, then unmounts", async () => {
     vi.useFakeTimers();
     await act(() => {

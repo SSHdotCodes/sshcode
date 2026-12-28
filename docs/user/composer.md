@@ -107,6 +107,15 @@ at the end, leave the block. **Backspace** at the start of a code block turns it
 back into plain lines. Choose the language in a code block's corner to change
 it. Very large code blocks are shown without syntax highlighting.
 
+## Typos
+
+SSHCode fixes misspelled words as you type. It learns names from your project. To
+undo a fix, press **Backspace** right after it or click the word.
+
+The spelling model runs on your own device. The app downloads it once, about
+230 MB, from Hugging Face. Your text isn’t sent anywhere. To switch it off, open
+**Settings → Chats** and turn off **Fix typos as you type**.
+
 ## Emoji
 
 On web and desktop, type `:ta` to find `:tada:` and other emoji. Use the arrow
@@ -516,6 +525,16 @@ Follow an agent's file link to read a report or other file outside the workspace
 These files open read-only. An HTML file outside the workspace cannot load scripts,
 styles, or images from neighboring files.
 
+## Add files to a project on Mac
+
+Drag files from Finder into **Files**. They go to the folder under the pointer, to the folder of
+the file under it, or to the project root.
+You can also open a folder’s menu and choose **Add files here…**. The files go to the chat’s
+computer. When a name is taken, **Keep both** numbers the new copy, **Replace** changes the
+existing file, and **Skip** leaves it alone.
+
+This requires an up-to-date server and owner access to upload and edit files.
+
 ## Save a linked file
 
 Choose **Save file** in the file viewer to copy a linked file from the environment's
@@ -526,6 +545,10 @@ the share sheet; a file over 50 MB waits until you choose **Save file**.
 In the Mac app you can also right-click a file link, a file in the Files or Changes panel, an
 attachment, or a picture and choose **Copy file**. Then paste the file itself into Finder, a
 message, or a mail. A file on another computer is fetched first.
+
+You can also drag a single file from **Files**, its name in the viewer, or a link or picture
+in chat to another Mac app. Drag a row into the message box to mention it. If a file from
+another computer takes too long to arrive, choose **Copy file** and paste it when ready.
 
 Devices paired with standard access don't show the save and copy options.
 

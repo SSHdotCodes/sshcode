@@ -16,6 +16,7 @@ import type {
 
 import { resolveAnnotationSubmission } from "./AnnotationKeyboard.ts";
 import { previewAnnotationStyles } from "./AnnotationStyles.generated.ts";
+import { answerPageShortcuts } from "./PageShortcuts.ts";
 import { installRecordingCursor } from "./RecordingCursor.ts";
 import { DEFAULT_RECORDING_INPUT_OPTIONS } from "./RecordingInput.ts";
 import {
@@ -25,6 +26,7 @@ import {
   CANCEL_PICK_CHANNEL,
   ELEMENT_PICKED_CHANNEL,
   HUMAN_INPUT_CHANNEL,
+  SHORTCUT_RESULT_CHANNEL,
   MOUSE_NAVIGATE_CHANNEL,
   RECORDING_CURSOR_CHANNEL,
   RECORDING_POINTER_CHANNEL,
@@ -211,8 +213,15 @@ const reportHumanPointerInput = (event: PointerEvent): void => {
   });
 };
 
+// Device emulation changes navigator.platform, not the Mac keyboard.
+// oxlint-disable-next-line t3code/no-global-process-runtime -- Electron runs this sandboxed preload without an Effect runtime.
+const macShortcuts = process.platform === "darwin";
+const answerShortcut = answerPageShortcuts((id, used) =>
+  ipcRenderer.send(SHORTCUT_RESULT_CHANNEL, id, used),
+);
 const reportHumanKeyInput = (event: KeyboardEvent): void => {
   if (!event.isTrusted) return;
+  if (macShortcuts) answerShortcut(event);
   ipcRenderer.send(HUMAN_INPUT_CHANNEL, {
     kind: "key",
     key: event.key,

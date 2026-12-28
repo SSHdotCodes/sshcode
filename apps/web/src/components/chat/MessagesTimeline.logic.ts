@@ -759,20 +759,29 @@ export type TimelineLatestRun = Pick<
 >;
 
 /**
- * The initial 90 px guess mounted several screens of code and tables on the way
- * to the last answer. Count a bounded sample of line breaks in that end of the
- * chat. The list still measures every row and uses its own averages from there.
+ * Count line breaks near the end so the list doesn't mount several screens of
+ * code or tables on its way to the last answer. A single tall answer may be
+ * an outlier. Several in a row make the usual 240 px cap far too small.
+ * The list measures each row and uses its own averages from there.
  */
 export function openingTimelineRowHeight(rows: readonly MessagesTimelineRow[]) {
   const count = Math.min(12, rows.length);
   if (count === 0) return 90;
   let extraLines = 0;
+  let tallReplies = 0;
+  let extraTallLines = 0;
   for (let i = rows.length - count; i < rows.length; i++) {
     const row = rows[i]!;
     if (row.kind !== "message" || row.message.role !== "assistant") continue;
-    extraLines += row.message.text.slice(0, 2048).split("\n", 25).length - 1;
+    const lines = row.message.text.slice(0, 8_192).split("\n", 97).length - 1;
+    extraLines += Math.min(24, lines);
+    if (lines > 24) {
+      tallReplies++;
+      extraTallLines += lines - 24;
+    }
   }
-  return Math.min(240, 90 + Math.round((extraLines * 24) / count));
+  if (tallReplies > 1) extraLines += extraTallLines;
+  return Math.min(tallReplies > 1 ? 720 : 240, 90 + Math.round((extraLines * 24) / count));
 }
 
 // Keep very long messages from inflating LegendList's estimates for short ones.

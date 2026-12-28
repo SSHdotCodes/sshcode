@@ -136,15 +136,18 @@ export function useDirectoryEntries(
   }, [load]);
 
   const entries = useMemo(() => {
-    const result: ProjectEntry[] = [];
+    // Two names on disk can arrive as one: "art" beside " art", or names that are not valid text.
+    // The tree throws when it is given a path twice, and that takes the whole window down.
+    const result = new Map<string, ProjectEntry>();
     const visit = (path: string) => {
       for (const entry of directories.get(path) ?? []) {
-        result.push(entry);
+        if (result.has(entry.path)) continue;
+        result.set(entry.path, entry);
         if (entry.kind === "directory") visit(entry.path);
       }
     };
     visit("");
-    return result;
+    return [...result.values()];
   }, [directories]);
 
   const reachableDirectories = useMemo(

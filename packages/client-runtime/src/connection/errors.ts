@@ -30,6 +30,18 @@ export function isComputerAwayBehindRelay(error: ConnectionAttemptError): boolea
   );
 }
 
+/**
+ * Whether a failure came from T3 Connect itself not answering (504, 5xx, timeout, or
+ * unreachable), rather than the user's computer being offline behind a working relay.
+ */
+export function isRelayOutageError(error: ConnectionAttemptError | null | undefined): boolean {
+  if (error == null || error._tag !== "ConnectionTransientError") return false;
+  if (isComputerAwayBehindRelay(error)) return false;
+  if (error.source !== "relay") return false;
+  if (error.relayCode === "environment_endpoint_timed_out") return false;
+  return error.reason === "relay-unavailable" || error.reason === "timeout";
+}
+
 // The ids below name what is missing where these are raised; a person reads only the words.
 export function profileMissingError(_connectionId: string): ConnectionBlockedError {
   return new ConnectionBlockedError({

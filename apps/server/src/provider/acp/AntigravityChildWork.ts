@@ -43,6 +43,7 @@ const decodeSwarmRoster = Schema.decodeUnknownEffect(
           desired_state: Schema.optional(Schema.String),
           phase: Schema.optional(Schema.String),
           wake_mode: Schema.optional(Schema.String),
+          applied_model: Schema.optional(Schema.Unknown),
         }),
       ),
     }),
@@ -317,7 +318,10 @@ const openChildProfile = Effect.fnUntraced(function* ({
         Effect.flatMap(decodeSwarmRoster),
         Effect.option,
       );
-      const members = new Map<string, { name: string; state: SwarmState }>();
+      const members = new Map<
+        string,
+        { name: string; state: SwarmState; model: string | undefined }
+      >();
       if (Option.isNone(roster)) return members;
       for (const [name, member] of Object.entries(roster.value.members)) {
         const id = member.conversation_id;
@@ -337,7 +341,8 @@ const openChildProfile = Effect.fnUntraced(function* ({
                 (member.desired_state ?? "RUNNING") === "RUNNING"
               ? "working"
               : "unknown";
-        members.set(id, { name, state });
+        const model = typeof member.applied_model === "string" ? member.applied_model.trim() : "";
+        members.set(id, { name, state, model: model || undefined });
         if (members.size >= MAX_CHILDREN) break;
       }
       return members;
@@ -362,20 +367,42 @@ export const readAntigravityPendingReply = Effect.fnUntraced(function* (input: C
   if (!NATIVE_ID.test(sessionId)) return false;
   const profile = yield* openChildProfile(input).pipe(Effect.option);
   if (Option.isNone(profile)) return false;
-  const { visitInbox, lastStep } = profile.value;
+  const { visitInbox, readTranscript } = profile.value;
   const unread = yield* visitInbox(
     sessionId,
     (message, read) => !read && message.priority === HIGH_PRIORITY,
     { receipts: "unread" },
   );
   if (unread) return true;
-  const last = yield* lastStep(sessionId);
-  return (
-    last?.type === "SYSTEM_MESSAGE" &&
-    (last.content === undefined ||
-      last.content.includes(`priority=${HIGH_PRIORITY}`) ||
-      !last.content.includes(`priority=${LOW_PRIORITY}`))
-  );
+  const tail = yield* readTranscript(sessionId, MAX_TRANSCRIPT_BYTES);
+  let text = tail?.text.trimEnd() ?? "";
+  let compacted = false;
+  while (text) {
+    const start = text.lastIndexOf("\n") + 1;
+    const step = Option.getOrUndefined(decodeStep(text.slice(start)));
+    if (!step) return false;
+    if (step.type === "CHECKPOINT") {
+      compacted = true;
+      text = text.slice(0, start).trimEnd();
+      continue;
+    }
+    if (step.type === "SYSTEM_MESSAGE") {
+      return (
+        step.content === undefined ||
+        step.content.includes(`priority=${HIGH_PRIORITY}`) ||
+        !step.content.includes(`priority=${LOW_PRIORITY}`)
+      );
+    }
+    // A released command can end on a tool result. Compaction after it
+    // means the planner is still preparing its answer.
+    const status = step.status?.trim().toUpperCase() ?? "";
+    return (
+      compacted &&
+      !TRANSCRIPT_BOUNDARIES.has(step.type) &&
+      (status === "DONE" || status === "ERROR" || OPEN_STEP_STATUSES.has(status))
+    );
+  }
+  return false;
 });
 
 function isChildLaunch(message: typeof Message.Type, sessionId: string) {
@@ -446,7 +473,7 @@ export const readAntigravityChildrenAtWork = Effect.fnUntraced(function* (
           childSessionId: childId,
           title: member.name,
           prompt: member.name,
-          model: null,
+          model: member.model ?? null,
           status: parked ? "idle" : "running",
           result: null,
         });
@@ -546,12 +573,14 @@ export const readAntigravityChildrenAtWork = Effect.fnUntraced(function* (
           child?.subagentDescriptor?.role?.trim() ||
           "Antigravity subagent";
         // One launch can span several children. Keep its transcript keyed to the whole batch.
+        const previous = atWork.get(launch.id);
+        const model = member?.model ?? details.model ?? null;
         atWork.set(launch.id, {
           nativeTaskId: launch.id,
-          childSessionId: atWork.has(launch.id) ? null : childId,
+          childSessionId: previous ? null : childId,
           title,
           prompt: details.prompt || launchMessage.content?.trim() || title,
-          model: details.model ?? null,
+          model: previous && previous.model !== model ? null : model,
           ...(details.typeName === undefined ? {} : { nativeType: details.typeName }),
           status: parked ? "idle" : "running",
           result: null,
@@ -931,10 +960,11 @@ export const readAntigravitySubagentTranscript = Effect.fnUntraced(function* (
     const models = new Set<string>();
     for (const child of matches.sort()) {
       const contents = yield* readTranscript(child, byteCap);
-      if (contents === undefined) continue;
-      const transcript = transcriptEntries(contents.text, child);
-      entries.push(...transcript.entries);
-      if (transcript.model) models.add(transcript.model);
+      const transcript = contents && transcriptEntries(contents.text, child);
+      if (transcript) entries.push(...transcript.entries);
+      // A switch reaches the roster before the worker writes its next reply.
+      const model = members.get(child)?.model ?? transcript?.model;
+      if (model) models.add(model);
     }
     // A launch can represent a batch. Clear an earlier label when a sibling disagrees.
     const [first] = models;

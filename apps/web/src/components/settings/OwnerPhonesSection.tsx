@@ -33,6 +33,7 @@ import {
 import { Button } from "../ui/button";
 import { Switch } from "../ui/switch";
 import { stackedThreadToast, toastManager } from "../ui/toast";
+import { ConnectionListError } from "./ConnectionListError";
 import { ITEM_ROW_CLASSNAME, ITEM_ROW_INNER_CLASSNAME } from "./itemRows";
 import { SettingsSection } from "./settingsLayout";
 import { formatSettingsTime } from "./settingsTime";
@@ -238,11 +239,12 @@ export function OwnerPhonesSection({
     <>
       <SettingsSection title={`Your phones · ${label}`}>
         {hasLoadError ? (
-          <div className={ITEM_ROW_CLASSNAME}>
-            <p role="alert" className="text-xs text-destructive">
-              {LOAD_ERROR_MESSAGE}
-            </p>
-          </div>
+          <ConnectionListError
+            title={LOAD_ERROR_MESSAGE}
+            detail={query.data === null ? null : "Showing the last list"}
+            pending={query.isPending}
+            onRetry={query.refresh}
+          />
         ) : null}
         {query.data !== null ? (
           <>

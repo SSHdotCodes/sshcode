@@ -279,3 +279,28 @@ it.each([
   await clipboard(code, "paste", [], text);
   expect(serializeEditorDoc(editor.state.doc).value).toBe(result.replace("TEXT", text));
 });
+
+it.each([
+  ["1. a| b\n2. c", "1. a\nCODE\nX b\n2. c"],
+  ["1. a\n2. |b\n3. c", "1. a\nCODE\n2. Xb\n3. c"],
+  ["- |", "- \nCODE\nX"],
+  ["> a|\n> b", "> a\nCODE\nX\n> b"],
+  ["- [x] |keep", "CODE\n- [x] Xkeep"],
+  ["- top\n  * a|b", "- top\n  * a\nCODE\nXb"],
+  ["> a\n> |b", "> a\nCODE\n> Xb"],
+])("keeps a pasted code block intact at the caret in %j", async (marked, expected) => {
+  const value = marked.replace("|", "");
+  const editor = await mount(value);
+  await act(async () => {
+    const map = serializeEditorDoc(editor.state.doc);
+    editor.commands.setTextSelection(flatToPm(map, markdownToFlat(map, marked.indexOf("|"))));
+  });
+  const code = "```ts\nconst x = 3;\n```";
+  await clipboard(editor.view.dom, "paste", [], code);
+  expect(editor.view.dom.querySelector("pre")?.textContent).toContain("const x = 3;");
+  await act(async () => void editor.commands.insertContent("X"));
+  expect(serializeEditorDoc(editor.state.doc).value).toBe(expected.replace("CODE", code));
+  await act(async () => void editor.commands.undo());
+  await act(async () => void editor.commands.undo());
+  expect(serializeEditorDoc(editor.state.doc).value).toBe(value);
+});

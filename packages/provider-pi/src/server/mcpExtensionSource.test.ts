@@ -57,6 +57,8 @@ async function loadHooks(commands: ReadonlyArray<SkillCommand> = []) {
     pi: {
       on: (name: string, handler: unknown) => handlers.set(name, handler),
       getCommands: () => commands,
+      registerCommand: (name: string, options: { handler: unknown }) =>
+        handlers.set(name, options.handler),
     },
   });
   return handlers;
@@ -822,6 +824,30 @@ async function loadInputHook(commands: ReadonlyArray<SkillCommand>) {
 }
 
 describe("Pi skill references", () => {
+  it("scans just the current request for one prompt, keeping the original history", async () => {
+    const handlers = await loadHooks([
+      { name: "skill:old", source: "skill", sourceInfo: { path: "/unused/old" } },
+      { name: "skill:new", source: "skill", sourceInfo: { path: "/unused/new" } },
+    ]);
+    const apply = handlers.get("t3-skill-range") as ((args: string) => Promise<void>) | undefined;
+    const hook = handlers.get("input") as InputHook;
+    const history = "Earlier $old\n";
+    const request = "$new";
+    const text = history + request + "\nPhoto $old";
+    const notices: string[] = [];
+    const ctx = { ui: { notify: (message: string) => notices.push(message) } };
+    await apply?.([history.length, history.length + request.length, text.length].join(" "));
+    await hook({ text }, ctx);
+    assert.lengthOf(notices, 1);
+    assert.include(notices[0]!, "skill new ");
+    notices.length = 0;
+    await hook({ text }, ctx);
+    assert.lengthOf(notices, 2);
+    await apply?.(`0 0 ${text.length}`);
+    await hook({ text }, ctx);
+    assert.lengthOf(notices, 2);
+  });
+
   it("loads every selected skill once while preserving inline prose, whitespace, and images", async () => {
     const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pi-skill-mentions-"));
     try {

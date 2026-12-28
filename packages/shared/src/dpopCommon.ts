@@ -23,6 +23,15 @@ export const DPOP_HANDSHAKE_CLAIM = "t3hs";
  */
 export const DPOP_PLAINTEXT_CLAIM = "t3plain";
 
+/**
+ * The `ath` input signed by a trusted owner phone when exchanging a server-issued single-use
+ * challenge for a DPoP access token without the relay. Binding `environmentId` prevents a
+ * cross-server challenge relay between two computers that trust the same phone key.
+ */
+export function ownerPhoneTokenBinding(environmentId: string, challenge: string): string {
+  return `sshcode-owner-token-v1:${environmentId}:${challenge}`;
+}
+
 export function normalizeDpopHtu(url: string): string | null {
   try {
     const parsed = new URL(url);

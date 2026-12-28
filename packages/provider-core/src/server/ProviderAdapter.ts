@@ -158,7 +158,7 @@ export const ProviderAdapterV2Event = Schema.Union([
     status: Schema.Literals(["pending", "completed", "cancelled"]),
     /** A rejected offer or FIFO match clears the indicator without proving a read. */
     unconfirmed: Schema.optional(Schema.Literal(true)),
-    /** Acceptance arrived before the provider emitted the reply to this steer. */
+    /** Place this message just before the new reply, even if acceptance is still pending. */
     atPromptStart: Schema.optional(Schema.Literal(true)),
   }),
   Schema.Struct({

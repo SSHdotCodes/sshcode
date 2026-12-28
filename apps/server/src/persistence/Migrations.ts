@@ -263,7 +263,13 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
   const migrations = executedMigrations.map(([id, name]) => `${id}_${name}`);
   yield* migrations.length === 0
     ? Effect.logDebug("Database schema is current")
-    : Effect.log("Migrations ran successfully").pipe(Effect.annotateLogs({ migrations }));
+    : Effect.log("Database is up to date").pipe(
+        // A new database runs all of them; their names would fill the terminal of a first start.
+        Effect.annotateLogs({ migrations: migrations.length, newest: migrations.at(-1) }),
+        Effect.andThen(
+          Effect.logDebug("Migrations ran successfully").pipe(Effect.annotateLogs({ migrations })),
+        ),
+      );
 
   // The migrator keys on migration_id: a database that recorded a different
   // migration under a shared id (local or fork builds) keeps that id and

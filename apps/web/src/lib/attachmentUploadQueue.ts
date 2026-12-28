@@ -215,7 +215,7 @@ function postFrom(input: {
 }
 
 /** Sends a file. After a break it goes on from the bytes the computer already has. */
-function uploadBytes(input: {
+export function uploadBytes(input: {
   readonly url: string;
   readonly file: File;
   readonly mimeType: string;

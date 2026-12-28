@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Stands in for an Electron debugger.
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import { DesktopBrowserEvent } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -73,6 +74,7 @@ const makeDebuggee = () => {
   });
   const webContents = Object.assign(new NodeEvents.EventEmitter(), {
     getURL: () => "http://localhost/",
+    loadURL: vi.fn(async (_url: string) => {}),
     getTitle: () => "Page",
     getUserAgent: () => "Electron",
   });
@@ -431,6 +433,61 @@ describe("DesktopBrowserHost", () => {
       debuggee.emit("Browser.downloadWillBegin", { guid: "guid-1", suggestedFilename: "r.csv" });
       expect(host.placeDownload(debuggee.tab.webContents, item)).toBe("agent");
       expect(paths).toEqual(["/srv/downloads/guid-1"]);
+    }),
+  );
+
+  it.effect("loads the address of a tab the server runs itself only in an empty page", () =>
+    Effect.gen(function* () {
+      const host = yield* DesktopBrowserHost.make;
+      const { tab } = makeDebuggee();
+      host.attach({ ...key, awaitingNavigation: true }, tab);
+      const load = (url: string) =>
+        host.handleCommandLine(encodeJson({ type: "load", ...key, url }));
+      yield* load("http://localhost/late");
+      expect(tab.webContents.loadURL).not.toHaveBeenCalled();
+      tab.webContents.getURL = () => "about:blank";
+      yield* load("http://localhost/late");
+      expect(tab.webContents.loadURL).toHaveBeenCalledExactlyOnceWith("http://localhost/late");
+      // The tab has no driver: the person's downloads there stay theirs.
+      expect(host.humanStartedDownload(tab.webContents)).toBe(true);
+    }),
+  );
+
+  it.effect("refuses non-http(s) URLs on load commands", () =>
+    Effect.gen(function* () {
+      const host = yield* DesktopBrowserHost.make;
+      const { tab } = makeDebuggee();
+      tab.webContents.getURL = () => "about:blank";
+      host.attach({ ...key, awaitingNavigation: true }, tab);
+      for (const url of [
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "t3code://app",
+        "data:text/html,<script>alert(1)</script>",
+        "chrome://settings",
+      ]) {
+        yield* host.handleCommandLine(encodeJson({ type: "load", ...key, url }));
+      }
+      expect(tab.webContents.loadURL).not.toHaveBeenCalled();
+      yield* host.handleCommandLine(
+        encodeJson({ type: "load", ...key, url: "https://example.com/app" }),
+      );
+      expect(tab.webContents.loadURL).toHaveBeenCalledExactlyOnceWith("https://example.com/app");
+    }),
+  );
+
+  it.effect("a direct download in a new tab the person opened still belongs to them", () =>
+    Effect.gen(function* () {
+      const host = yield* DesktopBrowserHost.make;
+      const debuggee = makeDebuggee();
+      host.attach({ ...key, awaitingNavigation: true }, debuggee.tab);
+      expect(yield* takeEvents(host, 1)).toEqual([
+        { type: "attached", ...key, awaitingNavigation: true },
+      ]);
+      yield* command(host, 1, "Page.navigate");
+      expect(host.humanStartedDownload(debuggee.tab.webContents)).toBe(true);
+      yield* command(host, 2, "Page.navigate");
+      expect(host.humanStartedDownload(debuggee.tab.webContents)).toBe(false);
     }),
   );
 

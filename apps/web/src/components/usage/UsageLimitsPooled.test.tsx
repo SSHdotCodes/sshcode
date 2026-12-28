@@ -208,6 +208,11 @@ it("does not send someone to sign in when a disconnected computer has a cached c
   await show({ laptop });
   expect(text()).toContain("Sign in to an agent");
 
+  // The page opens with the catalog of the last visit while the connection is being made.
+  await show({ laptop: { ...laptop, connection: { phase: "connecting" } } });
+  expect(text()).toContain("Loading limits");
+  expect(text()).not.toContain("not connected");
+
   const away = { ...laptop, connection: { phase: "available" } };
   await show({ laptop: away });
   expect(text()).toContain("This computer is not connected");

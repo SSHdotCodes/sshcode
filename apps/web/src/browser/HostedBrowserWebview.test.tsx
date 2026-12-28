@@ -206,6 +206,47 @@ describe("HostedBrowserWebview settings hydration", () => {
     expect(mocks.setClientSettings).not.toHaveBeenCalled();
   });
 
+  it("registers a new server tab before requesting its download address", async () => {
+    mocks.getClientSettings.mockResolvedValue(DEFAULT_CLIENT_SETTINGS);
+    await act(() => ensureClientSettingsHydrated());
+    const loads: string[] = [];
+    await act(async () => {
+      renderer = create(
+        <HostedBrowserWebview
+          threadRef={{
+            environmentId: EnvironmentId.make("host"),
+            threadId: ThreadId.make("downloads"),
+          }}
+          tabId="server-tab"
+          runtimeTabId="download-tab"
+          initialUrl="https://example.com/report.csv"
+          serverDriven
+          deferNavigation
+          viewport={FILL_PREVIEW_VIEWPORT}
+          pictureInPicture={false}
+          profileId="work"
+          zoomFactor={1}
+        />,
+        {
+          createNodeMock: (element) => {
+            if (element.type !== "webview")
+              return { scrollLeft: 0, scrollTop: 0, scrollTo: () => undefined };
+            loads.push((element.props as { src: string }).src);
+            return Object.assign(new EventTarget(), { getWebContentsId: () => 41 });
+          },
+        },
+      );
+    });
+    expect(loads).toEqual(["about:blank"]);
+    expect(mocks.createTab).toHaveBeenCalledWith(
+      "download-tab",
+      expect.objectContaining({
+        serverTab: { threadId: "downloads", tabId: "server-tab", awaitingNavigation: true },
+      }),
+    );
+    expect(mocks.registerWebview).toHaveBeenCalledWith("download-tab", 41);
+  });
+
   it("draws a hidden page larger than the window whole, at its own size", async () => {
     vi.stubGlobal("innerWidth", 1000);
     vi.stubGlobal("innerHeight", 700);

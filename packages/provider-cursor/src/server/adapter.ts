@@ -2464,7 +2464,8 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           if (rawText.trim() === "/compress" && turnInput.message.attachments.length === 0) {
             return "/compress";
           }
-          if (hasCursorSkillMention(rawText) && cursorSkillNames === undefined) {
+          const { requestLength } = turnInput.message;
+          if (cursorSkillNames === undefined && hasCursorSkillMention(rawText, requestLength)) {
             const skills = yield* discoverCursorSkills(
               turnInput.runtimePolicy.cwd ?? undefined,
               adapterOptions.environment,
@@ -2482,7 +2483,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             text:
               cursorSkillNames === undefined
                 ? rawText
-                : rewriteCursorSkillMentions(rawText, cursorSkillNames),
+                : rewriteCursorSkillMentions(rawText, cursorSkillNames, requestLength),
             attachments: turnInput.message.attachments,
             resolveAttachmentPath: host.resolveAttachmentPath,
           });

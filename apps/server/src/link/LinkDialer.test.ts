@@ -500,6 +500,25 @@ describe("LinkDialer negative tests (§6.5, §11, §13 L4)", () => {
     }),
   );
 
+  it.effect("a stalled lookup on a saved link gives the reconnect loop another try", () =>
+    Effect.gen(function* () {
+      const asked = yield* Deferred.make<void>();
+      const transport = makeLiveLinkDialerTransport({
+        addressChecker: () => {
+          Deferred.doneUnsafe(asked, Effect.void);
+          return new Promise(() => {});
+        },
+      });
+      const opening = yield* transport
+        .openSocket(`https://${TEST_HOST_NAME}`, "link-bearer-token-1")
+        .pipe(Effect.flip, Effect.forkChild);
+      yield* Deferred.await(asked);
+      yield* TestClock.adjust("30 seconds");
+      expect(opening.pollUnsafe()).toBeDefined();
+      expect((yield* Fiber.join(opening)).reason).toBe("network");
+    }),
+  );
+
   it.live("L3: IP-literal invite hosts omit TLS SNI servername (no RFC 6066 warning)", () =>
     Effect.gen(function* () {
       const host = yield* makeFakeLinkHost({

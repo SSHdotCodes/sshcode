@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "@effect/vitest";
 import {
   makeWorkspaceFileDropHandlers,
+  rememberTreeDrag,
   type WorkspaceFileDragEvent,
   type WorkspaceFileDropHost,
 } from "./workspaceFileDrop";
@@ -79,6 +80,39 @@ describe("makeWorkspaceFileDropHandlers", () => {
     expect(addFiles).toHaveBeenCalledWith([file]);
   });
 
+  it("restores a tree mention from the exact native file without taking over Finder drops", () => {
+    const { host, addFiles } = makeHost();
+    const insert = vi.fn();
+    const file = new File(["notes"], "notes.txt");
+    const drop = () =>
+      makeWorkspaceFileDropHandlers(host).onDrop(makeDragEvent({ files: [file] }).event);
+    const getPathForFile = vi.fn();
+    vi.stubGlobal(
+      "window",
+      Object.assign(new EventTarget(), { desktopBridge: { getPathForFile } }),
+    );
+    try {
+      for (const path of ["/work/notes.txt", "/temporary/token/notes.txt"]) {
+        rememberTreeDrag(path.startsWith("/work/") ? path : undefined, "token", insert);
+        getPathForFile.mockReturnValue(path);
+        drop();
+      }
+      expect(insert).toHaveBeenCalledTimes(2);
+      expect(addFiles).not.toHaveBeenCalled();
+      drop();
+      rememberTreeDrag("/work/notes.txt", "token", insert);
+      getPathForFile.mockReturnValue("/elsewhere/notes.txt");
+      drop();
+      rememberTreeDrag("/work/notes.txt", "token", insert);
+      getPathForFile.mockReturnValue("/work/notes.txt");
+      window.dispatchEvent(new Event("blur"));
+      drop();
+      expect(addFiles).toHaveBeenCalledTimes(3);
+      expect(insert).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
   it("routes mixed drops to files and folders", () => {
     const file = new File(["contents"], "example.txt", { type: "text/plain" });
     const folder = new File([], "project", { type: "" });

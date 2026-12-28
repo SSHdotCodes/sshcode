@@ -48,6 +48,7 @@ import {
   type ProviderMaintenanceCommandAction,
 } from "@t3tools/provider-core/server/maintenanceResolver";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
+import { ScheduledCatalogRefresh } from "@t3tools/provider-core/server/managedProvider";
 import type { ProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 const isServerProviderUpdateError = Schema.is(ServerProviderUpdateError);
@@ -1300,7 +1301,7 @@ export const refreshHarnessCatalogs = (
       yield* Effect.forEach(group, (p) => refresh(p.instanceId).pipe(Effect.ignoreCause), {
         concurrency: 2,
         discard: true,
-      });
+      }).pipe(Effect.provideService(ScheduledCatalogRefresh, true));
     }
   });
 

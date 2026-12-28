@@ -1,5 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
+import { createContext, use, type ReactNode } from "react";
 import type { PullRequestAction } from "@t3tools/contracts";
+import { useShortcutModifierState } from "~/shortcutModifierState";
 import { pullRequestEnvironment } from "~/state/pullRequests";
 import { useUiStateStore } from "~/uiStateStore";
 import { Button } from "../ui/button";
@@ -23,11 +25,21 @@ export interface PullRequestSpeedActionResult<Entry = EnvironmentPullRequestEntr
   readonly action: PullRequestAction;
 }
 
+const SpeedMode = createContext(false);
+
+/** Shift changes only the action strips. Keep the page and row contents out of that update. */
+export function PullRequestSpeedMode({ children }: { children: ReactNode }) {
+  const modifiers = useShortcutModifierState(true);
+  const visible =
+    modifiers.shiftKey && !modifiers.metaKey && !modifiers.ctrlKey && !modifiers.altKey;
+  return <SpeedMode value={visible}>{children}</SpeedMode>;
+}
+
 /** No detail or stack reads until a merge is clicked, even on a long list. */
 export function PullRequestSpeedActions<Entry extends PullRequestSpeedActionEntry>({
   entry,
   hostActions,
-  visible,
+  visible: showInPanel,
   onActed,
   closing = false,
   sweeping = false,
@@ -36,12 +48,14 @@ export function PullRequestSpeedActions<Entry extends PullRequestSpeedActionEntr
   entry: Entry;
   /** What the row's host can do; actions it cannot are not offered. */
   hostActions: ReadonlySet<PullRequestAction>;
-  visible: boolean;
+  /** Thread panels track their own Shift state. The page shares one across its rows. */
+  visible?: boolean;
   onActed?: (result: PullRequestSpeedActionResult<Entry>) => void;
   closing?: boolean;
   sweeping?: boolean;
   onCloseSweepStart?: (entry: Entry, event: PointerEvent) => void;
 }) {
+  const visible = showInPanel ?? use(SpeedMode);
   const canWrite = useAtomValue(
     pullRequestEnvironment.runAction.permissionAtom(entry.environmentId),
   );
@@ -73,16 +87,18 @@ export function PullRequestSpeedActions<Entry extends PullRequestSpeedActionEntr
       );
     },
   });
-  const actions = pullRequestQuickActions(entry, hostActions);
   const busy = actionPending || closing || sweeping;
+  // Keep the runner through a Shift release. Build buttons and tooltips only
+  // when visible or while an action is finishing.
+  if (!visible && !busy) return null;
+  const actions = pullRequestQuickActions(entry, hostActions);
   if (actions.length === 0) return null;
   // In the narrow list, borrow the metadata line. Shrinking the title to fit these
   // buttons can hide which change would be closed, and reflow moves the drag targets.
   return (
     <div
-      className="shrink-0 items-center gap-1 pr-3 @max-[36rem]/pr-list:absolute @max-[36rem]/pr-list:right-0 @max-[36rem]/pr-list:bottom-0.5"
-      style={{ display: visible || busy ? "flex" : "none" }}
-      data-quick-actions-visible={visible || busy || undefined}
+      className="flex shrink-0 items-center gap-1 pr-3 @max-[36rem]/pr-list:absolute @max-[36rem]/pr-list:right-0 @max-[36rem]/pr-list:bottom-0.5"
+      data-quick-actions-visible
       role="group"
       aria-label={`Quick actions for pull request #${entry.number}`}
       data-pull-request-action-pending={actionPending || closing}

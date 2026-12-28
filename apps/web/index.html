@@ -485,6 +485,41 @@
         }
       })();
     </script>
+    <script>
+      // A dropped entry script cannot run bootstrap's own recovery. Retry only
+      // that module, by its original URL, while the splash is still in place.
+      (() => {
+        const retryEntry = async ({ target }) => {
+          if (!(target instanceof HTMLScriptElement) || target.type !== "module" || !target.src)
+            return;
+          document.removeEventListener("error", retryEntry, true);
+          for (const delay of [150, 450, 1000]) {
+            await new Promise((resolve) => setTimeout(resolve, delay));
+            try {
+              await import(target.src);
+              return;
+            } catch {
+              // Still unavailable.
+            }
+          }
+          const shell = document.getElementById("boot-shell");
+          if (!shell) return;
+          const error = document.createElement("div");
+          error.id = "boot-error";
+          error.setAttribute("role", "alert");
+          error.textContent = "SSHCode could not load.";
+          const button = document.createElement("button");
+          button.textContent = "Reload";
+          button.onclick = () => location.reload();
+          error.append(button);
+          shell.replaceChildren(error);
+        };
+        document.addEventListener("error", retryEntry, true);
+        document.addEventListener("DOMContentLoaded", () =>
+          document.removeEventListener("error", retryEntry, true),
+        );
+      })();
+    </script>
     <style>
       html,
       body,

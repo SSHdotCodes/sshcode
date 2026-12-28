@@ -43,6 +43,7 @@ import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Schema from "effect/Schema";
 
 import { getInitialServerConfig, request } from "../rpc/client.ts";
@@ -929,11 +930,23 @@ export const prepareThreadTurn = Effect.fn("EnvironmentCommands.prepareThreadTur
 }, withSendTimeout);
 
 export const submitPreparedThreadTurn = Effect.fn("EnvironmentCommands.submitPreparedThreadTurn")(
-  function* (turn: PreparedThreadTurn, resendAfterSocketLoss = false, onSend?: () => void) {
+  function* (
+    turn: PreparedThreadTurn,
+    resendAfterSocketLoss = false,
+    onSend?: () => void,
+    recorded?: Effect.Effect<{ sequence: number }>,
+  ) {
     const attempt = Effect.gen(function* () {
       onSend?.();
-      if ("type" in turn) return yield* dispatch(turn);
-      return yield* request(ORCHESTRATION_V2_WS_METHODS.launchThread, turn);
+      if (!("type" in turn)) return yield* request(ORCHESTRATION_V2_WS_METHODS.launchThread, turn);
+      if (!recorded) return yield* dispatch(turn);
+
+      // Let the host finish its post-commit work when the live chat answers first.
+      // Only this attempt stays alive: socket recovery must not retry a confirmed send.
+      const pending = yield* withSendTimeout(dispatch(turn)).pipe(Effect.forkDetach);
+      return yield* Effect.raceFirst(Fiber.join(pending), recorded).pipe(
+        Effect.onInterrupt(() => Fiber.interrupt(pending)),
+      );
     });
     return yield* resendAfterSocketLoss
       ? sendWithSocketRecovery(attempt)
@@ -943,12 +956,14 @@ export const submitPreparedThreadTurn = Effect.fn("EnvironmentCommands.submitPre
 
 export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(function* (
   input: StartThreadTurnInput,
+  recorded?: Effect.Effect<{ sequence: number }>,
 ) {
   if (input.resendAfterSocketLoss) yield* awaitSendSession();
   return yield* submitPreparedThreadTurn(
     yield* prepareThreadTurn(input),
     input.resendAfterSocketLoss,
     input.onSend,
+    recorded,
   );
 });
 

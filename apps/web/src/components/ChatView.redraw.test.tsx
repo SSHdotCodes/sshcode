@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-// ChatView with its big children left out. Each piece of streamed text reaches it, several times a
-// second; those children are memoized, so one unstable prop redraws a whole message box.
+// Stand in for the big children to see which parts of the chat hear each update
+// and which of their props would cause a memoized child to draw again.
 import { RegistryContext } from "@effect/atom-react";
 import {
   createMemoryHistory,
@@ -8,6 +8,8 @@ import {
   createRouter,
   RouterContextProvider,
 } from "@tanstack/react-router";
+import type { EnvironmentThread } from "@t3tools/client-runtime/state/shell";
+import * as media from "@t3tools/client-runtime/thread-media";
 import { EMPTY_THREAD_HISTORY_META } from "@t3tools/client-runtime/state/threads";
 import { MessageId, type MonitorInfo, RunId } from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -15,7 +17,10 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
+import { KeptChatPane } from "./chat/KeptChatPane";
+import { peekHeldThreadTimeline, resetHeldThreadTimeline } from "./ChatView.logic";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { environmentThreadDetails } from "../state/threads";
 import { orchestrationEnvironment } from "../state/orchestration";
 import { makeThreadFixture, makeThreadProjectionFixture } from "../test-fixtures";
 
@@ -42,9 +47,8 @@ const { live, drawn, child } = vi.hoisted(() => {
 });
 vi.mock("../state/entities", async (load) => ({
   ...(await load<typeof import("../state/entities")>()),
-  useThreadBootstrap: () => ({ shell: live.shell, detailRef: null }),
-  useThreadProjection: () => live.detail,
-  useThreadVisibleTurnItems: () => live.items,
+  useThreadBootstrap: (detailRef: unknown) => ({ shell: live.shell, detailRef }),
+  useSteadyThreadShell: (ref: unknown) => (ref ? live.shell : null),
   useThreadStatus: () => "live",
   useThreadHistory: () => live.history,
 }));
@@ -101,6 +105,7 @@ const question = row("question", {
   creationSource: "web",
   inputIntent: "turn_start",
 });
+const userMessage = { ...question.item, role: "user", createdAt: now };
 const answer = (text: string) =>
   row("answer", {
     type: "assistant_message",
@@ -118,6 +123,7 @@ let also: Props = {};
 function chatShows(...rows: ReadonlyArray<ReturnType<typeof row>>) {
   live.items = [...rows];
   live.detail = {
+    environmentId: thread.environmentId,
     projection: {
       ...base,
       runs,
@@ -125,7 +131,7 @@ function chatShows(...rows: ReadonlyArray<ReturnType<typeof row>>) {
       turnItems: rows.map(({ item }) => item),
       messages: rows.flatMap(({ item }: { item: Props }) =>
         typeof item.text === "string"
-          ? [{ ...item, role: item.type === "user_message" ? "user" : "assistant" }]
+          ? [item === question.item ? userMessage : { ...item, createdAt: now, role: "assistant" }]
           : [],
       ),
       ...also,
@@ -137,26 +143,31 @@ const router = createRouter({
   routeTree: createRootRoute(),
   history: createMemoryHistory({ initialEntries: ["/"] }),
 });
+let detail: Atom.Writable<EnvironmentThread | null>;
+const publish = () => appAtomRegistry.set(detail, live.detail as EnvironmentThread);
 let monitors: Atom.Writable<AsyncResult.AsyncResult<ReadonlyArray<MonitorInfo>>>;
 let root: Root;
 let host: HTMLDivElement;
 let update = 0;
 /** ChatView itself is not memoized, so rendering its parent hands it the newest chat. */
-const draw = () =>
-  act(async () =>
+const draw = (hidden = false) =>
+  act(async () => {
+    publish();
     root.render(
       <RegistryContext value={appAtomRegistry}>
         <RouterContextProvider router={router}>
-          <ChatView
-            routeKind="server"
-            environmentId={thread.environmentId}
-            threadId={thread.id}
-            {...{ update: (update += 1) }}
-          />
+          <KeptChatPane hidden={hidden}>
+            <ChatView
+              routeKind="server"
+              environmentId={thread.environmentId}
+              threadId={thread.id}
+              {...{ update: (update += 1) }}
+            />
+          </KeptChatPane>
         </RouterContextProvider>
       </RegistryContext>,
-    ),
-  );
+    );
+  });
 /** Draws once and names the props that changed, by child. */
 async function changedBy(change: () => void) {
   for (const [name, all] of drawn) drawn.set(name, [all.at(-1)!]);
@@ -197,6 +208,11 @@ beforeEach(async () => {
   }));
   monitors = Atom.make<AsyncResult.AsyncResult<ReadonlyArray<MonitorInfo>>>(AsyncResult.initial());
   vi.spyOn(orchestrationEnvironment, "monitors").mockReturnValue(monitors);
+  detail = Atom.make<EnvironmentThread | null>(null);
+  vi.spyOn(environmentThreadDetails, "threadAtom").mockReturnValue(detail);
+  vi.spyOn(environmentThreadDetails, "visibleTurnItemsAtom").mockReturnValue(
+    Atom.map(detail, (value) => value?.projection.visibleTurnItems ?? []),
+  );
   live.shell = { ...thread, latestRun: { ...run, runId: run.id } };
   live.history = { ...EMPTY_THREAD_HISTORY_META };
   chatShows(question, answer("One"));
@@ -210,6 +226,7 @@ afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
   drawn.clear();
+  resetHeldThreadTimeline();
   also = {};
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -231,6 +248,99 @@ it("streamed text and tool output redraw the timeline, not the message box besid
   expect(
     await changedBy(() => chatShows(question, answer("One two"), command("running", "a\nb"))),
   ).toEqual(onlyTheTimeline);
+});
+
+it("an unrelated change to the chat leaves the timeline alone", async () => {
+  const timeline = drawn.get("MessagesTimeline")!.length;
+  const composer = drawn.get("ChatComposer")!.length;
+  await act(async () => {
+    appAtomRegistry.set(
+      monitors,
+      AsyncResult.success([
+        {
+          monitorId: "watch",
+          threadId: thread.id,
+          description: "Watch tests",
+          startedAt: 0,
+          timeoutMs: null,
+          persistent: false,
+        },
+      ]),
+    );
+  });
+  expect(drawn.get("ChatComposer")!.length).toBeGreaterThan(composer);
+  expect(drawn.get("ChatComposer")!.at(-1)!.stopHelperSummary).toContain("Watch tests");
+  expect(drawn.get("MessagesTimeline")!.length).toBe(timeline);
+});
+
+it("a word reaches the timeline without waking the rest of the chat", async () => {
+  const composer = drawn.get("ChatComposer")!.length;
+  const header = drawn.get("ChatHeader")!.length;
+  const reply = () => {
+    const entries = drawn.get("MessagesTimeline")!.at(-1)!.timelineEntries as Array<{
+      message: { text: string };
+    }>;
+    return entries.at(-1)!.message.text;
+  };
+  for (const text of ["One two", "One two three"]) {
+    await act(async () => {
+      chatShows(question, answer(text));
+      publish();
+    });
+    expect(reply()).toBe(text);
+    expect(drawn.get("ChatComposer")!.length).toBe(composer);
+    expect(drawn.get("ChatHeader")!.length).toBe(header);
+  }
+  await act(async () => {
+    chatShows(question, answer("One two three ![plot](https://example.com/plot.png)"));
+    publish();
+  });
+  expect(drawn.get("ChatHeader")!.at(-1)!.onOpenMedia).toBeTypeOf("function");
+});
+
+it("a queue held in the same update as another word immediately offers Resume", async () => {
+  const canResume = () => drawn.get("ChatComposer")!.at(-1)!.canResume;
+  expect(canResume()).toBe(false);
+  const queued = {
+    ...run,
+    id: RunId.make("queued"),
+    ordinal: 2,
+    status: "queued",
+    queueHeld: true,
+    userMessageId: MessageId.make("next"),
+    startedAt: null,
+  };
+  await act(async () => {
+    also = { runs: [run, queued] };
+    chatShows(question, answer("One two"));
+    publish();
+  });
+  expect(canResume()).toBe(true);
+  await act(async () => {
+    also = {};
+    chatShows(question, answer("One two three"));
+    publish();
+  });
+  expect(canResume()).toBe(false);
+});
+
+it("revealing a kept chat remembers the whole reply for the next switch", async () => {
+  const remembered = () =>
+    peekHeldThreadTimeline<Array<{ message: { text: string } }>>()?.entries.at(-1)?.message.text;
+  await act(async () => {
+    chatShows(question, answer("One two"));
+    publish();
+  });
+  expect(remembered()).toBe("One two");
+  await draw(true);
+  const checks = vi.spyOn(media, "threadHasMedia");
+  await act(async () => {
+    chatShows(question, answer("One two three"));
+    publish();
+  });
+  expect(checks).not.toHaveBeenCalled();
+  await draw();
+  expect(remembered()).toBe("One two three");
 });
 
 it("the first empty monitor list leaves the chat alone, then the stop summary follows the work", async () => {

@@ -123,6 +123,7 @@ export const renderTerminalQrCode = (value: string, margin = 2): string => {
   return rows.join("\n");
 };
 
+/** The code is for a phone's camera, so an address only this computer can open goes without. */
 export const formatHeadlessServeOutput = (accessInfo: HeadlessServeAccessInfo): string =>
   [
     "SSHCode server is ready.",
@@ -130,7 +131,9 @@ export const formatHeadlessServeOutput = (accessInfo: HeadlessServeAccessInfo): 
     `Token: ${accessInfo.token}`,
     `Pairing URL: ${accessInfo.pairingUrl}`,
     "",
-    renderTerminalQrCode(accessInfo.pairingUrl),
+    isLoopbackHost(new URL(accessInfo.connectionString).hostname)
+      ? "Open the pairing URL in a browser on this computer. To connect a phone or another computer, restart with --host and an address they can reach."
+      : renderTerminalQrCode(accessInfo.pairingUrl),
     "",
   ].join("\n");
 

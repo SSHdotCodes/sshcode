@@ -9,8 +9,16 @@ import type {
 import type { EnvironmentId, ProjectEntry, ThreadId } from "@t3tools/contracts";
 import { FileTree, useFileTree, useFileTreeSearch, useFileTreeSelector } from "@pierre/trees/react";
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
+import { resolveWorkspaceFilePath } from "@t3tools/shared/path";
 import { ChevronsDownUp, ChevronsUpDown } from "lucide";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  type DragEvent as ReactDragEvent,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import { Button } from "~/components/ui/button";
 import { FileSearchField } from "./FileSearchField";
@@ -29,8 +37,12 @@ import {
 } from "~/fileContextMenu";
 import { readLocalApi } from "~/localApi";
 import { T3_PIERRE_ICONS } from "~/pierre-icons";
-import { PIERRE_TREE_UNSAFE_CSS, pierreTreeStyle } from "~/pierre-tree-theme";
+import { PIERRE_TREE_UNSAFE_CSS, pierreTreeDropCss, pierreTreeStyle } from "~/pierre-tree-theme";
 
+import { canCopyFile } from "~/lib/copyFile";
+import { fileDragProps } from "~/lib/fileDrag";
+import { isTreeFileDrag, rememberTreeDrag, splitDroppedItems } from "../chat/workspaceFileDrop";
+import { copyFilesIntoProject, projectUploadLimit } from "./projectFileDrop";
 import { createFileTreeDragMentionController } from "./fileTreeDragMention";
 import {
   areAllDirectoriesExpanded,
@@ -57,6 +69,17 @@ interface FileBrowserPanelProps {
   onOpenFile: (relativePath: string) => void;
   onRefreshSelectedFile?: () => void;
   workspaceMutationId: string | null;
+}
+
+function treeRow(event: MouseEvent) {
+  return (
+    event
+      .composedPath()
+      .find(
+        (node): node is HTMLElement =>
+          node instanceof HTMLElement && node.hasAttribute("data-item-path"),
+      ) ?? null
+  );
 }
 
 function treePath(entry: ProjectEntry): string {
@@ -194,6 +217,55 @@ export default function FileBrowserPanel({
     return () => document.removeEventListener("contextmenu", capturePointer, true);
   }, []);
 
+  const [dropTarget, setDropTarget] = useState<{ folder: string; list: ShadowRoot | null } | null>(
+    null,
+  );
+  // Marked by its path. The tree gives a row's element to another file when the list moves.
+  useLayoutEffect(() => {
+    if (!dropTarget?.list || !dropTarget.folder) return;
+    const mark = document.createElement("style");
+    mark.textContent = pierreTreeDropCss(dropTarget.folder);
+    dropTarget.list.append(mark);
+    return () => mark.remove();
+  }, [dropTarget]);
+
+  const addFiles = (folder: string, files: File[]) => {
+    void copyFilesIntoProject({ environmentId, cwd, folder }, files).then((saved) => {
+      if (saved.length && treeModelRef.current === model) handleRefresh();
+    });
+  };
+  const handleFileDrag = (event: ReactDragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const over = treeRow(event.nativeEvent);
+    const path = over?.dataset.itemPath ?? "";
+    // A file stands for its folder. A long list leaves no empty space to drop on the project.
+    const folder = path.slice(0, path.lastIndexOf("/") + 1);
+    const root = over?.getRootNode();
+    const list = root instanceof ShadowRoot ? root : null;
+    const allowed = !isTreeFileDrag() && !!projectUploadLimit(environmentId);
+    event.dataTransfer.dropEffect = allowed ? "copy" : "none";
+    if (event.type === "drop") {
+      setDropTarget(null);
+      if (!allowed) return;
+      const { files, folders } = splitDroppedItems(event.dataTransfer);
+      if (folders.length)
+        toastManager.add({ type: "warning", title: "Open the folder and drop its files here" });
+      // An agent's new file can move the rows under a resting pointer. The files go where the
+      // panel says they go.
+      if (files.length) addFiles(dropTarget?.folder ?? folder, files);
+      return;
+    }
+    setDropTarget((before) =>
+      !allowed
+        ? null
+        : before?.list === list && before.folder === folder
+          ? before
+          : { folder, list },
+    );
+  };
+
   /** Combines the file actions (open/reveal/open with) with the panel's own mention actions. */
   const showEntryContextMenu = async (
     item: TreeContextMenuItem,
@@ -225,6 +297,9 @@ export default function FileBrowserPanel({
       const clicked = await api.contextMenu.show(
         [
           ...fileMenuItems,
+          ...(item.kind === "directory" && projectUploadLimit(environmentId)
+            ? [{ id: "add-files", label: "Add files here…" }]
+            : []),
           { id: "copy-mention", label: "Copy mention" },
           { id: "add-to-chat", label: "Add to chat" },
         ],
@@ -237,6 +312,20 @@ export default function FileBrowserPanel({
         fileMenuItems.some((entry) => entry.id === clicked) || clicked.startsWith("editor:");
       if (isFileMenuAction) {
         await fileContextMenu.activate(clicked as FileContextMenuAction, fileTarget);
+        return;
+      }
+      if (clicked === "add-files") {
+        const picker = document.createElement("input");
+        picker.type = "file";
+        picker.multiple = true;
+        picker.addEventListener(
+          "change",
+          () => {
+            if (picker.files?.length) addFiles(relativePath + "/", Array.from(picker.files));
+          },
+          { once: true },
+        );
+        picker.click();
         return;
       }
       if (clicked === "copy-mention") {
@@ -300,8 +389,7 @@ export default function FileBrowserPanel({
         },
       },
     },
-    // Rows only need to be draggable so entries can be dropped into the chat
-    // composer; rearranging files inside the tree stays off.
+    // Rows can leave the tree. Rearranging files inside it stays off.
     dragAndDrop: { canDrop: () => false },
     density: "compact",
     fileTreeSearchMode: "hide-non-matches",
@@ -673,21 +761,85 @@ export default function FileBrowserPanel({
   const panelRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     treeModelRef.current = model;
+    return () => {
+      treeModelRef.current = null;
+    };
   }, [model]);
   useEffect(() => {
     const panel = panelRef.current;
     if (panel === null) {
       return;
     }
-    const handleDragStart = (event: DragEvent) => dragMention.handleDragStart(event);
+    // Pierre prevents the press on a search result to keep its own search field
+    // focused. Our field lives outside the tree. Let Chromium start the drag.
+    const handlePress = (event: MouseEvent) => {
+      if (
+        event.button !== 0 ||
+        !model.isSearchOpen() ||
+        !window.desktopBridge?.copyFile?.prepareDrag
+      )
+        return;
+      const path = treeRow(event)?.dataset.itemPath;
+      if (path && !path.endsWith("/")) event.stopPropagation();
+    };
+    const handleDragStart = (event: DragEvent) => {
+      const path = treeRow(event)?.dataset.itemPath;
+      const selected = model.getSelectedPaths();
+      if (
+        path &&
+        !path.endsWith("/") &&
+        !(selected.length > 1 && selected.includes(path)) &&
+        canCopyFile(environmentId)
+      ) {
+        const absolutePath = resolveWorkspaceFilePath(path, cwd);
+        const insert = () => {
+          if (
+            !composerRef?.current?.insertTextAtEnd(`${serializeComposerFileLink(path)} `, {
+              ensureLeadingBoundary: true,
+            })
+          )
+            toastManager.add({
+              type: "error",
+              title: "Could not add mention",
+              description: "Open a chat and try again.",
+            });
+        };
+        const native = fileDragProps(
+          { environmentId, threadId, absolutePath },
+          {
+            started: (token, originalPath) => rememberTreeDrag(originalPath, token, insert),
+            released: (event) => {
+              // The pointer can reach the composer before a remote download finishes.
+              if (
+                !document
+                  .elementFromPoint(event.clientX, event.clientY)
+                  ?.closest("[data-chat-composer-form]")
+              )
+                return false;
+              insert();
+              return true;
+            },
+          },
+        );
+        if (native) {
+          // Cancelling the HTML drag means no dragend. Keep Pierre from selecting the row.
+          event.stopPropagation();
+          void native.onDragStart(event);
+          return;
+        }
+      }
+      dragMention.handleDragStart(event);
+    };
     const handleDragEnd = () => dragMention.handleDragEnd();
+    panel.addEventListener("mousedown", handlePress, true);
     panel.addEventListener("dragstart", handleDragStart, true);
     panel.addEventListener("dragend", handleDragEnd);
     return () => {
+      panel.removeEventListener("mousedown", handlePress, true);
       panel.removeEventListener("dragstart", handleDragStart, true);
       panel.removeEventListener("dragend", handleDragEnd);
     };
-  }, [dragMention]);
+  }, [composerRef, cwd, dragMention, environmentId, model, threadId]);
 
   return (
     <div
@@ -757,7 +909,37 @@ export default function FileBrowserPanel({
           More matches available. Refine your search.
         </div>
       ) : null}
-      <div className="relative flex min-h-0 flex-1 flex-col">
+      <div
+        className="relative flex min-h-0 flex-1 flex-col"
+        data-file-dropping={dropTarget ? "" : undefined}
+        onDragEnterCapture={handleFileDrag}
+        onDragOverCapture={handleFileDrag}
+        onDragLeaveCapture={(event) => {
+          if (
+            !(
+              event.relatedTarget instanceof Node &&
+              event.currentTarget.contains(event.relatedTarget)
+            )
+          )
+            setDropTarget(null);
+        }}
+        onDropCapture={handleFileDrag}
+      >
+        {dropTarget ? (
+          <div
+            className={cn(
+              "pointer-events-none absolute inset-0 z-10 flex items-end justify-center p-2",
+              !dropTarget.folder && "bg-primary/5 ring-2 ring-primary/60 ring-inset",
+            )}
+          >
+            <div
+              role="status"
+              className="max-w-full truncate rounded-md border border-border bg-popover px-2.5 py-1.5 text-xs font-medium text-popover-foreground shadow-sm"
+            >
+              Copy to {dropTarget.folder.slice(0, -1) || projectName}
+            </div>
+          </div>
+        ) : null}
         <div
           inert={showEmptyFiles}
           onKeyDownCapture={(event) => {

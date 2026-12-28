@@ -1412,6 +1412,14 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     agent: "general",
     model: { id: "big-pickle", providerID: "opencode", variant: "default" },
   });
+  const childInstructions = (sessionID: string) => [
+    out("session.instructions.entry.put", {
+      sessionID,
+      key: "t3-code",
+      value: buildRuntimeInstructions({ harness: "OpenCode" }),
+    }),
+    reply("session.instructions.entry.put", null),
+  ];
   /** A turn whose model launched a background subagent that still runs. */
   const backgroundLaunch = (child: string): ReadonlyArray<ProviderReplayEntry> => {
     const call = "call-background";
@@ -1428,6 +1436,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         executed: false,
       }),
       event("session.created", childCreated(child)),
+      ...childInstructions(child),
       event("session.tool.progress", {
         ...tool,
         metadata: { sessionID: child, status: "running" },
@@ -1491,6 +1500,29 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       );
       return { attached: Deferred.await(attached), terminal: Fiber.join(terminal) };
     });
+  it.effect("gives a native subagent SSHCode instructions once, leaving other sessions alone", () =>
+    Effect.gen(function* () {
+      const writes: string[] = [];
+      const { runtime, thread } = yield* resumed(
+        [
+          ...backgroundLaunch(CHILD),
+          event("session.created", { ...childCreated("ses_other"), parentID: "ses_unknown" }),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+        ],
+        {
+          beforeResponse: (path) =>
+            Effect.sync(() => {
+              if (path.endsWith("/instructions/entries/t3-code")) writes.push(path.split("/")[4]!);
+            }),
+        },
+      );
+      const watch = yield* watchBackgroundTurn(runtime);
+      yield* runtime.startTurn(withLineage(thread));
+      assert.equal((yield* watch.terminal)?.status, "completed");
+      assert.deepEqual(writes, [SESSION, CHILD]);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("keeps background subagents running when a turn is interrupted to restart it", () =>
     Effect.gen(function* () {
       const { runtime, thread } = yield* resumed([
@@ -1682,6 +1714,31 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("stops a background subagent launched between Stop and the parent ending", () =>
+    Effect.gen(function* () {
+      const launch = backgroundLaunch(CHILD);
+      const { runtime, thread } = yield* resumed([
+        ...launch.slice(0, 3),
+        out("session.interrupt", { sessionID: SESSION }),
+        reply("session.interrupt", { interrupted: true }),
+        ...launch.slice(3),
+        event("session.execution.interrupted", { sessionID: SESSION }),
+        out("session.interrupt", { sessionID: CHILD }),
+        reply("session.interrupt", { interrupted: true }),
+      ]);
+      const watch = yield* watchBackgroundTurn(runtime);
+      yield* runtime.startTurn(withLineage(thread));
+      yield* runtime.interruptTurn({
+        providerThread: thread,
+        providerTurnId: yield* providerTurnId,
+        requestRuntimeRestart: true,
+      });
+      yield* watch.attached;
+      assert.equal((yield* watch.terminal)?.status, "interrupted");
+      assert.isFalse(yield* runtime.hasPendingBackgroundWorkForThread!(thread));
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("keeps tracking a background subagent whose Stop did not reach it", () =>
     Effect.gen(function* () {
       const { runtime, thread } = yield* resumed([
@@ -1727,6 +1784,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         }),
         // OpenCode announces the child before the call's progress names it.
         event("session.created", childCreated(CHILD)),
+        ...childInstructions(CHILD),
         // Emitted after the announcement, so the Stop comes after it too.
         event("session.text.ended", {
           sessionID: SESSION,
@@ -2486,6 +2544,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           executed: false,
         }),
         event("session.created", { ...childCreated(MIDDLE), title: "Middle" }),
+        ...childInstructions(MIDDLE),
         event("session.tool.progress", {
           ...tool(SESSION, "call-middle"),
           metadata: { sessionID: MIDDLE, status: "running" },
@@ -2504,6 +2563,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           parentID: MIDDLE,
           title: "Deep",
         }),
+        ...childInstructions(GRANDCHILD),
         event("session.tool.progress", {
           ...tool(MIDDLE, "call-deep"),
           metadata: { sessionID: GRANDCHILD, status: "running" },
@@ -2610,6 +2670,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       executed: false,
     }),
     event("session.created", { ...childCreated(MIDDLE), title: "Middle" }),
+    ...childInstructions(MIDDLE),
     event("session.tool.progress", {
       ...toolOf(SESSION, "call-middle"),
       metadata: { sessionID: MIDDLE, status: "running" },
@@ -2623,6 +2684,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       executed: false,
     }),
     event("session.created", { ...childCreated(DEEP), parentID: MIDDLE, title: "Deep" }),
+    ...childInstructions(DEEP),
     event("session.tool.progress", {
       ...toolOf(MIDDLE, "call-deep"),
       metadata: { sessionID: DEEP, status: "running" },
@@ -2696,6 +2758,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           executed: false,
         }),
         event("session.created", { ...childCreated(DEEP), parentID: CHILD, title: "Deep" }),
+        ...childInstructions(DEEP),
         event("session.tool.progress", {
           ...toolOf(CHILD, "call-deep"),
           metadata: { sessionID: DEEP, status: "running" },
@@ -3986,6 +4049,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
             permissions: supervisedRules,
             model: { id: "big-pickle", providerID: "opencode", variant: "default" },
           }),
+          ...childInstructions(child),
           event("permission.asked", { ...shellAsk.data, sessionID: child }),
           out("permission.reply", {
             sessionID: child,
@@ -4031,6 +4095,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         executed: false,
       }),
       event("session.created", { ...childCreated(child), title: "Echo" }),
+      ...childInstructions(child),
       event("session.tool.progress", {
         ...tool,
         metadata: { sessionID: child, status: "running" },
@@ -4367,7 +4432,10 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
             ...tool,
             metadata: { sessionID: child, status: "running" },
           }),
+          // On resume the instructions and rules go out together.
+          childInstructions(child)[0]!,
           out("session.update", { sessionID: child, permissions: "<any>" }),
+          reply("session.instructions.entry.put", null),
           reply("session.update", null),
           event("session.execution.started", { sessionID: child }),
         ];
@@ -6136,6 +6204,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
             executed: false,
           }),
           event("session.created", childCreated(CHILD)),
+          ...childInstructions(CHILD),
           event("session.tool.progress", {
             ...tool,
             metadata: { sessionID: CHILD, status: "running" },
@@ -7305,6 +7374,55 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       yield* Fiber.join(started);
       assert.equal((yield* Fiber.join(terminal))?.status, "completed");
     }).pipe(Effect.scoped),
+  );
+
+  it.effect.each(["thread", "user"])(
+    "unloading a cancelled start removes the %s MCP server after its add finishes",
+    (owner) =>
+      Effect.gen(function* () {
+        const sessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* Effect.addFinalizer(() => sessions.clear(threadId));
+        const userServer = owner === "user";
+        yield* setUserTools(userServer ? ["docs"] : [], []);
+        const adding = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const changes: string[] = [];
+        const server = "t3-code-thread_opencode2-adapter";
+        const { runtime, thread } = yield* resumed(
+          [
+            ...(userServer ? [userToolRules(["docs"], []), reply("session.update", null)] : []),
+            out("mcp.add", { server, "location[directory]": WORK, config: "<any>" }),
+            reply("mcp.add", null),
+            ...(userServer ? addUserMcp("docs") : []),
+            out("mcp.remove", { server, "location[directory]": WORK }),
+            reply("mcp.remove", null),
+            ...(userServer ? [removeUserMcp("docs"), reply("mcp.remove", null)] : []),
+          ],
+          {
+            external: false,
+            beforeResponse: (path) =>
+              Effect.gen(function* () {
+                if (!path.endsWith("/" + (userServer ? userMcpName("docs") : server))) return;
+                if (yield* Deferred.succeed(adding, undefined)) {
+                  yield* Deferred.await(release);
+                  changes.push("added");
+                } else {
+                  changes.push("removed");
+                }
+              }),
+          },
+        );
+        const start = yield* runtime.startTurn(turnInput(thread)).pipe(Effect.forkScoped);
+        if (userServer) yield* TestClock.adjust("250 millis");
+        yield* Deferred.await(adding);
+        yield* Fiber.interrupt(start);
+        const unload = yield* runtime.unloadThread!({ providerThread: thread }).pipe(
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(unload);
+        assert.deepEqual(changes, ["added", "removed"]);
+      }).pipe(Effect.scoped),
   );
 
   it.effect("re-registers T3 MCP each turn and drops its instructions when adding fails", () =>
@@ -9155,6 +9273,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
             executed: false,
           }),
           event("session.created", { ...childCreated(CHILD_B), sessionID: CHILD_B }),
+          ...childInstructions(CHILD_B),
           event("session.tool.progress", {
             ...toolB,
             metadata: { sessionID: CHILD_B, status: "running" },
@@ -9193,6 +9312,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
             executed: false,
           }),
           event("session.created", { ...childCreated(SPAWNED), sessionID: SPAWNED }),
+          ...childInstructions(SPAWNED),
           event("session.tool.progress", {
             ...spawn,
             metadata: { sessionID: SPAWNED, status: "running" },
@@ -9362,6 +9482,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
             executed: false,
           }),
           event("session.created", { ...childCreated(CHILD_B), sessionID: CHILD_B }),
+          ...childInstructions(CHILD_B),
           event("session.tool.progress", {
             ...toolB,
             metadata: { sessionID: CHILD_B, status: "running" },
@@ -9398,6 +9519,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
             executed: false,
           }),
           event("session.created", { ...childCreated(SPAWNED), sessionID: SPAWNED }),
+          ...childInstructions(SPAWNED),
           event("session.tool.progress", {
             ...spawn,
             metadata: { sessionID: SPAWNED, status: "running" },
@@ -9407,7 +9529,9 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
             sessionID: NESTED,
             parentID: SPAWNED,
           }),
+          ...childInstructions(NESTED),
           event("session.created", { ...childCreated(DEEP), sessionID: DEEP, parentID: NESTED }),
+          ...childInstructions(DEEP),
           event("session.execution.succeeded", { sessionID: SESSION }),
           // The second subagent's text, shown live, marks that the reply has ended.
           event("session.text.ended", {
@@ -9525,6 +9649,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           executed: false,
         }),
         event("session.created", { ...childCreated(CHILD_B), sessionID: CHILD_B }),
+        ...childInstructions(CHILD_B),
         event("session.tool.progress", {
           ...toolB,
           metadata: { sessionID: CHILD_B, status: "running" },
@@ -9542,6 +9667,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           executed: false,
         }),
         event("session.created", { ...childCreated(SPAWNED), sessionID: SPAWNED }),
+        ...childInstructions(SPAWNED),
         event("session.execution.succeeded", { sessionID: SESSION }),
         event("session.execution.succeeded", { sessionID: CHILD_B }),
         report("msg_report_b", CHILD_B),
@@ -9617,6 +9743,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           executed: false,
         }),
         event("session.created", { ...childCreated(CHILD_B), sessionID: CHILD_B }),
+        ...childInstructions(CHILD_B),
         event("session.tool.progress", {
           ...toolB,
           metadata: { sessionID: CHILD_B, status: "running" },

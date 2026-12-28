@@ -1307,6 +1307,23 @@ export function splitOrLiftListItem(editor: Editor): boolean {
   const empty = $from.parent.content.size === 0;
   // One transaction, so the split or lift and the realignment undo together.
   const move: Command = ({ commands, tr }) => {
+    // At the start of a checked task the blank item goes above it. Keep the
+    // check, formatting, and nested list on the original item under the caret.
+    if (
+      itemType === "taskItem" &&
+      !empty &&
+      tr.selection.empty &&
+      $from.parentOffset === 0 &&
+      $from.index(-1) === 0 &&
+      $from.node(-1).attrs.checked
+    ) {
+      const item = $from.node(-1);
+      tr.insert(
+        $from.before(-1),
+        item.type.create({ ...item.attrs, checked: false }, $from.parent.type.create()),
+      ).scrollIntoView();
+      return true;
+    }
     const moved =
       commands.splitListItem(
         itemType,

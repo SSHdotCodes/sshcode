@@ -635,6 +635,8 @@ export const layerExecutor: Layer.Layer<
                   const run = projection.runs.find((item) => item.id === message?.runId);
                   if (message === undefined || run === undefined) return yield* error;
                   if (projection.thread.deletedAt !== null) return;
+                  // Recovery already gave it a turn of its own.
+                  if (run.userMessageId === message.id) return;
                   // The turn can end while Stop is still on its way. Starting a follow-up
                   // then would undo the Stop.
                   const { turnItems: stops } = yield* threads.getThreadRecords(
@@ -673,11 +675,12 @@ export const layerExecutor: Layer.Layer<
                       );
                     return;
                   }
-                  if (stopped) {
-                    // Stop has settled its subagents' results itself. A stop that lets them work
-                    // on, as "Send now" does, still owes this one, and it holds back the next.
-                    const owned = message.delegatedCompletion;
-                    if (owned === undefined) return;
+                  const owned = message.delegatedCompletion;
+                  if (stopped && owned === undefined) return;
+                  if (owned !== undefined) {
+                    // The agent can read a result itself while its turn decides on the steer, and
+                    // Stop settles its subagents' results. A stop that lets them work on, as "Send
+                    // now" does, still owes this one, and it holds back the next.
                     const { runs: parents } = yield* threads.getThreadRecords(
                       effect.threadId,
                       ["runs"],
@@ -719,6 +722,7 @@ export const layerExecutor: Layer.Layer<
                       dispatchMode: {
                         type: queued ? "queue_after_active" : "start_immediately",
                       },
+                      steerQueuePosition: effect.request.queuePosition,
                       ...(error.steeringDeclined
                         ? error.steerRefused
                           ? { refusedSteerTurnId: effect.request.providerTurnId }

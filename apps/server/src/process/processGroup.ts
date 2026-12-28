@@ -71,6 +71,24 @@ const signalGroup = (pid: number, signal: NodeJS.Signals) => {
   }
 };
 
+/** The groups led by a program whose command line `matches`, whoever started it. */
+export const groupsRunning = Effect.fn("processGroup.running")(function* (
+  matches: (command: string) => boolean,
+) {
+  const { stdout } = yield* Effect.tryPromise(() =>
+    execFile("/bin/ps", ["-axww", "-o", "pid=,command="], {
+      timeout: 5_000,
+      maxBuffer: 32 * 1024 * 1024,
+    }),
+  );
+  const pids = stdout.split("\n").flatMap((line) => {
+    const [, pid, command] = /^\s*(\d+)\s+(.*)$/.exec(line) ?? [];
+    return command !== undefined && matches(command.trimEnd()) ? [Number(pid)] : [];
+  });
+  const groups = yield* Effect.forEach(pids, identifyGroup, { concurrency: 4 });
+  return groups.filter((group) => group !== undefined);
+});
+
 /** Ends a program that a killed server left running. Does nothing once it has ended. */
 export const endLeftoverGroup = Effect.fn("processGroup.endLeftover")(function* (
   group: ProcessGroup,

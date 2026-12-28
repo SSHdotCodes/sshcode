@@ -4412,6 +4412,73 @@ describe("OrchestratorMcpService provider resolution", () => {
         }),
     );
 
+    it.effect("starts Astra on Persistent when the lead only wrote it beside the model", () =>
+      Effect.gen(function* () {
+        const slug = "gpt-6.3-astra";
+        const from: ServerProvider = {
+          ...providerSnapshot({
+            instanceId: codexInstanceId,
+            driver: ProviderDriverKind.make("codex"),
+            model: slug,
+          }),
+          models: [
+            {
+              slug,
+              name: "GPT-6.3-Astra",
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: "reasoningEffort",
+                    type: "select",
+                    label: "Reasoning",
+                    currentValue: "xhigh",
+                    options: ["high", "xhigh", "persistent"].map((id) => ({ id, label: id })),
+                  },
+                ],
+              },
+            },
+          ],
+        };
+        const { layer, commands } = harness({ from, balanceAccounts: false });
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(layer),
+        );
+        const persistent = { id: "reasoningEffort", value: "persistent" };
+        for (const [i, [words, options, stored]] of (
+          [
+            [{ title: "Build 250 tasks (Astra Persistent)" }, undefined, [persistent]],
+            [{ modelReason: "User requested Astra persistent." }, undefined, [persistent]],
+            [{ title: "Fix persistent cookies" }, undefined, undefined],
+            [
+              { title: "Astra Persistent" },
+              { reasoningEffort: "high" },
+              [{ id: "reasoningEffort", value: "high" }],
+            ],
+          ] as const
+        ).entries()) {
+          const input = yield* decodeDelegation({
+            mode: "async",
+            task: "Build " + i,
+            clientRequestId: "mode-" + i,
+            target: {
+              providerInstanceId: codexInstanceId,
+              model: slug,
+              ...(options && { options }),
+            },
+            ...words,
+          });
+          const result = yield* service.delegateTask(scope, input);
+          const call = commands.findLast((command) => command.type === "delegated_task.request");
+          assert.deepEqual(call?.modelSelection.options, stored);
+          assert.equal(
+            result.notice?.includes("Set reasoningEffort: persistent") === true,
+            stored === undefined ? false : stored[0]?.value === "persistent",
+          );
+        }
+      }),
+    );
+
     it.effect("a driver-only pick takes the account that has the requested model", () =>
       Effect.gen(function* () {
         const { layer, commands } = harness({

@@ -4,6 +4,8 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeCrypto from "node:crypto";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { DESKTOP_MEDIA_MAX_BYTES } from "@t3tools/contracts";
 import { mediaMimeTypeFromExtension } from "@t3tools/shared/filePreview";
 import { saveFileName } from "@t3tools/shared/saveFileName";
@@ -70,10 +72,26 @@ function safeMediaName(name: string, mimeType: string): string {
   return safe + fallback;
 }
 
+// Only the primary server can authenticate these fields. The renderer supplies the
+// single-use ticket from Save file, never a path or a server address.
+const decodeOriginal = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      version: Schema.Literal(1),
+      kind: Schema.Literal("file-save"),
+      fileName: Schema.String,
+      filePath: Schema.String,
+      device: Schema.String,
+      inode: Schema.String,
+    }),
+  ),
+);
+
 type FileEntry = {
   readonly path: string;
   readonly dragOnly: boolean;
-  readonly directory: string;
+  readonly directory: string | null;
+  readonly senderId?: number;
   readonly size: number;
   readonly expiresAt: number;
 };
@@ -137,9 +155,56 @@ export class DesktopMediaStore {
       return token;
     });
   }
-  get(token: unknown, purpose: "preview" | "drag" = "preview"): string | null {
-    const entry = typeof token === "string" ? this.entries.get(token) : undefined;
-    return entry && (!entry.dragOnly || purpose === "drag") ? entry.path : null;
+  async prepareOriginal(
+    ticket: string,
+    senderId: number,
+    verify: (route: string) => Promise<boolean>,
+  ) {
+    const payload = /^([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+$/.exec(ticket)?.[1];
+    if (!payload || this.disposed) return null;
+    const decoded = decodeOriginal(Buffer.from(payload, "base64url").toString("utf8"));
+    if (Option.isNone(decoded) || !(await verify(`/api/assets/${ticket}/download`))) return null;
+    const { fileName, filePath, device, inode } = decoded.value;
+    if (
+      !NodePath.isAbsolute(filePath) ||
+      NodePath.basename(filePath).normalize() !== fileName.normalize()
+    )
+      return null;
+    const info = await NodeFSP.lstat(filePath, { bigint: true }).catch(() => null);
+    if (
+      !info?.isFile() ||
+      String(info.dev) !== device ||
+      String(info.ino) !== inode ||
+      this.disposed
+    )
+      return null;
+    return this.serialized(async () => {
+      if (this.disposed) return null;
+      await this.makeRoom(0);
+      const token = NodeCrypto.randomUUID();
+      this.entries.set(token, {
+        path: filePath,
+        dragOnly: true,
+        directory: null,
+        senderId,
+        size: 0,
+        expiresAt: Date.now() + 2000,
+      });
+      this.scheduleCleanup();
+      // A project reached through a link has a different path in the tree. This
+      // is the exact path macOS will give back for a drop into the composer.
+      return { token, path: filePath };
+    });
+  }
+  get(token: unknown, purpose: "preview" | "drag" = "preview", senderId?: number): string | null {
+    if (typeof token !== "string") return null;
+    const entry = this.entries.get(token);
+    if (!entry || (entry.dragOnly && purpose !== "drag")) return null;
+    if (entry.directory === null) {
+      if (entry.senderId !== senderId || entry.expiresAt <= Date.now()) return null;
+      this.entries.delete(token);
+    }
+    return entry.path;
   }
   pinPreview(token: string) {
     this.previewToken = token;
@@ -153,7 +218,8 @@ export class DesktopMediaStore {
   }
   private async remove(token: string, entry: FileEntry) {
     this.entries.delete(token);
-    await NodeFSP.rm(entry.directory, { recursive: true, force: true });
+    if (entry.directory !== null)
+      await NodeFSP.rm(entry.directory, { recursive: true, force: true });
   }
   private async cleanExpired() {
     const now = Date.now();

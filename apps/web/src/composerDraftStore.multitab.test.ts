@@ -3,6 +3,9 @@ import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environ
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
+import { collectInlineContextIds } from "./lib/composerContextReferences";
+import { reviewCommentContextId } from "./lib/composerContextRecords";
+import { buildFileReviewComment } from "./reviewCommentContext";
 import { createMemoryStorage } from "./lib/storage";
 
 const environmentId = EnvironmentId.make("env");
@@ -34,6 +37,87 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.resetModules();
+});
+
+const comment = (id: string) =>
+  buildFileReviewComment({
+    id,
+    filePath: "sample.ts",
+    startLine: 1,
+    endLine: 1,
+    contents: "const value = 42;",
+    text: "Comment " + id,
+  });
+
+function expectComments(tab: Awaited<ReturnType<typeof openTab>>, ids: string[]) {
+  const draft = tab.getState().getComposerDraft(first);
+  expect(draft?.reviewComments.map((entry) => entry.text).sort()).toEqual(
+    ids.map((id) => comment(id).text),
+  );
+  expect(collectInlineContextIds(draft!.prompt).sort()).toEqual(ids.map(reviewCommentContextId));
+}
+
+it("keeps both tabs' review comments when they save the same chat together", async () => {
+  const one = await openTab();
+  const two = await openTab();
+  one.getState().addReviewComment(first, comment("a"));
+  two.getState().setPrompt(first, "Check these");
+  two.getState().addReviewComment(first, comment("b"));
+  await save();
+
+  expectComments(await openTab(), ["a", "b"]);
+  expectComments(two, ["a", "b"]);
+  one.getState().addReviewComment(first, comment("c"));
+  await save();
+  const reopened = await openTab();
+  expectComments(reopened, ["a", "b", "c"]);
+  expect(reopened.getState().getComposerDraft(first)?.prompt).toContain("Check these");
+});
+
+it("does not restore a removed comment when another tab adds one", async () => {
+  const one = await openTab();
+  one.getState().addReviewComment(first, comment("a"));
+  await save();
+  const two = await openTab();
+  one.getState().removeReviewComment(first, "a");
+  two.getState().addReviewComment(first, comment("b"));
+  await save();
+
+  expectComments(await openTab(), ["b"]);
+});
+
+it("repairs simultaneous writes that both read an empty draft, then accepts a deletion", async () => {
+  const target = Object.assign(new EventTarget(), { localStorage: storage });
+  vi.stubGlobal("window", target);
+  const one = await openTab();
+  one.getState().addReviewComment(first, comment("a"));
+  await save();
+  const key = storage.key(0)!;
+  const displaced = storage.getItem(key);
+  storage.clear();
+  vi.stubGlobal("window", new EventTarget());
+  const two = await openTab();
+  two.getState().addReviewComment(first, comment("b"));
+  await save();
+  const concurrent = storage.getItem(key);
+  const notice = (oldValue: string | null, newValue: string | null) => {
+    target.dispatchEvent(
+      Object.assign(new Event("storage"), { key, oldValue, newValue, storageArea: storage }),
+    );
+  };
+  notice(displaced, concurrent);
+  await save();
+  expectComments(one, ["a", "b"]);
+  const both = await openTab();
+  expectComments(both, ["a", "b"]);
+  const merged = storage.getItem(key);
+  both.getState().removeReviewComment(first, "a");
+  await save();
+  notice(merged, storage.getItem(key));
+  notice(displaced, concurrent);
+  await save();
+  expectComments(one, ["b"]);
+  expectComments(await openTab(), ["b"]);
 });
 
 it("retains drafts for different chats edited by two tabs sharing the same origin", async () => {

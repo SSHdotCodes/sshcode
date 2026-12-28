@@ -411,6 +411,7 @@ export interface ThreadManagementServiceShape {
   readonly getThreadSnapshot: Orchestrator.OrchestratorV2["Service"]["getThreadSnapshot"];
   readonly getThreadTranscript: (
     threadId: ThreadId,
+    purpose?: "attachment" | "export",
   ) => Effect.Effect<
     OrchestrationV2ThreadTranscript,
     Orchestrator.OrchestratorV2Error | ThreadTranscriptTooLargeError,
@@ -812,9 +813,8 @@ const make = Effect.gen(function* () {
       ),
     );
   const getThreadTranscript = Effect.fn("orchestrationV2.threadManagement.getThreadTranscript")(
-    function* (threadId: ThreadId) {
+    function* (threadId: ThreadId, purpose: "attachment" | "export" = "attachment") {
       const { projection } = yield* getThreadSnapshot(threadId);
-      const environment = yield* ServerEnvironment.ServerEnvironmentIdentity;
       const transcript = {
         threadId: projection.thread.id,
         title: projection.thread.title,
@@ -828,6 +828,8 @@ const make = Effect.gen(function* () {
               : row,
           ),
       };
+      if (purpose === "export") return transcript;
+      const environment = yield* ServerEnvironment.ServerEnvironmentIdentity;
       let sizeBytes = Buffer.byteLength(
         threadTranscriptHeader(yield* environment.getEnvironmentId, transcript),
         "utf8",

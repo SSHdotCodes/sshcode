@@ -44,6 +44,80 @@ async function show(node: ReactNode) {
 }
 
 describe("chat composer connection notice", () => {
+  const since = Date.parse("2026-12-24T21:10:00Z");
+  const failed = (kind: "relay" | "unreachable" | "expired") => ({
+    environmentId: EnvironmentId.make("desk"),
+    label: "Desk",
+    connection: connection(kind === "expired" ? "error" : "reconnecting", "HTTP 503"),
+    issue: { kind, since },
+    onRetry: vi.fn(),
+    onOpenConnections: vi.fn(),
+  });
+
+  it("names T3 Connect only for a known service failure and explains the saved copy", async () => {
+    const input = failed("relay");
+    const item = environmentRecoveryBannerItem(input)!;
+    expect(item.title).toContain("T3 Connect");
+    expect(item.description).toContain("4:10 PM");
+    expect(item.description).toContain("draft");
+    expect(item.description).not.toContain("503");
+    expect(await show(item.actions)).toBe("Try again");
+    await act(async () => container.querySelector("button")!.click());
+    expect(input.onRetry).toHaveBeenCalledOnce();
+    const unknown = environmentRecoveryBannerItem(failed("unreachable"))!;
+    expect(unknown.title).toContain("Can't reach Desk");
+    expect(unknown.title).not.toContain("T3 Connect");
+    const sending = environmentRecoveryBannerItem({ ...input, waitingToSend: true })!;
+    expect(sending.description).toContain("Waiting to send");
+    expect(sending.description).not.toContain("write a draft");
+  });
+
+  it("points a chat with an expired pairing to Connections instead of retrying it", async () => {
+    const input = failed("expired");
+    const item = environmentRecoveryBannerItem(input)!;
+    expect(item.variant).toBe("warning");
+    expect(item.title).toContain("expired");
+    expect(item.description).toContain("draft");
+    expect(await show(item.actions)).toBe("Open Connections");
+    await act(async () => container.querySelector("button")!.click());
+    expect(input.onOpenConnections).toHaveBeenCalledOnce();
+    expect(input.onRetry).not.toHaveBeenCalled();
+    const screen = await show(<EnvironmentRecoveryScreen {...input} />);
+    expect(screen).toContain("pairing link");
+    expect(screen).not.toContain("503");
+    expect(screen).not.toContain("saved messages");
+  });
+
+  it("points to the route that needs checking even when computer names are hidden", async () => {
+    const input = {
+      ...failed("expired"),
+      label: "Computer A",
+      hideDetails: true,
+      connection: connection("error", "Desk answered with a different identity."),
+      issue: { kind: "identity" as const, since },
+    };
+    const item = environmentRecoveryBannerItem(input)!;
+    expect(item.title).toContain("different identity");
+    expect(item.description).toContain("draft");
+    const screen = await show(<EnvironmentRecoveryScreen {...input} />);
+    expect(screen).toContain("Computer A");
+    expect(screen).not.toMatch(/Desk|once .* is back|saved messages/);
+    await act(async () => container.querySelector("button")!.click());
+    expect(input.onOpenConnections).toHaveBeenCalledOnce();
+    expect(input.onRetry).not.toHaveBeenCalled();
+  });
+
+  it("does not tell someone to wait for a computer that refused the sign-in", async () => {
+    const input = {
+      ...failed("expired"),
+      connection: connection("error", "The sign-in to this computer is no longer valid."),
+      issue: { kind: "blocked" as const, since },
+    };
+    const screen = await show(<EnvironmentRecoveryScreen {...input} />);
+    expect(screen).toContain("no longer valid");
+    expect(screen).not.toContain("once Desk is back");
+  });
+
   it("shows a quiet reconnect as working, with nothing to press", () => {
     const item = banner(connection("reconnecting"));
     expect(item).toMatchObject({ variant: "default", title: "Reconnecting to Mac mini…" });

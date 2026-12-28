@@ -7,6 +7,7 @@ import {
 } from "@t3tools/client-runtime/environment";
 import {
   CommandId,
+  DEFAULT_SERVER_SETTINGS,
   MessageId,
   RunId,
   RuntimeRequestId,
@@ -26,6 +27,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 import { discardDeliveredSentDraft, DraftId, useComposerDraftStore } from "../composerDraftStore";
+import { useAttachmentUploadStore } from "../lib/attachmentUploadQueue";
 import { usePendingUserInputDraftStore } from "../pendingUserInputDraftStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentServerConfigsAtom, serverEnvironment } from "../state/server";
@@ -169,10 +171,8 @@ vi.mock("../state/use-orchestration-command", async (load) => ({
   ...(await load<typeof import("../state/use-orchestration-command")>()),
   useOrchestrationCommand: () => async (command: { readonly input: unknown }) => {
     state.sent.push(command.input);
-    if (
-      state.answer &&
-      ("message" in (command.input as object) || "projectId" in (command.input as object))
-    )
+    const input = command.input as object;
+    if (state.answer && ("message" in input || "projectId" in input || "answers" in input))
       return state.answer;
     return AsyncResult.success({ sequence: 1 });
   },
@@ -379,6 +379,36 @@ it("does not offer a message that arrived as the answer to the question it led t
   await after.unmount();
 });
 
+it.each([false, true])(
+  "does not put back a message the chat already shows (plan %s)",
+  async (plan) => {
+    const chat = other!;
+    const { open, press, unmount } = view();
+    const close = vi.spyOn(toastManager, "close");
+    let answer!: (result: unknown) => void;
+    const answered = new Promise<unknown>((resolve) => (answer = resolve));
+    Object.assign(state, { plan, answer: answered });
+    useComposerDraftStore.getState().setPrompt(chat, "please check the logs");
+    await open(chat);
+    await press();
+    const sent = state.sent.at(-1) as { message: { messageId: string } };
+    const detail = details.get(chat.threadId)!;
+    details.set(chat.threadId, {
+      projection: { ...detail.projection, messages: [{ id: sent.message.messageId } as never] },
+    });
+    await open(chat);
+    close.mockClear();
+
+    // Only the reply to the send is lost. Nothing else changes in the chat afterwards.
+    await act(async () => answer(AsyncResult.failure(Cause.interrupt())));
+    expect(useComposerDraftStore.getState().getComposerDraft(chat)?.prompt ?? "").toBe("");
+    // Nor does the offer to send it again stay.
+    expect(close).toHaveBeenCalledWith(expect.stringContaining(scopedThreadKey(chat)));
+    close.mockRestore();
+    await unmount();
+  },
+);
+
 it("does not put a failed message behind a question that opened meanwhile", async () => {
   const chat = other!;
   const { open, press, unmount } = view();
@@ -560,6 +590,16 @@ it("puts text that an option took the place of back into the box once the questi
   await unmount();
 });
 
+const screenshot = () => ({
+  type: "image" as const,
+  id: "screenshot",
+  name: "screenshot.png",
+  mimeType: "image/png",
+  sizeBytes: 5,
+  previewUrl: "blob:screenshot",
+  file: new File(["image"], "screenshot.png", { type: "image/png" }),
+});
+
 it("keeps what was typed and attached for a question that is dismissed", async () => {
   const { open, unmount } = view();
   await answerQuestion(open, "Only today");
@@ -569,17 +609,8 @@ it("keeps what was typed and attached for a question that is dismissed", async (
     question.requestId,
     "which",
   );
-  const picture = {
-    type: "image" as const,
-    id: "screenshot",
-    name: "screenshot.png",
-    mimeType: "image/png",
-    sizeBytes: 5,
-    previewUrl: "blob:screenshot",
-    file: new File(["image"], "screenshot.png", { type: "image/png" }),
-  };
   await act(async () => {
-    useComposerDraftStore.getState().addImages(attached, [picture]);
+    useComposerDraftStore.getState().addImages(attached, [screenshot()]);
     state.composer!.onDismissActivePendingUserInput(RuntimeRequestId.make(question.requestId));
   });
 
@@ -608,6 +639,134 @@ it("keeps what was typed and attached for a question that is dismissed", async (
   expect(usePendingUserInputDraftStore.getState().answersByRequestKey).toEqual({});
   await unmount();
 });
+
+it("puts every answer back into the box once they are refused because another window was first", async () => {
+  const { open, press, unmount } = view();
+  let answer!: (result: unknown) => void;
+  const answered = new Promise<unknown>((resolve) => (answer = resolve));
+  const questions = [question.questions[0]!, { ...question.questions[0]!, id: "where" }];
+  state.answer = answered;
+  ask(other!, [{ ...question, questions }]);
+  useComposerDraftStore.getState().setPrompt(other!, "");
+  await open(other!);
+  const type = (id: string, text: string) =>
+    act(async () =>
+      state.composer!.onChangeActivePendingUserInputCustomAnswer(
+        id,
+        text,
+        text.length,
+        text.length,
+        false,
+      ),
+    );
+  await type("which", "Only today");
+  await act(async () => state.composer!.onAdvanceActivePendingUserInput());
+  await type("where", "On the old disk");
+  await press();
+  expect(state.sent).toMatchObject([
+    { answers: { which: "Only today", where: "On the old disk" } },
+  ]);
+
+  // The other window's answers close the card before the refusal is here.
+  const detail = details.get(other!.threadId)!;
+  details.set(other!.threadId, {
+    projection: {
+      ...detail.projection,
+      runtimeRequests: [
+        { id: question.requestId, kind: "user_input", status: "resolved" } as never,
+      ],
+      turnItems: [
+        { type: "user_input_request", requestId: question.requestId, questions } as never,
+      ],
+    },
+  });
+  await act(async () => ask(other!, []));
+  await open(other!);
+
+  // Nothing else changes in the chat after it.
+  await act(async () =>
+    answer(AsyncResult.failure(Cause.fail(new Error("This was already answered.")))),
+  );
+  const prompt = useComposerDraftStore.getState().getComposerDraft(other!)?.prompt;
+  expect(prompt).toContain("Only today");
+  expect(prompt).toContain("On the old disk");
+  await unmount();
+});
+
+it.each(["refused", "accepted"])(
+  "puts the picture of an answer back only when it was refused (%s)",
+  async (outcome) => {
+    const { open, press, unmount } = view();
+    let answer!: (result: unknown) => void;
+    const answered = new Promise<unknown>((resolve) => (answer = resolve));
+    const computer = environments.environments[0]!;
+    const { serverConfig } = computer;
+    Object.assign(computer, {
+      serverConfig: {
+        providers: [],
+        settings: DEFAULT_SERVER_SETTINGS,
+        environment: { capabilities: { questionAttachments: true } },
+      },
+    });
+    useComposerDraftStore.getState().clearComposerContent(other!);
+    await answerQuestion(open, "Only today");
+    state.answer = answered;
+    const { environmentId } = other!;
+    const attached = questionAttachmentDraftId(
+      environmentId,
+      other!.threadId,
+      question.requestId,
+      "which",
+    );
+    const picturesOf = (target: DraftId | ScopedThreadRef) =>
+      useComposerDraftStore
+        .getState()
+        .getComposerDraft(target)
+        ?.images.map(({ id }) => id) ?? [];
+    await act(async () => {
+      useAttachmentUploadStore.setState({
+        uploadsByImageId: {
+          screenshot: { status: "ready", environmentId, attachmentId: "uploaded" },
+        },
+      });
+      useComposerDraftStore.getState().addImages(attached, [screenshot()]);
+    });
+    await press();
+    expect(state.sent).toMatchObject([{ attachmentsByQuestionId: { which: [{}] } }]);
+
+    // The question closes before the reply to this window's answer is here.
+    const detail = details.get(other!.threadId)!;
+    details.set(other!.threadId, {
+      projection: {
+        ...detail.projection,
+        runtimeRequests: [
+          { id: question.requestId, kind: "user_input", status: "resolved" } as never,
+        ],
+        turnItems: [
+          {
+            type: "user_input_request",
+            requestId: question.requestId,
+            questions: question.questions,
+          } as never,
+        ],
+      },
+    });
+    await act(async () => ask(other!, []));
+    await open(other!);
+    await act(async () =>
+      answer(
+        outcome === "accepted"
+          ? AsyncResult.success({ sequence: 1 })
+          : AsyncResult.failure(Cause.fail(new Error("This was already answered."))),
+      ),
+    );
+    expect(picturesOf(other!)).toEqual(outcome === "accepted" ? [] : ["screenshot"]);
+    // Nothing of a closed question stays behind.
+    expect(picturesOf(attached)).toEqual([]);
+    await unmount();
+    Object.assign(computer, { serverConfig });
+  },
+);
 
 it("does not put a failed message behind a question of a chat that is no longer shown", async () => {
   const chat = other!;

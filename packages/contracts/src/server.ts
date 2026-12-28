@@ -940,6 +940,8 @@ export const ServerConfig = Schema.Struct({
   assetUrlBatches: Schema.optionalKey(Schema.Boolean),
   /** This connection may save any file a chat links (`media-file` with `save`). */
   saveFiles: Schema.optionalKey(Schema.Boolean),
+  /** The owner can save an uploaded file in a project via projects.writeFile. */
+  projectFileUploads: Schema.optionalKey(Schema.Boolean),
   threadFind: Schema.optionalKey(Schema.Boolean),
   threadFindProgressive: Schema.optionalKey(Schema.Boolean),
   threadSearchProgressive: Schema.optionalKey(Schema.Boolean),

@@ -50,6 +50,7 @@ export const SCREENSHOT_TIMEOUT_MESSAGE =
   "No frame arrived for the screenshot within 10s; SSHCode's window is probably hidden, minimized or covered. Snapshots without an image still work.";
 
 export interface DesktopBrowserTabKey {
+  readonly awaitingNavigation?: true;
   readonly threadId: string;
   readonly tabId: string;
 }
@@ -62,8 +63,14 @@ export interface DesktopBrowserTabDebugger {
 
 const keyOf = ({ threadId, tabId }: DesktopBrowserTabKey) => `${threadId}\u0000${tabId}`;
 
+/** Main-process `loadURL` bypasses guest navigation guards; allow only web origins. */
+const isAllowedLoadUrl = (url: string): boolean => {
+  const parsed = URL.parse(url);
+  return parsed?.protocol === "http:" || parsed?.protocol === "https:";
+};
+
 interface AttachedTab {
-  readonly key: DesktopBrowserTabKey;
+  key: DesktopBrowserTabKey;
   readonly debuggee: DesktopBrowserTabDebugger;
   relay: CdpRelayConnection | null;
   screenshotTurn: object | null;
@@ -530,12 +537,28 @@ export const make = Effect.gen(function* () {
         agentActs(tab, command.value.phase);
         return;
       }
+      if (command.value.type === "load") {
+        const { webContents } = tab.debuggee;
+        if (
+          (webContents.getURL() === "" || webContents.getURL() === "about:blank") &&
+          isAllowedLoadUrl(command.value.url)
+        )
+          void webContents.loadURL(command.value.url).catch(() => {});
+        return;
+      }
       if (command.value.type === "release") {
         // A new server connection starts with a fresh relay and fresh sessions.
         releaseRelay(tab);
         return;
       }
-      if (AGENT_INPUT_COMMAND.test(command.value.message)) agentActs(tab, "input");
+      // The first navigation also runs over CDP for a tab the person opened.
+      // An agent's own open already sent "acting" before this command.
+      if (
+        tab.key.awaitingNavigation &&
+        command.value.message.includes('"method":"Page.navigate"')
+      ) {
+        tab.key = { threadId: tab.key.threadId, tabId: tab.key.tabId };
+      } else if (AGENT_INPUT_COMMAND.test(command.value.message)) agentActs(tab, "input");
       relayFor(tab).receive(command.value.message);
     });
 

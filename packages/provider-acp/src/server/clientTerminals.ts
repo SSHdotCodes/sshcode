@@ -171,6 +171,8 @@ function acpTerminalCommand(input: {
   readonly forceKillAfter: Duration.Input;
 }) {
   return ChildProcess.make(input.request.command, input.request.args ?? [], {
+    // ACP has no terminal write or close-stdin request. An open pipe strands readers.
+    stdin: "ignore",
     cwd: input.request.cwd ?? input.defaultCwd,
     env: input.environment,
     extendEnv: false,

@@ -57,7 +57,10 @@ import {
 } from "./settingsLayout";
 import { searchableSetting, sourceControlHostSettingsSearchId } from "./settingsSearch";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
-import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
+import {
+  readGitHubSettings,
+  sourceControlClients,
+} from "@t3tools/client-runtime/source-control-clients";
 import { sourceControlIcon } from "~/sourceControlPresentation";
 
 const EMPTY_DISCOVERY_RESULT: SourceControlDiscoveryResult = {
@@ -179,11 +182,13 @@ function itemSummary({
   item,
   auth,
   authAccount,
+  tokenSaved,
   onShowDetails,
 }: {
   readonly item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem;
   readonly auth: SourceControlProviderAuth | null;
   readonly authAccount: string | null;
+  readonly tokenSaved: boolean;
   /** Opens this row's details, where an API integration's credentials are entered. */
   readonly onShowDetails: (() => void) | null;
 }) {
@@ -191,8 +196,26 @@ function itemSummary({
     return <span>Support for {item.label} is coming soon.</span>;
   }
 
+  // A saved token does the same job as signing in with gh, and needs no program.
+  const orToken =
+    item.kind === "github" && onShowDetails ? (
+      <>
+        {" "}
+        Or{" "}
+        <InlineButton tone="muted" onClick={onShowDetails}>
+          add a token
+        </InlineButton>
+        .
+      </>
+    ) : null;
+
   if (item.status !== "available") {
-    return <span>Not found on this computer. {renderInlineCodeText(item.installHint)}</span>;
+    return (
+      <span>
+        Not found on this computer. {renderInlineCodeText(item.installHint)}
+        {orToken}
+      </span>
+    );
   }
 
   if (auth) {
@@ -235,11 +258,17 @@ function itemSummary({
       return <span>{optionLabel(auth.detail) ?? `Every ${item.label} host is turned off.`}</span>;
     }
 
+    // A saved token goes before gh, so signing in with gh would not help: say what is wrong with it.
+    const refusal = tokenSaved ? optionLabel(auth.detail) : null;
+    if (auth.status === "unauthenticated" && refusal) {
+      return <span>{renderInlineCodeText(refusal)}</span>;
+    }
+
     if (auth.status === "unauthenticated") {
       return (
         <span>
           Sign in with the <code className="text-2xs text-foreground">{item.executable}</code> tool
-          on this computer to see and open pull requests from {item.label}.
+          on this computer to see and open pull requests from {item.label}.{orToken}
         </span>
       );
     }
@@ -256,9 +285,12 @@ function itemSummary({
 
 function DiscoveryItemRow({
   item,
+  tokenSaved = false,
   children,
 }: {
   readonly item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem;
+  /** A token for this host is saved in its details. */
+  readonly tokenSaved?: boolean;
   readonly children?: ReactNode;
 }) {
   // Tools answer with a sentence ("git version 2.53.0"); the row only needs the number.
@@ -316,6 +348,7 @@ function DiscoveryItemRow({
                 item,
                 auth,
                 authAccount,
+                tokenSaved,
                 onShowDetails: hasDetails ? () => setIsExpanded(true) : null,
               })}
             </p>
@@ -518,6 +551,9 @@ export function SourceControlSettingsPanel() {
           input: { probe: "list" },
         }),
   );
+  const gitHubTokenSaved = environment?.serverConfig
+    ? Boolean(readGitHubSettings(environment.serverConfig.settings).tokens["github.com"])
+    : false;
   const result = discovery.data ?? EMPTY_DISCOVERY_RESULT;
   const hasVersionControlSystems = result.versionControlSystems.length > 0;
   const hasDiscoveryItems = hasVersionControlSystems || result.sourceControlProviders.length > 0;
@@ -607,7 +643,11 @@ export function SourceControlSettingsPanel() {
               headerAction={hasVersionControlSystems ? null : scanButton}
             >
               {result.sourceControlProviders.map((item) => (
-                <DiscoveryItemRow key={`provider:${item.kind}`} item={item}>
+                <DiscoveryItemRow
+                  key={`provider:${item.kind}`}
+                  item={item}
+                  tokenSaved={item.kind === "github" && gitHubTokenSaved}
+                >
                   {item.kind === "github" ? (
                     <SettingsSearchTarget id={searchableSetting("github-accounts").id}>
                       <div className="grid gap-6">

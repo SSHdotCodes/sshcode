@@ -10,6 +10,12 @@ export interface CommandPaletteLinkedThreads {
 // without owning its React state.
 const COMMAND_PALETTE_OPEN_EVENT = "t3code:open-command-palette";
 
+const COMMAND_PALETTE_DISMISS_EVENT = "t3code:dismiss-command-palette";
+
+export function dismissCommandPalette() {
+  window.dispatchEvent(new Event(COMMAND_PALETTE_DISMISS_EVENT));
+}
+
 export interface CommandPaletteOpenDetail {
   readonly open?: "add-project" | "new-thread-in";
   readonly query?: string;
@@ -24,12 +30,17 @@ export function openCommandPalette(detail?: CommandPaletteOpenDetail): void {
 
 export function onOpenCommandPalette(
   listener: (detail: CommandPaletteOpenDetail) => void,
+  dismiss: () => void,
 ): () => void {
   const handler = (event: Event) => {
     listener((event as CustomEvent<CommandPaletteOpenDetail>).detail ?? {});
   };
   window.addEventListener(COMMAND_PALETTE_OPEN_EVENT, handler);
-  return () => window.removeEventListener(COMMAND_PALETTE_OPEN_EVENT, handler);
+  window.addEventListener(COMMAND_PALETTE_DISMISS_EVENT, dismiss);
+  return () => {
+    window.removeEventListener(COMMAND_PALETTE_OPEN_EVENT, handler);
+    window.removeEventListener(COMMAND_PALETTE_DISMISS_EVENT, dismiss);
+  };
 }
 
 let mountedPopups = 0;

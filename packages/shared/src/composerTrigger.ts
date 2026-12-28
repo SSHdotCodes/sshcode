@@ -154,9 +154,12 @@ export function detectComposerTokenTrigger(
     };
   const skillPrefix = /^\p{Sc}/u.exec(token);
   if (skillPrefix) {
+    const query = token.slice(skillPrefix[0].length);
+    // Prices can include a unit or tax suffix in the same word, including combining marks.
+    if (/^\p{Nd}+(?:[.,٫]\p{Nd}*)?(?:[+/][\p{L}\p{M}]*)*[.,!?]?$/u.test(query)) return null;
     return {
       kind: "skill",
-      query: token.slice(skillPrefix[0].length),
+      query,
       rangeStart: tokenStart,
       rangeEnd: cursor,
     };

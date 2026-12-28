@@ -27,6 +27,7 @@ import * as Layer from "effect/Layer";
 import * as References from "effect/References";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -152,7 +153,9 @@ it.effect("adds, renames, and removes projects through the V2 project CLI domain
     const workspaceRoot = makeTempDir("t3-v2-project-workspace-");
 
     yield* runCli(["project", "add", workspaceRoot, "--title", "Alpha", "--base-dir", baseDir]);
+    const output = yield* TestConsole.logLines;
     const added = (yield* readProjects(baseDir)).projects[0];
+    assert.deepEqual(output, [`Added project ${added?.id} (Alpha) at ${workspaceRoot}.`]);
     assert.equal(added?.title, "Alpha");
     assert.equal(added?.workspaceRoot, workspaceRoot);
 

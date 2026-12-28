@@ -131,6 +131,18 @@ export function listContinuationForEnter(value: string, cursor: number): Compose
     // Empty item: Enter exits the list by removing the marker.
     return { start: line.start, end: Math.max(cursor, markerEnd), replacement: "" };
   }
+  if (parsed.marker.kind === "task" && cursor === markerEnd) {
+    const prefix = value.slice(line.start, markerEnd);
+    if (/[xX]/.test(prefix)) {
+      const replacement = prefix.replace(/[xX]/, " ") + "\n";
+      return {
+        start: line.start,
+        end: line.start,
+        replacement,
+        cursorAfter: cursor + replacement.length,
+      };
+    }
+  }
   return {
     start: cursor,
     end: cursor,

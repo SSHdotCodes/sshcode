@@ -1,3 +1,4 @@
+import { queueSlot } from "./QueuedRunOrder.ts";
 import {
   AGENT_MODEL_NOTICE_PREFIX,
   MOVE_NOTICE_PREFIX,
@@ -19,7 +20,7 @@ import {
   ThreadLinkError,
   THREAD_LINKS_LIMIT,
   OrchestrationV2DomainEvent,
-  type OrchestrationV2ProviderThread,
+  OrchestrationV2ProviderThread,
   type OrchestrationV2TurnItem,
   type OrchestrationV2Subagent,
   OrchestrationV2StoredEvent,
@@ -38,6 +39,7 @@ import {
 } from "@t3tools/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Link ids only; the sink layer has no Crypto service and adding one changes every layer that builds it.
 import * as NodeCrypto from "node:crypto";
+import * as NodeUtil from "node:util";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -54,6 +56,7 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as Struct from "effect/Struct";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 
@@ -183,6 +186,26 @@ const scheduledRunEndEffects = (sql: SqlClient.SqlClient, run: OrchestrationV2Ru
   );
 
 const statusWrites = new WeakMap<OrchestrationV2ProviderThread, boolean>();
+
+// Older rows omit these defaults. Decoding the entire row would also discard unknown
+// fields, making it possible to overwrite a newer writer's changes.
+const providerDefaults = Schema.decodeSync(
+  OrchestrationV2ProviderThread.mapFields(
+    Struct.pick(["pendingBackgroundTasks", "contextUsage", "nativeMetadata", "goal"]),
+  ),
+)({});
+
+function sameProviderPayload(stored: string, expected: string) {
+  const withDefaults = (json: string) => ({
+    ...providerDefaults,
+    ...(JSON.parse(json) as Record<string, unknown>),
+  });
+  try {
+    return NodeUtil.isDeepStrictEqual(withDefaults(stored), withDefaults(expected));
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Tags a provider-thread payload that a writer copied to change its status. Every EventSink
@@ -2026,11 +2049,16 @@ const layerBase: Layer.Layer<
       readStoredPayload: Effect.Effect<ReadonlyArray<{ readonly payload_json: string }>, E>,
       expectedJson: string,
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
+      equivalent?: (stored: string, expected: string) => boolean,
     ) =>
       commitThenPublish(
         Effect.gen(function* () {
           const rows = yield* readStoredPayload;
-          if (rows[0]?.payload_json !== expectedJson) {
+          const stored = rows[0]?.payload_json;
+          if (
+            stored === undefined ||
+            (stored !== expectedJson && !equivalent?.(stored, expectedJson))
+          ) {
             return {
               committed: false as const,
               storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
@@ -2076,6 +2104,7 @@ const layerBase: Layer.Layer<
         }),
         expectedJson,
         input.events,
+        sameProviderPayload,
       );
     });
 
@@ -2276,7 +2305,12 @@ const layerBase: Layer.Layer<
           {
             ...eventBase(run.id),
             type: "run.updated",
-            payload: { ...queued, status: "queued", completedAt: null, queuePosition: run.ordinal },
+            payload: {
+              ...queued,
+              status: "queued",
+              completedAt: null,
+              queuePosition: queueSlot(run.ordinal),
+            },
           },
           ...attempts
             .filter((attempt) => attempt.runId === run.id)

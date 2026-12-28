@@ -63,6 +63,19 @@ describe("detectComposerTrigger", () => {
     (text) => expect(detectComposerTrigger(text, text.length)).toBeNull(),
   );
 
+  it.each(["￥99/月", "₹२०/माह", "¥5+税", "$12.50/month", "€5,20/kg"])(
+    "leaves the skill menu closed for %s",
+    (price) => {
+      for (let cursor = 2; cursor <= price.length; cursor++) {
+        expect(detectComposerTrigger(price, cursor)).toBeNull();
+      }
+    },
+  );
+
+  it("allows names starting with a digit", () => {
+    expect(detectComposerTrigger("$2spec", 6)?.kind).toBe("skill");
+  });
+
   it.each(["$", "€", "£", "¥", "₹", "₩", "₿", "𑿝"])(
     "detects %s skill prefixes and their source range",
     (prefix) => {

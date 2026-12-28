@@ -1163,6 +1163,26 @@ it("recognizes a rejected model ID inside an ACP error without retrying or blami
     assert.isFalse(isModelGoneFailure({ ...failure, message: other }), other);
 });
 
+it("explains rejected ACP session tools without copying private diagnostics", () => {
+  const refusal = (method: string, code: number, errorMessage: string, details?: string) =>
+    knownProviderFailureMessage({
+      _tag: "AcpRequestError",
+      method,
+      code,
+      errorMessage,
+      data: { details },
+    });
+  const expected = "This agent cannot open a session with the MCP servers SSHCode sends.";
+  assert.equal(
+    refusal("session/new", -32602, "mcpServers declarations are not supported"),
+    expected,
+  );
+  const reason = "Bridge does not support per-session MCP servers. Private details.";
+  assert.equal(refusal("session/load", -32603, "Internal error", reason), expected);
+  assert.isUndefined(refusal("session/prompt", -32603, reason));
+  assert.isUndefined(refusal("session/new", -32602, "cwd is not supported"));
+});
+
 it("tells the user to sign in only when an ACP agent answers auth_required", () => {
   const providerSessionId = ProviderSessionId.make("provider-session:private-id");
   const sessionOpenFailure = (code: number) => ({

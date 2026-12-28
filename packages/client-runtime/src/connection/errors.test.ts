@@ -8,12 +8,16 @@ import { describe, expect, it } from "@effect/vitest";
 
 import {
   isComputerAwayBehindRelay,
+  isRelayOutageError,
   mapManagedRelayError,
   mapRemoteDpopEnvironmentError,
   mapRemoteEnvironmentError,
 } from "./errors.ts";
 import { DPOP_RETRY_HINT, DPOP_UNKNOWN_HINT } from "../relay/errorPresentation.ts";
-import { ManagedRelayRequestFailedError } from "../relay/managedRelay.ts";
+import {
+  ManagedRelayRequestFailedError,
+  ManagedRelayRequestTimeoutError,
+} from "../relay/managedRelay.ts";
 import { NETWORK_BLOCKING_HINT } from "../errors/network.ts";
 import {
   RemoteEnvironmentAuthFetchError,
@@ -206,5 +210,35 @@ describe("mapRemoteDpopEnvironmentError", () => {
     expect(mapped.message).toBe(
       `The sign-in to this computer is no longer valid. ${DPOP_RETRY_HINT}`,
     );
+  });
+
+  it("classifies relay 504/timeout/transport failures as relay outages, not computer-away failures", () => {
+    const gatewayTimeout = mapManagedRelayError(
+      new ManagedRelayRequestFailedError({
+        action: "connect relay environment",
+        cause: new Error("504"),
+        status: 504,
+      }),
+    );
+    const clientTimeout = mapManagedRelayError(
+      new ManagedRelayRequestTimeoutError({
+        activity: "Relay environment connection",
+        timeoutMs: 10_000,
+        traceId: null,
+      }),
+    );
+    const computerTimedOut = mapManagedRelayError(
+      new ManagedRelayRequestFailedError({
+        action: "connect relay environment",
+        cause: new Error("timeout"),
+        relayError: new RelayEnvironmentEndpointTimedOutError({
+          code: "environment_endpoint_timed_out",
+          traceId: "trace-host",
+        }),
+      }),
+    );
+    expect(isRelayOutageError(gatewayTimeout)).toBe(true);
+    expect(isRelayOutageError(clientTimeout)).toBe(true);
+    expect(isRelayOutageError(computerTimedOut)).toBe(false);
   });
 });

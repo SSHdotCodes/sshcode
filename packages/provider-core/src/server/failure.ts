@@ -311,6 +311,19 @@ function causeDetails(
             });
             const statusCode = rpcHttpStatus(record);
             if (statusCode !== undefined) return { message: detail, statusCode };
+            // ACP has no dedicated code for an agent that refuses client MCP servers.
+            if (
+              (record.code === -32602 || record.code === -32603) &&
+              typeof record.method === "string" &&
+              /^session\/(?:new|load|resume|fork)$/u.test(record.method) &&
+              /\bmcp ?servers(?: declarations)? (?:is|are) not supported\b|\bnot support(?: [\w-]+){0,3} mcp ?servers\b/iu.test(
+                detail,
+              )
+            ) {
+              return {
+                message: "This agent cannot open a session with the MCP servers SSHCode sends.",
+              };
+            }
             if (classifyProviderFailure(detail, null) !== undefined) return { message: detail };
           }
           if (record.code === -32000)

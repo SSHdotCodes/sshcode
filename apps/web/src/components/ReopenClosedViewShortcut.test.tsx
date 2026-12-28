@@ -1,5 +1,13 @@
-import type { ResolvedKeybindingsConfig, ScopedThreadRef } from "@t3tools/contracts";
-import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
+import type {
+  PreviewForwardedShortcut,
+  ResolvedKeybindingsConfig,
+  ScopedThreadRef,
+} from "@t3tools/contracts";
+import {
+  compileResolvedKeybindingsConfig,
+  DEFAULT_KEYBINDINGS,
+  DEFAULT_RESOLVED_KEYBINDINGS,
+} from "@t3tools/shared/keybindings";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { act } from "react";
@@ -13,7 +21,7 @@ const state = vi.hoisted(() => ({
   workspaceAvailable: true,
   navigate: vi.fn(),
   openPreview: vi.fn(),
-  setShortcuts: vi.fn(async () => undefined),
+  setShortcuts: vi.fn(async (_shortcuts: readonly PreviewForwardedShortcut[]) => undefined),
   toast: vi.fn(),
 }));
 
@@ -323,6 +331,50 @@ describe("root reopen shortcut", () => {
     });
     expect(useClosedViewStore.getState().entries).toEqual([]);
     expect(forwardedCommands()).not.toContain("view.reopenClosed");
+  });
+
+  it("reserves only app and chat-switching keys on the Mac, following the current bindings", async () => {
+    vi.stubGlobal("navigator", { platform: "MacIntel" });
+    state.keybindings = compileResolvedKeybindingsConfig([
+      ...DEFAULT_KEYBINDINGS,
+      { key: "cmd+9", command: "filePicker.toggle", when: "previewFocus" },
+      { key: "cmd+shift+y", command: "thread.jump.9", when: "previewFocus" },
+    ]);
+    await render();
+    const all = state.setShortcuts.mock.lastCall![0];
+    const entries = all.filter(({ pageFirst }) => !pageFirst);
+    expect(entries.map(({ command }) => command)).toEqual(
+      expect.arrayContaining([
+        "chat.new",
+        "thread.next",
+        "thread.previousUnread",
+        "thread.jump.1",
+        "rightPanel.close",
+      ]),
+    );
+    expect(
+      entries
+        .filter(({ command }) => command === "thread.jump.9")
+        .map(({ shortcut }) => shortcut.key),
+    ).toEqual(["y"]);
+    expect(
+      entries.some(
+        ({ command }) => command === "commandPalette.toggle" || command === "sidebar.toggle",
+      ),
+    ).toBe(false);
+    // The desktop takes these itself where the page cannot answer, from a frame inside it.
+    const pageFirst = all.filter((entry) => entry.pageFirst).map(({ command }) => command);
+    expect(pageFirst).toEqual(
+      expect.arrayContaining([
+        "sidebar.toggle",
+        "preview.find",
+        "preview.focusUrl",
+        "preview.refresh",
+        "preview.zoomIn",
+      ]),
+    );
+    expect(pageFirst).not.toContain("rightPanel.close");
+    expect(pageFirst).not.toContain("commandPalette.toggle");
   });
 
   it("always takes the layout and panel shortcuts back from a focused desktop browser", async () => {

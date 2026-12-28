@@ -262,6 +262,16 @@ export function resolveShortcutCommand(
     context = resolveContext(
       extraContext ? { ...options, context: { ...options?.context, ...extraContext } } : options,
     );
+    // A focused Electron guest can hand a shortcut to any window listener.
+    // Even listeners outside the panel must resolve the same preview overrides.
+    if (
+      "target" in event &&
+      typeof HTMLElement !== "undefined" &&
+      event.target instanceof HTMLElement &&
+      event.target.tagName === "WEBVIEW"
+    ) {
+      context.previewFocus = context.previewOpen = context.rightPanelOpen = true;
+    }
     return context;
   };
 

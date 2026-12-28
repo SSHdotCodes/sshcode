@@ -135,11 +135,6 @@ export function FontFamilyPicker({
   const listRef = useRef<LegendListRef | null>(null);
   const enumeration = useFontEnumeration();
 
-  const handleOpenChange = (nextOpen: boolean) => {
-    setOpen(nextOpen);
-    if (nextOpen) setQuery("");
-  };
-
   const families = useMemo(() => {
     if (enumeration.status !== "granted") return [];
     return enumeration.families;
@@ -201,7 +196,11 @@ export function FontFamilyPicker({
       autoHighlight
       virtualized
       open={open}
-      onOpenChange={handleOpenChange}
+      onOpenChange={setOpen}
+      // Restore all choices before the next highlight is calculated, after the popup has faded.
+      onOpenChangeComplete={(isOpen) => {
+        if (!isOpen) setQuery("");
+      }}
       value={selectedValue}
       onValueChange={(next) => {
         if (typeof next === "string") handlePick(next);

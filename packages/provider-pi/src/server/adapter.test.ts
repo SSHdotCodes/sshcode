@@ -24,6 +24,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -34,6 +35,7 @@ import {
   PI_T3_COMPACTION_POINT_COMMAND,
   PI_T3_COMPACTION_POINT_STATUS,
   PI_T3_PREPARED_COMPACTION_COMMAND,
+  PI_T3_SKILL_RANGE_COMMAND,
 } from "./mcpExtensionSource.ts";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -265,9 +267,11 @@ const makeFakePiWithResponses = Effect.fnUntraced(function* (
   let isStreaming: boolean | null = null;
   let stdinBuffer = "";
   const extensionCommand = (message: unknown) =>
-    [`/${PI_T3_PREPARED_COMPACTION_COMMAND}`, `/${PI_T3_COMPACTION_POINT_COMMAND}`].some(
-      (command) => String(message).startsWith(command),
-    );
+    [
+      `/${PI_T3_PREPARED_COMPACTION_COMMAND}`,
+      `/${PI_T3_COMPACTION_POINT_COMMAND}`,
+      `/${PI_T3_SKILL_RANGE_COMMAND}`,
+    ].some((command) => String(message).startsWith(command));
 
   const emit = (record: PiRpcRecord, chunkBytes?: number) =>
     Effect.gen(function* () {
@@ -635,6 +639,7 @@ const startTurn = Effect.fnUntraced(function* (
   threadId = THREAD_ID,
   continuation = false,
   policy = runtimePolicy,
+  requestLength?: number,
 ) {
   const appThread = yield* makeAppThread(model, threadId);
   const runId = RunId.make(`run:${threadId}:${runOrdinal}`);
@@ -650,6 +655,7 @@ const startTurn = Effect.fnUntraced(function* (
     message: {
       messageId: `message:${threadId}:${runOrdinal}` as never,
       text,
+      ...(requestLength === undefined ? {} : { requestLength }),
       attachments,
       createdBy: continuation ? "agent" : "user",
       creationSource: continuation ? "provider" : "web",
@@ -774,6 +780,34 @@ describe("PiAdapterV2", () => {
         const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
         assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("identifies the current request to the skill hook without editing the prompt", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      const text = "$old\n$new";
+      yield* startTurn(
+        runtime,
+        providerThread,
+        "default",
+        [],
+        text,
+        undefined,
+        1,
+        THREAD_ID,
+        false,
+        runtimePolicy,
+        4,
+      );
+      assert.equal((yield* fake.takeRequest("prompt"))["message"], "/t3-skill-range 5 9 9");
+      assert.equal((yield* fake.takeRequest("prompt"))["message"], text);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect("ends the session as stopped when Pi exits while no turn is running", () =>
@@ -9402,7 +9436,21 @@ describe("PiRpc early process exit", () => {
         );
         yield* connection.terminate;
         assert.equal(yield* connection.exited, 0);
-        assert.throws(() => process.kill(pid, 0), /ESRCH/);
+        // A killed process keeps its number until the system has collected it.
+        const running = yield* Effect.sync(() => {
+          try {
+            return process.kill(pid, 0);
+          } catch {
+            return false;
+          }
+        }).pipe(
+          Effect.repeat({
+            while: (alive: boolean) => alive,
+            schedule: Schedule.spaced("20 millis"),
+            times: 250,
+          }),
+        );
+        assert.isFalse(running);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
   const makeHandle = (options: {

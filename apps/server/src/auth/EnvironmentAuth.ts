@@ -4,6 +4,7 @@ import {
   AuthAdministrativeScopes,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  AuthOwnerConnectScopes,
   AuthSettingsWriteScope,
   AuthSourceControlWriteScope,
   AuthStandardClientScopes,
@@ -14,6 +15,7 @@ import {
   type AuthCreatePairingCredentialInput,
   type AuthEnvironmentScope,
   type AuthMcpClientAccess,
+  type AuthOwnerChallengeResult,
   type AuthPairingLink,
   type AuthPairingCredentialResult,
   type AuthSessionId,
@@ -26,6 +28,7 @@ import {
   DpopFailureReason,
   type DpopFailureReason as DpopFailureReasonType,
 } from "@t3tools/contracts";
+import { ownerPhoneTokenBinding } from "@t3tools/shared/dpopCommon";
 import { encodeOAuthScope } from "@t3tools/shared/oauthScope";
 import { setPairingTokenOnUrl } from "@t3tools/shared/remote";
 import * as Context from "effect/Context";
@@ -48,9 +51,11 @@ import * as OwnerSession from "./OwnerSession.ts";
 import * as PairingGrantStore from "./PairingGrantStore.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as SessionStore from "./SessionStore.ts";
-import { noteOwnerPhoneSession } from "./TrustedOwnerKeys.ts";
+import { isTrustedOwnerKeyFresh, noteOwnerPhoneSession } from "./TrustedOwnerKeys.ts";
+import { OwnerPhoneDirectAuthState } from "./OwnerPhoneDirectAuth.ts";
+import { CLOUD_LINK_REVOKED, CLOUD_LINKED_USER_ID } from "../cloud/config.ts";
 import { REUSABLE_DEV_SESSION_EXPIRES_AT, resolveReusableDevAuth } from "./ReusableDevAuth.ts";
-import { verifyRequestDpopProofClaims } from "./dpop.ts";
+import { prepareRequestDpopProof, verifyRequestDpopProofClaims } from "./dpop.ts";
 import { appBrowserOrigins, isAppBrowserRequest } from "../httpCors.ts";
 import { requestOriginUrl } from "../requestOriginUrl.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -506,6 +511,15 @@ export class ServerAuthForbiddenOperationError extends Schema.TaggedError<Server
   }
 }
 
+export class ServerAuthRateLimitedError extends Schema.TaggedError<ServerAuthRateLimitedError>()(
+  "ServerAuthRateLimitedError",
+  {},
+) {
+  override get message(): string {
+    return "Too many sign-in attempts. Try again in a minute.";
+  }
+}
+
 export class EnvironmentAuth extends Context.Service<
   EnvironmentAuth,
   {
@@ -540,6 +554,16 @@ export class EnvironmentAuth extends Context.Service<
     ) => Effect.Effect<
       AuthAccessTokenResult,
       ServerAuthInvalidCredentialError | ServerAuthInvalidRequestError | ServerAuthInternalError
+    >;
+    /** For the trusted phone's sign-in without T3 Connect. Anyone may ask: it says nothing. */
+    readonly issueOwnerPhoneChallenge: Effect.Effect<AuthOwnerChallengeResult>;
+    readonly exchangeOwnerPhoneChallengeForAccessToken: (input: {
+      readonly request: HttpServerRequest.HttpServerRequest;
+      readonly challenge: string;
+      readonly requestMetadata: AuthClientMetadata;
+    }) => Effect.Effect<
+      AuthAccessTokenResult,
+      ServerAuthInvalidCredentialError | ServerAuthRateLimitedError | ServerAuthInternalError
     >;
     readonly createPairingLink: (input?: {
       readonly ttl?: Duration.Duration;
@@ -763,9 +787,11 @@ export const make = Effect.gen(function* () {
   const bootstrapCredentials = yield* PairingGrantStore.PairingGrantStore;
   const sessions = yield* SessionStore.SessionStore;
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
+  const serverEnvironment = yield* ServerEnvironment.ServerEnvironmentIdentity;
   const crypto = yield* Crypto.Crypto;
   const descriptor = yield* policy.getDescriptor();
   const config = yield* ServerConfig.ServerConfig;
+  const ownerDirectAuth = new OwnerPhoneDirectAuthState();
   // While require is on the reusable dev token is ignored everywhere (A-E7a.3).
   const requireService = Option.getOrUndefined(yield* Effect.serviceOption(E2eRequire.E2eRequire));
   const requirePolicy = () => E2eRequire.currentOf(requireService);
@@ -1187,6 +1213,81 @@ export const make = Effect.gen(function* () {
         Effect.withSpan("EnvironmentAuth.exchangeBootstrapCredentialForAccessToken"),
       );
     };
+
+  const issueOwnerPhoneChallenge: EnvironmentAuth["Service"]["issueOwnerPhoneChallenge"] =
+    Effect.map(ownerDirectAuth.issueChallenge, (challenge) => ({ challenge }));
+
+  /** T3 Connect mints no sign-in for a computer taken off the account, so neither does this one. */
+  const linkedToT3Connect = Effect.all([
+    secretStore.get(CLOUD_LINKED_USER_ID),
+    secretStore.get(CLOUD_LINK_REVOKED),
+  ]).pipe(
+    Effect.map(([account, revoked]) => Option.isSome(account) && Option.isNone(revoked)),
+    Effect.mapError((cause) => new ServerAuthLinkedCloudAccountReadError({ cause })),
+  );
+
+  const exchangeOwnerPhoneChallengeForAccessToken: EnvironmentAuth["Service"]["exchangeOwnerPhoneChallengeForAccessToken"] =
+    Effect.fn("EnvironmentAuth.exchangeOwnerPhoneChallengeForAccessToken")(function* (input) {
+      if (!(yield* ownerDirectAuth.madeChallenge(input.challenge))) {
+        return yield* new ServerAuthInvalidCredentialError({});
+      }
+      const environmentId = yield* serverEnvironment.getEnvironmentId;
+      // The whole proof is checked before anything looks at whose key it is, so only the holder
+      // of a key can learn whether that key is trusted.
+      const proof = yield* prepareRequestDpopProof({
+        request: input.request,
+        expectedAccessToken: ownerPhoneTokenBinding(environmentId, input.challenge),
+      }).pipe(
+        Effect.provideService(ServerSecretStore.ServerSecretStore, secretStore),
+        Effect.provideService(Crypto.Crypto, crypto),
+      );
+      if (
+        !isTrustedOwnerKeyFresh(proof.thumbprint) ||
+        E2eRequire.refusesSubject(requirePolicy(), "cloud-connect", proof.thumbprint) ||
+        !(yield* linkedToT3Connect) ||
+        !(yield* ownerDirectAuth.spendChallenge(input.challenge))
+      ) {
+        return yield* new ServerAuthInvalidCredentialError({});
+      }
+      yield* proof.recordReplay;
+      if (!(yield* ownerDirectAuth.allowSession(proof.thumbprint))) {
+        return yield* new ServerAuthRateLimitedError({});
+      }
+      const issued = yield* sessions
+        .issue({
+          method: "dpop-access-token",
+          subject: "cloud-connect",
+          scopes: AuthOwnerConnectScopes,
+          proofKeyThumbprint: proof.thumbprint,
+          ttl: Duration.hours(1),
+          // The name every T3 Connect session has in the list, whatever the phone calls itself.
+          client: { ...input.requestMetadata, label: "T3 Connect connect" },
+        })
+        .pipe(
+          Effect.mapError((cause) => new ServerAuthAuthenticatedAccessTokenIssueError({ cause })),
+        );
+      noteOwnerPhoneSession(proof.thumbprint, issued.sessionId);
+      // Removing the phone ends the sessions known at that moment; this one was not made yet.
+      if (!isTrustedOwnerKeyFresh(proof.thumbprint)) {
+        yield* sessions
+          .revoke(issued.sessionId)
+          .pipe(
+            Effect.mapError((cause) => new ServerAuthAuthenticatedAccessTokenIssueError({ cause })),
+          );
+        return yield* new ServerAuthInvalidCredentialError({});
+      }
+      const now = yield* DateTime.now;
+      return {
+        access_token: issued.token,
+        issued_token_type: AuthAccessTokenType,
+        token_type: "DPoP",
+        expires_in: Math.max(
+          0,
+          Math.floor((issued.expiresAt.epochMilliseconds - now.epochMilliseconds) / 1000),
+        ),
+        scope: encodeOAuthScope(issued.scopes),
+      } satisfies AuthAccessTokenResult;
+    });
 
   const issuePairingCredentialForSubject = (input: {
     readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
@@ -1687,6 +1788,8 @@ export const make = Effect.gen(function* () {
     getSessionState,
     createBrowserSession,
     exchangeBootstrapCredentialForAccessToken,
+    issueOwnerPhoneChallenge,
+    exchangeOwnerPhoneChallengeForAccessToken,
     createPairingLink,
     issuePairingCredential,
     issueStartupPairingCredential,

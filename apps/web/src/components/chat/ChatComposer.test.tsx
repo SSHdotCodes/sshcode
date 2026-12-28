@@ -377,6 +377,36 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+it("distinguishes a draft that can wait for a connection from one that cannot send", async () => {
+  useComposerDraftStore.getState().setPrompt(draftId, "Keep these words");
+  const render = (phase: "error" | "reconnecting", isConnecting = false) =>
+    act(async () =>
+      root.render(
+        <ChatComposer
+          {...props}
+          providerStatuses={[readyProvider]}
+          isConnecting={isConnecting}
+          environmentUnavailable={{
+            label: "Desk",
+            connection: { phase, error: null, traceId: null },
+          }}
+        />,
+      ),
+    );
+  const send = () => host.querySelector<HTMLButtonElement>('[data-composer-primary-mode="send"]')!;
+  await render("error");
+  expect(send().disabled).toBe(true);
+  expect(send().ariaLabel).toContain("Desk");
+  await render("reconnecting");
+  expect(send().disabled).toBe(false);
+  await render("reconnecting", true);
+  expect(send().disabled).toBe(true);
+  expect(send().ariaLabel).toBe("Waiting to send");
+  expect(host.querySelector('[role="textbox"][aria-label="Message"]')?.textContent).toBe(
+    "Keep these words",
+  );
+});
+
 it("offers a workflow in the @ menu as soon as the workflows load", async () => {
   useComposerDraftStore.getState().setPrompt(draftId, "@deploy");
   await act(async () => root.render(<ChatComposer {...props} />));
@@ -1239,6 +1269,29 @@ const pressStash = (from: EventTarget = window, repeat = false) =>
     );
   });
 
+it("closes an empty stash when the same composer switches to another empty chat", async () => {
+  usePromptStashStore.setState({ entries: [] });
+  const router = emptyRouter();
+  const show = (id: string) =>
+    act(async () =>
+      root.render(
+        <RouterContextProvider router={router}>
+          <ChatComposer
+            {...props}
+            {...threadProps(ThreadId.make(id))}
+            promptRef={{ current: "" }}
+            keybindings={stashKeybindings}
+          />
+        </RouterContextProvider>,
+      ),
+    );
+  await show("stash-one");
+  await pressStash();
+  expect(document.body.textContent).toContain("Nothing stashed yet.");
+  await show("stash-two");
+  expect(document.body.textContent).not.toContain("Nothing stashed yet.");
+});
+
 it("stashes a mentioned chat with its prompt and brings both back in another chat", async () => {
   const first = threadProps(ThreadId.make("stash-from"));
   const second = threadProps(ThreadId.make("stash-to"));
@@ -1398,7 +1451,7 @@ it("adds no lines while Enter is still held after sending", async () => {
   expect(lines()).toBe(2);
 });
 
-it("leaves the prompt alone when the save key is pressed while typing in an open file", async () => {
+it("leaves the prompt alone when the save key is pressed while typing in an open file or a web page", async () => {
   const chat = threadProps(ThreadId.make("stash-from-file"));
   useComposerDraftStore.getState().setPrompt(chat.composerDraftTarget, "half a message");
   await act(async () =>
@@ -1419,6 +1472,12 @@ it("leaves the prompt alone when the save key is pressed while typing in an open
   expect(draftOf(chat.composerDraftTarget)?.prompt).toBe("half a message");
 
   file.remove();
+  // A page in the browser panel has its own fields, which the app cannot see.
+  const page = document.body.appendChild(document.createElement("webview"));
+  await pressStash(page);
+  expect(draftOf(chat.composerDraftTarget)?.prompt).toBe("half a message");
+
+  page.remove();
   await pressStash(host.querySelector('[contenteditable="true"]')!);
   expect(draftOf(chat.composerDraftTarget)).toBeNull();
   usePromptStashStore.setState({ entries: [] });
@@ -3119,4 +3178,109 @@ it("types on after the text that comes back once a question is answered, not int
   await endWith("only today\n\nalso the disk");
   await act(async () => void editor().commands.insertContent("for "));
   expect(draftOf(chat.composerDraftTarget)?.prompt).toBe("onlyfor  today\n\nalso the disk");
+});
+
+it("keeps the order of two dropped chats when the first computer answers last", async () => {
+  const awake = deferred<void>();
+  const transcript = vi
+    .spyOn(orchestrationEnvironment.threadTranscript, "run")
+    .mockImplementation(async (_, { input }) => {
+      if (input.threadId === "First") await awake.promise;
+      return AsyncResult.success({
+        threadId: input.threadId,
+        title: input.threadId,
+        updatedAt: DateTime.makeUnsafe("2026-12-24T00:00:00.000Z"),
+        items: [],
+      }) as never;
+    });
+  try {
+    const { draft, box } = await fileComposer("chat-drop-order", "Compare ");
+    const refs = ["First", "Second"].map((id) => ({
+      environmentId: EnvironmentId.make("far"),
+      threadId: ThreadId.make(id),
+    }));
+    await act(async () => {
+      host
+        .querySelector("form")!
+        .dispatchEvent(new CustomEvent(THREAD_CONTEXT_DROP_EVENT, { detail: refs }));
+    });
+    expect(draft().prompt).toContain("Second");
+    await act(async () => void box.editor.commands.insertContent("please"));
+    await act(async () => awake.resolve());
+    expect(draft().files.map((file) => file.name)).toEqual([
+      expect.stringMatching(/^First/),
+      expect.stringMatching(/^Second/),
+    ]);
+    expect(draft().prompt).toMatch(/^Compare .*First.*Second.*please$/);
+    await act(async () => void box.editor.commands.insertContent("!"));
+    expect(draft().prompt).toMatch(/please!$/);
+  } finally {
+    transcript.mockRestore();
+  }
+});
+
+it("inserts a slow transcript before a picture dropped while it loads", async () => {
+  const awake = deferred<void>();
+  const ref = { environmentId: EnvironmentId.make("far"), threadId: ThreadId.make("first") };
+  const transcript = vi
+    .spyOn(orchestrationEnvironment.threadTranscript, "run")
+    .mockImplementation(async () => {
+      await awake.promise;
+      return AsyncResult.success({
+        threadId: ref.threadId,
+        title: "First",
+        updatedAt: DateTime.makeUnsafe(0),
+        items: [],
+      }) as never;
+    });
+  pictures.prepare = async (file) => ({ ok: true, file, recompressed: false });
+  pictures.read = async () => "data:image/png;base64,cG5n";
+  const urls = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:shot");
+  try {
+    const { draft, composer } = await fileComposer("chat-then-picture", "Compare ");
+    await act(async () => {
+      host
+        .querySelector("form")!
+        .dispatchEvent(new CustomEvent(THREAD_CONTEXT_DROP_EVENT, { detail: [ref] }));
+    });
+    await act(async () =>
+      composer.current!.addDroppedFiles([new File(["photo"], "later.png", { type: "image/png" })]),
+    );
+    expect(draft().prompt).toContain("later.png");
+    await act(async () => awake.resolve());
+    expect(draft().prompt).toMatch(/^Compare .*First.*later\.png/);
+  } finally {
+    pictures.prepare = null;
+    pictures.read = null;
+    urls.mockRestore();
+    transcript.mockRestore();
+  }
+});
+
+it("keeps a slow mixed file and picture drop ahead of the next file", async () => {
+  const ready = deferred<void>();
+  pictures.prepare = async (file) => {
+    await ready.promise;
+    return { ok: true, file, recompressed: false };
+  };
+  pictures.read = async () => "data:image/png;base64,cG5n";
+  const urls = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:shot");
+  try {
+    const { draft, composer } = await fileComposer("mixed-drop-order", "Compare ");
+    await act(async () =>
+      composer.current!.addDroppedFiles([
+        new File(["first"], "a.txt"),
+        new File(["photo"], "b.png", { type: "image/png" }),
+      ]),
+    );
+    await act(async () => composer.current!.addDroppedFiles([new File(["last"], "c.txt")]));
+    expect(draft().prompt).toContain("c.txt");
+    await act(async () => ready.resolve());
+    expect(draft().files.map((file) => file.name)).toEqual(["a.txt", "c.txt"]);
+    expect(draft().prompt).toMatch(/^Compare .*a\.txt.*b\.png.*c\.txt/);
+  } finally {
+    pictures.prepare = null;
+    pictures.read = null;
+    urls.mockRestore();
+  }
 });

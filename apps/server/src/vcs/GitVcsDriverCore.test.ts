@@ -2736,6 +2736,18 @@ it.layer(layerTest)("GitVcsDriver core integration", (one) => {
         const branchRange = preview.sources.find((source) => source.kind === "branch-range")?.diff;
         assert.include(branchRange, "diff --git a/module b/module");
         assert.include(branchRange, `+Subproject commit ${"2".repeat(40)}`);
+
+        yield* writeTextFile(cwd, ".gitmodules", '[submodule "module"]\n\tpath = module\n');
+        yield* git(cwd, ["config", "diff.ignoreSubmodules", "all"]);
+        yield* git(cwd, ["update-index", "--cacheinfo", `160000,${"3".repeat(40)},module`]);
+        const changed = yield* driver.getReviewDiffPreview({ cwd, baseRef: initialBranch });
+        const patch = (kind: string) =>
+          changed.sources.find((source) => source.kind === kind)?.diff;
+        assert.include(patch("working-tree"), `+Subproject commit ${"3".repeat(40)}`);
+        assert.include(patch("branch-range"), `+Subproject commit ${"3".repeat(40)}`);
+        const status = yield* driver.statusDetailsLocal(cwd, { includeBranchChanges: true });
+        assert.equal(status.branchChanges?.files, 2);
+        assert.equal(yield* git(cwd, ["config", "diff.ignoreSubmodules"]), "all");
       }),
     );
 
@@ -3515,6 +3527,17 @@ it.layer(layerTest)("GitVcsDriver core integration", (one) => {
           oldContents: "",
           newContents: "export const added = true;\n",
         });
+        // The base can disappear while the panel is open.
+        const afterBaseDeletion = yield* driver.getReviewDiffFileContents(
+          makeReviewDiffFileContentsInput(cwd, {
+            sourceKind: "branch-range",
+            baseRef: "removed-branch",
+            changeType: "new",
+            oldPath: "added.ts",
+            newPath: "added.ts",
+          }),
+        );
+        assert.deepStrictEqual(afterBaseDeletion, added);
         assert.deepStrictEqual(deleted, {
           oldContents: "# test\n",
           newContents: "",
@@ -6347,6 +6370,21 @@ it.layer(layerTest)("GitVcsDriver core integration", (one) => {
   });
 
   describe("commit context", () => {
+    it.effect("keeps issue numbers in the subject and body with commit.cleanup=strip", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        yield* git(cwd, ["config", "commit.cleanup", "strip"]);
+        yield* writeTextFile(cwd, "fix.txt", "done\n");
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* driver.commit(cwd, "#23 Restore the label", "See also\n#42", { stage: {} });
+        assert.equal(
+          yield* git(cwd, ["log", "-1", "--pretty=%B"]),
+          "#23 Restore the label\n\nSee also\n#42",
+        );
+      }),
+    );
+
     it.effect("prepares selected files without staging and commits only those files", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
@@ -9068,6 +9106,36 @@ it.layer(layerTest)("GitVcsDriver status index refresh", (one) => {
       assert.deepStrictEqual(
         (yield* fileSystem.readDirectory(path.join(cwd, ".git"))).filter((name) =>
           name.startsWith("index."),
+        ),
+        [],
+      );
+    }),
+  );
+
+  it.effect("removes a Git lock left behind on its private refresh copy", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const fs = yield* FileSystem.FileSystem;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      // Simulate a Git process that leaves its own lock behind, without killing a process.
+      yield* writeTextFile(
+        cwd,
+        ".git/hooks/post-index-change",
+        [
+          "#!/bin/sh",
+          'case "$GIT_INDEX_FILE" in',
+          '  *.t3-refresh-*) touch "$GIT_INDEX_FILE.lock" && touch .git/left-lock ;;',
+          "esac",
+        ].join("\n"),
+      );
+      yield* fs.chmod(`${cwd}/.git/hooks/post-index-change`, 0o755);
+      yield* fs.utimes(`${cwd}/README.md`, 1_000_000_000, 1_000_000_000);
+      yield* driver.statusDetailsLocal(cwd);
+      assert.isTrue(yield* fs.exists(`${cwd}/.git/left-lock`));
+      assert.deepEqual(
+        (yield* fs.readDirectory(`${cwd}/.git`)).filter((name) =>
+          name.startsWith("index.t3-refresh-"),
         ),
         [],
       );

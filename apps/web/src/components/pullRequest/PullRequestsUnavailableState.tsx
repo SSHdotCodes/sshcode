@@ -1,4 +1,5 @@
 import type { ScopedThreadRef } from "@t3tools/contracts";
+import { Link } from "@tanstack/react-router";
 import { useOpenLink } from "~/browser/useOpenLink";
 import { Fragment } from "react";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
@@ -31,6 +32,7 @@ export function PullRequestsUnavailableState({
   onRetry,
   refreshing = false,
   gitHubUrl,
+  offersSettings = false,
   threadRef,
 }: {
   title?: string;
@@ -38,6 +40,8 @@ export function PullRequestsUnavailableState({
   onRetry?: () => void;
   refreshing?: boolean;
   gitHubUrl?: string;
+  /** Leads to the page where a code host is connected. */
+  offersSettings?: boolean;
   threadRef?: ScopedThreadRef | null;
 }) {
   const openLink = useOpenLink(threadRef);
@@ -52,7 +56,7 @@ export function PullRequestsUnavailableState({
             shows its message rather than trying to infer one from the failure text. */}
         <EmptyDescription>{renderInlineCodeText(error)}</EmptyDescription>
       </EmptyHeader>
-      {onRetry || gitHubUrl ? (
+      {onRetry || gitHubUrl || offersSettings ? (
         <div className="flex flex-wrap justify-center gap-2">
           {onRetry ? (
             <Button
@@ -84,6 +88,11 @@ export function PullRequestsUnavailableState({
             >
               <ExternalLinkIcon aria-hidden className="size-3.5" />
               Open on GitHub
+            </Button>
+          ) : null}
+          {offersSettings ? (
+            <Button size="sm" variant="ghost" render={<Link to="/settings/source-control" />}>
+              Open settings
             </Button>
           ) : null}
         </div>

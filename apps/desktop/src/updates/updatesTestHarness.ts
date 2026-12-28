@@ -1,6 +1,8 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { DesktopUpdateState } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import { ChildProcessSpawner } from "effect/process";
 import * as FileSystem from "effect/FileSystem";
 import * as PlatformError from "effect/PlatformError";
 import * as Layer from "effect/Layer";
@@ -41,6 +43,8 @@ export interface UpdatesHarnessOptions {
   readonly platform?: NodeJS.Platform;
   /** Contents of the resources/package-type marker a Linux package ships. */
   readonly packageType?: string | undefined;
+  readonly debFiles?: string;
+  readonly dpkgSearchFinds?: boolean;
   /** Contents of the install record a previous run left behind. */
   readonly installRecord?: string | undefined;
   readonly updaterLayer?: Layer.Layer<ElectronUpdater.ElectronUpdater>;
@@ -229,7 +233,11 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
   const isInstallRecord = (path: string) =>
     path.endsWith(DesktopUpdates.DESKTOP_UPDATE_INSTALL_RECORD_FILE);
   const layerFileSystem = FileSystem.layerNoop({
+    realPath: (path) => Effect.succeed(path.replace(/^\/opt\//, "/srv/opt/")),
     readFileString: (path) => {
+      if (path === "/var/lib/dpkg/info/t3code.list") {
+        return Effect.succeed(options.debFiles ?? "/opt/App/t3code\n");
+      }
       const installRecord = isInstallRecord(path)
         ? (installRecords.get(path) ?? previousInstallRecord)
         : undefined;
@@ -262,6 +270,13 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
   let activityQueries = 0;
   const layer = DesktopUpdates.layer.pipe(
     Layer.provide(layerFileSystem),
+    Layer.provide(Layer.succeed(HostProcess.ExecutablePath, "/srv/opt/App/t3code")),
+    Layer.provide(
+      Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
+        exitCode: () =>
+          Effect.succeed(ChildProcessSpawner.ExitCode(options.dpkgSearchFinds ? 0 : 1)),
+      }),
+    ),
     Layer.provide(
       Layer.succeed(DesktopLocalActivity.DesktopLocalActivity, {
         workingChats: Effect.sync(() => {

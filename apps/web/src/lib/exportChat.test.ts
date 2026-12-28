@@ -54,7 +54,7 @@ it("downloads one structured file with the full server history from the selected
   await exportChat(ref, "export-json");
   expect(mocks.run).toHaveBeenCalledWith(expect.anything(), {
     environmentId: ref.environmentId,
-    input: { threadId: ref.threadId },
+    input: { threadId: ref.threadId, forExport: true },
   });
   expect(mocks.download).toHaveBeenCalledTimes(1);
   const [file, name] = mocks.download.mock.calls[0]!;

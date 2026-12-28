@@ -4,6 +4,7 @@ import * as NodePath from "node:path";
 
 import { assert, it } from "@effect/vitest";
 import { useTempDirs } from "@t3tools/shared/testing/tempDirs";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import type * as Electron from "electron";
 import { vi } from "vite-plus/test";
@@ -73,6 +74,7 @@ it.effect("allows only registered main and chat windows to invoke copyFile IPC c
       Effect.promise(async () => {
         const succeeded: string[] = [];
         for (const [channel, payload] of [
+          [Channels.DROPPED_FILE_EXECUTE_BITS_CHANNEL, file],
           [Channels.COPY_ORIGINAL_FILE_CHANNEL, file],
           [Channels.START_FILE_COPY_CHANNEL, undefined],
           [Channels.WRITE_FILE_COPY_CHANNEL, { token: "t", bytes: new Uint8Array([1]) }],
@@ -93,6 +95,16 @@ it.effect("allows only registered main and chat windows to invoke copyFile IPC c
       assert.deepStrictEqual(yield* invokeAll(bad), []);
     }
     assert.deepStrictEqual(clipboard, []);
+
+    if ((yield* HostProcess.Platform) !== "win32") {
+      yield* Effect.promise(() => NodeFSP.chmod(file, 0o750));
+      assert.strictEqual(
+        yield* Effect.promise(async () =>
+          listeners.get(Channels.DROPPED_FILE_EXECUTE_BITS_CHANNEL)!(main, file),
+        ),
+        0o110,
+      );
+    }
 
     // Registered main and chat windows succeed.
     assert.strictEqual(

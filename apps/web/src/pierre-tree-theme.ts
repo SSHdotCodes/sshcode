@@ -15,11 +15,22 @@ export const PIERRE_TREE_UNSAFE_CSS = `
     --trees-git-ignored-color-override: var(--muted-foreground);
   }
   button[data-type='item'], button[data-type='item']::before { border-radius: var(--radius-md); }
+  :host-context([data-file-dropping]) button[data-type='item'] { background: transparent; }
+  :host-context([data-file-dropping]) button[data-type='item']::before { outline-color: transparent; }
   svg[data-icon-name='t3-tree-icon-loading'] { opacity: 0.6; }
   @media (prefers-reduced-motion: no-preference) {
     svg[data-icon-name='t3-tree-icon-loading'] { animation: t3-tree-spin 1s linear infinite; }
   }
   @keyframes t3-tree-spin { to { transform: rotate(360deg); } }
+`;
+
+/** Marks the folder that dropped files go to, whichever element shows it at the moment. */
+export const pierreTreeDropCss = (folder: string) => `
+  :host-context([data-file-dropping]) button[data-type='item'][data-item-path="${CSS.escape(folder)}"] {
+    outline: 1px solid var(--ring);
+    outline-offset: -1px;
+    background: color-mix(in srgb, var(--primary) 12%, transparent);
+  }
 `;
 
 /** Host styles that keep a Pierre tree on the active color scheme and foreground. */

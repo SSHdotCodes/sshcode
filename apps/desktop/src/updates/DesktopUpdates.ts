@@ -7,6 +7,7 @@ import {
   type DesktopUpdateCheckResult,
   type DesktopUpdateState,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { errorTag } from "@t3tools/shared/observability";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -19,6 +20,7 @@ import * as FiberHandle from "effect/FiberHandle";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -281,6 +283,26 @@ export function describeUpdateErrorCause(cause: unknown): string {
   }
 }
 
+// Native installer messages can contain local paths and request details.
+function installFailureMessage(cause: unknown): string {
+  try {
+    const code = typeof cause === "object" && cause !== null && "code" in cause ? cause.code : null;
+    switch (code) {
+      case "ENOSPC":
+      case "EDQUOT":
+        return "There isn’t enough disk space to install the update. Free some space and try again.";
+      case "EROFS":
+        return "The installer can’t write to a read-only disk. Use a writable folder and try again.";
+      case "EPERM":
+      case "EACCES":
+        return "SSHCode doesn’t have permission to install the update. Check write access and try again.";
+    }
+  } catch {
+    // An unreadable error must not interrupt recovery.
+  }
+  return "The update could not be installed. Try again.";
+}
+
 function parseAppUpdateYml(raw: string): Effect.Effect<Option.Option<AppUpdateYmlConfig>> {
   const entries: Record<string, string> = {};
   for (const line of raw.split("\n")) {
@@ -330,12 +352,45 @@ function shouldBroadcastDownloadProgress(
   return nextStep !== previousStep || nextPercent === 100;
 }
 
+// Repackagers may keep the deb marker. Only use dpkg if it owns this executable.
+const installedByDpkg = Effect.fn("desktop.updates.installedByDpkg")(
+  function* () {
+    const executable = yield* HostProcess.ExecutablePath;
+    const fs = yield* FileSystem.FileSystem;
+    // The normal install needs no subprocess. Resolve /opt in case it is a symlink.
+    const files = yield* fs
+      .readFileString("/var/lib/dpkg/info/t3code.list")
+      .pipe(Effect.orElseSucceed(() => ""));
+    const basename = executable.slice(executable.lastIndexOf("/"));
+    for (const entry of files.split("\n")) {
+      if (!entry.endsWith(basename)) continue;
+      if (
+        entry === executable ||
+        (yield* fs.realPath(entry).pipe(Effect.orElseSucceed(() => ""))) === executable
+      )
+        return true;
+    }
+    // Other package names need an ownership lookup. dpkg interprets the path as a glob.
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const status = yield* spawner.exitCode(
+      ChildProcess.make("dpkg", ["--search", executable.replace(/[\\*?[]/g, "\\$&")], {
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+        forceKillAfter: "1 second",
+      }),
+    );
+    return status === 0;
+  },
+  Effect.timeout("2 seconds"),
+  Effect.orElseSucceed(() => false),
+);
+
 function getAutoUpdateDisabledReason(args: {
   isDevelopment: boolean;
   isPackaged: boolean;
   platform: NodeJS.Platform;
-  appImage?: string | undefined;
-  isDebPackage: boolean;
+  linuxPackageSupported: boolean;
   disabledByEnv: boolean;
   hasUpdateFeedConfig: boolean;
 }): string | null {
@@ -348,7 +403,7 @@ function getAutoUpdateDisabledReason(args: {
   if (args.disabledByEnv) {
     return "Automatic updates are disabled by the T3CODE_DISABLE_AUTO_UPDATE setting.";
   }
-  if (args.platform === "linux" && !args.appImage && !args.isDebPackage) {
+  if (args.platform === "linux" && !args.linuxPackageSupported) {
     return "Automatic updates on Linux require the AppImage or the .deb package.";
   }
   return null;
@@ -395,22 +450,21 @@ export const make = Effect.gen(function* () {
     Effect.flatMap((state) => electronWindow.sendAll(IpcChannels.UPDATE_STATE_CHANNEL, state)),
   );
 
-  const setState = (state: DesktopUpdateState): Effect.Effect<void> =>
+  const updateState = (f: (state: DesktopUpdateState) => DesktopUpdateState): Effect.Effect<void> =>
     stateMutex
       .withPermits(1)(
-        Ref.set(updateStateRef, state).pipe(Effect.andThen(PubSub.publish(stateChanges, state))),
+        Effect.gen(function* () {
+          const state = yield* Ref.get(updateStateRef);
+          const next = f(state);
+          if (next === state) return false;
+          yield* Ref.set(updateStateRef, next);
+          yield* PubSub.publish(stateChanges, next);
+          return true;
+        }),
       )
-      .pipe(Effect.andThen(emitState));
+      .pipe(Effect.flatMap((changed) => (changed ? emitState : Effect.void)));
 
-  const updateState = (
-    f: (state: DesktopUpdateState) => DesktopUpdateState,
-  ): Effect.Effect<DesktopUpdateState> =>
-    Ref.get(updateStateRef).pipe(
-      Effect.flatMap((state) => {
-        const nextState = f(state);
-        return setState(nextState).pipe(Effect.as(nextState));
-      }),
-    );
+  const setState = (state: DesktopUpdateState) => updateState(() => state);
 
   const readAppUpdateYml = fileSystem.readFileString(environment.appUpdateYmlPath, "utf-8").pipe(
     Effect.option,
@@ -424,7 +478,7 @@ export const make = Effect.gen(function* () {
 
   // The .deb carries electron-builder's resources/package-type marker.
   // electron-updater reads the same file and installs updates with dpkg.
-  const isDebPackage =
+  const hasDebMarker =
     environment.platform === "linux" && environment.isPackaged
       ? yield* fileSystem
           .readFileString(environment.path.join(environment.resourcesPath, "package-type"))
@@ -433,6 +487,10 @@ export const make = Effect.gen(function* () {
             Effect.orElseSucceed(() => false),
           )
       : false;
+
+  const linuxPackageSupported = hasDebMarker
+    ? yield* installedByDpkg()
+    : Option.isSome(config.appImagePath);
 
   const hasUpdateFeedConfig = Ref.get(appUpdateYmlConfigRef).pipe(
     Effect.map((appUpdateYmlConfig) => Option.isSome(appUpdateYmlConfig) || config.mockUpdates),
@@ -445,8 +503,7 @@ export const make = Effect.gen(function* () {
         isDevelopment: environment.isDevelopment,
         isPackaged: environment.isPackaged,
         platform: environment.platform,
-        appImage: Option.getOrUndefined(config.appImagePath),
-        isDebPackage,
+        linuxPackageSupported,
         disabledByEnv: config.disableAutoUpdate,
         hasUpdateFeedConfig: hasFeedConfig,
       }),
@@ -805,7 +862,10 @@ export const make = Effect.gen(function* () {
           Effect.catchTags({
             ElectronUpdaterQuitAndInstallError: Effect.fn("desktop.updates.handleInstallFailure")(
               function* (error) {
-                yield* recoverFailedInstall(error.message, error.redownload === true);
+                yield* recoverFailedInstall(
+                  error.reason ?? installFailureMessage(error.cause),
+                  error.redownload === true,
+                );
                 yield* logUpdaterError(error.message, {
                   errorTag: error._tag,
                   cause: describeUpdateErrorCause(error.cause),
@@ -1065,7 +1125,7 @@ export const make = Effect.gen(function* () {
       cause,
     });
     if (Option.isSome(activeAction) && activeAction.value === "install") {
-      yield* recoverFailedInstall(error.message);
+      yield* recoverFailedInstall(installFailureMessage(error.cause));
       yield* logUpdaterError(error.message, {
         errorTag: error._tag,
         cause: describeUpdateErrorCause(error.cause),
@@ -1143,11 +1203,24 @@ export const make = Effect.gen(function* () {
           return Effect.void;
         }
         const error = new DesktopUpdateEventHandlingError({ event: "update-downloaded", cause });
-        return logUpdaterWarning(error.message, {
-          errorTag: error._tag,
-          cause: describeUpdateErrorCause(error.cause),
-          event: error.event,
-        });
+        // A check is refused while downloading. Only fail a still pending download,
+        // since a valid completion may have arrived before this event.
+        return updateState((current) =>
+          current.status === "downloading"
+            ? reduceDesktopUpdateStateOnDownloadFailure(
+                current,
+                "Could not read the downloaded update. Download it again.",
+              )
+            : current,
+        ).pipe(
+          Effect.andThen(
+            logUpdaterWarning(error.message, {
+              errorTag: error._tag,
+              cause: describeUpdateErrorCause(error.cause),
+              event: error.event,
+            }),
+          ),
+        );
       }),
     );
   });

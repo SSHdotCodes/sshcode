@@ -75,6 +75,7 @@ import { subscribeCodexAuthCallback } from "./provider/CodexAuthCallback.ts";
 import {
   AuthAccessWriteScope,
   AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
   AuthSettingsWriteScope,
   ApiKeyError,
   AcpRegistryOperationError,
@@ -129,7 +130,7 @@ import {
   type ProjectReadFileInput,
   type ProjectSearchContentsInput,
   type ProjectSearchEntriesInput,
-  type ProjectWriteFileInput,
+  type ProjectSaveFileInput,
   ProjectListEntriesError,
   ProjectReadFileError,
   ProjectSearchContentsError,
@@ -860,40 +861,50 @@ export const workspaceFileRpcHandlers = (deps: {
           ),
         );
       }),
-    [WS_METHODS.projectsWriteFile]: (input: ProjectWriteFileInput) => {
-      const write = deps.workspaceFileSystem.writeFile(input).pipe(
-        Effect.tap(() => refreshAfterFileSave(input.cwd)),
-        Effect.mapError(
-          (cause) =>
-            new ProjectWriteFileError({
-              cwd: input.cwd,
-              relativePath: input.relativePath,
-              ...projectFileFailureContext(cause),
-              cause,
-            }),
-        ),
-      );
-      return canAccessOutsideWorkspace
-        ? write
-        : deps.workspaceScope.assertWorkspaceCwd(input.cwd).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProjectWriteFileError({
-                  cwd: input.cwd,
-                  relativePath: input.relativePath,
-                  failure:
-                    cause.resolvedCwd !== undefined
-                      ? "resolved_path_outside_root"
-                      : "workspace_path_outside_root",
-                  ...(cause.resolvedCwd !== undefined
-                    ? { resolvedWorkspaceRoot: cause.resolvedCwd }
-                    : {}),
-                  cause,
-                }),
-            ),
-            Effect.andThen(write),
-          );
-    },
+    [WS_METHODS.projectsWriteFile]: (input: ProjectSaveFileInput) =>
+      Effect.gen(function* () {
+        // The editor's write scope is enforced by the RPC group. Importing a pending
+        // upload also requires the upload grant and the owner's own connection.
+        if (
+          "upload" in input &&
+          (!deps.isOwner ||
+            !canAccessOutsideWorkspace ||
+            !deps.sessionScopes.includes(AuthFilesystemReadScope))
+        )
+          return yield* RpcAuthorization.rpcAuthorizationError(AuthOrchestrationOperateScope);
+        const write = deps.workspaceFileSystem.writeFile(input).pipe(
+          Effect.tap((result) => (result.conflict ? Effect.void : refreshAfterFileSave(input.cwd))),
+          Effect.mapError(
+            (cause) =>
+              new ProjectWriteFileError({
+                cwd: input.cwd,
+                relativePath: input.relativePath,
+                ...projectFileFailureContext(cause),
+                cause,
+              }),
+          ),
+        );
+        return yield* canAccessOutsideWorkspace
+          ? write
+          : deps.workspaceScope.assertWorkspaceCwd(input.cwd).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProjectWriteFileError({
+                    cwd: input.cwd,
+                    relativePath: input.relativePath,
+                    failure:
+                      cause.resolvedCwd !== undefined
+                        ? "resolved_path_outside_root"
+                        : "workspace_path_outside_root",
+                    ...(cause.resolvedCwd !== undefined
+                      ? { resolvedWorkspaceRoot: cause.resolvedCwd }
+                      : {}),
+                    cause,
+                  }),
+              ),
+              Effect.andThen(write),
+            );
+      }),
     [WS_METHODS.filesystemGetMetadata]: (input: FilesystemGetMetadataInput) =>
       canAccessOutsideWorkspace
         ? deps.workspaceFileSystem.getMetadata(input)
@@ -3184,7 +3195,12 @@ export const layerWsRpc = (
             ...(isOwnerSession(currentSession) &&
             currentSession.scopes.includes(AuthFilesystemReadScope) &&
             currentSession.scopes.includes(AuthOrchestrationOperateScope)
-              ? { saveFiles: true }
+              ? {
+                  saveFiles: true,
+                  ...(currentSession.scopes.includes(AuthFilesystemWriteScope)
+                    ? { projectFileUploads: true }
+                    : {}),
+                }
               : {}),
             attachmentReceiptReplay: true,
             shellAppOwnedSubagentOmission: true,

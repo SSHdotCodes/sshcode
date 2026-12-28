@@ -15,9 +15,11 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import * as MonitorDelivery from "../monitors/MonitorDelivery.ts";
 import * as MonitorService from "../monitors/MonitorService.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import { THREAD_SEND_COMPLETION_MESSAGE_ID_PREFIX } from "./NotificationMailbox.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -63,6 +65,8 @@ interface Lead {
   /** Until this many queued messages wait for a turn of their own, not to join the current one. */
   readonly awaitPlainlyQueued: (count: number) => Effect.Effect<void>;
   readonly drain: Effect.Effect<void>;
+  /** Work of the lead chat that needed a second try or failed. */
+  readonly repeatedEffects: Effect.Effect<ReadonlyArray<string>>;
 }
 
 /** A lead chat on the real orchestrator whose provider goes live and finishes only when told to. */
@@ -72,6 +76,7 @@ const withLead = (
     opens,
     holdSteer,
     onSteerEntered,
+    steers = [],
     ...provider
   }: {
     readonly supportsActiveSteering?: boolean;
@@ -81,6 +86,8 @@ const withLead = (
     readonly opens?: Deferred.Deferred<void>;
     readonly holdSteer?: Deferred.Deferred<void>;
     readonly onSteerEntered?: Deferred.Deferred<void>;
+    /** What `holdSteer` held, once per try. */
+    readonly steers?: Array<string>;
   },
   body: (lead: Lead) => Effect.Effect<void>,
 ) =>
@@ -122,17 +129,24 @@ const withLead = (
               baseAdapter.openSession(input).pipe(
                 Effect.map((opened) => ({
                   ...opened,
-                  steerTurn: () =>
-                    (onSteerEntered
-                      ? Deferred.succeed(onSteerEntered, undefined)
-                      : Effect.void
-                    ).pipe(Effect.andThen(Deferred.await(holdSteer))),
+                  steerTurn: (steered: Parameters<typeof opened.steerTurn>[0]) => {
+                    steers.push(steered.message.text);
+                    return (
+                      onSteerEntered ? Deferred.succeed(onSteerEntered, undefined) : Effect.void
+                    ).pipe(
+                      Effect.andThen(Deferred.await(holdSteer)),
+                      Effect.andThen(
+                        provider.refusesSteers === true ? opened.steerTurn(steered) : Effect.void,
+                      ),
+                    );
+                  },
                 })),
               ),
           };
     yield* Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const sql = yield* SqlClient.SqlClient;
       yield* createScriptedThread(lead, "Lead", cwd);
       const send = (
         id: string,
@@ -296,6 +310,13 @@ const withLead = (
             Effect.orDie,
           ),
         drain: worker.drain().pipe(Effect.asVoid, Effect.orDie),
+        repeatedEffects: sql<{ readonly type: string }>`
+          SELECT effect_type AS type FROM orchestration_v2_effect_outbox
+          WHERE thread_id = ${lead} AND (attempt_count > 1 OR status = 'failed')
+        `.pipe(
+          Effect.map((rows) => rows.map((row) => row.type)),
+          Effect.orDie,
+        ),
       });
     }).pipe(
       Effect.provide(
@@ -303,7 +324,7 @@ const withLead = (
           { name, runtimePolicyOverride: { cwd } },
           ProviderAdapterRegistry.layerFromAdapters([adapter]),
           { runContinuationWorker: true },
-        ),
+        ).pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
       ),
     );
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
@@ -593,6 +614,118 @@ it.live(
           }),
       );
     }).pipe(Effect.updateService(Clock.Clock, scaledClock)),
+);
+
+it.live("a result the lead read itself while its steer was refused is not sent again", () =>
+  Effect.gen(function* () {
+    const holdSteer = yield* Deferred.make<void>();
+    const onSteerEntered = yield* Deferred.make<void>();
+    const steers: string[] = [];
+    yield* withLead(
+      "read-while-steering",
+      { refusesSteers: true, holdSteer, onSteerEntered, steers },
+      (chat) =>
+        Effect.gen(function* () {
+          yield* chat.say("Start.");
+          yield* chat.next;
+          yield* chat.live;
+          yield* chat.awaitRuns(1, "running");
+          yield* chat.delegate("first task");
+          yield* chat.delegate("second task");
+          yield* chat.subagentReports("first task");
+          yield* Deferred.await(onSteerEntered);
+          yield* chat.subagentReports("second task");
+          const { runs, subagents } = yield* chat.projection;
+          yield* chat.engine
+            .dispatch({
+              type: "delegated_task.completion-delivery.acknowledge",
+              commandId: CommandId.make("command:read"),
+              parentThreadId: lead,
+              taskId: subagents.find((task) => task.prompt === "first task")!.id,
+              observedByRunId: runs[0]!.id,
+            })
+            .pipe(Effect.orDie);
+          yield* Deferred.succeed(holdSteer, undefined);
+          yield* chat.awaitPlainlyQueued(1);
+          yield* chat.end;
+          const wake = yield* chat.next;
+
+          assert.equal(wake.kind, "turn");
+          assert.include(wake.text, "Report of second task");
+          assert.notInclude(wake.text, "Report of first task");
+          yield* chat.live;
+          yield* chat.end;
+          yield* chat.awaitRuns(2, "completed");
+          yield* chat.drain;
+          assert.isEmpty(yield* chat.rest);
+          // Neither offer is tried a second time.
+          assert.equal(steers.length, 2);
+          assert.deepEqual(yield* chat.repeatedEffects, []);
+          assert.deepEqual(
+            (yield* chat.projection).subagents.map((task) => task.completionDelivery?.state),
+            ["acknowledged", "acknowledged"],
+          );
+        }),
+    );
+  }).pipe(Effect.updateService(Clock.Clock, scaledClock)),
+);
+
+it.live("a result that got its own turn is not also sent by its late steer", () =>
+  Effect.gen(function* () {
+    const holdSteer = yield* Deferred.make<void>();
+    const onSteerEntered = yield* Deferred.make<void>();
+    yield* withLead("own-turn-and-late-steer", { holdSteer, onSteerEntered }, (chat) =>
+      Effect.gen(function* () {
+        yield* chat.say("Start.");
+        yield* chat.next;
+        yield* chat.live;
+        yield* chat.awaitRuns(1, "running");
+        yield* chat.delegate("first task");
+        yield* chat.delegate("second task");
+        yield* chat.subagentReports("first task");
+        yield* Deferred.await(onSteerEntered);
+        yield* chat.subagentReports("second task");
+        const { runs, subagents } = yield* chat.projection;
+        yield* chat.engine
+          .dispatch({
+            type: "delegated_task.completion-delivery.acknowledge",
+            commandId: CommandId.make("command:read"),
+            parentThreadId: lead,
+            taskId: subagents.find((task) => task.prompt === "first task")!.id,
+            observedByRunId: runs[0]!.id,
+          })
+          .pipe(Effect.orDie);
+        // The second result is on its way into the turn too, behind the first.
+        yield* chat.engine
+          .streamStoredEventsFrom({
+            threadId: lead,
+            eventType: "message.updated",
+            afterSequence: 0,
+          })
+          .pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "message.updated" &&
+                event.payload.delegatedCompletion?.generation === 2,
+            ),
+            Stream.runHead,
+            Effect.orDie,
+          );
+        yield* chat.end;
+        yield* chat.awaitRuns(1, "waiting");
+        yield* Deferred.succeed(holdSteer, undefined);
+        const wake = yield* chat.next;
+        assert.equal(wake.kind, "turn");
+        assert.include(wake.text, "Report of second task");
+        yield* chat.live;
+        yield* chat.end;
+        yield* chat.awaitRuns(2, "completed");
+        yield* chat.drain;
+        assert.isEmpty(yield* chat.rest);
+        assert.deepEqual(yield* chat.repeatedEffects, []);
+      }),
+    );
+  }).pipe(Effect.updateService(Clock.Clock, scaledClock)),
 );
 
 it.effect("one lead wake per group of monitor and subagent results on a quiet day", () =>

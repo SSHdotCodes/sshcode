@@ -82,7 +82,7 @@ export async function exportChat(
     // The open timeline may hold just the latest turns and shortened tool output.
     const result = await orchestrationEnvironment.threadTranscript.run(appAtomRegistry, {
       environmentId,
-      input: { threadId },
+      input: { threadId, forExport: true },
     });
     if (result._tag !== "Success") throw squashAtomCommandFailure(result);
     const transcript = result.value;
@@ -102,7 +102,7 @@ export async function exportChat(
       title: "Could not export chat",
       description:
         isInvalidRequest(error) && error.reason === "thread_transcript_too_large"
-          ? "This chat exceeds the 50 MiB export limit."
+          ? "This computer limits exports to 50 MiB. Update SSHCode there and try again."
           : "Reconnect as the owner of this computer and try again.",
     });
   } finally {

@@ -74,7 +74,8 @@ function PullRequestRowLabels({ labels }: { labels: EnvironmentPullRequestEntry[
  * The page row keeps a little more room around the shared lines than the panel, which sits in
  * a narrow column. Its outer wrapper reserves the full row height when offscreen.
  */
-const PAGE_ROW_CLASS = "px-3 py-2.5 @max-[36rem]/pr-list:px-2 @max-[36rem]/pr-list:pt-1.5";
+const PAGE_ROW_CLASS =
+  "px-3 py-1.25 @max-[36rem]/pr-list:px-2 @max-[36rem]/pr-list:pt-1 @max-[36rem]/pr-list:pb-2.5";
 
 export type PullRequestRowTarget = Pick<
   EnvironmentPullRequestEntry,
@@ -91,7 +92,6 @@ function PullRequestRowImpl({
   statsKey,
   statsRef,
   onSelect,
-  speedMode,
   hostActions,
   onActed,
   closing = false,
@@ -114,7 +114,6 @@ function PullRequestRowImpl({
   statsKey?: string;
   statsRef?: RefCallback<HTMLDivElement>;
   onSelect: (entry: PullRequestRowTarget) => void;
-  speedMode: boolean;
   /** What this row's host can do, which is what speed mode offers. */
   hostActions: ReadonlySet<PullRequestAction>;
   onActed: (result: PullRequestSpeedActionResult) => void;
@@ -130,18 +129,18 @@ function PullRequestRowImpl({
       data-pull-request-key={statsKey}
       className={cn(
         // Keep the action buttons inside the same skipped row, but outside its selection button.
-        "group/pr-item relative flex items-center rounded-lg transition-colors duration-100 ease-out motion-reduce:transition-none [content-visibility:auto] [contain-intrinsic-block-size:56.5px] @max-[36rem]/pr-list:[contain-intrinsic-block-size:auto_5.5rem]",
+        "group/pr-item relative flex items-center rounded-lg transition-colors duration-100 ease-out motion-reduce:transition-none [content-visibility:auto] [contain-intrinsic-block-size:46.5px] @max-[36rem]/pr-list:[contain-intrinsic-block-size:auto_5.5rem]",
         selected ? "bg-accent ring-1 ring-inset ring-border/60" : "hover:bg-accent/55",
       )}
     >
-      <button
-        type="button"
-        aria-current={selected ? "true" : undefined}
+      <div
+        // The number is the keyboard target. Clicks on the rest of the row also open it,
+        // while checks and stack controls remain separate stops in the tab order.
         onClick={() => onSelect(entry)}
         className={cn(
           PULL_REQUEST_ROW_CLASS,
           PAGE_ROW_CLASS,
-          "min-w-0 flex-1 cursor-pointer transition-[background-color,color,scale] duration-100 ease-out motion-reduce:transition-none active:scale-[0.996] motion-reduce:active:scale-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring",
+          "min-w-0 flex-1 cursor-pointer transition-[background-color,color,scale] duration-100 ease-out motion-reduce:transition-none active:scale-[0.996] motion-reduce:active:scale-100 has-[button:focus-visible]:ring-1 has-[button:focus-visible]:ring-inset has-[button:focus-visible]:ring-ring",
         )}
       >
         <PullRequestRowGlyph
@@ -156,8 +155,14 @@ function PullRequestRowImpl({
           number={
             // The number carries the link, here as much as on the detail: a right-click on it
             // copies the pull request's own address rather than opening the editing menu.
-            <span
-              className={PULL_REQUEST_ROW_NUMBER_CLASS}
+            <button
+              type="button"
+              aria-current={selected ? "true" : undefined}
+              aria-label={`${entry.host}/${entry.repository} #${entry.number} ${entry.title}`}
+              className={cn(
+                PULL_REQUEST_ROW_NUMBER_CLASS,
+                "cursor-pointer focus-visible:outline-none",
+              )}
               onContextMenu={(event) => {
                 event.preventDefault();
                 event.stopPropagation();
@@ -169,7 +174,7 @@ function PullRequestRowImpl({
               }}
             >
               #{entry.number}
-            </span>
+            </button>
           }
           title={entry.title}
           signals={
@@ -180,6 +185,7 @@ function PullRequestRowImpl({
                   environmentId={entry.environmentId}
                   reference={{
                     projectId: entry.projectId,
+                    host: entry.host,
                     repository: entry.repository,
                     number: entry.number,
                   }}
@@ -259,12 +265,11 @@ function PullRequestRowImpl({
           }
           updatedAt={entry.updatedAt}
         />
-      </button>
+      </div>
       {hostActions.size > 0 ? (
         <PullRequestSpeedActions
           entry={entry}
           hostActions={hostActions}
-          visible={speedMode}
           onActed={onActed}
           closing={closing}
           sweeping={sweeping}

@@ -170,6 +170,8 @@ export type KeybindingShortcut = typeof KeybindingShortcut.Type;
 export const PreviewForwardedShortcut = Schema.Struct({
   command: KeybindingCommand,
   shortcut: KeybindingShortcut,
+  /** The page may use the key itself; the app takes it only when the page did not. */
+  pageFirst: Schema.optional(Schema.Boolean),
 });
 export type PreviewForwardedShortcut = typeof PreviewForwardedShortcut.Type;
 

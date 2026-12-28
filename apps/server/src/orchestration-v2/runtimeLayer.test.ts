@@ -84,7 +84,7 @@ import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as RuntimeLayer from "./runtimeLayer.ts";
-import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import { directSteerSlot, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { readDeletedWhileAway, shellStreamItemFromThreadShell } from "./ShellStream.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
@@ -1700,6 +1700,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
               messageId,
               afterRunOrdinal: raced.ordinal,
               modelSelection,
+              queuePosition: queued.queuePosition!,
             },
           ],
         );
@@ -2160,6 +2161,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
         steered.messages.find((message) => message.id === steerMessageId)?.runId,
         run.id,
       );
+      const steerItem = steered.turnItems.find(
+        (item) => item.type === "user_message" && item.messageId === steerMessageId,
+      )!;
       assert.deepEqual(
         (yield* outbox.listByCommandId(steerCommandId)).map((effect) => effect.request),
         [
@@ -2171,6 +2175,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
             messageId: steerMessageId,
             afterRunOrdinal: run.ordinal,
             modelSelection,
+            // Behind what waited when it was sent, before the next message.
+            queuePosition: directSteerSlot(run.ordinal, steerItem.ordinal),
           },
         ],
       );

@@ -11155,6 +11155,27 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             session_id: WAKE_NATIVE_SESSION,
           }),
         );
+        const compactCursor = "00000000-0000-4000-8000-000000000203";
+        for (const [command, uuid] of [
+          ["compact", compactCursor],
+          ["model", "00000000-0000-4000-8000-000000000204"],
+        ]) {
+          yield* Queue.offer(
+            harness.sdkMessages,
+            claudeSdkFrame({
+              type: "user",
+              isReplay: true,
+              parent_tool_use_id: null,
+              session_id: WAKE_NATIVE_SESSION,
+              uuid,
+              local_command_run: { command, args: "" },
+              message: {
+                role: "user",
+                content: "<local-command-stdout>Done</local-command-stdout>",
+              },
+            }),
+          );
+        }
         yield* Queue.offer(
           harness.sdkMessages,
           makeResultFrame({
@@ -11201,6 +11222,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         const completed = harness.events.findLast(
           (event) => event.type === "provider_turn.updated",
         );
+        assert.equal(completed?.providerTurn.nativeTurnRef?.nativeId, compactCursor);
         assert.equal(completed?.type, "provider_turn.updated");
         if (completed?.type === "provider_turn.updated") {
           assert.deepEqual(completed.providerTurn.turnTokenUsage, {

@@ -1,4 +1,4 @@
-import { lazyChunk } from "~/lib/lazyWithPreload";
+import { lazyWithPreload } from "~/lib/lazyWithPreload";
 import { filePreviewDelimiter } from "@t3tools/shared/delimitedPreview";
 import { frontMatterAsCode } from "@t3tools/shared/markdownFrontMatter";
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
@@ -7,7 +7,7 @@ import { readFilePreviewResponse } from "@t3tools/client-runtime/file-preview";
 import { filePreviewKind, FILE_TEXT_PREVIEW_MAX_BYTES } from "@t3tools/shared/filePreview";
 import { ChevronRightIcon, DownloadIcon, Trash2Icon, WrapTextIcon, XIcon } from "lucide-react";
 import { Check, Code2, Copy, Eye, Table2 } from "lucide";
-import { Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useAssetUrlRefresh } from "~/assets/assetUrls";
 import { useEnvironmentObjectUrl } from "~/assets/useEnvironmentObjectUrl";
@@ -21,6 +21,7 @@ import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { useKeptScrollTop } from "~/hooks/useKeptScrollTop";
 import { useClientSettings, useUpdateClientSettings } from "~/hooks/useSettings";
 import { cn } from "~/lib/utils";
+import { fileDragProps } from "~/lib/fileDrag";
 import { downloadBlob } from "~/lib/environmentDownload";
 import { environmentFetch } from "~/lib/environmentFetch";
 
@@ -36,23 +37,14 @@ import {
   FileSurfaceNotice,
 } from "./fileSurfaceChrome";
 
-const SourcePreview = lazyChunk(() => import("./ReadOnlySourcePreview"));
-
 /** Signed asset URLs live for an hour; treat anything older than this as worth re-minting. */
 const STALE_URL_MS = 5 * 60_000;
 
 /** Highlighted read-only source, loaded on demand so message rendering never waits on the highlighter. */
-export function ReadOnlySourcePreview(props: {
-  name: string;
-  text: string;
-  placeKey?: string | null;
-}) {
-  return (
-    <Suspense fallback={<FileSurfaceLoading className="p-4" />}>
-      <SourcePreview {...props} />
-    </Suspense>
-  );
-}
+export const ReadOnlySourcePreview = lazyWithPreload(
+  () => import("./ReadOnlySourcePreview").then((module) => module.default),
+  { placeholder: <FileSurfaceLoading className="p-4" /> },
+);
 
 function renderedToggleLabel(mode: "markdown" | "html" | "table", rendered: boolean): string {
   if (mode === "markdown") return rendered ? "Show markdown source" : "Show rendered markdown";
@@ -91,6 +83,17 @@ export function AttachmentFilePreview(props: {
   const renderedMode =
     kind === "markdown" ? "markdown" : kind === "html" ? "html" : delimiter ? "table" : null;
   const attachmentId = props.asset?.attachmentId;
+  const dragProps = props.asset
+    ? fileDragProps({
+        environmentId: props.asset.environmentId,
+        attachment: {
+          id: props.asset.attachmentId,
+          name: props.name,
+          mimeType: props.mimeType,
+          sizeBytes: props.sizeBytes,
+        },
+      })
+    : undefined;
   const placeKey = props.asset ? JSON.stringify(props.asset) : null;
   const keptScrollTop = useKeptScrollTop(placeKey);
   const { copyToClipboard, isCopied } = useCopyToClipboard({ target: props.name });
@@ -302,6 +305,7 @@ export function AttachmentFilePreview(props: {
     <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-4">
       <img
         ref={cancelDetachedImage}
+        {...dragProps}
         src={media.url ?? undefined}
         alt={props.name}
         className="max-h-full max-w-full object-contain"
@@ -325,7 +329,11 @@ export function AttachmentFilePreview(props: {
             {props.origin ?? "Attachment"}
           </span>
           <ChevronRightIcon className="mx-1 size-3.5 shrink-0 text-muted-foreground/60" />
-          <span aria-current="page" className="min-w-0 truncate px-0.5 font-medium text-foreground">
+          <span
+            aria-current="page"
+            {...dragProps}
+            className="min-w-0 truncate px-0.5 font-medium text-foreground"
+          >
             {props.name}
           </span>
           {props.sizeBytes > 0 ? (

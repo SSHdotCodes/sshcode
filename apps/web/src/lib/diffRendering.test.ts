@@ -584,3 +584,29 @@ describe("files without a changed line", () => {
     ]);
   });
 });
+
+it.each(["additions", "deletions"] as const)(
+  "keeps %s on the correct side of an identical context line when hiding whitespace",
+  (side) => {
+    const adding = side === "additions";
+    const patch = [
+      "--- a/file.txt",
+      "+++ b/file.txt",
+      "@@ -1 +1 @@",
+      "-old",
+      "+  old",
+      adding ? "@@ -5 +5,2 @@" : "@@ -5,2 +5 @@",
+      adding ? "+same" : "-same",
+      " same",
+    ].join("\n");
+    const rendered = getRenderablePatch(patch, "review", { ignoreWhitespace: true });
+    if (rendered?.kind !== "files") throw new Error("Missing review diff");
+    const file = rendered.files[0]!;
+    expect(resolveDiffReviewPosition(file, 5, side)).toEqual(
+      adding ? { kind: "added", newLine: 5 } : { kind: "deleted", oldLine: 5 },
+    );
+    expect(file.hunks[1]?.unifiedLineStart).toBe(
+      rendered.sourceFiles[0]!.hunks[1]!.unifiedLineStart - 1,
+    );
+  },
+);

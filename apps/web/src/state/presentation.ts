@@ -1,5 +1,8 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentPresentation } from "@t3tools/client-runtime/connection";
+import {
+  type EnvironmentPresentation,
+  observeConnection,
+} from "@t3tools/client-runtime/connection";
 import {
   createEnvironmentPresentationAtoms,
   createEnvironmentSummaryAtoms,
@@ -10,9 +13,20 @@ import { Atom } from "effect/reactivity";
 import { environmentCatalog } from "../connection/catalog";
 import { serverEnvironment } from "./server";
 
+const observations = Atom.family((id: EnvironmentId) =>
+  observeConnection(environmentCatalog.stateAtom(id)),
+);
+const noIssue = Atom.make(null);
+
+export function useConnectionIssue(id: EnvironmentId | null) {
+  return useAtomValue(id === null ? noIssue : observations(id), (value) => value?.issue ?? null);
+}
+
 export const environmentPresentations = createEnvironmentPresentationAtoms({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
-  stateAtom: environmentCatalog.stateAtom,
+  stateAtom: Atom.family((id: EnvironmentId) =>
+    Atom.map(observations(id), (value) => value.result),
+  ),
   serverConfigValueAtom: serverEnvironment.configValueAtom,
 });
 

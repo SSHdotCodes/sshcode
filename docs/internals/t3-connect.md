@@ -157,7 +157,7 @@ The LAN and tailnet routes a client learns over T3 Connect sign in with the
 same credential and open the same encrypted socket. No relay carries them, so
 until the client has reached the server encrypted the server's own descriptor
 decides, and a failed socket connects as before; after that they follow the
-rules above ([notes](first-contact-notes.md)).
+rules above.
 
 ### The login belongs to one handshake
 

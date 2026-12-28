@@ -221,6 +221,17 @@ export const isTrustedOwnerKey = (thumbprint: string | undefined): boolean => {
   return trusted.has(key);
 };
 
+/**
+ * `isTrustedOwnerKey` with the file read again now, so a phone removed by another process a moment
+ * ago is refused. Only for a key trusted so far: a failed read trusts nobody and ends the phone's
+ * connections, and strangers must not be able to cause reads.
+ */
+export const isTrustedOwnerKeyFresh = (thumbprint: string | undefined): boolean => {
+  if (!isTrustedOwnerKey(thumbprint)) return false;
+  refresh(true);
+  return trusted.has(normalize(thumbprint));
+};
+
 function write(next: ReadonlyMap<string, Trusted>): boolean {
   if (file === undefined) return false;
   const body = JSON.stringify(

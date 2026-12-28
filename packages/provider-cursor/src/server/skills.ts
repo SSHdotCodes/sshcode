@@ -277,15 +277,22 @@ export const probeCursorSkills = Effect.fn("probeCursorSkills")(function* (
 });
 
 /** Cursor invokes Agent Skills with `/name`; T3 composers insert `$name`. */
-export function hasCursorSkillMention(prompt: string): boolean {
-  return HAS_SKILL_MENTION_PATTERN.test(prompt);
+export function hasCursorSkillMention(prompt: string, requestLength = prompt.length): boolean {
+  return HAS_SKILL_MENTION_PATTERN.test(prompt.slice(Math.max(0, prompt.length - requestLength)));
 }
 
 export function rewriteCursorSkillMentions(
   prompt: string,
   skillNames: ReadonlySet<string>,
+  requestLength = prompt.length,
 ): string {
-  return prompt.replace(SKILL_MENTION_PATTERN, (match, prefix: string, name: string) =>
-    skillNames.has(name) ? `${prefix}/${name}` : match,
+  const start = Math.max(0, prompt.length - requestLength);
+  return (
+    prompt.slice(0, start) +
+    prompt
+      .slice(start)
+      .replace(SKILL_MENTION_PATTERN, (match, prefix: string, name: string) =>
+        skillNames.has(name) ? `${prefix}/${name}` : match,
+      )
   );
 }

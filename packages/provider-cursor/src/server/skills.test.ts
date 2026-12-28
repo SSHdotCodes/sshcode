@@ -240,6 +240,17 @@ describe("Cursor skills", () => {
       ),
   );
 
+  it("leaves skills in carried history and automatic reports alone", () => {
+    const names = new Set(["review", "tests"]);
+    const history = "Earlier $review\n";
+    const request = "$tests please";
+    expect(hasCursorSkillMention(history, 0)).toBe(false);
+    expect(rewriteCursorSkillMentions(history, names, 0)).toBe(history);
+    expect(rewriteCursorSkillMentions(history + request, names, request.length)).toBe(
+      history + "/tests please",
+    );
+  });
+
   it("rewrites only discovered skill mentions into Cursor slash invocations", () => {
     expect(hasCursorSkillMention("use $Review_Pr:V2 here")).toBe(true);
     expect(hasCursorSkillMention("please $review this")).toBe(true);

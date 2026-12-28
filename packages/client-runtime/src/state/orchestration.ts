@@ -31,7 +31,7 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
   return {
     threadTranscript: createEnvironmentCommand(runtime, {
       label: "environment-data:orchestration:thread-transcript",
-      execute: (input: { readonly threadId: ThreadId }) =>
+      execute: (input: { readonly threadId: ThreadId; readonly forExport?: true }) =>
         Effect.gen(function* () {
           const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
           const prepared = yield* SubscriptionRef.get(supervisor.prepared);
@@ -45,6 +45,7 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
             prepared: prepared.value,
             threadId: input.threadId,
             signer: yield* Effect.serviceOption(ManagedRelayDpopSigner.ManagedRelayDpopSigner),
+            forExport: input.forExport === true,
             remoteAuthorization: yield* Effect.serviceOption(
               RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization,
             ),

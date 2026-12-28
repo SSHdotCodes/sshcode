@@ -6,7 +6,7 @@ import { useEffect, useEffectEvent, useRef } from "react";
 
 import { handleDesktopAppActivationRequest } from "../../desktopAppActivation";
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
-import { findProjectByPath, inferProjectTitleFromPath } from "../../lib/projectPaths";
+import { inferProjectTitleFromPath } from "../../lib/projectPaths";
 import { newProjectId } from "../../lib/utils";
 import {
   readProjects,
@@ -49,11 +49,7 @@ export function DesktopAppActivationCoordinator() {
           platform: primaryEnvironment.serverConfig.environment.platform.os,
         };
       },
-      findProject: (environmentId, workspaceRoot) =>
-        findProjectByPath(
-          readProjects().filter((project) => project.environmentId === environmentId),
-          workspaceRoot,
-        ) ?? null,
+      projects: readProjects,
       createProject: async (environmentId, workspaceRoot) => {
         const projectId = newProjectId();
         const result = await createProject({

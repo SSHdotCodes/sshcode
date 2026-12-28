@@ -6,6 +6,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { createStore, useStore } from "zustand";
 import { type PanelAnimationDurationMs } from "@t3tools/contracts/settings";
 
 import { useMediaQuery } from "./hooks/useMediaQuery";
@@ -93,30 +94,26 @@ export function usePanelPresence<T>(
   scopeKey: string | null,
   exitDurationMs: number,
 ): { present: boolean; value: T | null } {
-  const [present, setPresent] = useState(open);
-  const [retained, setRetained] = useState<{ scopeKey: string | null; value: T | null } | null>(
-    () => (open ? { scopeKey, value } : null),
+  // The open panel already has its content. Only read the last committed
+  // tab during an exit, so recording it doesn't redraw the chat on open.
+  const [last] = useState(() =>
+    createStore<{ scopeKey: string | null; value: T | null } | null>(() => null),
   );
-
-  if (open && (retained?.scopeKey !== scopeKey || retained?.value !== value)) {
-    setRetained({ scopeKey, value });
-  }
-
+  const exiting = useStore(last, (tab) =>
+    !open && animated && tab?.scopeKey === scopeKey ? tab : null,
+  );
   useEffect(() => {
-    if (open) {
-      setPresent(true);
-      return;
-    }
+    if (open) last.setState({ scopeKey, value }, true);
+  }, [last, open, scopeKey, value]);
+  useEffect(() => {
+    if (open || last.getState() === null) return;
     if (!animated || exitDurationMs <= 0) {
-      setPresent(false);
+      last.setState(null, true);
       return;
     }
-
-    const timeout = window.setTimeout(() => setPresent(false), exitDurationMs);
+    const timeout = window.setTimeout(() => last.setState(null, true), exitDurationMs);
     return () => window.clearTimeout(timeout);
-  }, [animated, exitDurationMs, open]);
+  }, [animated, exitDurationMs, last, open]);
 
-  const retainedValue = retained?.scopeKey === scopeKey ? retained.value : null;
-  const visible = open || (animated && present && retained?.scopeKey === scopeKey);
-  return { present: visible, value: open ? value : visible ? retainedValue : null };
+  return { present: open || exiting !== null, value: open ? value : (exiting?.value ?? null) };
 }

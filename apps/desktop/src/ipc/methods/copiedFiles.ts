@@ -8,6 +8,11 @@ import * as NodePath from "node:path";
 
 import { saveFileName } from "@t3tools/shared/saveFileName";
 
+export async function droppedFileExecuteBits(path: string) {
+  const info = await NodeFSP.stat(path);
+  return info.isFile() ? info.mode & 0o111 : 0;
+}
+
 interface Incoming {
   readonly token: string;
   readonly directory: string;

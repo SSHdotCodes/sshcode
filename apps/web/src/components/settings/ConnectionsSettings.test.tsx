@@ -11,11 +11,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 const mocks = vi.hoisted(() => ({
   commands: {} as Record<string, (input: unknown) => Promise<unknown>>,
-  queries: {} as Record<string, { data?: unknown; error?: string | null; isPending?: boolean }>,
+  queries: {} as Record<
+    string,
+    { data?: unknown; error?: string | null; isPending?: boolean; refresh?: () => void }
+  >,
   scopes: null as ReadonlyArray<string> | null,
   session: null as object | null,
   environments: [] as ReadonlyArray<unknown>,
   relay: new Map<string, unknown>(),
+  issues: new Map<string, string>(),
+  primary: { phase: "connected", error: null as string | null },
+  active: null as object | null,
   confirm: vi.fn<(message: string) => Promise<boolean>>(),
   toast: vi.fn(),
   revokeOthers: vi.fn(async () => 2),
@@ -61,7 +67,7 @@ vi.mock("~/state/session", () => {
   return {
     readEnvironmentScope: allowed,
     useEnvironmentScope: allowed,
-    usePreparedConnection: () => Option.none(),
+    usePreparedConnection: () => Option.fromNullishOr(mocks.active),
   };
 });
 vi.mock("~/state/environments", () => {
@@ -69,7 +75,7 @@ vi.mock("~/state/environments", () => {
     environmentId: "mac",
     label: "Mac",
     serverConfig: null,
-    connection: { phase: "connected" },
+    connection: mocks.primary,
     entry: { enabled: true, target: { _tag: "PrimaryConnectionTarget" } },
   };
   return {
@@ -79,10 +85,17 @@ vi.mock("~/state/environments", () => {
     useRelayEnvironmentDiscovery: () => ({ environments: mocks.relay }),
   };
 });
+vi.mock("~/state/presentation", () => ({
+  useConnectionIssue: (id: string) =>
+    mocks.issues.has(id)
+      ? { kind: mocks.issues.get(id), since: Date.parse("2026-12-24T20:10:00Z") }
+      : null,
+}));
 vi.mock("~/connection/catalog", () => ({
   environmentCatalog: {
     removeByUser: "remove",
     register: "register",
+    retryNow: "retry",
     setEnabled: "set-enabled",
     connectWithoutEncryption: "plain",
     stopConnectingWithoutEncryption: "encrypt",
@@ -136,17 +149,6 @@ vi.mock("./settingsLayout", () => ({
   useRelativeTimeTick: () => Date.parse("2026-12-24T20:00:00Z"),
   useSettingsSearchTarget: () => () => undefined,
   useSettingsSearchTargetId: () => null,
-}));
-vi.mock("./EnvironmentRow", () => ({
-  environmentTransportLabel: () => "Remote link",
-  formatDesktopSshTarget: (target: { alias: string }) => target.alias,
-  EnvironmentRow: (props: { label: string; detail: ReactNode; children: ReactNode }) => (
-    <div>
-      <h3>{props.label}</h3>
-      {props.detail}
-      {props.children}
-    </div>
-  ),
 }));
 vi.mock("../ServerUpdateAction", () => ({
   OutdatedServerUpdateAction: () => null,
@@ -216,6 +218,20 @@ const tower = {
   },
 };
 
+const savedDesk = {
+  environmentId: EnvironmentId.make("desk"),
+  label: "Desk",
+  serverConfig: null,
+  relayManaged: false,
+  displayUrl: "https://desk.example",
+  connection: { phase: "connected" },
+  entry: {
+    enabled: true,
+    target: { _tag: "BearerConnectionTarget", environmentId: "desk", connectionId: "one" },
+    profile: Option.none(),
+  },
+};
+
 let root: Root;
 let container: HTMLElement;
 
@@ -246,6 +262,9 @@ beforeEach(() => {
   mocks.session = null;
   mocks.environments = [];
   mocks.relay.clear();
+  mocks.issues.clear();
+  mocks.active = null;
+  Object.assign(mocks.primary, { phase: "connected", error: null });
   mocks.confirm.mockResolvedValue(true);
   __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
 });
@@ -255,6 +274,65 @@ afterEach(async () => {
   container.remove();
   delete window.desktopBridge;
   vi.clearAllMocks();
+});
+
+describe("computer status", () => {
+  const saved = {
+    ...savedDesk,
+    label: "Desk",
+    connection: { phase: "reconnecting", error: "ECONNREFUSED", traceId: null },
+    entry: {
+      ...savedDesk.entry,
+      profile: Option.some({ _tag: "BearerConnectionProfile", httpBaseUrl: "https://desk.local" }),
+      alternateRoutes: [{ target: { _tag: "RelayConnectionTarget" }, profile: Option.none() }],
+    },
+  };
+
+  it("names the live route and offers a retry only to the computer that stopped answering", async () => {
+    const retry = vi.fn(async () => AsyncResult.success(undefined));
+    mocks.commands.retry = retry;
+    mocks.environments = [{ ...saved, connection: { phase: "connected" } }];
+    mocks.active = { target: { _tag: "RelayConnectionTarget" } };
+    await mount();
+    expect(container.textContent).toContain("Connected via T3 Connect");
+    expect(button("Try again")).toBeUndefined();
+    mocks.issues.set(saved.environmentId, "unreachable");
+    mocks.environments = [saved];
+    await act(async () => root.render(<ConnectionsSettings />));
+    expect(container.textContent).toContain("Can't reach Desk");
+    expect(container.textContent).toContain("3:10 PM");
+    expect(container.textContent).not.toMatch(/via T3 Connect|ECONNREFUSED|LAN/);
+    await click(button("Try again"));
+    expect(retry).toHaveBeenCalledExactlyOnceWith(saved.environmentId);
+    await click(button("2 routes"));
+    expect(container.textContent).toContain("ECONNREFUSED");
+  });
+
+  it("opens direct pairing on the right computer when its pairing expired", async () => {
+    mocks.issues.set(saved.environmentId, "expired");
+    mocks.environments = [
+      { ...saved, connection: { phase: "error", error: "The saved pairing has expired." } },
+    ];
+    await mount();
+    expect(button("Try again")).toBeUndefined();
+    await click(button("Pair again"));
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(dialog.textContent).toContain("Desk");
+    expect(dialog.textContent).toContain("Pairing code");
+  });
+
+  it("reports a restarting local service without blaming the network", async () => {
+    window.desktopBridge = {} as NonNullable<typeof window.desktopBridge>;
+    Object.assign(mocks.primary, { phase: "reconnecting", error: "HTTP 503" });
+    mocks.issues.set("mac", "unreachable");
+    const retry = vi.fn(async () => AsyncResult.success(undefined));
+    mocks.commands.retry = retry;
+    await mount();
+    expect(container.textContent).toContain("Can't reach SSHCode on this computer");
+    expect(container.textContent).not.toContain("HTTP 503");
+    await click(button("Try again"));
+    expect(retry).toHaveBeenCalledExactlyOnceWith("mac");
+  });
 });
 
 describe("adding a computer", () => {
@@ -327,10 +405,67 @@ it("names no computer while names are hidden, also in the question before it is 
     )!,
   );
   expect(mocks.confirm.mock.calls[0]![0]).toContain(`Remove ${name} from this device?`);
-  expect(document.querySelector("h2")?.textContent).toMatch(/^Computer [0-9a-z]{7}$/);
+  const headings = [...document.querySelectorAll("h2")].map((item) => item.textContent);
+  expect(headings).toContainEqual(expect.stringMatching(/^Computer [0-9a-z]{7}$/));
+  expect(headings).not.toContain("Mac");
 });
 
 describe("authorized clients", () => {
+  it("labels a stale device list and lets it refresh without revoking a sign-in", async () => {
+    const refresh = vi.fn();
+    mocks.queries = { access: { ...access, error: "HTTP 503", refresh } };
+    await mount();
+    await click(button("Devices and linksCouldn't load"));
+    expect(container.textContent).toContain("Showing the last list");
+    expect(container.textContent).not.toContain("HTTP 503");
+    expect(container.textContent).toContain("iPhone");
+    await click(button("Try again"));
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(mocks.revokeSession).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes an expired sign-in from a live connection past its expiry", async () => {
+    const expiresAt = DateTime.makeUnsafe("2026-12-24T19:42:00Z");
+    const clientSessions = [
+      {
+        ...client("a", "Tablet"),
+        expiresAt,
+        lastConnectedAt: DateTime.makeUnsafe("2026-12-24T19:00:00Z"),
+      },
+      { ...client("b", "Phone"), expiresAt, connected: false, method: "bearer-access-token" },
+    ];
+    mocks.queries = {
+      access: { data: { type: "snapshot", payload: { pairingLinks: [], clientSessions } } },
+    };
+    await mount();
+    await click(container.querySelector<HTMLButtonElement>("#authorized-clients button")!);
+    const row = (name: string) =>
+      [...container.querySelectorAll("h3")].find((el) => el.textContent === name)!.parentElement!
+        .parentElement!;
+    expect(row("Tablet").textContent).toContain("Connected since");
+    expect(row("Tablet").textContent).not.toContain("expired");
+    expect(row("Phone").textContent).toContain("Sign-in expired");
+    expect(row("Phone").textContent).toContain("2:42 PM");
+    expect(row("Phone").textContent).toContain("Create link");
+  });
+
+  it("shows the empty state when the only link has expired", async () => {
+    const pairingLinks = [
+      {
+        id: "past",
+        scopes: ["orchestration:read"],
+        subject: "client",
+        createdAt: DateTime.makeUnsafe("2026-12-24T19:00:00Z"),
+        expiresAt: DateTime.makeUnsafe("2026-12-24T19:59:00Z"),
+      },
+    ];
+    mocks.queries = {
+      access: { data: { type: "snapshot", payload: { pairingLinks, clientSessions: [] } } },
+    };
+    await mount();
+    await click(container.querySelector<HTMLButtonElement>("#authorized-clients button")!);
+    expect(container.textContent).toContain("Create a pairing link to connect another device.");
+  });
   it("asks before every other device loses access", async () => {
     mocks.confirm.mockResolvedValueOnce(false);
     await mount();
@@ -345,7 +480,7 @@ describe("authorized clients", () => {
   it("names the device before it loses access", async () => {
     mocks.confirm.mockResolvedValueOnce(false);
     await mount();
-    await click(button("Authorized clients2 clients"));
+    await click(button("Devices and links2 sign-ins"));
     await click(button("Revoke"));
     expect(mocks.confirm.mock.calls[0]?.[0]).toContain("Revoke iPhone?");
     expect(mocks.revokeSession).not.toHaveBeenCalled();
@@ -371,7 +506,7 @@ describe("authorized clients", () => {
       access: { data: { type: "snapshot", payload: { ...payload, pairingLinks } } },
     };
     await mount();
-    expect(button("Authorized clients2 clients · 1 pairing link")).toBeDefined();
+    expect(button("Devices and links2 sign-ins · 1 pairing link")).toBeDefined();
   });
 
   it.each([
@@ -383,11 +518,13 @@ describe("authorized clients", () => {
     mocks.queries = { access: query };
     await mount();
     const heading = [...document.querySelectorAll("button")].find((node) =>
-      node.textContent?.startsWith("Authorized clients"),
+      node.textContent?.startsWith("Devices and links"),
     )!;
-    expect(heading.textContent).toBe("Authorized clients");
+    expect(heading.textContent).toBe(
+      "error" in query ? "Devices and linksCouldn't load" : "Devices and links",
+    );
     await click(heading);
-    expect(container.textContent).not.toContain("No connected clients");
+    expect(container.textContent).not.toContain("No devices or links");
   });
 });
 

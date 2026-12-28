@@ -458,6 +458,8 @@ describe("sshcode theme", () => {
       const failure = yield* runCli(["theme", "set", "ocian", "--base-dir", baseDir]).pipe(
         Effect.flip,
       );
+      assert.instanceOf(failure, CliError.UserError);
+      assert.include(failure.userMessage ?? "", "No theme named");
       assert.include(String(failure), "No theme named");
       assert.equal(NodeFS.existsSync(settingsPathFor(baseDir)), false);
     }),

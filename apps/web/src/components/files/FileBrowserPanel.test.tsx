@@ -23,8 +23,9 @@ const state = vi.hoisted(() => ({
   answer: { entries: [] as Array<{ path: string; kind: "file" }> },
   step: vi.fn(),
   searched: vi.fn(),
+  copied: vi.fn(async () => []),
   directory: {
-    entries: [{ path: "README.md", kind: "file" }],
+    entries: [{ path: "README.md", kind: "file" }] as Array<{ path: string; kind: string }>,
     ready: true,
     error: null,
     isPending: false,
@@ -57,6 +58,10 @@ vi.mock("@pierre/trees/react", async () => {
   };
 });
 vi.mock("./useDirectoryEntries", () => ({ useDirectoryEntries: () => state.directory }));
+vi.mock("./projectFileDrop", () => ({
+  copyFilesIntoProject: state.copied,
+  projectUploadLimit: () => 100,
+}));
 vi.mock("~/state/filesystem", () => ({
   useFilesystemReadAccess: () => ({ canReadFiles: true, isPending: false }),
 }));
@@ -298,6 +303,70 @@ it("opens the marked result with Enter and moves the mark with the arrows", asyn
     expect(state.step.mock.calls).toEqual([[1], [-1]]);
     await press("Enter");
     expect(onOpenFile).toHaveBeenCalledExactlyOnceWith("README.md");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("copies dropped files to the folder it names, also when an agent's new folder moved the rows", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const file = new File(["data"], "flyer.txt");
+  const drag = (type: string, over: Element) =>
+    act(async () => {
+      const dataTransfer = { types: ["Files"], files: [file], dropEffect: "none" };
+      over.dispatchEvent(
+        Object.assign(new Event(type, { bubbles: true, cancelable: true, composed: true }), {
+          dataTransfer,
+        }),
+      );
+    });
+  try {
+    await act(async () =>
+      root.render(
+        <FileBrowserPanel
+          environmentId={EnvironmentId.make("local")}
+          threadId={ThreadId.make("thread")}
+          cwd="/drop-repo"
+          projectName="Project"
+          selectedPath={null}
+          selectedPathRevealId={0}
+          onOpenFile={() => {}}
+          workspaceMutationId={null}
+        />,
+      ),
+    );
+    // The tree draws its rows in a shadow root and uses one row element for one place in the list.
+    const tree = host.querySelector("[role=tree]")!.attachShadow({ mode: "open" });
+    tree.innerHTML = `<button data-type="item" data-item-path="art/"></button><button data-type="item" data-item-path="b.txt"></button>`;
+    const [first, second] = tree.querySelectorAll<HTMLElement>("button");
+    // jsdom applies no styles in a shadow root and has no :host-context. Ask which rows the rule means.
+    const marked = () =>
+      [...tree.querySelectorAll("style")]
+        .flatMap((rule) => {
+          const [where, row] = rule.textContent.split("{")[0]!.trim().split(") ");
+          expect(where).toBe(":host-context([data-file-dropping]");
+          return [...tree.querySelectorAll<HTMLElement>(row!)];
+        })
+        .map((row) => row.dataset.itemPath);
+    await drag("dragover", first!);
+    expect(tree.host.closest("[data-file-dropping]")).not.toBeNull();
+    expect(host.querySelector("[role=status]")?.textContent).toBe("Copy to art");
+    expect(marked()).toEqual(["art/"]);
+
+    first!.dataset.itemPath = "aaa-new/";
+    second!.dataset.itemPath = "art/";
+    expect(marked()).toEqual(["art/"]);
+    await drag("drop", first!);
+    expect(state.copied).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ folder: "art/" }),
+      [file],
+    );
+    expect(marked()).toEqual([]);
   } finally {
     await act(async () => root.unmount());
     host.remove();

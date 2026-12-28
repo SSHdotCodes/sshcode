@@ -20,6 +20,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import { useResolvedTheme } from "~/hooks/useTheme";
 import { useWorkspaceMutationRefresh } from "~/hooks/useWorkspaceMutationRefresh";
 import { cn } from "~/lib/utils";
+import type { fileDragProps } from "~/lib/fileDrag";
 import { isAbsolutePath } from "@t3tools/shared/path";
 
 import {
@@ -38,6 +39,7 @@ interface FileBreadcrumbsProps {
   readonly projectName: string;
   readonly relativePath: string;
   readonly isDirectory?: boolean;
+  readonly dragProps?: ReturnType<typeof fileDragProps>;
   readonly workspaceMutationId: string | null;
 }
 
@@ -345,7 +347,7 @@ export function FileBreadcrumbs(props: FileBreadcrumbsProps) {
         <ChevronRightIcon className="mx-1 size-3.5 shrink-0 text-muted-foreground/60" />
       ) : null}
       {crumb.kind === "file" && !props.isDirectory ? (
-        <span aria-current="page">
+        <span aria-current="page" {...props.dragProps}>
           <BreadcrumbLabel current label={crumb.label} pathLabel={crumb.path} />
         </span>
       ) : hostPath ? (

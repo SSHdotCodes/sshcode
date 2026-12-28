@@ -118,7 +118,22 @@ const CONNECTOR_NOT_READY_CHECKS_MAX = 60;
 const RELAY_CLIENT_FORCE_KILL_AFTER = Duration.seconds(5);
 const CONFINEMENT_CONNECT_WINDOW = Duration.seconds(30);
 // The connector binds its metrics server to a random loopback port and logs it.
-const RELAY_CLIENT_METRICS_LINE = /\bStarting metrics server on (127\.0\.0\.1:\d+)\/metrics\b/u;
+export const relayClientMetricsAddress = (line: string) =>
+  /\bStarting metrics server on (127\.0\.0\.1:\d+)\/metrics\b/u.exec(line)?.[1];
+
+/** Only cloudflared's loopback metrics address. A failed check says nothing about the tunnel. */
+export const makeRelayReadinessCheck = Effect.gen(function* () {
+  const httpClient = HttpClient.withScope(yield* HttpClient.HttpClient);
+  return (metricsAddress: string) =>
+    httpClient.get(`http://${metricsAddress}/ready`).pipe(
+      Effect.map((response) => response.status),
+      Effect.scoped,
+      Effect.withTracerEnabled(false),
+      Effect.timeoutOption(CONNECTOR_READINESS_REQUEST_TIMEOUT),
+      Effect.orElseSucceed(() => Option.none<number>()),
+    );
+});
+
 // A failed background install of the pinned relay client is retried no sooner
 // than this, so a crash-looping connector or an offline host does not redownload
 // on every reconcile.
@@ -201,7 +216,7 @@ const stopConnector = (connector: ActiveConnector | null) =>
 export const make = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const relayClient = yield* RelayClient.RelayClient;
-  const httpClient = HttpClient.withScope(yield* HttpClient.HttpClient);
+  const checkReadiness = yield* makeRelayReadinessCheck;
   const confinement = yield* makeManagedConfinementController(spawner);
   const activeRef = yield* Ref.make<ActiveConnector | null>(null);
   const desiredConfigRef = yield* Ref.make<RelayManagedEndpointRuntimeConfig | null>(null);
@@ -495,17 +510,11 @@ export const make = Effect.gen(function* () {
   // metrics address is not polled.
   const watchConnectorReadiness = (connector: ActiveConnector) =>
     Effect.gen(function* () {
-      const readyUrl = `http://${yield* Deferred.await(connector.metricsAddress)}/ready`;
+      const metricsAddress = yield* Deferred.await(connector.metricsAddress);
       let notReadyChecks = 0;
       while (true) {
         yield* Effect.sleep(CONNECTOR_READINESS_INTERVAL);
-        const status = yield* httpClient.get(readyUrl).pipe(
-          Effect.map((response) => response.status),
-          Effect.scoped,
-          Effect.withTracerEnabled(false),
-          Effect.timeoutOption(CONNECTOR_READINESS_REQUEST_TIMEOUT),
-          Effect.orElseSucceed(() => Option.none<number>()),
-        );
+        const status = yield* checkReadiness(metricsAddress);
         if (Option.isNone(status)) continue;
         if (status.value === 200) {
           notReadyChecks = 0;
@@ -584,7 +593,7 @@ export const make = Effect.gen(function* () {
             }
             return Effect.logWarning("Relay client reported a transport warning", attributes);
           case "debug": {
-            const metricsAddress = RELAY_CLIENT_METRICS_LINE.exec(line)?.[1];
+            const metricsAddress = relayClientMetricsAddress(line);
             return metricsAddress
               ? Deferred.succeed(connector.metricsAddress, metricsAddress).pipe(
                   Effect.andThen(Effect.logDebug("Relay client output", attributes)),

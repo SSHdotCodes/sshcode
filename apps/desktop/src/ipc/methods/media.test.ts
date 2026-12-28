@@ -3,10 +3,12 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import { afterEach, describe, expect, vi } from "vite-plus/test";
 import { it } from "@effect/vitest";
+import { useTempDirs } from "@t3tools/shared/testing/tempDirs";
 import * as Effect from "effect/Effect";
 import * as ElectronWindow from "../../electron/ElectronWindow.ts";
 
-vi.mock("electron", () => ({}));
+vi.mock("electron", () => ({ nativeImage: { createFromNamedImage: vi.fn() } }));
+import * as Electron from "electron";
 import { isTrustedMediaSender, mediaIpcMethods, startDesktopMediaDrag } from "./media.ts";
 import {
   DesktopMediaStore,
@@ -85,6 +87,44 @@ describe("desktop media ipc", () => {
         bytes: new Uint8Array(MAX_DESKTOP_MEDIA_BYTES + 1),
       }),
     ).toBe(false);
+  });
+  const temp = useTempDirs();
+  it("drags the original only with a file ticket accepted by this Mac for the requesting window", async () => {
+    const store = await DesktopMediaStore.create();
+    stores.push(store);
+    const file = NodePath.join(temp("drag-local-"), "report.txt");
+    await NodeFSP.writeFile(file, "original");
+    const info = await NodeFSP.stat(file, { bigint: true });
+    const ticket = (fields: Record<string, unknown> = {}) =>
+      Buffer.from(
+        JSON.stringify({
+          version: 1,
+          kind: "file-save",
+          fileName: "report.txt",
+          filePath: file,
+          device: String(info.dev),
+          inode: String(info.ino),
+          ...fields,
+        }),
+      ).toString("base64url") + ".signature";
+    const check = vi.fn(async () => true);
+    expect(await store.prepareOriginal(file, 7, check)).toBeNull();
+    expect(await store.prepareOriginal(ticket({ kind: "attachment" }), 7, check)).toBeNull();
+    expect(await store.prepareOriginal(ticket(), 7, async () => false)).toBeNull();
+    expect(await store.prepareOriginal(ticket({ inode: "0" }), 7, check)).toBeNull();
+    expect(await store.prepareOriginal(ticket({ fileName: "alias.txt" }), 7, check)).toBeNull();
+    const original = await store.prepareOriginal(ticket(), 7, check);
+    expect(original?.path).toBe(file);
+    const token = original?.token;
+    expect(token).toBeTruthy();
+    expect(check).toHaveBeenCalledWith("/api/assets/" + ticket() + "/download");
+    expect(store.get(token)).toBeNull();
+    expect(store.get(token, "drag", 8)).toBeNull();
+    expect(store.get(token, "drag", 7)).toBe(file);
+    expect(store.get(token, "drag", 7)).toBeNull();
+    await store.prepareOriginal(ticket(), 7, check);
+    await store.dispose();
+    expect(await NodeFSP.readFile(file, "utf8")).toBe("original");
   });
   it("keeps an iPhone photo's own extension", async () => {
     const store = await DesktopMediaStore.create();
@@ -191,6 +231,11 @@ describe("desktop media ipc", () => {
       );
       expect(startDesktopMediaDrag(dragEvent, window, token, store, makeIcon)).toBe(true);
       expect(startDrag).toHaveBeenCalledOnce();
+      // The Mac may have the app's ICNS but no separate PNG.
+      const empty = () => ({ isEmpty: () => true }) as Electron.NativeImage;
+      vi.mocked(Electron.nativeImage.createFromNamedImage).mockReturnValueOnce(makeIcon());
+      expect(startDesktopMediaDrag(dragEvent, window, token, store, empty)).toBe(true);
+      expect(startDrag).toHaveBeenCalledTimes(2);
       const document = {
         name: "notes.txt",
         bytes: new Uint8Array([0, 1, 2, 255]),

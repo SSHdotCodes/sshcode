@@ -10,6 +10,16 @@ vi.mock("@tanstack/react-router", () => ({
   useRouteContext: () => ({ signedIn: true }),
   useRouter: () => ({}),
 }));
+const { start, openMain } = vi.hoisted(() => ({ start: vi.fn(), openMain: vi.fn() }));
+vi.mock("../hooks/useHandleNewThread", () => ({ useNewThreadHandler: () => start }));
+vi.mock("../state/entities", async (original) => ({
+  ...(await original<typeof import("../state/entities")>()),
+  readThreadShell: () => ({ environmentId: "mac", projectId: "sandbox" }),
+}));
+vi.mock("./chatWindows", async (original) => ({
+  ...(await original<typeof import("./chatWindows")>()),
+  openInMainWindow: openMain,
+}));
 vi.mock("../components/ThreadRouteView", async () => {
   const { markUnusedComposerUndo } = await import("../keybindings");
   return {
@@ -91,4 +101,28 @@ it("undoes a settle with Ctrl+Z from the message box, as the main window does", 
 it("tells a screen reader what the chat says about itself", async () => {
   await act(async () => announce("Finished"));
   expect(container.querySelector("[aria-live=polite]")?.textContent).toBe("Finished");
+});
+
+it("starts a draft in this chat's project only for New chat in project, once per press", async () => {
+  const press = (shiftKey: boolean, repeat = false) =>
+    act(async () => {
+      document.body.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "n",
+          code: "KeyN",
+          ctrlKey: true,
+          shiftKey,
+          repeat,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+  await press(true);
+  await press(true, true);
+  expect(start.mock.calls).toEqual([[{ environmentId: "mac", projectId: "sandbox" }]]);
+  expect(openMain).not.toHaveBeenCalled();
+  await press(false);
+  await press(false, true);
+  expect(openMain.mock.calls).toEqual([["/"]]);
 });

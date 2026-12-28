@@ -736,6 +736,39 @@ it.effect(
       );
       assert.strictEqual(bounded.commentsTruncated, true);
       assert.strictEqual(reactionReads, 502);
+
+      const line = {
+        ...comment,
+        path: "file.ts",
+        position: 7,
+        original_position: 0,
+        commit_id: "head",
+        original_commit_id: "head",
+        resolver: null,
+      };
+      responses["repos/maria/project/pulls/2/reviews"] = [
+        { ...review, comments_count: 3 },
+        { ...review, id: 9, html_url: "" },
+      ];
+      responses["repos/maria/project/pulls/2/reviews/8/comments"] = [
+        { ...line, id: 1000, position: 5, extra_lines_count: 2, resolver: user },
+        { ...line, id: 1001, body: "reply" },
+        { ...line, id: 1002, position: 0, original_position: 7 },
+      ];
+      responses["repos/maria/project/pulls/2/reviews/9/comments"] = [{ ...line, id: 1003 }];
+      const conversations = yield* provider.getChangeRequestActivity(input);
+      assert.deepStrictEqual(
+        conversations.reviewThreads.map((thread) => [
+          thread.isResolved,
+          thread.side,
+          thread.comments.map((entry) => entry.id),
+        ]),
+        [
+          [true, "right", ["1000", "1001"]],
+          [false, "left", ["1002"]],
+          [false, "right", ["1003"]],
+        ],
+      );
     }).pipe(
       Effect.provide(
         Layer.mock(ForgejoCli.ForgejoCli)({

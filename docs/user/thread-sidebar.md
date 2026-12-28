@@ -245,8 +245,8 @@ complete transcript as one structured file.
 
 Both formats include earlier turns and tool output, which can contain private
 information. Attachments are listed by name. Their contents stay on the original
-computer. If the transcript exceeds 50 MiB, SSHCode reports the size limit and
-saves no file.
+computer. You can export chats larger than the 50 MiB limit for attaching a chat
+to a message.
 
 ## Inspect agent work
 

@@ -19,8 +19,7 @@ export function useThreadContextDrop(
   targetKey: string,
   onDrop: (refs: ReadonlyArray<ScopedThreadRef>, isActive: () => boolean) => void,
 ) {
-  // Not useEffectEvent: React 19.2 never refreshes it in memo() components, and the
-  // composer is one, so drops kept landing in the first thread it rendered.
+  // Drops use the current handler even when the listener was attached on an earlier render.
   const handleDrop = useStableCallback(onDrop);
   useEffect(() => {
     const target = targetRef.current;

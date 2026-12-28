@@ -2,6 +2,7 @@ import type { ServerConfig } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 
 import type { ConnectionCatalogEntry } from "./catalog.ts";
+import { isRelayOutageError } from "./errors.ts";
 import {
   type ConnectionEncryption,
   type ConnectionTarget,
@@ -11,6 +12,7 @@ import {
   type SupervisorConnectionState,
 } from "./model.ts";
 import { connectionRouteId, connectionRoutes, routeEntry, routeHttpBaseUrl } from "./routes.ts";
+import { RELAY_OUTAGE_DIRECT_HINT, RELAY_UNAVAILABLE_TITLE } from "../relay/errorPresentation.ts";
 
 export type EnvironmentConnectionPhase =
   | "available"
@@ -68,7 +70,7 @@ export const UNKNOWN_COMPUTER = {
  * device, and a stopped connection read the same on every surface.
  */
 export function connectionRecovery(
-  connection: Pick<EnvironmentConnectionPresentation, "phase" | "error">,
+  connection: Pick<EnvironmentConnectionPresentation, "phase" | "error" | "relayOutage">,
   environmentLabel: string,
 ): ConnectionRecovery | null {
   switch (connection.phase) {
@@ -76,6 +78,17 @@ export function connectionRecovery(
       return null;
     case "connecting":
     case "reconnecting":
+      if (connection.relayOutage === true) {
+        return {
+          kind: "reconnecting",
+          title: RELAY_UNAVAILABLE_TITLE,
+          action: "Try again",
+          detail:
+            connection.error === null
+              ? RELAY_OUTAGE_DIRECT_HINT
+              : `${RELAY_OUTAGE_DIRECT_HINT} ${connection.error}`,
+        };
+      }
       return connection.error === null
         ? {
             kind: "reconnecting",
@@ -135,6 +148,11 @@ export interface EnvironmentConnectionPresentation {
    * words, kept on show until the route connects or is removed.
    */
   readonly identityWarning?: string;
+  /**
+   * T3 Connect itself is not answering (504, 5xx, timeout, or unreachable) and no direct route
+   * answered. Lets recovery copy tell the user that home Wi-Fi and Tailscale still work.
+   */
+  readonly relayOutage?: true;
 }
 
 export interface EnvironmentPresentation {
@@ -173,6 +191,7 @@ export function presentConnectionState(
         phase: state.attempt <= 1 && state.lastFailure === null ? "connecting" : "reconnecting",
         error: state.lastFailure?.message ?? null,
         traceId: state.lastFailure?.traceId ?? null,
+        ...(isRelayOutageError(state.lastFailure) ? { relayOutage: true as const } : {}),
         ...plaintextOffer,
       };
     case "connected": {
@@ -190,6 +209,7 @@ export function presentConnectionState(
         phase: "reconnecting",
         error: state.lastFailure?.message ?? null,
         traceId: state.lastFailure?.traceId ?? null,
+        ...(isRelayOutageError(state.lastFailure) ? { relayOutage: true as const } : {}),
         ...plaintextOffer,
       };
     case "blocked":

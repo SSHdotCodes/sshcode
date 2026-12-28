@@ -39,7 +39,9 @@ import {
   useSubagentStart,
 } from "../state/subagentStart";
 import { environmentCatalog } from "../connection/catalog";
-import { useEnvironmentPresentation } from "../state/presentation";
+import { useConnectionIssue, useEnvironmentPresentation } from "../state/presentation";
+import { usePrivacyLabel, usePrivacyMode } from "../hooks/usePrivacyMode";
+import { isElectron } from "../env";
 import { useAtomCommand } from "../state/use-atom-command";
 import {
   buildThreadRouteParams,
@@ -124,6 +126,9 @@ export function ThreadRouteView({
   // A chat this client never loaded has nothing cached to show while its environment is away.
   const { isReady: environmentsReady, presentation: unloadedEnvironment } =
     useEnvironmentPresentation(missingThreadRef?.environmentId ?? null);
+  const issue = useConnectionIssue(missingThreadRef?.environmentId ?? null);
+  const privateLabel = usePrivacyLabel();
+  const hideConnectionDetails = usePrivacyMode();
   const retryEnvironment = useAtomCommand(environmentCatalog.retryNow);
   const setEnvironmentEnabled = useAtomCommand(environmentCatalog.setEnabled);
   const environmentThreadRefs = useEnvironmentThreadRefs(serverThreadRef?.environmentId ?? null);
@@ -288,9 +293,14 @@ export function ThreadRouteView({
     );
   } else if (renderState === "loading" && serverThreadShell === null && unloadedEnvironment) {
     const { environmentId, label } = unloadedEnvironment.entry.target;
+    const name = privateLabel("Computer", environmentId, label);
     view = (
       <EnvironmentRecoveryScreen
-        label={label}
+        label={name}
+        hideDetails={hideConnectionDetails}
+        issue={issue}
+        local={isElectron && unloadedEnvironment.entry.target._tag === "PrimaryConnectionTarget"}
+        onOpenConnections={() => void navigate({ to: "/settings/connections" })}
         connection={unloadedEnvironment.connection}
         onRetry={() =>
           unloadedEnvironment.entry.enabled

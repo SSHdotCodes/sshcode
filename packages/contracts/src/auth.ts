@@ -348,6 +348,18 @@ export const AuthAccessTokenResult = Schema.Struct({
 });
 export type AuthAccessTokenResult = typeof AuthAccessTokenResult.Type;
 
+export const AuthOwnerChallengeResult = Schema.Struct({
+  challenge: TrimmedNonEmptyString,
+});
+export type AuthOwnerChallengeResult = typeof AuthOwnerChallengeResult.Type;
+
+export const AuthOwnerTokenRequest = Schema.Struct({
+  challenge: TrimmedNonEmptyString,
+  client_device_type: Schema.optionalKey(AuthClientMetadataDeviceType),
+  client_os: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type AuthOwnerTokenRequest = typeof AuthOwnerTokenRequest.Type;
+
 export const AuthWebSocketTicketResult = Schema.Struct({
   ticket: TrimmedNonEmptyString,
   expiresAt: Schema.DateTimeUtc,

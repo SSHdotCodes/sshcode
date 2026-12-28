@@ -2,9 +2,8 @@ import { createContext, use } from "react";
 
 /**
  * True inside a view that stays mounted while it is off the screen (see KeptChatPane).
- * React hides such a view's own DOM but not what it portals to the document, so every
- * portaled layer takes this as its `hidden`: menus and panels leave with their view and are
- * as they were on the way back.
+ * React 19.3 hides portal contents too. We also mark the portal containers hidden and
+ * use this flag to stop work that depends on a visible anchor, such as measuring a menu.
  */
 export const KeptViewHiddenContext = createContext(false);
 

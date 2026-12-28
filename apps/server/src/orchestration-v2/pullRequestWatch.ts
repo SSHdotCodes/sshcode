@@ -34,6 +34,68 @@ export interface PullRequestWatchReport {
 const isFailedCheck = (check: PullRequestCheck) =>
   check.status === "failure" || check.status === "cancelled" || check.status === "action-required";
 
+const reviewImage = "https://agents-vade-review.vercel.sh/request-review-";
+const reviewButton =
+  "<picture>" +
+  `<source media="(prefers-color-scheme: dark)" srcset="${reviewImage}dark.svg">` +
+  `<source media="(prefers-color-scheme: light)" srcset="${reviewImage}light.svg">` +
+  `<img src="${reviewImage}light.svg" alt="Request Review"></picture></a>`;
+
+// Ignore only the standard table, including its optional review button.
+// An error can share a comment with a long list of skipped projects.
+function routineDeployment(comment: PullRequestComment): boolean {
+  if (
+    comment.kind !== "issue-comment" ||
+    comment.author?.isBot === false ||
+    !/^vercel(?:\[bot\])?$/i.test(comment.author?.login ?? "")
+  )
+    return false;
+  const [tag, intro, ...lines] = comment.body.split(/\r?\n/);
+  if (
+    !/^\[vc\]: #\S+$/.test(tag ?? "") ||
+    intro !==
+      "The latest updates on your projects. Learn more about [Vercel for GitHub](https://vercel.link/github-learn-more)."
+  )
+    return false;
+  let rows = 0;
+  for (const line of lines) {
+    if (
+      !line ||
+      line === "| Project | Deployment | Actions | Updated |" ||
+      line === "| :--- | :----- | :------ | :------ |" ||
+      /^<details><summary>\d+ Skipped Deployments?<\/summary>$/.test(line) ||
+      line === "</details>" ||
+      line.replace(
+        /^<a href="https:\/\/vercel\.com\/vercel-agent\/request-review\?[^\s"<>]+" rel="noreferrer">/,
+        "",
+      ) === reviewButton
+    )
+      continue;
+    if (!line.startsWith("| ") || !line.endsWith(" |")) return false;
+    const cells = line.slice(2, -2).split(" | ");
+    const [project, state, actions, time] = cells;
+    if (
+      cells.length !== 4 ||
+      !/^(?:<a href="https:\/\/vercel\.com\/[^"]+"><sup><img [^<>]+><\/sup><\/a> )?\[[\w.-]+\]\(https:\/\/vercel\.com\/[^\s()]+\)$/.test(
+        project!,
+      ) ||
+      !/^!\[(Ready|Building|Ignored|Skipped)\]\(https:\/\/[^\s()]+\) \[\1\]\(https:\/\/[^\s()]+\)$/.test(
+        state!,
+      ) ||
+      (actions &&
+        !actions
+          .split(", ")
+          .every((action) => /^\[(?:Preview|v0)\]\(https:\/\/[^\s()]+\)$/.test(action))) ||
+      !/^<relative-time datetime="[\dT:.Z-]+">[A-Z][a-z]{2} \d{1,2}, \d{4} \d{1,2}:\d{2}[ap]m UTC<\/relative-time>$/.test(
+        time!,
+      )
+    )
+      return false;
+    rows++;
+  }
+  return rows > 0;
+}
+
 /**
  * Compares a watched pull request with what its agent was last told. Each check is reported as
  * soon as it fails, so a check that never finishes (an advisory review bot) cannot hold the
@@ -91,7 +153,8 @@ export function evaluatePullRequestWatch(
       remark.author?.login.toLowerCase() !== own
     );
   });
-  if (fresh.length > 0) changes.push({ kind: "remarks", remarks: fresh });
+  const news = fresh.filter((comment) => !routineDeployment(comment));
+  if (news.length > 0) changes.push({ kind: "remarks", remarks: news });
   const latest = Math.max(through, ...fresh.map((remark) => Date.parse(activeAt(remark))));
   const atLatest = fresh.filter((remark) => Date.parse(activeAt(remark)) === latest);
   const remarksThrough = latest === through ? watch.remarksThrough : activeAt(atLatest[0]!);

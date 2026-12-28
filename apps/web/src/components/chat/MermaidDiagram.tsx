@@ -28,30 +28,117 @@ function loadMermaid(): Promise<Mermaid> {
   return mermaidModulePromise;
 }
 
-const REMOTE_CSS_URL = /url\(\s*(?!['"]?#)[^)]*\)/gi;
+const CSS_COMMENTS = /\/\*[\s\S]*?\*\//g;
+const CSS_HEX_ESCAPE = /\\([0-9a-fA-F]{1,6})[\t\r\n\f ]?/g;
+const CSS_CHAR_ESCAPE = /\\([\s\S])/g;
+const CSS_AT_IMPORT = /@import\b[^;{}]*(?:;|$)/gi;
+// Only values that stay inside the diagram: `var()` or a vendor word could still mean "fixed".
+const CSS_OUTSIDE_POSITION =
+  /(^|[^\w-])position\s*:(?!\s*(?:static|relative|absolute)\s*(?:!\s*important\s*)?(?:[;}]|$))[^;{}]*/gi;
+const CSS_FUNCTION_CALL =
+  /(^|[^a-z0-9_-])(url|image-set|-webkit-image-set|cross-fade|-webkit-cross-fade|src|expression)\s*\(/gi;
+const LOCAL_FRAGMENT_URL = /^(?:#[^'"()\s\\]+|'#[^'"()\s\\]+'|"#[^'"()\s\\]+")$/;
+
+function decodeCssEscapes(css: string): string {
+  return css
+    .replace(CSS_HEX_ESCAPE, (_match, hex: string) => {
+      const codePoint = Number.parseInt(hex, 16);
+      if (codePoint === 0 || codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) {
+        return "\ufffd";
+      }
+      return String.fromCodePoint(codePoint);
+    })
+    .replace(CSS_CHAR_ESCAPE, "$1")
+    .replaceAll("\\", "");
+}
+
+function stripRemoteCssFunctions(css: string): string {
+  let output = "";
+  let cursor = 0;
+  CSS_FUNCTION_CALL.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = CSS_FUNCTION_CALL.exec(css)) !== null) {
+    const prefix = match[1] ?? "";
+    const name = (match[2] ?? "").toLowerCase();
+    const callStart = match.index + prefix.length;
+    let index = CSS_FUNCTION_CALL.lastIndex;
+    let depth = 1;
+    let quote: string | null = null;
+    while (index < css.length && depth > 0) {
+      const ch = css[index];
+      if (quote) {
+        if (ch === quote) quote = null;
+      } else if (ch === "'" || ch === '"') {
+        quote = ch;
+      } else if (ch === "(") {
+        depth += 1;
+      } else if (ch === ")") {
+        depth -= 1;
+      }
+      index += 1;
+    }
+    const inner = css.slice(CSS_FUNCTION_CALL.lastIndex, depth === 0 ? index - 1 : index).trim();
+    output += css.slice(cursor, callStart);
+    if (name === "url" && depth === 0 && LOCAL_FRAGMENT_URL.test(inner)) {
+      output += css.slice(callStart, index);
+    } else {
+      output += "none";
+    }
+    cursor = index;
+    CSS_FUNCTION_CALL.lastIndex = index;
+  }
+  return output + css.slice(cursor);
+}
+
+/** Strips remote resource loads, escape tricks, `@import`, and fixed overlays from diagram CSS. */
+export function sanitizeMermaidCss(css: string): string {
+  let rules = decodeCssEscapes(css.replace(CSS_COMMENTS, ""));
+  // Taking one import out can join the words around it into another.
+  for (let before = ""; before !== rules;) {
+    before = rules;
+    rules = rules.replace(CSS_AT_IMPORT, "");
+  }
+  return stripRemoteCssFunctions(rules).replace(CSS_OUTSIDE_POSITION, "$1position: static");
+}
+
 let purifier: ReturnType<typeof DOMPurify> | null = null;
 
 // Diagrams can come from untrusted PR descriptions, so strip anything that can
 // navigate, run script, or fetch remote content on top of Mermaid's own strict
 // sanitization. CSS keeps only local url(#id) references; label text is untouched.
-function sanitizeMermaidSvg(svg: string): string {
+export function sanitizeMermaidSvg(svg: string): string {
   if (!purifier) {
     purifier = DOMPurify(window);
     purifier.addHook("uponSanitizeElement", (node, data) => {
       if (data.tagName === "style" && node.textContent) {
-        node.textContent = node.textContent.replace(REMOTE_CSS_URL, "none");
+        node.textContent = sanitizeMermaidCss(node.textContent);
       }
     });
     purifier.addHook("uponSanitizeAttribute", (_node, data) => {
-      if (data.attrName === "style")
-        data.attrValue = data.attrValue.replace(REMOTE_CSS_URL, "none");
+      if (data.attrName === "style") data.attrValue = sanitizeMermaidCss(data.attrValue);
     });
   }
   return purifier.sanitize(svg, {
     ADD_TAGS: ["foreignObject"],
     HTML_INTEGRATION_POINTS: { foreignobject: true },
     FORBID_ATTR: ["href", "xlink:href", "src", "srcset"],
-    FORBID_TAGS: ["a", "img", "image", "script"],
+    FORBID_TAGS: [
+      "a",
+      "img",
+      "image",
+      "script",
+      "iframe",
+      "object",
+      "embed",
+      "form",
+      "input",
+      "button",
+      "textarea",
+      "select",
+      "base",
+      "meta",
+      "link",
+    ],
     USE_PROFILES: { svg: true, svgFilters: true, html: true },
   });
 }
@@ -77,8 +164,8 @@ async function renderMermaid(
       startOnLoad: false,
       securityLevel: "strict",
       suppressErrorRendering: true,
-      // HTML labels and theme CSS are mounted while Mermaid lays the diagram
-      // out, before sanitizing, so diagram directives must not set them.
+      // HTML labels, font properties, and theme CSS are mounted while Mermaid lays
+      // the diagram out, before sanitizing, so diagram directives must not set them.
       secure: [
         "secure",
         "securityLevel",
@@ -88,6 +175,8 @@ async function renderMermaid(
         "maxEdges",
         "htmlLabels",
         "themeCSS",
+        "fontFamily",
+        "fontSize",
       ],
       htmlLabels: false,
       flowchart: { htmlLabels: false },

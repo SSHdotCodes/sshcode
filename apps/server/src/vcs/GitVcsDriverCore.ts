@@ -2756,7 +2756,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             catch: saveFailed,
           });
         }),
-      ({ copyPath }) => fileSystem.remove(copyPath, { force: true }).pipe(Effect.ignore),
+      // A killed update-index leaves a lock next to its private index, even on cancellation.
+      ({ copyPath }) =>
+        Effect.forEach(
+          [copyPath, `${copyPath}.lock`],
+          (file) => fileSystem.remove(file, { force: true }).pipe(Effect.ignore),
+          { concurrency: 2, discard: true },
+        ),
     ).pipe(Effect.ignore({ log: "Debug" }), Effect.andThen(removeOldCopies));
   };
 
@@ -3635,6 +3641,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
     const args = ["commit", "-m", subject];
     const trimmedBody = trimCommitBody(body);
+    // Git's strip mode treats even a supplied issue number as a comment.
+    if (
+      (/^#/m.test(subject) || /^#/m.test(trimmedBody)) &&
+      (yield* readConfigValue(cwd, "commit.cleanup")) === "strip" &&
+      ((yield* readConfigValue(cwd, "core.commentChar")) ?? "#") === "#"
+    ) {
+      args.push("--cleanup=whitespace");
+    }
     if (trimmedBody.length > 0) {
       args.push("-m", trimmedBody);
     }
@@ -4269,6 +4283,21 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     return { baseRef, mergeBase };
   });
 
+  // Show changes to the recorded commit even when the global diff setting
+  // hides them. A config override still honors each module's own ignore rule.
+  const reviewConfig = Effect.fnUntraced(function* (cwd: string) {
+    if (
+      !(yield* fileSystem
+        .exists(path.join(cwd, ".gitmodules"))
+        .pipe(Effect.orElseSucceed(() => false)))
+    )
+      return [];
+    const ignore = yield* readConfigValue(cwd, "diff.ignoreSubmodules").pipe(
+      Effect.orElseSucceed(() => null),
+    );
+    return ignore === "all" ? ["-c", "diff.ignoreSubmodules=dirty"] : [];
+  });
+
   // Totals for the thread panel's Changes row. Same base and untracked files as the Changes view.
   const readBranchChangeTotals = Effect.fn("readBranchChangeTotals")(function* (
     cwd: string,
@@ -4301,7 +4330,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         detail: untracked === null ? "Too many untracked files to count." : untracked.unavailable,
       });
     }
+    const config = yield* reviewConfig(cwd);
     if (
+      config.length === 0 &&
       options?.hasWorkingTreeChanges === false &&
       mergeBase === "HEAD" &&
       untracked.env === undefined
@@ -4318,7 +4349,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           executeGit(
             "GitVcsDriver.readBranchChangeTotals",
             cwd,
-            [...REVIEW_DIFF_ARGS, ...diffOptions, "-z", ref, "--", ...pathspecs],
+            [...config, ...REVIEW_DIFF_ARGS, ...diffOptions, "-z", ref, "--", ...pathspecs],
             {
               allowNonZeroExit: true,
               maxOutputBytes: reviewMetadataLimit(diffOptions),
@@ -4387,6 +4418,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         : yield* resolveReviewMergeBase(cwd, repository.currentBranch, input.baseRef);
 
     const diffArgs = [
+      ...(yield* reviewConfig(cwd)),
       ...REVIEW_DIFF_ARGS,
       ...(input.ignoreWhitespace ? ["--ignore-all-space"] : []),
     ];
@@ -4756,29 +4788,29 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const getReviewDiffFileContents = Effect.fn("getReviewDiffFileContents")(function* (
     input: ReviewDiffFileContentsInput,
   ) {
-    const repositoryRoot = yield* runGitStdout(
-      "GitVcsDriver.getReviewDiffFileContents.repositoryRoot",
-      input.cwd,
-      ["rev-parse", "--show-toplevel"],
-    ).pipe(Effect.map((value) => value.trim()));
-    if (repositoryRoot.length === 0) {
-      return yield* reviewDiffFileError(input, "Could not resolve the Git repository root.");
-    }
-    const oldRevision =
-      input.sourceKind === "working-tree"
-        ? (input.baseRef ?? "HEAD")
-        : (yield* resolveReviewMergeBase(input.cwd, null, input.baseRef ?? undefined)).mergeBase;
-    const [oldContents, newContents] = yield* Effect.all(
-      [
-        input.changeType === "new"
-          ? Effect.succeed("")
-          : readReviewFileAtRevision(input, oldRevision, input.oldPath),
-        input.changeType === "deleted"
-          ? Effect.succeed("")
-          : readWorkingTreeReviewFile(input, repositoryRoot),
-      ],
-      { concurrency: 2 },
-    );
+    const readPrevious = Effect.gen(function* () {
+      if (input.changeType === "new") return "";
+      const revision =
+        input.sourceKind === "working-tree"
+          ? (input.baseRef ?? "HEAD")
+          : (yield* resolveReviewMergeBase(input.cwd, null, input.baseRef ?? undefined)).mergeBase;
+      return yield* readReviewFileAtRevision(input, revision, input.oldPath);
+    });
+    const readCurrent = Effect.gen(function* () {
+      if (input.changeType === "deleted") return "";
+      const root = yield* runGitStdout(
+        "GitVcsDriver.getReviewDiffFileContents.repositoryRoot",
+        input.cwd,
+        ["rev-parse", "--show-toplevel"],
+      ).pipe(Effect.map((value) => value.replace(/\n$/, "")));
+      if (root.length === 0) {
+        return yield* reviewDiffFileError(input, "Could not resolve the Git repository root.");
+      }
+      return yield* readWorkingTreeReviewFile(input, root);
+    });
+    const [oldContents, newContents] = yield* Effect.all([readPrevious, readCurrent], {
+      concurrency: 2,
+    });
     return { oldContents, newContents };
   });
 

@@ -136,7 +136,25 @@ export function observeSelectionActions({
     if (isActionTarget(event.target)) cancel();
     else if (!pointerDown && getActionElement?.()) dismiss();
   };
-  const onScroll = () => {
+  const scrollMovesSelection = (scroller: Node) => {
+    if (scroller === element) return true;
+    const selection = document.getSelection();
+    // Canvas selections and selections inside shadow roots may have no local DOM range.
+    if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return true;
+    const range = selection.getRangeAt(0);
+    const common = range.commonAncestorContainer;
+    if (!element.contains(common) || scroller.contains(common)) return true;
+    if (!range.intersectsNode(scroller)) return false;
+
+    // A triple-click can end just inside the next block without selecting any of its text.
+    const overlap = range.cloneRange();
+    if (!scroller.contains(range.startContainer)) overlap.setStart(scroller, 0);
+    if (!scroller.contains(range.endContainer))
+      overlap.setEnd(scroller, scroller.childNodes.length);
+    return overlap.toString().length > 0;
+  };
+  const onScroll = (event: Event) => {
+    if (!scrollMovesSelection(event.target as Node)) return;
     cancelPending();
     // Autoscroll during a drag must not cancel that gesture's eventual release.
     if (!pointerDown) {

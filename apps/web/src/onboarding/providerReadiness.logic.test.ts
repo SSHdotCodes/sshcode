@@ -443,16 +443,9 @@ describe("resolveAgentSetupRows", () => {
       "darwin",
     );
     expect(rows?.map(({ provider, state, action }) => [provider.driver, state, action])).toEqual([
-      [
-        "codex",
-        "install",
-        {
-          kind: "install",
-          command: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
-          docsUrl: "https://developers.openai.com/codex/cli",
-        },
-      ],
-      ["claudeAgent", "signIn", { kind: "settings", label: "Sign in" }],
+      // The welcome steps have a terminal for these two; their settings have no button.
+      ["codex", "install", { kind: "welcome", label: "Install" }],
+      ["claudeAgent", "signIn", { kind: "welcome", label: "Sign in" }],
       [
         "cursor",
         "install",
@@ -465,6 +458,13 @@ describe("resolveAgentSetupRows", () => {
       // SSHCode installs Antigravity's runtime itself, from its settings.
       ["antigravity", "install", { kind: "settings", label: "Install" }],
       ["grok", "attention", { kind: "settings", label: "Set up" }],
+    ]);
+  });
+
+  it("leads to provider settings when Codex or Claude is there but broken", () => {
+    const broken = provider("codex", { status: "error" });
+    expect(resolveAgentSetupRows([broken], "linux")?.map((row) => row.action)).toEqual([
+      { kind: "settings", label: "Set up" },
     ]);
   });
 
@@ -497,12 +497,12 @@ describe("resolveAgentSetupRows", () => {
   });
 
   it("uses PowerShell installers on Windows and falls back to the docs where none is published", () => {
-    const rows = resolveAgentSetupRows([missing("claudeAgent"), missing("cursor")], "windows");
+    const rows = resolveAgentSetupRows([missing("grok"), missing("cursor")], "windows");
     expect(rows?.map((row) => row.action)).toEqual([
       {
         kind: "install",
-        command: "irm https://claude.ai/install.ps1 | iex",
-        docsUrl: "https://code.claude.com/docs/en/setup",
+        command: "irm https://x.ai/cli/install.ps1 | iex",
+        docsUrl: "https://docs.x.ai/build/overview",
       },
       { kind: "install", command: null, docsUrl: "https://cursor.com/cli" },
     ]);

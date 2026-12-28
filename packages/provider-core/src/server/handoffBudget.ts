@@ -178,8 +178,15 @@ export function handoffBudget(input: {
 /** A message that arrived over a link: replayed with its live attribution, never as the user's. */
 export const LINKED_CHAT_MESSAGE_KIND = "linked_chat_message";
 
+// A handoff never needs the patch itself. These are the fields used to
+// describe the change and attribute it to the right source.
+export type HandoffFile = Pick<
+  Extract<OrchestrationV2TurnItem, { type: "file_change" }>,
+  "type" | "fileName" | "linkedEdit" | "id" | "runId" | "threadId" | "status" | "providerThreadId"
+>;
+
 export function historicalMessage(
-  item: OrchestrationV2TurnItem,
+  item: OrchestrationV2TurnItem | HandoffFile,
 ): OrchestrationV2HistoricalMessage | null {
   let text: string;
   let kind: string = item.type;
@@ -235,6 +242,11 @@ export function historicalMessage(
   }
   return {
     role: item.type === "user_message" || item.type === "notification" ? "user" : "assistant",
+    ...((item.type === "notification" ||
+      (item.type === "user_message" &&
+        (item.createdBy !== "user" || item.scheduledTaskId !== undefined))) && {
+      automatedPrompt: true as const,
+    }),
     text,
     threadId: item.threadId,
     runId: item.runId,
@@ -258,7 +270,7 @@ function compactJson(value: unknown): string {
  * is not counted as native transcript (subagent results, searches, app tool calls).
  */
 export function handoffMessage(
-  item: OrchestrationV2TurnItem,
+  item: OrchestrationV2TurnItem | HandoffFile,
 ): OrchestrationV2HistoricalMessage | null {
   const historical = historicalMessage(item);
   if (historical !== null) return historical;
@@ -496,6 +508,8 @@ const RECENT_ITEMS = 8;
  */
 export function selectHistory(input: {
   readonly messages: ReadonlyArray<OrchestrationV2HistoricalMessage>;
+  /** Resolve a candidate's body only once its envelope can fit. */
+  readonly materialize?: ((index: number) => OrchestrationV2HistoricalMessage) | undefined;
   readonly coverage: string;
   readonly omittedItems?: number;
   readonly budget: number;
@@ -521,8 +535,36 @@ export function selectHistory(input: {
       Buffer.byteLength(JSON.stringify(historyResponseItems([message], "")[1])) + 1,
       Buffer.byteLength(JSON.stringify(renderHistoricalMessage(message))) + 4,
     );
+  // On disk the source and envelope are known before reading the body. Even
+  // the shortest command trail includes its command and exit labels.
+  const envelopeCosts = new Map<
+    string,
+    { sample: OrchestrationV2HistoricalMessage; cost: number }
+  >();
+  const minimumCost = (message: OrchestrationV2HistoricalMessage) => {
+    // Most adjacent commands have the same source. Keep one sample per kind.
+    const previous = envelopeCosts.get(message.kind);
+    const sample = previous?.sample;
+    if (
+      previous &&
+      sample &&
+      sample.runId === message.runId &&
+      sample.threadId === message.threadId &&
+      sample.role === message.role &&
+      sample.status === message.status &&
+      sample.runStatus === message.runStatus
+    )
+      return previous.cost;
+    const { shortened: _shortened, ...header } = message;
+    const cost = standalone({
+      ...header,
+      text: message.kind === "command_execution" ? "Command: \nExit code: " : "",
+    });
+    envelopeCosts.set(message.kind, { sample: message, cost });
+    return cost;
+  };
   const formOf = (index: number, detail: Detail): Form => {
-    const original = messages[index]!;
+    const original = input.materialize?.(index) ?? messages[index]!;
     const text = shortenedText(original, detail);
     const message: OrchestrationV2HistoricalMessage =
       text.length >= original.text.length
@@ -558,6 +600,13 @@ export function selectHistory(input: {
     )
       return false;
     if (detail === 0 && message.text.length > remaining + (current?.cost ?? 0)) return false;
+    if (
+      input.materialize &&
+      !current &&
+      remaining - successorCost < 512 &&
+      minimumCost(message) > remaining - successorCost
+    )
+      return false;
     const next = formOf(index, detail);
     const delta = next.cost - (current?.cost ?? 0) + successorCost;
     if (delta > remaining) return false;
@@ -575,13 +624,21 @@ export function selectHistory(input: {
   const capped = (index: number) => put(index, 1) || put(index, 2);
 
   const latestAnswer = messages.findLastIndex((message) => message.kind === "assistant_message");
-  const priorities = [
-    messages.findLastIndex((message) => message.role === "user"),
+  const typed = (message: OrchestrationV2HistoricalMessage) =>
+    message.role === "user" && !message.automatedPrompt;
+  const latestTyped = messages.findLastIndex(typed);
+  const latestPrompt = messages.findLastIndex((message) => message.role === "user");
+  const firstTyped = messages.findIndex(typed);
+  const priorities = new Set([
+    latestTyped,
+    // A later automated prompt can carry a brief, but must not displace the user's instructions.
+    ...(latestPrompt !== latestTyped ? [firstTyped, latestPrompt] : []),
     latestAnswer === -1
       ? messages.findLastIndex((message) => message.role === "assistant")
       : latestAnswer,
+    firstTyped,
     messages.findIndex((message) => message.role === "user"),
-  ];
+  ]);
   // Survival before detail: a capped copy of one priority must not starve the others
   // of even their trails, so reserve every trail first, then restore detail in order.
   for (const index of priorities) put(index, 2);
@@ -677,7 +734,9 @@ export function handoffCoverage(input: {
 const MAX_STORED_CHANGED_FILES = 200;
 
 /** Files the items changed, newest first, each once. */
-export function handoffChangedFiles(items: ReadonlyArray<OrchestrationV2TurnItem>): string[] {
+export function handoffChangedFiles(
+  items: ReadonlyArray<OrchestrationV2TurnItem | HandoffFile>,
+): string[] {
   const files = new Set<string>();
   for (let index = items.length - 1; index >= 0; index--) {
     const item = items[index]!;

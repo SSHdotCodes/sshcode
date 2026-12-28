@@ -63,6 +63,44 @@ describe("PendingDraftWork", () => {
     pending.begin("double-end");
     // A stray extra `end` must not leave the counter below zero, or this begin would read false.
     expect(pending.has("double-end")).toBe(true);
+    pending.end("double-end");
+  });
+
+  it("lets synchronous draft commits finish after end before notifying idle waiters", async () => {
+    const key = "commit-after-end";
+    const observed: Array<boolean> = [];
+    let imageAdded = false;
+
+    pendingDraftWork.begin(key);
+    pendingDraftWork.whenIdle(key, () => {
+      observed.push(imageAdded);
+    });
+    // Mirrors preparingComposerImages: placeholder onFinish releases pendingDraftWork
+    // right before addComposerImage writes the prepared image to the draft store.
+    pendingDraftWork.end(key);
+    imageAdded = true;
+
+    expect(observed).toEqual([]);
+    await Promise.resolve();
+    expect(observed).toEqual([true]);
+  });
+
+  it("keeps waiting if another transfer starts before the idle microtask runs", async () => {
+    const key = "chained-transfer";
+    let ran = 0;
+
+    pendingDraftWork.begin(key);
+    pendingDraftWork.whenIdle(key, () => {
+      ran += 1;
+    });
+    pendingDraftWork.end(key);
+    pendingDraftWork.begin(key);
+    await Promise.resolve();
+    expect(ran).toBe(0);
+
+    pendingDraftWork.end(key);
+    await Promise.resolve();
+    expect(ran).toBe(1);
   });
 });
 
@@ -96,5 +134,18 @@ describe("pending draft work", () => {
       }),
     ).rejects.toThrow("failed");
     expect(pendingDraftWork.has("failed")).toBe(false);
+  });
+  it("cancelling a wait that is over leaves the next one alone", async () => {
+    const ran: string[] = [];
+    pendingDraftWork.begin("again");
+    const cancelFirst = pendingDraftWork.whenIdle("again", () => ran.push("first"));
+    pendingDraftWork.end("again");
+    await Promise.resolve();
+    pendingDraftWork.begin("again");
+    pendingDraftWork.whenIdle("again", () => ran.push("second"));
+    cancelFirst?.();
+    pendingDraftWork.end("again");
+    await Promise.resolve();
+    expect(ran).toEqual(["first", "second"]);
   });
 });

@@ -16,6 +16,7 @@ import { expect, it } from "vite-plus/test";
  * list is wrong), so a skip goes unseen until this fails.
  */
 const MUST_COMPILE: ReadonlyArray<readonly [file: string, functions: ReadonlyArray<string>]> = [
+  ["panelAnimations.ts", ["usePanelPresence"]],
   ["components/AppSidebarLayout.tsx", ["AppSidebarLayout"]],
   ["routes/__root.tsx", ["RootRouteView"]],
   ["components/ComposerPromptEditorTiptap.tsx", ["ComposerPromptEditorTiptapInner"]],
@@ -23,6 +24,7 @@ const MUST_COMPILE: ReadonlyArray<readonly [file: string, functions: ReadonlyArr
   ["components/chat/ProviderModelPicker.tsx", ["ProviderModelPicker"]],
   ["components/chat/ModelPickerContent.tsx", ["ModelPickerContent"]],
   ["components/chat/ChatHeader.tsx", ["ChatHeader"]],
+  ["components/chat/LongCodeBlock.tsx", ["LongCodeBlock"]],
   [
     "components/chat/ChatComposer.tsx",
     [
@@ -43,6 +45,7 @@ const MUST_COMPILE: ReadonlyArray<readonly [file: string, functions: ReadonlyArr
       "MarkdownTable",
       "MarkdownCodeBlock",
       "UncachedShikiCodeBlock",
+      "SettledCodeBlock",
       "MarkdownFileLink",
     ],
   ],
@@ -72,6 +75,7 @@ const MUST_COMPILE: ReadonlyArray<readonly [file: string, functions: ReadonlyArr
   ["components/sidebar/SidebarBotsGroup.tsx", ["SidebarBotsGroup", "SidebarBotRow"]],
   ["components/bots/BotAvatar.tsx", ["BotAvatar"]],
   ["components/bots/BotChat.tsx", ["BotChatHeader", "BotInfoPanel"]],
+  ["components/chat/useChatTranscript.ts", ["useChatTranscript", "useChatHasMedia"]],
   ["components/chat/useBranchMismatchBanner.ts", ["useBranchMismatchBanner"]],
   ["components/chat/useLocalDispatchState.ts", ["useLocalDispatchState"]],
   // ChatView itself (~13k lines in one function) OOMs Babel's 4 GB V8 heap if its BuildHIR
@@ -79,6 +83,7 @@ const MUST_COMPILE: ReadonlyArray<readonly [file: string, functions: ReadonlyArr
   [
     "components/ChatView.tsx",
     [
+      "LiveMessagesTimeline",
       "useThreadMonitors",
       "useDraftHeroLayoutTransition",
       "PersistentThreadTerminalDrawer",

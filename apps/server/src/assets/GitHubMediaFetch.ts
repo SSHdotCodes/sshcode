@@ -34,6 +34,27 @@ const isCredentialedHost = (url: string) => {
   }
 };
 
+/**
+ * Hosts GitHub redirects media assets to: its own hosts, GitHub CDN, and the S3 / Azure Blob
+ * object stores holding presigned uploads. Refuses loopback, private, credentialed, non-443,
+ * and off-storage targets.
+ */
+const ALLOWED_REDIRECT_HOST_PATTERNS = [
+  /^(?:[a-z0-9-]+\.)*github\.com$/,
+  /^(?:[a-z0-9-]+\.)+githubusercontent\.com$/,
+  /^(?:[a-z0-9-]+\.)+githubassets\.com$/,
+  /^(?:[a-z0-9-]+\.)?s3(?:\.[a-z0-9-]+)?\.amazonaws\.com$/,
+  /^[a-z0-9-]+\.blob\.core\.windows\.net$/,
+] as const;
+
+const isAllowedRedirectTarget = (next: URL): boolean => {
+  if (next.protocol !== "https:") return false;
+  if (next.username !== "" || next.password !== "") return false;
+  if (next.port !== "" && next.port !== "443") return false;
+  const host = next.hostname.toLowerCase();
+  return ALLOWED_REDIRECT_HOST_PATTERNS.some((pattern) => pattern.test(host));
+};
+
 /** GitHub answers an asset request with a 302 to a signed object URL that needs no credential. */
 const MAX_REDIRECTS = 3;
 /** Following the redirect here, rather than in `fetch`, is what keeps the token on GitHub. */
@@ -56,9 +77,9 @@ const FORWARDED_RESPONSE_HEADERS = [
 ] as const;
 /** A pull request embeds pictures and recordings. Anything else is not served from our origin. */
 const MEDIA_CONTENT_TYPE_PATTERN = /^(?:image|video|audio)\/[\w!#$&^.+-]+$/i;
-const SVG_CONTENT_TYPE = "image/svg+xml";
-// An SVG is a document: same policy the asset route gives a workspace SVG, so one embedded in a
-// body cannot run script against this origin.
+const XML_DOCUMENT_MIME_TYPE_PATTERN = /(?:\/xml(?:$|-)|\+xml$)/i;
+// Any XML/SVG media type renders as a document: same policy the asset route gives workspace XML/SVG,
+// so one embedded in a body cannot run script against this origin.
 const SVG_CONTENT_SECURITY_POLICY = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 
 /**
@@ -106,7 +127,7 @@ const fetchFollowingRedirects = Effect.fn("GitHubMediaFetch.fetchFollowingRedire
     // A chain this long is not GitHub answering with bytes, and its body is not the media.
     if (!location || hop >= MAX_REDIRECTS) return null;
     const next = URL.parse(location, target);
-    if (next?.protocol !== "https:") return null;
+    if (!next || !isAllowedRedirectTarget(next)) return null;
     target = next.toString();
   }
 });
@@ -173,7 +194,7 @@ export const githubMediaResponse = Effect.fn("GitHubMediaFetch.githubMediaRespon
     if (value !== undefined) headers[name] = value;
   }
   headers["content-type"] = contentType;
-  if (contentType === SVG_CONTENT_TYPE) {
+  if (XML_DOCUMENT_MIME_TYPE_PATTERN.test(contentType)) {
     headers["content-security-policy"] = SVG_CONTENT_SECURITY_POLICY;
   }
   return HttpServerResponse.stream(

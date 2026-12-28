@@ -105,6 +105,25 @@ describe("DesktopUpdates", () => {
     }),
   );
 
+  it.effect("never offers a .deb update to a repackaged copy outside dpkg", () =>
+    Effect.gen(function* () {
+      for (const dpkgSearchFinds of [false, true]) {
+        const harness = makeHarness({
+          platform: "linux",
+          packageType: "deb",
+          debFiles: "/opt/Another/t3code\n",
+          dpkgSearchFinds,
+        });
+        const state = yield* Effect.gen(function* () {
+          const updates = yield* DesktopUpdates.DesktopUpdates;
+          yield* updates.configure;
+          return yield* updates.getState;
+        }).pipe(Effect.provide(harness.layer), Effect.scoped);
+        assert.equal(state.status, dpkgSearchFinds ? "idle" : "disabled");
+      }
+    }),
+  );
+
   it.effect("subscribe delivers the latest state plus subsequent changes", () => {
     const harness = makeHarness();
 
@@ -525,6 +544,32 @@ describe("DesktopUpdates", () => {
     );
   });
 
+  it.effect("allows another check after an unreadable download result", () => {
+    const harness = makeHarness();
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        harness.emit("update-available", { version: "1.2.4" });
+        yield* flushCallbacks;
+        assert.isTrue((yield* updates.download).accepted);
+        harness.emit("update-downloaded", {});
+        yield* flushCallbacks;
+
+        const state = yield* updates.getState;
+        assert.equal(state.errorContext, "download");
+        assert.isTrue(state.canRetry);
+        assert.isTrue((yield* updates.check("manual")).checked);
+
+        harness.emit("update-downloaded", { version: "1.2.4" });
+        yield* flushCallbacks;
+        harness.emit("update-downloaded", {});
+        yield* flushCallbacks;
+        assert.equal((yield* updates.getState).status, "downloaded");
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
   it.effect("recovers download state after an unexpected setup failure", () => {
     let disableDifferentialCalls = 0;
     const harness = makeHarness({
@@ -838,6 +883,30 @@ describe("DesktopUpdates", () => {
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
 
+  it.effect("explains install failures without showing private paths", () => {
+    const harness = makeHarness({
+      quitAndInstall: Effect.fail(
+        new ElectronUpdater.ElectronUpdaterQuitAndInstallError({
+          channel: "latest",
+          isSilent: true,
+          isForceRunAfter: true,
+          cause: Object.assign(new Error("write /private/staged"), { code: "ENOSPC" }),
+        }),
+      ),
+    });
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        harness.emit("update-downloaded", { version: "1.2.4" });
+        yield* flushCallbacks;
+        const result = yield* updates.install;
+        assert.include(result.state.message ?? "", "disk space");
+        assert.notInclude(result.state.message ?? "", "/private");
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
   it.effect("holds the install reservation until failed-install recovery finishes", () => {
     const recoveryStarted = Deferred.makeUnsafe<void>();
     const releaseRecovery = Deferred.makeUnsafe<void>();
@@ -897,12 +966,16 @@ describe("DesktopUpdates", () => {
 
         yield* updates.install;
         assert.deepEqual(harness.installSteps, ["quitAndInstall"]);
-        harness.emit("error", new Error("native installer refused"));
+        harness.emit(
+          "error",
+          Object.assign(new Error("native installer refused"), { code: "EROFS" }),
+        );
         yield* flushCallbacks;
 
         assert.isFalse(yield* Ref.get(desktopState.quitting));
         assert.deepEqual(harness.installSteps, ["quitAndInstall", "startBackend"]);
         assert.equal((yield* updates.getState).errorContext, "install");
+        assert.include((yield* updates.getState).message ?? "", "read-only");
       }),
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });

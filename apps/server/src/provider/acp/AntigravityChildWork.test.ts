@@ -142,6 +142,48 @@ describe("readAntigravityPromptBackgroundActivity", () => {
 });
 
 describe("readAntigravityPendingReply", () => {
+  it.effect(
+    "keeps wakes and tool results pending through compaction until the planner answers",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dataDirectory = yield* fileSystem.makeTempDirectoryScoped();
+        const sessionId = "parent";
+        const log = path.join(
+          dataDirectory,
+          "brain",
+          sessionId,
+          ".system_generated",
+          "logs",
+          "transcript.jsonl",
+        );
+        const pending = readAntigravityPendingReply({ dataDirectory, sessionId, fileSystem, path });
+        const checkpoint = JSON.stringify({ step_index: 3, type: "CHECKPOINT" });
+        for (const [type, status, expected] of [
+          ["RUN_COMMAND", "DONE", true],
+          ["RUN_COMMAND", "ERROR", true],
+          ["RUN_COMMAND", "RUNNING", true],
+          ["SYSTEM_MESSAGE", "DONE", true],
+          ["PLANNER_RESPONSE", "DONE", false],
+          ["USER_INPUT", "DONE", false],
+        ] as const) {
+          yield* writeJson(log, { step_index: 2, type, status });
+          assert.equal(yield* pending, type === "SYSTEM_MESSAGE");
+          yield* fileSystem.writeFileString(log, "\r\n" + checkpoint + "\n" + checkpoint + "\n", {
+            flag: "a",
+          });
+          assert.equal(yield* pending, expected, type);
+          yield* fileSystem.writeFileString(
+            log,
+            JSON.stringify({ step_index: 4, type: "PLANNER_RESPONSE" }),
+            { flag: "a" },
+          );
+          assert.isFalse(yield* pending);
+        }
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("distinguishes unread and dequeued wakes from old receipts and quiet notices", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -494,6 +536,52 @@ describe("readAntigravityChildrenAtWork", () => {
           ["call-a"],
         );
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("uses the switched swarm model before the next planner response", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dataDirectory = yield* fileSystem.makeTempDirectoryScoped();
+      const sessionId = "parent";
+      const record = (id: string, kind: string, name: string) =>
+        path.join(dataDirectory, "brain", id, ".system_generated", kind, name);
+      const member = { conversation_id: "one", wake_mode: "working", applied_model: " newer " };
+      const roster = record(sessionId, "swarm", "members.json");
+      yield* writeJson(roster, { members: { first: member } });
+      yield* writeJson(
+        record("one", "messages", "launch.json"),
+        launchEnvelope(sessionId, "batch"),
+      );
+      yield* writeJson(record("one", "logs", "transcript.jsonl"), {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        model: "older",
+        content: "Working",
+      });
+      const input = { fileSystem, path, dataDirectory, sessionId };
+      const transcript = readAntigravitySubagentTranscript({
+        ...input,
+        nativeTaskId: "batch",
+        childSessionId: null,
+        launchCache: new Map(),
+      });
+      const active = readAntigravityChildrenAtWork({ ...input, nativeTaskIds: ["batch"] });
+      assert.equal((yield* transcript).model, "newer");
+      assert.equal((yield* active)[0]?.model, "newer");
+      yield* writeJson(roster, {
+        members: {
+          first: member,
+          second: { ...member, conversation_id: "two", applied_model: "another" },
+        },
+      });
+      yield* writeJson(
+        record("two", "messages", "launch.json"),
+        launchEnvelope(sessionId, "batch"),
+      );
+      assert.isNull((yield* transcript).model);
+      assert.isNull((yield* active)[0]?.model);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect("names the latest planner model only when a launch's children agree", () =>

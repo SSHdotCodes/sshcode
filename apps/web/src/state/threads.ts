@@ -45,17 +45,18 @@ export const threadFamilies = createThreadFamilyAtoms(
 );
 export const threadMediaPageCommand =
   ThreadMediaHistory.createThreadMediaCommand(connectionAtomRuntime);
-export const threadEnvironment = createThreadEnvironmentAtoms(
-  connectionAtomRuntime,
-  threadFamilies.snapshotAtom,
-  (message) => toastManager.add(stackedThreadToast({ type: "error", title: message })),
-);
 // Publish bursts of chat updates together so React can paint between socket batches.
 const environmentThreads = createEnvironmentThreadStateAtoms(connectionAtomRuntime, {
   eventBatchMs: 16,
 });
 export const environmentThreadDetails = createEnvironmentThreadDetailAtoms(
   environmentThreads.stateAtom,
+);
+export const threadEnvironment = createThreadEnvironmentAtoms(
+  connectionAtomRuntime,
+  threadFamilies.snapshotAtom,
+  (message) => toastManager.add(stackedThreadToast({ type: "error", title: message })),
+  environmentThreadDetails.stateAtom,
 );
 /** Bot home chats show only in the Bots area, so every chat list leaves them out. */
 export const botThreadIdsAtom = createBotThreadIdsAtom(serverEnvironment.settingsValueAtom);

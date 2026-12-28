@@ -2,6 +2,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import { Command, GlobalFlag } from "effect/cli";
 import * as CliError from "effect/cli/CliError";
@@ -34,6 +35,8 @@ const runServerCommand = (
       Effect.provideService(ServerConfig.ServerConfig, config),
     );
   }).pipe(
+    // Keep startup and server logs on the stream the launcher already reads.
+    Effect.provideService(References.LogToStderr, false),
     Effect.mapError((cause) => {
       if (isDiskFullError(cause)) {
         return new CliError.UserError({

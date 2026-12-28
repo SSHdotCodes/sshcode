@@ -416,7 +416,7 @@ function OverviewPage() {
       ) : primaryPending ? null : environmentId === null ? (
         <div className="flex flex-1 items-center justify-center p-6 text-center">
           <p className="text-sm text-muted-foreground">
-            Connect to your Mac to see what your chats are doing.
+            Connect to a computer to see what your chats are doing.
           </p>
         </div>
       ) : (

@@ -266,3 +266,17 @@ describe("a rule at the end of the draft", () => {
     expect(storedDraft(editor)).toBe("a\n---\nb");
   });
 });
+
+it.each([
+  ["- [x] done", "- [ ] \n- [x] all done"],
+  ["- parent\n  * [X] done\n    - child", "- parent\n  * [ ] \n  * [X] all done\n    - child"],
+])(
+  "keeps the tick and children with the task when splitting before its text in %j",
+  (value, expected) => {
+    const editor = makeEditor(value);
+    placeCaret(editor, "done");
+    expect(splitOrLiftListItem(editor)).toBe(true);
+    editor.view.dispatch(editor.state.tr.insertText("all "));
+    expect(storedDraft(editor)).toBe(expected);
+  },
+);

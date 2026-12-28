@@ -729,6 +729,50 @@ describe("UsageService", () => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("a cached read arriving during the first disk read waits only for disk prices", () =>
+    Effect.gen(function* () {
+      const { settings, home } = yield* setup;
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const reading = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const downloading = yield* Deferred.make<void>();
+        const service = yield* UsageService.make.pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            readFileString: (path, encoding) =>
+              path.endsWith("usage-model-rates.json")
+                ? Deferred.succeed(reading, undefined).pipe(
+                    Effect.andThen(Deferred.await(release)),
+                    Effect.as("{}"),
+                  )
+                : fs.readFileString(path, encoding),
+          }),
+          Effect.provideService(
+            HttpClient.HttpClient,
+            HttpClient.make(() =>
+              Effect.andThen(Deferred.succeed(downloading, undefined), Effect.never),
+            ),
+          ),
+        );
+        const refresh = yield* service.refreshRates.pipe(Effect.forkChild);
+        yield* Deferred.await(reading);
+        const cached = yield* service
+          .readContributors({
+            instanceIds: [ProviderInstanceId.make("claudeAgent")],
+            since: null,
+          })
+          .pipe(Effect.timed, Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.succeed(release, undefined);
+        yield* Deferred.await(downloading);
+        yield* TestClock.adjust("10 seconds");
+        const [elapsed] = yield* Fiber.join(cached);
+        assert.equal(Duration.toMillis(elapsed), 0);
+        assert.equal((yield* Fiber.join(refresh)).status, "unavailable");
+      }).pipe(Effect.provide(layerService({ prefix: "usage-read-prices", home, settings })));
+    }).pipe(Effect.scoped),
+  );
+
   it.live.each([{ saved: true }, { saved: false }])(
     "a reading from memory does not wait for prices that hang (saved prices: $saved)",
     ({ saved }) =>

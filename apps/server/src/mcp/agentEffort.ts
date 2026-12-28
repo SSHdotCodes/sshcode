@@ -4,10 +4,14 @@ import {
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
 } from "@t3tools/contracts";
-import { isReasoningOptionId, isReasoningSelectDescriptor } from "@t3tools/shared/model";
+import {
+  isReasoningOptionId,
+  isReasoningSelectDescriptor,
+  RANKED_REASONING_EFFORTS,
+} from "@t3tools/shared/model";
 
 export const AGENT_EFFORT_GUIDANCE =
-  "Effort defaults to the level the user uses on that model. Keep it unless you have a very specific reason.";
+  'Effort defaults to the level the user uses on that model. Keep it unless the user names one ("Astra Persistent": options {reasoningEffort:"persistent"}) or you have a very specific reason.';
 
 /** Antigravity 1.3 IDs append the thinking level (`gemini-3.8-flash-high`); the agent still accepts them. */
 export function antigravitySuffixedModel(provider: ServerProvider, model: string) {
@@ -25,6 +29,39 @@ export function antigravitySuffixedModel(provider: ServerProvider, model: string
   if (thinking?.type === "select" && thinking.options.some((choice) => choice.id === value)) {
     return { model: family, thinking: { id: thinking.id, value } };
   }
+}
+
+const NEGATION = /\b(?:not|no|never|without|avoid|instead|rather)\b|n['’]t\b/u;
+
+/**
+ * A mode outside the usual levels, such as Codex's Persistent, never runs unless it is picked. An
+ * agent that writes "Astra Persistent" in its title or reason but sets no option means that mode.
+ */
+export function namedReasoningMode(
+  model: string,
+  descriptors: ReadonlyArray<ProviderOptionDescriptor> | undefined,
+  words: ReadonlyArray<string | undefined>,
+): ProviderOptionSelection | undefined {
+  const reasoning = descriptors?.find(isReasoningSelectDescriptor);
+  // "gpt-6.3-astra" is Astra and "claude-opus-5-6" is Opus.
+  const family = model.match(/[a-z]{3,}/giu)?.at(-1);
+  if (reasoning === undefined || family === undefined) return;
+  const text = words.join("\n").toLowerCase();
+  const mode = reasoning.options.find(({ id }) => {
+    if (!/^[a-z]{4,}$/u.test(id) || id === "default" || RANKED_REASONING_EFFORTS.has(id))
+      return false;
+    const name = `\\b${family.toLowerCase()}(?:[ -][\\d.]+)?[ (:,-]{1,2}${id}\\b`;
+    return [...text.matchAll(new RegExp(name, "gu"))].some(({ 0: found, index }) => {
+      // "Astra, not Astra Persistent" and "Astra Persistent isn't needed" ask for the usual level.
+      const before = text
+        .slice(0, index)
+        .split(/[.,:;!?]\s|\n/u)
+        .at(-1)!;
+      const after = text.slice(index + found.length).split(/[.,:;!?)](?:\s|$)|\n/u)[0]!;
+      return !NEGATION.test(before) && !NEGATION.test(after);
+    });
+  });
+  return mode && { id: reasoning.id, value: mode.id };
 }
 
 /** Leave an omitted effort open until turn start on the destination computer.

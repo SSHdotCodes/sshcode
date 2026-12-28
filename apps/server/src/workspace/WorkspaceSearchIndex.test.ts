@@ -609,6 +609,56 @@ it.effect("keeps returned search diagnostics out of the cause chain", () =>
   ),
 );
 
+it.effect("maps Unicode highlights even when byte ranges overlap or split a character", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const lineContent = "é🟢aa中";
+      const finder = {
+        destroy: vi.fn(),
+        waitForIndexReady: async () => ({ ok: true, value: true }),
+        grep: () => ({
+          ok: true,
+          value: {
+            items: [
+              {
+                relativePath: "words.txt",
+                lineContent,
+                lineNumber: 1,
+                matchRanges: [
+                  [-1, 2],
+                  [2, 4],
+                  [2, 6],
+                  [6, 8],
+                  [0, 11],
+                  [8, 99],
+                ],
+              },
+            ],
+            nextCursor: null,
+          },
+        }),
+      } as unknown as FileFinder;
+      vi.spyOn(FileFinder, "create").mockReturnValueOnce({ ok: true, value: finder });
+      const index = yield* WorkspaceSearchIndex.make("/workspace/project", "content");
+      const result = yield* index.searchContents({
+        query: ".",
+        limit: 10,
+        caseSensitive: true,
+        wholeWord: false,
+        useRegex: true,
+      });
+      expect(result.matches[0]?.matchRanges).toEqual([
+        { start: 0, end: 1 },
+        { start: 1, end: 2 },
+        { start: 1, end: 3 },
+        { start: 3, end: 5 },
+        { start: 0, end: 6 },
+        { start: 5, end: 6 },
+      ]);
+    }),
+  ),
+);
+
 it.effect("continues whole-word searches after a filtered grep page", () =>
   Effect.scoped(
     Effect.gen(function* () {

@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - FileSystem cannot create a FIFO.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
 
 import { vi } from "vite-plus/test";
 import * as Fiber from "effect/Fiber";
@@ -12,6 +13,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
+import { createPendingAttachmentId } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
@@ -33,13 +35,21 @@ const layerTest = Layer.empty.pipe(
   Layer.provideMerge(WorkspaceEntries.layer.pipe(Layer.provide(WorkspacePaths.layer))),
   Layer.provideMerge(WorkspacePaths.layer),
   Layer.provideMerge(VcsDriverRegistry.layer.pipe(Layer.provide(VcsProcess.layer))),
-  Layer.provide(
+  Layer.provideMerge(
     ServerConfig.ServerConfig.layerTest(process.cwd(), {
       prefix: "t3-workspace-files-test-",
     }),
   ),
   Layer.provideMerge(NodeServices.layer),
 );
+
+/** A finished upload, as a drop leaves it before it is saved in the project. */
+const makeUpload = Effect.fn("makeUpload")(function* (contents: string) {
+  const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+  const attachmentId = createPendingAttachmentId(".bin");
+  yield* writeTextFile(attachmentsDir, `${attachmentId}.bin`, contents);
+  return { attachmentId, sizeBytes: Buffer.byteLength(contents) };
+});
 
 const makeTempDir = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -426,6 +436,207 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
       }),
     );
   });
+
+  describe("saving an upload", () => {
+    it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+      "keeps a new script executable without giving other users execute permission",
+      () =>
+        Effect.gen(function* () {
+          const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const cwd = yield* makeTempDir;
+          const upload = yield* makeUpload("#!/bin/sh\n");
+          const script = { cwd, relativePath: "run", upload, executeBits: 0o100 };
+          const mode = () =>
+            Effect.promise(
+              async () => (await NodeFSP.stat(NodePath.join(cwd, "run"))).mode & 0o111,
+            );
+          yield* service.writeFile(script);
+          expect(yield* mode()).toBe(0o100);
+          const plain = { cwd, relativePath: "run", upload };
+          const asked = yield* service.writeFile(plain);
+          yield* service.writeFile({ ...plain, ifRevision: asked.conflict!.revision! });
+          expect(yield* mode()).toBe(0o100);
+        }),
+    );
+
+    it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+      "takes a name a Mac spells in parts for the same name",
+      () =>
+        Effect.gen(function* () {
+          const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const cwd = yield* makeTempDir;
+          const upload = yield* makeUpload("new");
+          const stored = "docs/Übersicht.txt".normalize("NFC");
+          const dropped = stored.normalize("NFD");
+          yield* writeTextFile(cwd, stored, "old");
+
+          const asked = yield* service.writeFile({ cwd, relativePath: dropped, upload });
+          expect(asked.conflict?.revision).toBeTypeOf("string");
+          const saved = yield* service.writeFile({
+            cwd,
+            relativePath: dropped,
+            upload,
+            ifRevision: asked.conflict!.revision!,
+          });
+          expect(saved).toEqual({ relativePath: stored });
+
+          // A new one is spelled the way Git, agents and other computers write it.
+          const another = "docs/é.txt".normalize("NFD");
+          expect(yield* service.writeFile({ cwd, relativePath: another, upload })).toEqual({
+            relativePath: another.normalize("NFC"),
+          });
+          const names = yield* Effect.promise(() => NodeFSP.readdir(NodePath.join(cwd, "docs")));
+          expect(names.toSorted()).toEqual(
+            ["Übersicht.txt", "é.txt"].map((n) => n.normalize("NFC")),
+          );
+          expect(
+            yield* Effect.promise(() => NodeFSP.readFile(NodePath.join(cwd, stored), "utf8")),
+          ).toBe("new");
+        }),
+    );
+  });
+
+  it.effect("checks a lost upload reply against all bytes without writing again", () =>
+    Effect.gen(function* () {
+      const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+      const cwd = yield* makeTempDir;
+      const relativePath = "movie.bin";
+      const prefix = "x".repeat(1024 * 1024);
+      const upload = yield* makeUpload(prefix + "a");
+      const input = { cwd, relativePath, upload };
+      const check = { ...input, checkOnly: true } as const;
+      yield* service.writeFile(input);
+      expect((yield* service.writeFile(check)).conflict).toBeUndefined();
+      expect((yield* service.writeFile(input)).conflict).toBeDefined();
+      yield* writeTextFile(cwd, relativePath, prefix + "b");
+      expect((yield* service.writeFile(check)).conflict).toBeDefined();
+      expect((yield* service.writeFile({ ...check, relativePath: "gone" })).conflict).toBeDefined();
+      expect(yield* Effect.promise(() => NodeFSP.readdir(cwd))).toEqual([relativePath]);
+      const empty = { ...input, relativePath: "empty", upload: null };
+      yield* service.writeFile(empty);
+      expect((yield* service.writeFile({ ...empty, checkOnly: true })).conflict).toBeUndefined();
+    }),
+  );
+
+  it.effect("saves an upload on a drive without hard links that has room for it only once", () =>
+    Effect.gen(function* () {
+      const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+      const cwd = yield* makeTempDir;
+      const refuse = (code: string) => async () => {
+        throw Object.assign(new Error(code), { code });
+      };
+      const link = vi.mocked(NodeFSP.link).mockImplementation(refuse("ENOTSUP"));
+      const copy = vi.mocked(NodeFSP.copyFile).mockImplementation(refuse("ENOSPC"));
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          link.mockReset();
+          copy.mockReset();
+        }),
+      );
+      const input = { cwd, relativePath: "notes.txt", upload: yield* makeUpload("new") };
+      const both = yield* Effect.all([service.writeFile(input), service.writeFile(input)], {
+        concurrency: 2,
+      });
+      expect(both.filter((result) => result.conflict)).toHaveLength(1);
+      const target = NodePath.join(cwd, "notes.txt");
+      expect(yield* Effect.promise(() => NodeFSP.readFile(target, "utf8"))).toBe("new");
+
+      // A rename that fails takes the name it had claimed back.
+      const rename = vi.mocked(NodeFSP.rename).mockImplementationOnce(refuse("EIO"));
+      yield* service.writeFile({ ...input, relativePath: "again.txt" }).pipe(Effect.flip);
+      rename.mockReset();
+      expect(yield* Effect.promise(() => NodeFSP.readdir(cwd))).toEqual(["notes.txt"]);
+    }),
+  );
+
+  it.effect("git add -A during a drop cannot stage the unpublished file", () =>
+    Effect.gen(function* () {
+      const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+      const cwd = yield* makeTempDir;
+      const git = (...args: string[]) =>
+        NodeChildProcess.execFileSync("git", args, { cwd, encoding: "utf8" });
+      git("init", "-q");
+      const real = yield* Effect.promise(() => vi.importActual<typeof NodeFSP>("node:fs/promises"));
+      let staged: string | undefined;
+      const link = vi.mocked(NodeFSP.link).mockImplementationOnce(async (source, destination) => {
+        git("add", "-A");
+        staged = git("ls-files");
+        return real.link(source, destination);
+      });
+      yield* service
+        .writeFile({ cwd, relativePath: "movie.mov", upload: yield* makeUpload("data") })
+        .pipe(Effect.ensuring(Effect.sync(() => link.mockReset())));
+      expect(staged).toBe("");
+      git("add", "-A");
+      expect(git("ls-files")).toBe("movie.mov\n");
+    }),
+  );
+
+  it.effect("clears away the half copy of a server that was killed, and nothing else", () =>
+    Effect.gen(function* () {
+      const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+      const cwd = yield* makeTempDir;
+      const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+      const upload = yield* makeUpload("new");
+      // What is on the disk at the moment a kill would hit, both folders.
+      const killed: Array<[string, string]> = [];
+      const link = vi.mocked(NodeFSP.link).mockImplementationOnce(async () => {
+        for (const folder of [cwd, attachmentsDir])
+          for (const name of await NodeFSP.readdir(folder))
+            if (name.endsWith(".part")) {
+              const file = NodePath.join(folder, name);
+              if ((await NodeFSP.lstat(file)).isDirectory()) {
+                for (const leaf of await NodeFSP.readdir(file)) {
+                  const path = NodePath.join(file, leaf);
+                  killed.push([path, await NodeFSP.readFile(path, "utf8")]);
+                }
+              } else killed.push([file, await NodeFSP.readFile(file, "utf8")]);
+            }
+        throw new Error("killed");
+      });
+      yield* service.writeFile({ cwd, relativePath: "film.mov", upload }).pipe(Effect.flip);
+      link.mockReset();
+      const parts = (folder: string) =>
+        Effect.promise(async () =>
+          (await NodeFSP.readdir(folder)).filter((name) => name.endsWith(".part")),
+        );
+      expect([...(yield* parts(cwd)), ...(yield* parts(attachmentsDir))]).toEqual([]);
+
+      expect(killed.some(([, contents]) => contents === "new")).toBe(true);
+      for (const [file, contents] of killed)
+        yield* writeTextFile(NodePath.dirname(file), NodePath.basename(file), contents);
+      const legacy = ".sshcode-00000000-0000-4000-8000-000000000001.part";
+      yield* writeTextFile(cwd, legacy, "partial");
+      yield* writeTextFile(attachmentsDir, legacy, NodePath.join(cwd, legacy));
+      // A note can only ever name a copy of its own.
+      yield* writeTextFile(cwd, "mine.txt", "keep");
+      const forged = ".sshcode-00000000-0000-4000-8000-000000000000.part";
+      yield* writeTextFile(attachmentsDir, forged, NodePath.join(cwd, "mine.txt"));
+      const real = yield* Effect.promise(() => vi.importActual<typeof NodeFSP>("node:fs/promises"));
+      const notes = new Set([
+        ...killed.map(([file]) => file).filter((file) => file.startsWith(attachmentsDir)),
+        NodePath.join(attachmentsDir, forged),
+        NodePath.join(attachmentsDir, legacy),
+      ]);
+      expect(notes.size).toBe(3);
+      const tidied = Promise.withResolvers<void>();
+      const unlink = vi.mocked(NodeFSP.unlink).mockImplementation(async (file) => {
+        await real.unlink(file);
+        if (notes.delete(String(file)) && notes.size === 0) tidied.resolve();
+      });
+      yield* Effect.gen(function* () {
+        const next = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        yield* next.writeFile({ cwd, relativePath: "film.mov", upload });
+        yield* Effect.promise(() => tidied.promise);
+      }).pipe(Effect.provide(Layer.fresh(layerProject)));
+      unlink.mockReset();
+      expect((yield* Effect.promise(() => NodeFSP.readdir(cwd))).toSorted()).toEqual([
+        "film.mov",
+        "mine.txt",
+      ]);
+      expect(yield* parts(attachmentsDir)).toEqual([]);
+    }),
+  );
 
   describe("writeFile", () => {
     it.effect("only recreates a missing file once, even if the answer was lost", () =>

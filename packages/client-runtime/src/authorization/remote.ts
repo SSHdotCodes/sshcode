@@ -4,10 +4,12 @@ import {
   AuthEnvironmentBootstrapTokenType,
   AuthTokenExchangeGrantType,
   type ClientConnectionMethod,
+  type EnvironmentId,
   type AuthEnvironmentScope,
   type AuthWebSocketTicketResult,
   type AuthWebSocketTicketUse,
 } from "@t3tools/contracts";
+import { ownerPhoneTokenBinding } from "@t3tools/shared/dpopCommon";
 import { encodeOAuthScope } from "@t3tools/shared/oauthScope";
 import * as Effect from "effect/Effect";
 import { environmentEndpointUrl } from "../environment/endpoint.ts";
@@ -115,6 +117,61 @@ export const exchangeRemoteDpopAccessToken = Effect.fn(
   );
   return response;
 });
+
+/** Asks an environment for a challenge its trusted phone can sign. Old servers answer 404. */
+export const requestOwnerChallenge = Effect.fn("clientRuntime.authorization.requestOwnerChallenge")(
+  function* (input: { readonly httpBaseUrl: string; readonly timeoutMs?: number }) {
+    const client = yield* makeEnvironmentHttpApiGroupClient(input.httpBaseUrl, "auth");
+    const { challenge } = yield* executeEnvironmentHttpRequest(
+      environmentEndpointUrl(input.httpBaseUrl, "/api/auth/owner-challenge"),
+      input.timeoutMs ?? DEFAULT_REMOTE_REQUEST_TIMEOUT_MS,
+      client.ownerChallenge({}),
+    );
+    return challenge;
+  },
+);
+
+/**
+ * Starts a session with a signed challenge instead of a T3 Connect bootstrap. Only the phone
+ * trusted on that computer gets one; every other key is refused with 401.
+ */
+export const redeemOwnerChallenge = Effect.fn("clientRuntime.authorization.redeemOwnerChallenge")(
+  function* <E = never>(input: {
+    readonly environmentId: EnvironmentId;
+    readonly httpBaseUrl: string;
+    readonly challenge: string;
+    readonly createProof: (input: {
+      readonly method: "POST";
+      readonly url: string;
+      readonly accessToken: string;
+    }) => Effect.Effect<string, E>;
+    readonly clientMetadata?: AuthClientPresentationMetadata;
+    readonly timeoutMs?: number;
+  }) {
+    const client = yield* makeEnvironmentHttpApiGroupClient(input.httpBaseUrl, "auth");
+    const url = environmentEndpointUrl(input.httpBaseUrl, "/api/auth/owner-token");
+    // The request may be readable on the way, so it does not carry the phone's name.
+    const { client_label: _name, ...device } = clientMetadataTokenExchangeFields(
+      input.clientMetadata,
+    );
+    const dpop = yield* input.createProof({
+      method: "POST",
+      url,
+      accessToken: ownerPhoneTokenBinding(input.environmentId, input.challenge),
+    });
+    return yield* executeEnvironmentHttpRequest(
+      url,
+      input.timeoutMs ?? DEFAULT_REMOTE_REQUEST_TIMEOUT_MS,
+      client.ownerToken({
+        headers: { dpop },
+        payload: {
+          challenge: input.challenge,
+          ...device,
+        },
+      }),
+    );
+  },
+);
 
 export const bootstrapRemoteBearerSession = Effect.fn(
   "clientRuntime.authorization.bootstrapRemoteBearerSession",

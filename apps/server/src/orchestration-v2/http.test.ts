@@ -123,6 +123,7 @@ const items = Schema.decodeUnknownSync(Schema.Array(OrchestrationV2TurnItem))(
 it.effect("exports full history with size, scope, and missing-thread checks", () =>
   Effect.gen(function* () {
     let allowed = true;
+    let owner = false;
     const runtime = ProviderReplayHarness.layerWithRegistry(
       { name: "thread-transcript" },
       ProviderAdapterRegistry.layerFromAdapters([]),
@@ -166,9 +167,21 @@ it.effect("exports full history with size, scope, and missing-thread checks", ()
             effect.pipe(
               Effect.provideService(EnvironmentAuthenticatedPrincipal, {
                 sessionId: AuthSessionId.make("test-session"),
-                subject: "test",
+                subject: owner ? "one-time-token" : "test",
                 method: "bearer-access-token",
-                scopes: new Set<AuthEnvironmentScope>(allowed ? ["orchestration:read"] : []),
+                scopes: new Set<AuthEnvironmentScope>(
+                  !allowed
+                    ? []
+                    : owner
+                      ? [
+                          "orchestration:read",
+                          "orchestration:operate",
+                          "filesystem:read",
+                          "settings:write",
+                          "access:write",
+                        ]
+                      : ["orchestration:read"],
+                ),
               }),
             ),
           ),
@@ -191,11 +204,14 @@ it.effect("exports full history with size, scope, and missing-thread checks", ()
     );
     const { handler, dispose } = HttpRouter.toWebHandler(routes, { disableLogger: true });
     yield* Effect.addFinalizer(() => Effect.promise(dispose));
-    const read = (threadId: ThreadId) =>
+    const read = (threadId: ThreadId, accept = "application/json") =>
       Effect.promise(() =>
         handler(
           new Request(`http://localhost/api/orchestration/threads/${threadId}/transcript`, {
-            headers: { [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT },
+            headers: {
+              accept,
+              [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT,
+            },
           }),
         ),
       );
@@ -283,6 +299,19 @@ it.effect("exports full history with size, scope, and missing-thread checks", ()
         });
       }
     }
+
+    // The same history is too large to attach to a prompt but should still download in full.
+    const download = "application/vnd.sshcode.transcript+json, application/json";
+    expect((yield* read(thread.id, download)).status).toBe(400);
+    owner = true;
+    expect((yield* read(thread.id)).status).toBe(400);
+    const exported = yield* read(thread.id, download);
+    expect(exported.status).toBe(200);
+    const saved = yield* decodeTranscript(yield* Effect.promise(() => exported.json()));
+    expect(saved.items).toHaveLength(200);
+    expect(saved.items[0]?.item).toMatchObject({ output: boundaryOutput + "x" });
+    expect(saved.items.at(-1)?.position).toBe(199);
+    owner = false;
 
     // A chat that moved here: what its wake told the agent is not in the transcript.
     const movedThread = { ...thread, id: ThreadId.make("moved-thread") };

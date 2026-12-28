@@ -35,7 +35,7 @@ import {
 } from "../panelAnimations";
 import { useThreadVisitedMigration } from "../hooks/useThreadVisitedMigration";
 import { useWindowControlsInset } from "../hooks/useWindowControlsInset";
-import { KeptChatPane } from "./chat/KeptChatPane";
+import { ThreadSidebarPane } from "./sidebar/ThreadSidebarPane";
 import { NavigationHistoryShortcuts } from "./NavigationHistoryShortcuts";
 import ThreadSidebar from "./Sidebar";
 import { LegacyThreadSidebar, SettingsSidebarNav } from "./sidebar/LazySidebarViews";
@@ -268,8 +268,6 @@ export function AppSidebarLayout({ children }: { children: ReactNode }) {
   const routePanelAnimationsActive = panelAnimationsActive && !panelAnimationsSuppressed;
   // Settings routes show the settings nav in place of whichever thread sidebar is active.
   const isOnSettings = pathname === "/settings" || pathname.startsWith("/settings/");
-  const [threadSidebarOpened, setThreadSidebarOpened] = useState(!isOnSettings);
-  if (!isOnSettings && !threadSidebarOpened) setThreadSidebarOpened(true);
   const [sidebarWidth, setSidebarWidth] = useState(readInitialThreadSidebarWidth);
   // Subscribed rather than read once: the clamp must track live window size,
   // and a clamped drag ends with an unchanged width, which skips the re-render
@@ -361,13 +359,9 @@ export function AppSidebarLayout({ children }: { children: ReactNode }) {
                 <SettingsSidebarNav pathname={pathname} />
               </>
             ) : null}
-            {threadSidebarOpened ? (
-              // Building the chat list is most of the wait when leaving Settings, so it
-              // stays mounted behind the settings nav.
-              <KeptChatPane hidden={isOnSettings}>
-                {legacySidebarEnabled && !discordMode ? <LegacyThreadSidebar /> : <ThreadSidebar />}
-              </KeptChatPane>
-            ) : null}
+            <ThreadSidebarPane settings={isOnSettings}>
+              {legacySidebarEnabled && !discordMode ? <LegacyThreadSidebar /> : <ThreadSidebar />}
+            </ThreadSidebarPane>
             <SidebarRail onDoubleClick={resetSidebarWidth} />
           </PeekableSidebar>
         ) : null}

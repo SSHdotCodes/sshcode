@@ -169,6 +169,11 @@ export function PullRequestReviewForm({
     verdict === "request-changes" && requestChangesSummaryRequired
       ? summary.trim().length > 0
       : verdict === "approve" || summary.trim().length > 0 || comments.length > 0;
+  const disabled =
+    pending || selectedVerdict === undefined || !canSubmit(selectedVerdict.value, body);
+  const submitSelected = () => {
+    if (!disabled && selectedVerdict !== undefined) void submit(selectedVerdict);
+  };
   // The placeholder asks for exactly what the submit button is waiting on.
   const placeholder =
     selectedVerdict === undefined || canSubmit(selectedVerdict.value, "")
@@ -186,6 +191,19 @@ export function PullRequestReviewForm({
         placeholder={placeholder}
         aria-label="Review summary"
         onChange={(event) => setSummary(reviewKey, event.target.value)}
+        onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+          if (
+            event.key === "Enter" &&
+            (event.metaKey || event.ctrlKey) &&
+            !event.shiftKey &&
+            !event.altKey
+          ) {
+            event.preventDefault();
+            event.stopPropagation();
+            if (!event.repeat) submitSelected();
+          }
+        }}
       />
       <div className="mt-2 flex justify-end gap-2">
         {offered.length > 1 ? (
@@ -214,15 +232,7 @@ export function PullRequestReviewForm({
             </SelectPopup>
           </Select>
         ) : null}
-        <Button
-          size="xs"
-          disabled={
-            pending || selectedVerdict === undefined || !canSubmit(selectedVerdict.value, body)
-          }
-          onClick={() => {
-            if (selectedVerdict !== undefined) void submit(selectedVerdict);
-          }}
-        >
+        <Button size="xs" disabled={disabled} onClick={submitSelected}>
           {pending ? "Submitting…" : "Submit review"}
         </Button>
       </div>

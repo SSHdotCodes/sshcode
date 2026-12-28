@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { useParams, useRouteContext, useRouter } from "@tanstack/react-router";
 import { type CSSProperties, useEffect } from "react";
@@ -18,11 +19,11 @@ import { APP_DISPLAY_NAME } from "../branding";
 import { environmentCatalog } from "../connection/catalog";
 import { isElectron } from "../env";
 import { useEnvironmentThemeSync } from "../hooks/useEnvironmentTheme";
+import { useNewThreadHandler } from "../hooks/useHandleNewThread";
 import { usePrivacyLabel } from "../hooks/usePrivacyMode";
 import { undoLatestThreadAction } from "../hooks/showThreadUndoNotice";
 import { useWindowControlsInset } from "../hooks/useWindowControlsInset";
-import { isShortcutTaken, resolveWindowShortcutCommand } from "../keybindings";
-import { isCommandPaletteOpen } from "../commandPaletteBus";
+import { listenForWindowShortcuts } from "../lib/windowShortcuts";
 import { ShowStage } from "../components/fun/shows";
 import { installDesktopEditHistory } from "../lib/desktopEditHistory";
 import { installDesktopPasteAsText } from "../lib/desktopPasteAsText";
@@ -32,7 +33,7 @@ import { markServerReached } from "../lib/serverRetry";
 import { isModelPickerOpen } from "../modelPickerVisibility";
 import { usePanelAnimationSettings } from "../panelAnimations";
 import { appAtomRegistry } from "../rpc/atomRegistry";
-import { setActiveEnvironmentId, useThreadShell } from "../state/entities";
+import { readThreadShell, setActiveEnvironmentId, useThreadShell } from "../state/entities";
 import { environmentPresentations } from "../state/presentation";
 import { startHostEnvironmentLookup } from "../state/primaryEnvironment";
 import { primaryServerConfigAtom, primaryServerKeybindingsAtom } from "../state/server";
@@ -116,7 +117,7 @@ function ChatWindow({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
         <AppDialogHosts />
         <ShowStage />
         <ReopenClosedViewShortcut />
-        <ChatWindowShortcuts />
+        <ChatWindowShortcuts threadRef={threadRef} />
         <CommandPalette>
           <SidebarProvider
             className="h-dvh! min-h-0!"
@@ -184,35 +185,39 @@ function PopupPresence({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
 }
 
 /** The app-wide shortcuts that mean something here. A new chat starts in the main window. */
-function ChatWindowShortcuts() {
+function ChatWindowShortcuts({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
+  const handleNewThread = useNewThreadHandler();
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (isShortcutTaken(event) || isCommandPaletteOpen()) return;
-      const command = resolveWindowShortcutCommand(event, keybindings, {
-        readContext: () => ({
-          terminalFocus: isTerminalFocused(),
-          terminalOpen: false,
-          previewFocus: false,
-          previewOpen: false,
-          editableFocus: isEditableFocused(event.target),
-          modelPickerOpen: isModelPickerOpen(),
-        }),
-      });
-      if (command === "thread.undo") {
-        if (event.repeat || isModelPickerOpen() || !undoLatestThreadAction()) return;
-      } else if (
-        command === "chat.new" ||
-        command === "chat.newLocal" ||
-        command === "chat.newWithoutProject"
-      ) {
-        void openInMainWindow("/");
-      } else return;
-      event.preventDefault();
-      event.stopPropagation();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [keybindings]);
+    return listenForWindowShortcuts(
+      keybindings,
+      (event) => ({
+        terminalFocus: isTerminalFocused(),
+        terminalOpen: false,
+        previewFocus: false,
+        previewOpen: false,
+        editableFocus: isEditableFocused(event.target),
+        modelPickerOpen: isModelPickerOpen(),
+      }),
+      (event, command) => {
+        if (command === "thread.undo") {
+          if (event.repeat || isModelPickerOpen() || !undoLatestThreadAction()) return;
+        } else if (
+          command === "chat.new" ||
+          command === "chat.newLocal" ||
+          command === "chat.newWithoutProject"
+        ) {
+          if (!event.repeat) {
+            const thread = command === "chat.newLocal" ? readThreadShell(threadRef) : null;
+            if (thread)
+              void handleNewThread(scopeProjectRef(threadRef.environmentId, thread.projectId));
+            else void openInMainWindow("/");
+          }
+        } else return;
+        event.preventDefault();
+        event.stopPropagation();
+      },
+    );
+  }, [handleNewThread, keybindings, threadRef]);
   return null;
 }

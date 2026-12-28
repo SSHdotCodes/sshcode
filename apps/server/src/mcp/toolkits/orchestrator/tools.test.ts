@@ -89,7 +89,7 @@ describe("orchestrator MCP tool guidance", () => {
   // calling it carries them, so they must stay in these descriptions.
   it("gives the same effort rule in full and compact delegation and catalog tools", () => {
     const line =
-      "Effort defaults to the level the user uses on that model. Keep it unless you have a very specific reason.";
+      'Effort defaults to the level the user uses on that model. Keep it unless the user names one ("Astra Persistent": options {reasoningEffort:"persistent"}) or you have a very specific reason.';
     for (const tool of [
       OrchestratorToolkit.tools.delegate_task,
       OrchestratorToolkit.tools.orchestrator_capabilities,

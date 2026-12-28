@@ -53,6 +53,18 @@ export function NavigationHistoryShortcuts() {
 
       event.preventDefault();
       event.stopPropagation();
+      // An unused shortcut from an embedded page belongs to that tab's history.
+      const target = event.target;
+      const tabId =
+        target instanceof HTMLElement && target.tagName === "WEBVIEW"
+          ? target.dataset.previewTab
+          : null;
+      const preview = window.desktopBridge?.preview;
+      if (tabId && preview) {
+        if (command === "navigation.back") void preview.goBack(tabId);
+        else void preview.goForward(tabId);
+        return;
+      }
       if (command === "navigation.back") window.history.back();
       else window.history.forward();
     };

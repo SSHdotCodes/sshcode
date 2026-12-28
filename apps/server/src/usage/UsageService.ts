@@ -475,7 +475,6 @@ export const make = Effect.gen(function* () {
   let ratesFetchedAtMs: number | null = null;
   let ratesStatus: UsagePricing["status"] = "unavailable";
   let ratesUnreachableAtMs: number | null = null;
-  // Whether the saved table was looked for. The next step, a fetch, holds the lock for up to ten seconds.
   let ratesDiskRead = false;
   interface Reading {
     readonly summary: UsageSummary;
@@ -496,6 +495,30 @@ export const make = Effect.gen(function* () {
   // One fetch at a time. A burst of refreshes from several clients waits on
   // the first fetch and then sees a table young enough to skip its own.
   const ratesLock = yield* Semaphore.make(1);
+
+  // A cached read can arrive while the first refresh is still looking on disk.
+  // Share that read without joining the network request that follows it.
+  const ratesDiskLock = yield* Semaphore.make(1);
+  const readSavedRates = (retryMissing: boolean) =>
+    ratesDiskLock.withPermit(
+      Effect.gen(function* () {
+        if (ratesFetchedAtMs !== null || (ratesDiskRead && !retryMissing)) return;
+        const fromDisk = yield* fileSystem.readFileString(ratesCachePath).pipe(
+          Effect.flatMap((raw) => decodeRatesCache(raw)),
+          Effect.catchCause(() => Effect.succeed(null)),
+        );
+        ratesDiskRead = true;
+        if (fromDisk === null) return;
+        const parsed = parseRateTable(fromDisk.document);
+        if (parsed.size === 0) return;
+        rates = parsed;
+        ratesFetchedAtMs = fromDisk.fetchedAtMs;
+        ratesStatus = "cached";
+      }),
+    );
+  const ensureRatesFromDiskOnly = Effect.suspend(() =>
+    ratesDiskRead ? Effect.void : readSavedRates(false),
+  );
 
   const pricing = (): UsagePricing => ({
     status: ratesStatus,
@@ -518,24 +541,8 @@ export const make = Effect.gen(function* () {
   const loadRates = Effect.fn("UsageService.loadRates")(function* (force: boolean) {
     const now = yield* Clock.currentTimeMillis;
     const maxAgeMs = force ? RATES_REFRESH_FLOOR_MS : RATES_TTL_MS;
+    if (ratesFetchedAtMs === null) yield* readSavedRates(true);
     if (ratesFetchedAtMs !== null && now - ratesFetchedAtMs < maxAgeMs) return;
-
-    if (ratesFetchedAtMs === null) {
-      const fromDisk = yield* fileSystem.readFileString(ratesCachePath).pipe(
-        Effect.flatMap((raw) => decodeRatesCache(raw)),
-        Effect.catchCause(() => Effect.succeed(null)),
-      );
-      ratesDiskRead = true;
-      if (fromDisk !== null) {
-        const parsed = parseRateTable(fromDisk.document);
-        if (parsed.size > 0) {
-          rates = parsed;
-          ratesFetchedAtMs = fromDisk.fetchedAtMs;
-          ratesStatus = "cached";
-          if (now - fromDisk.fetchedAtMs < maxAgeMs) return;
-        }
-      }
-    }
 
     if (!force && ratesJustUnreachable(now)) return;
 
@@ -567,28 +574,6 @@ export const make = Effect.gen(function* () {
   });
 
   const ensureRates = (force: boolean) => ratesLock.withPermit(loadRates(force));
-
-  // Non-blocking cached usage reads load the on-disk rate table without waiting on HTTP.
-  const ensureRatesFromDiskOnly = Effect.suspend(() =>
-    ratesFetchedAtMs !== null || ratesDiskRead
-      ? Effect.void
-      : ratesLock.withPermit(
-          Effect.gen(function* () {
-            if (ratesFetchedAtMs !== null || ratesDiskRead) return;
-            const fromDisk = yield* fileSystem.readFileString(ratesCachePath).pipe(
-              Effect.flatMap((raw) => decodeRatesCache(raw)),
-              Effect.catchCause(() => Effect.succeed(null)),
-            );
-            ratesDiskRead = true;
-            if (fromDisk === null) return;
-            const parsed = parseRateTable(fromDisk.document);
-            if (parsed.size === 0) return;
-            rates = parsed;
-            ratesFetchedAtMs = fromDisk.fetchedAtMs;
-            ratesStatus = "cached";
-          }),
-        ),
-  );
 
   // Rates are kept for RATES_TTL_MS, so a model released after the table was fetched would stay unpriced
   // that long. A scan that meets a model the table does not list refetches early: once per model against

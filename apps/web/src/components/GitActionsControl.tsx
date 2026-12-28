@@ -1527,7 +1527,6 @@ export default function GitActionsControl({
     };
   }, [activeEnvironmentId, gitCwd, refreshVcsStatus]);
 
-  // React 19.2 leaves useEffectEvent stale inside the memoized details panel.
   // Bind each render's actions to its checkout and thread, including retained toast actions.
   const runGitActionWithToast = useCallback(
     async function runGitActionWithToast({

@@ -131,6 +131,8 @@ type ComposerPersistState =
   | PersistedComposerDraftStoreState;
 
 type PersistedComposerThread = {
+  /** Ids on disk when this window saved, to distinguish a removal from a racing addition. */
+  readonly reviewBase?: ReadonlyArray<string>;
   readonly draft?: PersistedComposerThreadDraftState;
   readonly draftThread?: PersistedDraftThreadState;
 };
@@ -243,6 +245,115 @@ function draftToClear(key: string, draft: PersistedComposerThreadDraftState | un
   return raw;
 }
 
+function withoutReviews(draft: PersistedComposerThreadDraftState | undefined) {
+  const { reviewComments, prompt, ...rest } = persistedDraftUserContent(
+    draft ?? { prompt: "", attachments: [] },
+  );
+  const ids = new Set(reviewComments.map((c) => reviewCommentContextId(c.id)));
+  return { ...rest, prompt: removeInlineContextReference(prompt, ids).prompt.trimEnd() };
+}
+
+// Apply this tab's changes since its last save. A union would bring deleted or
+// already sent comments back every time the other tab typed.
+function mergeReviewComments(
+  key: string,
+  entry: PersistedComposerThread,
+  raw: string | null,
+): PersistedComposerThread {
+  const local = entry.draft;
+  if (!local) return entry;
+  const base = (lastLocalComposerEntries.get(key) as PersistedComposerThread | undefined)?.draft;
+  if (!local.reviewComments && !base?.reviewComments && !raw?.includes('"reviewComments"'))
+    return entry;
+  const remote =
+    raw === null && legacyComposerKeys.has(key)
+      ? base
+      : parseComposerEntry<PersistedComposerThread>(raw)?.draft;
+  if (remote && !isPersistedComposerThreadDraft(remote)) return entry;
+  const saved = remote?.reviewComments;
+  const reviewBase = saved?.map((c) => c.id) ?? [];
+  if (Equal.equals(base?.reviewComments, saved))
+    return local.reviewComments ? { ...entry, reviewBase } : entry;
+
+  const previous = new Map(base?.reviewComments?.map((comment) => [comment.id, comment]));
+  const comments = new Map(saved?.map((comment) => [comment.id, comment]));
+  for (const comment of local.reviewComments ?? []) {
+    if (!Equal.equals(previous.get(comment.id), comment)) comments.set(comment.id, comment);
+    previous.delete(comment.id);
+  }
+  for (const id of previous.keys()) comments.delete(id);
+
+  // If only comments changed here, keep the words and attachments saved beside them there.
+  const source =
+    remote && Equal.equals(withoutReviews(local), withoutReviews(base))
+      ? { ...local, ...persistedDraftUserContent(remote) }
+      : local;
+  const { reviewComments: prior, ...draft } = source;
+  const removed = new Set(
+    prior?.filter((c) => !comments.has(c.id)).map((c) => reviewCommentContextId(c.id)),
+  );
+  const reviewComments = [...comments.values()];
+  const prompt = ensureInlineContextReferences(
+    removeInlineContextReference(source.prompt, removed).prompt,
+    reviewComments.map(reviewCommentContextReference),
+  );
+  return {
+    ...entry,
+    reviewBase,
+    draft: { ...draft, prompt, ...(reviewComments.length && { reviewComments }) },
+  };
+}
+
+// Both browser processes can read the same value before either writes. Only
+// the storage event tells us what was actually displaced by the second save.
+// A comment the writer never saw cannot have been intentionally removed.
+function receiveReviewComments(key: string, event: StorageEvent) {
+  let raw = composerStorage.getItem(key);
+  if (raw !== event.newValue) return;
+  const current = parseComposerEntry<PersistedComposerThread>(raw);
+  const draft = current?.draft;
+  if (draft && Array.isArray(current.reviewBase) && event.oldValue) {
+    const previous = parseComposerEntry<PersistedComposerThread>(event.oldValue)?.draft
+      ?.reviewComments;
+    if (Array.isArray(previous) && isPersistedComposerThreadDraft(draft)) {
+      const known = new Set([
+        ...current.reviewBase,
+        ...(draft.reviewComments ?? []).map((c) => c.id),
+      ]);
+      const missing = previous.filter((c) => isReviewCommentContext(c) && !known.has(c.id));
+      if (missing.length) {
+        raw = JSON.stringify({
+          ...current,
+          draft: {
+            ...draft,
+            reviewComments: [...(draft.reviewComments ?? []), ...missing],
+            prompt: ensureInlineContextReferences(
+              draft.prompt,
+              missing.map(reviewCommentContextReference),
+            ),
+          },
+        });
+        try {
+          composerStorage.setItem(key, raw);
+        } catch (error) {
+          // Keep the displaced comment in this window when the combined draft does not fit.
+          console.error("[composer-draft] could not save a draft", error);
+          return;
+        }
+      }
+    }
+  }
+  const threadKey = key.slice(draftEntryPrefix.length);
+  if (
+    Equal.equals(
+      savedComposerEntry(readComposerDraftStore(), threadKey),
+      lastLocalComposerEntries.get(key),
+    )
+  ) {
+    applyComposerDraftFromOtherWindow(key, raw);
+  }
+}
+
 const composerDebouncedStorage = new Debouncer(
   (name: string, value: StorageValue<ComposerPersistState>) => {
     if (!("capturedState" in value.state)) {
@@ -266,8 +377,17 @@ const composerDebouncedStorage = new Debouncer(
       pendingDraftClears.delete(key);
     }
     const saveEntry = (key: string, entry: unknown): boolean => {
+      let merged: string | undefined;
       try {
-        composerStorage.setItem(key, JSON.stringify(entry));
+        const thread = entry as PersistedComposerThread;
+        const saved =
+          key.startsWith(draftEntryPrefix) &&
+          (!pendingDraftClears.has(key) || thread.draft?.reviewComments)
+            ? mergeReviewComments(key, thread, composerStorage.getItem(key))
+            : thread;
+        const raw = JSON.stringify(saved);
+        composerStorage.setItem(key, raw);
+        if (saved !== thread && saved.draft !== thread.draft) merged = raw;
       } catch (error) {
         // Storage is full. The entry stays unsaved here, so the next save tries it again.
         console.error("[composer-draft] could not save a draft", error);
@@ -277,6 +397,7 @@ const composerDebouncedStorage = new Debouncer(
         sentDrafts.draftSaved(key.slice(draftEntryPrefix.length));
       lastLocalComposerEntries.set(key, entry);
       pendingDraftClears.delete(key);
+      if (merged !== undefined) applyComposerDraftFromOtherWindow(key, merged);
       return true;
     };
     // One draft that does not fit must not keep the others from being saved.
@@ -452,11 +573,14 @@ export type PersistedComposerImageAttachment = typeof PersistedComposerImageAtta
 export interface ComposerImageAttachment extends Omit<ChatImageAttachment, "previewUrl"> {
   previewUrl: string;
   file: File;
+  additionOrder?: number;
   originalFile?: File;
 }
 
 export interface ComposerFileAttachment extends Omit<ChatFileAttachment, "previewUrl"> {
   file: File | null;
+  /** Order picked in this window. Only the resulting array order is persisted. */
+  additionOrder?: number;
   uploadedAttachmentId?: string;
   uploadEnvironmentId?: EnvironmentId;
 }
@@ -571,6 +695,7 @@ const PersistedComposerThreadDraftState = Schema.Struct({
   interactionMode: Schema.optionalKey(ProviderInteractionMode),
 });
 export type PersistedComposerThreadDraftState = typeof PersistedComposerThreadDraftState.Type;
+const isPersistedComposerThreadDraft = Schema.is(PersistedComposerThreadDraftState);
 
 /**
  * Per-provider record of generic option selections. Used as a transient
@@ -4246,6 +4371,14 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             }
             acceptedIds = accepted.map((file) => file.id);
             const retained = existing.files.map((file) => replacements.get(file.id) ?? file);
+            const order = accepted[0]?.additionOrder;
+            const before =
+              order === undefined
+                ? -1
+                : retained.findIndex(
+                    (file) => file.additionOrder !== undefined && file.additionOrder > order,
+                  );
+            retained.splice(before < 0 ? retained.length : before, 0, ...accepted);
             // A replaced marker's chip follows the file to its new id.
             const prompt =
               replacements.size === 0
@@ -4270,7 +4403,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                         [...accepted, ...replacements.values()].map(fileContextReference),
                       )
                     : prompt,
-                  files: [...retained, ...accepted],
+                  files: retained,
                 },
               },
             };
@@ -5409,9 +5542,17 @@ export function readUnsentPrompt(
   return prompt;
 }
 
-// Another window finished sending a message this one had put back when it opened.
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("storage", (event) => {
+    if (
+      event.storageArea === composerStorage &&
+      event.key?.startsWith(draftEntryPrefix) &&
+      (event.newValue?.includes('"reviewComments"') || event.oldValue?.includes('"reviewComments"'))
+    ) {
+      receiveReviewComments(event.key, event);
+      return;
+    }
+    // Another window finished sending a message this one had put back when it opened.
     const messageId = event.newValue === null ? sentDrafts.messageIdOf(event.key) : null;
     const restored = messageId === null ? undefined : restoredSentDrafts.get(messageId);
     // A part goes once the chat shows the message: this can also be word that it was refused.

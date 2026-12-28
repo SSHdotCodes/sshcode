@@ -70,10 +70,14 @@ class TestRow {
   });
 }
 
-function fixture(rows: TestRow[]) {
+function fixture(rows: TestRow[], viewport?: { top: number; height: number }) {
   const media = { matches: false };
   const parent = {
     children: rows,
+    closest: () =>
+      viewport
+        ? { clientHeight: viewport.height, getBoundingClientRect: () => ({ top: viewport.top }) }
+        : null,
     ownerDocument: { defaultView: { matchMedia: () => media } },
     getBoundingClientRect: () => ({ top: 0 }),
     append(node: TestRow) {
@@ -110,6 +114,48 @@ beforeEach(() => vi.stubGlobal("HTMLElement", TestRow));
 afterEach(() => vi.unstubAllGlobals());
 
 describe("sidebar list motion", () => {
+  it("skips offscreen moves and fades but keeps motion crossing the visible rows", () => {
+    const rows = Array.from({ length: 30 }, (_, i) => new TestRow(String(i)));
+    const { motion, layout } = fixture(rows, { top: 900, height: 300 });
+    motion.update(true);
+    const fresh = new TestRow("new");
+    layout([fresh, ...rows.slice(2), rows[1]!]);
+    motion.update(true);
+    expect(rows[1]!.animate).toHaveBeenCalledOnce();
+    expectMove(rows[12]!, 83);
+    expect(rows[0]!.clones.length).toBe(0);
+    expect(fresh.animate).not.toHaveBeenCalled();
+    expect(rows[25]!.animate).not.toHaveBeenCalled();
+  });
+
+  it("cancels an interrupted move when the next one is entirely offscreen", () => {
+    const viewport = { top: 0, height: 300 };
+    const rows = Array.from({ length: 30 }, (_, i) => new TestRow(String(i)));
+    const { motion, layout } = fixture(rows, viewport);
+    motion.update(true);
+    const [a, b, c, ...rest] = rows;
+    layout([b!, a!, c!, ...rest]);
+    motion.update(true);
+    a!.animations[0]!.progress = 0.5;
+    viewport.top = 1200;
+    layout([b!, c!, a!, ...rest]);
+    motion.update(true);
+    expect(a!.animations[0]!.playState).toBe("idle");
+    expect(a!.animations.length).toBe(1);
+  });
+
+  it("skips a drag release below the visible rows", () => {
+    const first = new TestRow("upper");
+    const last = new TestRow("lower");
+    const { motion } = fixture([first, last], { top: 0, height: 300 });
+    last.offsetTop = 1200;
+    first.dragTranslate = last.dragTranslate = 50;
+    motion.release();
+    motion.update(false);
+    expectMove(first, 50);
+    expect(last.animate).not.toHaveBeenCalled();
+  });
+
   it("moves a retained Active row into Settled with its displaced peers", () => {
     const pinnedHeader = new TestRow("Pinned", 0);
     const pinned = new TestRow("pin");

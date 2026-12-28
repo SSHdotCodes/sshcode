@@ -1512,30 +1512,39 @@ export const layerWithOptions = (
               reportLoss && (hasRoster || open.length > 0)
                 ? (yield* projectionStore.getThreadRecords(threadId, ["runs"])).runs
                 : [];
-            // A timed-out read can see a replacement's entire turn. Its start time
-            // can also predate the crash if the clock went back. Exclude turns
-            // created after the snapshot before picking the owner of the lost work.
+            // The clock can move back on either side of a crash. Trust the saved sequence
+            // when we have one, even if the original turn appears to start in the future.
             const cutoff = input.recoveryCutoff;
             const later = new Set<RunId>();
+            const reported = new Set<ProviderThreadId>();
             if (cutoff !== undefined && rosterSequence !== undefined && runs.length) {
               const changes = yield* eventSink
                 .stream({
                   threadId,
                   afterSequence: rosterSequence,
                   throughSequence: yield* eventSink.latestSequence({ threadId }),
-                  eventType: "run.created",
+                  eventTypes: ["run.created", "run.updated", "provider-thread.updated"],
                 })
                 .pipe(Stream.runCollect);
-              for (const { event } of changes)
-                if (event.type === "run.created") later.add(event.payload.id);
+              for (const { event } of changes) {
+                if (event.type === "provider-thread.updated") reported.add(event.payload.id);
+                // A replacement can also start a turn that was queued before the crash.
+                if (
+                  event.type === "run.created" ||
+                  (event.type === "run.updated" &&
+                    event.payload.status === "starting" &&
+                    event.payload.startedAt === null)
+                )
+                  later.add(event.payload.id);
+              }
             }
             const atRelease =
               cutoff === undefined
                 ? runs
-                : runs.filter(
-                    (run) =>
-                      !later.has(run.id) &&
-                      DateTime.isLessThanOrEqualTo(run.startedAt ?? run.requestedAt, cutoff),
+                : runs.filter((run) =>
+                    rosterSequence !== undefined
+                      ? !later.has(run.id)
+                      : DateTime.isLessThanOrEqualTo(run.startedAt ?? run.requestedAt, cutoff),
                   );
             const nativeIds = new Map(
               owned.map((thread) => [thread.id, thread.nativeThreadRef?.nativeId]),
@@ -1543,9 +1552,13 @@ export const layerWithOptions = (
             for (const providerThread of owned) {
               const noteLoss = reportLoss && providerThread.ownerNodeId === null;
               const rosterPredatesCutoff =
-                input.recoveryCutoff === undefined ||
-                DateTime.isLessThanOrEqualTo(providerThread.updatedAt, input.recoveryCutoff);
+                cutoff === undefined ||
+                (rosterSequence !== undefined
+                  ? !reported.has(providerThread.id) ||
+                    latestOpen.get(sessionKey(providerSessionId)) === input.entry.openGeneration
+                  : DateTime.isLessThanOrEqualTo(providerThread.updatedAt, cutoff));
               released.push({
+                laterRunIds: later,
                 lostRunId: noteLoss
                   ? (latestStartedRun(atRelease, providerThread.id)?.id ?? null)
                   : null,
@@ -1581,7 +1594,6 @@ export const layerWithOptions = (
                 providerThreadId: providerThread.id,
                 driver: providerThread.driver,
                 providerInstanceId: providerThread.providerInstanceId,
-                recoveryCutoff: input.recoveryCutoff,
                 rosterSequence,
                 taskIds: new Set(
                   (providerThread.pendingBackgroundTasks ?? []).map((task) => task.taskId),
@@ -1615,7 +1627,6 @@ export const layerWithOptions = (
         providerThreadId,
         rosterSequence,
         taskIds,
-        recoveryCutoff,
       }: ReleasedProviderThread) {
         if (taskIds.size === 0 || rosterSequence === undefined) return;
         const replaced = () => latestOpen.get(sessionKey(providerSessionId)) !== openGeneration;
@@ -1624,12 +1635,8 @@ export const layerWithOptions = (
           const providerThread = projection.providerThreads.find(
             (candidate) => candidate.id === providerThreadId,
           );
-          if (
-            providerThread?.providerSessionId !== providerSessionId ||
-            (recoveryCutoff !== undefined &&
-              DateTime.isGreaterThan(providerThread.updatedAt, recoveryCutoff))
-          )
-            return;
+          // The write below checks the sequence again if another session opened.
+          if (providerThread?.providerSessionId !== providerSessionId) return;
           const tasks = providerThread.pendingBackgroundTasks ?? [];
           const remaining = tasks.filter((task) => !taskIds.has(task.taskId));
           if (remaining.length === tasks.length) return;
@@ -1925,19 +1932,12 @@ export const layerWithOptions = (
             | "lostTasks"
             | "lostItems"
           > & {
-            readonly recoveryCutoff?: DateTime.Utc | undefined;
             readonly lostRunId?: RunId | null;
+            readonly laterRunIds?: ReadonlySet<RunId>;
           },
         ) {
-          const {
-            threadId,
-            providerSessionId,
-            providerThreadId,
-            driver,
-            lostTasks,
-            lostItems,
-            recoveryCutoff,
-          } = input;
+          const { threadId, providerSessionId, providerThreadId, driver, lostTasks, lostItems } =
+            input;
           if (lostTasks.length === 0 && lostItems.length === 0) return;
           const resumeIds = new Map(lostItems.map(({ id, resumeId }) => [id, resumeId]));
           const { runs, turnItems } = yield* projectionStore.getThreadRecords(
@@ -1954,14 +1954,7 @@ export const layerWithOptions = (
             input.lostRunId === undefined
               ? latest
               : runs.find((candidate) => candidate.id === input.lostRunId);
-          // A late recovery read must never attach a lost-work note or wake to a replacement's run.
-          if (
-            run == null ||
-            run.status === "rolled_back" ||
-            (recoveryCutoff !== undefined &&
-              DateTime.isGreaterThan(run.startedAt ?? run.requestedAt, recoveryCutoff))
-          )
-            return;
+          if (run == null || run.status === "rolled_back") return;
           // Completions queued ahead of the exit win. A roster and a tool row
           // can refer to the same native command.
           const nativeChildren = new Set(
@@ -1996,8 +1989,17 @@ export const layerWithOptions = (
             lost.map((work) => ({ ...work, providerExited: true })),
           );
           if (merged.length === existing.length) return;
+          // The replacement can also look older by completion time.
+          const later = input.laterRunIds;
+          const newerTurn = later?.size
+            ? latestStartedRun(
+                runs.filter((candidate) => later.has(candidate.id)),
+                providerThreadId,
+              )
+            : null;
           const wake =
             latest?.id === run.id &&
+            !newerTurn &&
             (run.status === "completed" || run.status === "waiting") &&
             lost.some(isAwaitedWork);
           yield* eventSink.writeWithEffects({

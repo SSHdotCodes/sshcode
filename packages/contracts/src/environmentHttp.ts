@@ -30,6 +30,8 @@ import {
   AuthMcpTokenError,
   AuthMcpTokenRequest,
   AuthMcpTokenResult,
+  AuthOwnerChallengeResult,
+  AuthOwnerTokenRequest,
   AuthPairingCredentialResult,
   AuthPairingLink,
   AuthRevokeClientSessionInput,
@@ -251,6 +253,23 @@ export class EnvironmentResourceNotFoundError extends Schema.TaggedError<Environ
 
   override get message(): string {
     return `The environment could not find what this request named (${this.reason}).`;
+  }
+}
+
+export class EnvironmentRateLimitedError extends Schema.TaggedError<EnvironmentRateLimitedError>()(
+  "EnvironmentRateLimitedError",
+  {
+    code: Schema.Literal("rate_limited"),
+    traceId: TrimmedNonEmptyString,
+  },
+  { httpApiStatus: 429 },
+) {
+  [HttpServerRespondable.symbol]() {
+    return HttpServerResponse.schemaJson(EnvironmentRateLimitedError)(this, { status: 429 });
+  }
+
+  override get message(): string {
+    return "Too many sign-in attempts. Try again in a minute.";
   }
 }
 
@@ -504,6 +523,19 @@ class EnvironmentAuthHttpApi extends HttpApiGroup.make("auth")
       payload: AuthTokenExchangeRequest,
       success: AuthAccessTokenResult,
       error: EnvironmentTokenExchangeErrors,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("ownerChallenge", "/api/auth/owner-challenge", {
+      success: AuthOwnerChallengeResult,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("ownerToken", "/api/auth/owner-token", {
+      headers: OptionalDpopProofHeaders,
+      payload: AuthOwnerTokenRequest,
+      success: AuthAccessTokenResult,
+      error: [EnvironmentAuthInvalidError, EnvironmentRateLimitedError, EnvironmentInternalError],
     }),
   )
   .add(

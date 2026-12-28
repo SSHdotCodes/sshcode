@@ -559,6 +559,159 @@ describe("ChatMarkdown streaming", () => {
     }
   });
 
+  it.each(["finished", "streamed"])(
+    "keeps a long %s fence searchable without mounting every token up front",
+    async (arrival) => {
+      await getSyntaxHighlighterPromise("typescript");
+      vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+      const visibility = new Map<Element, (visible: boolean) => void>();
+      vi.stubGlobal(
+        "IntersectionObserver",
+        class {
+          constructor(private readonly callback: IntersectionObserverCallback) {}
+          observe(target: Element) {
+            visibility.set(target, (isIntersecting) =>
+              this.callback(
+                [{ target, isIntersecting } as IntersectionObserverEntry],
+                this as unknown as IntersectionObserver,
+              ),
+            );
+          }
+          unobserve(target: Element) {
+            visibility.delete(target);
+          }
+          disconnect() {
+            visibility.clear();
+          }
+        },
+      );
+      const host = document.createElement("div");
+      host.dataset.timelineRowId = "answer";
+      const scope = host.appendChild(document.createElement("div"));
+      scope.dataset.threadFindText = "true";
+      document.body.append(host);
+      const root = createRoot(scope);
+      const selection = document.getSelection()!;
+      const lines = Array.from({ length: 1_000 }, (_, i) => `const item${i} = "<b>&";`);
+      lines[42] = arrival;
+      const source = lines.join("\n") + "\n";
+      const show = (streaming = false) =>
+        act(async () =>
+          root.render(
+            <ChatMarkdown
+              cwd={undefined}
+              text={"~~~ts\n" + source + (streaming ? "" : "~~~")}
+              isStreaming={streaming}
+            />,
+          ),
+        );
+      try {
+        if (arrival === "streamed") {
+          await show(true);
+          await show();
+          await act(async () => root.render(null));
+        }
+        await show();
+        const code = host.querySelector("pre code")!;
+        expect(code.textContent).toBe(source);
+        expect(code.querySelectorAll(".line").length).toBeLessThan(lines.length / 2);
+        const match = collectThreadFindRanges(host, "item512")[0]!.range;
+        expect(match.toString()).toBe("item512");
+        const middle = [...visibility.keys()].find((part) =>
+          part.textContent?.includes("item512"),
+        )!;
+        // Rich paste includes tokens that have never been drawn. Copying must leave the live
+        // selection in its plain text node, even for a partial token or a section boundary.
+        const checkPaste = (expected: string) => {
+          const payload = chatMarkdownClipboardPayload(selection)!;
+          const pasted = new DOMParser().parseFromString(payload.html, "text/html");
+          expect(payload.text).toBe(expected);
+          expect(pasted.body.textContent).toBe(expected);
+          expect(pasted.querySelector("span[style]")).not.toBeNull();
+          expect(middle.querySelector(".line")).toBeNull();
+        };
+        selection.setBaseAndExtent(middle.firstChild!, 1, middle.firstChild!, 4);
+        checkPaste("ons");
+        const following = middle.nextElementSibling!.firstChild!;
+        selection.setBaseAndExtent(
+          middle.firstChild!,
+          middle.textContent!.length - 4,
+          following,
+          4,
+        );
+        checkPaste(middle.textContent!.slice(-4) + following.textContent!.slice(0, 4));
+        selection.selectAllChildren(scope.querySelector(".chat-markdown")!);
+        const rich = chatMarkdownClipboardPayload(selection)!;
+        const pasted = new DOMParser().parseFromString(rich.html, "text/html");
+        expect(pasted.querySelector("code")?.textContent).toBe(source);
+        expect(pasted.querySelectorAll(".line").length).toBeGreaterThanOrEqual(lines.length);
+        selection.removeAllRanges();
+        selection.addRange(match);
+        await act(async () => visibility.get(middle)!(true));
+        expect(selection.toString()).toBe("item512");
+        selection.removeAllRanges();
+        await act(async () => visibility.get(middle)!(true));
+        const line = [...middle.querySelectorAll(".line")].find(
+          (node) => node.textContent === lines[512],
+        )!;
+        expect(line.querySelector("span[style]")).not.toBeNull();
+        expect(code.querySelector("b")).toBeNull();
+        selection.selectAllChildren(line);
+        const next = [...visibility.keys()].find((part) => part.textContent?.includes("item700"))!;
+        await act(async () => visibility.get(next)!(true));
+        await act(async () => visibility.get(middle)?.(false));
+        expect(selection.toString()).toBe(lines[512]);
+        expect(line.isConnected).toBe(true);
+        selection.removeAllRanges();
+        await act(async () => {
+          document.dispatchEvent(new Event("selectionchange"));
+        });
+        expect(middle.querySelector(".line")).toBeNull();
+        expect(collectThreadFindRanges(host, "item512")[0]!.range.toString()).toBe("item512");
+        await act(async () => {
+          visibility.get(next)!(false);
+          visibility.get(middle)!(true);
+        });
+        expect(next.querySelector(".line")).toBeNull();
+        expect(middle.querySelector(".line span[style]")).not.toBeNull();
+        expect(code.textContent).toBe(source);
+      } finally {
+        selection.removeAllRanges();
+        await act(async () => root.unmount());
+        host.remove();
+        vi.unstubAllGlobals();
+      }
+      expect(visibility.size).toBe(0);
+    },
+  );
+
+  it("keeps text selected on the last line of code when the next line arrives", async () => {
+    await getSyntaxHighlighterPromise("typescript");
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const selection = document.getSelection()!;
+    const show = (text: string) =>
+      act(async () => root.render(<ChatMarkdown cwd={undefined} text={text} isStreaming />));
+    try {
+      const first = "```typescript\nconst value = 1;";
+      await show(first);
+      const code = host.querySelector(".chat-markdown-shiki code")!;
+      selection.selectAllChildren(code.querySelector("span")!);
+      expect(selection.toString()).toBe("const value = 1;");
+
+      await show(first + "\nexport { value };");
+      expect(code.textContent).toContain("export { value };");
+      expect(selection.toString()).toBe("const value = 1;");
+    } finally {
+      selection.removeAllRanges();
+      await act(async () => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("does not retokenize completed lines when streaming finishes", async () => {
     const highlighter = await getSyntaxHighlighterPromise("typescript");
     const enqueue = vi.fn();

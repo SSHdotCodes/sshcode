@@ -4,6 +4,11 @@ import { AsyncResult } from "effect/reactivity";
 import type { DragEvent, MouseEvent } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
+import {
+  makeWorkspaceFileDropHandlers,
+  rememberTreeDrag,
+} from "../components/chat/workspaceFileDrop";
+
 interface ToastOptions {
   readonly type?: string;
   readonly title?: string;
@@ -357,4 +362,86 @@ it("gives a picture that is only named in words the ending its kind has", async 
     "Photo.JPG",
     "Build 1.2.png",
   ]);
+});
+
+it("hands this Mac a server ticket for a local drag, never a path or the clipboard", async () => {
+  const { bridge, drag, clipboard } = macApp();
+  const prepareOriginalDrag = vi.fn(async () => ({
+    token: "original",
+    path: "/canonical/plan.xlsx",
+  }));
+  Object.assign(bridge, { prepareOriginalDrag });
+  vi.stubGlobal(
+    "window",
+    Object.assign(new EventTarget(), {
+      desktopBridge: { ...window.desktopBridge, getPathForFile: () => "/canonical/plan.xlsx" },
+    }),
+  );
+  const insert = vi.fn();
+  const source = fileDragProps(
+    { ...file, environmentId: here },
+    {
+      started: (token, path) => rememberTreeDrag(path, token, insert),
+      released: () => false,
+    },
+  )!;
+  await source.onDragStart({ preventDefault: vi.fn() });
+  // A symlink in the project path resolves to a different directory on the Mac.
+  const addFiles = vi.fn();
+  makeWorkspaceFileDropHandlers({ addFiles, addFolders: vi.fn(), setDragActive: vi.fn() }).onDrop({
+    dataTransfer: { types: ["Files"], files: [new File([], "plan.xlsx")], dropEffect: "copy" },
+    relatedTarget: null,
+    currentTarget: { contains: () => false },
+    preventDefault: vi.fn(),
+  });
+  expect(insert).toHaveBeenCalledOnce();
+  expect(addFiles).not.toHaveBeenCalled();
+  expect(prepareOriginalDrag).toHaveBeenCalledExactlyOnceWith("ticket");
+  expect(mocks.environmentFetch).not.toHaveBeenCalled();
+  expect(drag).toHaveBeenCalledExactlyOnceWith("original");
+  expect(clipboard).toEqual([]);
+});
+
+it("a remote connection with the host id still drags a copy, even on the first fast gesture", async () => {
+  const { bridge, drag } = macApp();
+  const prepareOriginalDrag = vi.fn(async () => ({
+    token: "original",
+    path: "/canonical/plan.xlsx",
+  }));
+  Object.assign(bridge, { prepareOriginalDrag });
+  mocks.preparedTarget = () => ({ _tag: "SshConnectionTarget" });
+  const source = fileDragProps({ ...file, environmentId: here })!;
+  await source.onDragStart({ preventDefault: vi.fn() });
+  expect(prepareOriginalDrag).not.toHaveBeenCalled();
+  expect(bridge.prepareDrag).toHaveBeenCalledWith("plan.xlsx", new Uint8Array([1, 2, 3]));
+  expect(drag).toHaveBeenCalledExactlyOnceWith("prepared");
+});
+
+it("releasing before the remote file arrives cancels it with a Copy file hint", async () => {
+  const { bridge, drag } = macApp();
+  vi.stubGlobal(
+    "window",
+    Object.assign(new EventTarget(), { desktopBridge: window.desktopBridge }),
+  );
+  let finish!: (response: Response) => void;
+  let begin!: () => void;
+  const started = new Promise<void>((resolve) => {
+    begin = resolve;
+  });
+  mocks.environmentFetch.mockImplementationOnce(
+    () =>
+      new Promise<Response>((resolve) => {
+        finish = resolve;
+        begin();
+      }),
+  );
+  const source = fileDragProps(file)!;
+  const result = source.onDragStart({ preventDefault: vi.fn() });
+  await started;
+  window.dispatchEvent(new Event("mouseup"));
+  finish(new Response("late"));
+  await result;
+  expect(said().description).toContain("Copy file");
+  expect(bridge.prepareDrag).not.toHaveBeenCalled();
+  expect(drag).not.toHaveBeenCalled();
 });

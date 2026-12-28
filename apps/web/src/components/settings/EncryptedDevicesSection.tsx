@@ -31,6 +31,7 @@ import {
 } from "../ui/alert-dialog";
 import { Button } from "../ui/button";
 import { stackedThreadToast, toastManager } from "../ui/toast";
+import { ConnectionListError } from "./ConnectionListError";
 import { ITEM_ROW_CLASSNAME, ITEM_ROW_INNER_CLASSNAME } from "./itemRows";
 import { SettingsSection } from "./settingsLayout";
 import { formatSettingsTime } from "./settingsTime";
@@ -182,11 +183,12 @@ function EncryptedDevicesSection({
     <>
       <SettingsSection title={`Encrypted devices · ${label}`}>
         {hasLoadError ? (
-          <div className={ITEM_ROW_CLASSNAME}>
-            <p role="alert" className="text-xs text-destructive">
-              {LOAD_ERROR_MESSAGE}
-            </p>
-          </div>
+          <ConnectionListError
+            title={LOAD_ERROR_MESSAGE}
+            detail={e2eDevicesQuery.data === null ? null : "Showing the last list"}
+            pending={e2eDevicesQuery.isPending}
+            onRetry={e2eDevicesQuery.refresh}
+          />
         ) : null}
         {devices.map((device) => (
           <EncryptedDeviceListRow

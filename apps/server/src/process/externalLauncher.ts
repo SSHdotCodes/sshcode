@@ -21,6 +21,7 @@ import {
   type LaunchEditorInput,
 } from "@t3tools/contracts";
 import { resolveEditorCommand } from "@t3tools/shared/editor";
+import { BOOT_SERVICE_UNIT_ENV } from "../cloud/serviceProtocol.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   isCommandAvailable,
@@ -134,6 +135,8 @@ const BrowserLaunchEnvConfig = Config.all({
 }).pipe(Config.map(compactEnv));
 
 const CommandLookupEnvConfig = Config.all({
+  [BOOT_SERVICE_UNIT_ENV]: Config.String(BOOT_SERVICE_UNIT_ENV).pipe(Config.option),
+  XDG_RUNTIME_DIR: Config.String("XDG_RUNTIME_DIR").pipe(Config.option),
   PATH: Config.String("PATH").pipe(Config.option),
   Path: Config.String("Path").pipe(Config.option),
   path: Config.String("path").pipe(Config.option),
@@ -780,10 +783,34 @@ const resolveFileManagerRevealLaunch = Effect.fn("resolveFileManagerRevealLaunch
   return { editor: "file-manager", target, command, args: [path.dirname(target)] };
 });
 
+// A detached child still belongs to the service's cgroup, which systemd
+// clears on restart. Give apps opened by the user their own scope.
+const outsideService = Effect.fnUntraced(function* (launch: ProcessLaunch) {
+  if ((yield* HostProcess.Platform) !== "linux") return launch;
+  const env: NodeJS.ProcessEnv = yield* readCommandLookupEnv;
+  if (
+    !env[BOOT_SERVICE_UNIT_ENV]?.trim() ||
+    !env.XDG_RUNTIME_DIR?.trim() ||
+    !(yield* isCommandAvailable("systemd-run", { env })) ||
+    !(yield* isCommandAvailable(launch.command, { env }))
+  )
+    return launch;
+  return {
+    ...launch,
+    command: "systemd-run",
+    args: ["--user", "--scope", "--quiet", "--collect", "--", launch.command, ...launch.args],
+  };
+});
+
 const launchAndUnref = Effect.fn("externalLauncher.launchAndUnref")(function* (
-  launch: ProcessLaunch,
+  requested: ProcessLaunch,
   onError: (cause: unknown) => ExternalLauncherError,
-): Effect.fn.Return<void, ExternalLauncherError, ChildProcessSpawner.ChildProcessSpawner> {
+): Effect.fn.Return<
+  void,
+  ExternalLauncherError,
+  ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
+> {
+  const launch = yield* outsideService(requested);
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const command = ChildProcess.make(launch.command, launch.args, {
     ...launch.options,
@@ -803,7 +830,11 @@ const launchAndUnref = Effect.fn("externalLauncher.launchAndUnref")(function* (
 
 const launchBrowser = Effect.fn("externalLauncher.launchBrowser")(function* (
   target: string,
-): Effect.fn.Return<void, ExternalLauncherError, ChildProcessSpawner.ChildProcessSpawner> {
+): Effect.fn.Return<
+  void,
+  ExternalLauncherError,
+  ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
+> {
   const launch = yield* resolveBrowserLaunch(target);
   return yield* launchAndUnref(
     launch,
@@ -980,7 +1011,7 @@ export const make = Effect.gen(function* () {
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       ),
     launchBrowser: (target) =>
-      launchBrowser(target).pipe(
+      provideCommandResolutionServices(launchBrowser(target)).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       ),
     launchEditor: (input) =>

@@ -253,11 +253,18 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
       // A layer above the picture takes Escape itself.
       if (
         event.key !== "Escape" ||
+        event.defaultPrevented ||
         isContextMenuOpen() ||
         isConfirmDialogActive() ||
         isCommandPaletteOpen()
       )
         return;
+      // Keep the dialog's own dismiss handler from taking an IME cancellation
+      // or a repeat from closing a palette above the picture.
+      if (event.isComposing || event.keyCode === 229 || event.repeat) {
+        event.stopPropagation();
+        return;
+      }
       // Escape in a label being typed ends the label, not the whole markup.
       if (markup && event.target instanceof HTMLInputElement) return;
       event.preventDefault();

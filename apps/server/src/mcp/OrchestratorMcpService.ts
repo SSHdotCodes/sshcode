@@ -2,6 +2,7 @@ import {
   agentTargetOptions,
   antigravitySuffixedModel,
   invalidOptionSelections,
+  namedReasoningMode,
 } from "./agentEffort.ts";
 import {
   carriedModelOptions,
@@ -2650,6 +2651,8 @@ const make = Effect.gen(function* () {
      * subagents has moved on from since, so the account is balanced here like any other.
      */
     readonly routed?: boolean;
+    /** The agent's title and reason, which can name a mode it left out of the options. */
+    readonly words?: ReadonlyArray<string | undefined>;
   }): Effect.Effect<ResolvedTarget, OrchestratorMcpFailure> =>
     Effect.gen(function* () {
       const requestedInstanceId = input.target?.providerInstanceId;
@@ -3002,11 +3005,12 @@ const make = Effect.gen(function* () {
         model === providerSelection?.model ? providerSelection.options : undefined;
       const descriptors = provider.models.find((candidate) => candidate.slug === model)
         ?.capabilities?.optionDescriptors;
+      const namedMode = namedReasoningMode(model, descriptors, input.words ?? []);
       const requestedOptions = agentTargetOptions(
         descriptors,
         input.target?.options,
         inheritedOptions,
-        suffixThinking,
+        suffixThinking ?? namedMode,
       );
       if (requestedOptions !== undefined) {
         const invalid = invalidOptionSelections(requestedOptions, descriptors);
@@ -3081,6 +3085,9 @@ const make = Effect.gen(function* () {
         provider.recentFailure?.outOfCredit && account ? account.reason : undefined,
         modelFailure === undefined ? undefined : modelFailureNotice(model, modelFailure),
         trainingNotice(provider, modelSelection),
+        namedMode !== undefined && requestedOptions?.includes(namedMode)
+          ? `Set ${namedMode.id}: ${namedMode.value}, which you named beside the model.`
+          : undefined,
       ]
         .filter((part) => part !== undefined)
         .join(" ");
@@ -5313,6 +5320,7 @@ const make = Effect.gen(function* () {
                         providers,
                         skipProjectEnablementFilter: false,
                         routed: why !== undefined,
+                        words: [input.title, input.modelReason],
                       });
                       yield* refuseRecentDelegatedQuotaFailure(
                         parent.subagents,

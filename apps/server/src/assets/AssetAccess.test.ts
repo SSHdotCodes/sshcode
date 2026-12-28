@@ -266,6 +266,126 @@ describe("AssetAccess", () => {
     );
   });
 
+  it.effect("sandboxes any XML-capable GitHub media type, not only image/svg+xml", () =>
+    Effect.gen(function* () {
+      const asset = {
+        url: "https://raw.githubusercontent.com/owner/repo/main/vector.svg",
+        cwd: "/repo",
+        expiresAt: Number.MAX_SAFE_INTEGER,
+      };
+      for (const mimeType of ["image/svg+xml", "image/x-svg+xml", "image/xml", "video/foo+xml"]) {
+        const response = yield* githubMediaResponse(asset, {}).pipe(
+          Effect.provide(
+            Layer.mock(GitHubCredentials.GitHubCredentials)({
+              get: (host) => Effect.fail(new GitHubCredentials.GitHubNotSignedInError({ host })),
+            }),
+          ),
+          Effect.provideService(
+            HttpClient.HttpClient,
+            HttpClient.make((request) =>
+              Effect.succeed(
+                HttpClientResponse.fromWeb(
+                  request,
+                  new Response("<svg/>", {
+                    status: 200,
+                    headers: { "content-type": mimeType },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+        expect(response.status).toBe(200);
+        expect(response.headers["content-security-policy"]).toBe(
+          "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+        );
+      }
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "refuses GitHub media redirects to local, credentialed, non-443, or off-storage hosts",
+    () =>
+      Effect.gen(function* () {
+        const asset = {
+          url: "https://github.com/user-attachments/assets/abc-123",
+          cwd: "/repo",
+          expiresAt: Number.MAX_SAFE_INTEGER,
+        };
+        const blockedTargets = [
+          "https://127.0.0.1:8443/shot.png",
+          "https://[::1]/shot.png",
+          "https://localhost/shot.png",
+          "https://user:pass@objects.githubusercontent.com/shot.png",
+          "https://objects.githubusercontent.com:8443/shot.png",
+          "https://evil.example/shot.png",
+        ];
+        for (const target of blockedTargets) {
+          const requested: string[] = [];
+          const response = yield* githubMediaResponse(asset, {}).pipe(
+            Effect.provide(
+              Layer.mock(GitHubCredentials.GitHubCredentials)({
+                get: (host) => Effect.fail(new GitHubCredentials.GitHubNotSignedInError({ host })),
+              }),
+            ),
+            Effect.provideService(
+              HttpClient.HttpClient,
+              HttpClient.make((request) => {
+                requested.push(request.url);
+                return Effect.succeed(
+                  HttpClientResponse.fromWeb(
+                    request,
+                    request.url === asset.url
+                      ? new Response(null, { status: 302, headers: { location: target } })
+                      : new Response("secret", {
+                          status: 200,
+                          headers: { "content-type": "image/png" },
+                        }),
+                  ),
+                );
+              }),
+            ),
+          );
+          expect(response.status).toBe(502);
+          expect(requested).toEqual([asset.url]);
+        }
+
+        const allowedTargets = [
+          "https://objects.githubusercontent.com/shot.png?sig=1",
+          "https://github-production-user-asset-6210df.s3.amazonaws.com/1/shot.png",
+        ];
+        for (const target of allowedTargets) {
+          const requested: string[] = [];
+          const response = yield* githubMediaResponse(asset, {}).pipe(
+            Effect.provide(
+              Layer.mock(GitHubCredentials.GitHubCredentials)({
+                get: (host) => Effect.fail(new GitHubCredentials.GitHubNotSignedInError({ host })),
+              }),
+            ),
+            Effect.provideService(
+              HttpClient.HttpClient,
+              HttpClient.make((request) => {
+                requested.push(request.url);
+                return Effect.succeed(
+                  HttpClientResponse.fromWeb(
+                    request,
+                    request.url === asset.url
+                      ? new Response(null, { status: 302, headers: { location: target } })
+                      : new Response("ok", {
+                          status: 200,
+                          headers: { "content-type": "image/png" },
+                        }),
+                  ),
+                );
+              }),
+            ),
+          );
+          expect(response.status).toBe(200);
+          expect(requested).toEqual([asset.url, target]);
+        }
+      }).pipe(Effect.scoped),
+  );
+
   it.live("serves a safe failure when fetching signed GitHub media fails", () =>
     Effect.gen(function* () {
       const fixture = "temporary-media-query-value";

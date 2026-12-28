@@ -96,7 +96,8 @@ export const readBootstrapEnvelope = Effect.fn("readBootstrapEnvelope")(function
     });
 
     const cleanup = () => {
-      stream.removeListener("error", handleError);
+      // Closing readline detaches it while a read can still be in flight.
+      stream.on("error", () => {});
       input.removeListener("line", handleLine);
       input.removeListener("close", handleClose);
       input.close();
@@ -138,7 +139,8 @@ export const readBootstrapEnvelope = Effect.fn("readBootstrapEnvelope")(function
       resume(Effect.succeedNone);
     };
 
-    stream.once("error", handleError);
+    // readline forwards the read error on its own emitter before later stream listeners run.
+    input.on("error", handleError);
     input.once("line", handleLine);
     input.once("close", handleClose);
 

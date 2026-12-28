@@ -5,9 +5,12 @@ import {
   ORCHESTRATION_PROTOCOL_VERSION,
 } from "@t3tools/contracts";
 import {
+  RelayAuthInvalidError,
+  RelayEnvironmentConnectNotAuthorizedError,
   RelayEnvironmentConnectScope,
   type RelayEnvironmentConnectResponse,
 } from "@t3tools/contracts/relay";
+import { ownerPhoneTokenBinding } from "@t3tools/shared/dpopCommon";
 import { describe, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
@@ -61,11 +64,15 @@ const BOOTSTRAP: RelayEnvironmentConnectResponse = {
 
 type RecordedResponse = Response | ((init: RequestInit) => Response | Promise<Response>);
 
-function recordedFetch(responses: ReadonlyArray<RecordedResponse>) {
+function recordedFetch(
+  responses: ReadonlyArray<RecordedResponse>,
+  answer?: (url: string) => Response | Promise<Response>,
+) {
   const calls: Array<readonly [RequestInfo | URL, RequestInit]> = [];
   let responseIndex = 0;
   const fetchFn = ((input, init) => {
     calls.push([input, init ?? {}]);
+    if (answer !== undefined) return Promise.resolve(answer(String(input)));
     const response = responses[responseIndex++];
     return response === undefined
       ? Promise.reject(new Error(`Unexpected fetch call to ${String(input)}`))
@@ -120,7 +127,10 @@ const persistedToken = (
 
 const makeHarness = Effect.fn("TestRemoteAuthorization.makeHarness")(function* (input: {
   readonly initialToken?: TokenStore.RemoteDpopAccessToken;
-  readonly responses: ReadonlyArray<RecordedResponse>;
+  readonly responses?: ReadonlyArray<RecordedResponse>;
+  /** Answers by address instead of in order, for requests that run side by side. */
+  readonly answer?: (url: string) => Response | Promise<Response>;
+  readonly surface?: "web" | "desktop" | "mobile";
   readonly bootstrap?: RelayEnvironmentConnectResponse;
   readonly beforeBootstrap?: Effect.Effect<void, ManagedRelay.ManagedRelayClientError>;
   readonly beforePut?: Effect.Effect<void>;
@@ -150,7 +160,7 @@ const makeHarness = Effect.fn("TestRemoteAuthorization.makeHarness")(function* (
       readonly accessToken?: string;
     }>
   >([]);
-  const fetch = recordedFetch(input.responses);
+  const fetch = recordedFetch(input.responses ?? [], input.answer);
 
   const tokenStore = TokenStore.RemoteDpopAccessTokenStore.of({
     get: (environmentId) =>
@@ -226,6 +236,7 @@ const makeHarness = Effect.fn("TestRemoteAuthorization.makeHarness")(function* (
               label: "SSHCode Test",
               deviceType: "mobile",
               os: "test",
+              ...(input.surface === undefined ? {} : { surface: input.surface }),
             },
           }),
         ),
@@ -670,6 +681,9 @@ describe("RemoteEnvironmentAuthorization", () => {
         ),
         initialToken: persistedToken({ expiresAtEpochMs: 3_600_000 }),
         responses: [
+          // First try hits a relay blip; direct fallback probes an older server (404), then
+          // the 5 s retry succeeds through the relay.
+          new Response("not found", { status: 404 }),
           Response.json(DESCRIPTOR),
           accessToken("renewed-1"),
           Response.json(DESCRIPTOR),
@@ -1408,4 +1422,520 @@ describe("RemoteEnvironmentAuthorization", () => {
         ]);
       }),
   );
+
+  it.effect(
+    "falls back directly to the known tunnel address when the relay answers 504 on an expired token",
+    () =>
+      Effect.gen(function* () {
+        const expired = persistedToken({
+          accessToken: "expired-token",
+          expiresAtEpochMs: 1_000,
+        });
+        const harness = yield* makeHarness({
+          initialToken: expired,
+          upgradeHeaders: true,
+          beforeBootstrap: Effect.fail(
+            new ManagedRelay.ManagedRelayRequestFailedError({
+              action: "connect relay environment",
+              cause: new Error("504"),
+              status: 504,
+              traceId: "trace-504",
+            }),
+          ),
+          responses: [
+            Response.json({ challenge: "fresh-direct-challenge" }),
+            accessToken("direct-owner-token"),
+          ],
+        });
+
+        const authorized = yield* Effect.gen(function* () {
+          const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+          return yield* remote.authorizeDpop({ expectedEnvironmentId: ENVIRONMENT_ID });
+        }).pipe(Effect.provide(harness.layer));
+
+        expect(authorized.httpAuthorization).toMatchObject({
+          _tag: "Dpop",
+          accessToken: "direct-owner-token",
+        });
+        expect(authorized.httpBaseUrl).toBe(ENDPOINT.httpBaseUrl);
+        expect(harness.fetch.calls.map(([input]) => String(input))).toEqual([
+          `${ENDPOINT.httpBaseUrl}/api/auth/owner-challenge`,
+          `${ENDPOINT.httpBaseUrl}/api/auth/owner-token`,
+        ]);
+        const proofs = yield* Ref.get(harness.proofInputs);
+        // Neither the token that ran out nor the phone's name goes along.
+        const sent = harness.fetch.calls.map(([, init]) =>
+          init.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : init.body,
+        );
+        expect(JSON.parse(String(sent[1]))).toEqual({
+          challenge: "fresh-direct-challenge",
+          client_device_type: "mobile",
+          client_os: "test",
+        });
+        expect(JSON.stringify(harness.fetch.calls)).not.toContain("expired-token");
+        expect(proofs[0]).toEqual({
+          method: "POST",
+          url: `${ENDPOINT.httpBaseUrl}/api/auth/owner-token`,
+          accessToken: ownerPhoneTokenBinding(ENVIRONMENT_ID, "fresh-direct-challenge"),
+        });
+      }),
+  );
+
+  it.effect(
+    "races direct fallback after a short delay when the relay hangs, without waiting 10-30s",
+    () =>
+      Effect.gen(function* () {
+        const expired = persistedToken({
+          accessToken: "expired-token",
+          expiresAtEpochMs: 1_000,
+        });
+        const relayStarted = yield* Deferred.make<void>();
+        const harness = yield* makeHarness({
+          initialToken: expired,
+          upgradeHeaders: true,
+          beforeBootstrap: Deferred.succeed(relayStarted, undefined).pipe(
+            Effect.andThen(Effect.never),
+          ),
+          responses: [
+            Response.json({ challenge: "race-challenge" }),
+            accessToken("raced-direct-token"),
+          ],
+        });
+
+        yield* Effect.gen(function* () {
+          const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+          const pending = yield* remote
+            .authorizeDpop({ expectedEnvironmentId: ENVIRONMENT_ID })
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(relayStarted);
+          // Before the fallback delay, no direct request is sent.
+          yield* TestClock.adjust(1_400);
+          expect(harness.fetch.calls).toHaveLength(0);
+          // Once the fallback delay passes, direct owner auth wins immediately.
+          yield* TestClock.adjust(200);
+          const authorized = yield* Fiber.join(pending);
+          expect(authorized.httpAuthorization).toMatchObject({
+            _tag: "Dpop",
+            accessToken: "raced-direct-token",
+          });
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect(
+    "never falls back to direct auth when the relay returns a definite no (link removed or auth invalid)",
+    () =>
+      Effect.gen(function* () {
+        const expired = persistedToken({
+          accessToken: "expired-token",
+          expiresAtEpochMs: 1_000,
+        });
+        for (const relayError of [
+          new RelayEnvironmentConnectNotAuthorizedError({
+            code: "environment_connect_not_authorized",
+            reason: "environment_link_not_found",
+            traceId: "trace-unlinked",
+          }),
+          new RelayAuthInvalidError({
+            code: "auth_invalid",
+            reason: "invalid_bearer",
+            traceId: "trace-signed-out",
+          }),
+        ]) {
+          const harness = yield* makeHarness({
+            initialToken: expired,
+            upgradeHeaders: true,
+            beforeBootstrap: Effect.fail(
+              new ManagedRelay.ManagedRelayRequestFailedError({
+                action: "connect relay environment",
+                cause: relayError,
+                relayError,
+                traceId: relayError.traceId,
+              }),
+            ),
+            responses: [],
+          });
+          const failure = yield* Effect.gen(function* () {
+            const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+            return yield* remote
+              .authorizeDpop({
+                expectedEnvironmentId: ENVIRONMENT_ID,
+                directEndpoint: {
+                  httpBaseUrl: "https://mac.tailnet.ts.net",
+                  wsBaseUrl: "wss://mac.tailnet.ts.net",
+                },
+              })
+              .pipe(Effect.flip);
+          }).pipe(Effect.provide(harness.layer));
+
+          expect(failure._tag).toBe("ConnectionBlockedError");
+          expect(harness.fetch.calls).toHaveLength(0);
+        }
+      }),
+  );
+
+  it.effect(
+    "keeps the relay outage error when direct fallback fails with 401 (untrusted) or 404 (old server)",
+    () =>
+      Effect.gen(function* () {
+        const expired = persistedToken({
+          accessToken: "expired-token",
+          expiresAtEpochMs: 1_000,
+        });
+        for (const directResponses of [
+          [new Response("not found", { status: 404 })],
+          [Response.json({ challenge: "untrusted-ch" }), authInvalid()],
+        ]) {
+          const harness = yield* makeHarness({
+            initialToken: expired,
+            upgradeHeaders: true,
+            beforeBootstrap: Effect.fail(
+              new ManagedRelay.ManagedRelayRequestFailedError({
+                action: "connect relay environment",
+                cause: new Error("504"),
+                status: 504,
+                traceId: "trace-504",
+              }),
+            ),
+            responses: directResponses,
+          });
+          const failure = yield* Effect.gen(function* () {
+            const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+            return yield* remote
+              .authorizeDpop({ expectedEnvironmentId: ENVIRONMENT_ID })
+              .pipe(Effect.flip);
+          }).pipe(Effect.provide(harness.layer));
+
+          expect(failure).toMatchObject({
+            _tag: "ConnectionTransientError",
+            reason: "relay-unavailable",
+            source: "relay",
+            relayCode: "http_504",
+          });
+        }
+      }),
+  );
+
+  it.effect(
+    "preserves the known tunnel endpoint in tokenStore when direct fallback runs over LAN, and renews live sockets directly",
+    () =>
+      Effect.gen(function* () {
+        const puts = yield* Queue.unbounded<void>();
+        const harness = yield* makeHarness({
+          initialToken: persistedToken({ expiresAtEpochMs: 3_600_000 }),
+          beforeBootstrap: Effect.fail(
+            new ManagedRelay.ManagedRelayRequestFailedError({
+              action: "connect relay environment",
+              cause: new Error("504"),
+              status: 504,
+              traceId: "trace-504",
+            }),
+          ),
+          responses: [
+            Response.json(DESCRIPTOR),
+            Response.json({ challenge: "lan-renew-challenge" }),
+            accessToken("lan-renewed-token"),
+          ],
+          beforePut: Queue.offer(puts, undefined).pipe(Effect.asVoid),
+        });
+
+        yield* Effect.gen(function* () {
+          const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+          yield* remote
+            .renewDpopBeforeExpiry({
+              expectedEnvironmentId: ENVIRONMENT_ID,
+              expiresAtEpochMs: 3_600_000,
+              directEndpoint: {
+                httpBaseUrl: "http://192.168.1.50:3773",
+                wsBaseUrl: "ws://192.168.1.50:3773",
+              },
+            })
+            .pipe(Effect.forkScoped);
+          yield* TestClock.adjust(3_540_000);
+          yield* Queue.take(puts);
+          const stored = (yield* Ref.get(harness.tokens)).get(ENVIRONMENT_ID);
+          expect(stored?.accessToken).toBe("lan-renewed-token");
+          // Cached T3 Connect tunnel endpoint must stay intact, never overwritten by the LAN IP.
+          expect(stored?.endpoint).toEqual(ENDPOINT);
+        }).pipe(Effect.scoped, Effect.provide(Layer.merge(harness.layer, TestClock.layer())));
+      }),
+  );
+
+  describe("direct sign-in beside a relay that has not answered", () => {
+    const LAN = { httpBaseUrl: "http://192.168.1.50:3773", wsBaseUrl: "ws://192.168.1.50:3773" };
+    const outage = new ManagedRelay.ManagedRelayRequestFailedError({
+      action: "connect relay environment",
+      cause: new Error("504"),
+      status: 504,
+      traceId: "trace-504",
+    });
+    const linkRemovedError = new RelayEnvironmentConnectNotAuthorizedError({
+      code: "environment_connect_not_authorized",
+      reason: "environment_link_not_found",
+      traceId: "trace-unlinked",
+    });
+    const linkRemoved = new ManagedRelay.ManagedRelayRequestFailedError({
+      action: "connect relay environment",
+      cause: linkRemovedError,
+      relayError: linkRemovedError,
+      traceId: "trace-unlinked",
+    });
+    /** A computer that trusts this phone, or one that does not. */
+    const computer = (trusted = true) => {
+      let issued = 0;
+      return (url: string) => {
+        if (url.endsWith("/.well-known/t3/environment")) return Response.json(DESCRIPTOR);
+        if (url.endsWith("/api/auth/owner-challenge")) return Response.json({ challenge: "c" });
+        if (url.endsWith("/api/auth/owner-token")) {
+          issued += 1;
+          return trusted ? accessToken(`direct-${issued}`) : authInvalid();
+        }
+        if (url.endsWith("/oauth/token")) return accessToken("relay-token");
+        return new Response("unexpected", { status: 500 });
+      };
+    };
+    const expired = persistedToken({ accessToken: "expired", expiresAtEpochMs: 1_000 });
+    const asked = (harness: { fetch: { calls: ReadonlyArray<readonly [unknown, unknown]> } }) => ({
+      challenges: harness.fetch.calls.filter(([url]) => String(url).endsWith("owner-challenge"))
+        .length,
+      direct: harness.fetch.calls.filter(([url]) => String(url).endsWith("owner-token")).length,
+      relay: harness.fetch.calls.filter(([url]) => String(url).endsWith("/oauth/token")).length,
+    });
+    const settle = Effect.gen(function* () {
+      for (let i = 0; i < 500; i += 1) yield* Effect.promise(() => Promise.resolve());
+      yield* TestClock.adjust(1);
+    });
+
+    it.effect("takes the sign-in back when the relay says no after all", () =>
+      Effect.gen(function* () {
+        const relayAnswer = yield* Deferred.make<void, ManagedRelay.ManagedRelayClientError>();
+        let relay: Effect.Effect<void, ManagedRelay.ManagedRelayClientError> =
+          Deferred.await(relayAnswer);
+        const harness = yield* makeHarness({
+          initialToken: expired,
+          upgradeHeaders: true,
+          beforeBootstrap: Effect.suspend(() => relay),
+          answer: computer(),
+        });
+        yield* Effect.gen(function* () {
+          const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+          const pending = yield* remote
+            .authorizeDpop({ expectedEnvironmentId: ENVIRONMENT_ID })
+            .pipe(Effect.forkChild);
+          yield* TestClock.adjust(1_600);
+          expect((yield* Fiber.join(pending)).httpAuthorization).toMatchObject({
+            accessToken: "direct-1",
+          });
+          const refused = yield* remote.directSignInRefused!(ENVIRONMENT_ID).pipe(
+            Effect.flip,
+            Effect.forkChild({ startImmediately: true }),
+          );
+
+          yield* Deferred.fail(relayAnswer, linkRemoved);
+          expect(yield* Fiber.join(refused)).toMatchObject({
+            _tag: "ConnectionBlockedError",
+            relayReason: "environment_link_not_found",
+          });
+          yield* settle;
+          expect((yield* Ref.get(harness.tokens)).has(ENVIRONMENT_ID)).toBe(false);
+
+          // The no holds while the relay is down again, until the relay itself says yes.
+          relay = Effect.fail(outage);
+          const again = yield* remote
+            .authorizeDpop({ expectedEnvironmentId: ENVIRONMENT_ID, directEndpoint: LAN })
+            .pipe(Effect.flip);
+          expect(again).toMatchObject({ _tag: "ConnectionTransientError", source: "relay" });
+          expect(asked(harness).challenges).toBe(1);
+          relay = Effect.void;
+          yield* remote.authorizeDpopHttp({ expectedEnvironmentId: ENVIRONMENT_ID });
+          expect(asked(harness)).toEqual({ challenges: 1, direct: 1, relay: 1 });
+        }).pipe(Effect.scoped, Effect.provide(Layer.merge(harness.layer, TestClock.layer())));
+      }),
+    );
+
+    it.effect("starts no second session when the relay's yes comes late", () =>
+      Effect.gen(function* () {
+        const relayAnswer = yield* Deferred.make<void>();
+        const harness = yield* makeHarness({
+          initialToken: expired,
+          beforeBootstrap: Deferred.await(relayAnswer),
+          answer: computer(),
+        });
+        yield* Effect.gen(function* () {
+          const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+          const pending = yield* remote
+            .authorizeDpopHttp({ expectedEnvironmentId: ENVIRONMENT_ID })
+            .pipe(Effect.forkChild);
+          yield* TestClock.adjust(1_600);
+          yield* Fiber.join(pending);
+          const refused = yield* remote.directSignInRefused!(ENVIRONMENT_ID).pipe(
+            Effect.exit,
+            Effect.forkChild({ startImmediately: true }),
+          );
+          yield* Deferred.succeed(relayAnswer, undefined);
+          yield* settle;
+          expect(asked(harness)).toEqual({ challenges: 1, direct: 1, relay: 0 });
+          expect((yield* Ref.get(harness.tokens)).get(ENVIRONMENT_ID)?.accessToken).toBe(
+            "direct-1",
+          );
+          expect(refused.pollUnsafe()).toBeUndefined();
+        }).pipe(Effect.scoped, Effect.provide(Layer.merge(harness.layer, TestClock.layer())));
+      }),
+    );
+
+    it.effect("starts one session for many requests over several addresses at once", () =>
+      Effect.gen(function* () {
+        const answer = computer();
+        const release = Promise.withResolvers<void>();
+        const harness = yield* makeHarness({
+          initialToken: expired,
+          beforeBootstrap: Effect.never,
+          answer: async (url) => {
+            if (url.endsWith("owner-challenge")) await release.promise;
+            return answer(url);
+          },
+        });
+        yield* Effect.gen(function* () {
+          const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+          const requests = yield* Effect.forEach(
+            Array.from({ length: 10 }, (_, index) => index),
+            (index) =>
+              remote.authorizeDpopHttp({
+                expectedEnvironmentId: ENVIRONMENT_ID,
+                ...(index % 2 === 0 ? {} : { directEndpoint: LAN }),
+              }),
+            { concurrency: "unbounded" },
+          ).pipe(Effect.forkChild);
+          yield* TestClock.adjust(1_600);
+          yield* settle;
+          release.resolve();
+          const tokens = (yield* Fiber.join(requests)).map(
+            ({ httpAuthorization }) => httpAuthorization.accessToken,
+          );
+          expect(new Set(tokens)).toEqual(new Set(["direct-1"]));
+          expect(asked(harness)).toEqual({ challenges: 2, direct: 1, relay: 0 });
+        }).pipe(Effect.scoped, Effect.provide(Layer.merge(harness.layer, TestClock.layer())));
+      }),
+    );
+
+    it.effect("starts one session for requests that follow each other during a fast failure", () =>
+      Effect.gen(function* () {
+        const answer = computer();
+        const reached = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const harness = yield* makeHarness({
+          initialToken: expired,
+          beforeBootstrap: Effect.fail(outage),
+          answer: async (url) => {
+            if (url.endsWith("owner-token")) {
+              reached.resolve();
+              await release.promise;
+            }
+            return answer(url);
+          },
+        });
+        yield* Effect.gen(function* () {
+          const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+          const request = remote.authorizeDpopHttp({ expectedEnvironmentId: ENVIRONMENT_ID });
+          const first = yield* request.pipe(Effect.forkChild);
+          yield* Effect.promise(() => reached.promise);
+          const second = yield* request.pipe(Effect.forkChild);
+          yield* settle;
+          release.resolve();
+          yield* Fiber.join(first);
+          yield* Fiber.join(second);
+          expect(asked(harness).direct).toBe(1);
+        }).pipe(Effect.scoped, Effect.provide(Layer.merge(harness.layer, TestClock.layer())));
+      }),
+    );
+
+    it.effect("does not try a silent address twice for one failed sign-in", () =>
+      Effect.gen(function* () {
+        const relayAnswer = yield* Deferred.make<void, ManagedRelay.ManagedRelayClientError>();
+        const harness = yield* makeHarness({
+          initialToken: expired,
+          beforeBootstrap: Deferred.await(relayAnswer),
+          answer: () => Promise.reject(new TypeError("fetch failed")),
+        });
+        yield* Effect.gen(function* () {
+          const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+          const failure = yield* remote
+            .authorizeDpopHttp({ expectedEnvironmentId: ENVIRONMENT_ID })
+            .pipe(Effect.flip, Effect.forkChild);
+          yield* TestClock.adjust(1_600);
+          yield* settle;
+          yield* Deferred.fail(relayAnswer, outage);
+          expect(yield* Fiber.join(failure)).toMatchObject({ relayCode: "http_504" });
+          expect(asked(harness).challenges).toBe(1);
+        }).pipe(Effect.scoped, Effect.provide(Layer.merge(harness.layer, TestClock.layer())));
+      }),
+    );
+
+    it.effect("asks a computer that does not trust this phone once, not at every retry", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          initialToken: expired,
+          beforeBootstrap: Effect.fail(outage),
+          answer: computer(false),
+        });
+        yield* Effect.gen(function* () {
+          const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+          const attempt = remote
+            .authorizeDpop({ expectedEnvironmentId: ENVIRONMENT_ID })
+            .pipe(Effect.flip);
+          for (let i = 0; i < 20; i += 1) {
+            expect(yield* attempt).toMatchObject({ _tag: "ConnectionTransientError" });
+          }
+          expect(asked(harness)).toEqual({ challenges: 1, direct: 1, relay: 0 });
+          // The phone may have been added meanwhile.
+          yield* TestClock.adjust("5 minutes");
+          yield* attempt;
+          expect(asked(harness)).toEqual({ challenges: 2, direct: 2, relay: 0 });
+        }).pipe(Effect.scoped, Effect.provide(Layer.merge(harness.layer, TestClock.layer())));
+      }),
+    );
+
+    it.effect("still tries the home network when the tunnel's host knows no such page", () =>
+      Effect.gen(function* () {
+        const answer = computer();
+        const harness = yield* makeHarness({
+          initialToken: expired,
+          beforeBootstrap: Effect.fail(outage),
+          answer: (url) =>
+            url.startsWith(ENDPOINT.httpBaseUrl) ? new Response("", { status: 404 }) : answer(url),
+        });
+        yield* Effect.gen(function* () {
+          const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+          yield* remote
+            .authorizeDpopHttp({ expectedEnvironmentId: ENVIRONMENT_ID })
+            .pipe(Effect.flip);
+          const viaLan = yield* remote.authorizeDpopHttp({
+            expectedEnvironmentId: ENVIRONMENT_ID,
+            directEndpoint: LAN,
+          });
+          expect(viaLan.httpAuthorization.accessToken).toBe("direct-1");
+        }).pipe(Effect.provide(harness.layer));
+      }),
+    );
+
+    it.effect("is not tried by the web and desktop apps, whose keys are never trusted", () =>
+      Effect.gen(function* () {
+        for (const surface of ["web", "desktop"] as const) {
+          const harness = yield* makeHarness({
+            initialToken: expired,
+            beforeBootstrap: Effect.fail(outage),
+            answer: computer(),
+            surface,
+          });
+          yield* Effect.gen(function* () {
+            const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+            yield* remote
+              .authorizeDpopHttp({ expectedEnvironmentId: ENVIRONMENT_ID, directEndpoint: LAN })
+              .pipe(Effect.flip);
+          }).pipe(Effect.provide(harness.layer));
+          expect(harness.fetch.calls).toHaveLength(0);
+        }
+      }),
+    );
+  });
 });

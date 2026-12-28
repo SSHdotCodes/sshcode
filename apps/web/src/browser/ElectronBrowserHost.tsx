@@ -140,6 +140,7 @@ export function ElectronBrowserHost() {
             profileId={snapshot.profileId}
             zoomFactor={zoomFactor}
             serverDriven={snapshot.runtime === "server"}
+            deferNavigation={snapshot.runtime === "server" && snapshot.navStatus._tag === "Loading"}
             {...(snapshot.runtime === "server"
               ? {
                   serverRendering: {

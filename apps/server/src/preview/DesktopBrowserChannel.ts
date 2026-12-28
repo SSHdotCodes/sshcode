@@ -67,19 +67,26 @@ export class DesktopBrowserChannel extends Context.Service<
     /**
      * Waits for a tab to be attached. Subscribes before it checks, so an
      * attach landing in between is never missed. False after `timeout`, or
-     * soon when the desktop is not mounting the tab at all.
+     * soon when the desktop is not mounting the tab at all. "navigate" means the
+     * attached guest is waiting for the server to load the first address.
      */
-    readonly awaitAttached: (key: DesktopTabKey, timeout: Duration.Input) => Effect.Effect<boolean>;
+    readonly awaitAttached: (
+      key: DesktopTabKey,
+      timeout: Duration.Input,
+    ) => Effect.Effect<boolean | "navigate">;
     /** Desktop tabs as they detach. */
     readonly detached: Stream.Stream<DesktopTabKey>;
     /** Desktop tabs as they attach, including a tab coming back after its DevTools close. */
     readonly attached: Stream.Stream<DesktopTabKey>;
-    readonly isAttached: (key: DesktopTabKey) => Effect.Effect<boolean>;
+    /** What `awaitAttached` says of a tab right now. */
+    readonly isAttached: (key: DesktopTabKey) => Effect.Effect<boolean | "navigate">;
     /**
      * A one-connection CDP endpoint for an attached tab. Closing the scope
      * releases the tab on the desktop and stops the endpoint.
      */
     readonly endpoint: (key: DesktopTabKey) => Effect.Effect<string, never, Scope.Scope>;
+    /** Has the desktop load the address in a page that waits for it, without driving it. */
+    readonly load: (key: DesktopTabKey, url: string) => Effect.Effect<void>;
     /** Draws the agent's cursor over a tab the desktop renders. */
     readonly pointer: (
       key: DesktopTabKey,
@@ -96,7 +103,7 @@ const make = Effect.gen(function* () {
   const controlFd = config.desktopBrowserControlFd;
   const changes = yield* PubSub.unbounded<TabChange>();
   const publish = (change: TabChange) => PubSub.publish(changes, change);
-  const attachedTabs = new Set<string>();
+  const attachedTabs = new Map<string, true | "navigate">();
   /** Tabs the desktop mounted at some point. One that detached may come back, so it gets the full wait. */
   const mountedTabs = new Set<string>();
   const remember = (id: string) => {
@@ -116,6 +123,7 @@ const make = Effect.gen(function* () {
       attached: Stream.empty,
       isAttached: () => Effect.succeed(false),
       endpoint: () => Effect.die("No desktop app is attached to this server."),
+      load: () => Effect.void,
       pointer: () => Effect.void,
       acting: () => Effect.void,
     });
@@ -159,7 +167,7 @@ const make = Effect.gen(function* () {
           return publish({ key, type: "mounting" });
         case "attached":
           remember(id);
-          attachedTabs.add(id);
+          attachedTabs.set(id, event.awaitingNavigation ? "navigate" : true);
           return publish({ key, type: "attached" });
         case "detached": {
           attachedTabs.delete(id);
@@ -256,10 +264,11 @@ const make = Effect.gen(function* () {
               Effect.timeoutOption(limit),
               Effect.map((heard) => Option.isSome(Option.flatten(heard))),
             );
-          if (attachedTabs.has(id)) return true;
+          if (attachedTabs.has(id)) return attachedTabs.get(id)!;
           if (!mountedTabs.has(id) && !(yield* hears(MOUNTING_TIMEOUT))) return false;
           // Checked again: the first wait may have read past an attach that followed at once.
-          return attachedTabs.has(id) || (yield* hears(timeout, "attached"));
+          if (!attachedTabs.has(id)) yield* hears(timeout, "attached");
+          return attachedTabs.get(id) ?? false;
         }),
       ),
     detached: Stream.fromPubSub(changes).pipe(
@@ -270,8 +279,9 @@ const make = Effect.gen(function* () {
       Stream.filter((change) => change.type === "attached"),
       Stream.map((change) => change.key),
     ),
-    isAttached: (key) => Effect.sync(() => attachedTabs.has(keyOf(key))),
+    isAttached: (key) => Effect.sync(() => attachedTabs.get(keyOf(key)) ?? false),
     endpoint,
+    load: (key, url) => command({ type: "load", ...key, url }),
     pointer: (key, pointer) => command({ type: "pointer", ...key, ...pointer }),
     acting: (key, phase) => command({ type: "acting", ...key, phase }),
   });

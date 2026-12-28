@@ -229,8 +229,7 @@ export function ThreadDetailsCard({
             {card}
           </aside>
         ) : null
-      ) : // <Activity> hides a kept chat but not its portals: the card of the chat you left would
-      // float over the one you opened. It stays open for the way back.
+      ) : // Drop the anchored popup while its chat is hidden. Keep the open state for the way back.
       paneHidden ? null : (
         <PopoverPopup
           aria-label="Chat details"

@@ -12,6 +12,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
 
 import type {
   FilesystemEntryMetadata,
@@ -19,6 +20,7 @@ import type {
   FilesystemGetMetadataResult,
   ProjectReadFileInput,
   ProjectReadFileResult,
+  ProjectSaveFileInput,
   ProjectWriteFileInput,
   ProjectWriteFileResult,
 } from "@t3tools/contracts";
@@ -34,6 +36,13 @@ import * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
 
+import { fileSaveRevision } from "../assets/FileSave.ts";
+import {
+  parseThreadSegmentFromAttachmentId,
+  PENDING_ATTACHMENT_THREAD_SEGMENT,
+  resolveAttachmentPathById,
+} from "../attachmentStore.ts";
+import * as ServerConfig from "../config.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import { fileHeaderMimeType } from "./fileHeaderMimeType.ts";
@@ -175,7 +184,7 @@ export class WorkspaceFileSystem extends Context.Service<
      * workspace root, symlinks included.
      */
     readonly writeFile: (
-      input: ProjectWriteFileInput,
+      input: ProjectSaveFileInput,
     ) => Effect.Effect<
       ProjectWriteFileResult,
       WorkspaceFileSystemError | WorkspacePaths.WorkspacePathOutsideRootError
@@ -279,12 +288,206 @@ async function overwriteFile(
   }
 }
 
+type SaveUpload = Extract<ProjectSaveFileInput, { upload: unknown }>;
+
+const uploadRelativePath = (input: SaveUpload, target: string) =>
+  input.relativePath.slice(0, input.relativePath.lastIndexOf("/") + 1) + NodePath.basename(target);
+
+/**
+ * A Mac spells "é" in two parts, most other places as one letter, and Linux keeps both as files
+ * that look the same. Gives the spelling already in the folder, else the one-letter form that Git
+ * and agents write.
+ */
+async function spelledAsStored(directory: string, name: string) {
+  const whole = name.normalize("NFC");
+  if (name === whole && name === name.normalize("NFD")) return name;
+  const names = await NodeFSP.readdir(directory);
+  if (names.includes(name)) return name;
+  return names.find((stored) => stored.normalize("NFC") === whole) ?? whole;
+}
+
+function pendingUploadPath(attachmentsDir: string, attachmentId: string) {
+  const source =
+    parseThreadSegmentFromAttachmentId(attachmentId) === PENDING_ATTACHMENT_THREAD_SEGMENT
+      ? resolveAttachmentPathById({ attachmentsDir, attachmentId })
+      : null;
+  if (!source) throw new Error("Upload missing.");
+  return source;
+}
+
+async function copyUpload(
+  attachmentsDir: string,
+  upload: NonNullable<SaveUpload["upload"]>,
+  output: NodeFSP.FileHandle,
+) {
+  const { attachmentId, sizeBytes } = upload;
+  const source = pendingUploadPath(attachmentsDir, attachmentId);
+  const handle = await NodeFSP.open(
+    source,
+    NodeFS.constants.O_RDONLY | NodeFS.constants.O_NONBLOCK | NodeFS.constants.O_NOFOLLOW,
+  );
+  try {
+    const before = await handle.stat({ bigint: true });
+    if (!before.isFile() || before.size !== BigInt(sizeBytes))
+      throw new Error("Incomplete upload.");
+    const buffer = Buffer.allocUnsafe(Math.min(sizeBytes, 256 * 1024));
+    for (let remaining = sizeBytes; remaining > 0;) {
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(remaining, buffer.length));
+      if (!bytesRead) throw new Error("Incomplete upload.");
+      await output.writeFile(buffer.subarray(0, bytesRead));
+      remaining -= bytesRead;
+    }
+    if (
+      (await output.stat()).size !== sizeBytes ||
+      fileSaveRevision(before) !== fileSaveRevision(await handle.stat({ bigint: true }))
+    )
+      throw new Error("Upload changed.");
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Gives a whole file its name, only while that name is free.
+ * Drives without hard links (exFAT, many network and cloud mounts) take the name with an empty
+ * file and put the whole one over it. A copy would need the room twice, and a server that stops
+ * halfway would leave a piece of the file under its real name.
+ */
+async function publishNewFile(temporary: string, target: string) {
+  try {
+    await NodeFSP.link(temporary, target);
+    return;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? "";
+    if (!["ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM", "EMLINK"].includes(code)) throw error;
+  }
+  await (await NodeFSP.open(target, "wx")).close();
+  try {
+    await NodeFSP.rename(temporary, target);
+  } catch (error) {
+    await NodeFSP.unlink(target).catch(() => undefined);
+    throw error;
+  }
+}
+
+const COPY_NAME = /^\.sshcode-[0-9a-f-]{36}\.part$/;
+/** The copies this server is making right now. */
+const copying = new Set<string>();
+
+// Only remove our own two files. A previous server used a single .part file.
+async function removeCopy(copy: string) {
+  const info = await statTarget(copy);
+  if (info?.isDirectory()) {
+    // Leave the ignore rule in place if the disk refuses to remove the data.
+    await NodeFSP.rm(NodePath.join(copy, "data"), { force: true });
+    await NodeFSP.rm(NodePath.join(copy, ".gitignore"), { force: true });
+    await NodeFSP.rmdir(copy);
+  } else if (info) await NodeFSP.unlink(copy);
+}
+
+/**
+ * A server killed in the middle can leave its half copy in the project.
+ * Each copy has a note beside the uploads that says where it is. The next start follows them.
+ */
+async function removeKilledCopies(attachmentsDir: string) {
+  for (const name of await NodeFSP.readdir(attachmentsDir)) {
+    if (!COPY_NAME.test(name) || copying.has(name)) continue;
+    const note = NodePath.join(attachmentsDir, name);
+    const copy = await NodeFSP.readFile(note, "utf8");
+    if (NodePath.isAbsolute(copy) && NodePath.basename(copy) === name) {
+      try {
+        await removeCopy(copy);
+      } catch {
+        continue;
+      }
+    }
+    await NodeFSP.unlink(note);
+  }
+}
+
+/**
+ * Copy into a private sibling before publishing. A hard link creates the final name only if
+ * still free, even when two windows chose the same name. Replace applies to the file we asked
+ * about, checked again after the potentially long copy.
+ */
+async function saveUpload(
+  input: SaveUpload,
+  target: string,
+  attachmentsDir: string,
+  existing: NodeFS.BigIntStats | null,
+): Promise<ProjectWriteFileResult> {
+  const result = { relativePath: uploadRelativePath(input, target) };
+  const conflict = (info: NodeFS.BigIntStats | null) => ({
+    ...result,
+    conflict: info?.isFile() ? { revision: fileSaveRevision(info) } : {},
+  });
+  if (existing && (!existing.isFile() || input.ifRevision !== fileSaveRevision(existing)))
+    return conflict(existing);
+
+  const directory = NodePath.dirname(target);
+  const name = `.sshcode-${NodeCrypto.randomUUID()}.part`;
+  const copy = NodePath.join(directory, name);
+  const temporary = NodePath.join(copy, "data");
+  const note = NodePath.join(attachmentsDir, name);
+  let created = false;
+  copying.add(name);
+  try {
+    await NodeFSP.writeFile(note, copy).catch(() => undefined);
+    // Stage on the destination volume, including in linked worktrees and on external drives.
+    // Ignore everything in this private directory before writing the first byte of the upload.
+    await NodeFSP.mkdir(copy, { mode: 0o700 });
+    created = true;
+    await NodeFSP.writeFile(NodePath.join(copy, ".gitignore"), "*\n", { flag: "wx" });
+    // A new file gets the permissions any program here would give it. A replaced one keeps its own.
+    const output = await NodeFSP.open(
+      temporary,
+      "wx",
+      existing ? 0o600 : 0o666 | ((input.executeBits ?? 0) & 0o111),
+    );
+    try {
+      if (input.upload) await copyUpload(attachmentsDir, input.upload, output);
+      if (existing) await output.chmod(Number(existing.mode & 0o777n));
+      await output.sync();
+    } finally {
+      await output.close();
+    }
+    if ((await NodeFSP.realpath(directory)) !== directory) throw new Error("Folder changed.");
+    if (existing) {
+      const current = await statTarget(target);
+      if (!current || fileSaveRevision(current) !== input.ifRevision) return conflict(current);
+      await NodeFSP.rename(temporary, target);
+    } else {
+      try {
+        await publishNewFile(temporary, target);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        return conflict(await statTarget(target));
+      }
+    }
+    return result;
+  } finally {
+    try {
+      if (created) await removeCopy(copy);
+      await NodeFSP.unlink(note);
+    } catch {
+      // A failed cleanup leaves the note for the next start.
+    }
+    copying.delete(name);
+  }
+}
+
 /** @public Service construction is part of the canonical Effect module API. */
 export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
   const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+  const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+  // Nothing waits for it: a copy can be on a drive that does not answer.
+  yield* Effect.tryPromise(() => removeKilledCopies(attachmentsDir)).pipe(
+    Effect.ignore,
+    Effect.forkDetach,
+  );
 
   // Two windows can save the same file at the same moment. Together they would both find it
   // unchanged, and their bytes would mix.
@@ -559,7 +762,7 @@ export const make = Effect.gen(function* () {
    * rejected rather than written through.
    */
   const resolveWriteTarget = Effect.fn("WorkspaceFileSystem.resolveWriteTarget")(function* (
-    input: ProjectWriteFileInput,
+    input: ProjectSaveFileInput,
   ) {
     const target = yield* workspacePaths.resolveRelativePathWithinRoot({
       workspaceRoot: input.cwd,
@@ -583,6 +786,14 @@ export const make = Effect.gen(function* () {
     const segments = path.relative(input.cwd, target.absolutePath).split(path.sep);
     const realTargetPath = yield* Effect.tryPromise({
       try: async () => {
+        // Imports create a name in an existing folder. Never follow a link at the leaf.
+        if ("upload" in input) {
+          const parent = await NodeFSP.realpath(path.dirname(target.absolutePath));
+          return path.join(
+            parent,
+            await spelledAsStored(parent, path.basename(target.absolutePath)),
+          );
+        }
         for (let depth = segments.length; depth > 0; depth--) {
           const candidate = path.join(realWorkspaceRoot, ...segments.slice(0, depth));
           try {
@@ -623,7 +834,10 @@ export const make = Effect.gen(function* () {
    * Null for a file that is gone, or replaced by a link or special file. Read in pieces: an
    * editor's own save can be longer than what it can open.
    */
-  const revisionOnDisk = async (filePath: string): Promise<string | null> => {
+  const revisionOnDisk = async (
+    filePath: string,
+    expectedSize?: number,
+  ): Promise<string | null> => {
     let handle: NodeFSP.FileHandle | undefined;
     try {
       handle = await NodeFSP.open(
@@ -633,7 +847,8 @@ export const make = Effect.gen(function* () {
           (NodeFS.constants.O_NOFOLLOW ?? 0),
       );
       const stat = await handle.stat({ bigint: true });
-      if (!stat.isFile()) return null;
+      if (!stat.isFile() || (expectedSize !== undefined && stat.size !== BigInt(expectedSize)))
+        return null;
       const revision = await fileRevision(handle, Number(stat.size));
       return (await stillAtPath(filePath, stat)) ? revision : null;
     } catch {
@@ -641,6 +856,28 @@ export const make = Effect.gen(function* () {
     } finally {
       await handle?.close().catch(() => undefined);
     }
+  };
+
+  // The original save may still be publishing. Check under the same path lock and
+  // compare the whole file, including binary content beyond the preview limit.
+  const checkUpload = async (
+    input: SaveUpload,
+    target: string,
+    info: NodeFS.BigIntStats | null,
+  ): Promise<ProjectWriteFileResult> => {
+    const relativePath = uploadRelativePath(input, target);
+    const size = input.upload?.sizeBytes ?? 0;
+    const different = { relativePath, conflict: {} };
+    if (!info?.isFile() || info.size !== BigInt(size)) return different;
+    if (input.upload) {
+      const source = pendingUploadPath(attachmentsDir, input.upload.attachmentId);
+      const expected = await revisionOnDisk(source, size);
+      if (!expected || expected !== (await revisionOnDisk(target, size))) return different;
+    }
+    const current = await statTarget(target);
+    return current && fileSaveRevision(info) === fileSaveRevision(current)
+      ? { relativePath }
+      : different;
   };
 
   /** Gives the revision now on disk. Holds the file's lock. */
@@ -716,7 +953,29 @@ export const make = Effect.gen(function* () {
             cause,
           }),
       });
-      const write = writeResolved(input, target.realTargetPath);
+      const write =
+        "upload" in input
+          ? Effect.tryPromise({
+              try: () =>
+                input.checkOnly
+                  ? checkUpload(input, target.realTargetPath, info)
+                  : saveUpload(input, target.realTargetPath, attachmentsDir, info),
+              catch: (cause) =>
+                new WorkspaceFileSystemOperationError({
+                  workspaceRoot: input.cwd,
+                  relativePath: input.relativePath,
+                  resolvedPath: target.realTargetPath,
+                  operationPath: target.realTargetPath,
+                  operation: "write-file",
+                  cause,
+                }),
+            })
+          : writeResolved(input, target.realTargetPath).pipe(
+              Effect.map((revision): ProjectWriteFileResult => ({
+                relativePath: target.relativePath,
+                revision,
+              })),
+            );
       return yield* info !== null && info.nlink > 1n
         ? writeLocks.withLock(`inode:${info.dev}:${info.ino}`, write)
         : write;
@@ -725,9 +984,9 @@ export const make = Effect.gen(function* () {
     const writing = yield* writeLocks
       .withLock(target.realTargetPath, save)
       .pipe(Effect.forkDetach({ startImmediately: true }));
-    const revision = yield* Fiber.join(writing);
-    yield* workspaceEntries.refresh(input.cwd);
-    return { relativePath: target.relativePath, revision };
+    const result = yield* Fiber.join(writing);
+    if (!result.conflict) yield* workspaceEntries.refresh(input.cwd);
+    return result;
   });
 
   return WorkspaceFileSystem.of({ getMetadata, readFile, writeFile });

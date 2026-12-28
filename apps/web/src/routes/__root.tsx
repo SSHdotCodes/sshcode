@@ -17,6 +17,7 @@ import { APP_DISPLAY_NAME } from "../branding";
 import { DocumentTitleSync } from "../components/DocumentTitleSync";
 import { AppDialogHosts } from "../components/AppDialogHosts";
 import { AppearanceSync } from "../components/AppearanceSync";
+import { WorkspaceShortcuts } from "../components/WorkspaceShortcuts";
 import { AppSidebarLayout } from "../components/AppSidebarLayout";
 import {
   BotDialogsHost,
@@ -264,6 +265,7 @@ function RootRouteView() {
   const appShell = (
     <CommandPalette>
       <AppSidebarLayout>
+        <WorkspaceShortcuts />
         <ChatSurfaceHost />
         <Outlet />
       </AppSidebarLayout>

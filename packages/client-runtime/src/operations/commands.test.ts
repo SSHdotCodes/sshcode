@@ -1702,46 +1702,57 @@ describe("V2 environment commands", () => {
   // A dead socket reaches the caller as a protocol error, or as an interrupt when
   // the supervisor closes the session before the protocol reports the error.
   it.effect.each([
-    ["protocol error", Effect.suspend(() => Effect.fail(socketClosed()))],
-    ["session close", Effect.failCause(Cause.interrupt())],
-  ] as const)("retries a message dispatch lost to a %s with the same command id", ([, loss]) =>
-    Effect.gen(function* () {
-      const commands: OrchestrationV2Command[] = [];
-      const supervisor = yield* makeSupervisor({ commands, projects: [] });
-      const healthySession = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
-      const firstAttemptLost = yield* Deferred.make<void>();
-      const lostClient = {
-        ...healthySession.client,
-        [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
-          Effect.gen(function* () {
-            commands.push(command);
-            yield* SubscriptionRef.set(supervisor.session, Option.none());
-            yield* Deferred.succeed(firstAttemptLost, undefined);
-            return yield* loss;
-          }),
-      } as unknown as WsRpcProtocolClient;
-      yield* SubscriptionRef.set(
-        supervisor.session,
-        Option.some({ ...healthySession, client: lostClient }),
-      );
+    ["protocol error", Effect.suspend(() => Effect.fail(socketClosed())), undefined],
+    ["session close", Effect.failCause(Cause.interrupt()), undefined],
+    [
+      "protocol error in an open chat",
+      Effect.suspend(() => Effect.fail(socketClosed())),
+      Effect.never,
+    ],
+    ["session close in an open chat", Effect.failCause(Cause.interrupt()), Effect.never],
+  ] as const)(
+    "retries a message dispatch lost to a %s with the same command id",
+    ([, loss, recorded]) =>
+      Effect.gen(function* () {
+        const commands: OrchestrationV2Command[] = [];
+        const supervisor = yield* makeSupervisor({ commands, projects: [] });
+        const healthySession = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
+        const firstAttemptLost = yield* Deferred.make<void>();
+        const lostClient = {
+          ...healthySession.client,
+          [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
+            Effect.gen(function* () {
+              commands.push(command);
+              yield* SubscriptionRef.set(supervisor.session, Option.none());
+              yield* Deferred.succeed(firstAttemptLost, undefined);
+              return yield* loss;
+            }),
+        } as unknown as WsRpcProtocolClient;
+        yield* SubscriptionRef.set(
+          supervisor.session,
+          Option.some({ ...healthySession, client: lostClient }),
+        );
 
-      const sendFiber = yield* startThreadTurn(helloTurn("lost-ack", true)).pipe(
-        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
-        Effect.forkChild,
-      );
-      yield* Deferred.await(firstAttemptLost);
-      yield* SubscriptionRef.set(supervisor.session, Option.some(healthySession));
-      const exit = yield* Fiber.await(sendFiber);
+        const sendFiber = yield* startThreadTurn(helloTurn("lost-ack", true), recorded).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.forkChild,
+        );
+        yield* Deferred.await(firstAttemptLost);
+        yield* SubscriptionRef.set(supervisor.session, Option.some(healthySession));
+        const exit = yield* Fiber.await(sendFiber);
 
-      expect(commands.map((command) => [command.type, command.commandId])).toEqual([
-        ["message.dispatch", "command-lost-ack"],
-        ["message.dispatch", "command-lost-ack"],
-      ]);
-      expect(Exit.isSuccess(exit)).toBe(true);
-    }).pipe(Effect.provide(layerTestCrypto)),
+        expect(commands.map((command) => [command.type, command.commandId])).toEqual([
+          ["message.dispatch", "command-lost-ack"],
+          ["message.dispatch", "command-lost-ack"],
+        ]);
+        expect(Exit.isSuccess(exit)).toBe(true);
+      }).pipe(Effect.provide(layerTestCrypto)),
   );
 
-  it.effect("replays a silent dispatch on the same session with the original payload", () =>
+  it.effect.each([
+    ["a closed chat", undefined],
+    ["an open chat that never shows it", Effect.never],
+  ] as const)("replays a silent dispatch from %s with the original payload", ([, recorded]) =>
     Effect.gen(function* () {
       const commands: OrchestrationV2Command[] = [];
       const supervisor = yield* makeSupervisor({ commands, projects: [] });
@@ -1760,7 +1771,7 @@ describe("V2 environment commands", () => {
           } as unknown as WsRpcProtocolClient,
         }),
       );
-      const sending = yield* startThreadTurn(helloTurn("silent-ack", true)).pipe(
+      const sending = yield* startThreadTurn(helloTurn("silent-ack", true), recorded).pipe(
         Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
         Effect.forkChild,
       );

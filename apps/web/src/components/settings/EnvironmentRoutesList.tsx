@@ -1,4 +1,4 @@
-import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
+import { usePrivacyLabel, usePrivacyMode } from "../../hooks/usePrivacyMode";
 import {
   DndContext,
   type DragEndEvent,
@@ -21,7 +21,6 @@ import {
   type ConnectionRoute,
   connectionRouteAddress,
   connectionRouteId,
-  connectionRouteLabel,
   connectionRoutes,
   isLearned,
 } from "@t3tools/client-runtime/connection";
@@ -37,7 +36,16 @@ import type { EnvironmentPresentation } from "~/state/environments";
 import { usePreparedConnection } from "~/state/session";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { Button } from "../ui/button";
+import { formatDesktopSshTarget, routeName } from "./EnvironmentRow";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+
+function routeTitle(route: ConnectionRoute, hidden: boolean) {
+  return !hidden &&
+    route.profile._tag === "Some" &&
+    route.profile.value._tag === "SshConnectionProfile"
+    ? `SSH ${formatDesktopSshTarget(route.profile.value.target)}`
+    : routeName(route);
+}
 
 /**
  * The ways this client reaches one saved machine, preferred first. Drag to
@@ -46,11 +54,14 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
  */
 export function EnvironmentRoutesList({
   environment,
+  offersRelay,
   onAddRoute,
 }: {
   readonly environment: EnvironmentPresentation;
+  readonly offersRelay?: boolean;
   readonly onAddRoute: () => void;
 }) {
+  const hidden = usePrivacyMode();
   const name = usePrivacyLabel()("Computer", environment.environmentId, environment.label);
   const saved = connectionRoutes(environment.entry);
   const savedIds = saved.map((route) => connectionRouteId(route.target));
@@ -81,9 +92,9 @@ export function EnvironmentRoutesList({
   // Removing a paired route forgets its credential, so it asks first, like
   // on mobile. No mounted confirm host means no removal.
   const confirmRemove = async (route: ConnectionRoute) => {
-    const address = connectionRouteAddress(route);
+    const address = hidden ? null : connectionRouteAddress(route);
     const confirmed = await requestConfirmDialog(
-      `Remove ${connectionRouteLabel(route)} route?${address === null ? "" : `\n${address}`}`,
+      `Remove ${routeTitle(route, hidden)} route?${address === null ? "" : `\n${address}`}`,
       { variant: "destructive" },
     );
     if (confirmed !== true) return;
@@ -109,14 +120,19 @@ export function EnvironmentRoutesList({
   };
 
   return (
-    <div className="mt-2 border-t border-border/50 py-2">
+    <div className="mt-2 border-t border-border/50 pt-2">
+      {routes.length > 1 ? (
+        <p className="text-xs text-muted-foreground">
+          Drag to change which route SSHCode tries first.
+        </p>
+      ) : null}
       <DndContext
         sensors={sensors}
         collisionDetection={closestCenter}
         modifiers={[restrictToVerticalAxis, restrictToParentElement]}
         accessibility={reorderAccessibility(order, (id) => {
           const route = byId.get(id);
-          return route && connectionRouteLabel(route);
+          return route && routeTitle(route, hidden);
         })}
         onDragEnd={handleDragEnd}
       >
@@ -143,6 +159,9 @@ export function EnvironmentRoutesList({
           <PlusIcon className="size-3" />
           Add route
         </Button>
+        {offersRelay && !hidden ? (
+          <span className="ml-1 text-xs text-muted-foreground">Also listed in T3 Connect.</span>
+        ) : null}
       </div>
     </div>
   );
@@ -162,8 +181,9 @@ function SortableRouteRow({
   readonly onRemove: () => void;
 }) {
   const id = connectionRouteId(route.target);
-  const label = connectionRouteLabel(route);
-  const address = connectionRouteAddress(route);
+  const hidden = usePrivacyMode();
+  const label = routeTitle(route, hidden);
+  const address = hidden ? null : connectionRouteAddress(route);
   const {
     attributes,
     listeners,
@@ -184,7 +204,7 @@ function SortableRouteRow({
       )}
     >
       <div className="min-w-0 flex-1">
-        <p className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+        <p className="flex flex-wrap items-center gap-1.5 text-xs font-medium wrap-anywhere text-foreground">
           {label}
           {inUse ? (
             <span className="rounded-sm bg-success/12 px-1 text-2xs font-normal text-success-foreground">
@@ -193,7 +213,7 @@ function SortableRouteRow({
           ) : null}
         </p>
         {address !== null ? (
-          <p className="truncate text-2xs text-muted-foreground">
+          <p className="wrap-anywhere text-2xs text-muted-foreground">
             {address}
             {isLearned(route) ? " · found automatically" : ""}
           </p>

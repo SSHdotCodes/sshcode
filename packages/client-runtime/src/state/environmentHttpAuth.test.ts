@@ -404,6 +404,19 @@ describe("authenticated environment HTTP requests", () => {
     }),
   );
 
+  it.effect("only asks for a downloadable transcript on explicit export", () =>
+    Effect.gen(function* () {
+      const harness = makeHarness(() => Response.json(encodeThreadTranscript(TRANSCRIPT)));
+      for (const forExport of [true, false]) {
+        const input = { ...harness.input, threadId: TRANSCRIPT.threadId, forExport };
+        yield* fetchEnvironmentThreadTranscript(input).pipe(Effect.provide(harness.httpLayer));
+      }
+      const accepts = harness.calls.map((call) => new Headers(call.init.headers).get("accept"));
+      expect(accepts[0]).toBe("application/vnd.sshcode.transcript+json, application/json");
+      expect(accepts[1]).not.toBe(accepts[0]);
+    }),
+  );
+
   // MCP-created thread ids contain ":", which the request path percent-encodes.
   // The DPoP proof must sign the URL that is actually sent, or the environment
   // rejects it as a URL mismatch.

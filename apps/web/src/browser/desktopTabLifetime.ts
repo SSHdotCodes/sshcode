@@ -1,3 +1,4 @@
+import type { DesktopPreviewTabDefaults } from "@t3tools/contracts";
 import { previewBridge } from "~/components/preview/previewBridge";
 
 import { browserDefaultTabState, resolveBrowserDefaults } from "./browserDefaults";
@@ -47,7 +48,7 @@ export interface AcquiredDesktopTab {
 /** `serverTab` names the server tab this desktop tab renders, so the server can drive it. */
 export function acquireDesktopTab(
   tabId: string,
-  serverTab?: { readonly threadId: string; readonly tabId: string },
+  serverTab?: DesktopPreviewTabDefaults["serverTab"],
 ): AcquiredDesktopTab {
   const current =
     leases.get(tabId) ??

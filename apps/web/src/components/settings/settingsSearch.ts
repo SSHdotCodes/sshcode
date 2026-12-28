@@ -743,14 +743,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "snooze-limited-threads",
     title: "Snooze limited chats",
     to: "/settings/chats",
-    searchTerms: ["usage quota rate limit reset wake recover continue"],
+    searchTerms: ["usage limits quota rate limit reset wake recover continue"],
   },
   {
     id: "auto-resume-limited-threads",
     title: "Continue stopped chats",
     to: "/settings/chats",
     searchTerms: [
-      "usage quota rate limit reset recover continue auto-resume sign in login signed out",
+      "usage limits quota rate limit reset recover continue auto-resume sign in login signed out",
     ],
   },
   {
@@ -964,7 +964,10 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "provider-update-checks",
     title: "Provider update checks",
     to: "/settings/general",
-    searchTerms: ["installed cli versions newer available codex claude cursor grok opencode"],
+    searchTerms: [
+      "Updates & background work",
+      "installed cli versions newer available codex claude cursor grok opencode",
+    ],
     scope: "environment-defaults",
   },
   {
@@ -982,6 +985,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/general",
     scope: "project-defaults",
     searchTerms: [
+      "Updates & background work",
       "resume running active interrupted work restart reboot machine crash desktop update automatically",
     ],
   },

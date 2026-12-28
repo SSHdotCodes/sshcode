@@ -23,6 +23,7 @@ import type {
   ProjectSearchEntriesResult,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { splitFilePathPosition } from "@t3tools/shared/fileLinks";
 import { isExplicitRelativePath, isWindowsAbsolutePath } from "@t3tools/shared/path";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
@@ -268,14 +269,26 @@ export const make = Effect.gen(function* () {
     input: { readonly cwd: string; readonly query: string; readonly limit: number },
   ) {
     if (input.query === "" || /[!*?{]/.test(input.query)) return found;
-    const words = input.query.replace(/(?::\d+){1,2}$/, "").split(/\s+/);
+    const tracked = yield* Cache.get(trackedLinks, input.cwd);
+    if (tracked.length === 0) return found;
+    const matches = (file: string, words: string[]) => {
+      const text = file.toLowerCase().replace(/[[{]/g, "");
+      return words.every((word) => text.includes(word));
+    };
+    // A pasted line range may also be part of an actual filename.
+    const { path: bare } = splitFilePathPosition(input.query);
+    const typed = input.query.split(/\s+/);
+    const words =
+      bare &&
+      bare !== input.query &&
+      !found.entries.some((entry) => matches(entry.path, typed)) &&
+      !tracked.some((link) => matches(link, typed))
+        ? bare.split(/\s+/)
+        : typed;
     const name = words.at(-1)!.split("/").at(-1)!;
     const nameOf = (file: string) => file.slice(file.lastIndexOf("/") + 1).toLowerCase();
     const shown = new Set(found.entries.map((entry) => entry.path));
-    const fitting = (yield* Cache.get(trackedLinks, input.cwd)).filter((link) => {
-      const text = link.toLowerCase().replace(/[[{]/g, "");
-      return !shown.has(link) && words.every((word) => text.includes(word));
-    });
+    const fitting = tracked.filter((link) => !shown.has(link) && matches(link, words));
     if (fitting.length === 0) return found;
     const links = (yield* Effect.promise(async () => {
       const root = await NodeFSP.realpath(input.cwd).catch(() => input.cwd);

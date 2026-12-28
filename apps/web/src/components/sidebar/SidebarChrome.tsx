@@ -26,6 +26,7 @@ import {
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { readPullRequestListPreferences } from "../pullRequest/pullRequestListPreferences";
 import { isSidebarUtilityPage, useNavigateToMainApp } from "./mainAppLocation";
+import { SidebarConnectionNotice } from "./SidebarConnectionNotice";
 import { SidebarThreadUndoNotice } from "./SidebarThreadUndoNotice";
 import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
 import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
@@ -306,6 +307,7 @@ export const SidebarChromeFooter = memo(function SidebarChromeFooter({ bar }: { 
     return (
       <>
         <SidebarFooter data-discord-footer={false} className="empty:hidden">
+          <SidebarConnectionNotice />
           <SidebarThreadUndoNotice />
           <SidebarProviderUpdatePill />
           <SidebarUpdateArchitectureWarning />
@@ -316,6 +318,7 @@ export const SidebarChromeFooter = memo(function SidebarChromeFooter({ bar }: { 
   }
   return (
     <SidebarFooter data-discord-footer={mode === "discord"}>
+      <SidebarConnectionNotice />
       <SidebarThreadUndoNotice />
       <SidebarProviderUpdatePill />
       <SidebarUpdateArchitectureWarning />

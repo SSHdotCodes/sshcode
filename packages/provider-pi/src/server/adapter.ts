@@ -136,6 +136,7 @@ import {
   PI_T3_COMPACTION_POINT_COMMAND,
   PI_T3_COMPACTION_POINT_STATUS,
   PI_T3_PREPARED_COMPACTION_COMMAND,
+  PI_T3_SKILL_RANGE_COMMAND,
   piApprovalPrompt,
 } from "./mcpExtensionSource.ts";
 
@@ -4624,6 +4625,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const resolvePromptPayload = Effect.fnUntraced(function* (
         text: string,
         attachments: ReadonlyArray<ChatAttachment>,
+        requestLength = text.length,
       ) {
         const images: Array<{ type: "image"; data: string; mimeType: string }> = [];
         for (const attachment of attachments) {
@@ -4643,7 +4645,17 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           attachments,
           resolveAttachmentPath: host.resolveAttachmentPath,
         });
-        return { message, images };
+        // Pi's input hook sees the whole prompt including attachment paths.
+        // Tell it where to scan only if other text could trigger a skill.
+        const start = Math.max(0, text.length - requestLength);
+        const markRequest =
+          /\p{Sc}/u.test(text.slice(0, start)) || /\p{Sc}/u.test(message.slice(text.length))
+            ? request({
+                type: "prompt",
+                message: `/${PI_T3_SKILL_RANGE_COMMAND} ${start} ${text.length} ${message.length}`,
+              })
+            : Effect.void;
+        return { message, images, markRequest };
       });
 
       const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
@@ -4823,7 +4835,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               : parsePiCompactCommand(turnInput.message.text);
             const payload =
               !continuation && compactCommand === null
-                ? yield* resolvePromptPayload(turnInput.message.text, turnInput.message.attachments)
+                ? yield* resolvePromptPayload(
+                    turnInput.message.text,
+                    turnInput.message.attachments,
+                    turnInput.message.requestLength,
+                  )
                 : null;
             const startedAt = yield* DateTime.now;
             const syntheticNativeTurnId = `${state.providerThread.id}:attempt:${turnInput.attemptId}`;
@@ -4909,6 +4925,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               if (wake !== null && wake.state.providerThread.appThreadId !== turnInput.threadId) {
                 return yield* protocolError("Pi native wake belongs to a different app thread");
               }
+              if (payload !== null) yield* payload.markRequest;
               pendingWake = null;
               state.providerThread = {
                 ...turnInput.providerThread,
@@ -5025,6 +5042,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 ? yield* resolvePromptPayload(
                     steerInput.message.text,
                     steerInput.message.attachments,
+                    steerInput.message.requestLength,
                   )
                 : null;
             // Pi can open a dialog while expanding a slash command. The event pump
@@ -5042,6 +5060,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                     kind: "steer",
                   });
                 } else if (payload !== null) {
+                  yield* payload.markRequest;
                   const prompt = {
                     type: "prompt",
                     message: payload.message,

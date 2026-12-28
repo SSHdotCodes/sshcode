@@ -1449,6 +1449,8 @@ export type OrchestrationV2ProviderThread = typeof OrchestrationV2ProviderThread
 
 export const OrchestrationV2HistoricalMessage = Schema.Struct({
   role: Schema.Literals(["user", "assistant"]),
+  /** A user-role prompt supplied by an agent, a schedule or a notification. */
+  automatedPrompt: Schema.optionalKey(Schema.Literal(true)),
   text: Schema.String,
   runStatus: Schema.optional(Schema.String),
   threadId: ThreadId,
@@ -2745,6 +2747,10 @@ export const OrchestrationV2ThreadProjection = Schema.Struct({
   updatedAt: Schema.DateTimeUtc,
 });
 export type OrchestrationV2ThreadProjection = typeof OrchestrationV2ThreadProjection.Type;
+
+/** Downloads request the full transcript. Plain JSON remains the fallback for older servers. */
+export const THREAD_TRANSCRIPT_EXPORT_ACCEPT =
+  "application/vnd.sshcode.transcript+json, application/json";
 
 export const OrchestrationV2ThreadTranscript = Schema.Struct({
   threadId: ThreadId,
@@ -4617,6 +4623,8 @@ export type OrchestrationV2ServerCommand =
       };
       /** Server-owned redelivery after the adapter returned an unsupported steer. */
       readonly declinedSteerTurnId?: ProviderTurnId;
+      /** Reserved by the original steer, including while the provider is deciding. */
+      readonly steerQueuePosition?: number | undefined;
       /** Server-owned redelivery of a steer the turn refused; the turn stays steerable. */
       readonly refusedSteerTurnId?: ProviderTurnId;
       readonly linkedPeer?: ThreadLinkPeer;

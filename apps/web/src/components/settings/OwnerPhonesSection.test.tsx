@@ -316,6 +316,12 @@ describe("OwnerPhonesSection (web)", () => {
 
     expect(host.querySelector('[role="alert"]')?.textContent).toBe("Couldn't load your phones.");
     expect(host.textContent).toContain("Phone AAAA-BBBB-CCCC-DDDD");
+    expect(host.textContent).toContain("Showing the last list");
+    act(() =>
+      [...host.querySelectorAll("button")].find((b) => b.textContent === "Try again")!.click(),
+    );
+    expect(state.refresh).toHaveBeenCalledOnce();
+    expect(state.startPairing).not.toHaveBeenCalled();
   });
 
   it("names the phone a new one replaces", () => {

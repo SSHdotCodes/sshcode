@@ -36,6 +36,13 @@ describe("Pierre file icons", () => {
     assert.equal(resolvePierreIconForEntry("vite.config.ts", "file")?.token, "vite");
   });
 
+  it.each([
+    ["package.json", "npm"],
+    ["config/tsconfig.json", "typescript"],
+  ])("keeps the color of the built-in icon assigned to %s", (path, token) => {
+    assert.equal(resolvePierreIconForEntry(path, "file")?.token, token);
+  });
+
   it("uses built-in Pierre icons where available", () => {
     assert.equal(resolvePierreIconForEntry("package.json", "file")?.name, "file-tree-builtin-npm");
     assert.equal(
@@ -63,7 +70,9 @@ describe("Pierre file icons", () => {
       [
         ...Object.values(T3_PIERRE_ICONS.byFileName),
         ...Object.values(T3_PIERRE_ICONS.byFileExtension),
-      ].filter((name) => name.startsWith("t3-")),
+      ]
+        .map((entry) => (typeof entry === "string" ? entry : entry.name))
+        .filter((name) => name.startsWith("t3-")),
     );
     for (const iconName of customIconNames) {
       assert.include(T3_PIERRE_ICONS.spriteSheet, `id="${iconName}"`);

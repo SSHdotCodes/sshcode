@@ -153,6 +153,36 @@ describe("queued run delivery order", () => {
   });
 });
 
+it("lets no later wake pass the messages behind a steer that came back", () => {
+  const queued = (id: string, ordinal: number, queuePosition: number, time: string) => ({
+    id: `run:${id}`,
+    ordinal,
+    queuePosition,
+    requestedAt: at(time),
+    status: "queued",
+    userMessageId: `message:${id}`,
+  });
+  const projection = {
+    messages: [
+      { id: "message:refused" },
+      { id: "message:second" },
+      { id: "message:wake", delegatedCompletion },
+    ],
+    runs: [
+      queued("second", 2, 4_000_000, "10:01:00"),
+      queued("wake", 3, 6_000_000, "10:02:00"),
+      // It was first in line, steered, and got its place back when the turn refused it.
+      queued("refused", 4, 2_000_000, "10:05:00"),
+    ],
+  } as never;
+
+  expect(queuedRunsInDeliveryOrder(projection).map((run) => run.id)).toEqual([
+    "run:refused",
+    "run:second",
+    "run:wake",
+  ]);
+});
+
 it("reports the actual queue ahead of a send, including a moved message and a held run", () => {
   const runs = [
     { id: "done", status: "completed", requestedAt: at("07:00:00") },

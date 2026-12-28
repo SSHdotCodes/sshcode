@@ -24,7 +24,7 @@ afterEach(async () => {
 
 // React before 19.3 only looked at a store again when it told its listeners something. A view
 // behind another chat has no listeners, so what changed meanwhile (light to dark, say) stayed
-// unseen: code blocks came back in the colors of the old theme. See patches/react-dom@19.2.6.patch.
+// unseen: code blocks came back in the colors of the old theme. See React #36947.
 it("shows a returning chat what changed in a store while it was hidden", async () => {
   let theme = "light";
   const listeners = new Set<() => void>();

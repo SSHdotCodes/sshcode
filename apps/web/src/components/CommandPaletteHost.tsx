@@ -151,12 +151,23 @@ export function CommandPalette({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
-    if (!state.open || state.mode === "command") return;
+    if (!state.open) return;
     const onEscapeKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229 || event.key !== "Escape") return;
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        readConfirmDialogState().status === "confirming"
+      )
+        return;
+      if (event.isComposing || event.keyCode === 229) {
+        event.stopPropagation();
+        return;
+      }
+      // Holding Escape after leaving file search must not dismiss the palette too.
+      if (!event.repeat && state.mode === "command") return;
       event.preventDefault();
       event.stopPropagation();
-      toggleMode("command");
+      if (!event.repeat) toggleMode("command");
     };
     window.addEventListener("keydown", onEscapeKeyDown, true);
     return () => window.removeEventListener("keydown", onEscapeKeyDown, true);
@@ -267,22 +278,25 @@ export function CommandPalette({ children }: { children: ReactNode }) {
 
   useEffect(
     () =>
-      onOpenCommandPalette((detail) => {
-        if (detail.open === "new-thread-in") {
-          openNewThreadIn();
-        } else if (detail.open === "add-project") {
-          openAddProject();
-        } else if (detail.query !== undefined) {
-          dispatch({
-            _tag: "OpenSearch",
-            query: detail.query,
-            ...(detail.linkedThreads ? { linkedThreads: detail.linkedThreads } : {}),
-          });
-        } else {
-          dispatch({ _tag: "SetOpen", open: true });
-        }
-      }),
-    [dispatch, openAddProject, openNewThreadIn],
+      onOpenCommandPalette(
+        (detail) => {
+          if (detail.open === "new-thread-in") {
+            openNewThreadIn();
+          } else if (detail.open === "add-project") {
+            openAddProject();
+          } else if (detail.query !== undefined) {
+            dispatch({
+              _tag: "OpenSearch",
+              query: detail.query,
+              ...(detail.linkedThreads ? { linkedThreads: detail.linkedThreads } : {}),
+            });
+          } else {
+            dispatch({ _tag: "SetOpen", open: true });
+          }
+        },
+        () => setOpen(false),
+      ),
+    [dispatch, openAddProject, openNewThreadIn, setOpen],
   );
 
   return (

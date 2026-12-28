@@ -35,6 +35,8 @@ import * as ModelManifest from "./ModelManifest.ts";
 import * as ProviderMaintenanceRunner from "./providerMaintenanceRunner.ts";
 import { HarnessUpdateDeferredError, installRelease, lastUpdate } from "./HarnessRollout.ts";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
+import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
+import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import type { ProviderInstallation } from "@t3tools/provider-core/server/maintenance";
 import {
   makeProviderMaintenanceCapabilities,
@@ -2091,6 +2093,49 @@ it.effect(
       );
       assert.deepStrictEqual(order, [CODEX_INSTANCE_ID, gateway]);
     }),
+);
+
+it.effect(
+  "an unchanged automatic catalog check leaves a quiet provider on its longer interval",
+  () =>
+    Effect.gen(function* () {
+      let checks = 0;
+      let snapshot = baseProvider;
+      const provider = yield* makeManagedServerProvider({
+        resolveMaintenance: () => Effect.succeed(lifecycleFor(CODEX_DRIVER)),
+        getSettings: Effect.succeed({}),
+        streamSettings: Stream.empty,
+        haveSettingsChanged: () => false,
+        initialSnapshot: () => Effect.succeed(baseProvider),
+        checkProvider: Effect.sync(() => {
+          checks++;
+          return snapshot;
+        }),
+        refreshInterval: Duration.minutes(5),
+      });
+      const automatic = ProviderMaintenanceRunner.refreshHarnessCatalogs(
+        {
+          getProviders: Effect.succeed([baseProvider]),
+          refreshHarnessModels: () => provider.refresh.pipe(Effect.asVoid),
+        },
+        new Set(),
+      );
+      // Startup and two unchanged timer checks. The next one is due at 35 minutes.
+      yield* TestClock.adjust("16 minutes");
+      assert.equal(checks, 3);
+      yield* automatic;
+      assert.equal(checks, 4);
+      yield* TestClock.adjust("6 minutes");
+      assert.equal(checks, 4);
+      snapshot = { ...baseProvider, version: "2.0.0" };
+      yield* automatic;
+      assert.equal(checks, 5);
+      yield* TestClock.adjust("5 minutes");
+      assert.equal(checks, 6);
+      yield* provider.refresh;
+      yield* TestClock.adjust("5 minutes");
+      assert.equal(checks, 8);
+    }).pipe(Effect.provide(TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)))),
 );
 
 it.effect("defers an automatic update without failing when staging reports busy", () =>

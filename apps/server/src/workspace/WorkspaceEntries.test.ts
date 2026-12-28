@@ -747,6 +747,8 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
         const link = (target: string, name: string) =>
           fileSystem.symlink(target, path.join(cwd, name));
         yield* link("AGENTS.md", "CLAUDE.md");
+        yield* link("AGENTS.md", "notes");
+        yield* link("AGENTS.md", "notes:12");
         yield* link("../AGENTS.md", "docs/old CLAUDE.md");
         yield* link("docs", "claude-docs");
         yield* link("gone", "claude-gone");
@@ -772,6 +774,8 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
         expect(yield* search("claude", 4)).toEqual({ paths: all.slice(0, 4), truncated: true });
         expect((yield* search("@CLAUDE.md")).paths[0]).toBe("CLAUDE.md");
         expect((yield* search(`${cwd}/CLAUDE.md:3`)).paths[0]).toBe("CLAUDE.md");
+        expect((yield* search("CLAUDE.md:3:4-8:7")).paths[0]).toBe("CLAUDE.md");
+        expect((yield* search("notes:12")).paths[0]).toBe("notes:12");
         expect((yield* search("docs old")).paths[0]).toBe("docs/old CLAUDE.md");
         expect((yield* search("claude", 10, "directory")).paths).toEqual([]);
         expect((yield* search("*.ts")).paths.toSorted()).toEqual([

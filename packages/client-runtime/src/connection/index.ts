@@ -18,6 +18,7 @@ export {
   RELAY_NEEDS_CONFIRMING,
   RelayAdditionRefusedError,
 } from "./introductions.ts";
+export { type ConnectionIssue, observeConnection } from "./observation.ts";
 export * from "./presentation.ts";
 export * as ProfileStore from "./profileStore.ts";
 export * from "./routes.ts";

@@ -6,6 +6,18 @@ describe("upgradeLegacyContextMessage", () => {
   const review =
     '<review_comment sectionId="s" filePath="f.ts" startIndex="1" endIndex="1">note</review_comment>';
 
+  it("reads a padded terminal selection and the review comments that follow it", () => {
+    const message = (padding: string) =>
+      `Check\n${padding}<terminal_context>\n- Build line 7:\n  output\n${padding}</terminal_context>\n${padding}${review}\n${padding}${review}`;
+    const result = upgradeLegacyContextMessage(message("\n".repeat(3_500)));
+    expect(result.records.map((record) => record.kind)).toEqual([
+      "terminal",
+      "review-comment",
+      "review-comment",
+    ]);
+    expect(result).toEqual(upgradeLegacyContextMessage(message("")));
+  });
+
   it.each([
     {
       tag: "terminal_context",

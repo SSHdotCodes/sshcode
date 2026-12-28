@@ -2,6 +2,9 @@ import { assert, describe, it } from "@effect/vitest";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as References from "effect/References";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { migrationManifest, runMigrations } from "./Migrations.ts";
@@ -33,6 +36,27 @@ describe("runMigrations", () => {
       assert.isAbove(yield* v2TableCount, 0);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
+
+  it.effect("logs a new database in one short line", () => {
+    const lines: Array<Record<string, unknown>> = [];
+    const logger = Logger.make(({ fiber }) => {
+      lines.push(fiber.getRef(References.CurrentLogAnnotations));
+    });
+    return Effect.gen(function* () {
+      yield* runMigrations();
+      const [id, name] = migrationManifest.at(-1)!;
+      assert.deepStrictEqual(lines, [
+        { migrations: migrationManifest.length, newest: `${id}_${name}` },
+      ]);
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          NodeSqliteClient.layer({ filename: ":memory:" }),
+          Logger.layer([logger], { mergeWithExisting: false }),
+        ),
+      ),
+    );
+  });
 
   it.effect("refuses to start when another migration took a V2 id", () =>
     Effect.gen(function* () {

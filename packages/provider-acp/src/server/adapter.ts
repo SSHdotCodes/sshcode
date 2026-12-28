@@ -2342,7 +2342,7 @@ interface ActiveAcpTurn {
   /** User prompts sent during an agy reply. A second step separates them from the first answer. */
   readonly pendingPromptSteers: Map<
     MessageId,
-    { dispatched: Deferred.Deferred<void>; pending: boolean }
+    { dispatched: Deferred.Deferred<void>; pending: boolean; awaitingAcceptance?: boolean }
   >;
   /** Once the steer's answer closes, its text still identifies a quota refusal at prompt end. */
   steerReply?: { text?: string };
@@ -4479,6 +4479,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const markPromptSteerPending = Effect.fnUntraced(function* (
           context: ActiveAcpTurn,
           messageId: MessageId,
+          atPromptStart = false,
         ) {
           const steer = context.pendingPromptSteers.get(messageId);
           if (
@@ -4497,6 +4498,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             runId: context.input.runId,
             messageId,
             status: "pending",
+            ...(atPromptStart ? { atPromptStart: true } : {}),
           });
         });
 
@@ -4523,8 +4525,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         });
 
         const settlePromptSteers = Effect.fnUntraced(function* (context: ActiveAcpTurn) {
-          for (const id of context.pendingPromptSteers.keys()) {
-            yield* settlePromptSteer(context, id);
+          for (const [id, steer] of context.pendingPromptSteers) {
+            if (!steer.awaitingAcceptance) yield* settlePromptSteer(context, id);
           }
         });
 
@@ -4539,13 +4541,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           context.completedPreSteerStep = false;
           let closed = false;
           for (const [id, steer] of context.pendingPromptSteers) {
+            if (steer.awaitingAcceptance && steer.pending) continue;
             if (!(yield* Deferred.isDone(steer.dispatched))) continue;
             if (!closed) yield* closeTextStreams(context);
             closed = true;
             context.steerReply = {};
-            // The first reply chunk can race the dispatch acknowledgement.
-            yield* markPromptSteerPending(context, id);
-            yield* settlePromptSteer(context, id, true);
+            // The next reply can race even a refusal. Reserve the position before its
+            // first chunk, but wait for acceptance before marking the message read.
+            yield* markPromptSteerPending(context, id, steer.awaitingAcceptance);
+            if (!steer.awaitingAcceptance) yield* settlePromptSteer(context, id, true);
           }
         });
 
@@ -14975,7 +14979,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               if (steerWaitsForNextReply)
                 turn.completedPreSteerStep ||=
                   turn.assistant.current === null && turn.reasoning.current === null;
-              turn.pendingPromptSteers.set(messageId, { dispatched, pending: false });
+              turn.pendingPromptSteers.set(messageId, {
+                dispatched,
+                pending: false,
+                awaitingAcceptance: flavor.steerWaitsForNextReply === true,
+              });
             }
             // An agent at rest opens a turn of its own to answer, so this run waits for its end.
             const answersInOwnTurn =
@@ -15019,13 +15027,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               },
             }).pipe(
               Effect.onError(() =>
-                Effect.sync(() => turn.pendingPromptSteers.delete(messageId)).pipe(
-                  Effect.andThen(answersInOwnTurn ? setOwnTurn(undefined) : Effect.void),
-                ),
+                Effect.sync(() => {
+                  turn.pendingPromptSteers.delete(messageId);
+                  if (!turn.pendingPromptSteers.size) turn.completedPreSteerStep = false;
+                }).pipe(Effect.andThen(answersInOwnTurn ? setOwnTurn(undefined) : Effect.void)),
               ),
             );
             if (turn.pendingPromptSteers.has(messageId)) {
-              yield* runtimeCallbackPermit.withPermit(markPromptSteerPending(turn, messageId));
+              yield* runtimeCallbackPermit.withPermit(
+                Effect.gen(function* () {
+                  const offered = turn.pendingPromptSteers.get(messageId);
+                  if (offered?.awaitingAcceptance) {
+                    offered.awaitingAcceptance = false;
+                    if (offered.pending && !turn.interrupted)
+                      return yield* settlePromptSteer(turn, messageId);
+                  }
+                  yield* markPromptSteerPending(turn, messageId);
+                }),
+              );
             }
           }),
           interruptTurn: Effect.fn("AcpAdapterV2.interruptTurn")(

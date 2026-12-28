@@ -7559,19 +7559,31 @@ describe("shouldCollapseUserMessage", () => {
 });
 
 describe("timeline message size estimates", () => {
+  const answer = (text: string) => {
+    const { visibleTurnItems } = makeStreamingTimelineFixture(text);
+    return deriveMessagesTimelineRows({
+      timelineEntries: deriveTimelineEntriesFromVisibleTurnItems({
+        visibleTurnItems,
+        optimisticMessages: [],
+      }),
+      isWorking: false,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+  };
+
+  it("does not budget space for a second large table behind the one filling the screen", () => {
+    const table =
+      "| File | Lines | Summary |\n| --- | ---: | --- |\n" +
+      "| [module.ts](https://example.invalid/module) | 42 | Keeps track of changes as the next row arrives. |\n".repeat(
+        60,
+      );
+    const turn = answer(table).slice(-3);
+    const recent = [...turn, ...turn, ...turn, ...turn];
+    expect(openingTimelineRowHeight(recent) * turn.length).toBeGreaterThan(1_080);
+  });
+
   it("starts with fewer rows for multiline replies without letting an old or enormous answer dominate", () => {
-    const answer = (text: string) => {
-      const { visibleTurnItems } = makeStreamingTimelineFixture(text);
-      return deriveMessagesTimelineRows({
-        timelineEntries: deriveTimelineEntriesFromVisibleTurnItems({
-          visibleTurnItems,
-          optimisticMessages: [],
-        }),
-        isWorking: false,
-        turnDiffSummaries: [],
-        supportsConversationRollback: false,
-      });
-    };
     const short = answer("OK");
     const code = answer("\nconst line = 1;".repeat(30));
     expect(openingTimelineRowHeight(short)).toBe(90);

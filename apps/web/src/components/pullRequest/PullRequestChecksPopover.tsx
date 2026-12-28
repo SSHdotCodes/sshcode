@@ -153,6 +153,30 @@ export function PullRequestChecksPopover({
   render?: React.ReactElement;
 }) {
   const presentation = pullRequestChecksStatePresentation(checksState);
+  const [opened, setOpened] = useState(false);
+  const buttonClassName = cn("inline-flex shrink-0 cursor-pointer items-center", className);
+  const icon = (
+    <presentation.Icon aria-hidden className={cn("size-3.5", presentation.toneClassName)} />
+  );
+  // A full page can have a hundred indicators. Mount the popup and its positioning
+  // machinery on first use, leaving a normal tab stop on every row.
+  if (variant === "icon" && !opened) {
+    return (
+      <button
+        type="button"
+        aria-label={`Checks: ${presentation.label}`}
+        aria-haspopup="dialog"
+        aria-expanded={false}
+        className={buttonClassName}
+        onClick={(event) => {
+          event.stopPropagation();
+          setOpened(true);
+        }}
+      >
+        {icon}
+      </button>
+    );
+  }
   // Counts beat the rollup's own wording where they are known, the way GitHub's own header reads.
   const runningCount = checks?.filter((check) => check.status === "pending").length ?? 0;
   const failedCount =
@@ -160,12 +184,9 @@ export function PullRequestChecksPopover({
     0;
   const summary = checks === undefined || stale ? null : summarizePullRequestChecks(checks);
   return (
-    <Popover>
-      {/* A listing row is itself a button, so the trigger renders as a span: a nested button is
-          not valid inside one. The click is stopped here so opening the checks does not also
-          select the row it sits on. */}
+    <Popover defaultOpen={opened}>
+      {/* Keep clicks on the indicator from selecting the row behind it. */}
       <PopoverTrigger
-        nativeButton={variant === "count"}
         aria-label={
           variant === "count"
             ? `Open checks: ${summary ?? presentation.label}`
@@ -175,16 +196,12 @@ export function PullRequestChecksPopover({
           variant === "count" ? (
             (render ?? <Button variant="ghost" size="sm" className={className} />)
           ) : (
-            <span
-              role="button"
-              tabIndex={0}
-              className={cn("inline-flex shrink-0 cursor-pointer items-center", className)}
-            />
+            <button type="button" className={buttonClassName} />
           )
         }
         onClick={(event) => event.stopPropagation()}
       >
-        <presentation.Icon aria-hidden className={cn("size-3.5", presentation.toneClassName)} />
+        {icon}
         {variant === "count" ? (
           <>
             {checks !== undefined && runningCount > 0 ? (

@@ -140,21 +140,12 @@ export function resolveOnboardingProviderLoginCommand(
 /**
  * Official one-line installers (macOS and Linux shells, plus PowerShell where the
  * vendor publishes one) and setup docs for the new chat's "Set up an agent" card.
- * Drivers SSHCode installs itself (`setup.canInstall`) open their settings instead.
+ * Drivers SSHCode installs itself (`setup.canInstall`) open their settings instead, and
+ * Codex and Claude the welcome steps, which run their installer in a terminal.
  */
 const AGENT_SETUP_GUIDES: Readonly<
   Record<string, { readonly posix?: string; readonly windows?: string; readonly docsUrl: string }>
 > = {
-  codex: {
-    posix: agentInstallCommand("codex", false),
-    windows: agentInstallCommand("codex", true),
-    docsUrl: "https://developers.openai.com/codex/cli",
-  },
-  claudeAgent: {
-    posix: agentInstallCommand("claudeAgent", false),
-    windows: agentInstallCommand("claudeAgent", true),
-    docsUrl: "https://code.claude.com/docs/en/setup",
-  },
   cursor: {
     posix: "curl https://cursor.com/install -fsS | bash",
     docsUrl: "https://cursor.com/cli",
@@ -182,6 +173,8 @@ const AGENT_SETUP_GUIDES: Readonly<
 };
 
 export type AgentSetupAction =
+  /** Open the welcome steps: they install and sign in Codex and Claude. */
+  | { readonly kind: "welcome"; readonly label: "Install" | "Sign in" }
   /** Copy the installer (when there is one) and open the docs. */
   | { readonly kind: "install"; readonly command: string | null; readonly docsUrl: string }
   /** Open the provider's own setup in Settings › Providers. */
@@ -212,7 +205,10 @@ function resolveAgentSetupAction(
   provider: ServerProvider,
   state: AgentSetupRow["state"],
   platform: ExecutionEnvironmentPlatformOs,
+  providers: ReadonlyArray<ServerProvider>,
 ): AgentSetupAction {
+  if (agentToSetUpInWelcome(providers, provider.instanceId))
+    return { kind: "welcome", label: state === "signIn" ? "Sign in" : "Install" };
   if (state === "signIn") return { kind: "settings", label: "Sign in" };
   if (state === "attention") return { kind: "settings", label: "Set up" };
   const guide = AGENT_SETUP_GUIDES[provider.driver];
@@ -239,7 +235,11 @@ export function resolveAgentSetupRows(
     const state = getOnboardingProviderState(provider);
     if (state === "checking") return null;
     if (state === "disabled" || state === "ready") continue;
-    rows.push({ provider, state, action: resolveAgentSetupAction(provider, state, platform) });
+    rows.push({
+      provider,
+      state,
+      action: resolveAgentSetupAction(provider, state, platform, providers),
+    });
   }
   return rows.length > 0 ? rows : null;
 }

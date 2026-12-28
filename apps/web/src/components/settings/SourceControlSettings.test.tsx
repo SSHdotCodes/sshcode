@@ -173,3 +173,59 @@ it("warns only about a host whose tool is installed but signed out", async () =>
   expect(container.textContent?.match(/Not signed in/g)).toHaveLength(1);
   expect(container.querySelectorAll("[aria-hidden].bg-warning")).toHaveLength(1);
 });
+
+it("says that GitHub refused the saved token, not to sign in with gh", async () => {
+  const detail = "GitHub refused the token saved in Settings.";
+  state.hosts = [
+    {
+      kind: "github",
+      label: "GitHub",
+      status: "available",
+      executable: "gh",
+      version: Option.none(),
+      installHint: "Install it.",
+      auth: {
+        status: "unauthenticated",
+        account: Option.none(),
+        host: Option.some("github.com"),
+        detail: Option.some(detail),
+      },
+    },
+  ];
+  const mac = computer("Mac", DEFAULT_SERVER_SETTINGS.backgroundActivity);
+  mac.serverConfig.settings = applyServerSettingsPatch(mac.serverConfig.settings, {
+    sourceControlHosts: { github: { tokens: { "github.com": "saved" } } },
+  });
+  state.environments = [mac];
+  await act(async () => root.render(<SourceControlSettingsPanel />));
+  expect(container.textContent).toContain(detail);
+  expect(container.textContent).not.toContain("Sign in with the");
+  state.hosts = [];
+});
+
+it("offers a GitHub token where the gh tool is missing or signed out", async () => {
+  const auth = {
+    status: "unauthenticated",
+    account: Option.none(),
+    host: Option.none(),
+    detail: Option.none(),
+  };
+  const host = { version: Option.none(), installHint: "Install it.", auth };
+  state.environments = [computer("Mac", DEFAULT_SERVER_SETTINGS.backgroundActivity)];
+  for (const status of ["missing", "available"]) {
+    state.hosts = [
+      { ...host, kind: "github", label: "GitHub", status, executable: "gh" },
+      { ...host, kind: "gitlab", label: "GitLab", status, executable: "glab" },
+    ];
+    await act(async () => root.render(<SourceControlSettingsPanel key={status} />));
+    const details = () => container.querySelector('[aria-label="Toggle GitHub details"]')!;
+    expect(details().getAttribute("aria-expanded")).toBe("false");
+    const buttons = [...container.querySelectorAll("button")].filter(
+      (button) => button.textContent === "add a token",
+    );
+    expect(buttons).toHaveLength(1);
+    await act(async () => buttons[0]!.click());
+    expect(details().getAttribute("aria-expanded")).toBe("true");
+  }
+  state.hosts = [];
+});

@@ -1546,9 +1546,8 @@ function ComposerPromptEditorTiptapInner(
       : pastedPathQueryLength(lineBefore, text, isPathQueryActiveRef.current?.());
     const editorInstance = editorHolder.current;
     if (editorInstance) {
-      // Inside a list item or quote, pasted block markup has nowhere to
-      // go: it stays literal lines the next rebuild reads back. Inline
-      // marks still apply.
+      // A list or quote cannot hold blocks. A single fenced block goes
+      // outside it, other pasted lines keep just their inline formatting.
       const $paste = view.state.selection.$from;
       const nested = ["listItem", "taskItem", "blockquote"].some((name) =>
         hasAncestor($paste, name),
@@ -1570,6 +1569,25 @@ function ComposerPromptEditorTiptapInner(
               const nodes = Array.isArray(content)
                 ? content.map((json) => tr.doc.type.schema.nodeFromJSON(json))
                 : [];
+              if (nested && nodes.length === 1 && nodes[0]?.type.name === "codeBlock") {
+                const block = nodes[0];
+                tr.deleteSelection();
+                const { $from, from } = tr.selection;
+                if ($from.depth < 2) return commands.insertContent(content);
+                if ($from.depth <= 3 && !$from.parentOffset && $from.parent.content.size) {
+                  // Before the text, leave the original list marker on that text.
+                  tr.insert($from.before($from.index(1) === 0 ? 1 : 2), block);
+                } else {
+                  // Split out of the list or quote. Any remaining text and the caret
+                  // belong in a paragraph just below the closing fence.
+                  const line = tr.doc.type.schema.nodes.paragraph!.create();
+                  tr.replace(from, from, new Slice(Fragment.from([block, line]), 0, 1));
+                  tr.setSelection(
+                    TextSelection.create(tr.doc, from + $from.depth + block.nodeSize + 1),
+                  );
+                }
+                return true;
+              }
               const lineIsEmpty =
                 tr.selection.$from.parent.content.size === 0 &&
                 tr.selection.$to.parent.content.size === 0;
@@ -2778,6 +2796,16 @@ function insertMarkdownParagraphs(
   },
   insertContent: (content: JSONContent[] | JSONContent) => void,
 ): void {
+  if (options.blocks === false && !options.literalLength && /^(?:```|~~~)/.test(value)) {
+    const parsed: JSONContent[] = buildTiptapContent(value.replace(/\n$/, ""), skillLabelFor, {
+      ...options,
+      blocks: true,
+    });
+    if (parsed.length === 1 && parsed[0]?.type === "codeBlock" && parsed[0].attrs?.close) {
+      insertContent(parsed);
+      return;
+    }
+  }
   const blocks = buildTiptapContent(value, skillLabelFor, options);
   if (blocks.length === 1 && blocks[0]?.type === "paragraph") {
     const inline = (blocks[0]?.content ?? []) as JSONContent[];

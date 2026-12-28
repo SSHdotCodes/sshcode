@@ -58,7 +58,14 @@ export interface ConnectionTimingsShape {
   readonly lookAgainAfterMs?: number;
   /** Optional acknowledgment deadline for replayable sends; other RPCs are unchanged. */
   readonly commandAckTimeout?: Duration.Input;
+  /**
+   * How long a relay token request gets before direct owner-phone authentication races
+   * alongside it. Healthy relay calls finish well under this; a hanging 504 outage does not.
+   */
+  readonly directAuthFallbackDelayMs?: number;
 }
+
+export const DEFAULT_DIRECT_AUTH_FALLBACK_DELAY_MS = 1_500;
 
 export const DEFAULT_CONNECTION_TIMINGS: ConnectionTimingsShape = {
   pingTimeout: "15 seconds",

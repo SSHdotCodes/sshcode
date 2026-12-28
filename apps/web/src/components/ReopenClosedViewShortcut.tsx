@@ -4,7 +4,12 @@ import {
   scopedThreadKey,
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import {
+  type KeybindingCommand,
+  type ScopedThreadRef,
+  THREAD_JUMP_KEYBINDING_COMMANDS,
+} from "@t3tools/contracts";
+import { isMacPlatform } from "@t3tools/shared/keybindings";
 import { useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useEffectEvent, useRef } from "react";
 
@@ -43,7 +48,21 @@ import {
 } from "../threadRoutes";
 import { toastManager } from "./ui/toast";
 
-/** Commands a focused desktop browser page hands back to the app. It reloads by itself. */
+/** On Mac the page gets first refusal on everything except closing its tab and switching chats. */
+const MAC_RESERVED_COMMANDS: ReadonlySet<KeybindingCommand> = new Set([
+  "rightPanel.close",
+  "chat.new",
+  "chat.newLocal",
+  "chat.newWithoutProject",
+  "chat.focusOtherPane",
+  "thread.next",
+  "thread.previous",
+  "thread.nextUnread",
+  "thread.previousUnread",
+  ...THREAD_JUMP_KEYBINDING_COMMANDS,
+]);
+
+/** Commands a focused desktop browser page hands back to the app. Off the Mac it reloads by itself. */
 const PREVIEW_FORWARDED_COMMANDS = [
   "sidebar.toggle",
   "rightPanel.toggle",
@@ -191,6 +210,7 @@ export function ReopenClosedViewShortcut() {
     if (!preview?.setForwardedShortcuts) return;
     const options = {
       context: {
+        rightPanelOpen: true,
         previewFocus: true,
         previewOpen: true,
         terminalFocus: false,
@@ -201,19 +221,19 @@ export function ReopenClosedViewShortcut() {
         isWeb: false,
       },
     };
-    // A focused browser page is a separate process, so these chords never reach
-    // the app's keydown listeners. The desktop claims them in the guest and
-    // sends each command back as a menu action.
-    const commands = [
+    const mac = isMacPlatform(navigator.platform);
+    const commands = new Set<KeybindingCommand>([
       ...(hasHistory ? (["view.reopenClosed"] as const) : []),
       ...PREVIEW_FORWARDED_COMMANDS,
-    ];
+      ...(mac ? (["preview.refresh", ...MAC_RESERVED_COMMANDS] as const) : []),
+    ]);
     void preview
       .setForwardedShortcuts(
-        commands.flatMap((command) =>
+        [...commands].flatMap((command) =>
           effectiveShortcutsForCommand(keybindings, command, options).map((shortcut) => ({
             command,
             shortcut,
+            ...(mac && !MAC_RESERVED_COMMANDS.has(command) ? { pageFirst: true } : {}),
           })),
         ),
       )

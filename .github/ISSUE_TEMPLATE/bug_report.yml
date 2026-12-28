@@ -29,7 +29,7 @@ body:
     id: version
     attributes:
       label: Version
-      description: Settings → About, or the commit you built.
+      description: Settings → General → About, or the commit you built.
     validations:
       required: true
 

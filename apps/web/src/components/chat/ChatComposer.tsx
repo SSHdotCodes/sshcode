@@ -566,6 +566,10 @@ function detectComposerTrigger(text: string, cursor: number) {
   return detectTokenTrigger(text, cursor) ?? detectComposerModelPlanTrigger(text, cursor);
 }
 
+// Capture before reading the clipboard, preparing pictures or fetching a dropped chat.
+let attachmentOrder = 0;
+const nextAttachmentOrder = () => attachmentOrder++;
+
 const COMPOSER_PULL_REQUEST_LIST_LIMIT = 99;
 const isEnvironmentRequestInvalidError = Schema.is(EnvironmentRequestInvalidError);
 const COMPOSER_PULL_REQUEST_RESULT_LIMIT = 12;
@@ -4046,9 +4050,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     (!canWaitForComposerConnection(environmentUnavailable.connection.phase) ||
       (!activePendingProgress &&
         (showResumeAction || showPlanFollowUpPrompt || pendingApprovals.length > 0)));
-  // The send button's words when the computer is connected and something else is missing.
+  // A reconnect can hold an ordinary send. Other actions need a live connection first.
   const sendUnavailableReason = disconnectedSendBlocked
-    ? null
+    ? `Connect to ${environmentUnavailable.label} before sending`
     : projectSelectionRequired
       ? "Choose a project first"
       : providerCatalogPending
@@ -4060,6 +4064,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               ? "Set up an agent first"
               : "No agent is available"
             : null;
+  const connectionPlaceholder = disconnectedSendBlocked
+    ? "Write a draft here. Connect before sending."
+    : !isSendDisabled &&
+        sendUnavailableReason === null &&
+        (environmentUnavailable?.connection.phase === "reconnecting" ||
+          environmentUnavailable?.connection.phase === "offline")
+      ? "Write a draft here. Send waits for a connection."
+      : null;
   const showMobilePendingAnswerActions =
     isMobileViewport && !isComposerCollapsedMobile && pendingPrimaryAction !== null;
 
@@ -7378,6 +7390,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   useEffect(() => {
     closeStashMenuStable();
   }, [closeStashMenuStable, prompt]);
+  useLayoutEffect(() => {
+    if (usePromptStashStore.getState().entries.length === 0) closeStashMenuStable();
+  }, [closeStashMenuStable, composerTopDrawerScopeKey]);
 
   useEffect(() => {
     const handler = (event: globalThis.KeyboardEvent) => {
@@ -7479,12 +7494,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       readonly skipImageInlineChip?: boolean;
       readonly clipboardError?: string | null;
       readonly clipboardPreviewId?: string;
+      readonly additionOrder?: number;
       readonly folders?: ReadonlySet<File>;
       readonly insertion?: ComposerAttachmentInsertion | undefined;
       /** Text that was copied with the files. It goes into the message with them, as one edit. */
       readonly caption?: Pick<DataTransfer, "getData"> | undefined;
     },
   ): Promise<boolean> => {
+    const additionOrder = options?.additionOrder ?? nextAttachmentOrder();
     const caption = options?.caption;
     const pasteCaption = (
       references: ReadonlyArray<ComposerInlineReference>,
@@ -7646,6 +7663,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             : new File([file], file.name, { type: fileMimeType, lastModified: file.lastModified });
         const accepted: ComposerFileAttachment = {
           type: "file",
+          additionOrder,
           id: randomUUID(),
           name: attachmentFile.name || "file",
           mimeType: fileMimeType,
@@ -7731,7 +7749,22 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       if (!references.length && !questionAttachmentTarget && showsAttachmentDraft()) {
         options?.insertion?.recordShelfImages(images.map((image) => image.id));
       }
-      const inserted = insertAttachmentReferences(references, options?.selection, pendingInsertion);
+      const draft = getComposerDraft(attachmentDraftTarget);
+      const later = new Set<string>();
+      for (const file of draft?.files ?? []) {
+        if (file.additionOrder !== undefined && file.additionOrder > additionOrder)
+          later.add(fileContextReference(file).contextId);
+      }
+      for (const image of draft?.images ?? []) {
+        if (image.additionOrder !== undefined && image.additionOrder > additionOrder)
+          later.add(imageContextReference(image).contextId);
+      }
+      const inserted = insertAttachmentReferences(
+        references,
+        later,
+        options?.selection,
+        pendingInsertion,
+      );
       if (inserted && !promptInsertionBlocked) {
         if (paths.length) reportLinkedFiles(paths);
       } else if (order.some((item) => "path" in item)) showComposerBusyToast();
@@ -7818,6 +7851,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           .filter((image) => activeIds.has(image.id))
           .map((image) => ({
             type: "image" as const,
+            additionOrder,
             id: image.id,
             name: imageName(image.file),
             mimeType: image.file.type,
@@ -7908,6 +7942,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
    */
   const insertAttachmentReferences = (
     references: ReadonlyArray<ComposerInlineReference>,
+    later: ReadonlySet<string>,
     selection?: { start: number; end: number },
     pendingInsertion?: ComposerAttachmentInsertion,
   ): boolean => {
@@ -7920,8 +7955,20 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       liveAttachmentTargetKey: attachmentTargetKeyRef.current,
       livePrompt: promptRef.current,
       references,
-      insertReferences: () => {
+      later,
+      insertReferences: (before) => {
         if (pendingInsertion?.insert(references)) return true;
+        if (before !== undefined && !selection) {
+          const caret = readComposerSnapshot().expandedCursor;
+          const edit = inlineContextReferenceReplacement(
+            promptRef.current,
+            { start: before, end: before },
+            references,
+          );
+          return applyPromptReplacement(edit.start, edit.end, edit.text, {
+            expandedCursorAfterReplace: caret < before ? caret : caret + edit.text.length,
+          });
+        }
         // A large paste can replace the last chip for a file. Let the editor record
         // that deletion so the attachment leaves the draft and comes back on undo.
         if (selection && selection.start !== selection.end) {
@@ -8123,6 +8170,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     const targetKey = attachmentTargetKey;
     const plainText = clipboardData.getData("text/plain");
     const insertion = composerEditorRef.current?.captureAttachmentInsertion();
+    const additionOrder = nextAttachmentOrder();
     // One editor transaction for the whole paste, even when Finder supplied only a preview.
     const attach = (
       pasted: Omit<Awaited<ReturnType<typeof resolvePastedComposerFiles>>, "names">,
@@ -8136,6 +8184,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         (readPastedComposerContext(clipboardData)?.records.length ?? 0) === 0 &&
         foldPastedText(plainText, bypassAutoAttachment);
       return addComposerAttachments(pasted.files, {
+        additionOrder,
         skipImageInlineChip: bypassAutoAttachment,
         folders,
         insertion,
@@ -8360,12 +8409,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     onInsertRejected: showComposerBusyToast,
   });
 
-  // Not useEffectEvent: React 19.2 never refreshes it in memo() components like this one,
-  // so a drop would keep writing to the first thread the composer showed.
-  const attachDroppedThreadFile = useStableCallback((file: File) => addComposerAttachments([file]));
+  // A drop belongs to the thread shown when it starts, even if the composer has been reused.
+  const attachDroppedThreadFile = useStableCallback((file: File, additionOrder: number) =>
+    addComposerAttachments([file], { additionOrder }),
+  );
   const importDroppedThread = useStableCallback(
     async (ref: ScopedThreadRef, isShown: () => boolean) => {
       const targetKey = attachmentTargetKey;
+      const additionOrder = nextAttachmentOrder();
       // Reading a chat can take a while. Its message still wants it after the user opened another
       // chat; a question may be answered or closed by then.
       const isActive = questionAttachmentTarget === null ? () => true : isShown;
@@ -8400,7 +8451,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               isActive,
               // This render's callback writes to the message the chat was dropped on.
               attach: (file) =>
-                isShown() ? attachDroppedThreadFile(file) : addComposerAttachments([file]),
+                isShown()
+                  ? attachDroppedThreadFile(file, additionOrder)
+                  : addComposerAttachments([file], { additionOrder }),
               onLimitReached: () => {
                 if (activeThreadId) {
                   setThreadError(
@@ -10025,9 +10078,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                                     ? "Choose an available model to send a message"
                                     : showProviderUnavailable
                                       ? providerUnavailablePlaceholder
-                                      : discord
-                                        ? `Message #${threadTitle ? privateLabel("Chat", activeThreadId ?? "", threadTitle) : "new chat"}`
-                                        : (idlePlaceholder ?? COMPOSER_PLACEHOLDER)
+                                      : (connectionPlaceholder ??
+                                        (discord
+                                          ? `Message #${threadTitle ? privateLabel("Chat", activeThreadId ?? "", threadTitle) : "new chat"}`
+                                          : (idlePlaceholder ?? COMPOSER_PLACEHOLDER)))
                       }
                       disabled={
                         isConnecting ||

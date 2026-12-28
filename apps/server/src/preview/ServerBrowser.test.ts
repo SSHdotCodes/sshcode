@@ -231,7 +231,7 @@ let keyCopy = "";
 let focusedFrame: ReturnType<typeof makeFrame> | null = null;
 let contextFailure: Error | null = null;
 /** Server tabs the fake desktop renders, and the endpoints the server connected to. */
-let desktopRendersNext = false;
+let desktopRendersNext: boolean | "navigate" = false;
 /** Pages the fake desktop takes back or returns; the channel's streams emit them. */
 const desktopDetaches = new NodeEvents.EventEmitter();
 const desktopTabs = new Set<string>();
@@ -239,12 +239,16 @@ const desktopTabs = new Set<string>();
 const desktopActs: Array<string> = [];
 const desktopRenders = (tabId: string) => {
   if (desktopRendersNext) {
+    const attached = desktopRendersNext;
     desktopRendersNext = false;
     desktopTabs.add(tabId);
+    return attached;
   }
   return desktopTabs.has(tabId);
 };
 const releasedDesktopTabs: Array<string> = [];
+/** Addresses the server had the desktop load by itself. */
+const desktopLoads: Array<{ tabId: string; url: string }> = [];
 const desktopConnections: Array<{ endpoint: string; context: ReturnType<typeof makeContext> }> = [];
 const testThread = {
   threadId: ThreadId.make("browser-test-thread"),
@@ -306,6 +310,7 @@ const services = Layer.mergeAll(
       Effect.acquireRelease(Effect.succeed(`ws://desktop/${key.tabId}`), () =>
         Effect.sync(() => releasedDesktopTabs.push(key.tabId)),
       ),
+    load: (key, url) => Effect.sync(() => void desktopLoads.push({ tabId: key.tabId, url })),
     pointer: () => Effect.void,
     acting: (key, phase) => Effect.sync(() => void desktopActs.push(`${phase} ${key.tabId}`)),
   }),
@@ -356,6 +361,7 @@ beforeEach(() => {
   keyCopy = "";
   focusedFrame = null;
   desktopTabs.clear();
+  desktopLoads.length = 0;
   desktopActs.length = 0;
   desktopRendersNext = false;
   releasedDesktopTabs.length = 0;
@@ -2724,6 +2730,69 @@ it.live("tells the desktop when an agent acts on its page, not when it looks at 
   ).pipe(Effect.provide(layer)),
 );
 
+it.live("a fresh desktop tab waits for the download listener before opening a file", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const broker = yield* Broker.PreviewAutomationBroker;
+      const manager = yield* Manager.PreviewManager;
+      const events = yield* manager.subscribeEvents;
+      const url = "https://example.com/report.csv";
+      const download = makeDownload(url);
+      yield* Effect.yieldNow;
+      desktopRendersNext = "navigate";
+      let acting = false;
+      nextPageSetup = (page) => {
+        page.goto.mockImplementation(async () => {
+          acting = desktopActs[0]?.startsWith("start ") === true;
+          const request = {
+            url: () => url,
+            method: () => "GET",
+            isNavigationRequest: () => true,
+            frame: () => page,
+            failure: () => ({ errorText: "net::ERR_ABORTED" }),
+          };
+          page.emit("request", request);
+          page.emit("requestfailed", request);
+          page.emit("download", download);
+          throw new Error("Download is starting");
+        });
+      };
+      yield* broker
+        .invoke({ scope, operation: "open", input: { url, reuseExistingTab: false, show: false } })
+        .pipe(Effect.exit);
+      expect(desktopConnections[0]!.context.page.goto).toHaveBeenCalledOnce();
+      expect(acting).toBe(true);
+      download.finish();
+      const fs = yield* FileSystem.FileSystem;
+      yield* fs.writeFileString(yield* Effect.promise(() => download.path), "contents");
+      download.written.resolve();
+      let status = yield* PubSub.take(events);
+      while (status.type !== "failed") status = yield* PubSub.take(events);
+      expect(status).toMatchObject({ url, download: { fileName: "file.bin" } });
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.live("a fresh desktop tab without any address yet still loads its own", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const manager = yield* Manager.PreviewManager;
+      yield* ServerBrowser.ServerBrowser;
+      yield* Effect.yieldNow;
+      const url = "https://example.com/first";
+      const opened = Promise.withResolvers<string>();
+      desktopRendersNext = "navigate";
+      nextPageSetup = (page) => {
+        // Seen in Electron: connected this early, Playwright never hears of about:blank.
+        page.url = () => "";
+        page.goto.mockImplementation(async (next) => opened.resolve(next));
+      };
+      yield* manager.open({ threadId: scope.thread.threadId, runtime: "server", url });
+      expect(yield* Effect.promise(() => opened.promise)).toBe(url);
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
 it.live("says why a desktop page failed when it failed before the server listened", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -3317,6 +3386,38 @@ it.live("a desktop page that comes back reconnects without waiting for a viewer"
       // Without a viewer or agent, the server drives the page again, so its URL keeps reaching clients.
       while (desktopConnections.length < 2) yield* Effect.yieldNow;
       expect(desktopConnections).toHaveLength(2);
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.live("a page the desktop shows late loads although the server runs the tab itself", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const manager = yield* Manager.PreviewManager;
+      yield* ServerBrowser.ServerBrowser;
+      yield* Effect.yieldNow;
+      const url = "https://example.com/slow";
+      const loading = Promise.withResolvers<void>();
+      yield* Effect.addFinalizer(() => Effect.sync(() => loading.resolve()));
+      nextPageSetup = (page) => {
+        page.goto.mockImplementation(() => loading.promise);
+      };
+      // An agent opened it while nobody looked at the chat, and the page is slow.
+      const opened = yield* manager.open({
+        threadId: scope.thread.threadId,
+        runtime: "server",
+        url,
+      });
+      while (contexts[0]?.page.goto.mock.calls.length !== 1) yield* Effect.yieldNow;
+      while (desktopDetaches.listenerCount("attach") === 0) yield* Effect.yieldNow;
+      // The person opens the chat: its new webview waits for the server to load the address.
+      desktopRendersNext = "navigate";
+      desktopDetaches.emit("attach", { threadId: scope.thread.threadId, tabId: opened.tabId });
+      while (desktopLoads.length === 0) yield* Effect.yieldNow;
+      expect(desktopLoads).toEqual([{ tabId: opened.tabId, url }]);
+      // Connecting to that page would send the person's own downloads there to the server's folder.
+      expect(desktopConnections).toHaveLength(0);
+      expect(contexts[0]!.page.isClosed()).toBe(false);
     }),
   ).pipe(Effect.provide(layer)),
 );

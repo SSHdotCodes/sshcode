@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { formatSettingsTime } from "./settingsTime";
+import { formatConnectionTime, formatSettingsTime } from "./settingsTime";
 
 // Settings times read the viewer's clock; pin one that is not New York's.
 vi.stubEnv("TZ", "America/Los_Angeles");
@@ -17,5 +17,13 @@ describe("settings status times", () => {
 
   it("preserves an unrecognized server timestamp", () => {
     expect(formatSettingsTime("Unavailable")).toBe("Unavailable");
+  });
+
+  it("names the day of a lost connection only when it was not today", () => {
+    const at = new Date(2026, 11, 26, 18, 44).getTime();
+    expect(formatConnectionTime(at, new Date(2026, 11, 26, 23, 59).getTime())).toBe("6:44 PM");
+    expect(formatConnectionTime(at, new Date(2026, 11, 27, 0, 1).getTime())).toBe(
+      "Dec 26, 6:44 PM",
+    );
   });
 });

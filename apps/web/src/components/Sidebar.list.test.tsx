@@ -11,6 +11,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { __setClientSettingsForTests, persistClientSettingsPatch } from "../hooks/useSettings";
 import { useThreadSelectionStore } from "../threadSelectionStore";
+import { ThreadSidebarPane } from "./sidebar/ThreadSidebarPane";
 import { settleAndAdvance } from "../settleAndAdvance";
 import { makeThreadFixture, type ThreadFixtureOverrides } from "../test-fixtures";
 
@@ -1349,6 +1350,45 @@ it("lets go of the order when the pointer is elsewhere and nothing said that it 
   });
   expect(rows()).toEqual(["mac:c", "mac:b"]);
   outside.remove();
+});
+
+it("jumps from Settings in the chat list’s current order and leaves capture alone", async () => {
+  const chats = ["a", "b", "c"].map((id, index) =>
+    chat(id, { pinnedAt: "2026-01-01T12:00:00.000Z", pinOrderKey: "a" + index }),
+  );
+  world.set({ threads: chats, pathname: "/settings/keybindings" });
+  await act(async () =>
+    root.render(
+      <RegistryContext.Provider value={appAtomRegistry}>
+        <SidebarProvider>
+          <ThreadSidebarPane settings>
+            <Sidebar />
+          </ThreadSidebarPane>
+        </SidebarProvider>
+      </RegistryContext.Provider>,
+    ),
+  );
+  expect(rows()).toEqual([]);
+  const field = container.appendChild(document.createElement("input"));
+  field.setAttribute("data-keybinding-capture", "");
+  const go = () =>
+    act(async () => {
+      field.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "2",
+          code: "Digit2",
+          ...MOD,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+  await go();
+  expect(world.state.pathname).toBe("/settings/keybindings");
+  field.removeAttribute("data-keybinding-capture");
+  await go();
+  expect(world.state.params.threadId).toBe("b");
+  field.remove();
 });
 
 it("opens the chat whose number was on screen, also when another chat got news meanwhile", async () => {

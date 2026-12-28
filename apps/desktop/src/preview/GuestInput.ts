@@ -189,6 +189,11 @@ const sendPointerCommand = async (
   }
 };
 
+// Unlike CDP, sendInputEvent synchronously runs Electron's before-input-event.
+// The guest may have gained focus while the document probe was in flight.
+const injectingKey = new WeakSet<Electron.WebContents>();
+export const isInjectedGuestKey = (contents: Electron.WebContents) => injectingKey.has(contents);
+
 /** Sends one command to the guest's page, keeping reloads and input inside it. */
 export const sendPageCommand = async (
   webContents: Electron.WebContents,
@@ -218,7 +223,12 @@ export const sendPageCommand = async (
       await webContents.insertText(typeof params["text"] === "string" ? params["text"] : "");
       return {};
     case "Input.dispatchKeyEvent": {
-      for (const event of toKeyboardInputEvents(params)) webContents.sendInputEvent(event);
+      injectingKey.add(webContents);
+      try {
+        for (const event of toKeyboardInputEvents(params)) webContents.sendInputEvent(event);
+      } finally {
+        injectingKey.delete(webContents);
+      }
       const commands = Array.isArray(params["commands"])
         ? params["commands"].filter((command) => EDITING_COMMANDS.has(command))
         : [];

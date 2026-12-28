@@ -363,7 +363,7 @@ it.live("answers other requests while building a long chat list in the original 
   );
 });
 
-it.effect("reads a full thread projection on the SQLite reader", () =>
+it.effect("reads full projections, transfers and recovery history on the SQLite reader", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -373,16 +373,19 @@ it.effect("reads a full thread projection on the SQLite reader", () =>
       const store = yield* ProjectionStore.ProjectionStoreV2;
       const threadId = yield* addRolledBackRecoveryCandidate("projection-reader");
       const connections: Array<unknown> = [];
+      const versions: Array<string> = [];
       const tracer = Tracer.make({
         span(options) {
           const span = new Tracer.NativeSpan(options);
-          if (span.name === "sql.transaction") {
-            const end = span.end.bind(span);
-            span.end = (endTime, exit) => {
-              end(endTime, exit);
+          const end = span.end.bind(span);
+          span.end = (endTime, exit) => {
+            end(endTime, exit);
+            if (span.name === "sql.transaction")
               connections.push(span.attributes.get("db.connection"));
-            };
-          }
+            const text = span.attributes.get("db.query.text");
+            if (typeof text === "string" && text.includes("PRAGMA data_version"))
+              versions.push(text);
+          };
           return span;
         },
       });
@@ -390,7 +393,52 @@ it.effect("reads a full thread projection on the SQLite reader", () =>
       assert.equal(projection.thread.id, threadId);
       assert.lengthOf(projection.runs, 1);
       assert.deepEqual(connections, ["reader"]);
-    }).pipe(Effect.provide(ProjectionStore.layer.pipe(Layer.provide(database))));
+      const transfer = yield* store
+        .getThreadRecords(threadId, ["runs", "attempts", "providerThreads", "providerTurns"])
+        .pipe(Effect.withTracer(tracer));
+      const recovery = yield* store
+        .getMessageDispatchProjection(threadId, { needsRunHistory: true })
+        .pipe(Effect.withTracer(tracer));
+      assert.deepEqual(transfer.runs, projection.runs);
+      assert.deepEqual(recovery.runs, projection.runs);
+      assert.deepEqual(connections, ["reader", "reader", "reader"]);
+      // A send discovers that its provider needs a handoff only after reading the chat.
+      connections.length = 0;
+      const handoff = yield* store
+        .getMessageDispatchProjection(threadId, {
+          instanceId: ProviderInstanceId.make("another-provider"),
+          needsRunHistory: false,
+        })
+        .pipe(Effect.withTracer(tracer));
+      assert.deepEqual(handoff.runs, projection.runs);
+      assert.deepEqual(connections, ["writer", "reader"]);
+      connections.length = 0;
+      const conversation = yield* store
+        .getThreadRecords(threadId, ["messages"])
+        .pipe(Effect.withTracer(tracer));
+      const accountMove = yield* store
+        .getThreadRecords(threadId, ["runs", "nodes", "providerTurns"], {
+          liveNodesOnly: true,
+          turnItemTypes: ["command_execution", "dynamic_tool", "subagent"],
+          turnItemStatuses: ["pending", "running", "waiting"],
+        })
+        .pipe(Effect.withTracer(tracer));
+      assert.deepEqual(conversation.messages, projection.messages);
+      assert.deepEqual(accountMove.runs, projection.runs);
+      assert.deepEqual(connections, ["reader", "reader"]);
+      // Only the writer's own data version can validate its cached dispatch history.
+      assert.deepEqual(versions, []);
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const pending = yield* addRolledBackRecoveryCandidate("uncommitted");
+          for (const needsRunHistory of [true, false]) {
+            const nested = yield* store.getMessageDispatchProjection(pending, { needsRunHistory });
+            assert.lengthOf(nested.runs, 1);
+          }
+        }),
+      );
+    }).pipe(Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(database))));
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 

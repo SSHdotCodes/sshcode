@@ -1,5 +1,6 @@
 import type { ModelSelection, ProjectId, ServerProvider, ServerSettings } from "@t3tools/contracts";
 import { resolveProjectProviderInstanceEnabled } from "@t3tools/contracts";
+import { readCustomModelEntries } from "./model.ts";
 
 export interface ModelListSource {
   readonly settings: Pick<
@@ -19,17 +20,21 @@ export function findProviderModel(provider: ServerProvider, model: string) {
 
 /** Custom models stay visible even when listed as hidden. */
 export function isModelHidden(
-  settings: Pick<ServerSettings, "providerModelPreferences">,
+  settings: Pick<ServerSettings, "providerInstances" | "providerModelPreferences">,
   provider: ServerProvider,
   model: string,
 ): boolean {
   const known = findProviderModel(provider, model);
-  return (
-    !known?.isCustom &&
-    (settings.providerModelPreferences?.[provider.instanceId]?.hiddenModels?.includes(
-      known?.slug ?? model,
-    ) ??
-      false)
+  const hidden = settings.providerModelPreferences?.[provider.instanceId]?.hiddenModels;
+  if (!hidden?.includes(known?.slug ?? model)) return false;
+  if (known) return !known.isCustom;
+  // A custom model can be saved before it appears in the provider's next snapshot.
+  const config = settings.providerInstances?.[provider.instanceId]?.config;
+  return !(
+    config &&
+    typeof config === "object" &&
+    "customModels" in config &&
+    readCustomModelEntries(config.customModels).some((entry) => entry.slug === model)
   );
 }
 

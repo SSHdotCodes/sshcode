@@ -33,6 +33,8 @@ import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as BrowserSession from "./BrowserSession.ts";
 import * as DesktopBrowserHost from "./DesktopBrowserHost.ts";
 import * as PreviewManager from "./Manager.ts";
+import { sendPageCommand } from "./GuestInput.ts";
+import { shortcutId } from "./GuestProtocol.ts";
 import * as PreviewPasskeys from "./Passkeys.ts";
 
 describe("fitPictureInPictureContentSize", () => {
@@ -265,7 +267,9 @@ const {
   writeClipboard: vi.fn(async () => undefined),
 }));
 
+const windowAction = vi.hoisted(() => vi.fn());
 vi.mock("electron", () => ({
+  Menu: { sendActionToFirstResponder: windowAction },
   app: { getPath: () => "/downloads" },
   BrowserWindow: Object.assign(browserWindowConstructor, { getFocusedWindow: () => null }),
   ClipboardItem: class {
@@ -907,6 +911,274 @@ describe("PreviewManager", () => {
       ),
   );
 
+  effectIt.effect(
+    "takes Mac app shortcuts before the page but waits for unused keys like Cmd+K",
+    () =>
+      withManager((manager) =>
+        Effect.gen(function* () {
+          const preview = makeFaviconWebContents();
+          const contents = preview.webContents as Electron.WebContents;
+          const send = vi.fn();
+          Object.assign(contents, { hostWebContents: { isDestroyed: () => false, send } });
+          fromId.mockReturnValue(preview.webContents);
+          getFocusedWebContents.mockReturnValue(preview.webContents as never);
+          yield* manager.createTab("tab_mac");
+          yield* manager.registerWebview("tab_mac", 42);
+          yield* manager.setForwardedShortcuts([
+            { command: "chat.new", shortcut: parseKeybindingShortcut("mod+n")! },
+            { command: "thread.jump.1", shortcut: parseKeybindingShortcut("mod+1")! },
+          ]);
+          const press = (key: string, code: string, fromDebugger = false) => {
+            const preventDefault = vi.fn();
+            const input = {
+              type: "keyDown",
+              key,
+              code,
+              meta: true,
+              control: false,
+              shift: false,
+              alt: false,
+            };
+            if (!fromDebugger)
+              preview.listeners.get("before-input-event")!(
+                { preventDefault } as never,
+                input as never,
+              );
+            if (!preventDefault.mock.calls.length)
+              preview.listeners.get("input-event")?.(
+                {} as never,
+                { ...input, type: "rawKeyDown" } as never,
+              );
+            return preventDefault.mock.calls.length;
+          };
+          expect(press(",", "Comma")).toBe(1);
+          expect(send).toHaveBeenCalledExactlyOnceWith("desktop:menu-action", "open-settings");
+          expect(press("n", "KeyN")).toBe(1);
+          expect(press("1", "Digit1")).toBe(1);
+          expect(send).toHaveBeenCalledWith(
+            "desktop:preview-shortcut",
+            "tab_mac",
+            expect.objectContaining({ key: "n", metaKey: true }),
+          );
+          expect(send).toHaveBeenCalledWith(
+            "desktop:preview-shortcut",
+            "tab_mac",
+            expect.objectContaining({ key: "1", metaKey: true }),
+          );
+          send.mockClear();
+          const result = vi
+            .mocked(contents.ipc.on)
+            .mock.calls.find(([name]) => name === "preview:shortcut-result")![1];
+          const finish = (used: boolean, code = "KeyK") =>
+            result(
+              {} as Electron.IpcMainEvent,
+              shortcutId({
+                code,
+                metaKey: true,
+                ctrlKey: false,
+                shiftKey: false,
+                altKey: false,
+              }),
+              used,
+            );
+          expect(press("k", "KeyK")).toBe(0);
+          expect(press("k", "KeyK", true)).toBe(0);
+          expect(press("k", "KeyK")).toBe(0);
+          expect(send).not.toHaveBeenCalled();
+          finish(true);
+          finish(false);
+          expect(send).not.toHaveBeenCalled();
+          finish(false);
+          finish(false);
+          expect(send).toHaveBeenCalledExactlyOnceWith(
+            "desktop:preview-shortcut",
+            "tab_mac",
+            expect.objectContaining({ key: "k", metaKey: true }),
+          );
+          send.mockClear();
+          // CDP permits a physical code without a printable key. Its reply must
+          // not answer the person's following, page-consumed Cmd+K.
+          press("", "KeyK", true);
+          press("k", "KeyK");
+          finish(false);
+          finish(true);
+          expect(send).not.toHaveBeenCalled();
+          press("k", "KeyK");
+          finish(false);
+          expect(send).toHaveBeenCalledTimes(1);
+          send.mockClear();
+          // A page can lose a key: its focus moved into a frame, or it had not painted yet.
+          press("j", "KeyJ");
+          press("k", "KeyK");
+          finish(false);
+          expect(send).toHaveBeenCalledExactlyOnceWith(
+            "desktop:preview-shortcut",
+            "tab_mac",
+            expect.objectContaining({ key: "k" }),
+          );
+          finish(false, "KeyJ");
+          expect(send).toHaveBeenCalledTimes(1);
+          send.mockClear();
+          press("k", "KeyK");
+          getFocusedWebContents.mockReturnValue(null);
+          finish(false);
+          expect(send).not.toHaveBeenCalled();
+        }),
+      ),
+  );
+
+  effectIt.effect("takes a page-first Mac shortcut itself while a frame has the focus", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const preview = makeFaviconWebContents();
+        const send = vi.fn();
+        const mainFrame = {};
+        Object.assign(preview.webContents, {
+          hostWebContents: { isDestroyed: () => false, send },
+          mainFrame,
+          focusedFrame: mainFrame,
+        });
+        fromId.mockReturnValue(preview.webContents);
+        getFocusedWebContents.mockReturnValue(preview.webContents as never);
+        yield* manager.createTab("tab_frame");
+        yield* manager.registerWebview("tab_frame", 42);
+        yield* manager.setForwardedShortcuts([
+          {
+            command: "preview.focusUrl",
+            shortcut: parseKeybindingShortcut("mod+l")!,
+            pageFirst: true,
+          },
+        ]);
+        const press = (key: string, code: string) => {
+          const preventDefault = vi.fn();
+          preview.listeners.get("before-input-event")!(
+            { preventDefault } as never,
+            {
+              type: "keyDown",
+              key,
+              code,
+              meta: true,
+              control: false,
+              shift: false,
+              alt: false,
+            } as never,
+          );
+          return preventDefault.mock.calls.length;
+        };
+        expect(press("l", "KeyL")).toBe(0);
+        expect(send).not.toHaveBeenCalled();
+        // Only the top page answers, so nobody would hand the key back from here.
+        Object.assign(preview.webContents, { focusedFrame: {} });
+        expect(press("l", "KeyL")).toBe(1);
+        expect(send).toHaveBeenCalledExactlyOnceWith("desktop:menu-action", "preview.focusUrl");
+        // The frame keeps everything else, as it always did.
+        expect(press("k", "KeyK")).toBe(0);
+        expect(send).toHaveBeenCalledTimes(1);
+      }),
+    ),
+  );
+
+  effectIt.effect("an agent's Cmd+R reloads just its unfocused page", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const preview = makeFaviconWebContents();
+        const contents = preview.webContents as Electron.WebContents;
+        const send = vi.fn();
+        const preventDefault = vi.fn();
+        Object.assign(contents, {
+          hostWebContents: { isDestroyed: () => false, send },
+          sendInputEvent: ({ keyCode, type }: Electron.KeyboardInputEvent) =>
+            preview.listeners.get("before-input-event")!(
+              { preventDefault } as never,
+              {
+                type: type === "rawKeyDown" ? "keyDown" : type,
+                key: keyCode,
+                meta: true,
+                control: false,
+                alt: false,
+                shift: false,
+              } as never,
+            ),
+        });
+        fromId.mockReturnValue(contents);
+        getFocusedWebContents.mockReturnValue(null);
+        yield* manager.createTab("agent");
+        yield* manager.registerWebview("agent", 42);
+        yield* manager.setForwardedShortcuts([
+          {
+            command: "preview.refresh",
+            shortcut: parseKeybindingShortcut("mod+r")!,
+            pageFirst: true,
+          },
+        ]);
+        const debuggee = {
+          sendCommand: async () => ({ result: { value: true } }),
+        } as unknown as Electron.Debugger;
+        for (const key of ["w", "r"]) {
+          for (const type of ["rawKeyDown", "keyUp"]) {
+            yield* Effect.promise(() =>
+              sendPageCommand(contents, debuggee, "Input.dispatchKeyEvent", {
+                type,
+                key,
+                modifiers: 4,
+              }),
+            );
+          }
+        }
+        expect(preview.reload).toHaveBeenCalledOnce();
+        expect(send).not.toHaveBeenCalled();
+      }),
+    ),
+  );
+
+  effectIt.effect("keeps injected keys in the page if it gains focus during the input probe", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const preview = makeFaviconWebContents();
+        const contents = preview.webContents as Electron.WebContents;
+        const send = vi.fn();
+        Object.assign(contents, { hostWebContents: { isDestroyed: () => false, send } });
+        fromId.mockReturnValue(preview.webContents);
+        yield* manager.createTab("tab_input");
+        yield* manager.registerWebview("tab_input", 42);
+        yield* manager.setForwardedShortcuts([
+          { command: "rightPanel.close", shortcut: parseKeybindingShortcut("mod+w")! },
+        ]);
+        const preventDefault = vi.fn();
+        const press = (key: string) =>
+          preview.listeners.get("before-input-event")!(
+            { preventDefault } as never,
+            { type: "keyDown", key, meta: true, control: false, alt: false, shift: false } as never,
+          );
+        const inject = vi.fn(({ keyCode }: Electron.KeyboardInputEvent) => press(keyCode));
+        Object.assign(contents, { sendInputEvent: inject });
+        const debuggee = {
+          sendCommand: async () => {
+            getFocusedWebContents.mockReturnValue(preview.webContents as never);
+            return { result: { value: true } };
+          },
+        } as unknown as Electron.Debugger;
+        for (const key of ["w", "r", "v"]) {
+          getFocusedWebContents.mockReturnValue(null);
+          yield* Effect.promise(() =>
+            sendPageCommand(contents, debuggee, "Input.dispatchKeyEvent", {
+              type: "rawKeyDown",
+              key,
+              modifiers: 4,
+            }),
+          );
+        }
+        expect(inject).toHaveBeenCalledTimes(3);
+        expect(preventDefault).not.toHaveBeenCalled();
+        expect(send).not.toHaveBeenCalled();
+        expect(preview.reload).not.toHaveBeenCalled();
+        expect(contents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+        press("w");
+        expect(send).toHaveBeenCalledExactlyOnceWith("desktop:menu-action", "rightPanel.close");
+      }),
+    ),
+  );
+
   effectIt.effect("preserves focused browser editing in tabs and sign-in popups", () =>
     withManager((manager) =>
       Effect.gen(function* () {
@@ -955,6 +1227,50 @@ describe("PreviewManager", () => {
           expect(contents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
           expect(preventDefault).not.toHaveBeenCalled();
         }
+      }),
+    ),
+  );
+
+  effectIt.effect("reserves Mac window commands even when a page cancels every key", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const preview = makeFaviconWebContents();
+        fromId.mockReturnValue(preview.webContents);
+        yield* manager.createTab("tab_native_keys");
+        yield* manager.registerWebview("tab_native_keys", 42);
+        getFocusedWebContents.mockReturnValue(preview.webContents as never);
+        const beforeInput = preview.listeners.get("before-input-event")!;
+        const press = (key: string, extra: Partial<Electron.Input> = {}) => {
+          const preventDefault = vi.fn();
+          beforeInput(
+            { preventDefault } as never,
+            {
+              type: "keyDown",
+              meta: true,
+              key,
+              code: "Key" + key.toUpperCase(),
+              ...extra,
+            } as never,
+          );
+          return preventDefault.mock.calls.length;
+        };
+        windowAction.mockClear();
+        expect([
+          press("m"),
+          press("h"),
+          press("˙", { alt: true, code: "KeyH" }),
+          press("f", { control: true }),
+        ]).toEqual([1, 1, 1, 1]);
+        expect(press("f")).toBe(0);
+        expect(press("f", { control: true, isAutoRepeat: true })).toBe(1);
+        getFocusedWebContents.mockReturnValue(null);
+        expect(press("h")).toBe(0);
+        expect(windowAction.mock.calls).toEqual([
+          ["performMiniaturize:"],
+          ["hide:"],
+          ["hideOtherApplications:"],
+          ["toggleFullScreen:"],
+        ]);
       }),
     ),
   );

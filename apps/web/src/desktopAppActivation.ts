@@ -1,5 +1,9 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
+import {
+  ensureBrowseDirectoryPath,
+  findProjectByPath,
+  normalizeProjectPathForComparison,
+} from "./lib/projectPaths";
 import type {
   DesktopAppActivationFailure,
   DesktopAppActivationRequest,
@@ -32,10 +36,7 @@ export interface DesktopAppActivationDependencies {
   readonly chats: () => readonly Chat[];
   readonly showChat: (ref: ScopedThreadRef) => Promise<void>;
   readonly getTarget: () => DesktopAppActivationTarget | null;
-  readonly findProject: (
-    environmentId: EnvironmentId,
-    workspaceRoot: string,
-  ) => DesktopAppActivationProject | null;
+  readonly projects: () => readonly DesktopAppActivationProject[];
   readonly createProject: (
     environmentId: EnvironmentId,
     workspaceRoot: string,
@@ -64,6 +65,53 @@ function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message.trim().length > 0 ? error.message : fallback;
 }
 
+function newestChatInFolder(
+  path: string,
+  projects: readonly DesktopAppActivationProject[],
+  chats: readonly Chat[],
+) {
+  const folder = normalizeProjectPathForComparison(path);
+  let root = "";
+  let owner: ProjectId | null = null;
+  function consider(path: string, projectId: ProjectId) {
+    const candidate = normalizeProjectPathForComparison(path);
+    if (!candidate || candidate.length < root.length) return;
+    if (folder !== candidate && !folder.startsWith(ensureBrowseDirectoryPath(candidate))) return;
+    if (root === candidate) {
+      if (owner !== projectId) owner = null;
+    } else {
+      root = candidate;
+      owner = projectId;
+    }
+  }
+
+  // Pick the checkout first. An empty project or archived worktree still hides its parent.
+  for (const project of projects) consider(project.workspaceRoot, project.id);
+  for (const chat of chats) {
+    if (chat.worktreePath) consider(chat.worktreePath, chat.projectId);
+  }
+  if (owner === null) return;
+
+  const main = projects.some(
+    (project) =>
+      project.id === owner && normalizeProjectPathForComparison(project.workspaceRoot) === root,
+  );
+  let newest: Chat | undefined;
+  let tied = false;
+  for (const chat of chats) {
+    if (chat.projectId !== owner || chat.archivedAt) continue;
+    if (chat.worktreePath ? normalizeProjectPathForComparison(chat.worktreePath) !== root : !main)
+      continue;
+    if (!newest || chat.createdAt > newest.createdAt) {
+      newest = chat;
+      tied = false;
+    } else if (chat.createdAt === newest.createdAt) {
+      tied = true;
+    }
+  }
+  return tied ? undefined : newest;
+}
+
 export async function handleDesktopAppActivationRequest(
   request: DesktopAppActivationRequest,
   dependencies: DesktopAppActivationDependencies,
@@ -85,35 +133,25 @@ export async function handleDesktopAppActivationRequest(
     );
   }
 
+  const localProjects = () =>
+    dependencies.projects().filter((project) => project.environmentId === target.environmentId);
   if (request.type === "open-chat") {
-    let selected: Chat | undefined;
-    const folder = normalizeProjectPathForComparison(request.workspaceRoot);
-    const project =
-      request.threadId === null ? dependencies.findProject(target.environmentId, folder) : null;
-    for (const chat of dependencies.chats()) {
-      if (chat.deletedAt || (request.environmentId && request.environmentId !== chat.environmentId))
-        continue;
-      if (request.threadId !== null) {
-        if (request.threadId !== chat.id) continue;
-        if (selected)
-          return failure(
-            request.requestId,
-            "ambiguous-chat",
-            "Select a computer for this chat ID.",
-          );
-      } else {
-        if (
-          chat.environmentId !== target.environmentId ||
-          chat.archivedAt ||
-          (chat.worktreePath
-            ? normalizeProjectPathForComparison(chat.worktreePath) !== folder
-            : chat.projectId !== project?.id) ||
-          (selected && selected.createdAt >= chat.createdAt)
-        )
-          continue;
-      }
-      selected = chat;
-    }
+    const chats = dependencies
+      .chats()
+      .filter(
+        (chat) =>
+          !chat.deletedAt &&
+          (!request.environmentId || request.environmentId === chat.environmentId) &&
+          (request.threadId === null
+            ? chat.environmentId === target.environmentId
+            : chat.id === request.threadId),
+      );
+    if (request.threadId !== null && chats.length > 1)
+      return failure(request.requestId, "ambiguous-chat", "Select a computer for this chat ID.");
+    const selected =
+      request.threadId === null
+        ? newestChatInFolder(request.workspaceRoot, localProjects(), chats)
+        : chats[0];
     if (!selected)
       return failure(request.requestId, "chat-not-found", "No matching chat was found.");
     try {
@@ -130,7 +168,7 @@ export async function handleDesktopAppActivationRequest(
     }
   }
 
-  let projectId = dependencies.findProject(target.environmentId, request.workspaceRoot)?.id ?? null;
+  let projectId = findProjectByPath(localProjects(), request.workspaceRoot)?.id ?? null;
   if (projectId === null) {
     try {
       projectId = await dependencies.createProject(target.environmentId, request.workspaceRoot);

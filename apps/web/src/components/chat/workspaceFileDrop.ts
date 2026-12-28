@@ -30,7 +30,7 @@ function movedWithinDropTarget(event: WorkspaceFileDragEvent): boolean {
   return event.relatedTarget !== null && event.currentTarget.contains(event.relatedTarget as Node);
 }
 
-function splitDroppedItems(dataTransfer: WorkspaceFileDragEvent["dataTransfer"]): {
+export function splitDroppedItems(dataTransfer: WorkspaceFileDragEvent["dataTransfer"]): {
   files: File[];
   folders: File[];
 } {
@@ -50,6 +50,58 @@ function splitDroppedItems(dataTransfer: WorkspaceFileDragEvent["dataTransfer"])
     }
   }
   return { files, folders };
+}
+
+// macOS returns a native file instead of the tree's custom DataTransfer type.
+// Match the original path or the private folder of this drag, never just the name.
+let treeDrag:
+  | { stop: AbortController; path: string | undefined; token: string; insert: () => void }
+  | undefined;
+
+export const isTreeFileDrag = () => treeDrag !== undefined;
+
+export function rememberTreeDrag(path: string | undefined, token: string, insert: () => void) {
+  treeDrag?.stop.abort();
+  const stop = new AbortController();
+  treeDrag = { path, token, insert, stop };
+  const clear = () => stop.abort();
+  const { signal } = stop;
+  window.addEventListener("mousedown", clear, { signal, capture: true });
+  window.addEventListener("blur", clear, { signal });
+  window.addEventListener("drop", clear, { signal });
+  window.addEventListener(
+    "mousemove",
+    (e) => {
+      if (!e.buttons) clear();
+    },
+    { signal },
+  );
+  const timer = setTimeout(clear, 30000);
+  signal.addEventListener(
+    "abort",
+    () => {
+      clearTimeout(timer);
+      treeDrag = undefined;
+    },
+    { once: true },
+  );
+}
+
+function insertTreeMention(files: File[]) {
+  const active = treeDrag;
+  if (!active) return false;
+  active.stop.abort();
+  if (files.length !== 1) return false;
+  const path = window.desktopBridge?.getPathForFile?.(files[0]!);
+  if (
+    !path ||
+    (active.path !== undefined
+      ? path.normalize() !== active.path.normalize()
+      : path.split("/").at(-2) !== active.token)
+  )
+    return false;
+  active.insert();
+  return true;
 }
 
 export function makeWorkspaceFileDropHandlers(host: WorkspaceFileDropHost) {
@@ -77,7 +129,7 @@ export function makeWorkspaceFileDropHandlers(host: WorkspaceFileDropHost) {
       event.preventDefault();
       host.setDragActive(false);
       const { files, folders } = splitDroppedItems(event.dataTransfer);
-      if (files.length > 0) host.addFiles(files);
+      if (files.length > 0 && !insertTreeMention(files)) host.addFiles(files);
       if (folders.length > 0) host.addFolders(folders);
     },
   };

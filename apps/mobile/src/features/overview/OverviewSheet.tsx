@@ -456,7 +456,7 @@ function OverviewContent({
           )}
           {environmentId === null ? (
             <Text className="text-sm text-foreground-muted">
-              Connect to your Mac to see what your chats are doing.
+              Connect to a computer to see what your chats are doing.
             </Text>
           ) : null}
         </ScrollView>

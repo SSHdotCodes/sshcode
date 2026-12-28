@@ -4,9 +4,6 @@ export const DEFAULT_CHAT_WINDOW_SIZE = { width: 760, height: 860 } as const;
 export const MIN_CHAT_WINDOW_SIZE = { width: 420, height: 480 } as const;
 /** How far the next window moves away from one already standing in its place. */
 const CASCADE_STEP = 28;
-/** The part of the title bar that must stay on a screen, so the window can still be grabbed. */
-const GRAB_WIDTH = 120;
-const GRAB_HEIGHT = 40;
 
 export interface ScreenArea {
   readonly x: number;
@@ -23,17 +20,21 @@ function overlap(a: ScreenArea, b: ScreenArea): number {
   return width > 0 && height > 0 ? width * height : 0;
 }
 
-/** A window can be reached while enough of its title bar is on some screen. */
-function isReachable(bounds: ScreenArea, screens: ReadonlyArray<ScreenArea>): boolean {
-  return screens.some((screen) => {
-    const width =
-      Math.min(bounds.x + bounds.width, screen.x + screen.width) - Math.max(bounds.x, screen.x);
-    return (
-      width >= GRAB_WIDTH &&
-      bounds.y >= screen.y &&
-      bounds.y + GRAB_HEIGHT <= screen.y + screen.height
-    );
-  });
+/** Whether a saved window can be used on a screen as it is: it may hang over an edge, but not far. */
+export function windowUsableOnDisplay(
+  windowBounds: ScreenArea,
+  displayBounds: ScreenArea,
+): boolean {
+  const middleX = windowBounds.x + windowBounds.width / 2;
+  const middleY = windowBounds.y + windowBounds.height / 2;
+  return (
+    windowBounds.width <= displayBounds.width &&
+    windowBounds.height <= displayBounds.height &&
+    windowBounds.y >= displayBounds.y &&
+    middleX >= displayBounds.x &&
+    middleX <= displayBounds.x + displayBounds.width &&
+    middleY <= displayBounds.y + displayBounds.height
+  );
 }
 
 function fitInto(bounds: ScreenArea, screen: ScreenArea): ScreenArea {
@@ -54,7 +55,13 @@ export function restoreChatWindowBounds(
   screens: ReadonlyArray<ScreenArea>,
 ): ScreenArea {
   const first = screens[0];
-  if (first === undefined || isReachable(saved, screens)) return saved;
+  if (!first || screens.some((screen) => windowUsableOnDisplay(saved, screen))) return saved;
+  // Keep an intentionally wide window spanning neighboring displays.
+  if (
+    screens.length > 1 &&
+    screens.reduce((area, screen) => area + overlap(saved, screen), 0) >= saved.width * saved.height
+  )
+    return saved;
   const nearest = screens.reduce(
     (best, screen) => (overlap(saved, screen) > overlap(saved, best) ? screen : best),
     first,
@@ -91,13 +98,28 @@ export function placeNewChatWindow(input: {
         Math.abs(other.x - bounds.x) < CASCADE_STEP / 2 &&
         Math.abs(other.y - bounds.y) < CASCADE_STEP / 2,
     );
-  let place = start;
-  for (let step = 1; taken(place) && step <= input.occupied.length; step += 1) {
-    const next = { ...start, x: start.x + step * CASCADE_STEP, y: start.y + step * CASCADE_STEP };
-    // Past the edge of the screen the row of windows starts again beside the first.
-    place = isReachable(next, input.screens) ? next : { ...start, x: start.x + step * 8 };
+  if (!taken(start)) return start;
+  // Reverse at the bottom/right edge. On a short screen even the default
+  // height fills the available space, so allow a horizontal step alone.
+  for (let step = 1; step <= input.occupied.length; step += 1) {
+    const distance = step * CASCADE_STEP;
+    for (const [dx, dy] of [
+      [distance, distance],
+      [-distance, -distance],
+      [distance, 0],
+      [-distance, 0],
+      [0, distance],
+      [0, -distance],
+    ] as const) {
+      const next = { ...start, x: start.x + dx, y: start.y + dy };
+      if (
+        input.screens.some((screen) => overlap(next, screen) === next.width * next.height) &&
+        !taken(next)
+      )
+        return next;
+    }
   }
-  return place;
+  return start;
 }
 
 const MAX_ID_LENGTH = 256;

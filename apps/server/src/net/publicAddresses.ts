@@ -146,13 +146,19 @@ export const publicAddresses: PublicAddressChecker = async (host: string) => {
 export const createPinnedLookup =
   (addresses: ReadonlyArray<ResolvedPublicAddress>): NodeNet.LookupFunction =>
   (_host, options, callback) => {
-    if (typeof options === "object" && options !== null && options.all) {
-      callback(
-        null,
-        addresses.map((entry) => ({ address: entry.address, family: entry.family })),
-      );
-      return;
-    }
-    const first = addresses[0]!;
-    callback(null, first.address, first.family);
+    // Answers a moment later, as a real lookup does. Without a network the connection fails
+    // while `tls.connect` still sets up its socket: it throws, and nobody hears the socket's
+    // error, which ends the server.
+    queueMicrotask(() => {
+      if (typeof options === "object" && options !== null && options.all) {
+        callback(
+          null,
+          addresses.map((entry) => ({ address: entry.address, family: entry.family })),
+        );
+        return;
+      }
+      const first = addresses[0];
+      if (first === undefined) callback(new Error("There is no address to connect to."), "");
+      else callback(null, first.address, first.family);
+    });
   };

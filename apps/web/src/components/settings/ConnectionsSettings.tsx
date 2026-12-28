@@ -1,5 +1,7 @@
-import { privateNameNow, usePrivacyLabel } from "../../hooks/usePrivacyMode";
-import { formatSettingsTime } from "./settingsTime";
+import { privateNameNow, usePrivacyLabel, usePrivacyMode } from "../../hooks/usePrivacyMode";
+import { computerRecovery } from "../chat/EnvironmentRecovery";
+import { useConnectionIssue } from "~/state/presentation";
+import { formatConnectionTime, formatSettingsTime } from "./settingsTime";
 import { RemoteLinksSwitchSetting } from "./RemoteLinksSwitchSetting";
 import { SessionPermissions } from "./SessionPermissions";
 import { AUTH_SCOPE_OPTIONS as PAIRING_SCOPE_OPTIONS } from "@t3tools/shared/authScopeOptions";
@@ -55,7 +57,6 @@ import {
   RelayConnectionTarget,
   connectionRoutes,
   connectionEncryptionText,
-  connectionStatusText,
   environmentMcpUrl,
 } from "@t3tools/client-runtime/connection";
 import {
@@ -69,7 +70,7 @@ import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { useKeptWhileClosing } from "../../hooks/useKeptWhileClosing";
 import { cn } from "../../lib/utils";
 import { isLocalEnvironmentDisabled } from "../../localEnvironment";
-import { formatElapsedDurationLabel, formatExpiresInLabel } from "../../timestampFormat";
+import { formatExpiresInLabel } from "../../timestampFormat";
 import {
   resolveCurrentOriginPairingUrl,
   resolveDesktopPairingUrl,
@@ -96,11 +97,8 @@ import { searchableSetting } from "./settingsSearch";
 import { EnvironmentIconMenu } from "./EnvironmentIconPicker";
 import { EnvironmentRoutesList } from "./EnvironmentRoutesList";
 import { usePreparedConnection } from "~/state/session";
-import {
-  EnvironmentRow,
-  environmentTransportLabel,
-  formatDesktopSshTarget,
-} from "./EnvironmentRow";
+import { ConnectionListError } from "./ConnectionListError";
+import { EnvironmentRow, connectedRouteLabel, formatDesktopSshTarget } from "./EnvironmentRow";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
 import { isOutsideAgentSession, OutsideAgentsSettings } from "./OutsideAgentsSettings";
 import { EncryptedDevicesSections } from "./EncryptedDevicesSection";
@@ -242,7 +240,7 @@ function AccessScopeSummary({
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly label: string;
 }) {
-  const scopeCountLabel = `${scopes.length} ${scopes.length === 1 ? "scope" : "scopes"}`;
+  const scopeCountLabel = `${scopes.length} ${scopes.length === 1 ? "permission" : "permissions"}`;
 
   return (
     <Popover>
@@ -264,14 +262,15 @@ function AccessScopeSummary({
         side="top"
         align="start"
         tooltipStyle
-        className="w-max max-w-80 whitespace-normal"
+        className="max-h-[min(var(--available-height),60dvh)] w-max max-w-80 overflow-y-auto whitespace-normal"
       >
-        <p className="mb-1 font-medium">Granted scopes</p>
+        <p className="mb-1 font-medium">Granted permissions</p>
         <div className="flex flex-col gap-0.5">
           {scopes.map((scope) => (
-            <code key={scope} className="font-mono text-foreground/85">
-              {scope}
-            </code>
+            <div key={scope}>
+              {PAIRING_SCOPE_OPTIONS.find((option) => option.scope === scope)?.title}
+              <code className="block font-mono text-foreground/85">{scope}</code>
+            </div>
           ))}
         </div>
       </PopoverPopup>
@@ -450,7 +449,7 @@ function sortDesktopPairingLinks(links: ReadonlyArray<ServerPairingLinkRecord>) 
 }
 
 /**
- * Closed-header summary for the Authorized clients fold. It counts like the list below it, where
+ * Closed-header summary for devices and links. It counts like the list below it, where
  * a link that ran out is no longer shown.
  */
 function AuthorizedClientsSummary({
@@ -463,7 +462,7 @@ function AuthorizedClientsSummary({
   const nowMs = useRelativeTimeTick(1_000);
   const openLinks = links.filter((link) => Date.parse(link.expiresAt) > nowMs).length;
   const parts = [
-    `${sessions.length} ${sessions.length === 1 ? "client" : "clients"}`,
+    `${sessions.length} ${sessions.length === 1 ? "sign-in" : "sign-ins"}`,
     openLinks > 0 ? `${openLinks} ${openLinks === 1 ? "pairing link" : "pairing links"}` : null,
   ];
   return parts.filter((part): part is string => part !== null).join(" · ");
@@ -598,6 +597,7 @@ function endpointShareHint(endpoint: AdvertisedEndpoint, url: string): string {
 }
 
 type PairingLinkListRowProps = {
+  nowMs: number;
   pairingLink: ServerPairingLinkRecord;
   credential: string | undefined;
   /** The server's end-to-end key from the same creation, for the link's `sk`. */
@@ -612,6 +612,7 @@ type PairingLinkListRowProps = {
 };
 
 const PairingLinkListRow = memo(function PairingLinkListRow({
+  nowMs,
   pairingLink,
   credential,
   serverKey,
@@ -623,11 +624,6 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
   onRevoke,
   canRevoke,
 }: PairingLinkListRowProps) {
-  const nowMs = useRelativeTimeTick(1_000);
-  const expiresAtMs = useMemo(
-    () => new Date(pairingLink.expiresAt).getTime(),
-    [pairingLink.expiresAt],
-  );
   const [isRevealDialogOpen, setIsRevealDialogOpen] = useState(false);
   const [isQrPanelOpen, setIsQrPanelOpen] = useState(false);
   // Ephemeral per-row choice of which endpoint the QR encodes (AdvertisedEndpoint.id);
@@ -768,9 +764,6 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
   // skips loopback and the current-origin fallback is guarded by
   // isLoopbackHostname, so only an explicit loopback selection hides the QR.
   const canRenderQrForSelection = selectedQrOption?.qrShareable ?? true;
-  if (expiresAtMs <= nowMs) {
-    return null;
-  }
 
   return (
     <div className={accessRowClassName(presentation)}>
@@ -779,11 +772,12 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
           <div className="flex min-h-5 items-center gap-1.5">
             <ConnectionStatusDot
               tooltipText={`Link created at ${formatSettingsTime(pairingLink.createdAt)}`}
-              dotClassName="bg-warning"
+              dotClassName="bg-muted-foreground/50"
             />
             <h3 className="text-sm font-medium text-foreground">{primaryLabel}</h3>
           </div>
           <p className="text-xs text-muted-foreground">
+            {pairingLink.label ? "Pairing link · " : null}
             <Tooltip>
               <TooltipTrigger render={<span />}>
                 {formatExpiresInLabel(pairingLink.expiresAt, nowMs)}
@@ -791,11 +785,13 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
               <TooltipPopup side="top">{expiresAbsolute}</TooltipPopup>
             </Tooltip>
             <span aria-hidden> · </span>
-            <AccessScopeSummary scopes={pairingLink.scopes} label="Pairing link scopes" />
+            <AccessScopeSummary scopes={pairingLink.scopes} label="Pairing link" />
           </p>
           {!credential ? (
             <p className="text-2xs text-muted-foreground">
-              Create a new link to share from this device.
+              {canRevoke
+                ? "This link can't be copied here. Choose Create link to share a new one."
+                : "This link can't be copied here."}
             </p>
           ) : shareablePairingUrl === null ? (
             <p className="text-2xs text-muted-foreground">
@@ -993,6 +989,8 @@ function clientSessionLabel({ client, subject }: ServerClientSessionRecord): str
 }
 
 type ConnectedClientListRowProps = {
+  expired: boolean;
+  stale: boolean;
   clientSession: ServerClientSessionRecord;
   presentation?: AccessSectionPresentation;
   revokingClientSessionId: string | null;
@@ -1001,22 +999,31 @@ type ConnectedClientListRowProps = {
 };
 
 const ConnectedClientListRow = memo(function ConnectedClientListRow({
+  expired,
+  stale,
   clientSession,
   presentation = "current",
   revokingClientSessionId,
   onRevokeSession,
   canRevoke,
 }: ConnectedClientListRowProps) {
-  const nowMs = useRelativeTimeTick(1_000);
-  const isLive = clientSession.current || clientSession.connected;
-  const lastConnectedAt = clientSession.lastConnectedAt;
-  const statusTooltip = isLive
-    ? lastConnectedAt
-      ? `Connected for ${formatElapsedDurationLabel(lastConnectedAt, nowMs)}`
+  // A connected session can outlive its sign-in. A cached list cannot tell us who is still here.
+  const isLive = !stale && (clientSession.current || clientSession.connected);
+  const needsSignIn = !stale && !isLive && expired;
+  const last = clientSession.lastConnectedAt;
+  const status = isLive
+    ? last
+      ? `Connected since ${formatConnectionTime(Date.parse(last))}`
       : "Connected"
-    : lastConnectedAt
-      ? `Last connected at ${formatSettingsTime(lastConnectedAt)}`
-      : "Not connected yet.";
+    : needsSignIn
+      ? `Sign-in expired ${formatConnectionTime(Date.parse(clientSession.expiresAt))}`
+      : last
+        ? `Last connected ${formatConnectionTime(Date.parse(last))}`
+        : stale
+          ? "Status unknown"
+          : "Not connected yet";
+  const canPair =
+    clientSession.method !== "dpop-access-token" && !isOutsideAgentSession(clientSession);
   const deviceInfoBits = [
     clientSession.client.deviceType !== "unknown"
       ? clientSession.client.deviceType[0]?.toUpperCase() + clientSession.client.deviceType.slice(1)
@@ -1033,9 +1040,10 @@ const ConnectedClientListRow = memo(function ConnectedClientListRow({
         <div className="min-w-0 flex-1 space-y-1">
           <div className="flex min-h-5 items-center gap-1.5">
             <ConnectionStatusDot
-              tooltipText={statusTooltip}
-              dotClassName={isLive ? "bg-success" : "bg-muted-foreground/30"}
-              pingClassName={isLive ? "bg-success/60 duration-2000" : null}
+              tooltipText={last && !needsSignIn ? formatSettingsTime(last) : status}
+              dotClassName={
+                isLive ? "bg-success" : needsSignIn ? "bg-warning" : "bg-muted-foreground/30"
+              }
             />
             <h3 className="text-sm font-medium text-foreground">{primaryLabel}</h3>
             {clientSession.current ? (
@@ -1045,13 +1053,16 @@ const ConnectedClientListRow = memo(function ConnectedClientListRow({
             ) : null}
           </div>
           <p className="text-xs text-muted-foreground">
+            <span className={needsSignIn ? "text-warning-foreground" : undefined}>{status}</span>
+            {needsSignIn && canPair && canRevoke ? " · Choose Create link to pair again" : null}
+            <span aria-hidden> · </span>
             {deviceInfoBits.length > 0 ? (
               <>
                 {deviceInfoBits.join(" · ")}
                 <span aria-hidden> · </span>
               </>
             ) : null}
-            <AccessScopeSummary scopes={clientSession.scopes} label="Client scopes" />
+            <AccessScopeSummary scopes={clientSession.scopes} label="Device" />
           </p>
         </div>
         <div className="flex w-full shrink-0 items-center gap-2 sm:w-auto sm:justify-end">
@@ -1276,6 +1287,7 @@ const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHeaderActio
 });
 
 type PairingClientsListProps = {
+  stale: boolean;
   endpointUrl: string | null | undefined;
   endpoints: ReadonlyArray<AdvertisedEndpoint>;
   defaultEndpointKey: string | null;
@@ -1292,6 +1304,7 @@ type PairingClientsListProps = {
 };
 
 const PairingClientsList = memo(function PairingClientsList({
+  stale,
   endpointUrl,
   endpoints,
   defaultEndpointKey,
@@ -1306,10 +1319,13 @@ const PairingClientsList = memo(function PairingClientsList({
   onRevokeClientSession,
   canRevoke,
 }: PairingClientsListProps) {
+  const nowMs = useRelativeTimeTick(1_000);
+  const openLinks = pairingLinks.filter((link) => Date.parse(link.expiresAt) > nowMs);
   return (
     <>
-      {pairingLinks.map((pairingLink) => (
+      {openLinks.map((pairingLink) => (
         <PairingLinkListRow
+          nowMs={nowMs}
           key={pairingLink.id}
           pairingLink={pairingLink}
           credential={createdPairingCredentials.get(pairingLink.id)?.credential}
@@ -1326,6 +1342,8 @@ const PairingClientsList = memo(function PairingClientsList({
 
       {clientSessions.map((clientSession) => (
         <ConnectedClientListRow
+          stale={stale}
+          expired={Date.parse(clientSession.expiresAt) <= nowMs}
           key={clientSession.sessionId}
           clientSession={clientSession}
           presentation={presentation}
@@ -1335,12 +1353,16 @@ const PairingClientsList = memo(function PairingClientsList({
         />
       ))}
 
-      {pairingLinks.length === 0 && clientSessions.length === 0 ? (
+      {openLinks.length === 0 && clientSessions.length === 0 ? (
         <ListState
           size="compact"
           loading={isLoading}
-          title={isLoading ? "Loading connections…" : "No connected clients"}
-          description="Create a pairing link to connect another device."
+          title={isLoading ? "Loading connections…" : "No devices or links"}
+          description={
+            canRevoke
+              ? "Create a pairing link to connect another device."
+              : "Ask the owner to create a pairing link."
+          }
         />
       ) : null}
     </>
@@ -1493,11 +1515,6 @@ type SavedBackendListRowProps = {
 };
 
 /**
- * One added machine in the Environments list. The switch is the main action;
- * the update icon appears only when that machine can take an update; the
- * row menu holds the icon override, trace ID, and removal.
- */
-/**
  * A T3 Connect machine whose encrypted connection failed offers plaintext only on the user's
  * say-so; one connected that way offers to switch encryption back on.
  */
@@ -1563,6 +1580,53 @@ function EncryptionChoiceAction({
   );
 }
 
+function useComputerStatus(environment: EnvironmentPresentation) {
+  const id = environment.environmentId;
+  const name = usePrivacyLabel()("Computer", id, environment.label);
+  const hideDetails = usePrivacyMode();
+  const issue = useConnectionIssue(id);
+  const retry = useAtomCommand(environmentCatalog.retryNow);
+  const recovery = computerRecovery({
+    label: name,
+    connection: environment.connection,
+    local: !!window.desktopBridge && environment.entry.target._tag === "PrimaryConnectionTarget",
+    issue,
+    hideDetails,
+    onRetry: () => void retry(id),
+  });
+  return { recovery, issue, name, hideDetails };
+}
+
+function PrimaryConnectionStatus({ environment }: { environment: EnvironmentPresentation }) {
+  const { recovery, issue } = useComputerStatus(environment);
+  if (!recovery || (environment.connection.phase === "connecting" && !issue)) return null;
+  return (
+    <SettingsRow
+      title={
+        <span
+          role="status"
+          className={recovery.kind === "failed" ? "text-warning-foreground" : undefined}
+        >
+          {recovery.title}
+        </span>
+      }
+      description={[
+        issue && `Since ${formatConnectionTime(issue.since)}`,
+        recovery.detail ?? "Saved chats are still available.",
+      ]
+        .filter(Boolean)
+        .join(" · ")}
+      control={
+        recovery.action && (
+          <Button size="sm" variant="outline" onClick={recovery.onPress}>
+            {recovery.action}
+          </Button>
+        )
+      }
+    />
+  );
+}
+
 function SavedBackendListRow({
   environment,
   removingEnvironmentId,
@@ -1573,7 +1637,7 @@ function SavedBackendListRow({
   const [routesOpen, setRoutesOpen] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const environmentId = environment.environmentId;
-  const name = usePrivacyLabel()("Computer", environmentId, environment.label);
+  const { recovery, issue, name, hideDetails } = useComputerStatus(environment);
   const unsupported = environment.connection.phase === "unsupported";
   const enabled = environment.entry.enabled && !unsupported;
   const isConnected = environment.connection.phase === "connected";
@@ -1627,7 +1691,6 @@ function SavedBackendListRow({
   const serverUpdateState = useAtomValue(serverEnvironment.updateStateAtom(environmentId));
   const resumingServerUpdate =
     serverUpdateState.status === "running" && serverUpdateState.stage === "resuming";
-  const status = savedBackendStatus(environment);
   const serverVersion = environment.serverConfig?.environment.serverVersion ?? null;
   // A saved T3 Connect machine this device has never reached (unsupported,
   // or not yet connected) still has a descriptor from relay discovery, so
@@ -1664,12 +1727,32 @@ function SavedBackendListRow({
       (lastDescriptor === undefined ? null : { environment: lastDescriptor }),
   );
   const routeCount = connectionRoutes(environment.entry).length;
-  const subtitleText = [
-    environmentTransportLabel(environment, connectedTarget),
-    resumingServerUpdate ? "Restarting" : status.text,
-    enabled && versionMismatch ? serverVersion : null,
+  const route = connectedRouteLabel(environment, connectedTarget);
+  const waitingForUpdate = serverUpdateState.status === "running";
+  const needsPairing =
+    enabled && environment.connection.phase === "error" && issue?.kind === "expired";
+  const status = savedBackendStatus(environment, route);
+  const warning =
+    !resumingServerUpdate && (status.tone === "error" || (enabled && recovery?.kind === "failed"));
+  const showRecovery = enabled && !resumingServerUpdate;
+  const headline = resumingServerUpdate
+    ? "Restarting"
+    : needsPairing
+      ? "Sign-in expired"
+      : showRecovery && (issue || recovery?.kind === "failed")
+        ? (recovery?.title ?? status.text)
+        : status.text;
+  const detail = [
+    enabled && isConnected ? connectionEncryptionText(environment.connection) : null,
+    enabled && versionMismatch
+      ? `Update available · ${serverVersion} → ${versionMismatch.clientVersion}`
+      : null,
+    issue && showRecovery && !isConnected ? `Since ${formatConnectionTime(issue.since)}` : null,
+    !needsPairing && (showRecovery || unsupported) && recovery?.kind === "failed"
+      ? recovery.detail
+      : null,
   ]
-    .filter((value): value is string => value !== null)
+    .filter(Boolean)
     .join(" · ");
 
   // Only a connected, enabled machine can take a remote update; a switched-off
@@ -1680,62 +1763,39 @@ function SavedBackendListRow({
     versionMismatch !== null &&
     (serverUpdateState.status === "idle" || serverUpdateState.status === "failed");
 
-  const encryptionText = enabled ? connectionEncryptionText(environment.connection) : null;
-  const statusTooltip = `${
-    unsupported
-      ? (environment.connection.error ?? connectionStatusText(environment.connection))
-      : enabled
-        ? connectionStatusText(environment.connection)
-        : "Switched off"
-  }${
-    enabled && environment.connection.identityWarning !== undefined
-      ? `\n${environment.connection.identityWarning}`
-      : ""
-  }${encryptionText === null ? "" : `\n${encryptionText}`}${
-    versionMismatch
-      ? `\nUpdate available: ${versionMismatch.serverVersion} → ${versionMismatch.clientVersion}`
-      : ""
-  }`;
-
   return (
     <EnvironmentRow
       kind={machineKind}
       environmentId={environmentId}
       label={environment.label}
-      dimmed={!enabled}
       subtitle={
-        <span className="flex min-w-0 items-center gap-1">
-          <Tooltip>
-            {/* The status can change while the tooltip is open, and base-ui only
-                re-measures the popup when the trigger's payload changes. */}
-            <TooltipTrigger
-              payload={statusTooltip}
-              render={
-                <span
-                  className={cn(
-                    "min-w-0 truncate",
-                    enabled &&
-                      status.tone === "error" &&
-                      !resumingServerUpdate &&
-                      "text-destructive",
-                  )}
-                />
+        <span role="status" className="block wrap-anywhere whitespace-normal">
+          <span className={warning ? "text-warning-foreground" : undefined}>{headline}</span>
+          {detail && ` · ${detail}`}
+        </span>
+      }
+      links={
+        <>
+          {showRecovery && !waitingForUpdate && recovery?.action ? (
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={isRemoving}
+              aria-label={
+                needsPairing ? `Pair again with ${name}` : `${recovery.action} for ${name}`
               }
+              onClick={needsPairing ? () => onAddRoute(environment) : recovery.onPress}
             >
-              {subtitleText}
-            </TooltipTrigger>
-            <TooltipPopup side="top" className="whitespace-pre-wrap">
-              {statusTooltip}
-            </TooltipPopup>
-          </Tooltip>
-          <span aria-hidden className="shrink-0">
-            ·
-          </span>
+              {needsPairing ? "Pair again" : recovery.action}
+            </Button>
+          ) : null}
           <button
             type="button"
+            aria-label={`Routes to ${name}`}
+            aria-controls={`routes-${environmentId}`}
             aria-expanded={routesOpen}
             onClick={() => setRoutesOpen((open) => !open)}
-            className="inline-flex shrink-0 items-center gap-0.5 rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+            className="inline-flex min-h-6 shrink-0 items-center gap-0.5 rounded-sm text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
           >
             {routeCount === 1 ? "Routes" : `${routeCount} routes`}
             <ChevronRightIcon
@@ -1746,15 +1806,13 @@ function SavedBackendListRow({
               )}
             />
           </button>
-          <span aria-hidden className="shrink-0">
-            ·
-          </span>
           <button
             type="button"
+            aria-label={`Permissions on ${name}`}
             aria-expanded={permissionsOpen}
             aria-controls={`remote-permissions-${environmentId}`}
             onClick={() => setPermissionsOpen((open) => !open)}
-            className="inline-flex shrink-0 items-center gap-0.5 rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+            className="inline-flex min-h-6 shrink-0 items-center gap-0.5 rounded-sm text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
           >
             Permissions
             <ChevronRightIcon
@@ -1765,7 +1823,7 @@ function SavedBackendListRow({
               )}
             />
           </button>
-        </span>
+        </>
       }
       below={
         serverUpdateState.status !== "idle" ? (
@@ -1777,10 +1835,24 @@ function SavedBackendListRow({
       detail={
         <>
           {routesOpen && (
-            <EnvironmentRoutesList
-              environment={environment}
-              onAddRoute={() => onAddRoute(environment)}
-            />
+            <div id={`routes-${environmentId}`}>
+              {!hideDetails &&
+                environment.connection.error &&
+                (needsPairing ||
+                  recovery?.kind !== "failed" ||
+                  recovery.detail !== environment.connection.error) && (
+                  <p className="mt-2 text-xs wrap-anywhere text-muted-foreground">
+                    {environment.connection.error}
+                  </p>
+                )}
+              <EnvironmentRoutesList
+                environment={environment}
+                offersRelay={
+                  !environment.relayManaged && relayDiscovery.environments.has(environmentId)
+                }
+                onAddRoute={() => onAddRoute(environment)}
+              />
+            </div>
           )}
           {permissionsOpen && (
             <div
@@ -1836,7 +1908,7 @@ function SavedBackendListRow({
           }
         />
         <TooltipPopup side="top">
-          {unsupported ? "Client not supported" : enabled ? "Switch off" : "Switch on"}
+          {unsupported ? "Update needed" : enabled ? "Switch off" : "Switch on"}
         </TooltipPopup>
       </Tooltip>
       <Menu>
@@ -1951,7 +2023,7 @@ function ConfiguredCloudLinkRow({ canManageRelay }: { readonly canManageRelay: b
             ? "T3 Connect tunnel disabled"
             : "T3 Connect unlinked",
         description: enabled
-          ? "This computer is available through T3 Connect."
+          ? "This computer is set up for access through T3 Connect."
           : publishAgentActivity
             ? "The managed tunnel was removed. Agent activity publishing stays on."
             : "This computer is no longer available through T3 Connect.",
@@ -2008,7 +2080,7 @@ function ConfiguredCloudLinkRow({ canManageRelay }: { readonly canManageRelay: b
             linkRevoked
               ? "This computer was removed from T3 Connect. Turn it on to link it again."
               : managedTunnelActive
-                ? "This computer is available to your other devices through T3 Connect."
+                ? "This computer is set up for access through T3 Connect."
                 : managedTunnelOutOfSync
                   ? "T3 Connect is out of sync. This computer is linked only to publish agent activity, so other devices cannot connect. Turn T3 Connect on to repair it."
                   : "Make this computer available to your other devices through T3 Connect."
@@ -2401,8 +2473,6 @@ export function ConnectionsSettings() {
     desktopNetworkAccess.data?.advertisedEndpoints ?? EMPTY_ADVERTISED_ENDPOINTS;
   const desktopServerExposureError =
     desktopServerExposureMutationError ?? desktopNetworkAccess.error;
-  const desktopAccessManagementError =
-    desktopAccessManagementMutationError ?? authAccessChanges.error;
   const isLoadingDesktopAccessManagement =
     authAccessChanges.isPending && authAccessChanges.data === null;
   const desktopPairingLinks = useMemo(() => {
@@ -3669,8 +3739,12 @@ export function ConnectionsSettings() {
         tailscaleHttpsEndpoint
           ? tailscaleHttpsEndpoint.status === "available"
             ? tailscaleHttpsEndpoint.httpBaseUrl
-            : "Give this computer an https address on your Tailscale network."
-          : "Start Tailscale to give this computer an https address."
+            : "Give this computer an HTTPS address on your Tailscale network."
+          : desktopServerExposureState
+            ? "No Tailscale HTTPS address found. Check Tailscale on this computer."
+            : desktopServerExposureError
+              ? "Can't check Tailscale HTTPS right now."
+              : "Waiting for network settings."
       }
       status={
         tailscaleServeError ? (
@@ -3699,13 +3773,24 @@ export function ConnectionsSettings() {
   );
   const renderAuthorizedClients = (presentation: AccessSectionPresentation) => (
     <>
-      {desktopAccessManagementError ? (
+      {desktopAccessManagementMutationError ? (
         <div className={accessRowClassName(presentation)}>
-          <p className="text-xs text-destructive">{desktopAccessManagementError}</p>
+          <p className="text-xs text-destructive">{desktopAccessManagementMutationError}</p>
         </div>
+      ) : null}
+      {authAccessChanges.error !== null ? (
+        <ConnectionListError
+          title="Couldn't load devices and links."
+          detail={authAccessChanges.data === null ? null : "Showing the last list"}
+          pending={authAccessChanges.isPending}
+          onRetry={authAccessChanges.refresh}
+        />
       ) : null}
       {authAccessChanges.error !== null && authAccessChanges.data === null ? null : (
         <PairingClientsList
+          stale={
+            primaryEnvironment?.connection.phase !== "connected" || authAccessChanges.error !== null
+          }
           endpointUrl={desktopServerExposureState?.endpointUrl}
           endpoints={visibleDesktopAdvertisedEndpoints}
           defaultEndpointKey={defaultDesktopAdvertisedEndpointKey}
@@ -3802,6 +3887,13 @@ export function ConnectionsSettings() {
           <SettingsSection
             {...searchableSetting("connections-environment")}
             title={primaryName ?? (desktopBridge ? "This computer" : "Main computer")}
+            titleAction={
+              primaryEnvironment?.connection.phase === "connected" ? (
+                <span className="ml-1 text-xs text-muted-foreground">
+                  {desktopBridge ? "This computer · Connected" : "Connected"}
+                </span>
+              ) : null
+            }
             icon={
               <EnvironmentMachineIcon
                 aria-hidden
@@ -3838,6 +3930,9 @@ export function ConnectionsSettings() {
               ) : null
             }
           >
+            {primaryEnvironment && primaryServerUpdateState.status !== "running" && (
+              <PrimaryConnectionStatus environment={primaryEnvironment} />
+            )}
             <LocalEnvironmentSetting />
             {canManageLocalBackend ? (
               <LocalVersionSettingsRow
@@ -3904,10 +3999,12 @@ export function ConnectionsSettings() {
           {canReadAccess || canWriteAccess ? (
             <FoldedSettingsSection
               id="authorized-clients"
-              title="Authorized clients"
+              title="Devices and links"
               // Without a list there is nothing to count: "0 clients" would be a claim.
               summary={
-                authAccessChanges.data === null ? null : (
+                authAccessChanges.error !== null ? (
+                  <span className="text-warning-foreground">Couldn't load</span>
+                ) : authAccessChanges.data === null ? null : (
                   <AuthorizedClientsSummary
                     sessions={desktopClientSessions}
                     links={visibleDesktopPairingLinks}
@@ -3942,7 +4039,7 @@ export function ConnectionsSettings() {
                   renderAuthorizedClients("current")
                 ) : (
                   <p className="px-4 py-3 text-xs text-muted-foreground">
-                    This connection can create access links but cannot view authorized clients.
+                    This connection can create access links but cannot see signed-in devices.
                   </p>
                 )}
               </ScrollArea>
@@ -4236,18 +4333,23 @@ export function ConnectionsSettings() {
 
   return (
     <SettingsPageContainer>
-      {primarySettings}
-      <OwnerPhonesSections
-        primaryEnvironment={primaryEnvironment}
-        savedEnvironments={savedEnvironments}
-      />
-      <EncryptedDevicesSections
-        primaryEnvironment={primaryEnvironment}
-        savedEnvironments={savedEnvironments}
-      />
       <SettingsSection
+        className="@container/computers"
         {...searchableSetting("remote-environments")}
         title="Computers"
+        titleAction={
+          listedEnvironments.some(
+            ({ connection, entry }) =>
+              entry.enabled &&
+              (connection.phase === "error" ||
+                connection.phase === "reconnecting" ||
+                connection.phase === "offline"),
+          ) ? (
+            <span className="ml-1 text-xs text-muted-foreground">
+              Saved chats are still available.
+            </span>
+          ) : null
+        }
         headerAction={
           <div className="flex items-center gap-1">
             {savedServerUpdateTargets.length > 0 ? (
@@ -4281,7 +4383,7 @@ export function ConnectionsSettings() {
                   </DialogTitle>
                   <DialogDescription>
                     {routeTarget
-                      ? "Pair this computer again over another address, such as its Tailscale name. It joins the existing routes instead of adding a second computer."
+                      ? "Paste a new pairing link to pair again or add another address for this computer."
                       : "Pair another computer with this device."}
                   </DialogDescription>
                 </DialogHeader>
@@ -4328,6 +4430,7 @@ export function ConnectionsSettings() {
             onSetEnabled={handleSetSavedBackendEnabled}
             onRemove={handleRemoveSavedBackend}
             onAddRoute={(target) => {
+              setSavedBackendMode("remote");
               setRouteTarget(target);
               setSavedBackendError(null);
               setAddBackendDialogOpen(true);
@@ -4357,6 +4460,15 @@ export function ConnectionsSettings() {
           }}
         />
       ) : null}
+      {primarySettings}
+      <OwnerPhonesSections
+        primaryEnvironment={primaryEnvironment}
+        savedEnvironments={savedEnvironments}
+      />
+      <EncryptedDevicesSections
+        primaryEnvironment={primaryEnvironment}
+        savedEnvironments={savedEnvironments}
+      />
       <LoadBalancingSettings environments={loadBalancingEnvironments} />
       <GitHubRoutingSettings environments={loadBalancingEnvironments} />
     </SettingsPageContainer>

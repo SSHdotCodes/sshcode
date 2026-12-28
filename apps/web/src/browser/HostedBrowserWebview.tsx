@@ -69,6 +69,7 @@ export function HostedBrowserWebview(props: {
   readonly zoomFactor: number;
   /** A tab of the desktop's own server; the server drives this webview's page. */
   readonly serverDriven?: boolean;
+  readonly deferNavigation?: boolean;
   /**
    * For a server-driven tab, the appearance and zoom its environment published,
    * which this webview follows so every client and agent sees one state.
@@ -92,7 +93,11 @@ export function HostedBrowserWebview(props: {
   } = props;
   const clientSettingsHydrated = useClientSettingsHydrated();
   const config = usePreviewWebviewConfig(threadRef.environmentId, profileId);
-  const [initialSrc] = useState(() => initialUrl ?? "about:blank");
+  // A direct download may finish before the server even hears about the guest.
+  const [awaitingNavigation] = useState(() => props.deferNavigation === true);
+  const [initialSrc] = useState(() =>
+    awaitingNavigation ? "about:blank" : (initialUrl ?? "about:blank"),
+  );
   const tabLeaseRef = useRef<AcquiredDesktopTab | null>(null);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const webviewRef = useRef<ElectronWebview | null>(null);
@@ -126,14 +131,27 @@ export function HostedBrowserWebview(props: {
     crashRecoveryRef.current = INITIAL_WEBVIEW_CRASH_RECOVERY_STATE;
     const lease = acquireDesktopTab(
       runtimeTabId,
-      serverDriven ? { threadId: threadRef.threadId, tabId } : undefined,
+      serverDriven
+        ? {
+            threadId: threadRef.threadId,
+            tabId,
+            ...(awaitingNavigation ? { awaitingNavigation: true as const } : {}),
+          }
+        : undefined,
     );
     tabLeaseRef.current = lease;
     return () => {
       if (tabLeaseRef.current === lease) tabLeaseRef.current = null;
       lease.release();
     };
-  }, [clientSettingsHydrated, runtimeTabId, serverDriven, tabId, threadRef.threadId]);
+  }, [
+    awaitingNavigation,
+    clientSettingsHydrated,
+    runtimeTabId,
+    serverDriven,
+    tabId,
+    threadRef.threadId,
+  ]);
 
   // A server tab looks the way its environment published, once the desktop tab exists.
   useEffect(() => {

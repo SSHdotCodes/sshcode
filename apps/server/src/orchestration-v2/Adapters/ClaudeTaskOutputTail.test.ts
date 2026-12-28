@@ -24,6 +24,57 @@ const makeTaskFile = Effect.gen(function* () {
 // Live clock and a real file: this proves the tail follows the writer, which
 // TestClock cannot interleave with filesystem IO.
 describe("tailClaudeTaskOutput", () => {
+  it.effect.each(["user", "managed", "launch"] as const)(
+    "finds the final live output in the temp folder from %s settings",
+    (source) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* fs.makeTempDirectoryScoped();
+          const project = cwd.replace(/[^a-zA-Z0-9]/g, "-");
+          const tasks = path.join(
+            cwd,
+            "custom",
+            `claude-${process.getuid?.()}`,
+            project,
+            SESSION_ID,
+            "tasks",
+          );
+          yield* fs.makeDirectory(tasks, { recursive: true });
+          yield* fs.writeFileString(path.join(tasks, TASK_ID + ".output"), "finished\n");
+          const user = path.join(cwd, "settings.json");
+          const managed = path.join(cwd, "managed-settings.json");
+          const dropIns = path.join(cwd, "managed-settings.d");
+          const settings = '{"env":{"CLAUDE_CODE_TMPDIR":"custom"}}';
+          if (source === "user") yield* fs.writeFileString(user, settings);
+          if (source === "managed") {
+            yield* fs.makeDirectory(dropIns);
+            yield* fs.writeFileString(path.join(dropIns, "temp.json"), settings);
+          }
+          const stop = yield* Deferred.make<void>();
+          yield* Deferred.succeed(stop, undefined);
+          const chunks: string[] = [];
+          yield* tailClaudeTaskOutput({
+            roots: [path.join(cwd, "default")],
+            cwd,
+            sessionId: SESSION_ID,
+            taskId: TASK_ID,
+            settings: {
+              files: [user, managed],
+              launch: source === "launch" ? settings : undefined,
+            },
+            stop,
+            onChunk: (chunk) =>
+              Effect.sync(() => {
+                chunks.push(chunk);
+              }),
+          });
+          assert.deepEqual(chunks, ["finished\n"]);
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.live("follows a file that appears after the task starts, across split characters", () =>
     Effect.scoped(
       Effect.gen(function* () {

@@ -1,3 +1,4 @@
+import { collectComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import {
   composerTargetKey,
   type ComposerThreadTarget,
@@ -6,6 +7,7 @@ import {
 import {
   type ComposerInlineReference,
   ensureInlineContextReferences,
+  inlineContextReferenceReplacement,
 } from "../../lib/composerContextReferences";
 
 interface LateInsertion {
@@ -33,11 +35,30 @@ export function insertAttachmentReferencesForDraft(
     references: ReadonlyArray<ComposerInlineReference>;
     /** Text pasted along with the files. */
     text?: string | undefined;
-    insertReferences: () => boolean;
+    later?: ReadonlySet<string>;
+    insertReferences: (before?: number) => boolean;
   },
 ): boolean {
   const prompt = promptOutsideComposer(input);
-  if (prompt === null) return input.insertReferences();
+  // A controlled draft refresh can lose the editor bookmark. A later
+  // attachment already in the text still marks where this batch belongs.
+  const before = !input.later?.size
+    ? undefined
+    : collectComposerContextReferences(prompt ?? input.livePrompt).find((chip) =>
+        input.later?.has(chip.contextId),
+      )?.start;
+  if (prompt === null) return input.insertReferences(before);
+  if (before !== undefined) {
+    const edit = inlineContextReferenceReplacement(
+      prompt,
+      { start: before, end: before },
+      input.references,
+    );
+    useComposerDraftStore
+      .getState()
+      .setPrompt(input.target, prompt.slice(0, edit.start) + edit.text + prompt.slice(edit.end));
+    return true;
+  }
   const words = [prompt.trimEnd(), input.text?.trimEnd()].filter(Boolean).join("\n\n");
   useComposerDraftStore
     .getState()

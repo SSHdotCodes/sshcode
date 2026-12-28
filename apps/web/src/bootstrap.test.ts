@@ -38,10 +38,13 @@ describe("app startup failures", () => {
   beforeEach(() => {
     vi.resetModules();
     bootShell = new BootElement("div");
-    vi.stubGlobal("document", {
-      getElementById: () => bootShell,
-      createElement: (tagName: string) => new BootElement(tagName),
-    });
+    vi.stubGlobal(
+      "document",
+      Object.assign(new EventTarget(), {
+        getElementById: () => bootShell,
+        createElement: (tagName: string) => new BootElement(tagName),
+      }),
+    );
     vi.spyOn(console, "error").mockImplementation(() => {});
   });
 

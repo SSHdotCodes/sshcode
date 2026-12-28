@@ -53,6 +53,18 @@ const ITEMS: ReadonlyArray<SettingsSearchItem> = [
 ];
 
 describe("searchSettings", () => {
+  it("finds update checks and restart behavior by the Updates heading", () => {
+    expect(searchSettings("updates").map((item) => item.id)).toEqual(
+      expect.arrayContaining(["provider-update-checks", "continue-threads-after-server-update"]),
+    );
+  });
+
+  it("finds both chat settings by their Usage limits heading", () => {
+    expect(searchSettings("usage limits").map((item) => item.id)).toEqual(
+      expect.arrayContaining(["snooze-limited-threads", "auto-resume-limited-threads"]),
+    );
+  });
+
   it("matches titles, sections, and remembered setting details", () => {
     expect(searchSettings("word", ITEMS).map((item) => item.id)).toEqual(["word-wrap"]);
     expect(searchSettings("network", ITEMS).map((item) => item.id)).toEqual(["network-access"]);

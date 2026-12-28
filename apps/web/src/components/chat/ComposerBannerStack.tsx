@@ -17,6 +17,8 @@ export interface ComposerBannerStackItem {
   readonly icon: ReactNode;
   readonly title: ReactNode;
   readonly description?: ReactNode;
+  /** Short instructions that must remain readable beside the action on narrow windows. */
+  readonly wrapText?: boolean;
   readonly children?: ReactNode;
   readonly actions?: ReactNode;
   readonly dismissLabel?: string;
@@ -370,10 +372,21 @@ function ComposerBannerStackAlert({
         <ComposerBanner.Icon className="h-(--composer-banner-icon-column) self-start">
           {item.icon}
         </ComposerBanner.Icon>
-        <ComposerBanner.Content className="whitespace-nowrap">
-          <span className="min-w-0 truncate font-medium leading-7 sm:leading-6">{item.title}</span>
-          {item.description ? <NoticeDescription>{item.description}</NoticeDescription> : null}
-        </ComposerBanner.Content>
+        {item.wrapText ? (
+          <ComposerBanner.Content className="block basis-52 py-1 leading-4 wrap-anywhere whitespace-normal">
+            <span className="font-medium">{item.title}</span>
+            {item.description && (
+              <span className="text-muted-foreground"> · {item.description}</span>
+            )}
+          </ComposerBanner.Content>
+        ) : (
+          <ComposerBanner.Content className="whitespace-nowrap">
+            <span className="min-w-0 truncate font-medium leading-7 sm:leading-6">
+              {item.title}
+            </span>
+            {item.description ? <NoticeDescription>{item.description}</NoticeDescription> : null}
+          </ComposerBanner.Content>
+        )}
         {item.actions || item.onDismiss ? (
           <ComposerBanner.Actions>
             {item.actions}

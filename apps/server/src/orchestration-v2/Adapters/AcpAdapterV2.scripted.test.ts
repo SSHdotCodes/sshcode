@@ -886,6 +886,62 @@ it.effect("keeps a read when a later command starts with the same ACP id", () =>
   }).pipe(Effect.provide(layerTest), Effect.scoped),
 );
 
+it.effect.each(["refused", "steered"])(
+  "MiniMax starts a reply before the follow-up is %s",
+  (mode) =>
+    Effect.gen(function* () {
+      const sent = yield* Deferred.make<void>();
+      const answer = yield* Deferred.make<void>();
+      const agent = yield* openAgent({
+        program: "minimax-code",
+        runtime: {
+          request: () =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(sent, undefined);
+              yield* Deferred.await(answer);
+              return { mode };
+            }),
+        },
+      });
+      const say = (messageId: string, text: string) =>
+        agent.send({
+          sessionUpdate: "agent_message_chunk",
+          messageId,
+          content: { type: "text", text },
+        });
+      yield* agent.session.startTurn(agent.turn(1));
+      yield* agent.settle;
+      yield* say("reply-1", "First reply.");
+      const messageId = MessageId.make("also");
+      const steer = yield* agent.steerFirstTurn(messageId).pipe(Effect.result, Effect.forkChild);
+      yield* Deferred.await(sent);
+      yield* say("reply-2", "Second ");
+      yield* agent.settle;
+      const receipts = () =>
+        agent.events.flatMap((e) =>
+          e.type === "steer.updated" && e.messageId === messageId
+            ? [[e.status, !!e.atPromptStart]]
+            : [],
+        );
+      assert.deepEqual(receipts(), [["pending", true]]);
+      yield* Deferred.succeed(answer, undefined);
+      const result = yield* Fiber.join(steer);
+      assert.equal(result._tag, mode === "steered" ? "Success" : "Failure");
+      yield* say("reply-2", "reply.");
+      yield* agent.endPrompt();
+      assert.deepEqual(
+        receipts(),
+        mode === "steered"
+          ? [
+              ["pending", true],
+              ["completed", false],
+            ]
+          : [["pending", true]],
+      );
+      assert.deepEqual(messages(agent.items()), ["First reply.", "Second reply."]);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
 it.effect("MiniMax reads a follow-up at the start of its next named reply", () =>
   Effect.gen(function* () {
     const agent = yield* openAgent({

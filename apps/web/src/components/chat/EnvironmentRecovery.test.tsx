@@ -58,7 +58,10 @@ describe("chat composer connection notice", () => {
     const input = failed("relay");
     const item = environmentRecoveryBannerItem(input)!;
     expect(item.title).toContain("T3 Connect");
-    expect(item.description).toContain("4:10 PM");
+    // On the viewer's own clock, whatever zone the tests run in.
+    expect(item.description).toContain(
+      new Date(since).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }),
+    );
     expect(item.description).toContain("draft");
     expect(item.description).not.toContain("503");
     expect(await show(item.actions)).toBe("Try again");

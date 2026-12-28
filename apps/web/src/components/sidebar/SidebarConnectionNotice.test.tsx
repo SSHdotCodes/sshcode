@@ -80,7 +80,13 @@ it("keeps one way to Connections for lasting outages and takes it away on recove
     expect(element.textContent).toBe("");
     await update("reconnecting", "connected");
     expect(element.textContent).toContain("Can't reach Desk");
-    expect(element.textContent).toContain("4:10 PM");
+    // On the viewer's own clock, whatever zone the tests run in.
+    expect(element.textContent).toContain(
+      new Date("2026-12-24T21:10:00Z").toLocaleTimeString("en-US", {
+        hour: "numeric",
+        minute: "2-digit",
+      }),
+    );
     await update("reconnecting", "error");
     expect(element.querySelectorAll("button")).toHaveLength(1);
     expect(element.textContent).toContain("Desk, Loft");

@@ -300,7 +300,13 @@ describe("computer status", () => {
     mocks.environments = [saved];
     await act(async () => root.render(<ConnectionsSettings />));
     expect(container.textContent).toContain("Can't reach Desk");
-    expect(container.textContent).toContain("3:10 PM");
+    // On the viewer's own clock, whatever zone the tests run in.
+    expect(container.textContent).toContain(
+      new Date("2026-12-24T20:10:00Z").toLocaleTimeString("en-US", {
+        hour: "numeric",
+        minute: "2-digit",
+      }),
+    );
     expect(container.textContent).not.toMatch(/via T3 Connect|ECONNREFUSED|LAN/);
     await click(button("Try again"));
     expect(retry).toHaveBeenCalledExactlyOnceWith(saved.environmentId);
@@ -445,7 +451,12 @@ describe("authorized clients", () => {
     expect(row("Tablet").textContent).toContain("Connected since");
     expect(row("Tablet").textContent).not.toContain("expired");
     expect(row("Phone").textContent).toContain("Sign-in expired");
-    expect(row("Phone").textContent).toContain("2:42 PM");
+    expect(row("Phone").textContent).toContain(
+      new Date("2026-12-24T19:42:00Z").toLocaleTimeString("en-US", {
+        hour: "numeric",
+        minute: "2-digit",
+      }),
+    );
     expect(row("Phone").textContent).toContain("Create link");
   });
 

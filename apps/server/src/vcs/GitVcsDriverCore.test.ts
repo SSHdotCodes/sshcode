@@ -9118,7 +9118,7 @@ echo later >README.md
       }),
     );
 
-    it.effect.each(["rewound", "deleted", "newer"])(
+    it.effect.each(["rewound", "deleted", "newer", "newer and fetched"])(
       "push checks the actual remote when it was %s since the last push",
       (change) =>
         Effect.gen(function* () {
@@ -9136,16 +9136,18 @@ echo later >README.md
           const atRemote = (...args: string[]) => git(remote, ["--git-dir=.", ...args]);
           // The picker refreshed moments before another computer changed the remote.
           yield* driver.branchStatus(cwd);
+          const newer = change === "newer" || change === "newer and fetched";
           if (change === "rewound") yield* atRemote("update-ref", ref, `${ref}^`);
           else if (change === "deleted") yield* atRemote("update-ref", "-d", ref);
           else {
             yield* git(cwd, ["commit", "--allow-empty", "-m", "Later"]);
             yield* git(cwd, ["push", remote, "topic"]);
             yield* git(cwd, ["reset", "--hard", tip]);
+            if (change === "newer and fetched") yield* git(cwd, ["fetch", "origin"]);
           }
-          const before = change === "newer" ? yield* atRemote("rev-parse", ref) : tip;
+          const before = newer ? yield* atRemote("rev-parse", ref) : tip;
           const result = yield* driver.pushCurrentBranch(cwd, null);
-          assert.equal(result.status, change === "newer" ? "skipped_up_to_date" : "pushed");
+          assert.equal(result.status, newer ? "skipped_up_to_date" : "pushed");
           assert.equal(yield* atRemote("rev-parse", ref), before);
           assert.equal((yield* driver.pushCurrentBranch(cwd, null)).status, "skipped_up_to_date");
         }),

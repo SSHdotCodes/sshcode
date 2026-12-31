@@ -4882,8 +4882,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         );
       }
 
+      // Commits the remote alone has are for a pull. They are no reason to refuse here.
       if (
-        hasNoLocalDelta &&
+        details.aheadCount === 0 &&
         !(yield* remoteNeedsPush(cwd, currentUpstream.remoteName, currentUpstream.branchName, tip))
       )
         return upToDate;

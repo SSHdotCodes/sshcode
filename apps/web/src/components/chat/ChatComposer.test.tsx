@@ -1054,7 +1054,7 @@ it("keeps live dictation in the draft when Send is clicked before the last words
   }
 });
 
-it.each(["missing", "signed out"])(
+it.each(["missing", "signed out", "managed missing", "managed signed out"])(
   "keeps the first message when the selected agent is %s",
   async (problem) => {
     const missingCodex: ServerProvider = {
@@ -1095,6 +1095,28 @@ it.each(["missing", "signed out"])(
     try {
       if (problem === "missing") {
         await render(missingCodex, "gpt-6-astra", [readyProvider]);
+      } else if (problem === "managed missing") {
+        // Managed Codex reports status "warning" with auth "unauthenticated" when not installed.
+        await render(
+          {
+            ...missingCodex,
+            status: "warning",
+            auth: { status: "unauthenticated" },
+          },
+          "gpt-6-astra",
+          [readyProvider],
+        );
+      } else if (problem === "managed signed out") {
+        await render(
+          {
+            ...missingCodex,
+            installed: true,
+            status: "warning",
+            auth: { status: "unauthenticated" },
+          },
+          "gpt-6-astra",
+          [readyProvider],
+        );
       } else {
         await render(
           { ...readyProvider, status: "error", auth: { status: "unauthenticated" } },
@@ -1106,7 +1128,11 @@ it.each(["missing", "signed out"])(
       expect(notice).toHaveBeenCalledWith(
         expect.objectContaining({
           description: expect.stringMatching(
-            problem === "missing" ? /choose another model.*Codex/i : /sign in to Claude Code/i,
+            problem === "missing" || problem === "managed missing"
+              ? /choose another model.*Codex/i
+              : problem === "managed signed out"
+                ? /sign in to Codex/i
+                : /sign in to Claude Code/i,
           ),
         }),
       );
@@ -1119,6 +1145,49 @@ it.each(["missing", "signed out"])(
     }
   },
 );
+
+it("does not block the first message while Codex has not been checked yet", async () => {
+  const uncheckedCodex: ServerProvider = {
+    ...readyProvider,
+    instanceId: ProviderInstanceId.make("codex"),
+    driver: ProviderDriverKind.make("codex"),
+    installed: false,
+    auth: { status: "unknown" },
+    status: "warning",
+    models: [],
+  };
+  const promptRef = { current: "Plant the seeds" };
+  const sent: string[] = [];
+  useComposerDraftStore.getState().setPrompt(draftId, promptRef.current);
+  try {
+    await act(async () =>
+      root.render(
+        <ChatComposer
+          {...props}
+          isServerThread
+          hasThreadShell
+          activeThreadModelSelection={{
+            instanceId: uncheckedCodex.instanceId,
+            model: "gpt-6-astra",
+          }}
+          providerStatuses={[uncheckedCodex]}
+          onSend={() => {
+            sent.push(promptRef.current);
+          }}
+          promptRef={promptRef}
+        />,
+      ),
+    );
+    await act(async () => {
+      host
+        .querySelector("form")!
+        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(sent).toEqual(["Plant the seeds"]);
+  } finally {
+    useComposerDraftStore.getState().setPrompt(draftId, "");
+  }
+});
 
 it("says why Enter did not send while agents are still loading right after a start", async () => {
   const promptRef = { current: "hello right after start" };

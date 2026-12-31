@@ -2046,10 +2046,15 @@ function showComposerBusyToast() {
 
 /** A starter chat can exist before the server knows which agents are ready. */
 function firstMessageSetupReason(provider: ServerProvider | undefined) {
-  if (provider?.status !== "error") return null;
+  if (provider === undefined || (provider.status !== "error" && provider.status !== "warning"))
+    return null;
   if (provider.driver !== "codex" && provider.driver !== "claudeAgent") return null;
   const name = provider.driver === "codex" ? "Codex" : "Claude Code";
-  if (!provider.installed) return `Choose another model or set up ${name} in Settings › Providers.`;
+  if (
+    !provider.installed &&
+    (provider.status === "error" || provider.auth.status === "unauthenticated")
+  )
+    return `Choose another model or set up ${name} in Settings › Providers.`;
   if (provider.auth.status === "unauthenticated")
     return `Sign in to ${name} or choose another model.`;
   return null;

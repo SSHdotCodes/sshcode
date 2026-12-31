@@ -88,6 +88,20 @@ describe("grok X search", () => {
     // Not only that author's posts, or not theirs at all.
     ["grok OR from:xai", { query: "grok OR from:xai" }],
     ["from:xai OR grok", { query: "from:xai OR grok" }],
+    ["grok OR from:xai beta", { query: "grok OR from:xai beta" }],
+    ["(grok OR from:xai) beta", { query: "(grok OR from:xai) beta" }],
+    ["from:xai foo OR bar", { query: "from:xai foo OR bar" }],
+    ["from:xai (foo OR bar)", { query: "from:xai (foo OR bar)", allowed_x_handles: ["xai"] }],
+    [
+      "(foo OR bar) (from:xai beta)",
+      { query: "(foo OR bar) (from:xai beta)", allowed_x_handles: ["xai"] },
+    ],
+    ["-(from:xai) beta", { query: "-(from:xai) beta" }],
+    ['"use from:xai since:2026-12-24"', { query: '"use from:xai since:2026-12-24"' }],
+    [
+      "(from:xai since:2026-12-24)",
+      { query: "(from:xai)", allowed_x_handles: ["xai"], from_date: "2026-12-24" },
+    ],
     ["(from:xai beta) OR (from:grok beta)", { query: "(from:xai beta) OR (from:grok beta)" }],
     ["grok -from:xai", { query: "grok -from:xai" }],
     ["posts since:lately", { query: "posts since:lately" }],
@@ -402,6 +416,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         Effect.gen(function* () {
           const root = yield* fs.makeTempDirectoryScoped();
           const chosen = path.join(root, "chosen");
+          const pidFile = path.join(root, "pid");
           yield* fs.writeFileString(chosen, "");
           const search = yield* makeGrokXSearch({
             grokSettings: {
@@ -409,10 +424,16 @@ createInterface({ input: process.stdin }).on("line", (line) => {
               binaryPath: writeFakeCli({
                 directory: path.join(root, "bin"),
                 name: "grok",
-                env: { RESULT: JSON.stringify(result), MODELS: models.join(","), CHOSEN: chosen },
+                env: {
+                  RESULT: JSON.stringify(result),
+                  MODELS: models.join(","),
+                  CHOSEN: chosen,
+                  PID_FILE: pidFile,
+                },
                 source: `
-import { appendFileSync } from "node:fs";
+import { appendFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+writeFileSync(process.env.PID_FILE, String(process.pid));
 const send = (message) => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
 const update = (update) => send({ method: "session/update", params: { sessionId: "s", update } });
 createInterface({ input: process.stdin }).on("line", (line) => {
@@ -444,6 +465,19 @@ createInterface({ input: process.stdin }).on("line", (line) => {
             usageLimits: Effect.succeed({ checkedAt: "2026-12-01T00:00:00Z", windows: [] }),
           });
           const answer = yield* Effect.result(search("from:a"));
+          const pid = Number((yield* fs.readFileString(pidFile)).trim());
+          // Verify the short-circuited Grok subprocess was terminated and not left running.
+          let alive = true;
+          for (let attempt = 0; attempt < 20; attempt++) {
+            try {
+              process.kill(pid, 0);
+              yield* Effect.sleep("25 millis");
+            } catch {
+              alive = false;
+              break;
+            }
+          }
+          expect(alive).toBe(false);
           return { answer, chosen: (yield* fs.readFileString(chosen)).trim() };
         });
 
@@ -475,6 +509,55 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         failure: { detail: "Grok's X search does not work right now." },
       });
       expect(broken.chosen).toBe("grok-4.7:low");
+
+      // A post link in rawOutput.query alone is not a search match; Grok's own answer must decide.
+      const emptyForUrlQuery = yield* Effect.gen(function* () {
+        const root = yield* fs.makeTempDirectoryScoped();
+        const search = yield* makeGrokXSearch({
+          grokSettings: {
+            binaryPath: writeFakeCli({
+              directory: path.join(root, "bin"),
+              name: "grok",
+              source: `
+import { createInterface } from "node:readline";
+const send = (message) => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
+const update = (update) => send({ method: "session/update", params: { sessionId: "s", update } });
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method } = JSON.parse(line);
+  if (method === "initialize")
+    send({ id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [{ id: "cached_token", name: "Saved" }] } });
+  else if (method === "session/new") send({ id, result: { sessionId: "s" } });
+  else if (method === "session/prompt") {
+    update({ sessionUpdate: "tool_call", toolCallId: "1", title: "x_search", rawInput: {}, _meta: { "x.ai/tool": { name: "x_search" } } });
+    update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "1",
+      status: "completed",
+      rawOutput: {
+        type: "WebSearch",
+        query: "https://x.com/a/status/2138440381725319215",
+        content: "No results found.",
+        citations: [],
+      },
+    });
+    update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "NO_MATCHES" } });
+    send({ id, result: { stopReason: "end_turn" } });
+  } else if (id !== undefined) send({ id, result: {} });
+});`,
+            }),
+            enabled: true,
+            homePath: "",
+            shareMainFolder: false,
+            customModels: [],
+          },
+          environment: { PATH: (yield* HostProcess.Environment).PATH, GROK_HOME: root },
+          homeDirectory: root,
+          cwd: path.join(root, "search"),
+          usageLimits: Effect.succeed({ checkedAt: "2026-12-01T00:00:00Z", windows: [] }),
+        });
+        return yield* search("https://x.com/a/status/2138440381725319215");
+      });
+      expect(emptyForUrlQuery).toBe("No matching posts on X.");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 

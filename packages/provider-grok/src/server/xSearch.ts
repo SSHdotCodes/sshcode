@@ -83,41 +83,94 @@ const isXSearch = Schema.is(
     _meta: Schema.Struct({ "x.ai/tool": Schema.Struct({ name: Schema.Literal("x_search") }) }),
   }),
 );
-const isXSearchResult = Schema.is(Schema.Struct({ content: Schema.String }));
+const isXSearchResult = Schema.is(
+  Schema.Struct({
+    content: Schema.String,
+    citations: Schema.optional(Schema.Array(Schema.Unknown)),
+  }),
+);
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 const FROM = String.raw`from:@?\w{1,15}(?!\w)`;
 const AUTHORS = new RegExp(String.raw`(?<![\w-])${FROM}(?:\s+OR\s+${FROM})*`, "giu");
-const DAY = /(?<!\S)(since|until):(\d{4}-\d{2}-\d{2})(?!\S)/giu;
+const DAY = /(?<![\w:-])(since|until):(\d{4}-\d{2}-\d{2})(?![\w-])/giu;
+
+function mapOutsideQuotes(query: string, transform: (segment: string) => string): string {
+  return query.replace(/"(?:\\.|[^"\\])*"?|[^"]+/gsu, (part) =>
+    part.startsWith('"') ? part : transform(part),
+  );
+}
+
+/** Whether the single author span at `[start, end)` restricts the entire expression. */
+function authorGroupRestrictsAll(masked: string, start: number, end: number): boolean {
+  // Walk enclosing paren frames by opening index; none of them (nor top level) may be negated or
+  // contain `OR` outside `[start, end)`.
+  const stack: Array<{ readonly open: number; readonly negated: boolean }> = [
+    { open: -1, negated: false },
+  ];
+  let ancestorFrames: Set<number> | undefined;
+  const orFrames: Array<number> = [];
+  for (let i = 0; i < masked.length; i++) {
+    if (i === start) {
+      ancestorFrames = new Set(stack.map((frame) => frame.open));
+      if (stack.some((frame) => frame.negated)) return false;
+      i = end - 1;
+      continue;
+    }
+    const ch = masked[i];
+    if (ch === "(") {
+      stack.push({ open: i, negated: i > 0 && masked[i - 1] === "-" });
+    } else if (ch === ")") {
+      if (stack.length > 1) stack.pop();
+    } else if (
+      ch === "O" &&
+      masked[i + 1] === "R" &&
+      (i === 0 || !/\w/u.test(masked[i - 1]!)) &&
+      (i + 2 >= masked.length || !/\w/u.test(masked[i + 2]!))
+    ) {
+      orFrames.push(stack[stack.length - 1]!.open);
+      i += 1;
+    }
+  }
+  if (ancestorFrames === undefined) return false;
+  return !orFrames.some((open) => ancestorFrames.has(open));
+}
 
 /** The search's own input for a query written the way people search X. */
 export function grokXSearchInput(query: string) {
   const days: { from_date?: string; to_date?: string } = {};
-  const words = query
-    .replace(DAY, (_, operator: string, day: string) => {
-      if (operator.toLowerCase() === "since") days.from_date = day;
-      else {
-        // `until:` leaves its day out; the search's last day is included.
-        const before = DateTime.make(`${day}T00:00:00Z`);
-        if (Option.isSome(before))
-          days.to_date = DateTime.formatIso(DateTime.subtract(before.value, { days: 1 })).slice(
-            0,
-            10,
-          );
-      }
-      return "";
-    })
-    .replace(/\s+/gu, " ")
-    .trim();
+  const words = mapOutsideQuotes(query, (segment) =>
+    segment
+      .replace(DAY, (_, operator: string, day: string) => {
+        if (operator.toLowerCase() === "since") days.from_date = day;
+        else {
+          // `until:` leaves its day out; the search's last day is included.
+          const before = DateTime.make(`${day}T00:00:00Z`);
+          if (Option.isSome(before))
+            days.to_date = DateTime.formatIso(DateTime.subtract(before.value, { days: 1 })).slice(
+              0,
+              10,
+            );
+        }
+        return "";
+      })
+      .replace(/\s+/gu, " ")
+      .replace(/\(\s+/gu, "(")
+      .replace(/\s+\)/gu, ")"),
+  ).trim();
   // One group of authors the whole query is about. `from:a OR topic` also means other people's posts.
-  const groups = [...words.matchAll(AUTHORS)];
-  const group = groups[0]?.[0] ?? "";
-  const rest = words.replace(group, "").replace(/[()]/gu, " ");
+  const masked = words.replace(/"(?:\\.|[^"\\])*"?/gu, (m) => " ".repeat(m.length));
+  const groups = [...masked.matchAll(AUTHORS)];
+  const first = groups[0];
+  const group = first?.[0] ?? "";
   const authors = [
     ...new Set([...group.matchAll(/from:@?(\w+)/giu)].map(([, author]) => author!.toLowerCase())),
   ];
   const only =
-    groups.length === 1 && authors.length <= 10 && !/^\s*OR\b|\bOR\s*$|\bOR\s+OR\b/u.test(rest);
+    groups.length === 1 &&
+    first?.index !== undefined &&
+    authors.length <= 10 &&
+    authorGroupRestrictsAll(masked, first.index, first.index + group.length);
   return {
     query: words || query,
     ...(only ? { allowed_x_handles: authors } : {}),
@@ -361,7 +414,11 @@ export const makeGrokXSearch = Effect.fn("makeGrokXSearch")(function* (input: {
             // in which it also went on to searches that failed.
             const links =
               update.status === "completed" && isXSearchResult(update.rawOutput)
-                ? postLinks(encodeJson(update.rawOutput))
+                ? postLinks(
+                    update.rawOutput.citations === undefined
+                      ? update.rawOutput.content
+                      : `${update.rawOutput.content}\n${encodeJson(update.rawOutput.citations)}`,
+                  )
                 : undefined;
             if (links !== undefined) return Deferred.succeed(found, links).pipe(Effect.asVoid);
             if (update.status === "failed")
